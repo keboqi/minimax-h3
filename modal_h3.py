@@ -287,6 +287,9 @@ _RUNTIME_LOCAL_MOUNTS = (
     *((LOCAL / "custom_nodes" / "H3TemporalUpscaler" / filename,
        COMFY / "custom_nodes" / "H3TemporalUpscaler" / filename)
       for filename in ("__init__.py", "temporal_checkpoint.py", "timeline.py", "UPSTREAM.md", "LICENSE-MIT.txt")),
+    *((LOCAL / "custom_nodes" / "H3Moebius" / filename,
+       COMFY / "custom_nodes" / "H3Moebius" / filename)
+      for filename in ("__init__.py", "arch.py", "UPSTREAM.md", "LICENSE")),
     (LOCAL_SHARED_MODELS, SHARED_MODELS),
     (LOCAL / "h3_model_catalog.py", ROOT / "h3_model_catalog.py"),
     (LOCAL / "h3_gpu.py", ROOT / "h3_gpu.py"),

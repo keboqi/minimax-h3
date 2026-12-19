@@ -94,6 +94,7 @@ Apply only the requested edits. For script-only changes preserve generated shots
 3. **Fix/add precision segment masks (`video_effect_regions`)**
    - Relabel swapped SAM3 masks and add missing key regions (storm skies, portico shelters, beacons, moons, glowing screens/dials, reflecting pools) guided by MoGe-3 depth + image luminance.
    - **Mandatory filename rule**: Save custom RGBA mask PNGs under `<stills_dir>/.effect-masks/` using the canonical pattern `<image_filename>.<32hex>.region_<N>.png` (enforced by `/soundstage/api/video/effect-mask`).
+   - **3D background order**: Complete SAM 3.1 segment refinement *before* generating/refreshing Moebius clean background plates, because Moebius is mask-only and plates are automatically flagged `outdated` (`segments_added` / `segments_changed`) whenever masks change. After refining and pushing (or directly on GPU Studio), run `POST /soundstage/api/project/video/effects/backgrounds` with `{"mode": "missing_and_outdated"}` (or `{"mode": "outdated"}` to refresh only changed shots).
 4. **Tailor & strictly validate WebGPU effect stacks (`video_effect_stacks`)**
    - Reload `effects_pass.inventory(...)` *with* the fixed regions so depth metadata (`depth_m`) updates on every new region.
    - Build per-shot WebGPU stacks (camera kinematics, depth-of-field `rack_focus`/`dolly_focus`, `behind`/`inside` rain/fog/fireflies/water_reflection, `emit` 3D lights on lamps/screens/beacons/moons) and validate every stack with `effect_enhancement.check_stack(stack, region_ids)`.

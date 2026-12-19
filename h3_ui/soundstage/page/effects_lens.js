@@ -41,10 +41,23 @@ fn planeBokehScale(planeZ: f32, dp: DepthParams, camBlur: f32) -> f32 {
 
 export const WGSL_BASE_PASS = /* wgsl */ `
 // Diagnostic visualization for the Inspect dropdown in Shot effects preview:
-// mode 1 = Smooth Warp Depth field, mode 2 = Signed Optical Focus (CoC) map, mode 3 = 3D Surface Normals + AO.
+// mode 1 = Smooth Warp Depth field, mode 2 = Signed Optical Focus (CoC) map, mode 3 = 3D Surface Normals + AO,
+// mode 4 = Clean Moebius background plate + reveal validity matte.
 fn renderDepthNormalDiagnostic(base: SceneResult, mode: i32, dp: DepthParams) -> SceneResult {
   var result = base;
   let tuv = base.px.tuv;
+  if (mode == 4) {
+    if (dp.hasDepth > 1.5 && textureDimensions(frontTex).x > 4u) {
+      let plate = textureSampleLevel(frontTex, texSampler, tuv, 0.0);
+      let matte = smoothstep(0.08, 0.55, plate.a);
+      let edge = smoothstep(0.05, 0.18, plate.a) * (1.0 - smoothstep(0.32, 0.65, plate.a));
+      let bgVis = mix(base.color.rgb * 0.42, plate.rgb, matte);
+      result.color = vec4f(mix(bgVis, vec3f(0.18, 0.94, 0.98), edge * 0.85), base.color.a);
+    } else {
+      result.color = vec4f(mix(base.color.rgb * 0.45, vec3f(0.82, 0.24, 0.56), 0.35), base.color.a);
+    }
+    return result;
+  }
   if (mode == 1) {
     let wTap = textureSampleLevel(backBgTex, texSampler, tuv, 0.0);
     let dW = select(0.0, wTap.r, wTap.a > 0.5);
@@ -83,7 +96,7 @@ fn fsBase(in: VSOut) -> BaseOut {
   let diagMode = i32(u.airControl.y);
   if (lens) { dp.focusZ = 0.0; }
   var baseRes = sampleScene(
-    backTex, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x,
+    backTex, backDepthTex, backBgTex, backNormalAoTex, frontTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x,
     select(u.camExtra.y, 0.0, lens), select(u.cueParams.z, 0.0, lens),
     t, max(0.0, u.cueParams.x), u.lightningParams.x, 0u, 0u, u.mixParams.y, dp, false, false, u.camera3dParams.xy, true
   );
@@ -244,7 +257,12 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
 
   // Near-field resolve: blend defocused foreground seamlessly over behind-edge background (0 -> 0.5 -> 1.0).
   let hasBehind = signedCenterR < -0.25 && behindWeight > 0.0001;
-  let underColor = select(outColor, behindSum / max(behindWeight, 0.0001), hasBehind);
+  var underColor = select(outColor, behindSum / max(behindWeight, 0.0001), hasBehind);
+  if (signedCenterR < -0.25 && u.depthMeta0.x > 1.5 && textureDimensions(frontTex).x > 4u) {
+    let plateTap = textureSampleLevel(frontTex, texSampler, centerSrcUv, 0.0);
+    let plateMask = smoothstep(0.10, 0.60, plateTap.a);
+    underColor = mix(underColor, srgbToLinear(plateTap.rgb), plateMask);
+  }
   if (nearWeight > 0.0001 && nearR > 0.45) {
     let nearColor = nearSum / nearWeight;
     let rawSpill = clamp(coverage / max(area, 1.0), 0.0, 1.0);
@@ -253,5 +271,185 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
     outColor = mix(underColor, nearColor, nearAlpha);
   }
   return vec4f(outColor, 1.0);
+}
+`;
+
+export const WGSL_LAYERED_PASS = /* wgsl */ `
+fn samplePackedLayerDepth(depthTex: texture_2d<f32>, uv: vec2f, layerIdx: i32, dMin: f32, dMax: f32) -> f32 {
+  let tap = textureSampleLevel(depthTex, texSampler, uv, 0.0);
+  let ch = select(select(tap.r, tap.g, layerIdx == 1), tap.b, layerIdx >= 2);
+  return clamp(dMin + ch * max(1e-4, dMax - dMin), 0.0, 1.0);
+}
+
+// Per-layer smooth 2.5D warp (zero POM ray-marching, zero binary depth cliffs, zero zippers).
+// Uses u.airLights[0] = (layerIdx, dMin, dMax, flags).
+// Binding layout: backTex = L{i}_rgba, backDepthTex = packed ldepth RGB8, backNormalAoTex = normalAo.
+@fragment
+fn fsLayerWarp(in: VSOut) -> BaseOut {
+  var dp = frontDepthParams();
+  let res = u.timeParams.xy;
+  let texSize = max(vec2f(1.0), u.texSizes.xy);
+  let aspect = res.x / max(1.0, res.y);
+  let camUv = cameraUv(in.uv, u.cam, u.camExtra.x, aspect, dp, u.camera3dParams.xy);
+  let rawBase = containUvRaw(camUv, res, texSize);
+  let inside = select(0.0, 1.0, rawBase.x >= -0.08 && rawBase.x <= 1.08 && rawBase.y >= -0.08 && rawBase.y <= 1.08);
+  let baseUv = mirrorClampUv(rawBase.xy);
+  let layerIdx = i32(round(u.airLights[0].x));
+  let dMin = u.airLights[0].y;
+  let dMax = u.airLights[0].z;
+
+  let strength = dp.depthStrength * dp.parallaxScale;
+  var tuv = baseUv;
+  if (dp.hasDepth > 0.5 && strength > 0.01 && inside > 0.5) {
+    let rig = cameraRig3D(dp, u.cam, u.camera3dParams.xy);
+    let fPx = max(16.0, dp.fPxNorm * max(texSize.x, texSize.y));
+    let homUv = projectCameraHomographyUv(baseUv, texSize, fPx, rig);
+    let shiftUv = rigidParallaxShift(baseUv, texSize, dp, rig, u.cam);
+    var pUv = homUv;
+    if (length(shiftUv) > 0.00015) {
+      let dPivot = depthPivot(dp);
+      for (var iter: i32 = 0; iter < 4; iter++) {
+        let dEst = samplePackedLayerDepth(backDepthTex, mirrorClampUv(pUv), layerIdx, dMin, dMax);
+        pUv = homUv + shiftUv * (dEst - dPivot);
+      }
+    }
+    tuv = mirrorClampUv(pUv);
+  }
+
+  let rgba = textureSampleLevel(backTex, texSampler, tuv, 0.0);
+  let frameMask = select(rawBase.z, 1.0, u.cam.z < 0.999);
+  let alpha = select(clamp(rgba.a, 0.0, 1.0), 1.0, layerIdx == 0) * frameMask;
+  if (alpha <= 0.001) {
+    return BaseOut(vec4f(0.0), vec4f(0.0, 0.0, dp.subjectZ, -1.0));
+  }
+
+  var rgb = rgba.rgb;
+  // Crispness strictly on solid interior pixels so soft ink/hair AA stays artifact-free.
+  let crispW = smoothstep(0.75, 0.98, alpha);
+  if (crispW > 0.01) {
+    let crisp = sampleCrispStill(backTex, tuv, texSize, rgb);
+    rgb = mix(rgb, crisp, crispW);
+  }
+
+  let invSpan = max(1e-4, dp.invMax - dp.invMin);
+  let dVal = samplePackedLayerDepth(backDepthTex, tuv, layerIdx, dMin, dMax);
+  let zCenter = clamp(1.0 / max(dp.invMin + dVal * invSpan, 1e-4), 0.1, 150.0);
+
+  let eyePos = cameraEyePos3D(texSize, dp, u.cam, u.camera3dParams.xy);
+  if (dp.hasDepth > 0.5 && length(eyePos) > 0.002 && textureDimensions(backNormalAoTex).x > 4u) {
+    let nAo = sampleNormalAo(backNormalAoTex, tuv);
+    let pos3D = unprojectPos(tuv, zCenter, texSize, dp.fPxNorm);
+    let v0 = normalize(-pos3D);
+    let v1 = normalize(eyePos - pos3D);
+    let ndotv0 = clamp(dot(nAo.xyz, v0), 0.05, 1.0);
+    let ndotv1 = clamp(dot(nAo.xyz, v1), 0.05, 1.0);
+    let fresnelDelta = pow(1.0 - ndotv1, 3.2) - pow(1.0 - ndotv0, 3.2);
+    let curLuma = dot(rgb, vec3f(0.299, 0.587, 0.114));
+    let surfMask = dp.depthStrength * nAo.w;
+    let viewShiftShade = clamp((ndotv1 - ndotv0) * 0.14 + fresnelDelta * 0.12, -0.065, 0.075) * surfMask;
+    let specLift = max(0.0, fresnelDelta) * smoothstep(0.18, 0.85, curLuma) * 0.10 * surfMask;
+    rgb = clamp(rgb * (1.0 + viewShiftShade) + vec3f(specLift), vec3f(0.0), vec3f(1.0));
+  }
+
+  let linRgb = srgbToLinear(rgb);
+  let px = ParallaxSample(tuv, select(0.0, 1.0, alpha > 0.01), zCenter, 0.0, true, false);
+  return BaseOut(vec4f(linRgb * alpha, alpha), packParallaxData(px, in.uv));
+}
+
+// Per-layer premultiplied-alpha Optical DoF + Porter-Duff Over composite.
+// Computes CoC per-pixel from the layer's smooth metric depth so held props near the focus plane
+// (e.g. lot-34 teacup) remain razor-sharp while closer foreground ledges/tables blur cleanly.
+// Bindings: backTex = current warped layer HDR, frontTex = prev composite HDR,
+//           backDepthTex = current layer pxData, frontDepthTex = prev composite pxData.
+@fragment
+fn fsLayerDofComposite(in: VSOut) -> BaseOut {
+  let coord = vec2i(in.pos.xy);
+  let hi = vec2i(textureDimensions(backTex)) - 1;
+  let flags = i32(round(u.airLights[0].w));
+  let lensPass = (flags & 1) != 0;
+  let isBaseLayer = (flags & 2) != 0;
+
+  let center = textureLoad(backTex, coord, 0);
+  let pxCur = textureLoad(backDepthTex, coord, 0);
+  if (isBaseLayer && pxCur.w < -0.5) {
+    return BaseOut(vec4f(0.0), pxCur);
+  }
+  var fg = center;
+
+  if (lensPass) {
+    let dp = frontDepthParams();
+    let zCenter = max(0.1, pxCur.z);
+    let cocCenter = computeOpticalCoc(zCenter, dp, u.camExtra.y).x;
+    let resScale = lensResolutionScale(u.timeParams.xy);
+    let probeStep = max(1, i32(round(4.0 * resScale)));
+
+    var effCoc = cocCenter;
+    // Slight dilation across the layer's own outer silhouette so blurred near-props feather smoothly.
+    for (var i: i32 = 0; i < 4; i++) {
+      let off = select(
+        select(vec2i(probeStep, 0), vec2i(-probeStep, 0), i == 1),
+        select(vec2i(0, probeStep), vec2i(0, -probeStep), i == 3),
+        i >= 2
+      );
+      let q = clamp(coord + off, vec2i(0), hi);
+      let qa = textureLoad(backTex, q, 0).a;
+      if (qa > 0.05) {
+        let qz = max(0.1, textureLoad(backDepthTex, q, 0).z);
+        let qCoc = computeOpticalCoc(qz, dp, u.camExtra.y).x;
+        if (qz < zCenter * 0.90 || center.a < 0.05) {
+          effCoc = max(effCoc, qCoc * 0.85);
+        }
+      }
+    }
+
+    if (effCoc * resScale > 0.055) {
+      let radiusPx = effCoc * 6.5 * resScale;
+      let ang = interleavedGradientNoise(in.pos.xy) * 6.2831853;
+      let cs = cos(ang);
+      let sn = sin(ang);
+      var sumRgb = center.rgb;
+      var sumA = center.a;
+      var wRgb = 1.0;
+      var wA = 1.0;
+      for (var k: i32 = 0; k < 8; k++) {
+        let baseDir = LENS_RING8[k] * radiusPx;
+        let rot = vec2f(baseDir.x * cs - baseDir.y * sn, baseDir.x * sn + baseDir.y * cs);
+        for (var sgn: i32 = 0; sgn < 2; sgn++) {
+          let s = select(1.0, -1.0, sgn == 1);
+          let q = clamp(vec2i(round(in.pos.xy + rot * s)), vec2i(0), hi);
+          let qPx = textureLoad(backDepthTex, q, 0);
+          if (isBaseLayer && qPx.w < -0.5) { continue; }
+          let tap = textureLoad(backTex, q, 0);
+          let qz = max(0.1, qPx.z);
+          let qCoc = computeOpticalCoc(qz, dp, u.camExtra.y).x;
+          // Prevent sharp held props from bleeding into blurry foreground tables while keeping outer edges feathering smoothly.
+          let validDepth = isBaseLayer || tap.a <= 0.01 || qCoc >= effCoc * 0.35 || qz >= zCenter * 0.90;
+          if (validDepth) {
+            let tapLuma = dot(tap.rgb / max(tap.a, 1e-4), vec3f(0.2126, 0.7152, 0.0722));
+            let highlight = select(1.0, 1.0 + 0.25 * smoothstep(0.55, 1.0, tapLuma), tap.a > 0.01);
+            sumRgb += tap.rgb * highlight;
+            sumA += tap.a;
+            wRgb += highlight;
+            wA += 1.0;
+          }
+        }
+      }
+      fg = vec4f(sumRgb / max(wRgb, 1e-4), sumA / max(wA, 1e-4));
+    }
+  }
+
+  if (isBaseLayer) {
+    let valid = fg.a > 0.01;
+    let rgb = select(vec3f(0.0), fg.rgb / max(fg.a, 1e-4), valid);
+    return BaseOut(vec4f(max(rgb, vec3f(0.0)), select(0.0, 1.0, valid)), pxCur);
+  }
+
+  let prevCol = textureLoad(frontTex, coord, 0);
+  let prevPx = textureLoad(frontDepthTex, coord, 0);
+  let a = clamp(fg.a, 0.0, 1.0);
+  let outRgb = max(fg.rgb + prevCol.rgb * (1.0 - a), vec3f(0.0));
+  let outA = max(prevCol.a, select(0.0, 1.0, a > 0.01));
+  let outPx = select(prevPx, pxCur, a > 0.45);
+  return BaseOut(vec4f(outRgb, outA), outPx);
 }
 `;

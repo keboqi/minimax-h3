@@ -28,7 +28,7 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
 from h3_app.soundstage import effect_enhancement, voice_looks
-from h3_app.soundstage.geometry import background
+from h3_app.soundstage.geometry import background, layers as depth_layers
 from h3_app.soundstage.hyperframes import (
     PLANNED_VIDEO_POLICIES,
     SHOT_MODE_LABELS,
@@ -193,9 +193,11 @@ def _refine_subject_meta(meta: dict | None, enhanced: dict | None) -> dict | Non
     if not regions:
         return meta
 
+    person_labels = set(enhanced.get("person_labels", ("person", "woman", "man")))
     person_regions = [
         region for region in regions
-        if region.get("label") in enhanced.get("person_labels", ("person", "woman", "man")) and region.get("depth_m") is not None
+        if (region.get("label") in person_labels or region.get("role") == "character")
+        and region.get("depth_m") is not None
     ]
     if person_regions:
         primary = min(person_regions, key=lambda r: float(r["depth_m"]))
@@ -205,6 +207,20 @@ def _refine_subject_meta(meta: dict | None, enhanced: dict | None) -> dict | Non
             center = _region_center(primary)
             if center is not None:
                 meta["subject_uv"] = [center[0], center[1]]
+    else:
+        obj_regions = [
+            region for region in regions
+            if region.get("role") == "object" and region.get("depth_m") is not None
+        ]
+        if obj_regions:
+            nearest_obj = min(obj_regions, key=lambda r: float(r["depth_m"]))
+            obj_z = float(nearest_obj["depth_m"])
+            cur_sz = float(meta.get("subject_z") or 0.0)
+            if 0.2 <= obj_z <= 50.0 and (cur_sz <= 0.0 or cur_sz > obj_z * 2.0):
+                meta["subject_z"] = round(obj_z, 3)
+                center = _region_center(nearest_obj)
+                if center is not None:
+                    meta["subject_uv"] = [center[0], center[1]]
 
     warm_candidates = [
         region for region in regions
@@ -460,8 +476,8 @@ def stills_payload(
                 focus_cues = _shot_focus_cues(shot, enhanced, timeline)
                 if focus_cues:
                     shot["focus_cues"] = focus_cues
+            normal_png = None
             if effect_normal.is_enabled(normal_model):
-                normal_png = None
                 if enhanced and enhanced["image"] == item["image"]:
                     normal_png = enhanced.get("normal_file")
                 else:
@@ -473,6 +489,53 @@ def stills_payload(
                 if normal_png:
                     shot["normal_file"] = normal_png
                     shot["normal_url"] = effect_normal.normal_url(name, normal_png)
+            if depth_png and raw_meta is not None:
+                bg_regions = enhanced.get("regions") if enhanced and enhanced["image"] == item["image"] else None
+                layer_info = depth_layers.inspect_layers(
+                    folder,
+                    item["image"],
+                    depth_png,
+                    regions=bg_regions,
+                    dir_names=depth_names,
+                )
+                shot["depth_layers_status"] = layer_info["status"]
+                if layer_info["reason"]:
+                    shot["depth_layers_outdated_reason"] = layer_info["reason"]
+                if layer_info["count"] >= 2 and layer_info.get("depth_file") and layer_info.get("layers"):
+                    shot["depth_layers"] = {
+                        "count": layer_info["count"],
+                        "depth_file": layer_info["depth_file"],
+                        "depth_url": depth_layers.layer_url(name, layer_info["depth_file"]),
+                        "hero_z": layer_info.get("hero_z"),
+                        "layers": [
+                            {
+                                "file": entry["file"],
+                                "url": depth_layers.layer_url(name, entry["file"]),
+                                "d_min": entry["d_min"],
+                                "d_max": entry["d_max"],
+                                "d_med": entry["d_med"],
+                            }
+                            for entry in layer_info["layers"]
+                        ],
+                    }
+                bg_info = background.inspect_plate(
+                    folder,
+                    item["image"],
+                    depth_png,
+                    normal_file=normal_png,
+                    regions=bg_regions,
+                    dir_names=depth_names,
+                )
+                shot["background_status"] = bg_info["status"]
+                if bg_info["reason"]:
+                    shot["background_outdated_reason"] = bg_info["reason"]
+                if bg_info["mask_source"]:
+                    shot["background_mask_source"] = bg_info["mask_source"]
+                if bg_info["disabled"]:
+                    shot["background_disabled"] = True
+                if bg_info["file"]:
+                    shot["background_file"] = bg_info["file"]
+                    shot["background_url"] = background.plate_url(name, bg_info["file"])
         shots.append(shot)
     # Merge any pure HyperFrame ("motion") shots from the plan that have no still image in record.
     extra_motion = [

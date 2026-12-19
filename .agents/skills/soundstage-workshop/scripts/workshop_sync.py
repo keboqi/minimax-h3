@@ -598,6 +598,27 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     )
     print(f"  Bound custom avatars: {_bound_avatar_ids(data)}")
     print(f"  Inventory: {len(items)} drawn stills | {sum(1 for it in items if it.get('applied'))} with WebGPU stacks")
+    from h3_app.soundstage.geometry import background as effect_background
+    bg_counts = {"ready": 0, "outdated": 0, "missing": 0, "disabled": 0}
+    bg_by_shot: dict[str, dict] = {}
+    for it in items:
+        if not it.get("depth_file"):
+            continue
+        binfo = effect_background.inspect_plate(
+            stills_folder,
+            it["image"],
+            it["depth_file"],
+            normal_file=it.get("normal_file"),
+            regions=it.get("regions"),
+        )
+        bg_by_shot[it["shot_id"]] = binfo
+        bg_counts[binfo["status"]] = bg_counts.get(binfo["status"], 0) + 1
+    if bg_by_shot:
+        print(
+            f"  3D backgrounds (Moebius): {bg_counts['ready']} ready, "
+            f"{bg_counts['outdated']} outdated, {bg_counts['missing']} missing"
+            + (f", {bg_counts['disabled']} standard-fill" if bg_counts["disabled"] else "")
+        )
     print("\nShots:")
     for i, row in enumerate(rows):
         sid = row.get("id") or f"shot_{i + 1}"
@@ -605,6 +626,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         mode = row.get("mode") or "image"
         it = inv_by_id.get(sid)
         reg_str = f"regs={len(it.get('regions') or [])} fx={len(it.get('applied') or [])}" if it else "no-still"
+        binfo = bg_by_shot.get(sid)
+        if binfo is not None:
+            btag = f"bg={binfo['status']}({binfo['reason']})" if binfo.get("reason") else f"bg={binfo['status']}"
+            reg_str = f"{reg_str} {btag}"
         vid = row.get("video") if isinstance(row.get("video"), dict) and row["video"].get("enabled") else None
         vid_str = ""
         if vid:

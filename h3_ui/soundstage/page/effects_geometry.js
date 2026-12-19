@@ -339,12 +339,12 @@ fn parallaxContainUv(
   let baseUv = mirrorClampUv(rawBase.xy);
   let strength = dp.depthStrength * dp.parallaxScale;
   if (dp.hasDepth <= 0.5 || strength <= 0.01 || insideOverscan <= 0.5) {
-    return ParallaxHit(baseUv, baseUv, rawBase.z, 0.0, 0.0);
+    return ParallaxHit(baseUv, baseUv, baseUv, rawBase.z, 0.0, 0.0);
   }
   let rig = cameraRig3D(dp, cam, camOrbit);
   let dollyDelta = (cam.z - 1.0) * strength;
   if (length(rig) <= 0.002 && abs(dollyDelta) <= 0.001) {
-    return ParallaxHit(baseUv, baseUv, rawBase.z, 0.0, 0.0);
+    return ParallaxHit(baseUv, baseUv, baseUv, rawBase.z, 0.0, 0.0);
   }
   let safeSize = max(vec2f(1.0), texSize);
   let fPx = max(16.0, dp.fPxNorm * max(safeSize.x, safeSize.y));
@@ -353,7 +353,7 @@ fn parallaxContainUv(
   let shiftLen = length(shiftUv);
   if (shiftLen <= 0.00015) {
     let clampedHom = mirrorClampUv(homUv);
-    return ParallaxHit(clampedHom, clampedHom, rawBase.z, 0.0, 0.0);
+    return ParallaxHit(clampedHom, clampedHom, clampedHom, rawBase.z, 0.0, 0.0);
   }
 
   let dPivot = depthPivot(dp);
@@ -390,7 +390,8 @@ fn parallaxContainUv(
           let awayUnit = awayPx / max(length(awayPx), 1e-4);
           let holeUv = mirrorClampUv(prevUv + awayUnit * (2.0 / aaSize));
           let bgNear = min(prevD, prevPrevD);
-          return ParallaxHit(holeUv, awayUnit, rawBase.z, 1.0, bgNear);
+          let bgPlateUv = mirrorClampUv(homUv + shiftUv * (bgNear - dPivot));
+          return ParallaxHit(holeUv, awayUnit, bgPlateUv, rawBase.z, 1.0, bgNear);
         }
         hit = true;
         hiT = prevT;
@@ -429,7 +430,7 @@ fn parallaxContainUv(
   }
 
   let pUv = mirrorClampUv(homUv + shiftUv * (finalT - dPivot));
-  return ParallaxHit(pUv, pUv, rawBase.z, 0.0, finalT);
+  return ParallaxHit(pUv, pUv, pUv, rawBase.z, 0.0, finalT);
 }
 
 // Directional background fan for tiny disocclusion slivers revealed behind moving foreground edges.
@@ -523,6 +524,7 @@ fn sampleScene(
   depthTex: texture_2d<f32>,
   warpDepthTex: texture_2d<f32>,
   normalAoTex: texture_2d<f32>,
+  plateTex: texture_2d<f32>,
   texSize: vec2f,
   uv: vec2f,
   res: vec2f,
@@ -565,8 +567,15 @@ fn sampleScene(
 
   let radial = (uv - vec2f(0.5)) * dist.z;
   var rgb: vec3f;
+  let depthDims = vec2i(textureDimensions(depthTex));
   if (revealedHole) {
-    rgb = sampleHoleColor(tex, warpDepthTex, tuv, mapped.bgUv, mapped.dBg);
+    let holeFallback = sampleHoleColor(tex, warpDepthTex, tuv, mapped.bgUv, mapped.dBg);
+    if (dp.hasDepth > 1.5 && textureDimensions(plateTex).x > 4u) {
+      let plate = textureSampleLevel(plateTex, texSampler, mapped.bgPlateUv, 0.0);
+      rgb = mix(holeFallback, plate.rgb, smoothstep(0.15, 0.70, plate.a));
+    } else {
+      rgb = holeFallback;
+    }
   } else {
     rgb = sampleRgbWithCa(tex, tuv, radial, dist.z);
     if (allowCrisp) {
@@ -574,7 +583,6 @@ fn sampleScene(
     }
   }
 
-  let depthDims = vec2i(textureDimensions(depthTex));
   var zCenter = dp.subjectZ;
   var skyCenter = 0.0;
   if (hasDepth && inside > 0.0) {
@@ -589,7 +597,7 @@ fn sampleScene(
     // Subtle view-dependent 3D surface normal shading & Fresnel grazing sheen when camera orbits/pans.
     // Strictly zero when the camera is stationary so static artwork stays bit-faithful.
     let eyePos = cameraEyePos3D(texSize, dp, cam, camOrbit);
-    if (length(eyePos) > 0.002 && skyCenter < 0.85 && textureDimensions(normalAoTex).x > 4u) {
+    if (!revealedHole && length(eyePos) > 0.002 && skyCenter < 0.85 && textureDimensions(normalAoTex).x > 4u) {
       let nAo = sampleNormalAo(normalAoTex, tuv);
       let pos3D = unprojectPos(tuv, zCenter, texSize, dp.fPxNorm);
       let v0 = normalize(-pos3D);

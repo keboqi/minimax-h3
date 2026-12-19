@@ -51,7 +51,7 @@ export {
 const UNIFORM_STRUCT_BYTES = 512;
 const UNIFORM_STRIDE = 512;
 const UNIFORM_SLOT_FLOATS = UNIFORM_STRIDE / 4;
-const MAX_UNIFORM_SLOTS = 48;
+const MAX_UNIFORM_SLOTS = 64;
 const MAX_BIND_GROUP_CACHE = 64;
 const MAX_MASK_CACHE = 32;
 const MAX_SCENE_SEG_CACHE = 16;
@@ -91,6 +91,8 @@ let compileLayers = null;
 let gpuHorizontalDepthPipeline = null;
 let gpuPipeline = null;
 let gpuBasePipeline = null;
+let gpuLayerWarpPipeline = null;
+let gpuLayerDofCompPipeline = null;
 let gpuLensPipeline = null;
 let gpuVolumePipeline = null;
 let gpuVolumeResolvePipeline = null;
@@ -529,6 +531,8 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuHorizontalDepthPipeline = null;
           gpuPipeline = null;
           gpuBasePipeline = null;
+          gpuLayerWarpPipeline = null;
+          gpuLayerDofCompPipeline = null;
           gpuLensPipeline = null;
           gpuVolumePipeline = null;
           gpuVolumeResolvePipeline = null;
@@ -573,11 +577,13 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           const prepModule = device.createShaderModule({ code: WGSL_PREP });
           const [
             maskPipeline,
-            basePipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline,
+            basePipeline, layerWarpPipeline, layerDofCompPipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline,
             horizontalDepthPipeline, refineDepthPipeline, bakeNormalAoPipeline, warpDepthDownPipeline, warpDepthBlurPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline,
           ] = await Promise.all([
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsMask", ["r8unorm"]),
             createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsLayerWarp", ["rgba16float", "rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsLayerDofComposite", ["rgba16float", "rgba16float"]),
             createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
             createFragmentPipeline(device, layout, module, "vs", "fsComposite", ["rgba16float"]),
             createFragmentPipeline(device, layout, module, "vs", "fsLens", ["rgba16float"]),
@@ -597,6 +603,8 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           if (gpuDevice !== device) return false;
           gpuMaskPipeline = maskPipeline;
           gpuBasePipeline = basePipeline;
+          gpuLayerWarpPipeline = layerWarpPipeline;
+          gpuLayerDofCompPipeline = layerDofCompPipeline;
           gpuLensPipeline = lensPipeline;
           gpuVolumePipeline = volumePipeline;
           gpuVolumeResolvePipeline = volumeResolvePipeline;
@@ -674,6 +682,25 @@ function syncDepthTexture(name, img, src) {
 
 function syncNormalTexture(name, img, src) {
   return syncImageSlot(name, name === "backNormal" ? "frontNormal" : "backNormal", img, src);
+}
+
+function syncPlateTexture(name, img, src) {
+  return syncImageSlot(name, name === "backPlate" ? "frontPlate" : "backPlate", img, src);
+}
+
+function syncDepthLayerPack(prefix, pack) {
+  if (!pack || !pack.depthImg || !pack.layers?.length) return null;
+  const otherPrefix = prefix === "back" ? "front" : "back";
+  const depthSlot = syncImageSlot(`${prefix}LDepth`, `${otherPrefix}LDepth`, pack.depthImg, pack.depthSrc);
+  if (!depthSlot) return null;
+  const layerSlots = [];
+  for (let i = 0; i < pack.layers.length; i++) {
+    const entry = pack.layers[i];
+    const slot = syncImageSlot(`${prefix}L${i}`, `${otherPrefix}L${i}`, entry.img, entry.src);
+    if (!slot) return null;
+    layerSlots.push({ slot, dMin: entry.dMin, dMax: entry.dMax, dMed: entry.dMed });
+  }
+  return { key: pack.key, depthSlot, layers: layerSlots };
 }
 
 function createPrepTexture(width, height, format = "rgba8unorm") {
@@ -1142,9 +1169,9 @@ function prepareContext(hostCanvas, w, h) {
   return { gpuCanvas, ctx };
 }
 
-function writeDepthUniforms(baseFloatIdx, meta, hasDepth) {
+function writeDepthUniforms(baseFloatIdx, meta, hasDepth, hasPlate = false) {
   const valid = Boolean(hasDepth && meta && (meta.inv_max ?? 0) > (meta.inv_min ?? 0));
-  uniformFloats[baseFloatIdx + 0] = valid ? 1 : 0;
+  uniformFloats[baseFloatIdx + 0] = valid ? (hasPlate ? 2 : 1) : 0;
   uniformFloats[baseFloatIdx + 1] = valid ? (meta.depth_strength ?? 1) : 0;
   uniformFloats[baseFloatIdx + 2] = meta?.inv_min ?? 0;
   uniformFloats[baseFloatIdx + 3] = meta?.inv_max ?? 1;
@@ -1183,7 +1210,7 @@ function writeShotUniformSlot(slotIdx, {
   cueTime = seconds, backCueTime = backSeconds, rackActive = 0, backRackActive = 0,
   lightningCueTime = -1, backLightningCueTime = -1,
   atmoId = 0, lightId = 0, backAtmoId = 0, backLightId = 0,
-  depthMeta = null, hasDepth = false, backDepthMeta = null, hasBackDepth = false,
+  depthMeta = null, hasDepth = false, hasPlate = false, backDepthMeta = null, hasBackDepth = false, hasBackPlate = false,
   intensity = 1, maskMode = 0, maskRefZ = 0, hasMask = false, hasSceneSeg = false,
   layerAnchor = null, pointer = null,
   lightColor = null, lightStyle = null, shotProgress = -1,
@@ -1231,8 +1258,8 @@ function writeShotUniformSlot(slotIdx, {
   uniformUints[b + 30] = backAtmoId;
   uniformUints[b + 31] = backLightId;
 
-  writeDepthUniforms(b + 32, depthMeta, hasDepth);
-  writeDepthUniforms(b + 52, backDepthMeta, hasBackDepth);
+  writeDepthUniforms(b + 32, depthMeta, hasDepth, hasPlate);
+  writeDepthUniforms(b + 52, backDepthMeta, hasBackDepth, hasBackPlate);
 
   uniformFloats[b + 72] = intensity;
   uniformFloats[b + 73] = maskMode;
@@ -1318,15 +1345,24 @@ function resolveShotDepthState(scene, fading) {
   const frontNormalImg = fading ? (scene?.normalImage ?? null) : null;
   const backNormalSrc = readyStill(backNormalImg);
   const frontNormalSrc = readyStill(frontNormalImg);
+  const backPlateImg = fading ? (scene?.backPlateImage ?? null) : (scene?.plateImage ?? null);
+  const frontPlateImg = fading ? (scene?.plateImage ?? null) : null;
+  const backPlateSrc = readyStill(backPlateImg);
+  const frontPlateSrc = readyStill(frontPlateImg);
+  const backLayerPack = fading ? (scene?.backDepthLayers ?? null) : (scene?.depthLayers ?? null);
+  const frontLayerPack = fading ? (scene?.depthLayers ?? null) : null;
   return {
     backDepthImg, frontDepthImg, backDepthSrc, frontDepthSrc,
     backDepthMeta, frontDepthMeta, hasBackDepth, hasFrontDepth,
     backNormalImg, frontNormalImg, backNormalSrc, frontNormalSrc,
+    backPlateImg, frontPlateImg, backPlateSrc, frontPlateSrc,
+    backLayerPack, frontLayerPack,
   };
 }
 
 function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
-  let back = null, front = null, backDepth = null, frontDepth = null, backNormal = null, frontNormal = null;
+  let back = null, front = null, backDepth = null, frontDepth = null, backNormal = null, frontNormal = null, backPlate = null, frontPlate = null;
+  let backLayersPack = null, frontLayersPack = null;
   try {
     back = syncStillTexture("back", scene.stillBack, backSrc);
     if (!back) return null;
@@ -1335,6 +1371,11 @@ function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
     }
     if (depthState.backNormalSrc) {
       backNormal = syncNormalTexture("backNormal", depthState.backNormalImg, depthState.backNormalSrc);
+    }
+    if (depthState.backLayerPack && depthState.hasBackDepth) {
+      backLayersPack = syncDepthLayerPack("back", depthState.backLayerPack);
+    } else if (depthState.backPlateSrc) {
+      backPlate = syncPlateTexture("backPlate", depthState.backPlateImg, depthState.backPlateSrc);
     }
     if (fading) {
       front = frontSrc === backSrc ? back : syncStillTexture("front", scene.stillFront, frontSrc);
@@ -1349,11 +1390,20 @@ function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
           ? backNormal
           : syncNormalTexture("frontNormal", depthState.frontNormalImg, depthState.frontNormalSrc);
       }
+      if (depthState.frontLayerPack && depthState.hasFrontDepth) {
+        frontLayersPack = depthState.frontLayerPack.key === depthState.backLayerPack?.key && backLayersPack
+          ? backLayersPack
+          : syncDepthLayerPack("front", depthState.frontLayerPack);
+      } else if (depthState.frontPlateSrc) {
+        frontPlate = depthState.frontPlateSrc === depthState.backPlateSrc && backPlate
+          ? backPlate
+          : syncPlateTexture("frontPlate", depthState.frontPlateImg, depthState.frontPlateSrc);
+      }
     }
   } catch {
     return null;
   }
-  return { back, front, backDepth, frontDepth, backNormal, frontNormal };
+  return { back, front, backDepth, frontDepth, backNormal, frontNormal, backPlate, frontPlate, backLayersPack, frontLayersPack };
 }
 
 function syncShotPrepPair(
@@ -1638,9 +1688,10 @@ function temporalKey(layers, hasDepth) {
 // and Px. Multi-layer shots ping-pong across B and C so A stays intact across
 // frames regardless of layer count. Texture slots can be re-uploaded in place,
 // so view identity alone is unsafe.
-function baseMatches(state, still, depth, prep, pxView, slot, allowMotion = false) {
+function baseMatches(state, still, depth, prep, pxView, slot, plate = null, layersKey = "", allowMotion = false) {
   if (!state || state.still !== still.src || state.depth !== depth?.src ||
-      state.prep !== prep || state.pxView !== pxView) return false;
+      state.prep !== prep || state.pxView !== pxView || state.plate !== (plate?.src || "") ||
+      (state.layersKey || "") !== layersKey) return false;
   const start = slot * UNIFORM_SLOT_FLOATS;
   for (let i = 0; i < state.words.length; i++) {
     if (state.words[i] === uniformUints[start + i]) continue;
@@ -1710,11 +1761,14 @@ function resolveVisualLayers(hostDoc, shotLayers, shotRegions, hasDepthSlot, sho
 // A and Px form one cache entry. A contains linear HDR color after lens
 // resolve. Px stores the matching source coordinates and metric depth.
 function scheduleFocusedBase(passOps, {
-  prefix, w, h, baseSlot, diagnostic, cam, pointer, shotSeed, rackActive,
-  stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView,
+  prefix, w, h, baseSlot, allocSlot, diagnostic, cam, pointer, shotSeed, rackActive,
+  stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView, plateSlot, layerPackSlot,
   hostCanvas, historyKey, prev, dt,
 }) {
   const hasDepthSlot = Boolean(depthSlot);
+  const useLayered = Boolean(!diagnostic && hasDepthSlot && layerPackSlot && gpuLayerWarpPipeline && gpuLayerDofCompPipeline && layerPackSlot.layers?.length >= 2);
+  const hasPlateSlot = Boolean(!useLayered && hasDepthSlot && plateSlot);
+  const layersKey = useLayered ? layerPackSlot.key : "";
   const lensPass = !diagnostic && hasDepthSlot && depthMeta.inv_max > (depthMeta.inv_min ?? 0) &&
     (rackActive || depthMeta.focus_z > 0 || cam?.blur > 0.001);
   writeShotUniformSlot(baseSlot, {
@@ -1731,6 +1785,7 @@ function scheduleFocusedBase(passOps, {
     rackActive,
     depthMeta,
     hasDepth: hasDepthSlot,
+    hasPlate: hasPlateSlot,
     pointer,
   });
 
@@ -1743,9 +1798,9 @@ function scheduleFocusedBase(passOps, {
   let pxIndex = rtA.baseState?.pxIndex ?? 0;
   let pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
   let rtB = null;
-  const reuse = baseMatches(rtA.baseState, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot);
+  const reuse = baseMatches(rtA.baseState, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot, useLayered ? null : plateSlot, layersKey);
   const continuous = historyKey !== null && prev?.host === hostCanvas && prev.key === historyKey &&
-    dt >= 0 && dt <= 0.10 && baseMatches(prev, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot, dt > 0);
+    dt >= 0 && dt <= 0.10 && baseMatches(prev, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot, useLayered ? null : plateSlot, layersKey, dt > 0);
   const reproject = continuous && !reuse && dt > 0;
   if (reproject) {
     // Preserve the previous frame's source UV and depth while fsBase writes the next map.
@@ -1753,27 +1808,88 @@ function scheduleFocusedBase(passOps, {
     pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
   }
   if (!reuse) {
-    const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
-    // Borrow B until the lens resolves into A. A stays immutable across all layer passes so
-    // static-camera multi-layer shots reuse the focused base image without re-running fsBase/fsLens.
-    if (lensPass) rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
-    const baseOp = {
-      pipeline: gpuBasePipeline,
-      rtView: (rtB || rtA).view,
-      pxView: pxRt.view,
-      slot: baseSlot,
-      bindGroup: baseBind,
-      target: rtA,
-      state: { pxIndex, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view },
+    const nextState = {
+      pxIndex, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view,
+      plate: useLayered ? "" : (plateSlot?.src || ""), layersKey,
     };
-    passOps.push(baseOp);
-    if (lensPass) {
-      // Pure Depth + Normal optical DoF: bind HDR base + signedCoC (rtB), parallax metric depth (pxRt), and MoGe-3 normals (normalAoView).
-      passOps.push({ pipeline: gpuLensPipeline, rtView: rtA.view, slot: baseSlot,
-        bindGroup: getCachedBindGroup(rtB.view, null, pxRt.view, null, null, null, null, normalAoView, null) });
+    if (useLayered) {
+      // Clean deterministic 2–3 layer path: smooth cliff-free warp + per-pixel premultiplied-alpha DoF + Over composite.
+      const count = layerPackSlot.layers.length;
+      rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
+      const rtLay = syncRenderTarget(`${prefix}Lay`, w, h, "rgba16float");
+      const pxLay = syncRenderTarget(`${prefix}PxLay`, w, h, "rgba16float");
+      const pxScratch = syncRenderTarget(`${prefix}PxTmp`, w, h, "rgba16float");
+      // Choose starting accumulator so the final layer ALWAYS lands in (rtA, pxRt) with zero copy pass.
+      let accRt = (count % 2 === 1) ? rtA : rtB;
+      let accPx = (count % 2 === 1) ? pxRt : pxScratch;
+      let altRt = (accRt === rtA) ? rtB : rtA;
+      let altPx = (accPx === pxRt) ? pxScratch : pxRt;
+      const baseWords = uniformUints.slice(baseOffset, baseOffset + UNIFORM_SLOT_FLOATS);
+
+      for (let li = 0; li < count; li++) {
+        const entry = layerPackSlot.layers[li];
+        const lSlot = allocSlot();
+        if (lSlot < 0) break;
+        const lOff = lSlot * UNIFORM_SLOT_FLOATS;
+        uniformUints.set(baseWords, lOff);
+        // u.airLights[0] starts at float offset 108: (layerIdx, dMin, dMax, flags)
+        const flags = (lensPass ? 1 : 0) | (li === 0 ? 2 : 0);
+        uniformFloats[lOff + 108] = li;
+        uniformFloats[lOff + 109] = entry.dMin;
+        uniformFloats[lOff + 110] = entry.dMax;
+        uniformFloats[lOff + 111] = flags;
+
+        const warpBind = getCachedBindGroup(
+          entry.slot.view, null, layerPackSlot.depthSlot.view, null, null, null, null, normalAoView, null
+        );
+        passOps.push({
+          pipeline: gpuLayerWarpPipeline,
+          rtView: rtLay.view,
+          pxView: pxLay.view,
+          slot: lSlot,
+          bindGroup: warpBind,
+        });
+        const compBind = getCachedBindGroup(
+          rtLay.view, li === 0 ? null : altRt.view, pxLay.view, li === 0 ? null : altPx.view, null, null, null, normalAoView, null
+        );
+        const compOp = {
+          pipeline: gpuLayerDofCompPipeline,
+          rtView: accRt.view,
+          pxView: accPx.view,
+          slot: lSlot,
+          bindGroup: compBind,
+        };
+        if (li === count - 1) {
+          compOp.target = rtA;
+          compOp.state = nextState;
+          compOp.stateSlot = baseSlot;
+        }
+        passOps.push(compOp);
+        const tmpRt = accRt; accRt = altRt; altRt = tmpRt;
+        const tmpPx = accPx; accPx = altPx; altPx = tmpPx;
+      }
+    } else {
+      // Unlayered fallback (or diagnostic inspect view): keep existing fsBase + fsLens path (Moebius optional/off by default).
+      const plateView = hasPlateSlot ? plateSlot.view : null;
+      const baseBind = getCachedBindGroup(stillSlot.view, plateView, depthView, null, null, bgView, null, normalAoView, null);
+      if (lensPass) rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
+      const baseOp = {
+        pipeline: gpuBasePipeline,
+        rtView: (rtB || rtA).view,
+        pxView: pxRt.view,
+        slot: baseSlot,
+        bindGroup: baseBind,
+        target: rtA,
+        state: nextState,
+      };
+      passOps.push(baseOp);
+      if (lensPass) {
+        passOps.push({ pipeline: gpuLensPipeline, rtView: rtA.view, slot: baseSlot,
+          bindGroup: getCachedBindGroup(rtB.view, plateView, pxRt.view, null, null, null, null, normalAoView, null) });
+      }
     }
   }
-  return {rtA, scratch: rtB, pxRt, continuous, reproject};
+  return {rtA, scratch: rtB, pxRt, continuous, reproject, layersKey};
 }
 
 export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = null) {
@@ -1799,7 +1915,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const backCam = fading ? (scene.backCam || IDENTITY_CAM) : (scene?.cam || IDENTITY_CAM);
   const synced = syncShotTextures(scene, fading, backSrc, frontSrc, depthState);
   if (!synced) return false;
-  const { back: stillBack, front: stillFront, backDepth, frontDepth, backNormal, frontNormal } = synced;
+  const { back: stillBack, front: stillFront, backDepth, frontDepth, backNormal, frontNormal, backPlate, frontPlate, backLayersPack, frontLayersPack } = synced;
 
   let activeLayerCount = 0;
   if (layers) {
@@ -1827,12 +1943,13 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const passOps = layerPassOps;
 
   try {
-    function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1, normalSlot = null) {
+    function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1, normalSlot = null, plateSlot = null, layerPackSlot = null) {
       if (diagnostic) shotLayers = [];
       let rackActive = false;
       let hasSceneSegEffect = false;
       const hasShotRegions = Boolean(shotRegions?.length);
       const hasDepthSlot = Boolean(depthSlot);
+      const hasPlateSlot = Boolean(hasDepthSlot && plateSlot);
       if (shotLayers) {
         const focusOff = Boolean(scene?.focusOff);
         for (let i = 0; i < shotLayers.length; i++) {
@@ -1860,9 +1977,13 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       const historyKey = !fading && !ptrLightActive ? temporalKey(resolvedLayers, hasDepthSlot) : null;
       const prev = temporalHistory;
       const dt = prev ? shotT - prev.time : -1;
-      const {rtA, scratch, pxRt, continuous, reproject} = scheduleFocusedBase(passOps, {
-        prefix, w, h, baseSlot, diagnostic, cam, pointer, shotSeed, rackActive,
-        stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView,
+      const allocSlot = () => {
+        const s = nextSlot++;
+        return s < MAX_UNIFORM_SLOTS ? s : -1;
+      };
+      const {rtA, scratch, pxRt, continuous, reproject, layersKey} = scheduleFocusedBase(passOps, {
+        prefix, w, h, baseSlot, allocSlot, diagnostic, cam, pointer, shotSeed, rackActive,
+        stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView, plateSlot, layerPackSlot,
         hostCanvas, historyKey, prev, dt,
       });
       let currentRt = rtA;
@@ -1877,7 +1998,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
 
       if (reuseTemporal) {
         nextHistory = prev;
-        return { view: temporalTarget.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers) };
+        return { view: temporalTarget.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers), hasPlate: hasPlateSlot, count: 0 };
       }
 
       airLightsScratch.length = 0;
@@ -1924,6 +2045,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           lightId: item.lightId,
           depthMeta,
           hasDepth: hasDepthSlot,
+          hasPlate: hasPlateSlot,
           intensity: item.intensity,
           maskMode: item.maskMode,
           maskRefZ: item.maskRefZ,
@@ -1974,10 +2096,10 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         const words = uniformUints.slice(start, start + UNIFORM_STRUCT_BYTES / 4);
         nextHistory = { host: hostCanvas, key: historyKey, time: shotT, progress: shotProgress, phase, index: temporalIndex,
           view: temporalTarget.view, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view,
-          words, floats: new Float32Array(words.buffer) };
+          plate: layersKey ? "" : (plateSlot?.src || ""), layersKey, words, floats: new Float32Array(words.buffer) };
         currentRt = temporalTarget;
       }
-      return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers), sceneSeg };
+      return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers), sceneSeg, hasPlate: hasPlateSlot, count: 0 };
     }
 
     const backLayers = fading ? (scene.backLayers ?? []) : (layers ?? []);
@@ -1989,13 +2111,13 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     const backRegions = fading ? (scene?.backRegionAssets ?? null) : (scene?.regionAssets ?? null);
     const backProgress = fading ? (scene.backProgress ?? -1) : (scene?.progress ?? -1);
 
-    const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions, backProgress, backNormal);
+    const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions, backProgress, backNormal, backPlate, backLayersPack);
     if (!finalBack) return false;
 
     let finalFront = null;
     if (fading) {
       finalFront = scheduleShot("front", stillFront, frontDepth, frontPrep, scene?.depthMeta, scene?.cam, Math.max(0, seconds),
-        Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null, scene?.progress ?? -1, frontNormal);
+        Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null, scene?.progress ?? -1, frontNormal, frontPlate, frontLayersPack);
       if (!finalFront) return false;
     }
 
@@ -2034,8 +2156,10 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         frontH: stillFront?.height ?? stillBack.height,
         depthMeta: activePresentMeta,
         hasDepth: fading ? Boolean(frontDepth) : Boolean(backDepth),
+        hasPlate: fading ? Boolean(frontDepth && frontPlate) : Boolean(backDepth && backPlate),
         backDepthMeta: backMeta,
         hasBackDepth: Boolean(backDepth),
+        hasBackPlate: Boolean(backDepth && backPlate),
         hasSceneSeg: Boolean(presentSceneSeg),
         pointer,
         lightStyle: presentLightStyle,
@@ -2115,7 +2239,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     // other layers or the second side of a dissolve.
     for (const op of passOps) {
       if (!op.target) continue;
-      const start = op.slot * UNIFORM_SLOT_FLOATS;
+      const start = (op.stateSlot ?? op.slot) * UNIFORM_SLOT_FLOATS;
       const words = op.target.baseState?.words || new Uint32Array(UNIFORM_STRUCT_BYTES / 4);
       words.set(uniformUints.subarray(start, start + words.length));
       op.state.words = words;

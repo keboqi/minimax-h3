@@ -3,7 +3,7 @@
 // atmosphere/lighting layers, and fragment entry points stay maintainable.
 
 import {WGSL_GEOMETRY, WGSL_SAMPLE_SCENE} from "./effects_geometry.js";
-import {WGSL_OPTICS, WGSL_BASE_PASS, WGSL_LENS_PASS} from "./effects_lens.js";
+import {WGSL_OPTICS, WGSL_BASE_PASS, WGSL_LENS_PASS, WGSL_LAYERED_PASS} from "./effects_lens.js";
 
 // Shared color/tonemap/hash/depth-decode primitives interpolated into both WGSL and WGSL_PREP
 // so runtime shading and prep/post-processing stay single-sourced and numerically identical.
@@ -157,6 +157,7 @@ struct ParallaxSample {
 struct ParallaxHit {
   tuv: vec2f,
   bgUv: vec2f,
+  bgPlateUv: vec2f,
   inside: f32,
   disocc: f32,
   dBg: f32,
@@ -2969,7 +2970,7 @@ fn fsMain(in: VSOut) -> vec4f {
   var frontOut: vec4f;
   if (isDissolveTex) {
     let frontRes = sampleScene(
-      frontTex, frontDepthTex, frontBgTex, frontNormalAoTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
+      frontTex, frontDepthTex, frontBgTex, frontNormalAoTex, frontTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
       t, cueT, lightCueT, atmo, light, shotSeed, frontDp, true, frontHasSceneSeg, frontOrbit, true
     );
     frontLayer = renderLayer(
@@ -2987,7 +2988,7 @@ fn fsMain(in: VSOut) -> vec4f {
     var basePx = emptyParallax(frontDp);
     if (hasBaseTex) {
       let baseRes = sampleScene(
-        backTex, backDepthTex, backBgTex, backNormalAoTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
+        backTex, backDepthTex, backBgTex, backNormalAoTex, backTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
         t, cueT, lightCueT, atmo, light, shotSeed, frontDp, true, frontHasSceneSeg, frontOrbit, true
       );
       baseColor = baseRes.color;
@@ -3015,7 +3016,7 @@ fn fsMain(in: VSOut) -> vec4f {
     var backPx = emptyParallax(backDp);
     if (isDissolveTex) {
       let backRes = sampleScene(
-        backTex, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, uv, res, u.backCam, backCamAngle, backCamBlur, backRackActive,
+        backTex, backDepthTex, backBgTex, backNormalAoTex, backTex, u.texSizes.xy, uv, res, u.backCam, backCamAngle, backCamBlur, backRackActive,
         backT, backCueT, backLightCueT, backAtmo, backLight, backShotSeed, backDp, true, false, backOrbit, true
       );
       backColor = backRes.color;
@@ -3047,7 +3048,7 @@ fn fs(in: VSOut) -> @location(0) vec4f {
   }
   return out;
 }
-${WGSL_BASE_PASS}${WGSL_LENS_PASS}
+${WGSL_BASE_PASS}${WGSL_LENS_PASS}${WGSL_LAYERED_PASS}
 fn layerWeight(tuv: vec2f, inside: f32, hasDepth: bool, zScene: f32, layerCoc: f32, revealed: bool) -> f32 {
   let res = u.timeParams.xy;
   let atmo = u.effectIds.x;
@@ -3779,9 +3780,8 @@ fn fsWarpDepthBlur(in: VSOut) -> @location(0) vec4f {
     let smoothD = c * 0.52 + (l1 + r1 + u1 + d1) * 0.12;
     return vec4f(smoothD, centerTap.g, 0.0, 1.0);
   }
-  // True occlusion cliff: snap soft ramps to foreground (hi) or background (lo) without inflating silhouettes.
-  let mid = lo + span * 0.32;
-  let onForeground = (c > mid) || (nearHi > lo + span * 0.58);
+  // True occlusion cliff: symmetric snap without outward foreground dilation.
+  let onForeground = c > (lo + span * 0.48);
   let snapped = select(lo, hi, onForeground);
   return vec4f(snapped, centerTap.g, clamp(span * 2.0, 0.0, 1.0), 1.0);
 }

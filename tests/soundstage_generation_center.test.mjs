@@ -226,6 +226,7 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
       drawImages: (o) => called.push(`draw:${o}`),
       generateDepth: () => called.push("depth"),
       generateNormal: () => called.push("normal"),
+      generateLayers: () => called.push("layers"),
       generateBackgrounds: () => called.push("backgrounds"),
       generateVideos: (w) => called.push(`videos:${w}`),
       saveVideoToMedia: () => called.push("save"),
@@ -272,7 +273,7 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
       {mode: "image"},
     ]};
     const backgroundButton = () => walk(els["gen-center-body"]).find(n =>
-      n.tag === "button" && n.children.join("") === "Generate AI backgrounds (1)");
+      n.tag === "button" && n.children.join("") === "Optional Moebius");
     center.render();
     assert.equal(backgroundButton().disabled, false);
     backgroundButton().onclick();
@@ -280,6 +281,22 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
     center.render();
     assert.equal(backgroundButton().disabled, true);
     state.boot.gpu = true;
+
+    // Outdated Moebius plates remain accessible as optional action, and Stage 4C exposes 2.5D Depth Layers controls.
+    state.project.video.stills = {shots: [
+      {depth_file: "one", background_file: "one.png", background_status: "outdated", background_outdated_reason: "segments_changed", depth_layers_status: "outdated"},
+      {depth_file: "two", background_file: "two.png", background_status: "ready", depth_layers_status: "ready"},
+    ]};
+    center.render();
+    const refreshBtn = walk(els["gen-center-body"]).find(n =>
+      n.tag === "button" && n.children.join("") === "Optional Moebius (1 outdated)");
+    assert.ok(refreshBtn);
+    assert.equal(refreshBtn.disabled, false);
+    const layerRefreshBtn = walk(els["gen-center-body"]).find(n =>
+      n.tag === "button" && n.children.join("") === "Refresh outdated (1)");
+    assert.ok(layerRefreshBtn);
+    assert.equal(layerRefreshBtn.disabled, false);
+    layerRefreshBtn.onclick();
 
     // Clicking generator setting chips closes dialog and jumps to the exact setting location.
     const ttsChip = buttons.find((b) => b["data-gen-setting"] === "tts");
@@ -292,7 +309,7 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
     depthChip.onclick();
     imageChip.onclick();
     assert.deepEqual(called, [
-      "make:prepare", "speak:generate", "plan", "backgrounds",
+      "make:prepare", "speak:generate", "plan", "backgrounds", "layers",
       "settings:tts", "settings:cast:voice", "settings:vfx:video-depth-model", "drawing",
     ]);
   } finally {

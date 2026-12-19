@@ -1790,6 +1790,7 @@ def selftest() -> None:
         *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(),
         SOUNDSTAGE_DEPTH_FOCAL_KEY,
         *(k for k in SOUNDSTAGE_NORMAL_MODEL_KEYS.values() if k not in SOUNDSTAGE_DEPTH_MODEL_KEYS.values()),
+        *SOUNDSTAGE_MOEBIUS_MODEL_KEYS,
         "remake_swap_lora",
         "remake_edit_lora",
         "video_vae_trt_encoder",
@@ -2067,6 +2068,9 @@ def selftest() -> None:
     assert SOUNDSTAGE_NORMAL_MODEL_OFF in SOUNDSTAGE_NORMAL_MODEL_LABELS
     for key in SOUNDSTAGE_NORMAL_MODEL_KEYS.values():
         assert MODEL_SPECS[key].folder == "moge_3"
+        assert key in LAZY_OPTIONAL_MODEL_KEYS
+    for key in SOUNDSTAGE_MOEBIUS_MODEL_KEYS:
+        assert MODEL_SPECS[key].folder == "moebius"
         assert key in LAZY_OPTIONAL_MODEL_KEYS
     print("h3_models selftest OK")
 

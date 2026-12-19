@@ -607,6 +607,8 @@ const dissolveCanvases = new WeakMap();
 const maskImages = new Map();
 const depthImages = new Map();
 const normalImages = new Map();
+const backgroundImages = new Map();
+const layerImages = new Map();
 const stackBuffers = new WeakMap();
 
 const layerMaskUrls = (layer) => layer.mask_urls?.length ? layer.mask_urls : (layer.mask_url ? [layer.mask_url] : []);
@@ -617,6 +619,33 @@ const readyPoolImage = (pool, url) => {
 };
 const readyDepthImage = (url) => readyPoolImage(depthImages, url);
 const readyNormalImage = (url) => readyPoolImage(normalImages, url);
+const readyBackgroundImage = (url) => readyPoolImage(backgroundImages, url);
+const readyLayerImage = (url) => readyPoolImage(layerImages, url);
+
+function resolveReadyDepthLayers(dl) {
+  if (!dl || !dl.depth_url || !Array.isArray(dl.layers) || dl.layers.length < 2) return null;
+  const depthImg = readyLayerImage(dl.depth_url);
+  if (!depthImg) return null;
+  const layers = [];
+  for (let i = 0; i < Math.min(3, dl.layers.length); i++) {
+    const entry = dl.layers[i];
+    const img = readyLayerImage(entry?.url);
+    if (!img) return null;
+    layers.push({
+      img,
+      src: img.currentSrc || img.src,
+      dMin: Number(entry?.d_min ?? 0),
+      dMax: Number(entry?.d_max ?? 1),
+      dMed: Number(entry?.d_med ?? 0.5),
+    });
+  }
+  return {
+    depthImg,
+    depthSrc: depthImg.currentSrc || depthImg.src,
+    layers,
+    key: `${depthImg.currentSrc || depthImg.src}|${layers.map((l) => l.src).join("|")}`,
+  };
+}
 
 const MAX_CACHED_IMAGES = 48;
 const layerAssetMemo = new WeakMap();
@@ -699,6 +728,19 @@ export function preloadEffectDepths(shots) {
 
 export function preloadEffectNormals(shots) {
   return preloadImagePool(normalImages, (shots || []).map((shot) => shot?.normal_url), { swallowErrors: true });
+}
+
+export function preloadEffectBackgrounds(shots) {
+  return preloadImagePool(backgroundImages, (shots || []).map((shot) => shot?.background_url), { swallowErrors: true });
+}
+
+export function preloadEffectLayers(shots) {
+  const urls = (shots || []).flatMap((shot) => {
+    const dl = shot?.depth_layers;
+    if (!dl || !Array.isArray(dl.layers)) return [];
+    return [dl.depth_url, ...dl.layers.map((l) => l?.url)].filter(Boolean);
+  });
+  return preloadImagePool(layerImages, urls, { swallowErrors: true });
 }
 
 export function preloadEffectMasks(shots) {
@@ -911,6 +953,15 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const backDepthImage = fading ? readyDepthImage(scene?.backDepthUrl) : null;
   const normalImage = readyNormalImage(scene?.normalUrl);
   const backNormalImage = fading ? readyNormalImage(scene?.backNormalUrl) : null;
+  const depthLayers = resolveReadyDepthLayers(scene?.depthLayers);
+  const backDepthLayers = fading ? resolveReadyDepthLayers(scene?.backDepthLayers) : null;
+  // Keep Moebius plates optional/off by default; never bind when clean depth layers are active.
+  const plateImage = (!depthLayers && scene?.backgroundEnabled === true)
+    ? (readyBackgroundImage(scene?.backgroundUrl) || scene?.plateImage || null)
+    : null;
+  const backPlateImage = (fading && !backDepthLayers && scene?.backBackgroundEnabled === true)
+    ? (readyBackgroundImage(scene?.backBackgroundUrl) || scene?.backPlateImage || null)
+    : null;
 
   const ptrActive = pointerEngaged(scene?.pointer);
   const transition = scene?.transition || "dissolve";
@@ -954,6 +1005,10 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       backDepthImage,
       normalImage,
       backNormalImage,
+      depthLayers,
+      backDepthLayers,
+      plateImage,
+      backPlateImage,
       regionAssets: attachRegionAssets(scene?.regions),
       backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
       layers: attachLayerAssets(scene?.layers ?? fullFrame(effects)),
@@ -991,6 +1046,10 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backDepthImage,
     normalImage,
     backNormalImage,
+    depthLayers,
+    backDepthLayers,
+    plateImage,
+    backPlateImage,
     regionAssets: attachRegionAssets(scene?.regions),
     backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
     rackActive: Boolean(!scene.focusOff && (effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus"))),
@@ -1086,5 +1145,7 @@ export function preloadShotAssets(shots) {
   if (regions.length) tasks.push(preloadRegionMasks(regions));
   if (list.some(s => s.depth_url)) tasks.push(preloadEffectDepths(list));
   if (list.some(s => s.normal_url)) tasks.push(preloadEffectNormals(list));
+  if (list.some(s => s.depth_layers?.depth_url)) tasks.push(preloadEffectLayers(list));
+  if (list.some(s => !s.depth_layers && s.background_enabled === true && s.background_url)) tasks.push(preloadEffectBackgrounds(list));
   return tasks.length ? Promise.all(tasks) : Promise.resolve();
 }

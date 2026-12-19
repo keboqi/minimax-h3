@@ -19,7 +19,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from h3_app.soundstage.visuals import FPS
-from h3_app.soundstage.geometry.background import plate_name
+from h3_app.soundstage.geometry.background import is_valid_plate_file
+from h3_app.soundstage.geometry.layers import is_valid_layer_file
 from h3_app.soundstage.hyperframes import resolve_hyperframe_html, video_slot_is_ready
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
@@ -94,13 +95,23 @@ class EffectScene:
                 key: value
                 for key, value in shot.items()
                 if key not in ("url", "depth_url", "normal_url", "background_url", "background_disabled",
-                               "regions", "hyperframe_url", "video_url")
+                               "depth_layers", "regions", "hyperframe_url", "video_url")
             }
             for shot in self.shots
         ]
         # Depth shots composite the whole scene map, including occluders.
         # Keep the mask identity independent of the project's serving URL.
         for shot, signature in zip(self.shots, shots):
+            if dl := shot.get("depth_layers"):
+                if isinstance(dl, dict) and dl.get("depth_file") and isinstance(dl.get("layers"), list):
+                    signature["depth_layers_sig"] = (
+                        dl.get("depth_file"),
+                        tuple(
+                            (e.get("file"), e.get("d_min"), e.get("d_max"))
+                            for e in dl["layers"]
+                            if isinstance(e, dict)
+                        ),
+                    )
             if shot.get("depth_file"):
                 masks = [
                     (mask, region.get("role") or region.get("label"), region.get("is_person"),
@@ -629,11 +640,40 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
             depths_by_url[depth_url] = image_parent / DEPTH_FOLDER / depth_file
             entry["depth_url"] = depth_url
             if plate := shot.get("background_file"):
-                if plate == plate_name(depth_file) and Path(plate).name == plate:
+                if image is not None and is_valid_plate_file(Path(image).name, plate) and Path(plate).name == plate:
                     path = image_parent / DEPTH_FOLDER / plate
                     if path.is_file():
                         entry["background_url"] = f"/depth/{plate}"
                         depths_by_url[entry["background_url"]] = path
+            if isinstance(dl := shot.get("depth_layers"), dict) and image is not None:
+                img_name = Path(image).name
+                pack_d = str(dl.get("depth_file") or "")
+                raw_layers = dl.get("layers") if isinstance(dl.get("layers"), list) else []
+                pack_path = image_parent / DEPTH_FOLDER / pack_d if pack_d else None
+                ok = (
+                    pack_path is not None
+                    and is_valid_layer_file(img_name, pack_d)
+                    and Path(pack_d).name == pack_d
+                    and pack_path.is_file()
+                    and len(raw_layers) >= 2
+                )
+                mapped_layers = []
+                if ok:
+                    for layer_entry in raw_layers:
+                        lf = str((layer_entry or {}).get("file") or "")
+                        lp = image_parent / DEPTH_FOLDER / lf if lf else None
+                        if not lp or not is_valid_layer_file(img_name, lf) or Path(lf).name != lf or not lp.is_file():
+                            ok = False
+                            break
+                        l_url = f"/depth/{lf}"
+                        depths_by_url[l_url] = lp
+                        mapped_layers.append({**layer_entry, "url": l_url})
+                if ok:
+                    pd_url = f"/depth/{pack_d}"
+                    depths_by_url[pd_url] = pack_path
+                    entry["depth_layers"] = {**dl, "depth_url": pd_url, "layers": mapped_layers}
+                else:
+                    entry.pop("depth_layers", None)
         else:
             entry.pop("depth_url", None)
         if image_parent is not None and (normal_file := shot.get("normal_file")):
@@ -832,7 +872,7 @@ class _ExportHTTPServer:
                 elif mask := a["masks_by_url"].get(path):
                     self._send_file(mask, "image/png")
                 elif depth := a["depths_by_url"].get(path):
-                    self._send_file(depth, "image/png")
+                    self._send_file(depth, _ASSET_MIME.get(depth.suffix.lower(), "image/png"))
                 elif normal := a["normals_by_url"].get(path):
                     self._send_file(normal, "image/png")
                 elif path == "/avatar.js":

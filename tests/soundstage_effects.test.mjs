@@ -615,20 +615,25 @@ test("single-shot effects edit supports AI enhance direction, auto-segment contr
   pass.open(shot);
 
   const backgroundButton = label => walk(dialog).find(n => n.tag === "button" && text(n) === label);
-  await backgroundButton("Reconstruct AI background").onclick();
+  await backgroundButton("Generate 3D background").onclick();
   assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
     shot_id: "shot_1", image: "shot_1.jpg", enabled: true,
   }]);
-  state.project.video.stills.shots[0].background_url = "/depth/shot_1.lama1.png";
+  state.project.video.stills.shots[0].background_url = "/depth/shot_1.0123456789abcdef.moebius1.png";
+  state.project.video.stills.shots[0].background_status = "outdated";
+  state.project.video.stills.shots[0].background_outdated_reason = "segments_changed";
   pass.render(true);
+  await backgroundButton("Regenerate 3D background").onclick();
+  assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
+    shot_id: "shot_1", image: "shot_1.jpg", enabled: true, force: true,
+  }]);
   await backgroundButton("Use standard fill").onclick();
   assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
     shot_id: "shot_1", image: "shot_1.jpg", enabled: false,
   }]);
   const diagnostics = () => walk(dialog).find(n => n["aria-label"] === "3D Look diagnostics");
-  assert.deepEqual(diagnostics().children.map(text), ["Final image", "SAM foreground", "Clean background", "Reveal overlay"]);
-  diagnostics().onchange({target: {value: "3"}});
-  assert.ok(text(dialog).includes("Cyan shows AI fill"));
+  assert.deepEqual(diagnostics().children.map(text), ["Final image", "Warp depth", "Focus map", "3D normals", "Clean plate"]);
+  diagnostics().onchange({target: {value: "4"}});
   assert.ok(backgroundButton("3D Look: On"));
   assert.ok(backgroundButton("Focus: Off").disabled);
   diagnostics().onchange({target: {value: "0"}});
@@ -1160,6 +1165,16 @@ test("single-region focus_regions locks focus, keeps depth/center alignment, gat
   assert.ok(webgpuSrc.replace(/\r\n/g, "\n").includes("finally {\n    renderTargets.trim();\n    layerPassOps.length = 0;\n    resolvedLayers.length = 0;\n  }"));
 });
 
+test("WebGPU layered 2.5D shaders expose fsLayerWarp, fsLayerDofComposite, and remove outward cliff dilation", async () => {
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/soundstage/page/effects_shaders.js");
+  assert.ok(WGSL.includes("fn samplePackedLayerDepth("));
+  assert.ok(WGSL.includes("fn fsLayerWarp("));
+  assert.ok(WGSL.includes("fn fsLayerDofComposite("));
+  assert.ok(!WGSL.includes("dp.focusZ = 0.0;\n    let zCenter"));
+  assert.ok(WGSL.includes("tap.a <= 0.01"));
+  assert.ok(!WGSL_PREP.includes("nearHi > lo + span * 0.58"));
+});
+
 test("WebGPU pipeline preserves highlights in linear light, jitters floor splashes, avoids 720p cap, and prompts respect baked lighting", async () => {
   const {WGSL} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   const {readFileSync} = await import("node:fs");
@@ -1220,7 +1235,9 @@ test("2.5D simulation shaders expose smooth heightfield, foreground cliff detect
   assert.ok(WGSL.includes("phaseBoost"));
   assert.ok(WGSL_PREP.includes("@group(0) @binding(4) var texC: texture_2d<f32>;"));
   assert.ok(WGSL.includes("if (tapN <= bgNear + 0.08)"));
-  assert.ok(WGSL.includes("rgb = sampleHoleColor(tex, warpDepthTex"));
+  assert.ok(WGSL.includes("sampleHoleColor(tex, warpDepthTex"));
+  assert.ok(WGSL.includes("mapped.bgPlateUv"));
+  assert.ok(WGSL.includes("dp.hasDepth > 1.5"));
   assert.ok(webgpuSrc.includes("runPass(gpuWarpDepthDownPipeline"));
   assert.ok(webgpuSrc.includes("useSceneSeg ? sceneSeg?.view"));
 });
