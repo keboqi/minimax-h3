@@ -9,7 +9,7 @@ import {
 // The Remake page. The browser holds the editor; a long selection's windows live in their project,
 // and scrubbing asks the server for nothing unless a source can't play here.
 (() => {
-  const {$, h, visibleArea, createToast, createClient, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
+  const {$, h, createToast, createClient, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const {request, post} = createClient(API);
   const {toast, guard: safely} = createToast();
   const button = (label, onclick, className = "btn", extra = {}) =>
@@ -623,8 +623,6 @@ import {
       h("div", {}, button("Upload a video", () => { dialog.close(); $("video-input").click(); })),
     );
     await search();
-    const area = visibleArea();
-    dialog.style.marginTop = `${Math.max(16, area.top + 24)}px`;
     dialog.showModal();
   });
 
@@ -664,8 +662,6 @@ import {
       h("div", {}, button("Upload an image", () => { dialog.close(); $("picture-input").click(); })),
     );
     await search();
-    const area = visibleArea();
-    dialog.style.marginTop = `${Math.max(16, area.top + 24)}px`;
     dialog.showModal();
   });
 

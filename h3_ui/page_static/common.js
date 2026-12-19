@@ -21,14 +21,68 @@
     const frame = window.frameElement;
     if (!frame) return {top: 0, bottom: innerHeight};
     try {
-      const box = frame.getBoundingClientRect();
-      return {top: Math.max(0, -box.top), bottom: Math.min(innerHeight, window.parent.innerHeight - box.top)};
+      const origin = frame.getBoundingClientRect().top + frame.clientTop;
+      const viewport = window.parent.visualViewport;
+      const top = (viewport?.offsetTop ?? 0) - origin;
+      const bottom = top + (viewport?.height ?? window.parent.innerHeight);
+      return {top: Math.max(0, top), bottom: Math.min(innerHeight, bottom)};
     } catch {
       return {top: 0, bottom: innerHeight};
     }
   };
 
   const visibleBottom = () => visibleArea().bottom;
+
+  // Workspace frames can grow to the full document height. Constrain fixed
+  // popups to the portion visible in the outer window, including before focus
+  // is moved by showModal().
+  if (globalThis.window?.frameElement && document.head) {
+    const style = document.createElement("style");
+    style.textContent = `
+      :root dialog:modal {
+        top: var(--h3-visible-top);
+        bottom: var(--h3-hidden-below);
+        margin-block: auto;
+        box-sizing: border-box;
+        max-height: calc(var(--h3-visible-height) - 32px) !important;
+      }
+      :root :is(.h3-ak-modal-backdrop, .h3-av-backdrop, .vh-modal-backdrop) {
+        top: var(--h3-visible-top);
+        bottom: var(--h3-hidden-below);
+      }
+      :root :is(.h3-ak-modal-backdrop, .h3-av-backdrop, .vh-modal-backdrop) > * {
+        max-height: 100%;
+      }
+      :root .toast { bottom: calc(var(--h3-hidden-below) + 20px); }
+      :root .toast[popover] { bottom: calc(var(--h3-hidden-below) + 96px); }
+    `;
+    document.head.append(style);
+    const sync = () => {
+      const {top, bottom} = visibleArea();
+      if (bottom <= top) return;
+      const root = document.documentElement.style;
+      root.setProperty("--h3-visible-top", `${top}px`);
+      root.setProperty("--h3-hidden-below", `${innerHeight - bottom}px`);
+      root.setProperty("--h3-visible-height", `${bottom - top}px`);
+    };
+    const parent = window.parent;
+    const watch = () => {
+      parent.addEventListener("scroll", sync, true);
+      parent.addEventListener("resize", sync);
+      parent.visualViewport?.addEventListener("resize", sync);
+      parent.visualViewport?.addEventListener("scroll", sync);
+      sync();
+    };
+    window.addEventListener("resize", sync);
+    window.addEventListener("pageshow", watch);
+    window.addEventListener("pagehide", () => {
+      parent.removeEventListener("scroll", sync, true);
+      parent.removeEventListener("resize", sync);
+      parent.visualViewport?.removeEventListener("resize", sync);
+      parent.visualViewport?.removeEventListener("scroll", sync);
+    });
+    watch();
+  }
 
   const createToast = ({id = "toast", duration = 4000, errorDuration = 8000} = {}) => {
     let toastTimer;
@@ -37,7 +91,6 @@
       if (!node) return;
       node.textContent = message;
       node.className = error ? "toast error" : "toast";
-      if (node.style) node.style.bottom = `${Math.max(20, innerHeight - visibleBottom() + 20)}px`;
       node.hidden = false;
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => { node.hidden = true; }, error ? errorDuration : duration);

@@ -5,7 +5,7 @@
   const SAVE_DELAY_MS = 400;
   const SAVE_RETRY_MS = 3000;
   const POLL_MS = 1500;
-  const {$, h, visibleArea, createToast, createClient, openStudio, scoreTone, scoreLevel, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard, watchGlobalLlm} = globalThis.H3PageCommon;
+  const {$, h, createToast, createClient, openStudio, scoreTone, scoreLevel, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard, watchGlobalLlm} = globalThis.H3PageCommon;
   const {toast} = createToast();
   const chip = (label, pressed, onclick) =>
     h("button", {type: "button", className: "chip", "aria-pressed": String(pressed), onclick}, label);
@@ -1324,9 +1324,6 @@
     if (!data || state.board?.id !== boardId || state.sceneId !== sceneId) return;
     const dialog = $("h3-edits");
     if (dialog.open) return;
-    const area = visibleArea();
-    dialog.style.marginTop = `${area.top + 16}px`;
-    dialog.style.maxHeight = `${area.bottom - area.top - 32}px`;
     const header = h("div", {className: "library-bar"},
       h("strong", {}, "H3 edits"), button("Close", () => dialog.close()));
     if (data.videos.length) {
@@ -3123,9 +3120,6 @@
       else loadGlobal();
     };
 
-    const area = visibleArea();
-    dialog.style.marginTop = `${area.top + 16}px`;
-    dialog.style.maxHeight = `${area.bottom - area.top - 32}px`;
     dialog.replaceChildren(
       h("div", {className: "library-bar"},
         globalTab
