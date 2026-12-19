@@ -21,6 +21,8 @@ from h3_app.errors import H3Error
 from h3_app.formatting import format_bytes, plural
 
 from .archive import (
+    _DirectMedia,
+    _PlannedFile,
     _LocalOverwriteState,
     _MissingReusedFileError,
     _register_imported_media_batch,
@@ -387,6 +389,12 @@ class _PreparedPush:
     immediate_result: dict[str, Any] | None = None
     archive_path: Path | None = None
     upload_params: dict[str, str] | None = None
+    media: tuple[_PlannedFile, ...] = ()
+
+    @property
+    def size(self) -> int:
+        assert self.archive_path is not None
+        return self.archive_path.stat().st_size + sum(f.size for f in self.media)
 
 
 def _transfer_ranges(
@@ -441,6 +449,7 @@ def _upload_archive_parts(
     display: str,
     progress: Callable[[str], None],
     *,
+    media: tuple[_PlannedFile, ...] = (),
     parallel_parts: bool = True,
     on_bytes: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
@@ -453,7 +462,10 @@ def _upload_archive_parts(
         if cancel_check is not None:
             cancel_check()
         try:
-            init_resp = client.post(f"{upload_url}/init", params={"size": str(size)})
+            init_resp = client.post(
+                f"{upload_url}/init", params={"size": str(size)},
+                json=[f.size for f in media] if media else None,
+            )
         except httpx.RequestError:
             if attempt + 1 < _HTTP_MAX_ATTEMPTS:
                 if cancel_check is not None:
@@ -462,6 +474,8 @@ def _upload_archive_parts(
                 continue
             raise
         if init_resp.status_code in (404, 405):
+            if media:
+                raise H3Error("Destination no longer supports direct media uploads.")
             return None
         if init_resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt + 1 < _HTTP_MAX_ATTEMPTS:
             if cancel_check is not None:
@@ -513,8 +527,8 @@ def _upload_archive_parts(
             def part_chunks():
                 nonlocal part_sent
                 remaining = part_len
-                with archive.open("rb") as handle:
-                    handle.seek(first)
+                with source.open("rb") as handle:
+                    handle.seek(first - base)
                     while remaining > 0:
                         check()
                         chunk = handle.read(min(_STREAM_CHUNK_BYTES, remaining))
@@ -553,7 +567,20 @@ def _upload_archive_parts(
 
     uploaded = False
     try:
-        _transfer_ranges(0, size, span, part_workers, "h3-push-part", send_part, cancel_check)
+        if media and init_payload.get("direct") is not True:
+            raise H3Error("Destination did not confirm direct media upload.")
+        # Offsets cover one logical session. No part crosses a file boundary.
+        source, base = archive, 0
+        archive_size = archive.stat().st_size
+        _transfer_ranges(0, archive_size, span, min(part_workers, (archive_size + span - 1) // span),
+                         "h3-push-part", send_part, cancel_check)
+        base = archive_size
+        for entry in media:
+            entry.checked_stat()
+            source = entry.source
+            _transfer_ranges(base, base + entry.size, span, part_workers, "h3-push-part", send_part, cancel_check)
+            entry.checked_stat()
+            base += entry.size
         if cancel_check is not None:
             cancel_check()
         uploaded = True
@@ -611,12 +638,13 @@ def _upload_archive_multipart(
     *,
     on_bytes: Callable[[int, int], None] | None = None,
     on_saving: Callable[[], None] | None = None,
+    media: tuple[_PlannedFile, ...] = (),
     cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
     """Upload ``archive`` across parallel byte-range streams; returns ``None`` if unsupported by Workshop."""
     upload_id = _upload_archive_parts(
         client, upload_url, base_url, archive, size, display, progress,
-        parallel_parts=True,
+        parallel_parts=True, media=media,
         on_bytes=on_bytes,
         cancel_check=cancel_check,
     )
@@ -695,6 +723,12 @@ def push_remote_projects(
                 raise H3Error("Remote server returned an invalid overwrite target.")
             return parsed
 
+        def supports_direct() -> bool:
+            if not multipart_supported:
+                return False
+            response = _get_metadata(client, f"{upload_url}/direct")
+            return response.is_success and response.headers.get("X-Prism-Direct") == "1"
+
         def prepare_item(idx: int) -> _PreparedPush:
             check_item_cancel(idx)
             kind, project_id, name = items[idx]
@@ -703,6 +737,7 @@ def push_remote_projects(
             upload_params: dict[str, str] = {"conflict": conflict}
             target: dict[str, Any] = {}
             plan = None
+            direct = _DirectMedia(supports_direct)
 
             if conflict in {"overwrite", "skip"}:
                 tracker.update_item(
@@ -773,7 +808,7 @@ def push_remote_projects(
                     export_project_delta_archive(
                         kind, project_id, archive, store=store, runtime=runtime,
                         storyboard_takes=takes_mode, known_digests=known, plan=plan,
-                        on_progress=report_packaging,
+                        on_progress=report_packaging, direct=direct,
                     )
                     upload_params["expected_local_digest"] = str(tree_digest)
             if not archive.exists():
@@ -781,11 +816,11 @@ def push_remote_projects(
                 extra = {"plan": plan} if plan is not None else {}
                 export_project_archive(
                     kind, project_id, archive, store=store, runtime=runtime,
-                    storyboard_takes=takes_mode, on_progress=report_packaging, **extra,
+                    storyboard_takes=takes_mode, on_progress=report_packaging, direct=direct, **extra,
                 )
             check_item_cancel(idx)
             if total_items > 1:
-                archive_size = archive.stat().st_size if archive.exists() else 0
+                archive_size = archive.stat().st_size + sum(f.size for f in direct.files)
                 tracker.update_item(
                     idx,
                     phase="Ready to upload",
@@ -799,6 +834,7 @@ def push_remote_projects(
                 display=display,
                 archive_path=archive,
                 upload_params=upload_params,
+                media=tuple(direct.files),
             )
 
         def send_single_stream(
@@ -898,7 +934,7 @@ def push_remote_projects(
                     else:
                         check_item_cancel(0)
                         assert prepared.archive_path is not None and prepared.upload_params is not None
-                        size = prepared.archive_path.stat().st_size
+                        size = prepared.size
                         tracker.update_item(
                             0,
                             phase="Uploading",
@@ -909,12 +945,12 @@ def push_remote_projects(
                         )
                         on_upload_bytes, on_saving = make_upload_callbacks(0, display)
                         result: dict[str, Any] | None = None
-                        if multipart_supported and size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES:
+                        if prepared.media or (multipart_supported and size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES):
                             result = _upload_archive_multipart(
                                 client, upload_url, normalized_base, prepared.archive_path, size,
                                 prepared.upload_params, display, progress,
                                 on_bytes=on_upload_bytes,
-                                on_saving=on_saving,
+                                on_saving=on_saving, media=prepared.media,
                                 cancel_check=lambda: check_item_cancel(0),
                             )
                             if result is None:
@@ -982,7 +1018,7 @@ def push_remote_projects(
                                 commit_now = idx == total_items - 1
                                 if not commit_now:
                                     upload_params["commit"] = "false"
-                                size = prepared.archive_path.stat().st_size
+                                size = prepared.size
                                 tracker.update_item(
                                     idx,
                                     phase="Uploading",
@@ -994,13 +1030,14 @@ def push_remote_projects(
                                 on_upload_bytes, on_saving = make_upload_callbacks(idx, display)
                                 item_cancel = lambda i=idx: check_item_cancel(i)
                                 upload_id: str | None = None
-                                if multipart_supported:
+                                if multipart_supported or prepared.media:
                                     # Keep at most 2 in-flight saves so Workshop's session cap (4) is never hit.
                                     drain_completes(keep_at_most=2)
                                     upload_id = _upload_archive_parts(
                                         client, upload_url, normalized_base, prepared.archive_path, size,
                                         display, progress,
                                         parallel_parts=size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES,
+                                        media=prepared.media,
                                         on_bytes=on_upload_bytes,
                                         cancel_check=item_cancel,
                                     )
@@ -1182,6 +1219,7 @@ def _stream_archive_with_resume(
     headers: Mapping[str, str] | None = None,
     on_bytes: Callable[[int, int], None] | None = None,
     allow_delta_responses: bool = False,
+    raw_size: int | None = None,
     max_range_workers: int | None = None,
     prepared_etag: str | None = None,
     cancel_check: Callable[[], None] | None = None,
@@ -1244,12 +1282,16 @@ def _stream_archive_with_resume(
                             meta = json.loads(raw_body)
                         except (TypeError, ValueError) as exc:
                             raise H3Error("Invalid delta transfer response from remote server.") from exc
+                        if isinstance(meta, dict) and meta.get("status") == "direct" and "direct_sizes" in meta:
+                            return "direct", meta
                         if isinstance(meta, dict) and meta.get("status") == "up_to_date":
                             archive_path.unlink(missing_ok=True)
                             return "up_to_date", meta
                         raise H3Error("Unexpected JSON response from delta transfer endpoint.")
 
                 validator = _archive_validator(response.headers)
+                if raw_size is not None and validator != prepared_etag:
+                    raise H3Error("Project media changed during download.")
                 if status == 206:
                     extent = _archive_range_extent(response.headers, downloaded, total_bytes, first_range)
                     if "Range" not in req_headers or extent is None or (downloaded and validator != etag):
@@ -1277,6 +1319,8 @@ def _stream_archive_with_resume(
                         etag = None
                         total_bytes = 0
 
+                if raw_size is not None and total_bytes != raw_size:
+                    raise H3Error("Unexpected direct media size.")
                 last_reported_bytes = downloaded
                 with archive_path.open(mode, buffering=IO_CHUNK_BYTES) as handle:
                     for chunk in response.iter_bytes():
@@ -1284,6 +1328,8 @@ def _stream_archive_with_resume(
                             cancel_check()
                         if not chunk:
                             continue
+                        if raw_size is not None and downloaded + len(chunk) > raw_size:
+                            raise H3Error("Direct media exceeds expected size.")
                         if status == 206 and downloaded + len(chunk) > expected_end:
                             downloaded = total_bytes = 0
                             etag = None
@@ -1328,6 +1374,10 @@ def _stream_archive_with_resume(
                     f"Incomplete {archive_noun} download ({downloaded / (1 << 20):.1f} of {total_bytes / (1 << 20):.1f} MB)."
                 )
 
+            if raw_size is not None:
+                if archive_path.stat().st_size != raw_size:
+                    raise H3Error("Incomplete direct media download.")
+                return "media", archive_path
             if not zipfile.is_zipfile(archive_path):
                 archive_path.unlink(missing_ok=True)
                 downloaded = 0
@@ -1363,12 +1413,12 @@ def _prepare_remote_export(
     storyboard_takes: str = "all",
     on_update: Callable[[dict[str, Any], float], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
-) -> tuple[str, str | None]:
+) -> tuple[str, dict[str, Any] | None]:
     """Ask the remote server to package the archive asynchronously, polling progress until ready.
 
-    Returns ``('ready', etag)`` when prepared or ``('unsupported', None)`` for older servers.
+    Returns ``('ready', metadata)`` when prepared or ``('unsupported', None)`` for older servers.
     """
-    req_body: dict[str, Any] = {"kind": kind, "id": project_id}
+    req_body: dict[str, Any] = {"kind": kind, "id": project_id, "direct": True}
     if kind == "storyboard" and storyboard_takes != "all":
         req_body["storyboard_takes"] = storyboard_takes
     req_headers = dict(headers or {})
@@ -1412,19 +1462,18 @@ def _prepare_remote_export(
     if not isinstance(payload, dict):
         return "unsupported", None
 
-    def check_payload(data: dict[str, Any]) -> tuple[bool, str | None]:
+    def check_payload(data: dict[str, Any]) -> bool:
         status = str(data.get("status") or "")
         if status == "ready":
-            return True, (str(data.get("etag") or "") or None)
+            return True
         if status == "failed":
             raise H3Error(str(data.get("error") or "Remote server failed to prepare project archive."))
         if on_update is not None:
             on_update(data, max(0.0, time.monotonic() - started_at))
-        return False, None
+        return False
 
-    done, etag = check_payload(payload)
-    if done:
-        return "ready", etag
+    if check_payload(payload):
+        return "ready", payload
     job_id = str(payload.get("job_id") or "")
     if not job_id:
         return "unsupported", None
@@ -1473,9 +1522,42 @@ def _prepare_remote_export(
             return "unsupported", None
         if not isinstance(poll_data, dict):
             return "unsupported", None
-        done, etag = check_payload(poll_data)
-        if done:
-            return "ready", etag
+        if check_payload(poll_data):
+            return "ready", poll_data
+
+
+def _download_direct(
+    client: httpx.Client, base: str, kind: str, project_id: str, archive_path: Path,
+    ready: dict[str, Any], *, storyboard_takes: str, headers: Mapping[str, str] | None,
+    on_bytes: Callable[[int, int], None], max_range_workers: int | None, cancel_check: Callable[[], None],
+) -> tuple[Path, ...]:
+    token = str(ready.get("etag", "")).strip('"')
+    sizes = ready["direct_sizes"]
+    if (not re.fullmatch(r"[0-9a-f]{32}", token) or not isinstance(sizes, list)
+            or len(sizes) > 4096 or any(type(n) is not int or n <= 0 for n in sizes)):
+        raise H3Error("Invalid direct transfer description.")
+    if type(ready.get("size")) is not int or ready["size"] <= 0:
+        raise H3Error("Invalid direct transfer archive size.")
+    lengths = [ready["size"], *sizes]
+    total = sum(lengths)
+    paths = []
+    offset = 0
+    for index, length in enumerate(lengths):
+        path = archive_path if index == 0 else archive_path.with_suffix(f".media-{index}")
+        _stream_archive_with_resume(
+            client, base, method="GET", endpoint="/api/projects/transfer/export",
+            kind=kind, project_id=project_id, archive_path=path, headers=headers,
+            params={"kind": kind, "id": project_id, "storyboard_takes": storyboard_takes,
+                    "direct_token": token, "index": str(index)},
+            on_bytes=lambda done, _, start=offset: on_bytes(start + done, total),
+            max_range_workers=max_range_workers, cancel_check=cancel_check,
+            prepared_etag=f'"{token}-{index}"' if index else f'"{token}"',
+            raw_size=length if index else None,
+        )
+        if index:
+            paths.append(path)
+        offset += length
+    return tuple(paths)
 
 
 def _download_project_archive(
@@ -1529,12 +1611,13 @@ def _download_project_delta(
     max_range_workers: int | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> tuple[str, Path | dict[str, Any] | None]:
-    """Request an incremental delta archive; returns ``('up_to_date', meta)``, ``('archive', path)``, or ``('unsupported', None)``."""
+    """Request an incremental archive, a direct transfer description, or the unchanged status."""
     req_body: dict[str, Any] = {
         "kind": kind,
         "id": project_id,
         "known_digests": sorted(local_state.known_digests)[:MAX_KNOWN_DIGESTS],
         "expected_tree_digest": local_state.portable_digest,
+        "direct": True,
     }
     if kind == "storyboard" and storyboard_takes != "all":
         req_body["storyboard_takes"] = storyboard_takes
@@ -1561,6 +1644,7 @@ class _DownloadedItem:
     archive_path: Path | None = None
     local_state: _LocalOverwriteState | None = None
     up_to_date_meta: dict[str, Any] | None = None
+    direct_paths: tuple[Path, ...] = ()
 
 
 def import_remote_projects(
@@ -1695,6 +1779,16 @@ def import_remote_projects(
                     )
 
                 check_item_cancel(item_idx)
+
+                def receive_direct(info: dict[str, Any]) -> _DownloadedItem:
+                    paths = _download_direct(
+                        client, normalized, kind, project_id, archive_path, info,
+                        headers=headers, storyboard_takes=takes_mode, on_bytes=on_bytes,
+                        max_range_workers=per_item_range_cap, cancel_check=item_cancel,
+                    )
+                    return _DownloadedItem(outcome="archive", archive_path=archive_path,
+                                           local_state=local_state, direct_paths=paths)
+
                 if local_state is not None and delta_supported:
                     tracker.update_item(
                         item_idx,
@@ -1717,6 +1811,8 @@ def import_remote_projects(
                         max_range_workers=per_item_range_cap,
                         cancel_check=item_cancel,
                     )
+                    if outcome == "direct" and isinstance(payload, dict):
+                        return receive_direct(payload)
                     if outcome == "up_to_date":
                         return _DownloadedItem(
                             outcome="up_to_date",
@@ -1742,6 +1838,7 @@ def import_remote_projects(
 
                 check_item_cancel(item_idx)
                 prepared_etag: str | None = None
+                ready_info = None
                 if prepare_supported:
                     tracker.update_item(
                         item_idx,
@@ -1775,7 +1872,7 @@ def import_remote_projects(
                             single_desc=f"Preparing {kind_desc} {display}… ({detail})",
                         )
 
-                    prep_outcome, prep_etag = _prepare_remote_export(
+                    prep_outcome, ready_info = _prepare_remote_export(
                         client,
                         normalized,
                         kind,
@@ -1785,8 +1882,8 @@ def import_remote_projects(
                         on_update=on_prepare_update,
                         cancel_check=item_cancel,
                     )
-                    if prep_outcome == "ready":
-                        prepared_etag = prep_etag
+                    if prep_outcome == "ready" and ready_info:
+                        prepared_etag = str(ready_info.get("etag") or "") or None
                         dl_base_progress = 0.15
                         dl_span_progress = 0.81
                     else:
@@ -1801,6 +1898,8 @@ def import_remote_projects(
                     single_desc=f"Downloading {kind_desc} {display}…",
                     force=True,
                 )
+                if ready_info and "direct_sizes" in ready_info:
+                    return receive_direct(ready_info)
                 stop_wait_heartbeat = threading.Event()
                 if not prepared_etag:
                     wait_started = time.monotonic()
@@ -1953,6 +2052,7 @@ def import_remote_projects(
                             owner=owner,
                             deferred_media=deferred_media,
                             local_files=local_map,
+                            direct_paths=downloaded.direct_paths,
                         )
                     except _MissingReusedFileError:
                         check_item_cancel(item_idx)
@@ -2022,6 +2122,8 @@ def import_remote_projects(
                     tracker.finish_item(item_idx, failed_result)
                 finally:
                     archive_path.unlink(missing_ok=True)
+                    for path in tmp_root.glob(f"{archive_path.stem}.media-*"):
+                        path.unlink(missing_ok=True)
                     unfinished.discard(item_idx)
                     refill_window()
 

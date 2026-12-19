@@ -27,6 +27,105 @@ from h3_ui.project_transfer import install_project_transfer_routes
 from tests.test_project_transfer import _make_workspace, _serve_fastapi
 
 
+@pytest.mark.parametrize("direction", ["push", "pull"])
+def test_direct_video_transfer_skips_zip_and_roundtrips(tmp_path, monkeypatch, direction):
+    src_runtime, src_store = _make_workspace(tmp_path / "source")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "destination")
+    key = "a1b2c3d4e5f607080910"
+    source = tmp_path / "video.mp4"
+    source.write_bytes(os.urandom((9 << 20) + 37))
+    project = RemakeProjects(src_runtime.output_dir).create(
+        "owner", key, str(source), {"name": "Raw video"}, [{"render": [0, 24]}],
+    )
+    second = Path(project["folder"]) / "other.mov"
+    second.write_bytes(b"test" * (2 << 20))
+    original_pack = transfer_archive._pack_file
+    original_extract = transfer_archive._extract_member_direct
+
+    def pack(archive, entry, *args):
+        assert entry.source.suffix not in {".mp4", ".mov"}
+        return original_pack(archive, entry, *args)
+
+    def extract(archive, info, destination):
+        assert destination.suffix not in {".mp4", ".mov"}
+        return original_extract(archive, info, destination)
+
+    monkeypatch.setattr(transfer_archive, "_pack_file", pack)
+    monkeypatch.setattr(transfer_archive, "_extract_member_direct", extract)
+    app = FastAPI()
+    if direction == "push":
+        install_project_transfer_routes(app, store=dst_store, runtime_config=lambda: dst_runtime)
+
+        def transfer(url):
+            return remote.push_remote_projects(
+                url, [("remake", key)], store=src_store, runtime=src_runtime,
+                conflict="overwrite", storyboard_takes="all", progress=lambda _: None,
+            )
+    else:
+        install_project_transfer_routes(app, store=src_store, runtime_config=lambda: src_runtime)
+
+        def transfer(url):
+            return remote.import_remote_projects(
+                url, [("remake", key)], store=dst_store, runtime=dst_runtime, conflict="overwrite",
+            )
+
+    with _serve_fastapi(app) as url:
+        result, = transfer(url)
+        assert result["status"] == "imported", result
+        second.write_bytes(b"new!" * (2 << 20) + b"end")
+        updated, = transfer(url)
+        assert updated["status"] == "overwritten", updated
+        assert updated["reused_bytes"] >= source.stat().st_size
+        assert updated["transferred_bytes"] == second.stat().st_size
+    imported = RemakeProjects(dst_runtime.output_dir).load(None, key)
+    assert Path(imported["source"]).read_bytes() == source.read_bytes()
+    assert (Path(imported["folder"]) / "other.mov").read_bytes() == second.read_bytes()
+
+
+def test_direct_media_rejects_invalid_bindings_and_copies_across_volumes(tmp_path, monkeypatch):
+    video = tmp_path / "raw"
+    video.write_bytes(b"clip")
+    manifest = {"direct_files": [{"name": "media/clip.mp4", "size": 4}]}
+    with zipfile.ZipFile(tmp_path / "metadata.zip", "w") as archive:
+        archive.writestr("other.mp4", b"existing")
+        with pytest.raises(H3Error, match="Missing"):
+            transfer_archive._ArchiveSource(archive, manifest)
+        for name, size in [("other.mp4", 4), ("../video.mp4", 4), ("video.mp4", 5), ("project.json", 4)]:
+            spec = {"direct_files": [{"name": name, "size": size}]}
+            with pytest.raises(H3Error):
+                transfer_archive._ArchiveSource(archive, spec, direct_paths=(video,))
+
+        def no_links(*args):
+            raise OSError("Cross-device link")
+
+        monkeypatch.setattr(os, "link", no_links)
+        src = transfer_archive._ArchiveSource(archive, manifest, direct_paths=(video,))
+        target = tmp_path / "clip.mp4"
+        src.materialize_direct("media/clip.mp4", target)
+        assert target.read_bytes() == b"clip"
+        assert src.transferred_bytes == 4
+
+
+def test_direct_upload_session_rejects_crossing_part_and_incomplete_media(tmp_path):
+    from fastapi.testclient import TestClient
+
+    runtime, store = _make_workspace(tmp_path / "destination")
+    app = FastAPI()
+    install_project_transfer_routes(app, store=store, runtime_config=lambda: runtime)
+    with TestClient(app) as client:
+        url = "/api/projects/transfer/upload"
+        session = client.post(f"{url}/init?size=12", json=[8]).json()
+        uid = session["upload_id"]
+        assert session["direct"]
+        part = f"{url}/part?upload_id={uid}&offset=0"
+        assert client.put(part, content=b"12345").status_code == 413
+        assert client.put(part, content=b"1234").is_success
+        response = client.post(f"{url}/complete?upload_id={uid}")
+        assert response.status_code == 400
+        assert "Incomplete" in response.json()["detail"]
+        assert client.delete(f"{url}/{uid}").is_success
+
+
 def test_invalid_manifest_schema_version_is_an_import_error(tmp_path):
     path = tmp_path / "bad.zip"
     with zipfile.ZipFile(path, "w") as archive:
@@ -42,6 +141,7 @@ def test_first_overwrite_push_does_not_hash_media(tmp_path, monkeypatch):
     media.write_bytes(b"video" * 100)
     plan = transfer_archive._ExportPlan("storyboard", "demo")
     plan.add_file(media, "media/clip.mp4")
+    monkeypatch.setattr(transfer_archive, "_DIRECT_MIN_BYTES", 1)
     monkeypatch.setattr("h3_app.project_transfer.service.build_project_export_plan", lambda *a, **kw: plan)
     monkeypatch.setattr(remote, "build_project_export_plan", lambda *a, **kw: pytest.fail("unexpected comparison"))
     monkeypatch.setattr(plan, "populate_digests", lambda: pytest.fail("unexpected hash pass"))
@@ -49,6 +149,8 @@ def test_first_overwrite_push_does_not_hash_media(tmp_path, monkeypatch):
     def serve(request):
         if request.url.path.endswith("/overwrite"):
             return httpx.Response(200, json={})
+        if request.url.path.endswith("/direct"):
+            return httpx.Response(404)
         assert request.method == "PUT"
         with zipfile.ZipFile(io.BytesIO(request.read())) as archive:
             assert archive.read("media/clip.mp4") == media.read_bytes()

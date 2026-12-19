@@ -11,6 +11,7 @@ from h3_app.errors import H3Error
 
 from .archive import (
     _ArchiveSource,
+    _DirectMedia,
     _ExportPlan,
     _is_sha256_hex,
     _validate_archive,
@@ -79,6 +80,7 @@ def export_project_archive(
     runtime,
     storyboard_takes: str = "all",
     plan: _ExportPlan | None = None,
+    direct: _DirectMedia | None = None,
     on_progress: Callable[[str, int, int, int, int], None] | None = None,
 ) -> Path:
     """Export one project and all of its media, sidecars, and presets into a portable zip archive."""
@@ -88,7 +90,7 @@ def export_project_archive(
         plan = build_project_export_plan(
             kind, project_id, store=store, runtime=runtime, compute_digests=False, storyboard_takes=storyboard_takes
         )
-    return _write_planned_archive(plan, destination, on_progress=on_progress)
+    return _write_planned_archive(plan, destination, direct=direct, on_progress=on_progress)
 
 
 def export_project_delta_archive(
@@ -101,6 +103,7 @@ def export_project_delta_archive(
     known_digests: Iterable[str] = (),
     plan: _ExportPlan | None = None,
     storyboard_takes: str = "all",
+    direct: _DirectMedia | None = None,
     on_progress: Callable[[str, int, int, int, int], None] | None = None,
 ) -> Path:
     """Export an incremental delta archive omitting content assets already present in ``known_digests``."""
@@ -112,7 +115,7 @@ def export_project_delta_archive(
         plan.populate_digests()
 
     known = {str(d).lower() for d in known_digests if _is_sha256_hex(str(d).lower())}
-    return _write_planned_archive(plan, destination, delta=True, known_digests=known, on_progress=on_progress)
+    return _write_planned_archive(plan, destination, delta=True, known_digests=known, direct=direct, on_progress=on_progress)
 
 
 def _read_manifest(archive: zipfile.ZipFile) -> dict[str, Any]:
@@ -148,6 +151,7 @@ def import_project_archive(
     deferred_media: list[tuple[Path, dict[str, Any] | None]] | None = None,
     local_files: dict[str, list[Path]] | None = None,
     expected_local_digest: str | None = None,
+    direct_paths: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Validate and import a full or incremental delta project archive into the local store and runtime."""
     if conflict not in CONFLICT_MODES:
@@ -172,7 +176,8 @@ def import_project_archive(
             if target is None or target.portable_digest != expected_local_digest:
                 raise H3Error("The destination project changed during transfer. Retry the push.")
             local_files = target.files_by_sha256
-        src = _ArchiveSource(archive, manifest, local_files=local_files, archive_path=archive_path)
+        src = _ArchiveSource(archive, manifest, local_files=local_files, archive_path=archive_path,
+                             direct_paths=direct_paths)
         if kind == "soundstage":
             if store is None:
                 raise H3Error("Workspace store is unavailable.")

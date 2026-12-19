@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 import atexit
 import hashlib
 import json
@@ -50,6 +51,7 @@ from h3_app.project_transfer import (
     project_export_stamp,
     rename_local_project,
 )
+from h3_app.project_transfer.archive import _DirectMedia, _PlannedFile
 from h3_app.project_transfer.catalog import find_existing_local_project
 from h3_app.workspace_store import request_owner
 from h3_app.project_transfer.constants import IO_CHUNK_BYTES
@@ -101,6 +103,7 @@ class _CachedArchive:
     size: int
     created_at: float
     last_access: float
+    media: tuple[_PlannedFile, ...] = ()
 
 
 @dataclass
@@ -113,6 +116,7 @@ class _PrepareJob:
     total_bytes: int = 0
     done_files: int = 0
     total_files: int = 0
+    media_sizes: tuple[int, ...] = ()
     etag: str = ""
     size: int = 0
     error: str = ""
@@ -130,6 +134,8 @@ class _PrepareJob:
             "total_files": self.total_files,
         }
         if self.status == "ready":
+            if self.cache_key[4].startswith("direct:"):
+                payload["direct_sizes"] = self.media_sizes
             payload["etag"] = self.etag
             payload["size"] = self.size
         elif self.status == "failed":
@@ -247,6 +253,7 @@ class _ExportArchiveCache:
         cache_key: tuple[str, ...],
         stale_predicate: Callable[[tuple[str, ...]], bool],
         builder: Callable[[Path], Path],
+        direct: _DirectMedia | None = None,
     ) -> Path:
         now = time.monotonic()
         with self._lock:
@@ -290,7 +297,8 @@ class _ExportArchiveCache:
                     old = self._entries.pop(stale)
                     self._discard_locked(old.path)
                 self._entries[cache_key] = _CachedArchive(
-                    path=built, size=size, created_at=now, last_access=now
+                    path=built, size=size, created_at=now, last_access=now,
+                    media=tuple(direct.files) if direct else (),
                 )
                 self._evict_locked(now)
             return built
@@ -340,6 +348,7 @@ class _ExportArchiveCache:
         store,
         runtime,
         storyboard_takes: str = "all",
+        allow_direct: bool = False,
     ) -> dict[str, Any]:
         takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
         stamp = project_export_stamp(
@@ -350,7 +359,7 @@ class _ExportArchiveCache:
             str(Path(runtime.outputs_dir).resolve()),
             kind,
             project_id,
-            f"full:{takes_mode}",
+            f"direct:{takes_mode}" if allow_direct else f"full:{takes_mode}",
             stamp,
         )
         now = time.monotonic()
@@ -364,6 +373,7 @@ class _ExportArchiveCache:
                     "phase": "ready",
                     "etag": f'"{hit.path.stem}"',
                     "size": hit.size,
+                    **({"direct_sizes": [f.size for f in hit.media]} if allow_direct else {}),
                 }
             existing_id = self._prepare_by_key.get(cache_key)
             existing_job = self._prepare_jobs.get(existing_id) if existing_id else None
@@ -393,8 +403,10 @@ class _ExportArchiveCache:
 
         def run() -> None:
             try:
+                direct = _DirectMedia(lambda: True) if allow_direct else None
                 built = self._build_cached(
                     cache_key,
+                    direct=direct,
                     stale_predicate=lambda k: k[:5] == cache_key[:5],
                     builder=lambda dest: export_project_archive(
                         kind,
@@ -404,10 +416,12 @@ class _ExportArchiveCache:
                         runtime=runtime,
                         storyboard_takes=takes_mode,
                         on_progress=on_progress,
+                        **({"direct": direct} if direct else {}),
                     ),
                 )
                 size = built.stat().st_size
                 with self._lock:
+                    job.media_sizes = tuple(f.size for f in self._entries[cache_key].media)
                     job.status = "ready"
                     job.phase = "ready"
                     job.etag = f'"{built.stem}"'
@@ -433,6 +447,44 @@ class _ExportArchiveCache:
         threading.Thread(target=run, name=f"h3-export-prep-{job_id[:8]}", daemon=True).start()
         return initial_snapshot
 
+    def direct_response(self, runtime, kind: str, project_id: str, token: str, index: int, mode: str):
+        # Never accept a filesystem path from a client. Bind the token to this
+        # workspace, project, and take selection, even for resumed range requests.
+        scope = (str(Path(runtime.output_dir).resolve()), str(Path(runtime.outputs_dir).resolve()),
+                 kind, project_id)
+        with self._lock:
+            now = time.monotonic()
+            self._evict_locked(now)
+            entry = next((
+                v for k, v in self._entries.items()
+                if k[:4] == scope and k[4] in (f"direct:{mode}", f"direct-delta:{mode}") and v.path.stem == token
+            ), None)
+            if entry is None or not 0 <= index <= len(entry.media):
+                raise HTTPException(status_code=404, detail="Prepared project file expired or not found.")
+            entry.last_access = now
+            if index == 0:
+                self._readers[entry.path] = self._readers.get(entry.path, 0) + 1
+                return _ArchiveResponse(self, entry.path, _archive_filename(kind, project_id))
+            media = entry.media[index - 1]
+        try:
+            st = media.checked_stat()
+        except (H3Error, OSError) as exc:
+            # A project's lightweight stamp may not cover every referenced file.
+            # Discard this snapshot so the next prepare can rescan immediately.
+            with self._lock:
+                for key, cached in list(self._entries.items()):
+                    if cached is entry:
+                        self._entries.pop(key)
+                        self._discard_locked(entry.path)
+                        break
+            raise HTTPException(status_code=409, detail="Project media changed during transfer.") from exc
+        response = FileResponse(
+            media.source, stat_result=st, media_type="application/octet-stream",
+            headers={"etag": f'"{token}-{index}"', TRANSFER_HEADER: "1"},
+        )
+        response.chunk_size = 1 << 20
+        return response
+
     def get_prepare(self, job_id: str) -> dict[str, Any] | None:
         now = time.monotonic()
         with self._lock:
@@ -456,6 +508,7 @@ class _ExportArchiveCache:
         runtime,
         known_digests: Iterable[str] = (),
         expected_tree_digest: str = "",
+        allow_direct: bool = False,
         storyboard_takes: str = "all",
     ) -> tuple[str, Path | dict[str, Any]]:
         takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
@@ -487,7 +540,10 @@ class _ExportArchiveCache:
             if isinstance(d, str) and len(d.strip()) == 64
         }
         matched = sorted(plan.reusable_digests & known_set)
-        if not matched:
+        direct = _DirectMedia(lambda: True) if allow_direct and any(
+            f.sha256 not in known_set and _DirectMedia.eligible(f) for f in plan.files
+        ) else None
+        if not matched and not direct:
             return "archive", self.get_or_build(
                 kind, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode, plan=plan
             )
@@ -497,13 +553,14 @@ class _ExportArchiveCache:
             str(Path(runtime.outputs_dir).resolve()),
             kind,
             project_id,
-            f"delta:{takes_mode}",
+            f"direct-delta:{takes_mode}" if direct else f"delta:{takes_mode}",
             plan.portable_digest,
             matched_hash,
         )
         built = self._build_cached(
             cache_key,
             stale_predicate=lambda k: k[:5] == cache_key[:5] and k[5] != plan.portable_digest,
+            direct=direct,
             builder=lambda dest: export_project_delta_archive(
                 kind,
                 project_id,
@@ -511,10 +568,18 @@ class _ExportArchiveCache:
                 store=store,
                 runtime=runtime,
                 known_digests=known_set,
+                direct=direct,
                 plan=plan,
                 storyboard_takes=takes_mode,
             ),
         )
+        if direct:
+            with self._lock:
+                cached = self._entries[cache_key]
+                return "direct", {
+                    "status": "direct", "etag": f'"{built.stem}"', "size": cached.size,
+                    "direct_sizes": [f.size for f in cached.media],
+                }
         return "archive", built
 
     def cleanup(self) -> None:
@@ -635,6 +700,7 @@ def install_project_transfer_routes(
             payload = _EXPORT_CACHE.start_prepare(
                 kind,
                 id,
+                allow_direct=isinstance(body, dict) and body.get("direct") is True,
                 store=store,
                 runtime=runtime,
                 storyboard_takes=takes_mode,
@@ -660,10 +726,13 @@ def install_project_transfer_routes(
         return JSONResponse(payload, headers={TRANSFER_HEADER: "1"})
 
     @app.get("/api/projects/transfer/export", include_in_schema=False)
-    def transfer_export(request: Request, kind: str, id: str, storyboard_takes: str = "all"):
+    def transfer_export(request: Request, kind: str, id: str, storyboard_takes: str = "all",
+                        direct_token: str = "", index: int = 0):
         try:
             takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
             runtime = runtime_config()
+            if direct_token:
+                return _EXPORT_CACHE.direct_response(runtime, kind, id, direct_token, index, takes_mode)
             if request.headers.get("range") and request.headers.get("if-range"):
                 cached = _EXPORT_CACHE.resume(
                     runtime, kind, id, request.headers["if-range"], takes_mode=takes_mode, prefix="full"
@@ -734,6 +803,7 @@ def install_project_transfer_routes(
                 runtime=runtime,
                 known_digests=raw_digests,
                 expected_tree_digest=expected_tree_digest,
+                allow_direct=body.get("direct") is True,
                 storyboard_takes=takes_mode,
             )
         except (H3Error, ValueError) as exc:
@@ -743,7 +813,7 @@ def install_project_transfer_routes(
                 detail=str(exc),
                 headers={TRANSFER_HEADER: "1"},
             ) from exc
-        if outcome == "up_to_date" and isinstance(payload, dict):
+        if outcome in ("up_to_date", "direct") and isinstance(payload, dict):
             return JSONResponse(payload, headers={TRANSFER_HEADER: "1"})
         assert isinstance(payload, Path)
         return _EXPORT_CACHE.response(payload, _archive_filename(kind, project_id))
@@ -761,6 +831,8 @@ def install_project_transfer_routes(
         size: int
         updated_at: float
         intervals: list[tuple[int, int]]
+        boundaries: list[int]
+        paths: tuple[Path, ...]
         active_writers: int = 0
         aborted: bool = False
 
@@ -867,10 +939,20 @@ def install_project_transfer_routes(
         finally:
             upload_lock.release()
 
+    @app.get("/api/projects/transfer/upload/direct", include_in_schema=False)
+    def transfer_upload_direct():
+        return JSONResponse({"direct": True}, headers={"X-Prism-Direct": "1"})
+
     @app.post("/api/projects/transfer/upload/init", include_in_schema=False)
-    def transfer_upload_init(size: int):
+    def transfer_upload_init(size: int, media: list[int] | None = Body(default=None)):
         if size <= 0 or size > max_archive_bytes:
             raise HTTPException(status_code=413 if size > max_archive_bytes else 400, detail="Invalid archive size.")
+        media = media or []
+        if len(media) > 4096 or any(n <= 0 for n in media) or sum(media) >= size:
+            raise HTTPException(status_code=400, detail="Invalid media sizes.")
+        boundaries = [0, size - sum(media)]
+        for length in media:
+            boundaries.append(boundaries[-1] + length)
         now = time.monotonic()
         with uploads_lock:
             reap = _cleanup_expired_uploads_locked(now)
@@ -880,8 +962,14 @@ def install_project_transfer_routes(
                 raise HTTPException(status_code=409, detail="Destination server is already receiving a project.")
             directory = tempfile.TemporaryDirectory(prefix="h3-workshop-mpupload-")
             archive = Path(directory.name) / "project.zip"
-            with archive.open("wb") as handle:
-                handle.truncate(size)
+            paths = (archive, *(archive.with_name(f"media-{i}") for i in range(len(media))))
+            try:
+                for i, path in enumerate(paths):
+                    with path.open("wb") as handle:
+                        handle.truncate(boundaries[i + 1] - boundaries[i])
+            except BaseException:
+                directory.cleanup()
+                raise
             upload_id = uuid.uuid4().hex
             active_uploads[upload_id] = _UploadSession(
                 upload_id=upload_id,
@@ -889,11 +977,11 @@ def install_project_transfer_routes(
                 archive=archive,
                 size=size,
                 updated_at=now,
-                intervals=[],
+                intervals=[], boundaries=boundaries, paths=paths,
             )
         for d in reap:
             d.cleanup()
-        return {"upload_id": upload_id}
+        return {"upload_id": upload_id, "direct": bool(media)}
 
     @app.put("/api/projects/transfer/upload/part", include_in_schema=False)
     async def transfer_upload_part(request: Request, upload_id: str, offset: int):
@@ -908,10 +996,11 @@ def install_project_transfer_routes(
 
         reap_dir: tempfile.TemporaryDirectory | None = None
         try:
-            with session.archive.open("r+b", buffering=0) as handle:
-                handle.seek(offset)
+            index = bisect_right(session.boundaries, offset) - 1
+            with session.paths[index].open("r+b", buffering=0) as handle:
+                handle.seek(offset - session.boundaries[index])
                 written = await _receive_upload(
-                    request, handle, session.size - offset, "Upload part exceeds archive size."
+                    request, handle, session.boundaries[index + 1] - offset, "Upload part exceeds archive size."
                 )
 
             with uploads_lock:
@@ -950,6 +1039,7 @@ def install_project_transfer_routes(
                 result = await run_in_threadpool(
                     import_project_archive,
                     session.archive,
+                    direct_paths=session.paths[1:],
                     store=store,
                     runtime=runtime_config(),
                     conflict=conflict,

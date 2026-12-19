@@ -48,6 +48,10 @@ from .constants import (
 _LOG = logging.getLogger(__name__)
 
 
+# Raw transfers are negotiated between peers. Standalone ZIPs are always complete.
+_DIRECT_MIN_BYTES = 8 << 20
+
+
 class _MissingReusedFileError(H3Error):
     """Raised when a delta archive references a local file that vanished or mutated mid-transfer."""
 
@@ -191,20 +195,6 @@ def _extract_member_direct(archive: zipfile.ZipFile, member: str | zipfile.ZipIn
         shutil.copyfileobj(reader, writer, length=IO_CHUNK_BYTES)
 
 
-def _extract_member_atomic(
-    archive: zipfile.ZipFile, member: str | zipfile.ZipInfo, destination: Path, *, ensure_parent: bool = True
-) -> None:
-    if ensure_parent:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.partial")
-    try:
-        _extract_member_direct(archive, member, temporary)
-        os.replace(temporary, destination)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
 def _link_or_copy_verified(
     source: Path,
     destination: Path,
@@ -237,18 +227,24 @@ def _link_or_copy_verified(
         pass
 
     try:
-        hasher = hashlib.sha256() if expected_sha256 is not None else None
+        if expected_sha256 is None:
+            # Cross-volume raw media can use the OS fast-copy path.
+            shutil.copyfile(resolved, destination)
+            if expected_size is not None and destination.stat().st_size != expected_size:
+                destination.unlink(missing_ok=True)
+                raise _MissingReusedFileError(str(source))
+            return
+        hasher = hashlib.sha256()
         written = 0
         with resolved.open("rb") as reader, destination.open("wb") as writer:
             while chunk := reader.read(IO_CHUNK_BYTES):
-                if hasher is not None:
-                    hasher.update(chunk)
+                hasher.update(chunk)
                 writer.write(chunk)
                 written += len(chunk)
         if expected_size is not None and written != expected_size:
             destination.unlink(missing_ok=True)
             raise _MissingReusedFileError(str(source))
-        if hasher is not None and hasher.hexdigest() != expected_sha256:
+        if hasher.hexdigest() != expected_sha256:
             destination.unlink(missing_ok=True)
             raise _MissingReusedFileError(str(source))
     except OSError as exc:
@@ -559,6 +555,7 @@ class _ArchiveSource:
         local_files: dict[str, list[Path]] | None = None,
         *,
         archive_path: Path | None = None,
+        direct_paths: Sequence[Path] = (),
     ) -> None:
         self.archive = archive
         self.archive_path = archive_path
@@ -588,6 +585,22 @@ class _ArchiveSource:
                 if arc_name not in self._zip_infos:
                     self.reused_specs[arc_name] = (sha, size)
 
+        # Only the transport supplies paths, never a peer-controlled filename.
+        self.direct: dict[str, tuple[Path, int]] = {}
+        specs = manifest.get("direct_files", [])
+        if not isinstance(specs, list) or len(specs) != len(direct_paths):
+            raise H3Error("Missing or unexpected direct media files.")
+        for spec, path in zip(specs, direct_paths):
+            if not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+                raise H3Error("Invalid direct media entry.")
+            name, size = spec["name"], spec.get("size")
+            _validate_arc_entry_name(name)
+            if (self.has_entry(name) or type(size) is not int or size <= 0
+                    or Path(name).suffix.lower() not in _PRECOMPRESSED_SUFFIXES
+                    or path.is_symlink() or not path.is_file() or path.stat().st_size != size):
+                raise H3Error(f"Invalid direct media entry: {name!r}")
+            self.direct[name] = (path, size)
+
         self.reused_count = 0
         self.reused_bytes = 0
         self.transferred_content_count = 0
@@ -600,6 +613,8 @@ class _ArchiveSource:
     def _entry_size(self, arc_name: str) -> int:
         if arc_name in self._zip_infos:
             return self._zip_infos[arc_name].file_size
+        if arc_name in self.direct:
+            return self.direct[arc_name][1]
         return self.reused_specs[arc_name][1]
 
     def _record_reuse(self, arc_name: str, size: int) -> None:
@@ -617,14 +632,14 @@ class _ArchiveSource:
 
     @cached_property
     def _sorted_entries(self) -> list[str]:
-        # The manifest excludes reused names already present in the ZIP.
-        return sorted((*self._zip_infos, *self.reused_specs))
+        # ZIP members, local donors, and direct files have disjoint names.
+        return sorted((*self._zip_infos, *self.reused_specs, *self.direct))
 
     def all_entries(self) -> set[str]:
         return set(self._sorted_entries)
 
     def has_entry(self, arc_name: str) -> bool:
-        return arc_name in self._zip_infos or arc_name in self.reused_specs
+        return arc_name in self._zip_infos or arc_name in self.reused_specs or arc_name in self.direct
 
     def prefix_entries(self, prefix: str) -> list[str]:
         root = prefix.rstrip("/")
@@ -637,6 +652,8 @@ class _ArchiveSource:
             raise H3Error(f"Archive metadata is too large: {arc_name!r}")
         if arc_name in self._zip_infos:
             return self.archive.read(arc_name)
+        if arc_name in self.direct:
+            return self.direct[arc_name][0].read_bytes()
         if arc_name in self.reused_specs:
             sha, size = self.reused_specs[arc_name]
             donor = self._find_donor(sha, size)
@@ -675,6 +692,15 @@ class _ArchiveSource:
     ) -> tuple[bool, int]:
         if not target.is_file() or target.is_symlink():
             return False, 0
+        if arc_name in self.direct:
+            path, size = self.direct[arc_name]
+            if target.stat().st_size != size:
+                return False, size
+            with path.open("rb") as source, target.open("rb") as existing:
+                while chunk := source.read(IO_CHUNK_BYTES):
+                    if chunk != existing.read(len(chunk)):
+                        return False, size
+                return not existing.read(1), size
         if arc_name in self.reused_specs:
             sha, size = self.reused_specs[arc_name]
             try:
@@ -705,9 +731,15 @@ class _ArchiveSource:
             _link_or_copy_verified(donor, destination, expected_sha256=sha, expected_size=size)
             self._record_reuse(arc_name, size)
             return True
-        info = self._zip_infos[arc_name]
-        _extract_member_direct(archive, info, destination)
-        self._record_transfer(arc_name, info.file_size)
+        if arc_name in self.direct:
+            path, size = self.direct[arc_name]
+            try:
+                _link_or_copy_verified(path, destination, expected_size=size)
+            except _MissingReusedFileError as exc:
+                raise H3Error(f"Could not stage transferred media: {arc_name}") from exc
+        else:
+            _extract_member_direct(archive, self._zip_infos[arc_name], destination)
+        self._record_transfer(arc_name, self._entry_size(arc_name))
         return False
 
     def materialize_direct(self, arc_name: str, destination: Path) -> bool:
@@ -740,9 +772,7 @@ class _ArchiveSource:
             self._record_reuse(arc_name, size)
             return staged, True
 
-        info = self._zip_infos[arc_name]
-        _extract_member_direct(archive, info, staged)
-        self._record_transfer(arc_name, info.file_size)
+        self._materialize_direct_with(archive, arc_name, staged)
         return staged, False
 
     def stage_entry(
@@ -865,22 +895,13 @@ class _ArchiveSource:
             if same:
                 self._record_reuse(arc_name, size)
                 return
-            if arc_name in self.reused_specs:
-                sha, size = self.reused_specs[arc_name]
-                donor = self._find_donor(sha, size)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.partial")
-                try:
-                    _link_or_copy_verified(donor, temp, expected_sha256=sha, expected_size=size)
-                    os.replace(temp, target)
-                except BaseException:
-                    temp.unlink(missing_ok=True)
-                    raise
-                self._record_reuse(arc_name, size)
-            else:
-                info = self._zip_infos[arc_name]
-                _extract_member_atomic(archive, info, target)
-                self._record_transfer(arc_name, info.file_size)
+            temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.partial")
+            try:
+                self._materialize_direct_with(archive, arc_name, temp)
+                os.replace(temp, target)
+            except BaseException:
+                temp.unlink(missing_ok=True)
+                raise
 
         if not self._should_parallelize([arc for arc, _ in pending]):
             for arc_name, target in pending:
@@ -1159,6 +1180,35 @@ class _PlannedFile:
     mtime_ns: int
     sha256: str = ""
 
+    def checked_stat(self) -> os.stat_result:
+        st = self.source.lstat()
+        if (not stat_mod.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns) != (self.size, self.mtime_ns)
+                or self.source.resolve() != self.source):
+            raise H3Error(f"Project file changed during transfer: {self.source.name}")
+        return st
+
+
+@dataclass
+class _DirectMedia:
+    """Collect large assets in manifest order only when the peer supports raw streams."""
+
+    supported: Callable[[], bool]
+    files: list[_PlannedFile] = field(default_factory=list)
+
+    @cached_property
+    def enabled(self) -> bool:
+        return self.supported()
+
+    @staticmethod
+    def eligible(entry: _PlannedFile) -> bool:
+        return entry.size >= _DIRECT_MIN_BYTES and Path(entry.arc_name).suffix.lower() in _PRECOMPRESSED_SUFFIXES
+
+    def take(self, entry: _PlannedFile) -> bool:
+        if not self.eligible(entry) or not self.enabled:
+            return False
+        self.files.append(entry)
+        return True
+
 
 @dataclass
 class _PlannedBytes:
@@ -1360,6 +1410,7 @@ def _write_planned_archive(
     *,
     delta: bool = False,
     known_digests: set[str] | None = None,
+    direct: _DirectMedia | None = None,
     on_progress: Callable[[str, int, int, int, int], None] | None = None,
 ) -> Path:
     destination = Path(destination).resolve()
@@ -1383,8 +1434,10 @@ def _write_planned_archive(
                 and _ArchiveSource._is_content_asset(entry.arc_name, entry.size)
             ):
                 reused_files[entry.arc_name] = {"sha256": entry.sha256, "size": entry.size}
-            else:
+            elif direct is None or not direct.take(entry):
                 packed_entries.append(entry)
+        if direct and direct.files:
+            manifest["direct_files"] = [{"name": f.arc_name, "size": f.size} for f in direct.files]
         total_files = len(packed_entries)
         total_bytes = sum(entry.size for entry in packed_entries)
         done_files = 0
