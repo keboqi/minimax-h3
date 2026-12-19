@@ -168,11 +168,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       signal: AbortSignal.timeout?.(15000),
     }), onProgress);
 
-  const showQuality = (quality) => {
+  let pendingAutoFixesId = "";
+  const showQuality = (quality, { showAutoFixes = false } = {}) => {
     const warnings = quality?.warnings;
     const dec = quality?.decision && typeof quality.decision === "object" ? quality.decision : null;
     const flagged = Array.isArray(dec?.flagged_layers) ? dec.flagged_layers : [];
-    const autoFixes = Array.isArray(dec?.auto_fixes) ? dec.auto_fixes : [];
+    const autoFixes = showAutoFixes && Array.isArray(dec?.auto_fixes) ? dec.auto_fixes : [];
     for (const key of ["vh-quality", "vh-layers-quality"]) {
       const panel = $(key);
       if (!panel) continue;
@@ -202,6 +203,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         bullets.push(`Auto-adjusted: ${fix}`);
       }
       for (const w of warnList) {
+        if (flagged.length && /^Flagged for regenerate \(/i.test(w)) continue;
         if (!bullets.some((b) => b.includes(w) || w.includes(b))) bullets.push(w);
       }
       if (!bullets.length) {
@@ -211,7 +213,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         h("summary", { text: summary }),
         h("ul", {}, bullets.map(text => h("li", { text }))),
       );
-      panel.open = hasIssues;
+      panel.open = hasIssues || autoFixes.length > 0;
     }
   };
 
@@ -224,7 +226,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       apiBase,
       small: true,
       onLoadState: (id, loading, error, quality) => {
-        showQuality(quality);
+        const showAutoFixes = !loading && !error && Boolean(id) && pendingAutoFixesId === id;
+        if (showAutoFixes) pendingAutoFixesId = "";
+        showQuality(quality, { showAutoFixes });
         if ($("vh-load-status")) {
           $("vh-load-status").textContent = loading
             ? "Loading host rig…"
@@ -262,7 +266,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     return stagePreview;
   };
 
-  const selectHost = async (avatarId, { forceReload = false } = {}) => {
+  const selectHost = async (avatarId, { forceReload = false, showAutoFixesOnce = false } = {}) => {
     selectedId = avatarId || "";
     const item = hosts.findAvatar(selectedId);
     renderGallery();
@@ -307,6 +311,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }
     const pv = ensureStage();
     if (pv) {
+      pendingAutoFixesId = showAutoFixesOnce && avatarId ? avatarId : "";
       await pv.setHost({ avatar_id: item?.id, asset_rev: item?.asset_rev, flip_x: flipX, forceReload });
     }
     liveTalk?.onHostChanged();
@@ -1058,7 +1063,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         const res = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/rebundle`, {});
         hosts.setCatalog(res.avatars);
         if (res.layers) layersData = res.layers;
-        await selectHost(avatarId, { forceReload: true });
+        await selectHost(avatarId, { forceReload: true, showAutoFixesOnce: true });
         layersTab = "cuts";
         syncLayersUi("Rebundled ✓");
         toast?.(res.status || "Rebundled .bcpuppet!");
@@ -1496,7 +1501,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       try {
         const res = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/rebundle?upgrade=true`);
         hosts.setCatalog(res.avatars);
-        if (selectedId === avatarId) await selectHost(avatarId, { forceReload: true });
+        if (selectedId === avatarId) await selectHost(avatarId, { forceReload: true, showAutoFixesOnce: true });
         else window.H3PodcastAvatar?.invalidatePuppet(avatarId);
         toast?.(`Upgraded motion for ${res.avatar.name}.`);
       } finally {
@@ -1776,7 +1781,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         updateRigPipeline(100, "Packed");
         const res = done?.result || {};
         hosts.setCatalog(res.avatars);
-        await selectHost(res.avatar?.id || hosts.getCatalog()[0]?.id || "");
+        await selectHost(res.avatar?.id || hosts.getCatalog()[0]?.id || "", { forceReload: true, showAutoFixesOnce: true });
         if ($("vh-create-status")) $("vh-create-status").textContent = "Packed ✓";
         failedBuildModel = "";
         toast?.(res.status || `Created virtual host '${name}'!`);

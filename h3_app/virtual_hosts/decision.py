@@ -691,7 +691,8 @@ def audit_partmap(
                 decisions.text(
                     "Inspect the 3-panel avatar segmentation check: BASE PORTRAIT, PARTMAP, and 50% OVERLAY.\n"
                     "Expected flat colors: bangs=red, side hair=magenta, back hair=blue, face=yellow, ears=pink, "
-                    "neck=orange, brows=purple, sclera=white, iris=cyan, lashes=black, mouth=dark red, clothes=grey, bg=green."
+                    "neck=orange, brows=purple, sclera=white, iris=cyan, lashes=black, mouth=dark red, clothes=grey, bg=green.\n"
+                    "Bangs/hair partially covering an eyebrow, or a monocle/glasses/eyepatch over one eye, is normal character styling—do NOT choose missing_eyes_or_brows for covered features when visible eyes/brows are segmented."
                 ),
                 decisions.media_spec(strip_path, resolution="high"),
             ]
@@ -725,7 +726,11 @@ def audit_partmap(
             defect = "clean"
         align_recommended = defect == "shifted_or_scaled" and defect_prob >= DEFECT_PROB_THRESHOLD
         source_failed = defect not in ("clean", "shifted_or_scaled") and (
-            score_val < AREA_FLAG_SCORE or defect_prob >= SOURCE_DEFECT_PROB_THRESHOLD
+            defect == "major_corruption"
+            or (
+                score_val < 76
+                and (score_val < AREA_FLAG_SCORE or defect_prob >= SOURCE_DEFECT_PROB_THRESHOLD)
+            )
         )
         reason, note = _defect_info("partmap", defect) if defect != "clean" else ("Partmap looks clean.", "")
         return {
@@ -776,7 +781,8 @@ def audit_sliced_puppet(
                     "Image 1 (Upper Face & Cutout): 1. CUTOUT (DARK CHECKER), 2. FACE WITHOUT BROWS, "
                     "3. BROWS LIFTED UP, 4. SIMULATED BLINK, 5. SIMULATED GAZE SHIFT.\n"
                     "Image 2 (Mouths & Expressions): MOUTH frames (CLOSED/HALF/OPEN/ROUND/WIDE) and "
-                    "EXPR <NAME> REST vs TALK composites."
+                    "EXPR <NAME> REST vs TALK composites.\n"
+                    "If the character wears a monocle, glasses, eyepatch, or heavy bangs covering one brow/eye, treat that accessory or hair occlusion as intentional character design rather than a broken mask or missing brow."
                 ),
                 decisions.text("Image 1 — Upper Face & Cutout:"),
                 decisions.media_spec(upper_path, resolution="high"),
@@ -870,13 +876,18 @@ def audit_sliced_puppet(
                     },
                 )
 
+            expr_rest_note = (
+                " (Note: EXPR REST is an upper-face-only overlay—eyes, brows, and cheeks; the mouth stays neutral at rest because speaking visemes animate separately, so a subtle/relaxed brow or eye smile is clean.)"
+                if has_mux_expr
+                else ""
+            )
             for eid in exprs:
                 questions[f"expr_{eid}_score"] = decisions.score(
-                    f"Inspect panels 'EXPR {eid.upper()} REST' and 'EXPR {eid.upper()} TALK' in Image 2: how clean and natural is the '{eid}' expression?",
+                    f"Inspect panels 'EXPR {eid.upper()} REST' and 'EXPR {eid.upper()} TALK' in Image 2: how clean and natural is the '{eid}' expression?{expr_rest_note}",
                     EXPR_LEVELS,
                 )
                 questions[f"expr_{eid}_defect"] = decisions.choice(
-                    f"Inspect panels 'EXPR {eid.upper()} REST' and 'EXPR {eid.upper()} TALK' in Image 2: what is the main defect (if any)?",
+                    f"Inspect panels 'EXPR {eid.upper()} REST' and 'EXPR {eid.upper()} TALK' in Image 2: what is the main defect (if any)?{expr_rest_note}",
                     {
                         "clean": "Clean expressive emotion at rest and seamless speaking mouth in TALK.",
                         "double_brows": "Two stacked sets of eyebrows (resting brows peeking beneath expression brows).",
@@ -1020,8 +1031,11 @@ def audit_sliced_puppet(
                 slicer_patch["expr_erode_iters"] = 9
                 slicer_patch["expr_diff_thresh"] = 20.0
                 slice_issues.append(_issue_entry("expression", ed, esrc, [f"expr_{eid}"], es, ep, detail_tag=eid))
-            elif ed in ("no_expression_change", "distorted_face"):
+            elif ed == "distorted_face":
                 if ep >= SOURCE_DEFECT_PROB_THRESHOLD or (es is not None and es < AREA_FLAG_SCORE):
+                    source_issues.append(_issue_entry("expression", ed, esrc, [f"expr_{eid}"], es, ep, detail_tag=eid))
+            elif ed == "no_expression_change":
+                if (es is not None and es < AREA_FLAG_SCORE) or (ep >= 0.78 and (es is None or es < PASS_SCORE)):
                     source_issues.append(_issue_entry("expression", ed, esrc, [f"expr_{eid}"], es, ep, detail_tag=eid))
         if forced_brows:
             slicer_patch["force_covers_brows"] = forced_brows
@@ -1035,8 +1049,24 @@ def audit_sliced_puppet(
                 scores["partmap"] = pm_s
             if partmap_audit.get("source_failed"):
                 pm_d = str(partmap_audit.get("defect") or "major_corruption")
-                defects["partmap"] = pm_d
-                source_issues.append(_issue_entry("partmap", pm_d, "partmap", ["face", "eye_L", "eye_R", "brows", "mouth"], pm_s, float(partmap_audit.get("defect_prob") or 0.8)))
+                mouth_recovered = (
+                    pm_d == "missing_mouth"
+                    and scores.get("mouth", 0) >= PASS_SCORE
+                    and defects.get("mouth_slice") == "clean"
+                )
+                eyes_brows_clean = (
+                    pm_d == "missing_eyes_or_brows"
+                    and scores.get("brows", PASS_SCORE) >= PASS_SCORE
+                    and scores.get("gaze", PASS_SCORE) >= PASS_SCORE
+                    and scores.get("blink", PASS_SCORE) >= PASS_SCORE
+                    and defects.get("brows", "clean") == "clean"
+                    and defects.get("gaze", "clean") == "clean"
+                )
+                if mouth_recovered or eyes_brows_clean:
+                    defects["partmap"] = "clean"
+                else:
+                    defects["partmap"] = pm_d
+                    source_issues.append(_issue_entry("partmap", pm_d, "partmap", ["face", "eye_L", "eye_R", "brows", "mouth"], pm_s, float(partmap_audit.get("defect_prob") or 0.8)))
 
         if not scores:
             return None

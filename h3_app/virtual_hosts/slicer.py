@@ -224,6 +224,48 @@ def _chroma_key_rgba(rgb: np.ndarray, *, mode: str = "balanced") -> tuple[np.nda
             except Exception:
                 bg_mask = bg_mask | enclosed_core
 
+        # Also key narrow shaded/anti-aliased chroma-green slits trapped behind thin stray hair strands
+        # near the exterior silhouette border, capped by component area so green clothing stays intact.
+        if clean_mode == "tight_green":
+            slit_gdom, slit_g = 42.0, 85.0
+        elif clean_mode == "aggressive_despill":
+            slit_gdom, slit_g = 22.0, 65.0
+        else:
+            slit_gdom, slit_g = 28.0, 75.0
+        near_border = _dilate_mask(bg_mask, size=45) & (~bg_mask)
+        slit_cand = (
+            near_border
+            & (green_dom >= slit_gdom)
+            & (g >= slit_g)
+            & (g > r * 1.45)
+            & (g > b * 1.35)
+        )
+        if np.any(slit_cand):
+            max_slit_px = max(1, int(h * w * 0.015))
+            try:
+                from scipy import ndimage
+
+                slit_lbl, slit_n = ndimage.label(slit_cand)
+                if slit_n > 0:
+                    slit_sizes = ndimage.sum(slit_cand, slit_lbl, range(1, slit_n + 1))
+                    keep_slit = [i + 1 for i, sz in enumerate(slit_sizes) if sz < max_slit_px]
+                    if keep_slit:
+                        slit_mask = np.isin(slit_lbl, keep_slit)
+                        # Absorb adjacent `cand` fringe pixels connected to accepted narrow hair slits.
+                        near_cand = near_border & cand
+                        nc_lbl, _ = ndimage.label(near_cand | slit_mask)
+                        nc_ids = np.unique(nc_lbl[slit_mask])
+                        nc_ids = nc_ids[nc_ids > 0]
+                        if len(nc_ids):
+                            nc_sizes = ndimage.sum(near_cand | slit_mask, nc_lbl, nc_ids)
+                            keep_nc = [int(cid) for cid, sz in zip(nc_ids, nc_sizes) if sz < max_slit_px]
+                            if keep_nc:
+                                slit_mask = slit_mask | np.isin(nc_lbl, keep_nc)
+                        bg_mask = bg_mask | slit_mask
+            except Exception:
+                if int(np.count_nonzero(slit_cand)) < max_slit_px:
+                    bg_mask = bg_mask | slit_cand
+
     # Ink-preserving RGB-guided sub-pixel alpha + algebraic unmixing + strict alpha<=0.05 RGB bleed.
     fg_mask = ~bg_mask
     rgb_f = rgb.astype(np.float32) / 255.0
@@ -247,9 +289,13 @@ def _chroma_key_rgba(rgb: np.ndarray, *, mode: str = "balanced") -> tuple[np.nda
         rgb_f, alpha_f, band_mask, radius=4, bg_color=(bg / 255.0), cv2=cv2_mod
     )
     out_rgb_f = np.where((alpha_f >= 0.85)[..., None], rgb_f, unmixed_f)
+    solid_green_rim = np.zeros((h, w), dtype=bool)
     if bg_is_green:
-        # Subtle green-channel despill strictly on semi-transparent green-dominant edge pixels.
-        despill_band = _dilate_mask(bg_mask, size=despill_sz) & (green_dom > 2.0) & (alpha_f < 0.85)
+        # Despill both semi-transparent fringe and strongly green-tinted solid rim pixels near bg_mask,
+        # while keeping non-green dark ink lines (green_dom <= 8.0) bit-exact.
+        near_despill = _dilate_mask(bg_mask, size=despill_sz)
+        solid_green_rim = near_despill & (alpha_f >= 0.85) & (green_dom > 8.0)
+        despill_band = near_despill & (green_dom > 2.0) & ((alpha_f < 0.85) | (green_dom > 8.0))
         if np.any(despill_band):
             rb_cap = np.maximum(out_rgb_f[despill_band, 0], out_rgb_f[despill_band, 2])
             if clean_mode == "aggressive_despill":
@@ -258,7 +304,8 @@ def _chroma_key_rgba(rgb: np.ndarray, *, mode: str = "balanced") -> tuple[np.nda
     # Bleed foreground RGB into transparent pixels (alpha <= 0.05) so bilinear filtering never pulls green/black.
     out_rgb_f = edge_matte.bleed_transparent_rgb(out_rgb_f, alpha_f, alpha_thresh=0.05)
     alpha = np.clip(np.round(alpha_f * 255.0), 0, 255).astype(np.uint8)
-    out_rgb = np.where((alpha_f >= 0.85)[..., None], rgb, np.clip(np.round(out_rgb_f * 255.0), 0, 255).astype(np.uint8))
+    keep_exact = (alpha_f >= 0.85) & (~solid_green_rim)
+    out_rgb = np.where(keep_exact[..., None], rgb, np.clip(np.round(out_rgb_f * 255.0), 0, 255).astype(np.uint8))
     return out_rgb, alpha
 
 
@@ -562,6 +609,59 @@ def _erode_mask(mask_bool: np.ndarray, iterations: int = 1) -> np.ndarray:
         return ndimage.binary_erosion(mask_bool, iterations=iterations)
     except Exception:
         return mask_bool
+
+
+def _close_disk(mask_bool: np.ndarray, radius: int) -> np.ndarray:
+    """Morphological closing with an elliptical/disk kernel of `radius` pixels."""
+    r = max(0, int(radius))
+    if r <= 0 or not np.any(mask_bool):
+        return mask_bool.copy()
+    k = r * 2 + 1
+    try:
+        import cv2
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        return cv2.morphologyEx(
+            mask_bool.astype(np.uint8),
+            cv2.MORPH_CLOSE,
+            kernel,
+            borderType=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        ) > 0
+    except Exception:
+        pass
+    try:
+        from scipy import ndimage
+
+        yg, xg = np.ogrid[-r:r + 1, -r:r + 1]
+        disk = (xg * xg + yg * yg) <= (r * r)
+        return ndimage.binary_closing(mask_bool, structure=disk)
+    except Exception:
+        return mask_bool
+
+
+def _recover_iris_outline_ring(
+    scl_m: np.ndarray,
+    ir_raw: np.ndarray,
+    eye_gate: np.ndarray,
+    exclude_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Recover thin AI-drawn `#000000` (and AA fringe) rings trapped between iris and sclera.
+
+    Morphological closing of `scl_m | ir_raw` fills narrow interior gaps between the
+    painted iris and sclera without touching exterior upper/lower lash lines.
+    """
+    if not np.any(scl_m) or not np.any(ir_raw):
+        return np.zeros_like(ir_raw, dtype=bool)
+    ir_box = _bbox_of(ir_raw, pad=0)
+    if not ir_box:
+        return np.zeros_like(ir_raw, dtype=bool)
+    ring_r = max(3, min(6, int(round(min(ir_box[2], ir_box[3]) * 0.065))))
+    closed_eye = _fill_holes(_close_disk(scl_m | ir_raw, ring_r))
+    ring = closed_eye & (~(scl_m | ir_raw)) & _dilate_mask(ir_raw, size=ring_r * 2 + 1) & eye_gate
+    if exclude_mask is not None:
+        ring = ring & (~exclude_mask)
+    return ring
 
 
 def _padded_box_mask(
@@ -1431,13 +1531,21 @@ def slice_and_pack_bcpuppet(
         eye_gate = side_mask & _padded_box_mask(
             xx, yy, ab, pad_x=max(24, int(ab[2] * 0.65)), pad_top=max(20, int(ab[3] * 0.55)),
         )
-        eye_core = _largest_component((sclera_m | iris_m) & eye_gate)
+        scl_m = sclera_m & eye_gate
+        ir_filled = _fill_holes(ir_seed) & eye_gate
+        pupil_holes = ir_filled & (~ir_seed)
+        eye_lashes_raw = lashes_m & (~pupil_holes)
+        ir_raw = ir_filled & (~eye_lashes_raw)
+        iris_ring = _recover_iris_outline_ring(scl_m, ir_raw, eye_gate, hair_all_m | brows_m)
+        ir_m = _fill_holes(ir_raw | iris_ring) & eye_gate
+        eye_lashes_pool = eye_lashes_raw & (~iris_ring)
+        eye_core = _largest_component((scl_m | ir_m) & eye_gate)
         if not np.any(eye_core):
-            eye_core = (sclera_m | iris_m) & eye_gate
+            eye_core = (scl_m | ir_m) & eye_gate
         if np.any(eye_core):
             # Attach only lashes directly touching sclera/iris within a tight margin (excludes nose/muzzle lineart).
             ec_box = _bbox_of(eye_core, pad=0)
-            eye_lashes = _components_touching_seed(lashes_m & eye_gate, _dilate_mask(eye_core, 5), bridge_size=3)
+            eye_lashes = _components_touching_seed(eye_lashes_pool & eye_gate, _dilate_mask(eye_core, 5), bridge_size=3)
             if ec_box:
                 eye_lashes &= _padded_box_mask(
                     xx, yy, ec_box,
@@ -1447,7 +1555,7 @@ def slice_and_pack_bcpuppet(
                 )
             pm_eye_m = eye_core | eye_lashes
         else:
-            pm_eye_m = (sclera_m | iris_m | lashes_m) & eye_gate
+            pm_eye_m = (scl_m | ir_m | eye_lashes_pool) & eye_gate
         # Clip blink diff tightly around pm_eye_m (upper lid closes down to the lower rim, never below it).
         pm_box = _bbox_of(pm_eye_m, pad=0)
         if pm_box:
@@ -1487,20 +1595,19 @@ def slice_and_pack_bcpuppet(
             extra={"role": f"lid_{side}"},
         )
         # Open eye sclera + lashes + iris (keep base_rgb exact at neutral gaze; fill catchlights inside iris)
-        scl_m = sclera_m & eye_gate
-        ir_m = _fill_holes(ir_seed) & (~lashes_m) & eye_gate
+        scl_opening_bool = _fill_holes((scl_m | ir_m) & (~eye_lashes_pool)) & eye_gate
         scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
         eye_base_rgb = base_rgb.copy()
         if np.any(ir_m):
             erase_ir = (
-                (_dilate_mask(ir_m, size=(cfg.iris_erase_dilate * 2 + 1)) & (scl_m | ir_m) & (~lashes_m))
+                (_dilate_mask(ir_m, size=(cfg.iris_erase_dilate * 2 + 1)) & scl_opening_bool)
                 if cfg.iris_erase_dilate > 0
-                else ir_m
+                else (ir_m & scl_opening_bool)
             )
             eye_base_rgb[erase_ir] = scl_color
         eye_a = np.minimum(_feather_mask(_dilate_mask(pm_eye_m, 5), 2), fg_alpha)
         mask_tex = f"textures/eye_{side}_mask.png"
-        scl_opening = _feather_mask((scl_m | ir_m) & (~lashes_m), 1)
+        scl_opening = _feather_mask(scl_opening_bool, 1)
         opening = scl_opening > 127
         eye_areas.append(int(np.count_nonzero(opening)))
         if not np.any(opening & lids_changed_all):

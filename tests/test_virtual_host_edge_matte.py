@@ -137,3 +137,138 @@ def test_nextgen_pack_emits_webp_and_loads_in_store(tmp_path: Path):
     # Legacy fallback thumbnail extraction handles v2 .webp seamlessly
     thumb_path, thumb_mime = store.resolve_thumbnail_path(entry["id"])
     assert thumb_path.is_file() and thumb_mime == "image/webp"
+
+
+def test_chroma_key_removes_trapped_antialiased_green_hair_slit_and_rim_spill():
+    H, W = 180, 180
+    rgb = np.zeros((H, W, 3), dtype=np.uint8)
+    rgb[:, :] = (0, 177, 64)  # #00B140 chroma green backdrop
+
+    # Dark-brown ponytail / torso silhouette
+    rgb[20:160, 45:140] = (46, 36, 32)
+    # Black ink outline along top & right edge
+    rgb[20:22, 45:140] = (20, 16, 16)
+    # Thin 2px stray hair strand trapping an anti-aliased shaded green slit (measured from screenshot)
+    rgb[65:125, 40:42] = (38, 30, 28)
+    rgb[75:93, 42:46] = (48, 107, 59)  # trapped slit (gdom=48)
+    # Solid green-spilled dark-hair rim 3px inside silhouette
+    rgb[110:128, 47:50] = (45, 92, 50)
+    # Interior green eye well away (>25px) from outer silhouette border
+    rgb[52:68, 92:108] = (40, 190, 90)
+    # Large forest-green dress block (>2% of image area) touching the bottom border, bounded by ink line art
+    rgb[140:180, 73:132] = (20, 16, 16)
+    rgb[140:180, 75:130] = (28, 118, 62)
+
+    out_rgb, alpha = slicer._chroma_key_rgba(rgb, mode="balanced")
+
+    # 1. Trapped anti-aliased green hair slit MUST be keyed out cleanly
+    assert int(alpha[80:88, 43:45].max()) == 0
+    # 2. Solid green-spilled dark-hair rim MUST be despilled (gdom <= 2)
+    rim = out_rgb[112:126, 47:50].astype(np.int16)
+    rim_gdom = rim[..., 1] - np.maximum(rim[..., 0], rim[..., 2])
+    assert int(rim_gdom.max()) <= 2
+    # 3. No visible green residue (gdom > 15) anywhere on opaque hair pixels
+    hair = out_rgb[70:130, 40:60].astype(np.int16)
+    hair_a = alpha[70:130, 40:60] > 128
+    hair_gdom = hair[..., 1] - np.maximum(hair[..., 0], hair[..., 2])
+    assert int((hair_gdom[hair_a] > 15).sum()) == 0
+    # 4. Non-green black ink outline stays 100% bit-exact
+    np.testing.assert_array_equal(out_rgb[20, 90], rgb[20, 90])
+    # 5. Interior green eye and large bottom green dress stay solid & untouched
+    assert int(alpha[58:62, 98:102].min()) == 255
+    np.testing.assert_array_equal(out_rgb[60, 100], rgb[60, 100])
+    assert int(alpha[155:170, 90:115].min()) == 255
+    np.testing.assert_array_equal(out_rgb[160, 100], rgb[160, 100])
+
+
+def test_recover_iris_outline_ring_absorbs_black_ring_without_eating_lashes():
+    from scipy import ndimage
+
+    H, W = 120, 160
+    yy, xx = np.mgrid[0:H, 0:W]
+    cy, cx = 64, 80
+
+    # Oval eye opening (sclera + iris) where the large chibi iris spans top-to-bottom
+    eye_oval = ((xx - cx) / 52.0) ** 2 + ((yy - cy) / 27.0) ** 2 <= 1.0
+    # Large chibi iris in center with a 3px #000000 outline ring separating left/right sclera
+    dist_c = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+    ir_raw = (dist_c <= 25.0) & eye_oval
+    ring_true = (dist_c > 25.0) & (dist_c <= 28.0) & eye_oval
+    scl_m = eye_oval & (dist_c > 28.0)
+
+    # Thick upper eyelash band curving along the exterior top rim of the eye opening
+    upper_lash = (
+        (((xx - cx) / 56.0) ** 2 + ((yy - (cy - 4)) / 32.0) ** 2 <= 1.0)
+        & (~eye_oval)
+        & (yy < cy - 6)
+    )
+    lashes_m = ring_true | upper_lash
+    eye_gate = np.ones((H, W), dtype=bool)
+
+    # Sanity: without ring recovery, opening is split into 3 disconnected pieces
+    _, n_before = ndimage.label((scl_m | ir_raw) & (~lashes_m))
+    assert n_before >= 3
+
+    ring = slicer._recover_iris_outline_ring(scl_m, ir_raw, eye_gate, np.zeros((H, W), dtype=bool))
+    ir_m = slicer._fill_holes(ir_raw | ring) & eye_gate
+    eye_lashes_pool = lashes_m & (~ring)
+    scl_opening = slicer._fill_holes((scl_m | ir_m) & (~eye_lashes_pool)) & eye_gate
+
+    # 1. All interior side-ring pixels between iris and sclera are recovered
+    side_ring = ring_true & (np.abs(yy - cy) <= 10)
+    assert np.all(ring[side_ring])
+    # 2. Resulting sclera opening is a single connected component (zero vertical slits)
+    _, n_after = ndimage.label(scl_opening)
+    assert n_after == 1
+    # 3. Exterior upper eyelash band remains intact and is NOT eaten into ir_m or scl_opening
+    assert int((upper_lash & ring).sum()) == 0
+    assert int((upper_lash & eye_lashes_pool).sum()) == int(upper_lash.sum())
+    assert int((upper_lash & scl_opening).sum()) == 0
+    # 4. Sclera erase clears the dark iris outline ring cleanly
+    base_rgb = np.full((H, W, 3), (248, 248, 250), dtype=np.uint8)
+    base_rgb[ring_true] = (20, 14, 12)
+    erase_ir = slicer._dilate_mask(ir_m, size=3) & scl_opening
+    eye_rgb = base_rgb.copy()
+    eye_rgb[erase_ir] = (248, 248, 250)
+    assert int((eye_rgb[side_ring, 0] < 200).sum()) == 0
+
+
+def test_enclosed_pupil_hole_stays_inside_iris_and_clears_from_sclera():
+    H, W = 96, 128
+    yy, xx = np.mgrid[0:H, 0:W]
+    cy, cx = 48, 64
+
+    eye_oval = ((xx - cx) / 42.0) ** 2 + ((yy - cy) / 22.0) ** 2 <= 1.0
+    dist_c = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+    # Cyan iris with an enclosed #000000 pupil hole labeled as lashes (Duke / Vale pattern)
+    pupil_m = dist_c <= 6.0
+    ir_seed = (dist_c <= 18.0) & (~pupil_m)
+    scl_m = eye_oval & (dist_c > 18.0)
+    upper_lash = (
+        (((xx - cx) / 45.0) ** 2 + ((yy - (cy - 4)) / 24.0) ** 2 <= 1.0)
+        & (~eye_oval)
+        & (yy < cy - 5)
+    )
+    lashes_m = pupil_m | upper_lash
+    eye_gate = np.ones((H, W), dtype=bool)
+
+    ir_filled = slicer._fill_holes(ir_seed) & eye_gate
+    pupil_holes = ir_filled & (~ir_seed)
+    eye_lashes_raw = lashes_m & (~pupil_holes)
+    ir_raw = ir_filled & (~eye_lashes_raw)
+    iris_ring = slicer._recover_iris_outline_ring(scl_m, ir_raw, eye_gate, np.zeros((H, W), dtype=bool))
+    ir_m = slicer._fill_holes(ir_raw | iris_ring) & eye_gate
+    eye_lashes_pool = eye_lashes_raw & (~iris_ring)
+    scl_opening = slicer._fill_holes((scl_m | ir_m) & (~eye_lashes_pool)) & eye_gate
+
+    # 1. Enclosed pupil stays inside moving iris, NOT in static lashes
+    assert np.all(ir_m[pupil_m])
+    assert int((eye_lashes_pool & pupil_m).sum()) == 0
+    # 2. Exterior upper lash stays untouched in eye_lashes_pool
+    assert int((eye_lashes_pool & upper_lash).sum()) == int(upper_lash.sum())
+    # 3. Erasing ir_m clears the dark pupil dot cleanly from open sclera
+    base_rgb = np.full((H, W, 3), (246, 241, 236), dtype=np.uint8)
+    base_rgb[pupil_m] = (10, 10, 12)
+    eye_rgb = base_rgb.copy()
+    eye_rgb[ir_m & scl_opening] = (246, 241, 236)
+    assert int((eye_rgb[pupil_m, 0] < 200).sum()) == 0

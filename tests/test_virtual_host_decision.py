@@ -548,3 +548,69 @@ def test_routes_expose_decision_config_and_forward_auto_regenerate(tmp_path: Pat
     assert resp.status_code == 200
     assert seen_build_kwargs[0]["auto_regenerate"] is False
     assert "1 layer flagged for regeneration" in resp.json()["run"]["result"]["status"]
+
+
+def test_false_positive_partmap_and_subtle_smile_flags_suppressed(tmp_path: Path, monkeypatch):
+    _base, _pm, _bald, paths = _write_compact_fixture(tmp_path)
+    puppet_bytes, _thumb = slicer.slice_and_pack_bcpuppet(
+        name="FalsePosCheck",
+        style="chibi",
+        base_path=paths["base"],
+        partmap_path=paths["partmap"],
+        bald_path=paths["bald"],
+        lids_path=paths["mux_lids_open"],
+        mouth_paths={"open": paths["mux_lids_open"], "wide": paths["mux_smile_wide"], "round": paths["mux_surprised_round"]},
+        expression_paths={"smile": paths["mux_smile_wide"], "surprised": paths["mux_surprised_round"]},
+        mux_expressions={"smile", "surprised"},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+
+    monkeypatch.setattr(decisions, "key_or_none", lambda *_a, **_kw: "fake-key")
+    monkeypatch.setattr(decisions, "prepare_input_blocks", lambda *_a, **_kw: [decisions.text("x")])
+
+    # 1. Finch case: high-scoring partmap (80/100) with non-corruption label should NOT fail source_failed
+    monkeypatch.setattr(
+        decisions,
+        "decide",
+        lambda *_a, **_kw: {"quality": _score(3.2), "defect": _choice("missing_eyes_or_brows", 0.72)},
+    )
+    pm_res = vh_decision.audit_partmap(paths["base"], paths["partmap"])
+    assert pm_res is not None
+    assert pm_res["score"] == 80
+    assert pm_res["source_failed"] is False
+
+    # 2. Vale + Duke case: missing_mouth suppressed when sliced mouth is clean & >= PASS_SCORE,
+    #    and subtle smile no_expression_change (score=67, prob=0.65) suppressed.
+    monkeypatch.setattr(
+        decisions,
+        "decide",
+        lambda *_a, **_kw: _clean_slice_answers({
+            "mouth_score": _score(3.2),
+            "mouth_slice_defect": _choice("clean", 0.90),
+            "expr_smile_score": _score(2.68),
+            "expr_smile_defect": _choice("no_expression_change", 0.65),
+        }),
+    )
+    res_ok = vh_decision.audit_sliced_puppet(
+        puppet_bytes,
+        pipeline="compact",
+        partmap_audit={"score": 69, "defect": "missing_mouth", "source_failed": True, "defect_prob": 0.72},
+    )
+    assert res_ok is not None
+    assert res_ok["defects"]["partmap"] == "clean"
+    assert res_ok["source_issues"] == []
+    assert res_ok["flagged_layers"] == []
+
+    # 3. Genuine defects MUST still flag (distorted_face or very weak no_expression_change < AREA_FLAG_SCORE)
+    monkeypatch.setattr(
+        decisions,
+        "decide",
+        lambda *_a, **_kw: _clean_slice_answers({
+            "expr_smile_score": _score(2.0),
+            "expr_smile_defect": _choice("no_expression_change", 0.65),
+        }),
+    )
+    res_bad_expr = vh_decision.audit_sliced_puppet(puppet_bytes, pipeline="compact")
+    assert res_bad_expr is not None
+    assert any(f["source_key"] == "mux_smile_wide" for f in res_bad_expr["flagged_layers"])
