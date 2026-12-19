@@ -575,6 +575,22 @@ class CloudflareTests(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3,basalt")
         self.assertEqual(popen.call_args.kwargs["env"]["H3_BASALT_MODEL"], "basalt_qwen4_35b_uncensored")
 
+    def test_notebook_prepare_muse_glimmer_15_30b_checkpoint_env(self):
+        run = load_function("run_colab_launcher", dict(
+            os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
+            ENABLE_CLOUDFLARE_TUNNEL=False, ENABLE_GRADIO_SHARE=True, DRAMA3_CHECKPOINT="auto",
+            HARU_CHECKPOINT="nvfp4", QWEN4_35B_CHECKPOINT="muse-glimmer-1.5-30b",
+            PREPARE_MINIMAX_H3=True, PREPARE_DRAMA3=False, PREPARE_QWEN_IMAGE=False, PREPARE_HARU=False,
+            PREPARE_QWEN4_35B=True,
+        ))
+        proc = Mock(pid=12345, stdout=io.StringIO("[h3-run] MiniMax H3 is ready at http://127.0.0.1:7860\n"))
+        proc.poll.return_value = 0
+        proc.wait.return_value = 0
+        with patch.object(subprocess, "Popen", return_value=proc) as popen, contextlib.redirect_stdout(io.StringIO()):
+            run("fixture.sh")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3,basalt")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_BASALT_MODEL"], "basalt_muse_glimmer_15_30b")
+
     def test_notebook_preserves_gradio_share_when_tailscale_client_is_set(self):
         run = load_function("run_colab_launcher", dict(
             os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
