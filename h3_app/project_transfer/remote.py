@@ -704,24 +704,7 @@ def push_remote_projects(
             target: dict[str, Any] = {}
             plan = None
 
-            if conflict == "overwrite":
-                tracker.update_item(
-                    idx,
-                    phase="Checking",
-                    progress=0.02,
-                    detail="Checking remote server…",
-                    single_desc=f"Checking {display} on remote server…",
-                    force=True,
-                )
-                # Hash local project while Workshop hashes destination project in parallel.
-                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-push-ovw") as ovw_pool:
-                    target_fut = ovw_pool.submit(fetch_overwrite_target, kind, project_id, name)
-                    plan = build_project_export_plan(
-                        kind, project_id, store=store, runtime=runtime,
-                        storyboard_takes=takes_mode, compute_digests=True,
-                    )
-                    target = target_fut.result()
-            elif conflict == "skip":
+            if conflict in {"overwrite", "skip"}:
                 tracker.update_item(
                     idx,
                     phase="Checking",
@@ -756,12 +739,22 @@ def push_remote_projects(
                 single_desc=f"Preparing {display}…",
                 force=True,
             )
-            if conflict == "overwrite" and (tree_digest := target.get("tree_digest")):
-                if plan is None:
-                    plan = build_project_export_plan(
-                        kind, project_id, store=store, runtime=runtime,
-                        storyboard_takes=takes_mode, compute_digests=True,
+
+            def report_packaging(phase: str, done: int, total: int, _files: int, _count: int) -> None:
+                check_item_cancel(idx)
+                if phase == "packaging" and total:
+                    tracker.update_item(
+                        idx, phase="Preparing", progress=0.04 + 0.01 * done / total,
+                        detail=f"Packaging {format_bytes(done)} / {format_bytes(total)}",
+                        single_desc=f"Packaging {display}… {done / total:.0%}",
                     )
+
+            if conflict == "overwrite" and (tree_digest := target.get("tree_digest")):
+                # Only read the media for hashing when there is a destination to compare.
+                plan = build_project_export_plan(
+                    kind, project_id, store=store, runtime=runtime,
+                    storyboard_takes=takes_mode, compute_digests=True,
+                )
                 if plan.portable_digest == tree_digest:
                     immediate = _transfer_result(
                         kind, project_id, plan.display_name,
@@ -780,6 +773,7 @@ def push_remote_projects(
                     export_project_delta_archive(
                         kind, project_id, archive, store=store, runtime=runtime,
                         storyboard_takes=takes_mode, known_digests=known, plan=plan,
+                        on_progress=report_packaging,
                     )
                     upload_params["expected_local_digest"] = str(tree_digest)
             if not archive.exists():
@@ -787,7 +781,7 @@ def push_remote_projects(
                 extra = {"plan": plan} if plan is not None else {}
                 export_project_archive(
                     kind, project_id, archive, store=store, runtime=runtime,
-                    storyboard_takes=takes_mode, **extra,
+                    storyboard_takes=takes_mode, on_progress=report_packaging, **extra,
                 )
             check_item_cancel(idx)
             if total_items > 1:

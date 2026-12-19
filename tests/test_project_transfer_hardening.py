@@ -27,6 +27,68 @@ from h3_ui.project_transfer import install_project_transfer_routes
 from tests.test_project_transfer import _make_workspace, _serve_fastapi
 
 
+def test_invalid_manifest_schema_version_is_an_import_error(tmp_path):
+    path = tmp_path / "bad.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({"schema_version": ["1"]}))
+    with pytest.raises(H3Error, match="schema version"):
+        import_project_archive(path, store=None, runtime=None)
+
+
+def test_first_overwrite_push_does_not_hash_media(tmp_path, monkeypatch):
+    import io
+
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"video" * 100)
+    plan = transfer_archive._ExportPlan("storyboard", "demo")
+    plan.add_file(media, "media/clip.mp4")
+    monkeypatch.setattr("h3_app.project_transfer.service.build_project_export_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(remote, "build_project_export_plan", lambda *a, **kw: pytest.fail("unexpected comparison"))
+    monkeypatch.setattr(plan, "populate_digests", lambda: pytest.fail("unexpected hash pass"))
+
+    def serve(request):
+        if request.url.path.endswith("/overwrite"):
+            return httpx.Response(200, json={})
+        assert request.method == "PUT"
+        with zipfile.ZipFile(io.BytesIO(request.read())) as archive:
+            assert archive.read("media/clip.mp4") == media.read_bytes()
+            assert "delta" not in json.loads(archive.read("manifest.json"))
+        return httpx.Response(200, json={"status": "imported", "message": "Uploaded"})
+
+    monkeypatch.setattr(remote, "http_client_options", lambda _: {"transport": httpx.MockTransport(serve)})
+    result, = remote.push_remote_projects(
+        "http://peer", [("storyboard", "demo")], store=None, runtime=None,
+        conflict="overwrite", storyboard_takes="all", progress=lambda _: None,
+    )
+    assert result["status"] == "imported"
+
+
+def test_packaging_multiple_chunks_and_changed_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(transfer_archive, "IO_CHUNK_BYTES", 64)
+    folder = tmp_path / "assets"
+    folder.mkdir()
+    media = folder / "video.mp4"
+    media.write_bytes(bytes(range(255)) * 3)
+    (folder / "empty").touch()
+    (folder / "notes.txt").write_bytes(b"abc" * 100)
+    plan = transfer_archive._ExportPlan("storyboard", "demo")
+    plan.add_dir(folder, "media")
+    plan.add_dir(folder, "media")
+    destination = tmp_path / "archive.zip"
+    events = []
+    transfer_archive._write_planned_archive(plan, destination, on_progress=lambda *args: events.append(args))
+    assert events[-1] == ("packaging", 1065, 1065, 3, 3)
+    with zipfile.ZipFile(destination) as archive:
+        for path in folder.iterdir():
+            assert archive.read("media/" + path.name) == path.read_bytes()
+    previous = destination.read_bytes()
+    media.write_bytes(b"changed")
+    with pytest.raises(H3Error, match="changed during export"):
+        transfer_archive._write_planned_archive(plan, destination)
+    assert destination.read_bytes() == previous
+    assert not list(tmp_path.glob("*.partial"))
+
+
 @pytest.mark.parametrize("fault", ["changed_etag", "wrong_offset", "wrong_total", "oversized_body"])
 def test_invalid_resume_restarts_with_a_whole_archive(tmp_path, monkeypatch, fault):
     archive = tmp_path / "source.zip"

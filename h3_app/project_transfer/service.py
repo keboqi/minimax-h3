@@ -101,6 +101,7 @@ def export_project_delta_archive(
     known_digests: Iterable[str] = (),
     plan: _ExportPlan | None = None,
     storyboard_takes: str = "all",
+    on_progress: Callable[[str, int, int, int, int], None] | None = None,
 ) -> Path:
     """Export an incremental delta archive omitting content assets already present in ``known_digests``."""
     if plan is None:
@@ -111,7 +112,30 @@ def export_project_delta_archive(
         plan.populate_digests()
 
     known = {str(d).lower() for d in known_digests if _is_sha256_hex(str(d).lower())}
-    return _write_planned_archive(plan, destination, delta=True, known_digests=known)
+    return _write_planned_archive(plan, destination, delta=True, known_digests=known, on_progress=on_progress)
+
+
+def _read_manifest(archive: zipfile.ZipFile) -> dict[str, Any]:
+    """Validate the archive and its schema before selecting a project importer."""
+    _validate_archive(archive)
+    try:
+        if archive.getinfo("manifest.json").file_size > _MAX_METADATA_BYTES:
+            raise H3Error("Archive manifest is too large.")
+        manifest = json.loads(archive.read("manifest.json"))
+    except (KeyError, ValueError) as exc:
+        raise H3Error("Invalid project archive: missing manifest.json.") from exc
+    if not isinstance(manifest, dict):
+        raise H3Error("Invalid project archive manifest.")
+    try:
+        version = int(manifest.get("schema_version") or 0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise H3Error("Invalid project archive schema version.") from exc
+    if version <= 0 or version > TRANSFER_SCHEMA_VERSION:
+        raise H3Error(f"Project archive schema version {version} requires a newer Prism version.")
+    kind = str(manifest.get("kind") or "")
+    if kind not in PROJECT_KINDS:
+        raise H3Error(f"Unsupported project kind in archive: {kind!r}")
+    return manifest
 
 
 def import_project_archive(
@@ -132,21 +156,8 @@ def import_project_archive(
     if not archive_path.is_file():
         raise H3Error("Project archive file was not found.")
     with PROJECT_TRANSFER_LOCK, zipfile.ZipFile(archive_path, "r") as archive:
-        _validate_archive(archive)
-        try:
-            if archive.getinfo("manifest.json").file_size > _MAX_METADATA_BYTES:
-                raise H3Error("Archive manifest is too large.")
-            manifest = json.loads(archive.read("manifest.json"))
-        except (KeyError, ValueError) as exc:
-            raise H3Error("Invalid project archive: missing manifest.json.") from exc
-        if not isinstance(manifest, dict):
-            raise H3Error("Invalid project archive manifest.")
-        version = int(manifest.get("schema_version") or 0)
-        if version <= 0 or version > TRANSFER_SCHEMA_VERSION:
-            raise H3Error(f"Project archive schema version {version} requires a newer Prism version.")
-        kind = str(manifest.get("kind") or "")
-        if kind not in PROJECT_KINDS:
-            raise H3Error(f"Unsupported project kind in archive: {kind!r}")
+        manifest = _read_manifest(archive)
+        kind = manifest["kind"]
         source_id = str(manifest.get("id") or "")
         source_name = str(manifest.get("name") or source_id)
         if expected_local_digest is not None:

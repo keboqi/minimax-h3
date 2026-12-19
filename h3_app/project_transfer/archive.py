@@ -281,44 +281,34 @@ def _same_file_as_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, ex
         return False
 
 
-def _add_zip_file(
+def _pack_file(
     archive: zipfile.ZipFile,
-    source: Path,
-    arc_name: str,
-    added: set[str],
-    *,
-    copy_buffer: memoryview | None = None,
-    on_bytes: Callable[[int], None] | None = None,
-) -> bool:
-    if arc_name in added or not source.is_file() or source.is_symlink():
-        return False
-    zinfo = zipfile.ZipInfo.from_file(source, arc_name, strict_timestamps=False)
-    if zinfo.is_dir():
-        return False
-    compress = zipfile.ZIP_STORED if source.suffix.lower() in _PRECOMPRESSED_SUFFIXES else zipfile.ZIP_DEFLATED
-    zinfo.compress_type = compress
-    if compress == zipfile.ZIP_DEFLATED:
-        zinfo._compresslevel = 1
-    if copy_buffer is not None:
-        with source.open("rb", buffering=0) as reader, archive.open(
-            zinfo, "w", force_zip64=zinfo.file_size >= (1 << 31)
-        ) as writer:
-            while n_read := reader.readinto(copy_buffer):
-                writer.write(copy_buffer[:n_read])
-                if on_bytes is not None:
-                    on_bytes(n_read)
-    else:
-        with source.open("rb") as reader, archive.open(
-            zinfo, "w", force_zip64=zinfo.file_size >= (1 << 31)
-        ) as writer:
+    entry: _PlannedFile,
+    buffer: memoryview,
+    on_bytes: Callable[[int], None] | None,
+) -> None:
+    # One non-following stat supplies both the safety check and ZIP metadata.
+    st = entry.source.lstat()
+    if not stat_mod.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns) != (entry.size, entry.mtime_ns):
+        raise H3Error(f"Project file changed during export: {entry.source.name}")
+    timestamp = time.localtime(st.st_mtime)[:6]
+    if timestamp[0] < 1980:
+        timestamp = (1980, 1, 1, 0, 0, 0)
+    elif timestamp[0] > 2107:
+        timestamp = (2107, 12, 31, 23, 59, 59)
+    info = zipfile.ZipInfo(entry.arc_name.replace(os.sep, "/"), timestamp)
+    info.external_attr = (st.st_mode & 0xffff) << 16
+    info.file_size = entry.size
+    if entry.source.suffix.lower() not in _PRECOMPRESSED_SUFFIXES:
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info._compresslevel = 1
+    with entry.source.open("rb", buffering=0) as reader, archive.open(info, "w") as writer:
+        while n := reader.readinto(buffer):
+            writer.write(buffer[:n])
             if on_bytes is not None:
-                while chunk := reader.read(IO_CHUNK_BYTES):
-                    writer.write(chunk)
-                    on_bytes(len(chunk))
-            else:
-                shutil.copyfileobj(reader, writer, length=IO_CHUNK_BYTES)
-    added.add(arc_name)
-    return True
+                on_bytes(n)
+    if info.file_size != entry.size:
+        raise H3Error(f"Project file changed during export: {entry.source.name}")
 
 
 def _iter_scandir_files(
@@ -327,6 +317,16 @@ def _iter_scandir_files(
     *,
     skip_rel: Callable[[PurePosixPath], bool] | None = None,
 ) -> Iterable[tuple[Path, str]]:
+    for entry, rel in _iter_scandir_entries(root_dir, rel_prefix, skip_rel=skip_rel):
+        yield Path(entry.path), rel
+
+
+def _iter_scandir_entries(
+    root_dir: Path,
+    rel_prefix: str = "",
+    *,
+    skip_rel: Callable[[PurePosixPath], bool] | None = None,
+) -> Iterable[tuple[os.DirEntry[str], str]]:
     """Walk ``root_dir`` deterministically while pruning skipped directories before statting children."""
     try:
         with os.scandir(root_dir) as raw_entries:
@@ -346,9 +346,9 @@ def _iter_scandir_files(
             if skip_rel is not None and skip_rel(PurePosixPath(rel)):
                 continue
             if entry.is_dir(follow_symlinks=False):
-                yield from _iter_scandir_files(Path(entry.path), rel, skip_rel=skip_rel)
+                yield from _iter_scandir_entries(Path(entry.path), rel, skip_rel=skip_rel)
             elif entry.is_file(follow_symlinks=False):
-                yield Path(entry.path), rel
+                yield entry, rel
         except OSError:
             continue
 
@@ -1181,14 +1181,18 @@ class _ExportPlan:
         self.portable_digest: str = ""
 
     def add_file(self, source: Path, arc_name: str) -> bool:
-        if arc_name in self.added or not source.is_file() or source.is_symlink():
+        if arc_name in self.added:
             return False
         try:
-            resolved = source.resolve()
-            st = os.lstat(resolved)
+            st = source.lstat()
+            if not stat_mod.S_ISREG(st.st_mode):
+                return False
+            return self._record_file(source.resolve(), arc_name, st)
         except OSError:
             return False
-        if not stat_mod.S_ISREG(st.st_mode):
+
+    def _record_file(self, resolved: Path, arc_name: str, st: os.stat_result) -> bool:
+        if arc_name in self.added or not stat_mod.S_ISREG(st.st_mode):
             return False
         self.added.add(arc_name)
         self.files.append(
@@ -1210,8 +1214,14 @@ class _ExportPlan:
     ) -> None:
         if not root_dir.is_dir():
             return
-        for path, rel in _iter_scandir_files(root_dir, skip_rel=skip_rel):
-            self.add_file(path, f"{prefix}/{rel}")
+        # The walk excludes symlinks and junctions. Resolve the root once and
+        # reuse scandir metadata instead of resolving every ancestor per file.
+        for entry, rel in _iter_scandir_entries(root_dir.resolve(), skip_rel=skip_rel):
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            self._record_file(Path(entry.path), f"{prefix}/{rel}", st)
 
     def writestr(self, arc_name: str, content: str | bytes) -> None:
         if arc_name in self.added:
@@ -1355,7 +1365,6 @@ def _write_planned_archive(
     destination = Path(destination).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.partial")
-    added: set[str] = set()
     reused_files: dict[str, dict[str, Any]] = {}
     manifest: dict[str, Any] = {
         "schema_version": TRANSFER_SCHEMA_VERSION,
@@ -1367,16 +1376,15 @@ def _write_planned_archive(
     if plan.kind == "storyboard" and plan.storyboard_takes != "all":
         manifest["storyboard_takes"] = plan.storyboard_takes
     try:
-        packed_entries = [
-            entry
-            for entry in plan.files
-            if not (
-                delta
-                and known_digests
+        packed_entries = []
+        for entry in plan.files:
+            if (
+                delta and known_digests and entry.sha256 in known_digests
                 and _ArchiveSource._is_content_asset(entry.arc_name, entry.size)
-                and entry.sha256 in known_digests
-            )
-        ]
+            ):
+                reused_files[entry.arc_name] = {"sha256": entry.sha256, "size": entry.size}
+            else:
+                packed_entries.append(entry)
         total_files = len(packed_entries)
         total_bytes = sum(entry.size for entry in packed_entries)
         done_files = 0
@@ -1395,37 +1403,16 @@ def _write_planned_archive(
                     last_report = now
                     on_progress("packaging", min(done_bytes, total_bytes), total_bytes, done_files, total_files)
 
-        copy_buffer = (
-            memoryview(bytearray(min(IO_CHUNK_BYTES, max(entry.size for entry in plan.files))))
-            if any(entry.size > 0 for entry in plan.files)
-            else None
-        )
+        largest = max((entry.size for entry in packed_entries), default=0)
+        copy_buffer = memoryview(bytearray(min(IO_CHUNK_BYTES, max(1, largest))))
         with zipfile.ZipFile(
             temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
         ) as archive:
-            for entry in plan.files:
-                if (
-                    delta
-                    and known_digests
-                    and _ArchiveSource._is_content_asset(entry.arc_name, entry.size)
-                    and entry.sha256 in known_digests
-                ):
-                    reused_files[entry.arc_name] = {"sha256": entry.sha256, "size": entry.size}
-                else:
-                    _add_zip_file(
-                        archive,
-                        entry.source,
-                        entry.arc_name,
-                        added,
-                        copy_buffer=copy_buffer,
-                        on_bytes=on_chunk_bytes if on_progress is not None else None,
-                    )
-                    done_files += 1
-                    if on_progress is not None:
-                        now = time.monotonic()
-                        if now - last_report >= 0.2 or done_files >= total_files:
-                            last_report = now
-                            on_progress("packaging", min(done_bytes, total_bytes), total_bytes, done_files, total_files)
+            for entry in packed_entries:
+                _pack_file(archive, entry, copy_buffer, on_chunk_bytes if on_progress is not None else None)
+                done_files += 1
+                if on_progress is not None:
+                    on_chunk_bytes(0)
             for inline_entry in plan.inline:
                 archive.writestr(inline_entry.arc_name, inline_entry.data)
             if delta:
