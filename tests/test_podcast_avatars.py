@@ -959,6 +959,8 @@ def test_avatar_creator_copy_prompt_and_import_base_routes(tmp_path: Path, monke
     )
     assert p_t2i.status_code == 200
     assert "chibi" in p_t2i.json()["prompt"].lower()
+    default_prompt = client.post("/podcast/api/avatars/create/prompt", json={"prompt": "glasses, green hoodie"})
+    assert default_prompt.json()["prompt"] == p_t2i.json()["prompt"]
     assert "glasses, green hoodie" in p_t2i.json()["prompt"]
     assert "#00B140" in p_t2i.json()["prompt"]
 
@@ -1830,6 +1832,7 @@ def test_avatar_styles_fixed_portrait_canvas_and_model_defaults():
     assert creator.DEFAULT_BASE_IMAGE_MODEL == "gpt_image"
     assert creator.DEFAULT_EDIT_IMAGE_MODEL == "gpt_image"
     assert creator.DEFAULT_PARTMAP_MODEL == "nano_banana"
+    assert creator.resolve_avatar_style()[0] == "chibi"
     assert list(creator.AVATAR_ASPECTS) == ["2:3"]
     assert list(creator.AVATAR_STYLES) == ["anime", "chibi", "editorial", "studio3d", "custom"]
     for style in creator.AVATAR_STYLES:

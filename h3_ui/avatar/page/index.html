@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Avatar Studio — Vidu S3 &amp; SenseNova-Realita</title>
+<title>Avatar Studio — Virtual Hosts, Vidu S3 &amp; SenseNova-Realita</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -13,27 +13,27 @@
     <div class="topbar-main">
       <div class="topbar-left">
         <div class="brand">
-          <span class="brand-badge" id="brand-badge" aria-hidden="true">S3</span>
+          <span class="brand-badge" id="brand-badge" aria-hidden="true">VH</span>
           <div class="brand-copy">
             <div class="row tight">
               <h1>Avatar Studio</h1>
-              <span class="pill quiet-pill" id="attribution-badge">Powered by Vidu S3</span>
+              <span class="pill quiet-pill" id="attribution-badge">2D Puppet Rig · 30 Hz Lip-Sync</span>
             </div>
-            <p class="small muted" id="brand-subtitle">Audio-driven acting &amp; lip-sync · Zero motion reset on KV resume</p>
+            <p class="small muted" id="brand-subtitle">Shared .bcpuppet virtual hosts for Podcast Studio, Dubbing &amp; cross-server Workshop sync</p>
           </div>
         </div>
 
         <span class="topbar-divider" aria-hidden="true"></span>
 
         <div class="seg" role="group" aria-label="Avatar engine" id="engine-seg">
-          <button type="button" class="seg-btn" data-engine="vidu_s3" aria-pressed="true">Vidu S3</button>
+          <button type="button" class="seg-btn" data-engine="vidu_s3" aria-pressed="false">Vidu S3</button>
           <button type="button" class="seg-btn" data-engine="sensenova_realita" aria-pressed="false">SenseNova-Realita</button>
-          <button type="button" class="seg-btn" data-engine="virtual_hosts" aria-pressed="false">Virtual Hosts (2D)</button>
+          <button type="button" class="seg-btn" data-engine="virtual_hosts" aria-pressed="true">Virtual Hosts (2D)</button>
         </div>
 
-        <span class="topbar-divider" data-video-mode aria-hidden="true"></span>
+        <span class="topbar-divider" data-video-mode hidden aria-hidden="true"></span>
 
-        <div class="row tight project-bar" data-video-mode>
+        <div class="row tight project-bar" data-video-mode hidden>
           <select id="project-select" class="field tight project-select" aria-label="Avatar project"></select>
           <button type="button" class="btn compact" id="new-project">New</button>
           <button type="button" class="btn quiet compact" id="rename-project">Rename</button>
@@ -46,18 +46,18 @@
 
       <div class="topbar-right">
         <span id="workshop-pill" class="pill warn mono" hidden>WORKSHOP · CPU PREP</span>
-        <button type="button" class="btn engine-trigger" id="engine-drawer-toggle" data-video-mode aria-expanded="false" aria-controls="engine-drawer" title="Configure model variant, resolution, seed, Fast draft (1×), Beat KV checkpoints, and cache">
+        <button type="button" class="btn engine-trigger" id="engine-drawer-toggle" data-video-mode hidden aria-expanded="false" aria-controls="engine-drawer" title="Configure model variant, resolution, seed, Fast draft (1×), Beat KV checkpoints, and cache">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
           <span class="mono" id="engine-summary-text">Mini · 512 → 1080p · 10.0s</span>
           <svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
         </button>
         <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>
-        <button type="button" class="btn primary h3-primary-action" id="generate-btn" data-video-mode>Generate Avatar</button>
-        <button type="button" class="btn" id="btn-vh-upload" data-vh-mode hidden>
+        <button type="button" class="btn primary h3-primary-action" id="generate-btn" data-video-mode hidden>Generate Avatar</button>
+        <button type="button" class="btn" id="btn-vh-upload" data-vh-mode>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span>Import .bcpuppet</span>
         </button>
-        <button type="button" class="btn primary h3-primary-action" id="btn-vh-open-creator" data-vh-mode hidden>
+        <button type="button" class="btn primary h3-primary-action" id="btn-vh-open-creator" data-vh-mode>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           <span>Create Virtual Host</span>
         </button>
@@ -65,7 +65,7 @@
     </div>
 
     <!-- Tier 2: Dedicated Virtual Hosts Workspace Rail -->
-    <div id="vh-subnav" class="vh-subnav" data-vh-mode hidden>
+    <div id="vh-subnav" class="vh-subnav" data-vh-mode>
       <div class="vh-subnav-tabs" role="group" aria-label="Virtual Hosts workspace" id="vh-mode-seg">
         <button type="button" class="vh-rail-tab" data-vh-view="library" aria-pressed="true">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
@@ -143,7 +143,7 @@
   </header>
 
   <!-- Compact Readiness & Quick-Jump Rail -->
-  <section class="readiness-bar" data-video-mode aria-label="Avatar readiness steps">
+  <section class="readiness-bar" data-video-mode hidden aria-label="Avatar readiness steps">
     <div id="avatar-steps" class="avatar-steps"></div>
     <div class="row tight" id="readiness-right">
       <span id="cache-pill" class="pill mono" hidden></span>
@@ -152,7 +152,7 @@
   </section>
 
   <!-- 2-Column Director Workspace: Left Stage + Synchronized Timeline, Right Focused Beat Inspector -->
-  <main class="director-grid" data-video-mode>
+  <main class="director-grid" data-video-mode hidden>
 
     <!-- LEFT COLUMN: Stage + Takes + Synchronized 3-Track Director Timeline -->
     <section class="col stage-col">
@@ -332,7 +332,7 @@
   </main>
 
   <!-- Shared 2D Virtual Hosts (.bcpuppet) Cast & Live Broadcast Workspace -->
-  <section id="virtual-hosts-workspace" class="vh-workspace" data-vh-view="library" aria-label="Virtual Hosts library" hidden>
+  <section id="virtual-hosts-workspace" class="vh-workspace" data-vh-view="library" aria-label="Virtual Hosts library">
     <input type="file" id="vh-upload-input" accept=".bcpuppet,.zip" hidden>
     <input type="file" id="vh-live-voice-file" accept=".wav,.mp3,.flac,.ogg,.m4a,.aac,.opus,.webm" hidden>
 
@@ -863,7 +863,7 @@
               <div class="vh-style-cards" id="vh-style-cards" role="radiogroup" aria-label="Art style"></div>
               <select id="vh-create-style" class="field tight" aria-label="Art style" hidden>
                 <option value="anime">Soft Anime</option>
-                <option value="chibi">Chibi · Q-Version</option>
+                <option value="chibi" selected>Chibi · Q-Version</option>
                 <option value="editorial">Editorial Ink</option>
                 <option value="studio3d">Studio 3D</option>
                 <option value="custom">Custom Style</option>

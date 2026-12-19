@@ -4,6 +4,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
   const {$, h, createToast, createClient, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const API = "/avatar/api";
   const params = new URLSearchParams(window.location.search);
+  const initialTab = params.get("tab") || (params.get("project") ? "video" : "virtual_hosts");
   const {request, post} = createClient(API);
   const {toast, guard: safely} = createToast();
 
@@ -31,7 +32,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     cacheStats: {files: 0, mb: 0},
     pollTimer: null,
     pulseTimer: null,
-    virtualHostsMode: params.get("tab") === "virtual_hosts",
+    virtualHostsMode: initialTab === "virtual_hosts",
   };
 
   const fileUrl = (path) => {
@@ -1566,6 +1567,9 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
 
     const data = await request("GET", "/boot");
     state.boot = data;
+    if (data.incoming_project && !params.get("tab") && !params.get("create")) {
+      state.virtualHostsMode = false;
+    }
     state.projects = data.projects || [];
     state.run = data.run;
     $("workshop-pill").hidden = gpu();

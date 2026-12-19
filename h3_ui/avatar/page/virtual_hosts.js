@@ -1,6 +1,7 @@
 // Shared 2D Virtual Host (.bcpuppet) Library & Creator Manager for Avatar Studio (/avatar/)
 import { initVirtualHostLive } from "./virtual_hosts_live.js";
 
+const DEFAULT_STYLE = "chibi";
 const $ = (id) => document.getElementById(id);
 const h = (tag, attrs = {}, children = []) => {
   const el = document.createElement(tag);
@@ -397,7 +398,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const wrap = $("vh-style-cards");
     const sel = $("vh-create-style");
     if (!wrap || !sel) return;
-    const curVal = sel.value || "anime";
+    const curVal = sel.value || DEFAULT_STYLE;
     const options = Array.from(sel.options);
     // Preserve focus and decoded previews when progress or selection changes.
     if (options.some((o, i) => wrap.children[i]?.dataset.style !== o.value)
@@ -576,7 +577,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       $("vh-decision-pill").className = `pill mono ${decOk ? "good" : "quiet-pill"}`;
     }
     if ($("vh-custom-style-box")) {
-      $("vh-custom-style-box").hidden = ($("vh-create-style")?.value || "anime") !== "custom";
+      $("vh-custom-style-box").hidden = ($("vh-create-style")?.value || DEFAULT_STYLE) !== "custom";
     }
     if ($("vh-safezone")) $("vh-safezone").hidden = !showSafeGuides;
     if ($("btn-vh-toggle-guides")) $("btn-vh-toggle-guides").setAttribute("aria-pressed", String(showSafeGuides));
@@ -626,7 +627,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
           renderMediaGrid();
           const form = new FormData();
           form.append("media_path", item.path);
-          form.append("style", $("vh-create-style")?.value || "anime");
+          form.append("style", $("vh-create-style")?.value || DEFAULT_STYLE);
           busy = "import";
           syncCreatorButtons("Loading image from Media…");
           try {
@@ -759,7 +760,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
 
   const copyPrompt = async ({ forceI2i = null } = {}) => {
     const prompt = ($("vh-create-prompt")?.value || "").trim();
-    const style = $("vh-create-style")?.value || "anime";
+    const style = $("vh-create-style")?.value || DEFAULT_STYLE;
     const customStyle = ($("vh-create-custom-style")?.value || "").trim();
     const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean(activeRefFile());
     const res = await req("POST", "/avatars/create/prompt", {
@@ -828,7 +829,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if (Array.isArray(cfg?.styles) && $("vh-create-style")) {
         const curStyle = (pendingPrefillStyle && cfg.styles.some((s) => s.id === pendingPrefillStyle))
           ? pendingPrefillStyle
-          : ($("vh-create-style").value || "anime");
+          : ($("vh-create-style").value || DEFAULT_STYLE);
         pendingPrefillStyle = "";
         $("vh-create-style").replaceChildren(...cfg.styles.map((s) =>
           h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
@@ -1679,7 +1680,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       renderMediaGrid();
       const form = new FormData();
       form.append("file", file);
-      form.append("style", $("vh-create-style")?.value || "anime");
+      form.append("style", $("vh-create-style")?.value || DEFAULT_STYLE);
       busy = "import";
       syncCreatorButtons("Loading uploaded portrait…");
       try {
@@ -1706,7 +1707,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const runBaseGeneration = async ({ prompt, refFile, statusPrefix = "" }) => {
       const form = new FormData();
       form.append("prompt", prompt);
-      form.append("style", $("vh-create-style")?.value || "anime");
+      form.append("style", $("vh-create-style")?.value || DEFAULT_STYLE);
       form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
       form.append("base_model", $("vh-create-model")?.value || "gpt_image");
       if (refFile) form.append("reference_image", refFile);

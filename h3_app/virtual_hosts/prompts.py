@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import Any
 
 
+DEFAULT_AVATAR_STYLE = "chibi"
+
 AVATAR_STYLES: dict[str, dict[str, Any]] = {
     "anime": {
         "label": "Soft Anime",
@@ -112,12 +114,12 @@ AVATAR_ASPECTS: dict[str, dict[str, Any]] = {
 }
 
 
-def resolve_avatar_style(style: str = "anime", *, custom_style: str = "", custom_aspect: str = "") -> tuple[str, dict[str, Any]]:
+def resolve_avatar_style(style: str = DEFAULT_AVATAR_STYLE, *, custom_style: str = "", custom_aspect: str = "") -> tuple[str, dict[str, Any]]:
     """Resolve a preset or custom 2:3 portrait style into `(style_key, style_spec)`."""
-    raw = str(style or "anime").strip().lower()
+    raw = str(style or DEFAULT_AVATAR_STYLE).strip().lower()
     key = _STYLE_ALIASES.get(raw, raw)
     if key not in AVATAR_STYLES:
-        key = "anime"
+        key = DEFAULT_AVATAR_STYLE
     spec = dict(AVATAR_STYLES[key])
     # Accept legacy aspect arguments while keeping new portraits on the same canvas.
     if key == "custom":
@@ -292,7 +294,7 @@ MUX_SURPRISED_ROUND_PROMPT = (
 def build_base_portrait_prompt(
     user_prompt: str,
     *,
-    style: str = "anime",
+    style: str = DEFAULT_AVATAR_STYLE,
     custom_style: str = "",
     custom_aspect: str = "2:3",
     has_reference: bool = False,

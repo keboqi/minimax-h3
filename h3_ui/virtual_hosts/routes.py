@@ -143,7 +143,7 @@ def install_avatar_routes(
     @guarded
     def avatar_create_prompt_route(body: dict = Body(...)):
         prompt = str(body.get("prompt") or "")
-        style = str(body.get("style") or "anime")
+        style = str(body.get("style") or creator.DEFAULT_AVATAR_STYLE)
         custom_style = str(body.get("custom_style") or "")
         custom_aspect = str(body.get("custom_aspect") or "")
         has_reference = bool(body.get("has_reference", False))
@@ -174,7 +174,7 @@ def install_avatar_routes(
     @guarded
     async def import_avatar_base_route(
         request: Request,
-        style: str = Form("anime"),
+        style: str = Form(creator.DEFAULT_AVATAR_STYLE),
         custom_aspect: str = Form(""),
         media_path: str = Form(""),
         file: UploadFile | None = File(None),
@@ -250,7 +250,7 @@ def install_avatar_routes(
     async def create_avatar_base_route(
         request: Request,
         prompt: str = Form(""),
-        style: str = Form("anime"),
+        style: str = Form(creator.DEFAULT_AVATAR_STYLE),
         custom_style: str = Form(""),
         custom_aspect: str = Form(""),
         base_model: str = Form(creator.DEFAULT_BASE_IMAGE_MODEL),
