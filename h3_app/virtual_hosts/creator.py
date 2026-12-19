@@ -1,10 +1,11 @@
-"""Create `.bcpuppet` virtual host packages using Ideogram 4.6 Dev (T2I/I2I base + pixel-aligned edits + slicer)."""
+"""Create and rebuild virtual host packages from portrait drafts and saved sources."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -24,13 +25,15 @@ from h3_app.podcast.schema import atomic_write_json, path_lock
 from . import decision as vh_decision
 from . import nextgen
 from . import store as podcast_avatars
+from .layers import LayerPlan, layer_plan
 from .prompts import (
     AVATAR_ASPECTS as AVATAR_ASPECTS, AVATAR_STYLES as AVATAR_STYLES,
     BASE_RIG_SYSTEM_PROMPT as BASE_RIG_SYSTEM_PROMPT,
     BALD_PROMPT, BUILD_PIPELINES as BUILD_PIPELINES, DEFAULT_BUILD_PIPELINE as DEFAULT_BUILD_PIPELINE,
-    EXPRESSION_PRESETS, EXPRESSION_PROMPTS, LIDS_PROMPT, MOUTH_PROMPTS,
+    EXPRESSION_PRESETS as EXPRESSION_PRESETS, EXPRESSION_PROMPTS, LIDS_PROMPT, MOUTH_PROMPTS,
+    PROCEDURAL_EXPRESSIONS as PROCEDURAL_EXPRESSIONS,
     MUX_LIDS_OPEN_PROMPT, MUX_SMILE_WIDE_PROMPT, MUX_SURPRISED_ROUND_PROMPT,
-    PARTMAP_PROMPT, PROCEDURAL_EXPRESSIONS, _expression_edit_prompt, _mouth_edit_prompt,
+    PARTMAP_PROMPT, _expression_edit_prompt, _mouth_edit_prompt,
     build_base_portrait_prompt, resolve_avatar_style,
 )
 from .providers import (
@@ -333,45 +336,50 @@ def normalize_pipeline(raw: str | None) -> str:
 
 def pipeline_step_count(pipeline: str, expression_preset: str = "standard") -> int:
     pipe = normalize_pipeline(pipeline)
-    if pipe == "nextgen":
-        return 5
-    if pipe == "compact":
-        return 5
-    return 3 + len(MOUTH_PROMPTS) + len(EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"]))
+    return 5 if pipe == "nextgen" else len(layer_plan(pipe, expression_preset).keys)
 
 
-def _compact_layer_paths(
-    directory: Path, *, use_mux_expr: bool, existing_only: bool = False
-) -> tuple[Path, dict[str, Path], dict[str, Path]]:
-    """Resolve multiplexed `(lids_path, mouth_paths, expr_paths)` inside `directory`."""
-    lids_png = directory / "mux_lids_open.png"
-    smile_mux = directory / "mux_smile_wide.png"
-    surp_mux = directory / "mux_surprised_round.png"
-    mouth_paths: dict[str, Path] = {"open": lids_png}
-    if existing_only:
-        if smile_mux.is_file():
-            mouth_paths["wide"] = smile_mux
-        elif (directory / "mouth_wide.png").is_file():
-            mouth_paths["wide"] = directory / "mouth_wide.png"
-        if surp_mux.is_file():
-            mouth_paths["round"] = surp_mux
-        elif (directory / "mouth_round.png").is_file():
-            mouth_paths["round"] = directory / "mouth_round.png"
-        expr_paths = {
-            **({"smile": smile_mux} if smile_mux.is_file() else {}),
-            **({"surprised": surp_mux} if surp_mux.is_file() else {}),
-        }
-        return lids_png, mouth_paths, expr_paths
-    mouth_paths["wide"] = smile_mux if use_mux_expr else (directory / "mouth_wide.png")
-    mouth_paths["round"] = surp_mux if use_mux_expr else (directory / "mouth_round.png")
-    expr_paths = {"smile": smile_mux, "surprised": surp_mux} if use_mux_expr else {}
-    return lids_png, mouth_paths, expr_paths
+def _pack_rendered_layers(
+    plan: LayerPlan, directory: Path, *, name: str, style: str, seed: int,
+    render: Callable[..., None], auto_regenerate: bool, report: Callable[[str], None],
+) -> tuple[bytes, bytes, dict[str, Any] | None]:
+    """Allow one hard quality retry and invalidate only failed edits on final failure."""
+    specs = _editable_layer_specs()
+    retry_seed = -1 if seed < 0 else int(seed) + 101
 
+    def regenerate(key: str, note: str) -> Path | None:
+        if key not in specs:
+            return None
+        render(keys=[key], seed=retry_seed, note=note, resume=False)
+        return directory / specs[key]["filename"]
 
-def _compact_build_keys(expression_preset: str) -> list[str]:
-    if expression_preset == "none":
-        return ["partmap", "bald", "mux_lids_open", "mouth_wide", "mouth_round"]
-    return ["partmap", "bald", "mux_lids_open", "mux_smile_wide", "mux_surprised_round"]
+    pack = partial(
+        vh_decision.smart_slice_and_pack,
+        name=name, style=style, report=report, slice_fn=slice_and_pack_bcpuppet,
+        source_paths_by_key={k: directory / specs[k]["filename"] for k in plan.keys},
+        **plan.slice_inputs(directory),
+    )
+    try:
+        try:
+            return pack(auto_regenerate=auto_regenerate, regenerate_fn=regenerate)
+        except LayerQualityError as exc:
+            failed = dict.fromkeys(plan.source_key(k) for k in exc.layers)
+            keys = [k for k in failed if k in specs]
+            if not (auto_regenerate and vh_decision.available() and keys):
+                raise
+            report(f"Smart QC: Retrying failed layer(s) ({', '.join(keys)}) once…")
+            render(
+                keys=keys, seed=retry_seed, resume=False,
+                note="Make the requested facial change clearly visible and cleanly aligned while keeping untouched pixels identical.",
+            )
+            return pack(auto_regenerate=False)
+    except LayerQualityError as exc:
+        checkpoint = directory / "pending.json"
+        saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
+        for key in exc.layers:
+            saved.pop(plan.source_key(key), None)
+        atomic_write_json(checkpoint, saved)
+        raise
 
 
 def _save_nextgen_sources(
@@ -440,13 +448,15 @@ def build_puppet_from_draft(
     cw = int(meta.get("width") or 1024)
     ch = int(meta.get("height") or 1536)
     pipe = normalize_pipeline(pipeline)
-    exprs = EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"])
     edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
     edit_spec = EDIT_IMAGE_MODELS[edit_key]
     display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
 
-    if pipe == "nextgen":
-        with path_lock(ddir):
+    if pipe != "nextgen" and project is not None and edit_spec.get("requires_gpu", True):
+        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+
+    with path_lock(ddir):
+        if pipe == "nextgen":
             source_base = ddir / "base_preview.png" if (ddir / "base_preview.png").is_file() else base_png
             sheets, canvas_size, ng_warnings, qa_info = nextgen.run_nextgen_split(
                 source_base,
@@ -464,163 +474,41 @@ def build_puppet_from_draft(
                     warnings=ng_warnings,
                     qa_info=qa_info,
                 )
-            entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
-            podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
-            _save_nextgen_sources(
-                avatar_store=avatar_store,
-                avatar_id=entry["id"],
-                style=style,
-                width=canvas_size[0],
-                height=canvas_size[1],
-                base_path=source_base,
-                sheets=sheets,
+            decision_report = qa_info.get("decision")
+            save_sources = partial(
+                _save_nextgen_sources, avatar_store=avatar_store, style=style,
+                width=canvas_size[0], height=canvas_size[1], base_path=source_base, sheets=sheets,
             )
-            meta["built_avatar_id"] = entry["id"]
-            atomic_write_json(meta_path, meta)
-        entry["has_sources"] = True
-        if isinstance(qa_info.get("decision"), dict):
-            entry["decision"] = qa_info["decision"]
-        avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
-        return entry
-
-    if project is not None and edit_spec.get("requires_gpu", True):
-        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
-
-    with path_lock(ddir):
-        eff_steps = max(6, min(30, int(steps or 12)))
-        use_snapback = bool(snapback)
-        partmap_png, bald_png = ddir / "partmap.png", ddir / "bald.png"
-        checkpoint = ddir / "pending.json"
-
-        is_compact = pipe == "compact"
-        if is_compact:
-            use_mux_expr = expression_preset != "none"
-            keys = _compact_build_keys(expression_preset)
-            lids_png, mouth_paths, expr_paths = _compact_layer_paths(ddir, use_mux_expr=use_mux_expr)
-            slice_kwargs: dict[str, Any] = {
-                "mux_expressions": {"smile", "surprised"} if use_mux_expr else set(),
-                "procedural_expressions": PROCEDURAL_EXPRESSIONS if use_mux_expr else (),
-                "synthesize_half_mouth": True,
-                "pipeline": "compact",
-            }
-            evict_map = {
-                "mouth_open": "mux_lids_open",
-                "mouth_wide": "mux_smile_wide" if use_mux_expr else "mouth_wide",
-                "mouth_round": "mux_surprised_round" if use_mux_expr else "mouth_round",
-            }
-            extra_source_keys: list[str] | None = keys
         else:
-            mouth_paths = {k: ddir / f"mouth_{k}.png" for k in MOUTH_PROMPTS}
-            expr_paths = {k: ddir / f"expr_{k}.png" for k in exprs}
-            lids_png = ddir / "lids.png"
-            keys = ["partmap", "bald", "lids", *(f"mouth_{k}" for k in mouth_paths), *(f"expr_{k}" for k in expr_paths)]
-            slice_kwargs = {"pipeline": "classic"}
-            evict_map = {}
-            extra_source_keys = None
-
-        _render_layers(
-            keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
-            snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
-            runtime=runtime, report=report, resume=True,
-        )
-        specs = _editable_layer_specs()
-        source_paths_by_key = {k: ddir / specs[k]["filename"] for k in keys if k in specs}
-        retry_seed = -1 if seed < 0 else (int(seed) + 101)
-
-        def _regenerate_one_layer(layer_key: str, repair_note: str) -> Path | None:
-            if layer_key not in specs:
-                return None
-            _render_layers(
-                keys=[layer_key], base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
-                snapback=use_snapback, seed=retry_seed, steps=eff_steps, services=services,
-                runtime=runtime, report=report, note=repair_note, resume=False,
+            plan = layer_plan(pipe, expression_preset)
+            eff_steps = max(6, min(30, int(steps or 12)))
+            render = partial(
+                _render_layers, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
+                snapback=bool(snapback), steps=eff_steps, services=services, runtime=runtime, report=report,
             )
-            return ddir / specs[layer_key]["filename"]
-
-        report("Slicing multiplexed layers & packing .bcpuppet archive…" if is_compact else "Slicing layers & packing .bcpuppet archive…")
-        decision_report: dict[str, Any] | None = None
-        try:
-            puppet_bytes, thumb_webp, decision_report = vh_decision.smart_slice_and_pack(
-                name=display_name,
-                style=style,
-                base_path=base_png,
-                partmap_path=partmap_png,
-                bald_path=bald_png,
-                lids_path=lids_png,
-                mouth_paths=mouth_paths,
-                expression_paths=expr_paths,
-                auto_regenerate=bool(auto_regenerate),
-                regenerate_fn=_regenerate_one_layer,
-                source_paths_by_key=source_paths_by_key,
-                slice_fn=slice_and_pack_bcpuppet,
-                report=report,
-                **slice_kwargs,
+            render(keys=plan.keys, seed=seed, resume=True)
+            label = "multiplexed layers" if pipe == "compact" else "layers"
+            report(f"Slicing {label} & packing .bcpuppet archive…")
+            puppet_bytes, thumb_webp, decision_report = _pack_rendered_layers(
+                plan, ddir, name=display_name, style=style, seed=seed, render=render,
+                auto_regenerate=bool(auto_regenerate), report=report,
             )
-        except LayerQualityError as exc:
-            # When Decision 2 smart QC and auto_regenerate are active, retry hard-failed layers once before raising.
-            retry_keys = list(dict.fromkeys(evict_map.get(k, k) for k in exc.layers if evict_map.get(k, k) in specs))
-            if auto_regenerate and vh_decision.available() and retry_keys:
-                report(f"Smart QC: Retrying failed layer(s) ({', '.join(retry_keys)}) once…")
-                try:
-                    _render_layers(
-                        keys=retry_keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
-                        snapback=use_snapback, seed=retry_seed, steps=eff_steps, services=services,
-                        runtime=runtime, report=report,
-                        note="Make the requested facial change clearly visible and cleanly aligned while keeping untouched pixels identical.",
-                        resume=False,
-                    )
-                    puppet_bytes, thumb_webp, decision_report = vh_decision.smart_slice_and_pack(
-                        name=display_name,
-                        style=style,
-                        base_path=base_png,
-                        partmap_path=partmap_png,
-                        bald_path=bald_png,
-                        lids_path=lids_png,
-                        mouth_paths=mouth_paths,
-                        expression_paths=expr_paths,
-                        auto_regenerate=False,
-                        source_paths_by_key=source_paths_by_key,
-                        slice_fn=slice_and_pack_bcpuppet,
-                        report=report,
-                        **slice_kwargs,
-                    )
-                except LayerQualityError as retry_exc:
-                    saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
-                    for key in retry_exc.layers:
-                        saved.pop(evict_map.get(key, key), None)
-                    atomic_write_json(checkpoint, saved)
-                    raise
-            else:
-                saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
-                for key in exc.layers:
-                    saved.pop(evict_map.get(key, key), None)
-                atomic_write_json(checkpoint, saved)
-                raise
+            save_sources = partial(
+                _save_avatar_sources, avatar_store=avatar_store, style=style, width=cw, height=ch,
+                snapback=bool(snapback), steps=eff_steps, base_path=base_png, plan=plan,
+                expression_preset=expression_preset,
+            )
+
         entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
         podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
-        _save_avatar_sources(
-            avatar_store=avatar_store,
-            avatar_id=entry["id"],
-            style=style,
-            width=cw,
-            height=ch,
-            snapback=use_snapback,
-            steps=eff_steps,
-            base_path=base_png,
-            partmap_path=partmap_png,
-            bald_path=bald_png,
-            lids_path=lids_png,
-            mouth_paths=mouth_paths,
-            expression_paths=expr_paths,
-            pipeline=pipe,
-            extra_source_keys=extra_source_keys,
-            expression_preset=expression_preset,
-        )
+        save_sources(avatar_id=entry["id"])
         meta["built_avatar_id"] = entry["id"]
         atomic_write_json(meta_path, meta)
-        checkpoint.unlink(missing_ok=True)
+        if pipe != "nextgen":
+            (ddir / "pending.json").unlink(missing_ok=True)
+
     entry["has_sources"] = True
-    if decision_report is not None:
+    if isinstance(decision_report, dict):
         entry["decision"] = decision_report
     avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
     return entry
@@ -716,48 +604,21 @@ def _save_avatar_sources(
     snapback: bool,
     steps: int,
     base_path: Path,
-    partmap_path: Path,
-    bald_path: Path,
-    lids_path: Path,
-    mouth_paths: dict[str, Path],
-    expression_paths: dict[str, Path],
-    pipeline: str = "classic",
-    extra_source_keys: list[str] | None = None,
-    expression_preset: str = "standard",
+    plan: LayerPlan,
+    expression_preset: str,
 ) -> Path:
     sdir = avatar_store.sources_dir(avatar_id)
     sdir.mkdir(parents=True, exist_ok=True)
-    specs = _editable_layer_specs()
-    if pipeline == "compact" and extra_source_keys:
-        if base_path.is_file():
-            shutil.copy2(base_path, sdir / "base.png")
-        for key in extra_source_keys:
-            spec = specs.get(key)
-            if not spec:
-                continue
-            src = base_path.parent / spec["filename"]
-            if src.is_file():
-                shutil.copy2(src, sdir / spec["filename"])
-        saved_exprs = list((expression_paths or {}).keys())
-    else:
-        for src, fname in (
-            (base_path, "base.png"),
-            (partmap_path, "partmap.png"),
-            (bald_path, "bald.png"),
-            (lids_path, "lids.png"),
-        ):
-            if src.is_file():
-                shutil.copy2(src, sdir / fname)
-        for mkey, mp in (mouth_paths or {}).items():
-            if mp.is_file():
-                shutil.copy2(mp, sdir / f"mouth_{mkey}.png")
-        saved_exprs = []
-        for ek, ep in (expression_paths or {}).items():
-            if ep.is_file():
-                shutil.copy2(ep, sdir / f"expr_{ek}.png")
-                saved_exprs.append(ek)
+    for key in ["base", *plan.keys]:
+        src = base_path.parent / f"{key}.png"
+        if src.is_file():
+            shutil.copy2(src, sdir / src.name)
+    saved_exprs = [
+        expr for expr, key in plan.expressions.items()
+        if plan.pipeline == "compact" or (base_path.parent / f"{key}.png").is_file()
+    ]
     meta = {
-        "pipeline": pipeline,
+        "pipeline": plan.pipeline,
         "expression_preset": expression_preset,
         "style": style,
         "width": int(width),
@@ -1031,7 +892,7 @@ def list_avatar_source_layers(
     else:
         specs = _editable_layer_specs()
         if pipeline == "compact":
-            show_keys = _compact_build_keys(str(meta.get("expression_preset") or "standard"))
+            show_keys = layer_plan("compact", str(meta.get("expression_preset") or "standard")).keys
             # Also show any extra manually generated classic keys if present on disk.
             for k, spec in specs.items():
                 if k not in show_keys and (sdir / spec["filename"]).is_file():
@@ -1146,81 +1007,35 @@ def rebundle_avatar_from_sources(
             avatar_store.prepare_small_textures(avatar_id, puppet_bytes)
             return updated
 
-        partmap_png = sdir / "partmap.png"
-        bald_png = sdir / "bald.png"
-        if pipeline == "compact" and (sdir / "mux_lids_open.png").is_file():
-            lids_png, mouth_paths, expr_paths = _compact_layer_paths(sdir, use_mux_expr=True, existing_only=True)
-            for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("mux_lids_open", lids_png)):
-                if not req_path.is_file():
-                    raise H3Error(f"Missing required source layer '{req_name}.png'; regenerate it before rebundling.")
-            use_mux_expr = bool(expr_paths)
-            report("Re-slicing multiplexed layers & repacking .bcpuppet archive…")
-            puppet_bytes, thumb_webp, _dec = vh_decision.smart_slice_and_pack(
-                name=display_name,
-                style=style,
-                base_path=base_png,
-                partmap_path=partmap_png,
-                bald_path=bald_png,
-                lids_path=lids_png,
-                mouth_paths=mouth_paths,
-                expression_paths=expr_paths,
-                mux_expressions=set(expr_paths.keys()),
-                procedural_expressions=PROCEDURAL_EXPRESSIONS if use_mux_expr else (),
-                synthesize_half_mouth=True,
-                pipeline="compact",
-                auto_regenerate=False,
-                slice_fn=slice_and_pack_bcpuppet,
-                report=report,
-            )
-        else:
-            lids_png = sdir / "lids.png"
-            for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
-                if not req_path.is_file():
-                    raise H3Error(f"Missing required core source layer '{req_name}.png'; regenerate it before rebundling.")
+        plan = layer_plan(pipeline, saved_dir=sdir)
+        compact = plan.pipeline == "compact"
+        for key in ("partmap", "bald", plan.lids):
+            if not (sdir / f"{key}.png").is_file():
+                kind = "source" if compact else "core source"
+                raise H3Error(f"Missing required {kind} layer '{key}.png'; regenerate it before rebundling.")
 
-            mouth_paths = {}
-            for mkey in MOUTH_PROMPTS:
-                mp = sdir / f"mouth_{mkey}.png"
-                if mp.is_file():
-                    mouth_paths[mkey] = mp
+        if upgrade and not compact:
+            current = avatar_store.read_model_json(avatar_id)
+            for layer in current["layers"]:
+                if layer.get("expression") and layer["expression"] not in plan.expressions:
+                    raise H3Error("Missing expression source. The current host was kept.")
+                if layer.get("role") == "mouth":
+                    missing = set(layer.get("visemes") or []) - {"closed"} - plan.mouths.keys()
+                    if missing:
+                        raise H3Error("Missing mouth source. The current host was kept.")
 
-            expr_paths = {}
-            for ek in EXPRESSION_PROMPTS:
-                ep = sdir / f"expr_{ek}.png"
-                if ep.is_file():
-                    expr_paths[ek] = ep
-
-            if upgrade:
-                current = avatar_store.read_model_json(avatar_id)
-                for layer in current["layers"]:
-                    if layer.get("expression") and layer["expression"] not in expr_paths:
-                        raise H3Error("Missing expression source. The current host was kept.")
-                    if layer.get("role") == "mouth":
-                        missing = set(layer.get("visemes") or []) - {"closed"} - mouth_paths.keys()
-                        if missing:
-                            raise H3Error("Missing mouth source. The current host was kept.")
-
-            report("Re-slicing layers & repacking .bcpuppet archive…")
-            puppet_bytes, thumb_webp, _dec = vh_decision.smart_slice_and_pack(
-                name=display_name,
-                style=style,
-                base_path=base_png,
-                partmap_path=partmap_png,
-                bald_path=bald_png,
-                lids_path=lids_png,
-                mouth_paths=mouth_paths,
-                expression_paths=expr_paths,
-                pipeline="classic",
-                auto_regenerate=False,
-                slice_fn=slice_and_pack_bcpuppet,
-                report=report,
-            )
+        label = "multiplexed layers" if compact else "layers"
+        report(f"Re-slicing {label} & repacking .bcpuppet archive…")
+        puppet_bytes, thumb_webp, _dec = vh_decision.smart_slice_and_pack(
+            name=display_name, style=style, auto_regenerate=False,
+            slice_fn=slice_and_pack_bcpuppet, report=report, **plan.slice_inputs(sdir),
+        )
         updated = avatar_store.update_custom_bcpuppet(
             avatar_id,
             puppet_bytes,
             thumb_webp=thumb_webp,
         )
-        meta["expressions"] = list(expr_paths.keys())
+        meta["expressions"] = list(plan.expressions)
         meta["width"] = int(meta.get("width") or bw)
         meta["height"] = int(meta.get("height") or bh)
         meta["style"] = style

@@ -2015,6 +2015,9 @@ def test_concurrent_virtual_host_base_and_build_jobs(tmp_path: Path, monkeypatch
     synth_dir = tmp_path / "synth"
     synth_dir.mkdir(parents=True, exist_ok=True)
     paths = _write_synthetic_partmap_and_base(synth_dir)
+    # Keep the concurrency check at the mock provider's native resolution.
+    monkeypatch.setitem(creator.AVATAR_STYLES["anime"], "width", 256)
+    monkeypatch.setitem(creator.AVATAR_STYLES["anime"], "height", 384)
     base_barrier = threading.Barrier(2, timeout=5.0)
     build_barrier = threading.Barrier(2, timeout=5.0)
     build_entered = threading.Event()

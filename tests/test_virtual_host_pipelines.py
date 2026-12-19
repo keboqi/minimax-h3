@@ -13,6 +13,59 @@ from PIL import Image, ImageDraw
 import pytest
 
 from h3_app.virtual_hosts import creator, nextgen, prompts, slicer, store as vh_store
+from h3_app.virtual_hosts.layers import layer_plan
+
+
+@pytest.mark.parametrize("preset, count", [("none", 7), ("standard", 9), ("full", 12), ("unknown", 9)])
+def test_classic_progress_counts_rendered_edits(preset, count):
+    plan = layer_plan("classic", preset)
+    assert creator.pipeline_step_count(" CLASSIC ", preset) == len(plan.keys) == count
+    assert plan.keys[:3] == ["partmap", "bald", "lids"]
+    assert plan.mouths["half"] == "mouth_half"
+
+
+def test_compact_plan_distinguishes_draft_preset_from_saved_sources(tmp_path: Path):
+    for key in ("mux_lids_open", "mux_smile_wide", "mouth_wide", "mouth_round"):
+        (tmp_path / f"{key}.png").touch()
+
+    draft = layer_plan("compact", "none")
+    assert draft.keys == ["partmap", "bald", "mux_lids_open", "mouth_wide", "mouth_round"]
+    assert draft.slice_inputs(tmp_path)["procedural_expressions"] == ()
+    saved = layer_plan("compact", "none", saved_dir=tmp_path)
+    assert saved.keys == ["partmap", "bald", "mux_lids_open", "mux_smile_wide", "mouth_round"]
+    inputs = saved.slice_inputs(tmp_path)
+    assert inputs["mouth_paths"]["wide"] == inputs["expression_paths"]["smile"]
+    assert inputs["mux_expressions"] == {"smile"}
+
+
+def test_compact_retry_deduplicates_edits_and_evicts_only_final_failures(tmp_path: Path, monkeypatch):
+    plan = layer_plan("compact", "full")
+    checkpoint = tmp_path / "pending.json"
+    pending = dict.fromkeys(plan.keys, "done")
+    checkpoint.write_text(json.dumps(pending), encoding="utf-8")
+    attempts = []
+    renders = []
+
+    def fail_pack(**kwargs):
+        attempts.append(kwargs["auto_regenerate"])
+        if len(attempts) == 1:
+            raise slicer.LayerQualityError("first", "mouth_wide", "mux_smile_wide")
+        raise slicer.LayerQualityError("second", "mouth_round")
+
+    monkeypatch.setattr(creator.vh_decision, "available", lambda: True)
+    monkeypatch.setattr(creator.vh_decision, "smart_slice_and_pack", fail_pack)
+    with pytest.raises(slicer.LayerQualityError, match="second"):
+        creator._pack_rendered_layers(
+            plan, tmp_path, name="Host", style="anime", seed=7, auto_regenerate=True,
+            render=lambda **kw: renders.append(kw), report=lambda msg: None,
+        )
+    assert attempts == [True, False]
+    assert len(renders) == 1
+    assert renders[0]["keys"] == ["mux_smile_wide"]
+    assert renders[0]["seed"] == 108
+    assert renders[0]["resume"] is False
+    del pending["mux_surprised_round"]
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == pending
 
 
 def _make_portrait_and_partmap(size: tuple[int, int] = (256, 384)):
