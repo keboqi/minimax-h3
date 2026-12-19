@@ -9,997 +9,1195 @@
 <script src="app.js" defer></script>
 </head>
 <body>
-<header class="standalone-header">
-  <div class="brand">
-    <span class="brand-mark" aria-hidden="true">PS</span>
-    <span>Prism Studio</span>
+
+<!-- Compact 52px Live Telemetry Top Bar -->
+<header class="topbar" aria-label="System telemetry bar">
+  <div class="topbar-left">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">PS</span>
+      <span class="brand-text">
+        <span class="brand-full">Prism Studio</span>
+        <span class="brand-sep brand-full" aria-hidden="true">/</span>
+        <span class="brand-page">System</span>
+      </span>
+    </div>
+
+    <span class="pill status-pill" id="header-status">
+      <span class="dot" aria-hidden="true"></span>
+      <span id="header-status-text">Loading…</span>
+    </span>
+
+    <div class="vram-meter" id="vram-meter-wrap" aria-label="VRAM telemetry">
+      <div class="vram-meter-readout">
+        <div class="vram-meter-head mono">
+          <span class="vram-meter-label">VRAM</span>
+          <span class="vram-meter-val" id="tile-vram-val">—</span>
+        </div>
+        <div class="bar-track sm" id="tile-vram-track" aria-hidden="true" hidden>
+          <div class="bar-fill" id="tile-vram-bar"></div>
+        </div>
+        <span class="vram-meter-sub mono" id="tile-vram-sub"></span>
+      </div>
+      <button type="button" class="btn compact" id="topbar-unload-btn" disabled>Free VRAM</button>
+    </div>
+
+    <span class="topbar-services small" id="topbar-services" hidden></span>
   </div>
-  <span class="pill status-pill" id="header-status">Loading…</span>
+
+  <div class="topbar-right">
+    <button type="button" class="topbar-jobs-pill mono" id="topbar-jobs-btn" hidden>
+      <span class="dot" aria-hidden="true"></span>
+      <span id="topbar-jobs-text">0 active</span>
+    </button>
+    <a class="btn compact" id="open-comfy-link" href="/comfyui/" target="_top" rel="noopener">
+      <span>Open ComfyUI</span>
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"></path></svg>
+    </a>
+    <button type="button" class="btn compact" id="open-comfy-disabled" disabled hidden>Open ComfyUI ↗</button>
+    <button type="button" class="btn compact primary" id="refresh-backend">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>
+      <span>Refresh</span>
+    </button>
+  </div>
 </header>
 
-<main class="app">
-  <!-- Operations Hero -->
-  <section class="hero" aria-label="System header">
-    <div class="hero-copy">
-      <span class="hero-icon" aria-hidden="true">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="4" y="4" width="16" height="7" rx="2"></rect>
-          <rect x="4" y="13" width="16" height="7" rx="2"></rect>
-          <path d="M7 7.5h2M7 16.5h2"></path>
-        </svg>
-      </span>
-      <div>
-        <h1>System</h1>
+<!-- 2-Column App Shell: 248px Left Rail + Fluid Content Pane -->
+<div class="shell">
+  <nav class="rail" aria-label="System navigation">
+    <div id="section-tabs" role="tablist" aria-label="System sections" class="rail-tabs">
+      <div class="rail-group">
+        <div class="rail-group-title">Infrastructure</div>
+        <button type="button" role="tab" class="rail-tab" data-tab="runtime" aria-selected="true">
+          <span class="rail-tab-main">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="2"></rect><rect x="4" y="13" width="16" height="7" rx="2"></rect><path d="M8 7.5h1M8 16.5h1"></path></svg>
+            <span>Runtime &amp; GPU</span>
+          </span>
+          <span class="rail-badge mono" id="rail-runtime-badge" hidden></span>
+        </button>
+        <button type="button" role="tab" class="rail-tab" data-tab="models" aria-selected="false">
+          <span class="rail-tab-main">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"></path><path d="m3 12 9 5 9-5"></path><path d="m3 16 9 5 9-5"></path></svg>
+            <span>Models &amp; Engines</span>
+          </span>
+          <span class="rail-badge mono" id="tab-models-count" hidden></span>
+        </button>
+      </div>
+
+      <div class="rail-group">
+        <div class="rail-group-title">AI Serving &amp; Keys</div>
+        <button type="button" role="tab" class="rail-tab" data-tab="serving" aria-selected="false">
+          <span class="rail-tab-main">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><path d="M12 19v3"></path></svg>
+            <span>Speech &amp; LLM</span>
+          </span>
+          <span class="rail-badge mono" id="rail-serving-badge" hidden></span>
+        </button>
+        <button type="button" role="tab" class="rail-tab" data-tab="credentials" aria-selected="false">
+          <span class="rail-tab-main">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 7a4 4 0 1 1-7.6 1.7L3 13v4h4l1-1v-2h2l1.4-1.4A4 4 0 0 1 15 7Z"></path><circle cx="16.5" cy="7.5" r="0.8" fill="currentColor"></circle></svg>
+            <span>Credentials &amp; QC</span>
+          </span>
+          <span class="rail-badge accent mono" id="rail-qc-badge" hidden>QC</span>
+        </button>
+      </div>
+
+      <div class="rail-group">
+        <div class="rail-group-title">Workspace</div>
+        <button type="button" role="tab" class="rail-tab" data-tab="jobs" aria-selected="false">
+          <span class="rail-tab-main">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg>
+            <span>Jobs</span>
+          </span>
+          <span class="rail-badge active mono" id="tab-jobs-count" hidden></span>
+        </button>
+        <button type="button" role="tab" class="rail-tab" data-tab="projects" aria-selected="false">
+          <span class="rail-tab-main">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"></path></svg>
+            <span>Projects &amp; Transfer</span>
+          </span>
+          <span class="rail-badge mono" id="tab-projects-count" hidden></span>
+        </button>
+      </div>
+
+      <div class="rail-group">
+        <div class="rail-group-title">System</div>
+        <button type="button" role="tab" class="rail-tab" data-tab="maintenance" aria-selected="false">
+          <span class="rail-tab-main">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"></path></svg>
+            <span>Maintenance</span>
+          </span>
+        </button>
       </div>
     </div>
-    <div class="hero-actions">
-      <a class="btn" id="open-comfy-link" href="/comfyui/" target="_top" rel="noopener">
-        <span>Open ComfyUI</span>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"></path></svg>
-      </a>
-      <button type="button" class="btn" id="open-comfy-disabled" disabled hidden>Open ComfyUI ↗</button>
-      <button type="button" class="btn primary" id="refresh-backend">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>
-        <span>Refresh backend</span>
-      </button>
-    </div>
-  </section>
 
-  <!-- 4-Tile Telemetry Strip -->
-  <dl class="metrics" aria-label="System summary">
-    <div class="metric">
-      <dt>Runtime</dt>
-      <dd id="tile-runtime-val">—</dd>
-      <dd class="sub mono" id="tile-runtime-sub"></dd>
-    </div>
-    <div class="metric">
-      <dt>VRAM usage</dt>
-      <dd class="mono" id="tile-vram-val">—</dd>
-      <dd class="sub">
-        <div class="bar-track" id="tile-vram-track" aria-hidden="true" hidden><div class="bar-fill" id="tile-vram-bar"></div></div>
-        <span id="tile-vram-sub"></span>
-      </dd>
-    </div>
-    <div class="metric">
-      <dt>Drama 3 serving</dt>
-      <dd id="tile-drama-val">—</dd>
-      <dd class="sub" id="tile-drama-sub"></dd>
-    </div>
-    <div class="metric">
-      <dt>Local readiness</dt>
-      <dd class="mono" id="tile-ready-val">—</dd>
-      <dd class="sub" id="tile-ready-sub"></dd>
-    </div>
-  </dl>
+    <!-- Compact Node Summary Footer -->
+    <dl class="rail-foot" aria-label="Node summary">
+      <div class="rail-foot-row">
+        <dt>Runtime</dt>
+        <dd class="rail-foot-val">
+          <span id="tile-runtime-val">—</span>
+          <span class="rail-foot-sub mono" id="tile-runtime-sub"></span>
+        </dd>
+      </div>
+      <div class="rail-foot-row">
+        <dt>Drama 3</dt>
+        <dd class="rail-foot-val">
+          <span id="tile-drama-val">—</span>
+          <span class="rail-foot-sub" id="tile-drama-sub"></span>
+        </dd>
+      </div>
+      <div class="rail-foot-row">
+        <dt>Readiness</dt>
+        <dd class="rail-foot-val">
+          <span class="mono" id="tile-ready-val">—</span>
+          <span class="rail-foot-sub" id="tile-ready-sub"></span>
+        </dd>
+      </div>
+    </dl>
+  </nav>
 
-  <!-- Section Tab Bar -->
-  <div class="tabs-bar">
-    <div class="seg tabs-seg" role="tablist" aria-label="System sections" id="section-tabs">
-      <button type="button" role="tab" data-tab="runtime" aria-selected="true">Runtime &amp; Serving</button>
-      <button type="button" role="tab" data-tab="jobs" aria-selected="false">Jobs <span class="count mono" id="tab-jobs-count" hidden></span></button>
-      <button type="button" role="tab" data-tab="projects" aria-selected="false">Projects <span class="count mono" id="tab-projects-count" hidden></span></button>
-      <button type="button" role="tab" data-tab="models" aria-selected="false">Models &amp; Engines <span class="count mono" id="tab-models-count" hidden></span></button>
-      <button type="button" role="tab" data-tab="maintenance" aria-selected="false">Maintenance</button>
-    </div>
-  </div>
-
-  <!-- TAB 1: Runtime & Serving + Session Gemini Key -->
-  <section id="panel-runtime" role="tabpanel" class="tab-panel">
-    <div class="split">
-      <!-- Left: Backend & VRAM -->
-      <section class="panel main-col">
-        <div class="panel-head">
-          <div>
-            <h2>Backend &amp; VRAM</h2>
-            <p class="muted small">Inspect GPU worker availability, active kernels, and release cached VRAM.</p>
-          </div>
-          <button type="button" class="btn" id="unload-btn" disabled>Unload all models / free VRAM</button>
+  <main class="content">
+    <!-- TAB 1: Runtime & GPU -->
+    <section id="panel-runtime" role="tabpanel" class="tab-panel">
+      <div class="section-head">
+        <div class="stack-4">
+          <span class="eyebrow">Infrastructure</span>
+          <h1>Runtime &amp; GPU</h1>
+          <p class="muted small">Inspect GPU worker availability, active kernels, loaded model profiles, and release cached VRAM.</p>
         </div>
+        <button type="button" class="btn compact" id="unload-btn" disabled>Unload all models / free VRAM</button>
+      </div>
 
+      <section class="panel" aria-label="Backend and VRAM">
         <div id="backend-load" role="status"></div>
         <div id="unload-status" class="callout soft" role="status" hidden></div>
 
-        <div id="backend-content" class="stack-10" hidden>
+        <div id="backend-content" class="stack-14" hidden>
           <div id="runtime-banner"></div>
           <div class="stack-8">
-            <h3 class="eyebrow">Runtime configuration</h3>
+            <div class="row between">
+              <h2 class="section-subhead">Runtime configuration</h2>
+              <span class="small muted">Detected kernels and acceleration hooks</span>
+            </div>
             <dl class="caps-grid" id="runtime-caps"></dl>
           </div>
 
-          <details class="disclosure" id="diagnostics-details">
+          <details class="disclosure" id="diagnostics-details" open>
             <summary>Runtime diagnostics &amp; active model profiles</summary>
             <div class="disclosure-body" id="diagnostics-body"></div>
           </details>
         </div>
       </section>
+    </section>
 
-      <!-- Right: Speech serving -->
-      <section class="panel aside-col">
-        <div class="panel-head-col">
-          <h2>Speech serving</h2>
-          <h3>Drama 3</h3>
-          <p class="muted small">Choose the global Drama 3 engine and checkpoint used across Soundstage, Voice Design, and Dubbing.</p>
-        </div>
-
-        <div id="drama3-load" role="status"></div>
-        <div id="drama3-content" class="stack-10" hidden>
-          <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
-
-          <label class="stack small muted">
-            <span class="label-strong">Model checkpoint</span>
-            <select class="field" id="drama3-model"></select>
-          </label>
-
-          <div class="stack-8" id="drama3-experts-wrap" hidden>
-            <span class="label-strong small muted">ComfyUI expert placement</span>
-            <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
-          </div>
-
-          <div id="drama3-error" class="callout fail" role="alert" hidden></div>
-
-          <div class="callout soft" id="drama3-summary-box">
-            <span class="eyebrow ink">Active configuration</span>
-            <p class="small" id="drama3-summary-text"></p>
-            <p class="small muted">Persisted across tabs. Changing SGLang backend or checkpoint stops any running SGLang server.</p>
-          </div>
-        </div>
-
-        <div id="breeze-load" role="status"></div>
-        <form id="breeze-serving-form" class="stack-8" hidden>
-          <h3>Breeze-TTS-2</h3>
-          <label>Serving backend <select class="field" id="breeze-backend"></select></label>
-          <label id="breeze-model-wrap">ComfyUI checkpoint <select class="field" id="breeze-model"></select></label>
-          <div class="stack-8" id="breeze-omni-wrap">
-            <label>Omni endpoint URL <input class="field" id="breeze-omni-url" type="url" placeholder="http://127.0.0.1:8099"></label>
-            <label>Managed Omni port <input class="field" id="breeze-omni-port" type="number" min="1024" max="65535" required></label>
-            <label>Sleep mode <select class="field" id="breeze-sleep"><option value="auto">Auto</option><option value="off">Off</option></select></label>
-            <p class="small">Leave the URL blank for local vLLM-Omni. SGLang-Omni requires an endpoint URL.</p>
-          </div>
-          <button class="btn" type="submit">Save Breeze settings</button>
-        </form>
-      </section>
-    </div>
-
-    <!-- Global LLM & Prompt Engine Card -->
-    <section class="panel" aria-label="Global LLM settings">
-      <div class="panel-head">
+    <!-- TAB 2: Speech & LLM Serving -->
+    <section id="panel-serving" role="tabpanel" class="tab-panel" hidden>
+      <div class="section-head">
         <div class="stack-4">
-          <div class="row tight">
-            <h2>Global LLM</h2>
-            <span class="pill" id="llm-active-pill">Loading…</span>
-          </div>
-          <p class="muted small">Unified language model shared by all prompt writers (MiniMax H3, Image, LTX 2.5, Song, Remake), Soundstage, Storyboard, Podcast Studio, and Dubbing text tasks.</p>
+          <span class="eyebrow">AI Serving &amp; Keys</span>
+          <h1>Speech &amp; LLM Serving</h1>
+          <p class="muted small">Global prompt-writing LLM and speech engines shared across Soundstage, Storyboard, Podcast Studio, and Dubbing.</p>
         </div>
-        <button type="button" class="btn compact" id="llm-refresh">Refresh status</button>
+        <button type="button" class="btn compact" id="serving-open-creds">Manage session keys</button>
       </div>
 
-      <div id="llm-load" role="status"></div>
-      <div id="llm-content" class="stack-10" hidden>
-        <div class="card-radio-grid" role="radiogroup" aria-label="LLM provider" id="llm-providers"></div>
-
-        <!-- Gemini provider panel -->
-        <div id="llm-panel-gemini" class="stack-8" hidden>
-          <label class="stack small muted">
-            <span class="label-strong">Gemini model</span>
-            <select class="field" id="llm-gemini-model"></select>
-          </label>
-          <p class="small muted">Uses the Session Gemini API key below or the server's <code>GEMINI_API_KEY</code>. Supports text, images, video, and audio.</p>
-        </div>
-
-        <!-- Local (Basalt) provider panel -->
-        <div id="llm-panel-basalt" class="stack-10" hidden>
-          <div class="row between" style="flex-wrap:wrap;gap:8px;">
-            <div class="row tight">
-              <span class="label-strong small">Basalt runtime</span>
-              <span class="pill muted-pill" id="llm-basalt-state-pill">Stopped</span>
-              <span class="small muted mono" id="llm-basalt-meta"></span>
-            </div>
-            <div class="row tight">
-              <button type="button" class="btn compact" id="llm-basalt-wake">Wake / Load</button>
-              <button type="button" class="btn compact" id="llm-basalt-sleep">Sleep</button>
-              <button type="button" class="btn compact" id="llm-basalt-stop">Stop</button>
-            </div>
-          </div>
-
-          <form id="llm-basalt-form" class="stack-10">
-            <label class="stack small muted">
-              <span class="label-strong">Local model pack</span>
-              <select class="field" id="llm-basalt-model"></select>
-            </label>
-
-            <div class="auth-grid">
-              <label class="stack small muted">
-                <span class="label-strong">Auto sleep / wake</span>
-                <select class="field" id="llm-basalt-sleep-mode">
-                  <option value="auto">Auto sleep/wake on demand (recommended)</option>
-                  <option value="off">Off (stop when another GPU task runs)</option>
-                </select>
-              </label>
-              <label class="stack small muted">
-                <span class="label-strong">Idle sleep timeout (seconds)</span>
-                <input type="number" class="field mono" id="llm-basalt-idle-sleep" min="0" max="86400" step="30">
-              </label>
-              <label class="stack small muted">
-                <span class="label-strong">Max context window</span>
-                <select class="field" id="llm-basalt-context"></select>
-              </label>
-              <label class="stack small muted">
-                <span class="label-strong">Reasoning effort</span>
-                <select class="field" id="llm-basalt-reasoning"></select>
-              </label>
-            </div>
-
-            <details class="disclosure">
-              <summary>Advanced Basalt binary, port &amp; remote URL</summary>
-              <div class="disclosure-body auth-grid">
-                <label class="stack small muted">
-                  <span>Managed local port</span>
-                  <input type="number" class="field mono" id="llm-basalt-port" min="1024" max="65535">
-                </label>
-                <label class="stack small muted">
-                  <span>Remote Basalt URL (optional)</span>
-                  <input type="url" class="field mono" id="llm-basalt-url" placeholder="Leave blank for managed local server">
-                </label>
-                <label class="stack small muted">
-                  <span>Custom basalt binary path (optional)</span>
-                  <input type="text" class="field mono" id="llm-basalt-bin" placeholder="Auto-installs official Basalt release when blank">
-                </label>
-              </div>
-            </details>
-
-            <div class="row between" style="flex-wrap:wrap;gap:8px;">
-              <span class="small muted">Runs Qwen4-35B-A3B NVFP4 locally on Blackwell (text, images &amp; video). Automatically sleeps when ComfyUI/TTS needs VRAM and wakes on the next LLM request.</span>
-              <button type="submit" class="btn primary compact">Save Basalt settings</button>
-            </div>
-          </form>
-        </div>
-
-        <!-- OpenAI-compatible provider panel -->
-        <div id="llm-panel-openai" class="stack-10" hidden>
-          <form id="llm-openai-form" class="stack-8">
-            <div class="auth-grid">
-              <label class="stack small muted">
-                <span class="label-strong">OpenAI-compatible model</span>
-                <input type="text" class="field mono" id="llm-openai-model" list="llm-openai-datalist" placeholder="gpt-6-luna">
-                <datalist id="llm-openai-datalist"></datalist>
-              </label>
-              <label class="stack small muted">
-                <span class="label-strong">Base URL (optional)</span>
-                <input type="url" class="field mono" id="llm-openai-base-url" placeholder="Uses OPENAI_BASE_URL or official OpenAI API when blank">
-              </label>
-            </div>
-            <div class="row between" style="flex-wrap:wrap;gap:8px;">
-              <span class="small muted">Supports text and images on OpenAI, Azure AI Foundry, OpenRouter, or custom routers.</span>
-              <button type="submit" class="btn primary compact">Save OpenAI settings</button>
-            </div>
-          </form>
-
+      <!-- Global LLM Full-Width Card -->
+      <section class="panel" aria-label="Global LLM settings">
+        <div class="panel-head">
           <div class="stack-4">
             <div class="row tight">
-              <span class="label-strong small">Session OpenAI API key</span>
-              <span class="pill" id="openai-key-pill">Checking…</span>
+              <h2>Global LLM</h2>
+              <span class="pill" id="llm-active-pill">Loading…</span>
             </div>
-            <form id="openai-key-form" class="key-form" autocomplete="off">
-              <label class="grow">
-                <span class="sr-only">Temporary OpenAI API key for this session</span>
-                <input type="password" class="field mono full" id="openai-key-input" placeholder="Paste temporary OpenAI-compatible API key…" autocomplete="new-password">
-              </label>
-              <button type="submit" class="btn compact primary" id="openai-key-save">Save for session</button>
-              <button type="button" class="btn compact" id="openai-key-clear" hidden>Clear key</button>
-            </form>
+            <p class="muted small">Unified language model shared by all prompt writers (MiniMax H3, Image, LTX 2.5, Song, Remake), Soundstage, Storyboard, Podcast Studio, and Dubbing text tasks.</p>
           </div>
+          <button type="button" class="btn compact" id="llm-refresh">Refresh status</button>
         </div>
 
-        <div id="llm-error" class="callout fail" role="alert" hidden></div>
+        <div id="llm-load" role="status"></div>
+        <div id="llm-content" class="stack-12" hidden>
+          <div class="card-radio-grid" role="radiogroup" aria-label="LLM provider" id="llm-providers"></div>
 
-        <div class="callout soft" id="llm-summary-box">
-          <span class="eyebrow ink">Active global LLM</span>
-          <p class="small" id="llm-summary-text"></p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Global Session Gemini API Key Card -->
-    <section class="panel" aria-label="Session Gemini API key">
-      <div class="panel-head">
-        <div class="stack-4">
-          <div class="row tight">
-            <h2>Session Gemini API key</h2>
-            <span class="pill" id="gemini-key-pill">Checking…</span>
-          </div>
-          <p class="muted small">Shared across all prompt writers, Nano Banana images, Dubbing, Storyboard translation, Soundstage, and Gemini Decision reviews for this browser session. Kept in server memory only — never written to disk or browser storage.</p>
-        </div>
-      </div>
-
-      <div id="gemini-load" role="status"></div>
-      <form id="gemini-key-form" class="key-form" autocomplete="off" hidden>
-        <label class="grow">
-          <span class="sr-only">Temporary Gemini API key for this session</span>
-          <input type="password" class="field mono full" id="gemini-key-input" placeholder="Paste temporary Gemini API key…" autocomplete="new-password">
-        </label>
-        <button type="submit" class="btn primary" id="gemini-key-save">Save for session</button>
-        <button type="button" class="btn" id="gemini-key-clear" hidden>Clear key</button>
-      </form>
-
-      <div id="decision-controls" class="stack-8" style="border-top:1px solid var(--line);padding-top:12px;" hidden>
-        <div class="row between" style="flex-wrap:wrap;gap:8px;">
-          <label class="row tight" style="cursor:pointer;">
-            <input type="checkbox" id="decision-enabled">
-            <span class="label-strong small">Gemini Decision auto-reviews &amp; QC gates</span>
-          </label>
-          <span class="pill muted-pill" id="decision-status-pill">Loading…</span>
-        </div>
-        <div class="row between" style="flex-wrap:wrap;gap:8px;">
-          <label class="row tight small muted">
-            <span class="label-strong">Rate-limit tier</span>
-            <select class="field" id="decision-tier">
-              <option value="free">Free (200 RPM · 50k TPM)</option>
-              <option value="paid">Paid (1,500 RPM · 1M TPM)</option>
-            </select>
-          </label>
-          <div class="row tight">
-            <span class="small muted mono" id="decision-telemetry"></span>
-            <button type="button" class="btn compact" id="decision-reset-usage">Reset counters</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Global Session Hugging Face Token Card -->
-    <section class="panel" aria-label="Session Hugging Face token">
-      <div class="panel-head">
-        <div class="stack-4">
-          <div class="row tight">
-            <h2>Session Hugging Face token</h2>
-            <span class="pill" id="hf-token-pill">Checking…</span>
-          </div>
-          <p class="muted small">Used when downloading gated Hugging Face models (such as Stable Audio 3 Medium, Haru, and official checkpoints) for this browser session. Kept in server memory only — never written to disk or browser storage.</p>
-        </div>
-      </div>
-
-      <div id="hf-load" role="status"></div>
-      <form id="hf-token-form" class="key-form" autocomplete="off" hidden>
-        <label class="grow">
-          <span class="sr-only">Temporary Hugging Face token for this session</span>
-          <input type="password" class="field mono full" id="hf-token-input" placeholder="Paste temporary Hugging Face token (hf_…)…" autocomplete="new-password">
-        </label>
-        <button type="submit" class="btn primary" id="hf-token-save">Save for session</button>
-        <button type="button" class="btn" id="hf-token-clear" hidden>Clear token</button>
-      </form>
-    </section>
-  </section>
-
-  <!-- TAB 2: Jobs -->
-  <section id="panel-jobs" role="tabpanel" class="tab-panel" hidden>
-    <dl class="metrics" aria-label="Job counts">
-      <div class="metric">
-        <dt>Queued</dt>
-        <dd class="mono" id="jobs-count-queued">0</dd>
-      </div>
-      <div class="metric">
-        <dt>Active</dt>
-        <dd class="mono ink" id="jobs-count-active">0</dd>
-      </div>
-      <div class="metric">
-        <dt>Completed</dt>
-        <dd class="mono" id="jobs-count-completed">0</dd>
-      </div>
-      <div class="metric">
-        <dt>Needs attention</dt>
-        <dd class="mono" id="jobs-count-attention">0</dd>
-      </div>
-    </dl>
-
-    <div class="split">
-      <section class="panel main-col" aria-labelledby="jobs-history-heading">
-        <div class="panel-head">
-          <div class="panel-head-col">
-            <h2 id="jobs-history-heading">Request history</h2>
-            <p class="muted small">Track requests, download outputs, and recover unfinished work. Updates every 2 seconds while this tab is open.</p>
-          </div>
-          <div class="row tight">
-            <select class="field" id="jobs-filter" aria-label="Filter jobs by status">
-              <option value="all">All jobs</option>
-              <option value="queued">Queued</option>
-              <option value="active">Active</option>
-              <option value="completed">Completed</option>
-              <option value="needs_attention">Needs attention</option>
-              <option value="cancelled">Cancelled</option>
-            </select>
-            <button type="button" class="btn primary compact" id="jobs-refresh">Refresh jobs</button>
-          </div>
-        </div>
-
-        <div id="jobs-load" role="status"></div>
-        <div id="jobs-content" class="stack-10" hidden>
-          <div class="table-wrap" id="jobs-table-wrap" role="region" aria-label="Request history" tabindex="0">
-            <table aria-label="Jobs for this browser owner">
-              <thead>
-                <tr>
-                  <th scope="col">Request / engine</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Current stage</th>
-                  <th scope="col">Elapsed</th>
-                  <th scope="col">Outputs</th>
-                </tr>
-              </thead>
-              <tbody id="jobs-tbody"></tbody>
-            </table>
-          </div>
-          <div class="empty-box muted" id="jobs-empty" hidden>
-            <strong id="jobs-empty-title">No jobs yet</strong>
-            <p class="small" id="jobs-empty-sub">Start a request in Create. Its progress and outputs will appear here.</p>
-          </div>
-        </div>
-      </section>
-
-      <aside class="panel aside-col" aria-label="Job details">
-        <h2>Job details</h2>
-        <div class="empty-box muted" id="jobs-detail-empty">
-          <strong>Select a job</strong>
-          <p class="small">Review progress, outputs, and retry options.</p>
-        </div>
-        <div id="jobs-detail-content" class="stack-10" hidden>
-          <div class="row between">
-            <div class="row tight">
-              <span class="pill" id="jobs-detail-state"></span>
-              <code class="mono" id="jobs-detail-id"></code>
+          <!-- Gemini provider panel -->
+          <div id="llm-panel-gemini" class="sub-panel stack-10" hidden>
+            <label class="stack small muted">
+              <span class="label-strong">Gemini model</span>
+              <select class="field" id="llm-gemini-model"></select>
+            </label>
+            <div class="row between">
+              <p class="small muted">Uses the Session Gemini API key or the server's <code>GEMINI_API_KEY</code>. Supports text, images, video, and audio.</p>
+              <button type="button" class="btn compact open-creds-link">Open Credentials &amp; QC</button>
             </div>
-            <span class="small muted" id="jobs-detail-family"></span>
-          </div>
-          <p class="small" id="jobs-detail-stage" role="status"></p>
-
-          <div id="jobs-outputs-wrap" class="stack-4" hidden>
-            <span class="eyebrow">Retained outputs</span>
-            <ul class="jobs-outputs-list" id="jobs-outputs-list"></ul>
           </div>
 
-          <div class="row tight">
-            <button type="button" class="btn danger compact" id="jobs-cancel-btn" disabled>Cancel selected job</button>
-          </div>
-
-          <details class="disclosure" id="jobs-retry-details">
-            <summary>Retry &amp; recovery</summary>
-            <div class="disclosure-body stack-10">
-              <p class="small muted">Retry failed variants with their recorded seeds, or finish a retained source without repeating generation.</p>
-              <div class="stack-8">
-                <span class="label-strong small">Failed variants to retry</span>
-                <div class="stack-4" id="jobs-failed-variants"></div>
-                <div>
-                  <button type="button" class="btn primary compact" id="jobs-retry-btn" disabled>Retry failed variants</button>
-                </div>
-              </div>
-              <div class="stack-8">
-                <label class="stack small muted">
-                  <span class="label-strong">Retained H3 source variant</span>
-                  <select class="field" id="jobs-finishing-variant"></select>
-                </label>
-                <div>
-                  <button type="button" class="btn compact" id="jobs-finishing-btn" disabled>Retry finishing only</button>
-                </div>
-              </div>
-            </div>
-          </details>
-
-          <details class="disclosure" id="jobs-ledger-details">
-            <summary>Recorded execution and seeds</summary>
-            <div class="disclosure-body">
-              <pre class="jobs-ledger mono small" id="jobs-ledger-pre"></pre>
-            </div>
-          </details>
-
-          <div id="jobs-action-status" class="callout soft small" role="status" hidden></div>
-        </div>
-      </aside>
-    </div>
-
-    <section class="panel" aria-label="Browser ownership and recovery">
-      <details class="disclosure">
-        <summary>Browser ownership and recovery</summary>
-        <div class="disclosure-body stack-10">
-          <p class="small muted">Technical job history survives server restarts. Unsaved prompts and uploaded input copies expire after 30 minutes or a restart. This browser's signed ownership cookie expires after 30 days. Recovery never automatically repeats inference. Keep a recovery key to reopen jobs after losing browser cookies. The key grants access to your job history; keep it private.</p>
-          <div class="auth-grid">
-            <div class="stack-8">
-              <label class="stack small muted">
-                <span class="label-strong">Browser recovery key</span>
-                <input type="password" class="field mono" id="jobs-recovery-key" readonly placeholder="Click below to reveal">
-              </label>
+          <!-- Local (Basalt) provider panel -->
+          <div id="llm-panel-basalt" class="sub-panel stack-12" hidden>
+            <div class="row between">
               <div class="row tight">
-                <button type="button" class="btn compact" id="jobs-show-key">Show my recovery key</button>
-                <button type="button" class="btn compact" id="jobs-toggle-key" hidden>Reveal</button>
+                <span class="label-strong small">Basalt runtime</span>
+                <span class="pill muted-pill" id="llm-basalt-state-pill">Stopped</span>
+                <span class="small muted mono" id="llm-basalt-meta"></span>
+              </div>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="llm-basalt-wake">Wake / Load</button>
+                <button type="button" class="btn compact" id="llm-basalt-sleep">Sleep</button>
+                <button type="button" class="btn compact danger" id="llm-basalt-stop">Stop</button>
               </div>
             </div>
-            <form id="jobs-restore-form" class="stack-8" autocomplete="off">
+
+            <form id="llm-basalt-form" class="stack-10">
               <label class="stack small muted">
-                <span class="label-strong">Restore browser recovery key</span>
-                <input type="password" class="field mono" id="jobs-recovery-input" placeholder="Paste recovery key…" autocomplete="new-password">
+                <span class="label-strong">Local model pack</span>
+                <select class="field" id="llm-basalt-model"></select>
               </label>
-              <div>
-                <button type="submit" class="btn compact" id="jobs-restore-owner">Restore owner and reload</button>
-              </div>
-            </form>
-          </div>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="jobs-reconcile">Reconnect to backend history</button>
-          </div>
-          <div id="jobs-recovery-status" class="callout soft small" role="status" hidden></div>
-        </div>
-      </details>
-    </section>
-  </section>
 
-  <!-- TAB 3: Projects & Transfer -->
-  <section id="panel-projects" role="tabpanel" class="tab-panel" hidden>
-
-    <!-- VIEW: manage local projects + connect -->
-    <div class="split" id="projects-manage">
-      <section class="panel main-col projects-panel" aria-labelledby="projects-heading">
-        <div class="panel-head">
-          <div class="panel-head-col">
-            <h2 id="projects-heading">Projects on this server</h2>
-            <p class="muted small">Soundstage, Storyboard, Dubbing, Remake, Podcast projects and custom Virtual Hosts saved here. Select some to push them or clear their history takes.</p>
-          </div>
-          <button type="button" class="icon-btn bordered" id="projects-refresh" aria-label="Refresh project list" title="Refresh project list">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.2L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 15.5 6.2L21 16"></path><path d="M16 16h5v5"></path></svg>
-          </button>
-        </div>
-
-        <div id="projects-load" role="status"></div>
-        <div id="projects-content" class="stack-10" hidden>
-          <div class="filter-bar">
-            <div class="chips" role="group" aria-label="Project type" id="local-kind-filters"></div>
-            <label class="search-field grow">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
-              <span class="sr-only">Filter local projects</span>
-              <input type="search" id="local-search" placeholder="Filter by name or summary…">
-            </label>
-            <label class="sort-field small">
-              <span class="label-strong">Sort</span>
-              <select class="field" id="local-sort">
-                <option value="updated">Recently updated</option>
-                <option value="name">Name A–Z</option>
-                <option value="kind">Type</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="select-hint" id="local-select-hint">
-            <span>Tick projects to push them or clear their history takes.</span>
-            <button type="button" class="btn compact" id="local-select-all">Select shown</button>
-          </div>
-          <div class="selection-bar" id="local-selection-bar" role="region" aria-label="Selection actions" hidden>
-            <div class="selection-count">
-              <span class="selection-badge mono" id="local-selection-count">0</span>
-              <span>selected</span>
-              <button type="button" class="link-btn" id="local-clear-selection">Clear</button>
-            </div>
-            <div class="row tight">
-              <button type="button" class="btn compact on-ink" id="local-batch-clear-btn">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4-4 10-10 8 8-6 6H7z"></path><path d="M14 21h7"></path></svg>
-                <span id="local-batch-clear-label">Clear history takes</span>
-              </button>
-              <button type="button" class="btn compact on-ink solid" id="local-push-btn" hidden>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
-                <span id="local-push-label">Push</span>
-              </button>
-              <span class="small selection-note" id="local-push-hint">Connect a server to push</span>
-            </div>
-          </div>
-
-          <div class="callout warn row between" id="local-batch-confirm" role="alert" hidden>
-            <span class="small" id="local-batch-confirm-text"></span>
-            <div class="row tight">
-              <button type="button" class="btn compact" id="local-batch-confirm-cancel">Cancel</button>
-              <button type="button" class="btn compact solid-warn" id="local-batch-confirm-go">Clear takes</button>
-            </div>
-          </div>
-
-          <div class="stack-4" id="local-clear-results" hidden></div>
-
-          <ul class="prow-list" id="local-projects-list" aria-label="Local projects"></ul>
-          <div class="empty-box muted" id="local-projects-empty" hidden>No saved projects match this filter.</div>
-          <div class="list-foot small muted">
-            <span class="mono" id="local-shown-count"></span>
-            <span>Times use this server's clock</span>
-          </div>
-        </div>
-      </section>
-
-      <aside class="aside-col transfer-rail" aria-label="Project transfer">
-        <section class="panel" id="transfer-panel">
-          <div class="row between">
-            <h2>Transfer</h2>
-            <span class="small muted label-strong" id="transfer-conn-label">Not connected</span>
-          </div>
-          <div class="seg mode-seg" role="group" aria-label="Connection method" id="transfer-mode-seg" hidden>
-            <button type="button" id="transfer-mode-tailscale" data-mode="tailscale" aria-pressed="true">Tailscale</button>
-            <button type="button" id="transfer-mode-url" data-mode="url" aria-pressed="false">URL</button>
-          </div>
-          <div id="session-load" role="status"></div>
-
-          <!-- Not connected: choose a destination -->
-          <div id="transfer-connect" class="stack-10">
-            <div id="tailscale-projects" class="stack-8" hidden>
-              <div class="row between">
-                <span class="eyebrow">Workshops on your tailnet</span>
-                <button type="button" class="btn compact" id="tailscale-refresh">Discover again</button>
-              </div>
-              <div class="peer-list" role="radiogroup" aria-label="Tailscale workshop" id="tailscale-peers"></div>
-              <p id="tailscale-status" class="small muted" role="status"></p>
-            </div>
-
-            <div id="url-connect-section" class="stack-10">
-              <form id="remote-load-form" class="url-form">
-                <label class="grow">
-                  <span class="sr-only">Remote Studio or Workshop URL</span>
-                  <input type="url" class="field mono full" id="remote-url" placeholder="https://your-server.modal.run or http://host:7860">
+              <div class="auth-grid">
+                <label class="stack small muted">
+                  <span class="label-strong">Auto sleep / wake</span>
+                  <select class="field" id="llm-basalt-sleep-mode">
+                    <option value="auto">Auto sleep/wake on demand (recommended)</option>
+                    <option value="off">Off (stop when another GPU task runs)</option>
+                  </select>
                 </label>
-                <button type="submit" class="btn" id="remote-load-btn">Connect</button>
-              </form>
+                <label class="stack small muted">
+                  <span class="label-strong">Idle sleep timeout (seconds)</span>
+                  <input type="number" class="field mono" id="llm-basalt-idle-sleep" min="0" max="86400" step="30">
+                </label>
+                <label class="stack small muted">
+                  <span class="label-strong">Max context window</span>
+                  <select class="field" id="llm-basalt-context"></select>
+                </label>
+                <label class="stack small muted">
+                  <span class="label-strong">Reasoning effort</span>
+                  <select class="field" id="llm-basalt-reasoning"></select>
+                </label>
+              </div>
 
-              <details class="disclosure" id="remote-auth">
-                <summary>Authentication · optional</summary>
+              <details class="disclosure">
+                <summary>Advanced Basalt binary, port &amp; remote URL</summary>
                 <div class="disclosure-body auth-grid">
                   <label class="stack small muted">
-                    <span>Modal-Key</span>
-                    <input type="text" class="field mono" id="modal-key" autocomplete="off">
+                    <span>Managed local port</span>
+                    <input type="number" class="field mono" id="llm-basalt-port" min="1024" max="65535">
                   </label>
                   <label class="stack small muted">
-                    <span>Modal-Secret</span>
-                    <input type="password" class="field mono" id="modal-secret" autocomplete="off">
+                    <span>Remote Basalt URL (optional)</span>
+                    <input type="url" class="field mono" id="llm-basalt-url" placeholder="Leave blank for managed local server">
+                  </label>
+                  <label class="stack small muted">
+                    <span>Custom basalt binary path (optional)</span>
+                    <input type="text" class="field mono" id="llm-basalt-bin" placeholder="Auto-installs official Basalt release when blank">
                   </label>
                 </div>
               </details>
-            </div>
 
-            <div class="callout fail small" id="remote-error" role="alert" hidden></div>
-            <p class="small muted" id="transfer-connect-hint">Import and push work with any Studio or Workshop URL or Tailscale workshop.</p>
-          </div>
-
-          <!-- Connected -->
-          <div id="transfer-connected" class="stack-10" hidden>
-            <div class="conn-card">
-              <span class="conn-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="7" rx="2"></rect><rect x="4" y="13" width="16" height="7" rx="2"></rect><path d="M7 7.5h2M7 16.5h2"></path></svg>
-              </span>
-              <div class="conn-text">
-                <strong class="mono" id="conn-name"></strong>
-                <span class="small" id="conn-sub"></span>
+              <div class="row between">
+                <span class="small muted">Runs Qwen4-35B-A3B NVFP4 locally on Blackwell. Automatically sleeps when ComfyUI/TTS needs VRAM and wakes on the next LLM request.</span>
+                <button type="submit" class="btn primary compact">Save Basalt settings</button>
               </div>
-              <button type="button" class="btn compact" id="remote-disconnect">Change</button>
-            </div>
+            </form>
+          </div>
 
-            <div class="dir-cards" role="group" aria-label="Transfer direction" id="transfer-direction" hidden>
-              <button type="button" class="dir-card" id="transfer-pull" aria-pressed="true">
-                <span class="dir-title">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"></path><path d="m19 12-7 7-7-7"></path></svg>
-                  Import here
-                </span>
-                <span class="small muted" id="transfer-pull-sub"></span>
-              </button>
-              <button type="button" class="dir-card" id="transfer-push" aria-pressed="false">
-                <span class="dir-title">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
-                  Push there
-                </span>
-                <span class="small muted" id="transfer-push-sub"></span>
-              </button>
-            </div>
-            <p class="small muted" id="transfer-push-unsupported" hidden>This remote server does not support push yet — update and redeploy it to enable push.</p>
-
-            <div id="transfer-pull-summary" class="stack-10">
-              <dl class="stat-pair">
-                <div><dt>New to this server</dt><dd class="mono" id="pull-new-count">0</dd></div>
-                <div><dt>Already here</dt><dd class="mono" id="pull-exist-count">0</dd></div>
-              </dl>
-              <button type="button" class="btn primary full" id="open-import">
-                <span id="open-import-label">Choose projects to import</span>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
-              </button>
-            </div>
-
-            <div id="transfer-push-summary" class="stack-10" hidden>
-              <div class="push-selection" id="push-selection">
-                <span class="small muted label-strong">From your selection</span>
-                <ul class="push-list" id="push-selection-list"></ul>
+          <!-- OpenAI-compatible provider panel -->
+          <div id="llm-panel-openai" class="sub-panel stack-10" hidden>
+            <form id="llm-openai-form" class="stack-10">
+              <div class="auth-grid">
+                <label class="stack small muted">
+                  <span class="label-strong">OpenAI-compatible model</span>
+                  <input type="text" class="field mono" id="llm-openai-model" list="llm-openai-datalist" placeholder="gpt-6-luna">
+                  <datalist id="llm-openai-datalist"></datalist>
+                </label>
+                <label class="stack small muted">
+                  <span class="label-strong">Base URL (optional)</span>
+                  <input type="url" class="field mono" id="llm-openai-base-url" placeholder="Uses OPENAI_BASE_URL or official OpenAI API when blank">
+                </label>
               </div>
-              <div class="empty-box muted small" id="push-empty">Tick projects in the list, or use a row's ⋯ menu → Push.</div>
-              <button type="button" class="btn primary full" id="open-push">
-                <span id="open-push-label">Review push</span>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
-              </button>
-            </div>
+              <div class="row between">
+                <span class="small muted">Supports text and images on OpenAI, Azure AI Foundry, OpenRouter, or custom routers. Configure the key in Credentials &amp; QC.</span>
+                <div class="row tight">
+                  <button type="button" class="btn compact open-creds-link">Open Credentials &amp; QC</button>
+                  <button type="submit" class="btn primary compact">Save OpenAI settings</button>
+                </div>
+              </div>
+            </form>
           </div>
-        </section>
 
-        <section class="panel transfer-last" id="transfer-last" aria-label="Latest transfer" hidden>
-          <div class="transfer-last-row">
-            <span class="transfer-last-dot" aria-hidden="true"></span>
-            <div class="grow stack-4">
-              <strong class="small-title" id="transfer-last-title"></strong>
-              <span class="small muted" id="transfer-last-sub"></span>
-            </div>
-            <button type="button" class="btn compact" id="transfer-last-open">Details</button>
-          </div>
-          <div class="bar-track" id="transfer-last-bar" aria-hidden="true" hidden><div class="bar-fill" id="transfer-last-fill"></div></div>
-        </section>
-      </aside>
-    </div>
+          <div id="llm-error" class="callout fail" role="alert" hidden></div>
 
-    <!-- VIEW: pick & review a transfer -->
-    <div id="projects-review" class="stack-16" hidden>
-      <div class="view-head">
-        <div class="row tight">
-          <button type="button" class="icon-btn bordered" id="review-back" aria-label="Back to projects">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
-          </button>
-          <div class="panel-head-col">
-            <span class="small muted label-strong">Projects · Transfer</span>
-            <h2 class="view-title" id="review-heading" tabindex="-1"></h2>
+          <div class="callout soft" id="llm-summary-box">
+            <span class="eyebrow ink">Active global LLM</span>
+            <p class="small" id="llm-summary-text"></p>
           </div>
         </div>
-        <div class="route" aria-label="Transfer route">
-          <div class="route-card">
-            <span class="eyebrow">From</span>
-            <span class="stack-0"><strong class="mono" id="route-from-name"></strong><span class="small muted" id="route-from-sub"></span></span>
-          </div>
-          <button type="button" class="swap-btn" id="route-swap" aria-label="Swap direction" title="Swap direction">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h14"></path><path d="m14 4 4 4-4 4"></path><path d="M20 16H6"></path><path d="m10 12-4 4 4 4"></path></svg>
-          </button>
-          <div class="route-card is-dest">
-            <span class="eyebrow ink">To</span>
-            <span class="stack-0"><strong class="mono" id="route-to-name"></strong><span class="small muted" id="route-to-sub"></span></span>
-          </div>
-        </div>
-      </div>
+      </section>
 
-      <div class="split">
-        <section class="panel main-col" aria-labelledby="review-pick-title">
+      <!-- 2-Column Speech Serving Grid -->
+      <div class="serving-grid">
+        <!-- Drama 3 -->
+        <section class="panel" aria-label="Drama 3 speech serving">
           <div class="panel-head">
             <div class="panel-head-col">
-              <h3 class="panel-title" id="review-pick-title"></h3>
-              <p class="small muted" id="review-pick-sub"></p>
+              <h2>Drama 3</h2>
+              <p class="muted small">Global engine and checkpoint used across Soundstage, Voice Design, and Dubbing.</p>
             </div>
-            <div class="row tight">
-              <button type="button" class="btn compact" id="remote-select-all">Select shown</button>
-              <button type="button" class="btn compact" id="remote-clear">Clear</button>
+            <span class="pill">Global speech</span>
+          </div>
+
+          <div id="drama3-load" role="status"></div>
+          <div id="drama3-content" class="stack-10" hidden>
+            <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
+
+            <label class="stack small muted">
+              <span class="label-strong">Model checkpoint</span>
+              <select class="field" id="drama3-model"></select>
+            </label>
+
+            <div class="stack-8" id="drama3-experts-wrap" hidden>
+              <span class="label-strong small muted">ComfyUI expert placement</span>
+              <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
+            </div>
+
+            <div id="drama3-error" class="callout fail" role="alert" hidden></div>
+
+            <div class="callout soft" id="drama3-summary-box">
+              <span class="eyebrow ink">Active configuration</span>
+              <p class="small" id="drama3-summary-text"></p>
+              <p class="small muted">Persisted across tabs. Changing SGLang backend or checkpoint stops any running SGLang server.</p>
             </div>
           </div>
-          <div class="chips" role="group" aria-label="Project type" id="review-kind-filters"></div>
-          <div class="filter-bar">
-            <div class="seg wrap" role="group" aria-label="Show" id="review-show"></div>
-            <label class="search-field grow">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
-              <span class="sr-only">Filter transferable projects</span>
-              <input type="search" id="review-search" placeholder="Filter by name…">
+        </section>
+
+        <!-- Breeze-TTS-2 -->
+        <section class="panel" aria-label="Breeze-TTS-2 speech serving">
+          <div class="panel-head">
+            <div class="panel-head-col">
+              <h2>Breeze-TTS-2</h2>
+              <p class="muted small">Configure local vLLM-Omni, remote SGLang-Omni, or ComfyUI execution.</p>
+            </div>
+            <span class="pill muted-pill">Voice endpoint</span>
+          </div>
+
+          <div id="breeze-load" role="status"></div>
+          <form id="breeze-serving-form" class="stack-10" hidden>
+            <label class="stack small muted">
+              <span class="label-strong">Serving backend</span>
+              <select class="field" id="breeze-backend"></select>
+            </label>
+            <label class="stack small muted" id="breeze-model-wrap">
+              <span class="label-strong">ComfyUI checkpoint</span>
+              <select class="field" id="breeze-model"></select>
+            </label>
+            <div class="stack-10" id="breeze-omni-wrap">
+              <div class="auth-grid">
+                <label class="stack small muted">
+                  <span class="label-strong">Managed Omni port</span>
+                  <input class="field mono" id="breeze-omni-port" type="number" min="1024" max="65535" required>
+                </label>
+                <label class="stack small muted">
+                  <span class="label-strong">Sleep mode</span>
+                  <select class="field" id="breeze-sleep">
+                    <option value="auto">Auto</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+              </div>
+              <label class="stack small muted">
+                <span class="label-strong">Omni endpoint URL</span>
+                <input class="field mono" id="breeze-omni-url" type="url" placeholder="http://127.0.0.1:8099">
+              </label>
+              <p class="small muted">Leave the URL blank for local vLLM-Omni. SGLang-Omni requires an endpoint URL.</p>
+            </div>
+            <div class="row between">
+              <span></span>
+              <button class="btn compact primary" type="submit">Save Breeze settings</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 3: Credentials & QC Gates -->
+    <section id="panel-credentials" role="tabpanel" class="tab-panel" hidden>
+      <div class="section-head">
+        <div class="stack-4">
+          <span class="eyebrow">AI Serving &amp; Keys</span>
+          <h1>Credentials &amp; QC Gates</h1>
+          <p class="muted small">Temporary API credentials scoped to this browser session and Gemini Decision automated quality telemetry.</p>
+        </div>
+      </div>
+
+      <div class="callout info row tight" role="note">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+        <span class="small">Session-scoped vault — keys stay in server memory only and are never written to disk or browser storage.</span>
+      </div>
+
+      <!-- Unified Session Credentials Vault -->
+      <section class="vault-panel" aria-label="Session credentials">
+        <div class="vault-head">
+          <h2>Session credentials</h2>
+          <span class="small muted mono">3 providers</span>
+        </div>
+
+        <!-- Gemini API key -->
+        <div class="vault-row" aria-label="Session Gemini API key">
+          <div class="row between">
+            <div class="stack-4">
+              <strong class="small-title">Gemini API key</strong>
+              <p class="muted small">Shared across prompt writers, Nano Banana images, Dubbing, Storyboard translation, Soundstage, and Decision QC.</p>
+            </div>
+            <span class="pill" id="gemini-key-pill">Checking…</span>
+          </div>
+          <div id="gemini-load" role="status"></div>
+          <form id="gemini-key-form" class="key-form" autocomplete="off" hidden>
+            <label class="grow">
+              <span class="sr-only">Temporary Gemini API key for this session</span>
+              <input type="password" class="field mono full" id="gemini-key-input" placeholder="Paste temporary Gemini API key…" autocomplete="new-password">
+            </label>
+            <button type="submit" class="btn compact primary" id="gemini-key-save">Save for session</button>
+            <button type="button" class="btn compact" id="gemini-key-clear" hidden>Clear key</button>
+          </form>
+        </div>
+
+        <!-- Hugging Face token -->
+        <div class="vault-row" aria-label="Session Hugging Face token">
+          <div class="row between">
+            <div class="stack-4">
+              <strong class="small-title">Hugging Face token</strong>
+              <p class="muted small">Used when downloading gated Hugging Face models (such as Stable Audio 3 Medium, Haru, and official checkpoints).</p>
+            </div>
+            <span class="pill" id="hf-token-pill">Checking…</span>
+          </div>
+          <div id="hf-load" role="status"></div>
+          <form id="hf-token-form" class="key-form" autocomplete="off" hidden>
+            <label class="grow">
+              <span class="sr-only">Temporary Hugging Face token for this session</span>
+              <input type="password" class="field mono full" id="hf-token-input" placeholder="Paste temporary Hugging Face token (hf_…)…" autocomplete="new-password">
+            </label>
+            <button type="submit" class="btn compact primary" id="hf-token-save">Save for session</button>
+            <button type="button" class="btn compact" id="hf-token-clear" hidden>Clear token</button>
+          </form>
+        </div>
+
+        <!-- OpenAI-compatible API key -->
+        <div class="vault-row" aria-label="Session OpenAI API key">
+          <div class="row between">
+            <div class="stack-4">
+              <strong class="small-title">OpenAI-compatible API key</strong>
+              <p class="muted small">Used when Global LLM is switched to OpenAI, Azure AI Foundry, OpenRouter, or custom routers.</p>
+            </div>
+            <span class="pill" id="openai-key-pill">Checking…</span>
+          </div>
+          <form id="openai-key-form" class="key-form" autocomplete="off">
+            <label class="grow">
+              <span class="sr-only">Temporary OpenAI API key for this session</span>
+              <input type="password" class="field mono full" id="openai-key-input" placeholder="Paste temporary OpenAI-compatible API key…" autocomplete="new-password">
+            </label>
+            <button type="submit" class="btn compact primary" id="openai-key-save">Save for session</button>
+            <button type="button" class="btn compact" id="openai-key-clear" hidden>Clear key</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Gemini Decision Auto-Reviews & QC Gates -->
+      <section class="panel" aria-label="Gemini Decision auto-reviews and QC gates">
+        <div id="decision-controls" class="stack-14" hidden>
+          <div class="row between">
+            <div class="stack-4">
+              <div class="row tight">
+                <h2>Gemini Decision auto-reviews &amp; QC gates</h2>
+                <span class="pill muted-pill" id="decision-status-pill">Loading…</span>
+              </div>
+              <span class="small muted">Automatically audits storyboard takes, prompt fidelity, and audio sync before export.</span>
+            </div>
+            <label class="qc-switch">
+              <input type="checkbox" id="decision-enabled">
+              <span class="label-strong small">Enabled</span>
             </label>
           </div>
-          <div class="remote-groups" id="remote-projects-list"></div>
-          <div class="empty-box muted" id="remote-projects-empty" hidden>No transferable projects found on this server.</div>
-        </section>
 
-        <aside class="panel aside-col review-panel" aria-label="Review transfer">
           <div class="row between">
-            <h3 class="panel-title">Review</h3>
-            <span class="mono small muted" id="review-selected-count">0 selected</span>
-          </div>
-
-          <div class="outcome">
-            <div class="outcome-row">
-              <span class="outcome-num mono ink" id="review-new-count">0</span>
-              <span class="stack-0"><strong class="small-title" id="review-new-label">New</strong><span class="small muted">Transferred in full</span></span>
-            </div>
-            <div class="outcome-row" id="review-exist-row">
-              <span class="outcome-num mono" id="review-exist-count">0</span>
-              <span class="stack-0"><strong class="small-title" id="review-exist-label">Already there</strong><span class="small muted" id="review-exist-outcome"></span></span>
-            </div>
-          </div>
-
-          <fieldset class="plain-fieldset">
-            <legend class="small label-strong" id="conflict-legend">If a project already exists at the destination</legend>
-            <div class="stack-8" role="radiogroup" aria-labelledby="conflict-legend" id="remote-conflict"></div>
-          </fieldset>
-
-          <fieldset class="plain-fieldset" id="remote-storyboard-takes-wrap" hidden>
-            <legend class="small label-strong" id="storyboard-takes-legend">Storyboard takes</legend>
-            <div class="seg wrap takes-seg" role="group" aria-label="Storyboard takes" id="remote-storyboard-takes"></div>
-            <p class="small muted" id="storyboard-takes-note"></p>
-          </fieldset>
-
-          <div class="stack-8 line-above">
-            <p class="small muted" id="transfer-destination"></p>
-            <button type="button" class="btn primary full" id="remote-import-btn" disabled>Select at least one project</button>
-            <button type="button" class="btn primary full" id="remote-push-btn" hidden disabled>Select at least one project</button>
-            <p class="small muted center">Runs on the server in the background, so you can leave this page.</p>
-          </div>
-        </aside>
-      </div>
-    </div>
-
-    <!-- VIEW: transfer progress & results -->
-    <div id="projects-run" class="stack-16" hidden>
-      <div class="view-head">
-        <div class="row tight">
-          <button type="button" class="icon-btn bordered" id="run-back" aria-label="Back to projects">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
-          </button>
-          <div class="panel-head-col">
-            <span class="small muted label-strong">Projects · Transfer</span>
-            <h2 class="view-title" id="run-heading" tabindex="-1">Transfer</h2>
-          </div>
-        </div>
-        <div class="row tight">
-          <button type="button" class="btn primary" id="run-retry" hidden>Retry failed</button>
-          <button type="button" class="btn" id="run-new" hidden>New transfer</button>
-        </div>
-      </div>
-      <div class="split">
-        <section class="main-col stack-10" aria-label="Transfer status">
-          <div id="remote-progress" class="transfer-card" role="status" aria-live="polite" hidden></div>
-          <div id="remote-results" class="callout soft stack-4 small" role="status" hidden></div>
-        </section>
-        <aside class="panel aside-col" aria-label="Transfer settings">
-          <h3 class="panel-title">This transfer</h3>
-          <dl class="run-settings" id="run-settings"></dl>
-          <p class="callout soft small">Runs on the server. Leave this page or switch tabs — progress is still here when you come back, and the Projects tab shows it too.</p>
-        </aside>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 4: Models & Engines -->
-  <section id="panel-models" role="tabpanel" class="tab-panel" hidden>
-    <section class="panel">
-      <div class="panel-head">
-        <div>
-          <div class="row tight">
-            <h2 id="models-heading">Model readiness</h2>
-            <span class="pill mono" id="models-summary-pill"></span>
-          </div>
-          <p class="muted small" id="models-subtitle">Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).</p>
-        </div>
-        <div class="row tight">
-          <button type="button" class="btn" id="models-measure" hidden disabled>Measure folder sizes</button>
-          <button type="button" class="btn danger" id="models-clear-all" disabled>Clear downloaded models</button>
-          <button type="button" class="btn" id="models-refresh">Refresh local model presence</button>
-        </div>
-      </div>
-
-      <div id="models-workshop-note" class="callout soft small" hidden>
-        Stop GPU endpoints before changing the shared volume. Restart them afterward to load changes. For gated models, accept the Hugging Face terms and set <code>HF_TOKEN</code> in your Modal Secret.
-      </div>
-
-      <div id="models-load" role="status"></div>
-      <div id="models-op-status" class="callout soft stack-4 small" role="status" hidden>
-        <div class="row between">
-          <strong id="models-op-title"></strong>
-          <span class="mono small" id="models-op-pct" hidden></span>
-        </div>
-        <div class="bar-track" id="models-op-bar" aria-hidden="true" hidden><div class="bar-fill" id="models-op-fill"></div></div>
-        <pre class="models-review-pre mono small" id="models-op-detail" hidden></pre>
-      </div>
-
-      <div id="models-content" class="stack-10" hidden>
-        <div class="filter-bar" id="models-presets-bar" hidden>
-          <select class="field" id="models-preset" aria-label="Model preset">
-            <option value="">Choose a preset…</option>
-          </select>
-          <button type="button" class="btn compact" id="models-add-preset" disabled>Add preset</button>
-          <button type="button" class="btn compact danger" id="models-retry-failed" hidden>Select failed items</button>
-          <label class="row tight small muted" style="cursor:pointer;">
-            <input type="checkbox" id="models-selected-only">
-            <span>Selected only</span>
-          </label>
-          <button type="button" class="btn compact" id="models-reset-filters">Reset filters</button>
-        </div>
-
-        <div class="filter-bar">
-          <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
-          <select class="field" id="models-family" aria-label="Filter by model family"></select>
-          <input type="search" class="field grow" id="models-search" placeholder="Search component or filename…" aria-label="Search model inventory">
-          <span class="mono small muted" id="models-shown-count"></span>
-        </div>
-
-        <div class="select-hint" id="models-select-hint">
-          <span id="models-select-hint-text">Select downloaded models to remove them and free disk space.</span>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="models-select-local">Select shown local</button>
-            <button type="button" class="btn compact" id="models-select-installed" hidden>Select installed</button>
-            <button type="button" class="btn compact" id="models-select-missing" hidden>Select missing</button>
-            <button type="button" class="btn compact" id="models-select-incomplete" hidden>Select incomplete</button>
-          </div>
-        </div>
-        <div class="selection-bar" id="models-selection-bar" role="region" aria-label="Model selection actions" hidden>
-          <div class="selection-count">
-            <span class="selection-badge mono" id="models-selection-count">0</span>
-            <span id="models-selection-label">selected</span>
-            <button type="button" class="link-btn" id="models-clear-selection">Clear</button>
-          </div>
-          <div class="row tight">
-            <button type="button" class="btn compact on-ink solid" id="models-download-selected" hidden>Download / update selected</button>
-            <button type="button" class="btn compact on-ink solid" id="models-remove-selected">Remove selected</button>
-          </div>
-        </div>
-
-        <div class="callout fail stack-8" id="models-confirm" role="alert" hidden>
-          <div class="row between" style="flex-wrap:wrap;gap:8px;">
-            <span class="small" id="models-confirm-text"></span>
+            <label class="row tight small muted">
+              <span class="label-strong">Rate-limit tier</span>
+              <select class="field" id="decision-tier">
+                <option value="free">Free (200 RPM · 50k TPM)</option>
+                <option value="paid">Paid (1,500 RPM · 1M TPM)</option>
+              </select>
+            </label>
             <div class="row tight">
-              <button type="button" class="btn compact" id="models-confirm-cancel">Cancel</button>
-              <button type="button" class="btn compact solid-danger" id="models-confirm-go">Remove</button>
+              <span class="small muted mono" id="decision-telemetry"></span>
+              <button type="button" class="btn compact" id="decision-reset-usage">Reset counters</button>
             </div>
           </div>
-          <pre class="models-review-pre mono small" id="models-confirm-detail" hidden></pre>
-        </div>
 
-        <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col" class="models-check-col"><span class="sr-only">Select</span></th>
-                <th scope="col">Component</th>
-                <th scope="col">Family</th>
-                <th scope="col">Folder / File</th>
-                <th scope="col" class="models-size-col">Size</th>
-                <th scope="col">Presence</th>
-                <th scope="col" class="models-action-col">Action</th>
-              </tr>
-            </thead>
-            <tbody id="models-tbody"></tbody>
-          </table>
-        </div>
-        <div class="empty-box muted" id="models-empty" hidden>No matching models. Change your search or reset filters.</div>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="panel-head">
-        <div>
-          <h2 id="engines-heading">Engine capabilities</h2>
-          <p class="muted small">Execution checks required nodes, model compatibility, and TensorRT engine currency before submitting a workflow.</p>
-        </div>
-        <div class="seg wrap" role="group" aria-label="Filter engines by task" id="engine-task-filters"></div>
-      </div>
-
-      <div id="engines-load" role="status"></div>
-      <div class="engines-grid" id="engines-grid" hidden></div>
-    </section>
-  </section>
-
-  <!-- TAB 4: Maintenance -->
-  <section id="panel-maintenance" role="tabpanel" class="tab-panel" hidden>
-    <div class="maint-grid">
-      <section class="panel">
-        <div class="panel-head-col">
-          <h2>Media index maintenance</h2>
-          <p class="muted small">Scan historical files to register older or externally created outputs and repair missing previews.</p>
-        </div>
-        <div>
-          <button type="button" class="btn" id="scan-btn">Scan historical media</button>
-        </div>
-        <div id="scan-status" class="callout soft small" role="status" hidden></div>
-      </section>
-
-      <section class="panel danger-zone">
-        <div class="panel-head">
-          <h2>Browser settings</h2>
-          <span class="pill fail">Danger zone</span>
-        </div>
-        <p class="muted small">Clears settings saved in this browser and reloads the workspace with app defaults. Server projects and media files are not affected.</p>
-        <div id="reset-idle">
-          <button type="button" class="btn danger" id="reset-arm">Reset all settings to defaults</button>
-        </div>
-        <div id="reset-confirm" class="callout fail stack-8" role="alert" hidden>
-          <strong class="small">Clear all saved browser preferences and reload defaults?</strong>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="reset-cancel">Cancel</button>
-            <button type="button" class="btn compact solid-danger" id="reset-go">Confirm reset</button>
+          <div class="decision-gauges">
+            <div class="gauge-card">
+              <div class="row between">
+                <span class="small muted label-strong">Requests per minute (RPM)</span>
+                <span class="mono small-title" id="decision-rpm-val">0 / 200</span>
+              </div>
+              <div class="bar-track" aria-hidden="true"><div class="bar-fill" id="decision-rpm-bar"></div></div>
+            </div>
+            <div class="gauge-card">
+              <div class="row between">
+                <span class="small muted label-strong">Tokens per minute (TPM)</span>
+                <span class="mono small-title" id="decision-tpm-val">0 / 50,000</span>
+              </div>
+              <div class="bar-track" aria-hidden="true"><div class="bar-fill active" id="decision-tpm-bar"></div></div>
+            </div>
           </div>
         </div>
       </section>
-    </div>
-  </section>
-</main>
+    </section>
+
+    <!-- TAB 4: Jobs & Recovery -->
+    <section id="panel-jobs" role="tabpanel" class="tab-panel" hidden>
+      <div class="section-head">
+        <div class="stack-4">
+          <span class="eyebrow">Workspace</span>
+          <h1>Jobs &amp; Recovery</h1>
+          <p class="muted small">Track requests, download outputs, and recover unfinished work. Updates every 2 seconds while this tab is open.</p>
+        </div>
+        <button type="button" class="btn compact primary" id="jobs-refresh">Refresh jobs</button>
+      </div>
+
+      <!-- Streamlined Filter Pills (replaces redundant 4-tile KPI strip) -->
+      <div class="jobs-filter-bar">
+        <div class="chips" role="group" aria-label="Filter jobs by status" id="jobs-filter-pills">
+          <button type="button" class="chip" data-filter="all" aria-pressed="true">All <span class="count mono" id="jobs-count-all">0</span></button>
+          <button type="button" class="chip" data-filter="queued" aria-pressed="false">Queued <span class="count mono" id="jobs-count-queued">0</span></button>
+          <button type="button" class="chip" data-filter="active" aria-pressed="false">Active <span class="count mono" id="jobs-count-active">0</span></button>
+          <button type="button" class="chip" data-filter="completed" aria-pressed="false">Completed <span class="count mono" id="jobs-count-completed">0</span></button>
+          <button type="button" class="chip" data-filter="needs_attention" aria-pressed="false">Needs attention <span class="count mono" id="jobs-count-attention">0</span></button>
+          <button type="button" class="chip" data-filter="cancelled" aria-pressed="false">Cancelled <span class="count mono" id="jobs-count-cancelled">0</span></button>
+        </div>
+        <select class="sr-only" id="jobs-filter" aria-label="Filter jobs by status">
+          <option value="all">All jobs</option>
+          <option value="queued">Queued</option>
+          <option value="active">Active</option>
+          <option value="completed">Completed</option>
+          <option value="needs_attention">Needs attention</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+        <span class="small muted mono">Auto-sync every 2s</span>
+      </div>
+
+      <div class="split">
+        <section class="panel main-col" aria-labelledby="jobs-history-heading">
+          <div class="panel-head-col">
+            <h2 id="jobs-history-heading">Request history</h2>
+          </div>
+
+          <div id="jobs-load" role="status"></div>
+          <div id="jobs-content" class="stack-10" hidden>
+            <div class="table-wrap" id="jobs-table-wrap" role="region" aria-label="Request history" tabindex="0">
+              <table aria-label="Jobs for this browser owner">
+                <thead>
+                  <tr>
+                    <th scope="col">Request / engine</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Current stage</th>
+                    <th scope="col">Elapsed</th>
+                    <th scope="col">Outputs</th>
+                  </tr>
+                </thead>
+                <tbody id="jobs-tbody"></tbody>
+              </table>
+            </div>
+            <div class="empty-box muted" id="jobs-empty" hidden>
+              <strong id="jobs-empty-title">No jobs yet</strong>
+              <p class="small" id="jobs-empty-sub">Start a request in Create. Its progress and outputs will appear here.</p>
+            </div>
+          </div>
+        </section>
+
+        <aside class="panel aside-col" aria-label="Job details">
+          <h2>Job details</h2>
+          <div class="empty-box muted" id="jobs-detail-empty">
+            <strong>Select a job</strong>
+            <p class="small">Review progress, outputs, and retry options.</p>
+          </div>
+          <div id="jobs-detail-content" class="stack-10" hidden>
+            <div class="row between">
+              <div class="row tight">
+                <span class="pill" id="jobs-detail-state"></span>
+                <code class="mono" id="jobs-detail-id"></code>
+              </div>
+              <span class="small muted" id="jobs-detail-family"></span>
+            </div>
+            <p class="small" id="jobs-detail-stage" role="status"></p>
+
+            <div id="jobs-outputs-wrap" class="stack-4" hidden>
+              <span class="eyebrow">Retained outputs</span>
+              <ul class="jobs-outputs-list" id="jobs-outputs-list"></ul>
+            </div>
+
+            <div class="row tight">
+              <button type="button" class="btn danger compact" id="jobs-cancel-btn" disabled>Cancel selected job</button>
+            </div>
+
+            <details class="disclosure" id="jobs-retry-details">
+              <summary>Retry &amp; recovery</summary>
+              <div class="disclosure-body stack-10">
+                <p class="small muted">Retry failed variants with their recorded seeds, or finish a retained source without repeating generation.</p>
+                <div class="stack-8">
+                  <span class="label-strong small">Failed variants to retry</span>
+                  <div class="stack-4" id="jobs-failed-variants"></div>
+                  <div>
+                    <button type="button" class="btn primary compact" id="jobs-retry-btn" disabled>Retry failed variants</button>
+                  </div>
+                </div>
+                <div class="stack-8">
+                  <label class="stack small muted">
+                    <span class="label-strong">Retained H3 source variant</span>
+                    <select class="field" id="jobs-finishing-variant"></select>
+                  </label>
+                  <div>
+                    <button type="button" class="btn compact" id="jobs-finishing-btn" disabled>Retry finishing only</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <details class="disclosure" id="jobs-ledger-details">
+              <summary>Recorded execution and seeds</summary>
+              <div class="disclosure-body">
+                <pre class="jobs-ledger mono small" id="jobs-ledger-pre"></pre>
+              </div>
+            </details>
+
+            <div id="jobs-action-status" class="callout soft small" role="status" hidden></div>
+          </div>
+        </aside>
+      </div>
+
+      <section class="panel" aria-label="Browser ownership and recovery">
+        <details class="disclosure">
+          <summary>Browser ownership and recovery</summary>
+          <div class="disclosure-body stack-10">
+            <p class="small muted">Technical job history survives server restarts. Unsaved prompts and uploaded input copies expire after 30 minutes or a restart. This browser's signed ownership cookie expires after 30 days. Recovery never automatically repeats inference. Keep a recovery key to reopen jobs after losing browser cookies. The key grants access to your job history; keep it private.</p>
+            <div class="auth-grid">
+              <div class="stack-8">
+                <label class="stack small muted">
+                  <span class="label-strong">Browser recovery key</span>
+                  <input type="password" class="field mono" id="jobs-recovery-key" readonly placeholder="Click below to reveal">
+                </label>
+                <div class="row tight">
+                  <button type="button" class="btn compact" id="jobs-show-key">Show my recovery key</button>
+                  <button type="button" class="btn compact" id="jobs-toggle-key" hidden>Reveal</button>
+                </div>
+              </div>
+              <form id="jobs-restore-form" class="stack-8" autocomplete="off">
+                <label class="stack small muted">
+                  <span class="label-strong">Restore browser recovery key</span>
+                  <input type="password" class="field mono" id="jobs-recovery-input" placeholder="Paste recovery key…" autocomplete="new-password">
+                </label>
+                <div>
+                  <button type="submit" class="btn compact" id="jobs-restore-owner">Restore owner and reload</button>
+                </div>
+              </form>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="jobs-reconcile">Reconnect to backend history</button>
+            </div>
+            <div id="jobs-recovery-status" class="callout soft small" role="status" hidden></div>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <!-- TAB 5: Projects & Transfer -->
+    <section id="panel-projects" role="tabpanel" class="tab-panel" hidden>
+      <div class="section-head">
+        <div class="stack-4">
+          <span class="eyebrow">Workspace</span>
+          <h1>Projects &amp; Transfer</h1>
+          <p class="muted small">Soundstage, Storyboard, Dubbing, Remake, Podcast projects and custom Virtual Hosts saved here. Select some to push them or clear their history takes.</p>
+        </div>
+        <button type="button" class="icon-btn bordered" id="projects-refresh" aria-label="Refresh project list" title="Refresh project list">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.2L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 15.5 6.2L21 16"></path><path d="M16 16h5v5"></path></svg>
+        </button>
+      </div>
+
+      <!-- VIEW: manage local projects + connect -->
+      <div class="split" id="projects-manage">
+        <section class="panel main-col projects-panel" aria-labelledby="projects-heading">
+          <div class="panel-head-col">
+            <h2 id="projects-heading">Projects on this server</h2>
+          </div>
+
+          <div id="projects-load" role="status"></div>
+          <div id="projects-content" class="stack-10" hidden>
+            <div class="filter-bar">
+              <div class="chips" role="group" aria-label="Project type" id="local-kind-filters"></div>
+              <label class="search-field grow">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+                <span class="sr-only">Filter local projects</span>
+                <input type="search" id="local-search" placeholder="Filter by name or summary…">
+              </label>
+              <label class="sort-field small">
+                <span class="label-strong">Sort</span>
+                <select class="field" id="local-sort">
+                  <option value="updated">Recently updated</option>
+                  <option value="name">Name A–Z</option>
+                  <option value="kind">Type</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="select-hint" id="local-select-hint">
+              <span>Tick projects to push them or clear their history takes.</span>
+              <button type="button" class="btn compact" id="local-select-all">Select shown</button>
+            </div>
+            <div class="selection-bar" id="local-selection-bar" role="region" aria-label="Selection actions" hidden>
+              <div class="selection-count">
+                <span class="selection-badge mono" id="local-selection-count">0</span>
+                <span>selected</span>
+                <button type="button" class="link-btn" id="local-clear-selection">Clear</button>
+              </div>
+              <div class="row tight">
+                <button type="button" class="btn compact on-ink" id="local-batch-clear-btn">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4-4 10-10 8 8-6 6H7z"></path><path d="M14 21h7"></path></svg>
+                  <span id="local-batch-clear-label">Clear history takes</span>
+                </button>
+                <button type="button" class="btn compact on-ink solid" id="local-push-btn" hidden>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
+                  <span id="local-push-label">Push</span>
+                </button>
+                <span class="small selection-note" id="local-push-hint">Connect a server to push</span>
+              </div>
+            </div>
+
+            <div class="callout warn row between" id="local-batch-confirm" role="alert" hidden>
+              <span class="small" id="local-batch-confirm-text"></span>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="local-batch-confirm-cancel">Cancel</button>
+                <button type="button" class="btn compact solid-warn" id="local-batch-confirm-go">Clear takes</button>
+              </div>
+            </div>
+
+            <div class="stack-4" id="local-clear-results" hidden></div>
+
+            <ul class="prow-list" id="local-projects-list" aria-label="Local projects"></ul>
+            <div class="empty-box muted" id="local-projects-empty" hidden>No saved projects match this filter.</div>
+            <div class="list-foot small muted">
+              <span class="mono" id="local-shown-count"></span>
+              <span>Times use this server's clock</span>
+            </div>
+          </div>
+        </section>
+
+        <aside class="aside-col transfer-rail" aria-label="Project transfer">
+          <section class="panel" id="transfer-panel">
+            <div class="row between">
+              <h2>Transfer</h2>
+              <span class="small muted label-strong" id="transfer-conn-label">Not connected</span>
+            </div>
+            <div class="seg mode-seg" role="group" aria-label="Connection method" id="transfer-mode-seg" hidden>
+              <button type="button" id="transfer-mode-tailscale" data-mode="tailscale" aria-pressed="true">Tailscale</button>
+              <button type="button" id="transfer-mode-url" data-mode="url" aria-pressed="false">URL</button>
+            </div>
+            <div id="session-load" role="status"></div>
+
+            <!-- Not connected: choose a destination -->
+            <div id="transfer-connect" class="stack-10">
+              <div id="tailscale-projects" class="stack-8" hidden>
+                <div class="row between">
+                  <span class="eyebrow">Workshops on your tailnet</span>
+                  <button type="button" class="btn compact" id="tailscale-refresh">Discover again</button>
+                </div>
+                <div class="peer-list" role="radiogroup" aria-label="Tailscale workshop" id="tailscale-peers"></div>
+                <p id="tailscale-status" class="small muted" role="status"></p>
+              </div>
+
+              <div id="url-connect-section" class="stack-10">
+                <form id="remote-load-form" class="url-form">
+                  <label class="grow">
+                    <span class="sr-only">Remote Studio or Workshop URL</span>
+                    <input type="url" class="field mono full" id="remote-url" placeholder="https://your-server.modal.run or http://host:7860">
+                  </label>
+                  <button type="submit" class="btn" id="remote-load-btn">Connect</button>
+                </form>
+
+                <details class="disclosure" id="remote-auth">
+                  <summary>Authentication · optional</summary>
+                  <div class="disclosure-body auth-grid">
+                    <label class="stack small muted">
+                      <span>Modal-Key</span>
+                      <input type="text" class="field mono" id="modal-key" autocomplete="off">
+                    </label>
+                    <label class="stack small muted">
+                      <span>Modal-Secret</span>
+                      <input type="password" class="field mono" id="modal-secret" autocomplete="off">
+                    </label>
+                  </div>
+                </details>
+              </div>
+
+              <div class="callout fail small" id="remote-error" role="alert" hidden></div>
+              <p class="small muted" id="transfer-connect-hint">Import and push work with any Studio or Workshop URL or Tailscale workshop.</p>
+            </div>
+
+            <!-- Connected -->
+            <div id="transfer-connected" class="stack-10" hidden>
+              <div class="conn-card">
+                <span class="conn-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="7" rx="2"></rect><rect x="4" y="13" width="16" height="7" rx="2"></rect><path d="M7 7.5h2M7 16.5h2"></path></svg>
+                </span>
+                <div class="conn-text">
+                  <strong class="mono" id="conn-name"></strong>
+                  <span class="small" id="conn-sub"></span>
+                </div>
+                <button type="button" class="btn compact" id="remote-disconnect">Change</button>
+              </div>
+
+              <div class="dir-cards" role="group" aria-label="Transfer direction" id="transfer-direction" hidden>
+                <button type="button" class="dir-card" id="transfer-pull" aria-pressed="true">
+                  <span class="dir-title">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"></path><path d="m19 12-7 7-7-7"></path></svg>
+                    Import here
+                  </span>
+                  <span class="small muted" id="transfer-pull-sub"></span>
+                </button>
+                <button type="button" class="dir-card" id="transfer-push" aria-pressed="false">
+                  <span class="dir-title">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
+                    Push there
+                  </span>
+                  <span class="small muted" id="transfer-push-sub"></span>
+                </button>
+              </div>
+              <p class="small muted" id="transfer-push-unsupported" hidden>This remote server does not support push yet — update and redeploy it to enable push.</p>
+
+              <div id="transfer-pull-summary" class="stack-10">
+                <dl class="stat-pair">
+                  <div><dt>New to this server</dt><dd class="mono" id="pull-new-count">0</dd></div>
+                  <div><dt>Already here</dt><dd class="mono" id="pull-exist-count">0</dd></div>
+                </dl>
+                <button type="button" class="btn primary full" id="open-import">
+                  <span id="open-import-label">Choose projects to import</span>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+                </button>
+              </div>
+
+              <div id="transfer-push-summary" class="stack-10" hidden>
+                <div class="push-selection" id="push-selection">
+                  <span class="small muted label-strong">From your selection</span>
+                  <ul class="push-list" id="push-selection-list"></ul>
+                </div>
+                <div class="empty-box muted small" id="push-empty">Tick projects in the list, or use a row's ⋯ menu → Push.</div>
+                <button type="button" class="btn primary full" id="open-push">
+                  <span id="open-push-label">Review push</span>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel transfer-last" id="transfer-last" aria-label="Latest transfer" hidden>
+            <div class="transfer-last-row">
+              <span class="transfer-last-dot" aria-hidden="true"></span>
+              <div class="grow stack-4">
+                <strong class="small-title" id="transfer-last-title"></strong>
+                <span class="small muted" id="transfer-last-sub"></span>
+              </div>
+              <button type="button" class="btn compact" id="transfer-last-open">Details</button>
+            </div>
+            <div class="bar-track" id="transfer-last-bar" aria-hidden="true" hidden><div class="bar-fill" id="transfer-last-fill"></div></div>
+          </section>
+        </aside>
+      </div>
+
+      <!-- VIEW: pick & review a transfer -->
+      <div id="projects-review" class="stack-16" hidden>
+        <div class="view-head">
+          <div class="row tight">
+            <button type="button" class="icon-btn bordered" id="review-back" aria-label="Back to projects">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+            </button>
+            <div class="panel-head-col">
+              <span class="small muted label-strong">Projects · Transfer</span>
+              <h2 class="view-title" id="review-heading" tabindex="-1"></h2>
+            </div>
+          </div>
+          <div class="route" aria-label="Transfer route">
+            <div class="route-card">
+              <span class="eyebrow">From</span>
+              <span class="stack-0"><strong class="mono" id="route-from-name"></strong><span class="small muted" id="route-from-sub"></span></span>
+            </div>
+            <button type="button" class="swap-btn" id="route-swap" aria-label="Swap direction" title="Swap direction">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h14"></path><path d="m14 4 4 4-4 4"></path><path d="M20 16H6"></path><path d="m10 12-4 4 4 4"></path></svg>
+            </button>
+            <div class="route-card is-dest">
+              <span class="eyebrow ink">To</span>
+              <span class="stack-0"><strong class="mono" id="route-to-name"></strong><span class="small muted" id="route-to-sub"></span></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="split">
+          <section class="panel main-col" aria-labelledby="review-pick-title">
+            <div class="panel-head">
+              <div class="panel-head-col">
+                <h3 class="panel-title" id="review-pick-title"></h3>
+                <p class="small muted" id="review-pick-sub"></p>
+              </div>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="remote-select-all">Select shown</button>
+                <button type="button" class="btn compact" id="remote-clear">Clear</button>
+              </div>
+            </div>
+            <div class="chips" role="group" aria-label="Project type" id="review-kind-filters"></div>
+            <div class="filter-bar">
+              <div class="seg wrap" role="group" aria-label="Show" id="review-show"></div>
+              <label class="search-field grow">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+                <span class="sr-only">Filter transferable projects</span>
+                <input type="search" id="review-search" placeholder="Filter by name…">
+              </label>
+            </div>
+            <div class="remote-groups" id="remote-projects-list"></div>
+            <div class="empty-box muted" id="remote-projects-empty" hidden>No transferable projects found on this server.</div>
+          </section>
+
+          <aside class="panel aside-col review-panel" aria-label="Review transfer">
+            <div class="row between">
+              <h3 class="panel-title">Review</h3>
+              <span class="mono small muted" id="review-selected-count">0 selected</span>
+            </div>
+
+            <div class="outcome">
+              <div class="outcome-row">
+                <span class="outcome-num mono ink" id="review-new-count">0</span>
+                <span class="stack-0"><strong class="small-title" id="review-new-label">New</strong><span class="small muted">Transferred in full</span></span>
+              </div>
+              <div class="outcome-row" id="review-exist-row">
+                <span class="outcome-num mono" id="review-exist-count">0</span>
+                <span class="stack-0"><strong class="small-title" id="review-exist-label">Already there</strong><span class="small muted" id="review-exist-outcome"></span></span>
+              </div>
+            </div>
+
+            <fieldset class="plain-fieldset">
+              <legend class="small label-strong" id="conflict-legend">If a project already exists at the destination</legend>
+              <div class="stack-8" role="radiogroup" aria-labelledby="conflict-legend" id="remote-conflict"></div>
+            </fieldset>
+
+            <fieldset class="plain-fieldset" id="remote-storyboard-takes-wrap" hidden>
+              <legend class="small label-strong" id="storyboard-takes-legend">Storyboard takes</legend>
+              <div class="seg wrap takes-seg" role="group" aria-label="Storyboard takes" id="remote-storyboard-takes"></div>
+              <p class="small muted" id="storyboard-takes-note"></p>
+            </fieldset>
+
+            <div class="stack-8 line-above">
+              <p class="small muted" id="transfer-destination"></p>
+              <button type="button" class="btn primary full" id="remote-import-btn" disabled>Select at least one project</button>
+              <button type="button" class="btn primary full" id="remote-push-btn" hidden disabled>Select at least one project</button>
+              <p class="small muted center">Runs on the server in the background, so you can leave this page.</p>
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- VIEW: transfer progress & results -->
+      <div id="projects-run" class="stack-16" hidden>
+        <div class="view-head">
+          <div class="row tight">
+            <button type="button" class="icon-btn bordered" id="run-back" aria-label="Back to projects">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+            </button>
+            <div class="panel-head-col">
+              <span class="small muted label-strong">Projects · Transfer</span>
+              <h2 class="view-title" id="run-heading" tabindex="-1">Transfer</h2>
+            </div>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn primary" id="run-retry" hidden>Retry failed</button>
+            <button type="button" class="btn" id="run-new" hidden>New transfer</button>
+          </div>
+        </div>
+        <div class="split">
+          <section class="main-col stack-10" aria-label="Transfer status">
+            <div id="remote-progress" class="transfer-card" role="status" aria-live="polite" hidden></div>
+            <div id="remote-results" class="callout soft stack-4 small" role="status" hidden></div>
+          </section>
+          <aside class="panel aside-col" aria-label="Transfer settings">
+            <h3 class="panel-title">This transfer</h3>
+            <dl class="run-settings" id="run-settings"></dl>
+            <p class="callout soft small">Runs on the server. Leave this page or switch tabs — progress is still here when you come back, and the Projects tab shows it too.</p>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: Models & Engines -->
+    <section id="panel-models" role="tabpanel" class="tab-panel" hidden>
+      <div class="section-head">
+        <div class="stack-4">
+          <span class="eyebrow">Infrastructure</span>
+          <h1>Models &amp; Engines</h1>
+          <p class="muted small">Audit local checkpoint readiness, manage disk footprint, and inspect registered workflow engine capabilities.</p>
+        </div>
+      </div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="row tight">
+              <h2 id="models-heading">Model readiness</h2>
+              <span class="pill mono" id="models-summary-pill"></span>
+            </div>
+            <p class="muted small" id="models-subtitle">Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).</p>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="models-measure" hidden disabled>Measure folder sizes</button>
+            <button type="button" class="btn compact danger" id="models-clear-all" disabled>Clear downloaded models</button>
+            <button type="button" class="btn compact" id="models-refresh">Refresh local model presence</button>
+          </div>
+        </div>
+
+        <div id="models-workshop-note" class="callout soft small" hidden>
+          Stop GPU endpoints before changing the shared volume. Restart them afterward to load changes. For gated models, accept the Hugging Face terms and set <code>HF_TOKEN</code> in your Modal Secret.
+        </div>
+
+        <div id="models-load" role="status"></div>
+        <div id="models-op-status" class="callout soft stack-4 small" role="status" hidden>
+          <div class="row between">
+            <strong id="models-op-title"></strong>
+            <span class="mono small" id="models-op-pct" hidden></span>
+          </div>
+          <div class="bar-track" id="models-op-bar" aria-hidden="true" hidden><div class="bar-fill" id="models-op-fill"></div></div>
+          <pre class="models-review-pre mono small" id="models-op-detail" hidden></pre>
+        </div>
+
+        <div id="models-content" class="stack-10" hidden>
+          <div class="filter-bar" id="models-presets-bar" hidden>
+            <select class="field" id="models-preset" aria-label="Model preset">
+              <option value="">Choose a preset…</option>
+            </select>
+            <button type="button" class="btn compact" id="models-add-preset" disabled>Add preset</button>
+            <button type="button" class="btn compact danger" id="models-retry-failed" hidden>Select failed items</button>
+            <label class="row tight small muted checkbox-label">
+              <input type="checkbox" id="models-selected-only">
+              <span>Selected only</span>
+            </label>
+            <button type="button" class="btn compact" id="models-reset-filters">Reset filters</button>
+          </div>
+
+          <div class="filter-bar">
+            <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
+            <select class="field" id="models-family" aria-label="Filter by model family"></select>
+            <input type="search" class="field grow" id="models-search" placeholder="Search component or filename…" aria-label="Search model inventory">
+            <span class="mono small muted" id="models-shown-count"></span>
+          </div>
+
+          <div class="select-hint" id="models-select-hint">
+            <span id="models-select-hint-text">Select downloaded models to remove them and free disk space.</span>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="models-select-local">Select shown local</button>
+              <button type="button" class="btn compact" id="models-select-installed" hidden>Select installed</button>
+              <button type="button" class="btn compact" id="models-select-missing" hidden>Select missing</button>
+              <button type="button" class="btn compact" id="models-select-incomplete" hidden>Select incomplete</button>
+            </div>
+          </div>
+          <div class="selection-bar" id="models-selection-bar" role="region" aria-label="Model selection actions" hidden>
+            <div class="selection-count">
+              <span class="selection-badge mono" id="models-selection-count">0</span>
+              <span id="models-selection-label">selected</span>
+              <button type="button" class="link-btn" id="models-clear-selection">Clear</button>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact on-ink solid" id="models-download-selected" hidden>Download / update selected</button>
+              <button type="button" class="btn compact on-ink solid" id="models-remove-selected">Remove selected</button>
+            </div>
+          </div>
+
+          <div class="callout fail stack-8" id="models-confirm" role="alert" hidden>
+            <div class="row between">
+              <span class="small" id="models-confirm-text"></span>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="models-confirm-cancel">Cancel</button>
+                <button type="button" class="btn compact solid-danger" id="models-confirm-go">Remove</button>
+              </div>
+            </div>
+            <pre class="models-review-pre mono small" id="models-confirm-detail" hidden></pre>
+          </div>
+
+          <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col" class="models-check-col"><span class="sr-only">Select</span></th>
+                  <th scope="col">Component</th>
+                  <th scope="col">Family</th>
+                  <th scope="col">Folder / File</th>
+                  <th scope="col" class="models-size-col">Size</th>
+                  <th scope="col">Presence</th>
+                  <th scope="col" class="models-action-col">Action</th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody"></tbody>
+            </table>
+          </div>
+          <div class="empty-box muted" id="models-empty" hidden>No matching models. Change your search or reset filters.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 id="engines-heading">Engine capabilities</h2>
+            <p class="muted small">Execution checks required nodes, model compatibility, and TensorRT engine currency before submitting a workflow.</p>
+          </div>
+          <div class="seg wrap" role="group" aria-label="Filter engines by task" id="engine-task-filters"></div>
+        </div>
+
+        <div id="engines-load" role="status"></div>
+        <div class="engines-grid" id="engines-grid" hidden></div>
+      </section>
+    </section>
+
+    <!-- TAB 7: Maintenance -->
+    <section id="panel-maintenance" role="tabpanel" class="tab-panel" hidden>
+      <div class="section-head">
+        <div class="stack-4">
+          <span class="eyebrow">System</span>
+          <h1>Maintenance</h1>
+          <p class="muted small">Repair historical media index entries or reset preferences stored in this browser.</p>
+        </div>
+      </div>
+
+      <div class="maint-grid">
+        <section class="panel">
+          <div class="panel-head-col">
+            <h2>Media index maintenance</h2>
+            <p class="muted small">Scan historical files to register older or externally created outputs and repair missing previews without touching media files.</p>
+          </div>
+          <div>
+            <button type="button" class="btn primary compact" id="scan-btn">Scan historical media</button>
+          </div>
+          <div id="scan-status" class="callout soft small" role="status" hidden></div>
+        </section>
+
+        <section class="panel danger-zone">
+          <div class="panel-head">
+            <h2>Browser settings</h2>
+            <span class="pill fail">Danger zone</span>
+          </div>
+          <p class="muted small">Clears settings saved in this browser and reloads the workspace with app defaults. Server projects and media files are not affected.</p>
+          <div id="reset-idle">
+            <button type="button" class="btn danger compact" id="reset-arm">Reset all settings to defaults</button>
+          </div>
+          <div id="reset-confirm" class="callout fail stack-8" role="alert" hidden>
+            <strong class="small">Clear all saved browser preferences and reload defaults?</strong>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="reset-cancel">Cancel</button>
+              <button type="button" class="btn compact solid-danger" id="reset-go">Confirm reset</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+</div>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>

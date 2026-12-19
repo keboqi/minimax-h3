@@ -127,7 +127,7 @@ def check_system_page(browser):
     page.get_by_role("button", name="Back to projects").click()
     main_box = page.locator("#projects-manage .main-col").bounding_box()
     aside_box = page.locator("#projects-manage .aside-col").bounding_box()
-    assert main_box and aside_box and aside_box["width"] >= 540, (main_box, aside_box)
+    assert main_box and aside_box and aside_box["width"] >= 420 and main_box["width"] >= 500 and abs(main_box["y"] - aside_box["y"]) < 20, (main_box, aside_box)
 
     page.get_by_role("button", name="URL", exact=True).click()
     expect(page.locator("#remote-url")).to_be_visible()
@@ -157,7 +157,24 @@ def check_system_page(browser):
     page.get_by_role("button", name="Retry").click()
     expect(page.locator("#models-content")).to_be_visible()
 
-    page.get_by_role("tab", name="Runtime & Serving").click()
+    page.get_by_role("tab", name="Speech & LLM").click()
+    expect(page.locator("#llm-content")).to_be_visible()
+    expect(page.locator("#drama3-content")).to_be_visible()
+    expect(page.locator("#breeze-serving-form")).to_be_visible()
+
+    page.get_by_role("tab", name="Credentials & QC").click()
+    expect(page.locator("#gemini-key-form")).to_be_visible()
+    expect(page.locator("#hf-token-form")).to_be_visible()
+    expect(page.locator("#openai-key-form")).to_be_visible()
+
+    page.get_by_role("tab", name="Jobs").click()
+    expect(page.locator("#jobs-filter-pills")).to_be_visible()
+    page.locator("#jobs-filter-pills").get_by_role("button", name="Active 0").click()
+    expect(page.locator("#jobs-filter")).to_have_value("active")
+    page.locator("#jobs-filter-pills").get_by_role("button", name="All 0").click()
+    expect(page.locator("#jobs-filter")).to_have_value("all")
+
+    page.get_by_role("tab", name="Runtime & GPU").click()
     page.get_by_role("button", name="Unload all models / free VRAM").click()
     expect(page.locator("#tile-vram-val")).to_have_text("10.0 / 80.0 GiB used")
     # Verify remote project type filter and virtual host transfer wording.

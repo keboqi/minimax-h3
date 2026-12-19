@@ -201,14 +201,14 @@
 
     // Header pill & ComfyUI actions
     const pill = $("header-status");
-    pill.className = b.mode === "studio" ? "pill" : b.mode === "workshop" ? "pill warn" : "pill muted-pill";
-    if (b.mode === "attention") pill.className = "pill fail";
-    pill.textContent = b.mode === "studio" && b.gpu ? `${b.status_label} · ${b.gpu}` : (b.status_label || "System");
+    pill.className = b.mode === "studio" ? "pill status-pill" : b.mode === "workshop" ? "pill status-pill warn" : "pill status-pill muted-pill";
+    if (b.mode === "attention") pill.className = "pill status-pill fail";
+    $("header-status-text").textContent = b.mode === "studio" && b.gpu ? `${b.status_label} · ${b.gpu}` : (b.status_label || "System");
 
     $("open-comfy-link").hidden = !b.can_open_comfyui;
     $("open-comfy-disabled").hidden = Boolean(b.can_open_comfyui);
 
-    // Tile 1: Runtime
+    // Tile 1: Runtime (rail summary + compact badge)
     const rVal = $("tile-runtime-val");
     rVal.textContent = b.mode === "studio" ? "Connected" : b.mode === "workshop" ? "CPU Workshop" : b.mode ? "Unavailable" : "—";
     rVal.className = b.mode === "studio" ? "ink" : b.mode === "workshop" ? "warn" : b.mode ? "fail" : "";
@@ -218,47 +218,85 @@
         ? "No GPU backend"
         : b.mode ? "Backend check failed" : "";
 
-    // Tile 2: VRAM
+    const gpuBadge = $("rail-runtime-badge");
+    if (gpuBadge) {
+      let shortGpu = "";
+      if (b.mode === "studio") {
+        const g = String(b.gpu || "");
+        const match = g.match(/\b(B200|B100|H200|H100|L40S|L4|A100|RTX\s*\d+)\b/i);
+        shortGpu = match ? match[1].toUpperCase().replace(/\s+/g, "") : "GPU";
+      } else if (b.mode === "workshop") {
+        shortGpu = "CPU";
+      }
+      gpuBadge.hidden = !shortGpu;
+      gpuBadge.textContent = shortGpu;
+    }
+
+    // Tile 2: VRAM (inline topbar meter)
     const vram = b.vram;
+    const vramWrap = $("vram-meter-wrap");
     if (b.mode === "studio" && vram && vram.used_gib !== null) {
+      if (vramWrap) vramWrap.hidden = false;
       $("tile-vram-val").textContent = `${vram.used_gib.toFixed(1)} / ${vram.total_gib.toFixed(1)} GiB used`;
       $("tile-vram-track").hidden = false;
       $("tile-vram-bar").style.width = `${Math.min(100, Math.max(0, vram.used_pct || 0))}%`;
       $("tile-vram-sub").textContent = `${vram.free_gib.toFixed(1)} GiB free`;
     } else if (b.mode === "studio" && vram) {
+      if (vramWrap) vramWrap.hidden = false;
       $("tile-vram-val").textContent = `${vram.total_gib.toFixed(1)} GiB total`;
       $("tile-vram-track").hidden = true;
       $("tile-vram-sub").textContent = "Usage unavailable";
     } else {
+      if (vramWrap) vramWrap.hidden = b.mode === "workshop";
       $("tile-vram-val").textContent = b.mode === "workshop" ? "Disabled" : "—";
       $("tile-vram-track").hidden = true;
       $("tile-vram-sub").textContent = b.mode === "workshop" ? "CPU mode active" : b.mode ? "VRAM stats unavailable" : "";
     }
 
-    // Tile 3: Drama 3 serving
+    // Tile 3: Drama 3 serving (rail summary)
     $("tile-drama-val").textContent = d.backend_label || "—";
     $("tile-drama-sub").textContent = [
       d.model_label,
       d.show_comfy_experts ? `experts ${d.comfy_experts}` : "",
     ].filter(Boolean).join(" · ");
 
-    // Tile 4: Local readiness
+    // Topbar active services summary
+    const svcEl = $("topbar-services");
+    if (svcEl) {
+      const l = app.llm || {};
+      const bsState = l.basalt_status?.state;
+      const llmText = l.provider === "basalt"
+        ? `Basalt ${bsState === "awake" ? "Awake" : bsState === "asleep" ? "Asleep" : "Standby"}`
+        : (l.provider_label || "");
+      const svcText = [llmText, d.backend_label].filter(Boolean).join(" · ");
+      svcEl.hidden = !svcText;
+      svcEl.textContent = svcText;
+    }
+
+    // Tile 4: Local readiness (rail summary)
     $("tile-ready-val").textContent = app.models ? `${m.present_count} / ${m.total_count} local` : "—";
     $("tile-ready-sub").textContent = [
       pCount === undefined ? "" : `${pCount} saved project${pCount === 1 ? "" : "s"}`,
       app.models ? `${m.missing_count} on demand` : "",
     ].filter(Boolean).join(" · ");
 
-    // Tab counts
+    // Tab counts & active jobs jump pill
     const jCounts = app.jobs?.counts;
     const activeJobs = (jCounts?.queued || 0) + (jCounts?.active || 0);
     const totalJobs = jCounts?.total || 0;
     $("tab-jobs-count").hidden = !app.jobs || !totalJobs;
-    $("tab-jobs-count").textContent = activeJobs > 0 ? `${activeJobs} active` : (totalJobs ? String(totalJobs) : "");
+    $("tab-jobs-count").textContent = activeJobs > 0 ? String(activeJobs) : (totalJobs ? String(totalJobs) : "");
+    const jobsBtn = $("topbar-jobs-btn");
+    if (jobsBtn) {
+      jobsBtn.hidden = activeJobs === 0;
+      $("topbar-jobs-text").textContent = `${activeJobs} active job${activeJobs === 1 ? "" : "s"}`;
+    }
     $("tab-projects-count").hidden = !app.projects;
     $("tab-projects-count").textContent = pCount ?? "";
     $("tab-models-count").hidden = !app.models;
     $("tab-models-count").textContent = app.models ? `${m.present_count}/${m.total_count}` : "";
+    const qcBadge = $("rail-qc-badge");
+    if (qcBadge) qcBadge.hidden = !app.decision?.enabled;
   };
 
   const refreshBreezeFields = () => {
@@ -288,8 +326,14 @@
   const renderUnload = () => {
     const unloadRun = app.runs.unload;
     const unloading = app.startingRuns.has("unload") || Boolean(unloadRun?.active);
-    $("unload-btn").disabled = !app.backend?.can_unload_vram || unloading;
+    const disabled = !app.backend?.can_unload_vram || unloading;
+    $("unload-btn").disabled = disabled;
     $("unload-btn").textContent = unloading ? "Unloading models…" : "Unload all models / free VRAM";
+    const topBtn = $("topbar-unload-btn");
+    if (topBtn) {
+      topBtn.disabled = disabled;
+      topBtn.textContent = unloading ? "Freeing…" : "Free VRAM";
+    }
 
     const status = $("unload-status");
     const message = unloadRun?.active ? unloadRun.status : (unloadRun?.error || unloadRun?.message);
@@ -334,10 +378,16 @@
     }
 
     // Capabilities grid
-    $("runtime-caps").replaceChildren(...(b.capabilities || []).map((cap) =>
-      h("div", {class: "cap-item"},
-        h("dt", {text: cap.label}),
-        h("dd", {text: cap.value}))));
+    $("runtime-caps").replaceChildren(...(b.capabilities || []).map((cap) => {
+      const val = String(cap.value || "");
+      const lower = val.toLowerCase();
+      const dotClass = (!val || val === "—" || lower.includes("unavailable") || lower === "disabled")
+        ? "cap-dot off"
+        : (lower.includes("cpu only") ? "cap-dot warn" : "cap-dot");
+      return h("div", {class: "cap-item"},
+        h("dt", {}, h("span", {text: cap.label}), h("span", {class: dotClass, "aria-hidden": "true"})),
+        h("dd", {class: "mono", text: val}));
+    }));
 
     // Diagnostics & profiles
     const diagBody = $("diagnostics-body");
@@ -551,8 +601,22 @@
       pill.textContent = `Active · ${d.tier === "paid" ? "Paid tier" : "Free tier"}`;
     }
     const u = d.usage || {};
+    const rpmUsed = Number(u.rpm_used ?? 0);
+    const rpmLimit = Number(u.rpm_limit ?? (d.tier === "paid" ? 1500 : 200));
+    const tpmUsed = Number(u.tpm_used ?? 0);
+    const tpmLimit = Number(u.tpm_limit ?? (d.tier === "paid" ? 1000000 : 50000));
     $("decision-telemetry").textContent =
-      `RPM ${u.rpm_used ?? 0}/${u.rpm_limit ?? 200} · TPM ${u.tpm_used ?? 0}/${u.tpm_limit ?? 50000} · Calls ${u.requests ?? 0} · Errors ${u.errors ?? 0}`;
+      `Calls ${u.requests ?? 0} · Errors ${u.errors ?? 0}`;
+    const rpmVal = $("decision-rpm-val");
+    if (rpmVal) rpmVal.textContent = `${rpmUsed.toLocaleString()} / ${rpmLimit.toLocaleString()}`;
+    const rpmBar = $("decision-rpm-bar");
+    if (rpmBar) rpmBar.style.width = `${rpmLimit > 0 ? Math.min(100, Math.round((rpmUsed / rpmLimit) * 100)) : 0}%`;
+    const tpmVal = $("decision-tpm-val");
+    if (tpmVal) tpmVal.textContent = `${tpmUsed.toLocaleString()} / ${tpmLimit.toLocaleString()}`;
+    const tpmBar = $("decision-tpm-bar");
+    if (tpmBar) tpmBar.style.width = `${tpmLimit > 0 ? Math.min(100, Math.round((tpmUsed / tpmLimit) * 100)) : 0}%`;
+    const qcBadge = $("rail-qc-badge");
+    if (qcBadge) qcBadge.hidden = !d.enabled;
   };
 
   const renderGemini = () => {
@@ -2057,10 +2121,19 @@
     if (!data) return;
     $("jobs-content").hidden = false;
     const counts = data.counts || {};
+    if ($("jobs-count-all")) $("jobs-count-all").textContent = String(counts.total || 0);
     $("jobs-count-queued").textContent = String(counts.queued || 0);
     $("jobs-count-active").textContent = String(counts.active || 0);
     $("jobs-count-completed").textContent = String(counts.completed || 0);
     $("jobs-count-attention").textContent = String(counts.needs_attention || 0);
+    if ($("jobs-count-cancelled")) $("jobs-count-cancelled").textContent = String(counts.cancelled || 0);
+    $("jobs-filter").value = app.jobsFilter;
+    const pillsWrap = $("jobs-filter-pills");
+    if (pillsWrap) {
+      for (const btn of pillsWrap.querySelectorAll("button[data-filter]")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.filter === app.jobsFilter));
+      }
+    }
 
     const allJobs = data.jobs || [];
     if (app.selectedJobId && !allJobs.some((j) => j.id === app.selectedJobId)) {
@@ -2263,7 +2336,7 @@
     for (const button of $("section-tabs").querySelectorAll("button[data-tab]")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === tabId));
     }
-    for (const id of ["runtime", "jobs", "projects", "models", "maintenance"]) {
+    for (const id of ["runtime", "serving", "credentials", "jobs", "projects", "models", "maintenance"]) {
       $(`panel-${id}`).hidden = id !== tabId;
     }
     if (tabId === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
@@ -2744,6 +2817,16 @@
       await startRun("unload", "/unload");
     }));
 
+    $("topbar-unload-btn")?.addEventListener("click", guard(async () => {
+      await startRun("unload", "/unload");
+    }));
+
+    $("topbar-jobs-btn")?.addEventListener("click", () => switchTab("jobs"));
+    $("serving-open-creds")?.addEventListener("click", () => switchTab("credentials"));
+    for (const btn of document.querySelectorAll(".open-creds-link")) {
+      btn.addEventListener("click", () => switchTab("credentials"));
+    }
+
     $("drama3-model").addEventListener("change", (event) => {
       const d = app.drama3 || {};
       saveDrama3(d.backend, event.target.value, d.comfy_experts);
@@ -3150,6 +3233,14 @@
 
     $("jobs-filter").addEventListener("change", (event) => {
       app.jobsFilter = event.target.value;
+      renderJobs();
+      queueFit();
+    });
+
+    $("jobs-filter-pills")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-filter]");
+      if (!btn) return;
+      app.jobsFilter = btn.dataset.filter;
       renderJobs();
       queueFit();
     });
