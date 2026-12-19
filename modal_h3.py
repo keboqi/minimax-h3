@@ -914,12 +914,6 @@ def with_project_tailscale(image, secret_name, secret_env="H3_MODAL_TAILSCALE_SE
 
 if IS_LOCAL:
     image = with_project_tailscale(image, TAILSCALE_SECRET_NAME)
-    # Forward the deploy-time setting after the expensive environment builds.
-    drama3_graphs = os.getenv("H3_DRAMA3_SGLANG_GRAPHS", "standard").strip().lower()
-    if drama3_graphs not in {"standard", "fast", "eager"}:
-        raise ValueError("H3_DRAMA3_SGLANG_GRAPHS must be standard, fast or eager")
-    if drama3_graphs != "standard":
-        image = image.env({"H3_DRAMA3_SGLANG_GRAPHS": drama3_graphs})
     image = mount_runtime(image, LOCAL, ROOT, _RUNTIME_LOCAL_MOUNTS, PACKAGES)
 
 volume = modal.Volume.from_name(VOL, create_if_missing=True)
