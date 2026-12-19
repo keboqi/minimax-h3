@@ -1088,6 +1088,259 @@ class SystemPageTests(unittest.TestCase):
             self.assertEqual(run["failed"], ["turbo_lora"])
             self.assertIn("offline", run["message"])
 
+    # 14. Project thumbnails (local + remote proxy + transfer route) -----------
+    def _make_image_bytes(self, fmt: str = "WEBP", size=(64, 96), color=(20, 120, 200, 255)) -> bytes:
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        img = Image.new("RGBA", size, color)
+        if fmt.upper() == "JPEG":
+            img = img.convert("RGB")
+        img.save(buf, format=fmt)
+        return buf.getvalue()
+
+    def _make_bcpuppet_bytes(self, name: str, face_bytes: bytes | None = None) -> bytes:
+        import io
+        import json
+        import zipfile
+
+        model = {
+            "format": "baocut-puppet",
+            "version": 1,
+            "name": name,
+            "layers": [{"id": "base", "role": "body", "texture": "textures/face.webp"}],
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("model.json", json.dumps(model))
+            if face_bytes is not None:
+                zf.writestr("textures/face.webp", face_bytes)
+        return buf.getvalue()
+
+    def test_project_thumbnails_local_endpoints_and_security(self):
+        import json
+        from h3_app.podcast import schema as podcast_schema
+        from h3_app.remake.project import Projects as RemakeProjects
+        from h3_app.soundstage import visuals
+        from h3_app.soundstage.results import planning_audio
+        from h3_app.virtual_hosts import store as vh_store
+
+        webp_bytes = self._make_image_bytes("WEBP", (64, 96), (220, 80, 120, 255))
+        png_bytes = self._make_image_bytes("PNG", (96, 64), (40, 160, 100, 255))
+
+        # 1. Virtual Host with sidecar .webp thumbnail
+        vst = vh_store.VirtualHostStore.for_runtime(self.runtime)
+        vh_webp_id = "custom-maya"
+        (vst.custom_dir / f"{vh_webp_id}.bcpuppet").write_bytes(self._make_bcpuppet_bytes("Maya"))
+        (vst.custom_dir / f"{vh_webp_id}.webp").write_bytes(webp_bytes)
+        vst.upsert_custom_avatar_entry({"id": vh_webp_id, "name": "Maya", "style": "anime"})
+
+        # 2. Virtual Host without sidecar, only textures/face.webp inside .bcpuppet
+        vh_pkg_id = "custom-leo"
+        (vst.custom_dir / f"{vh_pkg_id}.bcpuppet").write_bytes(
+            self._make_bcpuppet_bytes("Leo", face_bytes=webp_bytes)
+        )
+        vst.upsert_custom_avatar_entry({"id": vh_pkg_id, "name": "Leo", "style": "chibi"})
+
+        # 3. Storyboard with cast image
+        sb_cast_img = self.root / "cast_hero.png"
+        sb_cast_img.write_bytes(png_bytes)
+        self.store.save_storyboard(
+            self.owner,
+            "sb-thumb",
+            {
+                "name": "Board With Cast",
+                "profile": {},
+                "cast": [{"name": "Hero", "image": str(sb_cast_img)}],
+                "scenes": [],
+                "takes": {},
+            },
+        )
+
+        # 4. Soundstage with stills.json vs draft Soundstage without visuals
+        self.store.save_soundstage_project("SS With Stills", {"text": "Hello"})
+        plan_audio = planning_audio("SS With Stills", self.runtime.output_dir)
+        stills_dir = visuals.stills_dir(plan_audio, self.runtime.output_dir)
+        stills_dir.mkdir(parents=True, exist_ok=True)
+        (stills_dir / "shot_0.png").write_bytes(png_bytes)
+        (stills_dir / visuals.STILLS_RECORD).write_text(
+            json.dumps({"source": plan_audio.name, "shots": [{"image": "shot_0.png"}]}),
+            encoding="utf-8",
+        )
+        self.store.save_soundstage_project("SS Draft Empty", {"text": "Line 1"})
+
+        # 5. Remake with window picture
+        rem_projects = RemakeProjects(self.runtime.output_dir)
+        rem_folder = rem_projects.folder(self.owner, "rem-thumb")
+        rem_folder.mkdir(parents=True, exist_ok=True)
+        rem_pic = rem_folder / "frame.png"
+        rem_pic.write_bytes(png_bytes)
+        (rem_folder / "project.json").write_text(
+            json.dumps(
+                {
+                    "key": "rem-thumb",
+                    "name": "Remake Thumb",
+                    "owner": self.owner,
+                    "windows": [{"pictures": [str(rem_pic)]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 6. Podcast with custom Virtual Host avatar
+        pst = podcast_schema.PodcastStore.for_runtime(self.runtime)
+        pod = pst.create("Pod With Host")
+        pod["speakers"]["host_a"]["avatar"]["avatar_id"] = vh_webp_id
+        pod["speakers"]["host_a"]["avatar"]["enabled"] = True
+        pst.save(pod)
+
+        listed = self.ok(self.client.get(f"{API}/projects"))["projects"]
+        by_key = {(item["kind"], item["id"]): item for item in listed}
+
+        # Virtual Host with sidecar
+        maya = by_key[("virtual_host", vh_webp_id)]
+        self.assertTrue(maya.get("has_thumbnail"))
+        self.assertEqual(maya.get("thumb_fit"), "portrait")
+        self.assertIn("thumbnail_url", maya)
+        resp = self.client.get(maya["thumbnail_url"])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["content-type"], "image/webp")
+        self.assertEqual(resp.content, webp_bytes)
+        # Conditional 304 via ETag
+        etag = resp.headers.get("etag")
+        self.assertTrue(etag)
+        not_mod = self.client.get(maya["thumbnail_url"], headers={"If-None-Match": etag})
+        self.assertEqual(not_mod.status_code, 304)
+
+        # Virtual Host extracted from .bcpuppet
+        leo = by_key[("virtual_host", vh_pkg_id)]
+        self.assertTrue(leo.get("has_thumbnail"))
+        self.assertEqual(leo.get("thumb_fit"), "portrait")
+        leo_resp = self.client.get(leo["thumbnail_url"])
+        self.assertEqual(leo_resp.status_code, 200)
+        self.assertEqual(leo_resp.headers["content-type"], "image/webp")
+
+        # Storyboard, Soundstage (with stills), Remake, Podcast
+        for key in (
+            ("storyboard", "sb-thumb"),
+            ("soundstage", "SS With Stills"),
+            ("remake", "rem-thumb"),
+            ("podcast", pod["project_id"]),
+        ):
+            with self.subTest(project=key):
+                item = by_key[key]
+                self.assertTrue(item.get("has_thumbnail"))
+                r = self.client.get(item["thumbnail_url"])
+                self.assertEqual(r.status_code, 200)
+                self.assertIn(r.headers["content-type"], ("image/webp", "image/jpeg", "image/png"))
+
+        # Draft Soundstage has no thumbnail
+        draft = by_key[("soundstage", "SS Draft Empty")]
+        self.assertFalse(draft.get("has_thumbnail"))
+        self.assertNotIn("thumbnail_url", draft)
+
+        # Security / invalid requests return 404
+        for bad_url in (
+            f"{API}/projects/thumbnail?kind=invalid&id=x",
+            f"{API}/projects/thumbnail?kind=virtual_host&id=missing",
+            f"{API}/projects/thumbnail?kind=virtual_host&id=../secret",
+            f"{API}/projects/thumbnail?kind=soundstage&id=SS%20Draft%20Empty",
+        ):
+            with self.subTest(bad_url=bad_url):
+                self.assertEqual(self.client.get(bad_url).status_code, 404)
+
+    def test_remote_thumbnail_proxy_and_transfer_thumbnail_route(self):
+        import httpx
+        from h3_app.project_transfer.constants import TRANSFER_HEADER
+        from h3_app.virtual_hosts import store as vh_store
+        from h3_ui.project_transfer import install_project_transfer_routes
+
+        webp_bytes = self._make_image_bytes("WEBP", (48, 72), (180, 60, 140, 255))
+        vst = vh_store.VirtualHostStore.for_runtime(self.runtime)
+        vh_id = "custom-proxy-host"
+        (vst.custom_dir / f"{vh_id}.bcpuppet").write_bytes(self._make_bcpuppet_bytes("ProxyHost"))
+        (vst.custom_dir / f"{vh_id}.webp").write_bytes(webp_bytes)
+        vst.upsert_custom_avatar_entry({"id": vh_id, "name": "ProxyHost", "style": "anime"})
+
+        # Mount transfer routes on the same app to verify /api/projects/transfer/thumbnail
+        install_project_transfer_routes(
+            self.app,
+            store=self.store,
+            runtime_config=lambda: self.runtime,
+        )
+        t_resp = self.client.get(f"/api/projects/transfer/thumbnail?kind=virtual_host&id={vh_id}")
+        self.assertEqual(t_resp.status_code, 200)
+        self.assertEqual(t_resp.headers.get(TRANSFER_HEADER), "1")
+        self.assertEqual(t_resp.headers["content-type"], "image/webp")
+        self.assertEqual(t_resp.content, webp_bytes)
+        self.assertEqual(
+            self.client.get("/api/projects/transfer/thumbnail?kind=virtual_host&id=missing").status_code,
+            404,
+        )
+
+        # Remote listing returns proxied thumbnail_url without leaking URL or credentials
+        with patch(
+            "h3_ui.system.page.fetch_remote_projects",
+            return_value={
+                "app": "Remote Studio",
+                "push": True,
+                "projects": [
+                    {
+                        "kind": "virtual_host",
+                        "id": vh_id,
+                        "name": "ProxyHost",
+                        "has_thumbnail": True,
+                        "thumb_version": "abc-123",
+                        "thumb_fit": "portrait",
+                    }
+                ],
+            },
+        ):
+            remote = self.ok(
+                self.client.post(
+                    f"{API}/projects/remote",
+                    json={
+                        "url": "https://remote.example.com",
+                        "modal_key": "secret-key",
+                        "modal_secret": "secret-val",
+                    },
+                )
+            )
+        thumb_url = remote["projects"][0]["thumbnail_url"]
+        self.assertTrue(thumb_url.startswith(f"{API}/projects/remote/thumbnail?"))
+        self.assertNotIn("remote.example.com", thumb_url)
+        self.assertNotIn("secret-key", thumb_url)
+        self.assertNotIn("secret-val", thumb_url)
+
+        # Mock outbound httpx.Client to serve remote thumbnail bytes
+        real_client_cls = httpx.Client
+
+        def fake_transport(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/api/projects/transfer/thumbnail")
+            self.assertEqual(request.headers.get("Modal-Key"), "secret-key")
+            self.assertEqual(request.headers.get("Modal-Secret"), "secret-val")
+            return httpx.Response(200, headers={"content-type": "image/webp"}, content=webp_bytes)
+
+        with patch(
+            "h3_ui.system.page.httpx.Client",
+            side_effect=lambda **kw: real_client_cls(transport=httpx.MockTransport(fake_transport), **kw),
+        ):
+            proxied = self.client.get(thumb_url)
+        self.assertEqual(proxied.status_code, 200)
+        self.assertEqual(proxied.headers["content-type"], "image/webp")
+        self.assertEqual(proxied.content, webp_bytes)
+
+        # Invalid token returns 404
+        self.assertEqual(
+            self.client.get(f"{API}/projects/remote/thumbnail?token=bogus&kind=virtual_host&id={vh_id}").status_code,
+            404,
+        )
+        # Different browser owner cannot reuse the token
+        other_client = TestClient(self.app)
+        other_client.get(f"{API}/boot")
+        self.assertEqual(other_client.get(thumb_url).status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

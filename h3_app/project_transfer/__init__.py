@@ -48,6 +48,7 @@ from .service import (
     export_project_delta_archive,
     import_project_archive,
 )
+from .thumbnails import resolve_project_thumbnail
 
 
 def _soundstage_plan_audio(runtime, project_name):
@@ -83,5 +84,6 @@ __all__ = [
     "parse_clear_takes_request",
     "project_export_stamp",
     "rename_local_project",
+    "resolve_project_thumbnail",
     "serialize_project_transfer",
 ]

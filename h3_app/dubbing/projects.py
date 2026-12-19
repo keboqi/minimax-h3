@@ -76,6 +76,9 @@ def summaries(runtime) -> list[dict]:
                 "target_language": str(
                     settings.get("target_language") or sess_data.get("target_language") or ""
                 ).strip(),
+                "video": bool(sess_data.get("video")),
+                "source_file": str((sess_data.get("files") or {}).get("source") or ""),
+                "last_output": str(sess_data.get("last_output") or ""),
             }
         )
     items.sort(key=lambda item: item["updated"], reverse=True)

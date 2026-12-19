@@ -909,15 +909,39 @@ a:hover { text-decoration: underline; }
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
+  width: 42px;
+  height: 42px;
+  border-radius: 9px;
   background: var(--raised);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
 }
+.kind-badge.md { width: 36px; height: 36px; border-radius: 8px; font-size: 11px; }
 .kind-badge.sm { width: auto; height: 22px; padding: 0 7px; border-radius: 6px; font-size: 10.5px; }
+.kind-badge.xs { width: 22px; height: 22px; border-radius: 6px; font-size: 9.5px; }
+.project-thumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  overflow: hidden;
+}
+.project-thumb.md { width: 36px; height: 36px; border-radius: 8px; }
+.project-thumb.xs { width: 22px; height: 22px; border-radius: 6px; }
+.project-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+}
+.project-thumb.is-portrait img { object-position: center 14%; }
 .kind-storyboard { background: var(--kind-storyboard-bg); color: var(--kind-storyboard-ink); }
 .kind-soundstage { background: var(--kind-soundstage-bg); color: var(--kind-soundstage-ink); }
 .kind-dubbing { background: var(--kind-dubbing-bg); color: var(--kind-dubbing-ink); }
@@ -1386,7 +1410,7 @@ a:hover { text-decoration: underline; }
   .topbar-right { width: 100%; }
   .topbar-right > * { flex: 1 1 auto; }
   .rail-tab { min-height: 44px; }
-  .prow-meta { order: 5; flex-basis: 100%; padding-left: 58px; justify-content: flex-start; }
+  .prow-meta { order: 5; flex-basis: 100%; padding-left: 66px; justify-content: flex-start; }
   .prow-time { text-align: left; min-width: 0; }
   .selection-bar { position: sticky; bottom: 8px; z-index: 4; }
   .route { width: 100%; }

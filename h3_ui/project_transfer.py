@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from h3_app.errors import H3Error
+from h3_app.http_cache import cached_file_response, file_version
 from h3_app.project_transfer import (
     CONFLICT_MODES,
     KIND_LABELS,
@@ -50,6 +51,7 @@ from h3_app.project_transfer import (
     parse_clear_takes_request,
     project_export_stamp,
     rename_local_project,
+    resolve_project_thumbnail,
 )
 from h3_app.project_transfer.archive import _DirectMedia, _PlannedFile
 from h3_app.project_transfer.catalog import find_existing_local_project
@@ -676,6 +678,24 @@ def install_project_transfer_routes(
             "projects": list_local_projects(store, runtime_config()),
             **({"private_workshop": True} if private_workshop else {}),
         }
+
+    @app.get("/api/projects/transfer/thumbnail", include_in_schema=False)
+    def transfer_thumbnail(request: Request, kind: str, id: str, v: str = ""):
+        if kind not in PROJECT_KINDS or not id:
+            raise HTTPException(status_code=404, detail="Thumbnail not found.", headers={TRANSFER_HEADER: "1"})
+        resolved = resolve_project_thumbnail(kind, id, store=store, runtime=runtime_config())
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="Thumbnail not found.", headers={TRANSFER_HEADER: "1"})
+        thumb_path, mime, source_ver = resolved
+        return cached_file_response(
+            thumb_path,
+            request=request,
+            media_type=mime,
+            version=file_version(thumb_path),
+            accepted_versions=(source_ver,) if source_ver else (),
+            unversioned_cache="private, no-cache",
+            headers={TRANSFER_HEADER: "1"},
+        )
 
     @app.post("/api/projects/transfer/export/prepare", include_in_schema=False)
     def transfer_export_prepare(

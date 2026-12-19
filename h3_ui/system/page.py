@@ -15,9 +15,11 @@ import threading
 from threading import RLock
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlencode
 import uuid
 
 from fastapi import Body, FastAPI, Request
+import httpx
 
 import h3_models
 from h3_app.capabilities import ENGINES
@@ -46,9 +48,11 @@ from h3_app.project_transfer import (
     format_import_summary_headline,
     import_remote_projects,
     list_local_projects,
+    normalize_server_url,
     normalize_storyboard_takes,
     parse_clear_takes_request,
     rename_local_project,
+    resolve_project_thumbnail,
 )
 from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only
 from h3_app.project_transfer import tailscale
@@ -61,7 +65,16 @@ from h3_app.project_transfer.remote import (
 
 from ..job_admission import execute_accepted
 from ..page_fields import plain
-from ..page_routes import file_response, file_version, install_static_page, not_found, owner_of, session_of
+from ..page_routes import (
+    IMMUTABLE_MEDIA_CACHE,
+    conditional_response,
+    file_response,
+    file_version,
+    install_static_page,
+    not_found,
+    owner_of,
+    session_of,
+)
 from ..page_runs import Run, Runs, guarded
 
 STATIC = Path(__file__).with_name("page")
@@ -132,6 +145,9 @@ _BACKEND_DESC = {
     BACKEND_SGLANG: ("Parallel", "Parallel batch generation across Soundstage, Voice Design, and Dubbing."),
     BACKEND_COMFYUI: ("Fast start", "Sequential chunk generation with optional expert offloading to RAM."),
 }
+_REMOTE_THUMB_MAX_BYTES = 2 * 1024 * 1024
+_ALLOWED_THUMB_MIMES = frozenset({"image/webp", "image/jpeg", "image/png"})
+_MAX_REMOTE_TARGETS_PER_OWNER = 8
 
 
 def model_family(key: str) -> str:
@@ -436,6 +452,7 @@ class SystemPageState:
         self._models_checked_at = 0.0
         self._model_review: tuple[str, Any] | None = None
         self._managed_meta_cache: dict[str, Any] | None = None
+        self._remote_targets: dict[str, dict[str, tuple[str, dict[str, str], str | None]]] = {}
 
     def backend(self) -> dict[str, Any]:
         return parse_backend_status(self.services.backend_status())
@@ -499,6 +516,35 @@ class SystemPageState:
             self.services.on_changed()
         return {"llm": self.llm(owner), "error": error}
 
+    def _register_remote_target(
+        self,
+        owner: str,
+        base_url: str,
+        headers: Mapping[str, str] | None = None,
+        proxy: str | None = None,
+    ) -> str:
+        token = uuid.uuid4().hex
+        normalized_url = normalize_server_url(base_url)
+        clean_headers = dict(headers or {})
+        with self.lock:
+            bucket = self._remote_targets.setdefault(owner, {})
+            bucket[token] = (normalized_url, clean_headers, proxy)
+            while len(bucket) > _MAX_REMOTE_TARGETS_PER_OWNER:
+                oldest = next(iter(bucket))
+                bucket.pop(oldest, None)
+        return token
+
+    def resolve_remote_target(
+        self, owner: str, token: str
+    ) -> tuple[str, dict[str, str], str | None] | None:
+        if not token:
+            return None
+        with self.lock:
+            bucket = self._remote_targets.get(owner)
+            if not bucket:
+                return None
+            return bucket.get(token)
+
     def local_projects(self) -> dict[str, Any]:
         items = list_local_projects(self.services.store, self.services.runtime_config())
         counts: dict[str, int] = {"all": len(items), **{kind: 0 for kind in PROJECT_KINDS}}
@@ -507,12 +553,17 @@ class SystemPageState:
             kind = str(item.get("kind") or "")
             if kind in counts:
                 counts[kind] += 1
-            enriched.append(
-                {
-                    **item,
-                    "kind_label": KIND_LABELS.get(kind, kind.title()),
-                }
-            )
+            entry: dict[str, Any] = {
+                **item,
+                "kind_label": KIND_LABELS.get(kind, kind.title()),
+            }
+            if item.get("has_thumbnail") and item.get("id"):
+                params: dict[str, str] = {"kind": kind, "id": str(item["id"])}
+                ver = str(item.get("thumb_version") or "").strip()
+                if ver:
+                    params["v"] = ver
+                entry["thumbnail_url"] = f"{API}/projects/thumbnail?{urlencode(params)}"
+            enriched.append(entry)
         return {"projects": enriched, "counts": counts}
 
     def rename_project(self, kind: str, project_id: str, name: str) -> dict[str, Any]:
@@ -555,37 +606,69 @@ class SystemPageState:
         )
         return {"outcome": outcome, **self.local_projects()}
 
-    def remote_projects(
-        self, url: str, modal_key: str = "", modal_secret: str = ""
+    def format_remote_projects(
+        self,
+        data: Mapping[str, Any],
+        *,
+        owner: str,
+        base_url: str,
+        headers: Mapping[str, str] | None = None,
+        proxy: str | None = None,
+        force_push: bool = False,
     ) -> dict[str, Any]:
-        headers = build_auth_headers(modal_key, modal_secret)
-        data = fetch_remote_projects(url, headers=headers)
+        raw_projects = [
+            item
+            for item in data.get("projects", ())
+            if isinstance(item, dict) and item.get("kind") and item.get("id")
+        ]
+        token = (
+            self._register_remote_target(owner, base_url, headers=headers, proxy=proxy)
+            if any(item.get("has_thumbnail") for item in raw_projects)
+            else ""
+        )
         projects: list[dict[str, Any]] = []
         counts: dict[str, int] = {"all": 0, **{kind: 0 for kind in PROJECT_KINDS}}
-        for item in data.get("projects", ()):
-            if not isinstance(item, dict) or not item.get("kind") or not item.get("id"):
-                continue
+        for item in raw_projects:
             kind = str(item.get("kind") or "")
             counts["all"] += 1
             counts[kind] = counts.get(kind, 0) + 1
-            projects.append(
-                {
-                    **item,
-                    "kind_label": KIND_LABELS.get(kind, kind.title()),
-                }
-            )
+            entry: dict[str, Any] = {
+                **item,
+                "kind_label": KIND_LABELS.get(kind, kind.title()),
+            }
+            if token and item.get("has_thumbnail"):
+                params: dict[str, str] = {"token": token, "kind": kind, "id": str(item["id"])}
+                ver = str(item.get("thumb_version") or "").strip()
+                if ver:
+                    params["v"] = ver
+                entry["thumbnail_url"] = f"{API}/projects/remote/thumbnail?{urlencode(params)}"
+            projects.append(entry)
         projects.sort(
             key=lambda item: (
                 _KIND_ORDER.get(str(item.get("kind") or ""), len(_KIND_ORDER)),
                 str(item.get("kind") or ""),
             )
         )
-        return {
+        out: dict[str, Any] = {
             "app": data.get("app") or "remote server",
-            "push": bool(data.get("push") or data.get("private_workshop") or "schema_version" not in data),
+            "push": True
+            if force_push
+            else bool(data.get("push") or data.get("private_workshop") or "schema_version" not in data),
             "projects": projects,
             "counts": counts,
         }
+        if "private_workshop" in data:
+            out["private_workshop"] = data["private_workshop"]
+        return out
+
+    def remote_projects(
+        self, url: str, modal_key: str = "", modal_secret: str = "", *, owner: str = "local"
+    ) -> dict[str, Any]:
+        headers = build_auth_headers(modal_key, modal_secret)
+        data = fetch_remote_projects(url, headers=headers)
+        return self.format_remote_projects(
+            data, owner=owner, base_url=url, headers=headers
+        )
 
     def _manifest_path(self) -> Path | None:
         runtime = self.services.runtime_config()
@@ -1414,6 +1497,70 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         _owner(request)
         return pages.local_projects()
 
+    @app.get(f"{API}/projects/thumbnail", include_in_schema=False)
+    def project_thumbnail(kind: str, id: str, request: Request, v: str = ""):
+        _owner(request)
+        if kind not in PROJECT_KINDS or not id:
+            raise not_found()
+        resolved = resolve_project_thumbnail(
+            kind, id, store=pages.services.store, runtime=pages.services.runtime_config()
+        )
+        if resolved is None:
+            raise not_found()
+        thumb_path, mime, source_ver = resolved
+        return file_response(
+            thumb_path,
+            request=request,
+            media_type=mime,
+            version=file_version(thumb_path),
+            accepted_versions=(source_ver,) if source_ver else (),
+            unversioned_cache="private, no-cache",
+        )
+
+    @app.get(f"{API}/projects/remote/thumbnail", include_in_schema=False)
+    def project_remote_thumbnail(token: str, kind: str, id: str, request: Request, v: str = ""):
+        owner = _owner(request)
+        if kind not in PROJECT_KINDS or not id:
+            raise not_found()
+        target = pages.resolve_remote_target(owner, token)
+        if target is None:
+            raise not_found()
+        base_url, headers, proxy = target
+        params: dict[str, str] = {"kind": kind, "id": id}
+        if v:
+            params["v"] = v
+        try:
+            with httpx.Client(timeout=8.0, **tailscale.http_client_options(proxy)) as client:
+                with client.stream(
+                    "GET",
+                    f"{base_url}/api/projects/transfer/thumbnail",
+                    params=params,
+                    headers=headers,
+                ) as resp:
+                    if resp.status_code != 200:
+                        raise not_found()
+                    mime = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    if mime not in _ALLOWED_THUMB_MIMES:
+                        raise not_found()
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes():
+                        total += len(chunk)
+                        if total > _REMOTE_THUMB_MAX_BYTES:
+                            raise not_found()
+                        chunks.append(chunk)
+                    content = b"".join(chunks)
+        except httpx.HTTPError as exc:
+            raise not_found() from exc
+        if not content:
+            raise not_found()
+        return conditional_response(
+            request,
+            content,
+            media_type=mime,
+            cache_control=IMMUTABLE_MEDIA_CACHE if v else "private, max-age=300",
+        )
+
     @app.post(f"{API}/projects/rename", include_in_schema=False)
     @guarded
     def project_rename(request: Request, body: dict = Body(...)):
@@ -1454,17 +1601,20 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     def project_remote(request: Request, body: dict = Body(...)):
         if not isinstance(body, dict):
             raise H3Error("Invalid remote server request.")
-        _owner(request)
+        owner = _owner(request)
         if peer_id := str(body.get("peer_id") or ""):
             peer, proxy = tailscale.peer_target(peer_id)
             data = fetch_remote_projects(peer.url, proxy=proxy, timeout=8)
             if data.get("private_workshop") is not True:
                 raise H3Error("This Tailscale peer is not serving private Workshop project transfers.")
-            return {**data, "push": True}
+            return pages.format_remote_projects(
+                data, owner=owner, base_url=peer.url, proxy=proxy, force_push=True
+            )
         return pages.remote_projects(
             str(body.get("url") or ""),
             str(body.get("modal_key") or ""),
             str(body.get("modal_secret") or ""),
+            owner=owner,
         )
 
     @app.get(f"{API}/projects/tailscale", include_in_schema=False)

@@ -1950,6 +1950,12 @@ class PodcastStore:
                 sr = data["sample_rate_native"]
                 samples = sum(sc["duration_samples"] or estimate_scene_samples(sc, sr) for sc in data["scenes"])
                 rendered = sum(bool(_scene_has_stems(folder, sc)) for sc in data["scenes"])
+                avatars = [
+                    str(av["avatar_id"])
+                    for role in ("host_a", "host_b")
+                    if (av := ((data.get("speakers") or {}).get(role) or {}).get("avatar") or {}).get("enabled", True)
+                    and av.get("avatar_id")
+                ]
                 items.append({
                     "project_id": data["project_id"],
                     "title": data["title"],
@@ -1957,6 +1963,7 @@ class PodcastStore:
                     "rendered_scenes": rendered,
                     "total_seconds": round(samples / sr, 3),
                     "updated_at": data["updated_at"],
+                    "avatars": avatars,
                 })
             items.sort(key=lambda item: item["updated_at"], reverse=True)
             return items

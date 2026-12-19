@@ -36,8 +36,17 @@ from .constants import (
     serialize_project_transfer,
 )
 from .soundstage import _update_stills_record_file, _update_stills_source
+from .thumbnails import (
+    find_dubbing_thumb,
+    find_podcast_thumb,
+    find_remake_thumb,
+    find_soundstage_thumb,
+    find_storyboard_thumb,
+    find_virtual_host_thumb,
+    thumb_meta_from_source,
+)
 
-def _list_soundstage(store, *, db=None) -> list[dict[str, Any]]:
+def _list_soundstage(store, runtime=None, *, db=None) -> list[dict[str, Any]]:
     if store is None:
         return []
     if db is not None:
@@ -59,49 +68,77 @@ def _list_soundstage(store, *, db=None) -> list[dict[str, Any]]:
             payload = {}
         lines = sum(1 for line in str(payload.get("text") or "").splitlines() if line.strip())
         state = "Generated" if row["result"] else "Draft"
+        name = str(row["name"])
+        thumb = thumb_meta_from_source(
+            find_soundstage_thumb(name, row["result"], payload, runtime)
+        ) if runtime is not None else {}
         items.append(
             {
                 "kind": "soundstage",
-                "id": str(row["name"]),
-                "name": str(row["name"]),
+                "id": name,
+                "name": name,
                 "updated": float(row["updated"] or 0),
                 "summary": f"{state} · {plural(lines, 'line')}",
+                **thumb,
             }
         )
     return items
 
 
-def _list_storyboard(store, *, db=None) -> list[dict[str, Any]]:
+def _list_storyboard(store, runtime=None, *, db=None) -> list[dict[str, Any]]:
     if store is None:
         return []
-    sql = (
-        "SELECT id, name, updated, "
-        "CASE WHEN json_valid(payload) AND json_type(payload, '$.scenes') = 'array' "
-        "THEN json_array_length(payload, '$.scenes') ELSE 0 END AS scenes, "
-        "CASE WHEN json_valid(payload) AND json_type(payload, '$.takes') = 'object' "
-        "THEN (SELECT COUNT(*) FROM json_each(payload, '$.takes')) ELSE 0 END AS takes "
-        "FROM storyboards ORDER BY updated DESC"
-    )
+    if runtime is not None:
+        sql = "SELECT id, name, updated, payload FROM storyboards ORDER BY updated DESC"
+    else:
+        sql = (
+            "SELECT id, name, updated, "
+            "CASE WHEN json_valid(payload) AND json_type(payload, '$.scenes') = 'array' "
+            "THEN json_array_length(payload, '$.scenes') ELSE 0 END AS scenes, "
+            "CASE WHEN json_valid(payload) AND json_type(payload, '$.takes') = 'object' "
+            "THEN (SELECT COUNT(*) FROM json_each(payload, '$.takes')) ELSE 0 END AS takes "
+            "FROM storyboards ORDER BY updated DESC"
+        )
     if db is not None:
         rows = db.execute(sql).fetchall()
     else:
         with store.connect() as conn:
             rows = conn.execute(sql).fetchall()
-    return [
-        {
-            "kind": "storyboard",
-            "id": str(row["id"]),
-            "name": str(row["name"]),
-            "updated": float(row["updated"] or 0),
-            "summary": f"{plural(int(row['scenes'] or 0), 'scene')} · {plural(int(row['takes'] or 0), 'take')}",
-        }
-        for row in rows
-    ]
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        if runtime is not None:
+            try:
+                board = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                board = {}
+            if not isinstance(board, dict):
+                board = {}
+            scenes = board.get("scenes") if isinstance(board.get("scenes"), list) else []
+            takes = board.get("takes") if isinstance(board.get("takes"), dict) else {}
+            scene_count = len(scenes)
+            take_count = len(takes)
+            thumb = thumb_meta_from_source(find_storyboard_thumb(board, runtime))
+        else:
+            scene_count = int(row["scenes"] or 0)
+            take_count = int(row["takes"] or 0)
+            thumb = {}
+        items.append(
+            {
+                "kind": "storyboard",
+                "id": str(row["id"]),
+                "name": str(row["name"]),
+                "updated": float(row["updated"] or 0),
+                "summary": f"{plural(scene_count, 'scene')} · {plural(take_count, 'take')}",
+                **thumb,
+            }
+        )
+    return items
 
 
 def _list_dubbing(runtime) -> list[dict[str, Any]]:
-    from h3_app.dubbing import projects as dubbing_projects
+    from h3_app.dubbing import projects as dubbing_projects, session as dub_sessions
 
+    sess_root = dub_sessions.sessions_dir(runtime)
     items: list[dict[str, Any]] = []
     for entry in dubbing_projects.summaries(runtime):
         segments = int(entry["segments"])
@@ -113,6 +150,14 @@ def _list_dubbing(runtime) -> list[dict[str, Any]]:
         else:
             summary = "Source only"
         name = str(entry["name"])
+        sess_data = {
+            "video": bool(entry.get("video")),
+            "last_output": entry.get("last_output") or "",
+            "files": {"source": entry.get("source_file") or ""} if entry.get("source_file") else {},
+        }
+        thumb = thumb_meta_from_source(
+            find_dubbing_thumb(sess_root / str(entry["session"]), sess_data, runtime)
+        )
         items.append(
             {
                 "kind": "dubbing",
@@ -120,6 +165,7 @@ def _list_dubbing(runtime) -> list[dict[str, Any]]:
                 "name": name,
                 "updated": float(entry["updated"] or 0),
                 "summary": summary,
+                **thumb,
             }
         )
     return items
@@ -134,6 +180,7 @@ def _list_remake(runtime) -> list[dict[str, Any]]:
         done = sum(1 for window in windows if isinstance(window, dict) and window.get("take"))
         key = str(project.get("key") or "")
         name = str(project.get("name") or Path(str(project.get("source") or key)).stem)
+        thumb = thumb_meta_from_source(find_remake_thumb(project, runtime))
         items.append(
             {
                 "kind": "remake",
@@ -141,6 +188,7 @@ def _list_remake(runtime) -> list[dict[str, Any]]:
                 "name": name,
                 "updated": float(project.get("updated") or 0),
                 "summary": f"{plural(len(windows), 'window')} · {done} done",
+                **thumb,
             }
         )
     return items
@@ -172,6 +220,9 @@ def _list_podcast(runtime) -> list[dict[str, Any]]:
         scenes = int(entry.get("scene_count") or 0)
         rendered = int(entry.get("rendered_scenes") or 0)
         summary = f"{plural(scenes, 'chapter')} · {rendered} rendered" if scenes else "Draft"
+        thumb = thumb_meta_from_source(
+            find_podcast_thumb(entry.get("avatars") or (), runtime)
+        )
         items.append(
             {
                 "kind": "podcast",
@@ -179,6 +230,7 @@ def _list_podcast(runtime) -> list[dict[str, Any]]:
                 "name": title,
                 "updated": _podcast_updated_ts(entry.get("updated_at"), st.json_path(pid)),
                 "summary": summary,
+                **thumb,
             }
         )
     return items
@@ -194,6 +246,7 @@ def _list_virtual_hosts(runtime) -> list[dict[str, Any]]:
         name = str(entry.get("name") or aid)
         style = str(entry.get("style") or "custom")
         pkg = st.custom_dir / f"{aid}.bcpuppet"
+        thumb = thumb_meta_from_source(find_virtual_host_thumb(aid, runtime, vh_store=st))
         items.append(
             {
                 "kind": "virtual_host",
@@ -201,6 +254,7 @@ def _list_virtual_hosts(runtime) -> list[dict[str, Any]]:
                 "name": name,
                 "updated": _podcast_updated_ts(entry.get("updated_at") or entry.get("created_at"), pkg),
                 "summary": f"2D Puppet · {style}",
+                **thumb,
             }
         )
     return items
@@ -214,8 +268,8 @@ def list_local_projects(store, runtime) -> list[dict[str, Any]]:
     db_items: list[dict[str, Any]] = []
     if store is not None:
         with store.connect() as db:
-            db_items.extend(_list_soundstage(store, db=db))
-            db_items.extend(_list_storyboard(store, db=db))
+            db_items.extend(_list_soundstage(store, runtime, db=db))
+            db_items.extend(_list_storyboard(store, runtime, db=db))
 
     dub_root = dub_sessions.sessions_dir(runtime).parent / "dubbing-projects"
     remake_root = Path(runtime.output_dir) / REMAKE_FOLDER

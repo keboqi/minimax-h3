@@ -18,7 +18,36 @@ def check_system_page(browser):
     page = browser.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    local_board = {"kind": "storyboard", "id": "board", "name": "Local board"}
+    local_board = {
+        "kind": "storyboard",
+        "id": "board",
+        "name": "Local board",
+        "has_thumbnail": True,
+        "thumb_fit": "cover",
+        "thumbnail_url": "/system/api/projects/thumbnail?kind=storyboard&id=board",
+    }
+    local_host = {
+        "kind": "virtual_host",
+        "id": "custom-local-vh",
+        "name": "Local Maya",
+        "has_thumbnail": True,
+        "thumb_fit": "portrait",
+        "thumbnail_url": "/system/api/projects/thumbnail?kind=virtual_host&id=custom-local-vh",
+    }
+    broken_proj = {
+        "kind": "soundstage",
+        "id": "broken-thumb",
+        "name": "Broken Thumb Stage",
+        "has_thumbnail": True,
+        "thumb_fit": "cover",
+        "thumbnail_url": "/system/api/projects/thumbnail?kind=soundstage&id=broken-thumb",
+    }
+    # Minimal 1x1 PNG
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
     runs = {"unload": run("old-unload", "Finished", backend={"mode": "workshop"})}
     polls = 0
     model_reads = 0
@@ -29,7 +58,14 @@ def check_system_page(browser):
     def api(route):
         nonlocal polls, model_reads, peer_reads, backend_reads
         path = route.request.url.split("/system/api/", 1)[1]
+        route_path = path.split("?", 1)[0]
         method = route.request.method
+        if route_path == "projects/thumbnail":
+            if "broken-thumb" in path:
+                return route.fulfill(status=404, body=b"not found")
+            return route.fulfill(status=200, content_type="image/png", body=tiny_png)
+        if route_path == "projects/remote/thumbnail":
+            return route.fulfill(status=200, content_type="image/png", body=tiny_png)
         if path == "backend":
             backend_reads += 1
             used = 25 if backend_reads == 1 else 10
@@ -70,7 +106,7 @@ def check_system_page(browser):
         if path in {"run", "session", "scan", "unload", "projects/import"}:
             return route.fulfill(json={"runs": runs, "tailscale_projects": True})
         payloads = {
-            "projects": {"projects": [local_board], "counts": {"all": 1, "storyboard": 1}},
+            "projects": {"projects": [local_board, local_host, broken_proj], "counts": {"all": 3, "storyboard": 1, "virtual_host": 1, "soundstage": 1}},
             "projects/tailscale": {"peers": [{"id": "test-peer", "name": "Test Workshop"}]},
             "jobs": {"jobs": [], "counts": {"queued": 0, "active": 0, "completed": 0, "needs_attention": 0, "cancelled": 0, "total": 0}},
             "engines": {"engines": []},
@@ -98,7 +134,13 @@ def check_system_page(browser):
     page.get_by_role("tab", name="Maintenance").click()
     page.get_by_role("button", name="Scan historical media").click()
     page.get_by_role("tab", name="Projects").click()
-    page.get_by_role("button", name="Rename").click()
+    # Local Virtual Host thumbnail loads cleanly; 404 thumbnail falls back to kind badge.
+    vh_row = page.locator(".prow", has_text="Local Maya")
+    expect(vh_row.locator(".project-thumb img")).to_be_visible()
+    page.wait_for_function("() => { const img = document.querySelector('.prow .project-thumb.kind-virtual_host img'); return img && img.complete && img.naturalWidth > 0; }")
+    broken_row = page.locator(".prow", has_text="Broken Thumb Stage")
+    expect(broken_row.locator(".kind-badge.kind-soundstage")).to_be_visible()
+    page.locator(".prow", has_text="Local board").get_by_role("button", name="Rename").click()
     rename = page.get_by_role("textbox", name="New project name")
     rename.fill("A draft name")
     expect(page.locator("#scan-status")).to_have_text("Scan complete")
@@ -178,7 +220,14 @@ def check_system_page(browser):
     page.get_by_role("button", name="Unload all models / free VRAM").click()
     expect(page.locator("#tile-vram-val")).to_have_text("10.0 / 80.0 GiB used")
     # Verify remote project type filter and virtual host transfer wording.
-    remote_host = {"kind": "virtual_host", "id": "custom-host-1", "name": "Host Maya"}
+    remote_host = {
+        "kind": "virtual_host",
+        "id": "custom-host-1",
+        "name": "Host Maya",
+        "has_thumbnail": True,
+        "thumb_fit": "portrait",
+        "thumbnail_url": "/system/api/projects/remote/thumbnail?token=t1&kind=virtual_host&id=custom-host-1",
+    }
     remote_board = {"kind": "storyboard", "id": "remote-board", "name": "Remote board"}
     page.unroute("https://system.test/system/api/**")
     vh_payloads = []
@@ -216,6 +265,8 @@ def check_system_page(browser):
     kind_bar.get_by_role("button", name="Virtual Host 1").click()
     expect(page.locator("#remote-projects-list")).to_contain_text("Host Maya")
     expect(page.locator("#remote-projects-list")).not_to_contain_text("Remote board")
+    expect(page.locator("#remote-projects-list .project-thumb img")).to_be_visible()
+    page.wait_for_function("() => { const img = document.querySelector('#remote-projects-list .project-thumb img'); return img && img.complete && img.naturalWidth > 0; }")
     page.get_by_role("checkbox", name="Select Host Maya").check()
     expect(page.locator("#remote-import-btn")).to_have_text("Import 1 virtual host")
     page.locator("#remote-import-btn").click()

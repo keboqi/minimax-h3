@@ -699,6 +699,26 @@
     "aria-hidden": "true",
     text: KIND_ABBR[kind] || String(kind || "?").slice(0, 2).toUpperCase(),
   });
+  const projectVisual = (item, size = "") => {
+    const url = item?.thumbnail_url;
+    if (!url) return kindBadge(item?.kind, size);
+    const isPortrait = item?.thumb_fit === "portrait" || item?.kind === "virtual_host";
+    const wrap = h("span", {
+      class: `project-thumb kind-${item?.kind || "other"} ${size} ${isPortrait ? "is-portrait" : ""}`.trim(),
+      "aria-hidden": "true",
+    });
+    const img = h("img", {
+      src: url,
+      alt: "",
+      loading: "lazy",
+      decoding: "async",
+    });
+    img.addEventListener("error", () => {
+      wrap.replaceWith(kindBadge(item?.kind, size));
+    }, {once: true});
+    wrap.append(img);
+    return wrap;
+  };
   const kindLabel = (item) => item.kind_label || KIND_LABELS[item.kind] || item.kind || "Project";
   const relativeTime = (seconds) => {
     const ts = Number(seconds) || 0;
@@ -878,7 +898,7 @@
             rerender();
           },
         }),
-        kindBadge(item.kind),
+        projectVisual(item),
         h("div", {class: "prow-main"},
           title,
           item.summary ? h("span", {class: "small muted", text: item.summary}) : null),
@@ -1099,7 +1119,7 @@
     $("push-selection").hidden = !selected.length;
     $("push-empty").hidden = selected.length > 0;
     $("push-selection-list").replaceChildren(...selected.map((item) => h("li", {class: "push-chip"},
-      kindBadge(item.kind, "sm"),
+      item.thumbnail_url ? projectVisual(item, "xs") : kindBadge(item.kind, "sm"),
       h("span", {class: "push-chip-name", text: item.name || item.id}),
       h("button", {
         type: "button",
@@ -1214,6 +1234,7 @@
             },
           })),
         h("div", {class: "project-list"}, ...group.items.map((p) => {
+          const groupHasThumb = group.items.some((it) => Boolean(it.thumbnail_url));
           const key = projectKey(p);
           const checked = selected.has(key);
           const exists = existsAtDest(p);
@@ -1236,6 +1257,7 @@
                 rerender();
               },
             }),
+            groupHasThumb ? projectVisual(p, "md") : null,
             h("span", {class: "stack-4 grow"},
               h("strong", {class: "project-check-title", text: p.name || p.id}),
               meta ? h("span", {class: "small muted", text: meta}) : null),
