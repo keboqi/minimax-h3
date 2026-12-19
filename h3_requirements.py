@@ -1290,11 +1290,10 @@ def basalt_venv_install_commands(
     base = basalt_dir if isinstance(basalt_dir, PurePath) else Path(basalt_dir)
     venv = base / ".venv"
     python = str(venv / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    req_file = str(base / "requirements.txt")
     uv_cmd = [uv] if isinstance(uv, str) else list(uv)
     return [
         [*uv_cmd, "venv", "--python", BASALT_PYTHON, "--seed", str(venv)],
-        [*uv_cmd, "pip", "install", "--python", python, "-r", req_file],
+        [*uv_cmd, "pip", "install", "--python", python, *BASALT_REQUIREMENTS],
         [python, "-c", BASALT_SMOKE],
     ]
 

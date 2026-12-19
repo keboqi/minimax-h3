@@ -48,6 +48,7 @@ from h3_models import (
 )
 from h3_requirements import (
     BASALT_READY_MARKER,
+    BASALT_REQUIREMENTS,
     BASALT_VERSION,
     basalt_fingerprint,
     basalt_platform_key,
@@ -168,7 +169,11 @@ def prepare_basalt_runtime(
         marker = basalt_dir / BASALT_READY_MARKER
         marker.unlink(missing_ok=True)
 
-        if force or not binary.is_file() or not (basalt_dir / "requirements.txt").is_file():
+        has_manifest = (
+            (basalt_dir / "pyproject.toml").is_file()
+            or (basalt_dir / "requirements.txt").is_file()
+        )
+        if force or not binary.is_file() or not has_manifest:
             log(f"Downloading Basalt {BASALT_VERSION} ({platform_key}) from {url}…")
             suffix = ".zip" if url.endswith(".zip") else ".tar.gz"
             with tempfile.NamedTemporaryFile(prefix="h3-basalt-", suffix=suffix, delete=False) as tmp_file:
@@ -197,17 +202,18 @@ def prepare_basalt_runtime(
 
         venv_dir = basalt_dir / ".venv"
         venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        req_file = basalt_dir / "requirements.txt"
         log("Preparing Basalt Python server environment…")
         uv = worker_env.uv_command()
-        if uv and req_file.is_file():
+        if uv:
             for cmd in basalt_venv_install_commands(basalt_dir, uv):
                 subprocess.run(cmd, check=True)
         else:
             if not venv_python.is_file():
                 subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-            if req_file.is_file():
-                subprocess.run([str(venv_python), "-m", "pip", "install", "-r", str(req_file)], check=True)
+            subprocess.run(
+                [str(venv_python), "-m", "pip", "install", *BASALT_REQUIREMENTS],
+                check=True,
+            )
         marker.write_text(basalt_fingerprint(platform_key, BASALT_VERSION), encoding="utf-8")
         log(f"Basalt {BASALT_VERSION} ready at {binary}.")
         return binary
