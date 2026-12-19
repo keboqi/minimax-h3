@@ -126,8 +126,11 @@ class ServerSettings:
     image_room_gib: float = 48.0
     # Eager prefill avoids the SM80 prefill CUDA graph capture stall/timeout on A100.
     prefill_cuda_graph: str = "breakable"
+    graph_mode: str = "standard"
 
     def __post_init__(self):
+        if self.graph_mode not in {"standard", "fast", "eager"}:
+            raise ValueError("H3_DRAMA3_SGLANG_GRAPHS must be standard, fast or eager")
         if self.sleep_mode not in {"auto", "off"}:
             raise ValueError("H3_DRAMA3_SGLANG_SLEEP must be auto or off")
         if self.checkpoint not in CHECKPOINTS:
@@ -162,6 +165,7 @@ class ServerSettings:
             sleep_mode=env.get("H3_DRAMA3_SGLANG_SLEEP", "auto").lower(),
             image_room_gib=float(env.get("H3_DRAMA3_IMAGE_ROOM_GIB", "48")),
             prefill_cuda_graph=prefill_graph,
+            graph_mode=env.get("H3_DRAMA3_SGLANG_GRAPHS", "standard").strip().lower(),
         )
 
     @property
@@ -702,6 +706,26 @@ class SglangOmniServer:
             with self._lock:
                 self._active_requests -= 1
 
+    def _graph_args(self) -> list[str]:
+        settings = self.settings
+        if settings.graph_mode == "standard":
+            return [
+                "--tts_engine.engine.cuda_graph_backend_prefill", settings.prefill_cuda_graph,
+                "--tts_engine.factory.first_frame_cuda_graph_max_requests", "16",
+            ]
+        # Reference encoding, prefill and the first frame happen once per
+        # request. Keep replay for the repeated decode steps in fast mode.
+        args = [
+            "--preprocessing.factory.reference_encode_graph_max_seconds", "0",
+            "--tts_engine.engine.cuda_graph_backend_prefill", "disabled",
+            "--tts_engine.factory.gdn_prefill_cuda_graphs", "false",
+            "--tts_engine.factory.first_frame_cuda_graphs", "false",
+        ]
+        if settings.graph_mode == "eager":
+            return [*args, "--tts_engine.engine.disable_cuda_graph", "true"]
+        # Cap graph capture independently of the scheduler's concurrency.
+        return [*args, "--tts_engine.engine.cuda_graph_max_bs", str(min(8, settings.max_seqs))]
+
     def command(self) -> list[str]:
         settings = self.settings
         memory = gpu_memory()
@@ -711,12 +735,7 @@ class SglangOmniServer:
             "--tts_engine.gpu_memory_fraction", str(settings.engine_fraction(memory and memory[1])),
             "--vocoder.gpu_memory_fraction", str(settings.codec_fraction(memory and memory[1])),
             "--tts_engine.factory.max_running_requests", str(settings.max_seqs),
-            # Upstream's defaults: prefill batches up to 2048 tokens and first frames
-            # of up to 16 requests replay as CUDA graphs. A100 defaults prefill to
-            # "disabled" (eager prefill) to prevent SM80 capture stalls; decode CUDA
-            # graphs stay on. Sleep keeps them across engine switches.
-            "--tts_engine.engine.cuda_graph_backend_prefill", settings.prefill_cuda_graph,
-            "--tts_engine.factory.first_frame_cuda_graph_max_requests", "16",
+            *self._graph_args(),
             # This route requests complete WAVs, not streaming codec windows.
             "--vocoder.factory.window_cuda_graphs", "false",
             # Upstream now defaults to incremental stream decoding, whose ~6.4 GiB of
