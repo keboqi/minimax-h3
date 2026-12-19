@@ -66,9 +66,20 @@ from .config import (
 
 BASALT_STARTUP_TIMEOUT_S = int(os.getenv("H3_BASALT_STARTUP_TIMEOUT", "600") or "600")
 BASALT_REQUEST_TIMEOUT_S = float(os.getenv("H3_BASALT_REQUEST_TIMEOUT", "600") or "600")
-# Minimum free VRAM (MiB) requested before waking or launching Qwen4-35B-A3B NVFP4;
-# Basalt spills excess experts to RAM on smaller cards, so 24 GiB headroom is safe even on 32 GB cards.
+# Minimum free VRAM (MiB) requested before waking or launching local Basalt packs;
+# Basalt spills excess experts to RAM on smaller cards, so 24 GiB headroom fits 35B
+# packs and 16 GiB headroom fits Muse-Glimmer-1.5-30B-NVFP4 (~14.6 GiB weights).
 BASALT_HEADROOM_MIB = float(os.getenv("H3_BASALT_HEADROOM_MIB", "24576") or "24576")
+BASALT_MUSE_GLIMMER_HEADROOM_MIB = 16384.0
+
+
+def basalt_headroom_mib(model_key: str) -> float:
+    """Return requested free VRAM headroom (MiB) for ``model_key``."""
+    if os.getenv("H3_BASALT_HEADROOM_MIB", "").strip():
+        return BASALT_HEADROOM_MIB
+    if model_key == "basalt_muse_glimmer_15_30b":
+        return BASALT_MUSE_GLIMMER_HEADROOM_MIB
+    return BASALT_HEADROOM_MIB
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 THINK_TAG_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
 
@@ -427,7 +438,7 @@ class ManagedBasaltServer:
             from .runtime import services
 
             free_gpu = services.free_gpu
-        gpu_runtime.make_vram_room(BASALT_HEADROOM_MIB, free_gpu, evict_servers=True)
+        gpu_runtime.make_vram_room(basalt_headroom_mib(self.config.model_key), free_gpu, evict_servers=True)
 
     def _start_locked(self, *, free_gpu: Callable[[], object] | None = None, report: Callable[[str], None] = lambda _m: None) -> None:
         if is_cpu_only():

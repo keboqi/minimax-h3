@@ -422,6 +422,7 @@
         "Original",
         "Singularity",
         "Singularity V2",
+        "Singularity V3",
         "10Eros v1.0"
       ],
       "title": "Radio",
@@ -833,6 +834,8 @@
       "enum": [
         "Kandinsky ImageSR 4x",
         "Kandinsky ImageSR 2x",
+        "Kandinsky ImageSR Flash 4x",
+        "Kandinsky ImageSR Flash 2x",
         "7B FP16",
         "7B INT8",
         "3B FP16",

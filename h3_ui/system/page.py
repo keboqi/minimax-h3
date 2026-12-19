@@ -112,6 +112,7 @@ _FAMILY_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("RelayVSR", ("relayvsr_",)),
     ("ReCaVSR", ("recavsr_",)),
     ("Kandinsky 6.0 VSR", ("kandinsky_vsr_",)),
+    ("Kandinsky ImageSR 2.0", ("kandinsky_imagesr_",)),
     ("Local LLM (Basalt)", ("basalt_",)),
 )
 _FAMILY_ORDER = (
@@ -136,6 +137,7 @@ _FAMILY_ORDER = (
     "RelayVSR",
     "ReCaVSR",
     "Kandinsky 6.0 VSR",
+    "Kandinsky ImageSR 2.0",
 )
 _VRAM_FREE_RE = re.compile(r"([\d.]+)\s*/\s*([\d.]+)\s*GiB VRAM free")
 _VRAM_TOTAL_RE = re.compile(r"([\d.]+)\s*GiB VRAM")

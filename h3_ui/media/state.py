@@ -96,6 +96,8 @@ METHOD_HELP = ("H3 refinement uses the current Minimax H3 settings, including te
                "Target resolution is set here.")
 SEEDVR2_HELP = ("Downloaded on first use. 7B INT8 is the default quality/VRAM balance; FP16 favors fidelity, 7B Sharp "
                 "favors stronger detail, and MXFP8/NVFP4 are experimental speed options.")
+KANDINSKY_IMAGESR_HELP = ("Downloaded on first use. 4B INT8 ConvRot balances fidelity and VRAM; W4A8 lowers VRAM "
+                          "further, and Flash 2B uses fast 31×31 local neighborhood attention.")
 
 
 def method_fields(value: str) -> dict[str, Any]:
@@ -135,6 +137,7 @@ def method_fields(value: str) -> dict[str, Any]:
         "svg": value == UNLIMITED_SVG,
         "seedvr2": grouped and value == catalog.SEEDVR2_UPSCALE,
         "ltx_model": grouped and value in LTX_OPTIONS,
+        "kandinsky_model": value in catalog.KANDINSKY_IMAGESR_OPTIONS,
         "creativity": value in catalog.KANDINSKY_IMAGESR_OPTIONS,
         "temperature": value == UNLIMITED_SVG,
         "prompt": grouped and prompt,

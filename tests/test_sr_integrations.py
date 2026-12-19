@@ -12,6 +12,7 @@ from h3_app.catalog import (
     DEFAULT_INPUT_IMAGE_UPSCALE_MODEL,
     KANDINSKY_IMAGESR_4X,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+    KANDINSKY_IMAGESR_FLASH_4X,
     KANDINSKY_IMAGESR_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
     KANDINSKY_VSR_SCALES,
@@ -42,6 +43,9 @@ from h3_app.workflows.recavsr import (
 )
 from h3_app.workflows.upscale import build_upscale_graph, required_upscale_nodes
 from h3_models import (
+    DEFAULT_KANDINSKY_IMAGESR_MODEL,
+    KANDINSKY_IMAGESR_FLASH_DIT_KEYS,
+    KANDINSKY_IMAGESR_MODEL_CHOICES,
     KANDINSKY_IMAGESR_MODEL_KEYS,
     KANDINSKY_VSR_MODEL_KEYS,
     MODEL_SPECS,
@@ -304,7 +308,10 @@ class KandinskyImageSRTests(unittest.TestCase):
             required_kandinsky_imagesr_nodes(),
         )
         _, unet_in = node(graph, "UNETLoader")
-        self.assertEqual(unet_in["unet_name"], MODEL_SPECS["kandinsky_imagesr_dit"].local_name)
+        self.assertEqual(
+            unet_in["unet_name"],
+            MODEL_SPECS[KANDINSKY_IMAGESR_MODEL_CHOICES[DEFAULT_KANDINSKY_IMAGESR_MODEL]].local_name,
+        )
         _, vae_in = node(graph, "VAELoader")
         self.assertEqual(vae_in["vae_name"], MODEL_SPECS["kandinsky_imagesr_vae"].local_name)
         _, sched_in = node(graph, "KandinskyImageSRScheduler")
@@ -365,6 +372,7 @@ class KandinskyImageSRTests(unittest.TestCase):
             with self.subTest(option=option):
                 self.assertIn(option, IMAGE_METHODS)
                 fields = method_fields(option)
+                self.assertTrue(fields["kandinsky_model"])
                 self.assertTrue(fields["creativity"])
                 self.assertFalse(fields["resolution"])
                 self.assertFalse(fields["prompt"])
@@ -412,6 +420,113 @@ class KandinskyImageSRTests(unittest.TestCase):
                     snapshot = services.write_snapshot.call_args.args[1]["settings"]
                     self.assertEqual(snapshot["creativity"], 6)
                     self.assertEqual(snapshot["target_resolution"], f"{64 * factor}×{48 * factor}")
+
+    def test_all_six_kandinsky_imagesr_variants_and_flash_input_upscale(self):
+        import json
+
+        for label, dit_key in KANDINSKY_IMAGESR_MODEL_CHOICES.items():
+            with self.subTest(model=label):
+                expected_keys = (dit_key, "kandinsky_imagesr_vae")
+                self.assertEqual(kandinsky_imagesr_model_keys(KANDINSKY_IMAGESR_4X, label), expected_keys)
+                graph = build_kandinsky_imagesr_graph(
+                    option=KANDINSKY_IMAGESR_4X,
+                    source_images=[("gallery", "staged.png")],
+                    creativity=5,
+                    model_choice=label,
+                    output_token="tokv",
+                )
+                self.assertEqual(
+                    {spec["class_type"] for spec in graph.values()},
+                    required_kandinsky_imagesr_nodes(label),
+                )
+                _, unet_in = node(graph, "UNETLoader")
+                self.assertEqual(unet_in["unet_name"], MODEL_SPECS[dit_key].local_name)
+                if dit_key in KANDINSKY_IMAGESR_FLASH_DIT_KEYS:
+                    self.assertIn("VAEEncodeTiled", {s["class_type"] for s in graph.values()})
+                    self.assertIn("VAEDecodeTiled", {s["class_type"] for s in graph.values()})
+                    self.assertNotIn("SplitImageToTileList", {s["class_type"] for s in graph.values()})
+                else:
+                    self.assertIn("SplitImageToTileList", {s["class_type"] for s in graph.values()})
+                    self.assertIn("ImageMergeTileList", {s["class_type"] for s in graph.values()})
+
+        # Media Enhance JSON payload selects Flash 2B INT8 ConvRot + creativity.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "still.png"
+            out_path = root / "out_flash.png"
+            Image.new("RGB", (64, 48)).save(source)
+            Image.new("RGB", (256, 192)).save(out_path)
+            flash_label = "Flash 2B INT8 ConvRot"
+            services = make_services(
+                _runtime_config=lambda: SimpleNamespace(output_dir=root, attention_backend="sdpa"),
+                object_info=Mock(return_value={name: {} for name in required_kandinsky_imagesr_nodes(flash_label)}),
+                stage_file=Mock(return_value="staged.png"),
+                resolve_seedvr2_input_upscale_outputs=Mock(return_value={"gallery": out_path}),
+            )
+            controller = MediaController(services)
+            controller.managed_gallery_image_path = Mock(return_value=source)
+            controller.gallery_media_progress_result = Mock(side_effect=lambda msg: ("progress", msg))
+            controller.gallery_media_processed_result = Mock(return_value=("done",))
+            payload = json.dumps({"creativity": 3, "model": flash_label})
+            list(controller.postprocess_selected_gallery_media(
+                "Image", str(source), KANDINSKY_IMAGESR_4X, -1, "unused", "unused", payload, False, "unused", None,
+            ))
+            services.ensure_model_keys.assert_called_once_with(
+                ("kandinsky_imagesr_flash_int8", "kandinsky_imagesr_vae")
+            )
+            snapshot = services.write_snapshot.call_args.args[1]["settings"]
+            self.assertEqual(snapshot["creativity"], 3)
+            self.assertEqual(snapshot["model"], f"Kandinsky ImageSR 2.0 ({flash_label})")
+
+        # H3 input upscale Flash 4x shortcut uses Flash 2B INT8 ConvRot.
+        flash_graph = build_kandinsky_imagesr_graph(
+            option=KANDINSKY_IMAGESR_FLASH_4X,
+            source_images=[("first", "in.png")],
+        )
+        _, unet_in = node(flash_graph, "UNETLoader")
+        self.assertEqual(unet_in["unet_name"], MODEL_SPECS["kandinsky_imagesr_flash_int8"].local_name)
+        self.assertIn("VAEEncodeTiled", {s["class_type"] for s in flash_graph.values()})
+
+    def test_kandinsky_imagesr_flash_comfy_patch_and_neighborhood_sdpa(self):
+        import torch
+        from h3_node_patches import (
+            _KANDINSKY_FLASH_DETECTION_OLD,
+            _KANDINSKY_FLASH_MODEL_REPLACEMENTS,
+            _patch_comfy_kandinsky_imagesr_flash_sources,
+        )
+
+        det_orig = _KANDINSKY_FLASH_DETECTION_OLD
+        mod_orig = "\n\n".join(old for old, _ in _KANDINSKY_FLASH_MODEL_REPLACEMENTS)
+        det_new, mod_new, changed = _patch_comfy_kandinsky_imagesr_flash_sources(det_orig, mod_orig)
+        self.assertTrue(changed)
+        self.assertIn('dit_config["flash_layout"]', det_new)
+        self.assertIn("def _flash_neighborhood_sdpa(", mod_new)
+        self.assertIn("self.bridge_bias = nn.Parameter(", mod_new)
+        self.assertIn("if self.flash_layout is not None and i == 35:", mod_new)
+
+        # Idempotent second pass.
+        det_again, mod_again, changed_again = _patch_comfy_kandinsky_imagesr_flash_sources(det_new, mod_new)
+        self.assertFalse(changed_again)
+        self.assertEqual(det_again, det_new)
+        self.assertEqual(mod_again, mod_new)
+
+        # Fail closed on unexpected upstream source.
+        with self.assertRaises(RuntimeError):
+            _patch_comfy_kandinsky_imagesr_flash_sources("unexpected", "unexpected")
+
+        # Smoke-test extracted _flash_neighborhood_sdpa for both <31 and >=31 grids.
+        start = mod_new.index("def _flash_neighborhood_sdpa(")
+        end = mod_new.index("def _flash_neighborhood_attention(")
+        ns = {"torch": torch}
+        exec(mod_new[start:end], ns)
+        sdpa = ns["_flash_neighborhood_sdpa"]
+        for h, w, win in ((18, 20, 17), (35, 33, 31)):
+            q = torch.randn(1, h, w, 2, 16)
+            k = torch.randn(1, h, w, 2, 16)
+            v = torch.randn(1, h, w, 2, 16)
+            out = sdpa(q, k, v, win)
+            self.assertEqual(out.shape, q.shape)
+            self.assertTrue(torch.isfinite(out).all())
 
 
 if __name__ == "__main__":

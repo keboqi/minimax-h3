@@ -3,9 +3,9 @@
 COMFY_REPO = "https://github.com/Comfy-Org/ComfyUI.git"
 QWEN35_H3_REPO = "https://github.com/alisson-anjos/ComfyUI-Qwen3.5-H3.git"
 QWEN35_H3_REF = "de9835a31a0c200b6149bb84e84d2df015c2b622"
-CONTROLNET_AUX_REF = "c2655d2970d810d8a3d71deed204cdf416b66132"
+CONTROLNET_AUX_REF = "31f5a0558a8453ba1305d5fc10b4f75ed8f82b7c"
 CONTROLNET_AUX_REPO = "https://github.com/Fannovel16/comfyui_controlnet_aux.git"
-KJNODES_REF = "2a64f592a9b27166642527dd42f759bc73431286"
+KJNODES_REF = "01cec8f4519e35fdbd4f3e40c8e72bcf3fe692db"
 KJNODES_REPO = "https://github.com/kijai/ComfyUI-KJNodes.git"
 LARRY_TURBO_REF = (
     "4274783a23afcfdbea3b4876cb79effd6c510785"  # v1.2.3+ audio/reference fixes
@@ -23,7 +23,7 @@ SOL_REF = "930a4d6e432ff8b8ed5e30ff2f72519b92d69bdf"
 # The original Saganaki22 repository became unavailable. This public fork retains
 # the exact reviewed v0.6.2 commit, so the node code and graph contract stay fixed.
 SOL_REPO = "https://github.com/wildparky/ComfyUI-sol-attn.git"
-FACE_REFINE_REF = "d8521d14fe0d721d80cd9417fff5a559cbc21aba"  # v1.1.2
+FACE_REFINE_REF = "9b4a7c13493272b2341d57d28739686a11f891e8"  # v1.1.3
 FACE_REFINE_REPO = "https://github.com/Carasibana/ComfyUI-H3-FaceRefine.git"
 SPECTRUM_REF = "7df883bb2361b7884ad789e97effd1dc37c8963a"  # v0.2.30: native PDD grids/layout compatibility
 SPECTRUM_REPO = "https://github.com/xmarre/ComfyUI-Spectrum-MiniMax-H3.git"

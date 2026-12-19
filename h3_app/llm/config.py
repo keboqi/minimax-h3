@@ -42,7 +42,7 @@ PROVIDER_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     ),
     PROVIDER_BASALT: (
         "Local GPU",
-        "Runs Qwen4-35B-A3B NVFP4 locally on Blackwell via Basalt with vision/video support and automatic VRAM sleep/wake.",
+        "Runs Qwen4-35B-A3B or Muse-Glimmer-1.5-30B NVFP4 locally on Blackwell via Basalt with vision/video support and automatic VRAM sleep/wake.",
     ),
     PROVIDER_OPENAI: (
         "Custom API",
@@ -75,6 +75,7 @@ BASALT_REASONING_CHOICES: tuple[tuple[str, str], ...] = (
 _BASALT_SHORT_LABELS: dict[str, str] = {
     "basalt_qwen4_35b_uncensored": "Qwen4-35B-A3B Uncensored NVFP4",
     "basalt_qwen4_35b_official": "Qwen4-35B-A3B Official NVFP4",
+    "basalt_muse_glimmer_15_30b": "Muse-Glimmer-1.5-30B NVFP4",
 }
 
 _openai_session_lock = threading.Lock()
@@ -161,6 +162,8 @@ def _normalize_basalt_model(raw: str | None) -> str:
     for key, alias in BASALT_LLM_ALIASES.items():
         if low == alias.lower():
             return key
+    if "muse" in low or "glimmer" in low:
+        return "basalt_muse_glimmer_15_30b"
     if "uncensored" in low or "delamain" in low or "benthecarman" in low:
         return "basalt_qwen4_35b_uncensored"
     if "official" in low or "jesdga" in low:

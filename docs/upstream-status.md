@@ -1,5 +1,72 @@
 # Upstream status
 
+## Component and LoRA audit & upgrades — 2026-12-20
+
+Applied all user-approved drop-in upgrades, adaptation-gated upgrades, and new
+model/checkpoint integrations from the 2026-12-20 upstream audit. Held core
+dependencies (`torch`, `transformers`, `diffusers`, `huggingface-hub`,
+`kernels`, `vllm-omni`, `NeMo Speech`, `FlexGEMM`, `mediapipe`) and declined
+models remain untouched.
+
+### Implemented upgrades & adaptations
+
+- **ComfyUI** now pins `3345662d7ab15b79fad722a618152b8d3d4dc7a7` (keeping
+  `comfy-kitchen==0.2.44` and `comfyui-frontend-package==1.62.3`).
+- **SenseNova-Realita ComfyUI patch (`h3_node_patches.py` v3)**: rebased hunk 0
+  of `_REALITA_STREAMING_DIFF` on `comfy/ldm/minimax/model.py` for
+  `from comfy_kitchen.backends import eager`.
+- **Kandinsky ImageSR 2.0 Flash 2B ComfyUI patch (`h3_node_patches.py` v1)**:
+  added fail-closed `patch_comfy_kandinsky_imagesr_flash(comfy_dir)` patching
+  `comfy/model_detection.py` and `comfy/ldm/kandinsky5/model.py` for per-block
+  `flash_layout`, fused `self_attention.qkv`, block-35 `bridge` / `bridge_bias`,
+  and 2D `31×31` sliding neighborhood attention (pure PyTorch SDPA fallback with
+  optional NATTEN acceleration). Wired into both `setup_h3.py` and
+  `modal_h3.py`.
+- **`ComfyUI-H3-FaceRefine`** now pins **`v1.1.3`**
+  (`9b4a7c13493272b2341d57d28739686a11f891e8`), fixing `H3PerFrameDenoise` hook
+  lookup on ComfyUI `>=0.48.0`.
+- **Basalt** now pins **`v0.10.0`** (`BASALT_VERSION`; runtime dependencies
+  unchanged).
+- **`comfyui-minimax-h3-audio-T8`** now pins **`v1.111.1`**
+  (`e119f3f8ced7dc80835c47b844c1eee402cfc231`).
+- **`ComfyUI-KJNodes`** now pins `01cec8f4519e35fdbd4f3e40c8e72bcf3fe692db`
+  (rectangular conv kernel fix).
+- **AmphionLive** now pins **`v1.0.2`**
+  (`76706046757eef33ee32bc1a927832de6f31423c`).
+- **SGLang-Omni** now pins **`v0.3.0`**
+  (`178efb5ce091213cf11bd41a21aa1daebbe8876d`, including `#5119`).
+- **`comfyui_controlnet_aux`** now pins
+  `31f5a0558a8453ba1305d5fc10b4f75ed8f82b7c`, paired with explicit
+  `onnxruntime-gpu>=1.20,<2` installation on Linux/Windows x86_64 in both
+  `setup_h3.py` and `modal_h3.py` so upstream's new import-time CPU
+  `onnxruntime` installer fallback never triggers.
+- **Vendored `custom_nodes/H3TemporalUpscaler`** ported upstream improvements
+  from `HyRo34/Minimax-H3-Temporal-Latent-Upscaler` through
+  `115f43b05de0a23580181635d12a282ad0f52548` (`TaoMateSpatialLatentUpscaler`,
+  `_step_motion_scores` hard-cut filter, `max_avg_dilation` budget trimming,
+  `auto_adaptive_4x_bursts`, `spatial_scale` max `4.0`, optional `ref_image_3` +
+  HD Ref2V re-encoding, `taomate_2step` / `openregen_ic_*` schedule presets, and
+  Sol-H3-VAE 1080p/2K OOM guard) while preserving all local extensions/guards.
+
+### New checkpoints & models
+
+- **MiniMax-H3 Singularity V3** (`singularity_v3_fl2va` /
+  `singularity_v3_ref2va`, profile **Singularity V3**):
+  `DataifyResearch/Minimax-h3_Singularity_V3` @
+  `84f681f33ae00fe194b508392da926555b502e95`,
+  `Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors` (SHA-256 pinned).
+- **Kandinsky ImageSR 2.0 quantized & Flash 2B** (native ComfyUI, zero extra
+  venv): added `kandinsky_imagesr_int8` (new default 4B INT8 ConvRot),
+  `kandinsky_imagesr_w4a8`, `kandinsky_imagesr_flash_bf16`,
+  `kandinsky_imagesr_flash_int8`, and `kandinsky_imagesr_flash_w4a8` with full
+  model selection in Media Enhance and Flash 2x/4x shortcuts in H3 input
+  image upscaling.
+- **Basalt `Muse-Glimmer-1.5-30B-NVFP4`** (`basalt_muse_glimmer_15_30b`):
+  `jesdga/Muse-Glimmer-1.5-Basalt` @
+  `cc9927ff66a17699b784c3840ca2537e61a841d3`,
+  `Muse-Glimmer-1.5-30B-NVFP4.basalt` (~19.3 GB, SHA-256 pinned, 16 GiB VRAM
+  headroom default).
+
 ## Component and LoRA audit & upgrades — 2026-12-15
 
 Checked 42 pinned Git sources, 31 PyPI packages, and 46 configured LoRAs across

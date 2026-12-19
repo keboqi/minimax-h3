@@ -173,6 +173,9 @@ class LauncherOptionTests(unittest.TestCase):
                 patch.dict("os.environ", {"H3_BASALT_MODEL": "uncensored"}):
             self.assertEqual(h3_prepare.basalt_model_keys(), ("basalt_qwen4_35b_uncensored",))
         with patch.dict(sys.modules, {"h3_app.llm.config": None}), \
+                patch.dict("os.environ", {"H3_BASALT_MODEL": "muse-glimmer-1.5-30b"}):
+            self.assertEqual(h3_prepare.basalt_model_keys(), ("basalt_muse_glimmer_15_30b",))
+        with patch.dict(sys.modules, {"h3_app.llm.config": None}), \
                 patch.dict("os.environ", {"H3_BASALT_MODEL": ""}):
             self.assertEqual(h3_prepare.basalt_model_keys(), ("basalt_qwen4_35b_official",))
 

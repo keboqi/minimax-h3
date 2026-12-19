@@ -176,59 +176,107 @@ def _stretch_audio_latent(src_audio, holds, target_len):
     return src_audio.index_select(-1, lo_dev).lerp(src_audio.index_select(-1, hi_dev), weight)
 
 
+def _step_motion_scores(diff_map):
+    """Return (sustained, burst, is_cut) motion scores from a spatial L2 latent-delta map."""
+    flat = diff_map.flatten()
+    q25 = float(torch.quantile(flat, 0.25))
+    q50 = float(torch.quantile(flat, 0.50))
+    q98 = float(torch.quantile(flat, 0.98))
+    q995 = float(torch.quantile(flat, 0.995))
+    is_cut = (q25 >= 0.72 and q50 >= 0.85 and q50 >= 0.68 * max(q98, 1e-6))
+    floor = min(q50, 0.38)
+    sustained = max(0.0, q98 - floor)
+    burst = max(sustained, 0.80 * sustained + 0.20 * max(0.0, q995 - floor))
+    return sustained, burst, is_cut
+
+
 def _auto_block_metrics(video):
     """Measure per-block sustained foreground motion, peak burst, and global mean velocity."""
     vid = video.detach().float()
     token_count = vid.shape[2]
     world_len = (token_count - 2) // 5 * 17 + 5
     block_count = (token_count - 2) // 5 + 1
+    sustained_lists = [[] for _ in range(block_count)]
+    burst_lists = [[] for _ in range(block_count)]
+    internal_gmeans = [0.0] * block_count
+    seam_gmeans = [[] for _ in range(block_count)]
+
+    for block_idx in range(block_count - 1):
+        base = 5 * block_idx
+        diff_4f = (vid[:, :, base + 2:base + 5] - vid[:, :, base + 1:base + 4]).pow(2).mean(dim=1).sqrt()
+        step_means = []
+        for step in range(3):
+            sust, burst, is_cut = _step_motion_scores(diff_4f[:, step])
+            if is_cut:
+                continue
+            sustained_lists[block_idx].append(sust)
+            burst_lists[block_idx].append(burst)
+            step_means.append(float(diff_4f[:, step].mean()))
+        internal_gmeans[block_idx] = (sum(step_means) / len(step_means)) if step_means else 0.0
+
+    for block_idx in range(1, block_count):
+        base = 5 * block_idx
+        diff_seam = (vid[:, :, base + 1:base + 2] - vid[:, :, base - 1:base]).pow(2).mean(dim=1).sqrt() * (4.0 / 5.0)
+        seam_sust, seam_burst, seam_is_cut = _step_motion_scores(diff_seam)
+        if seam_is_cut:
+            continue
+        seam_mean = float(diff_seam.mean())
+        if block_idx < block_count - 1:
+            prev_tail = sustained_lists[block_idx - 1][-1] if sustained_lists[block_idx - 1] else 0.0
+            next_head = sustained_lists[block_idx][0] if sustained_lists[block_idx] else 0.0
+            denom = max(prev_tail, next_head) + 0.08
+            w_prev = min(1.0, (prev_tail + 0.08) / denom)
+            w_next = min(1.0, (next_head + 0.08) / denom)
+            sustained_lists[block_idx - 1].append(seam_sust * w_prev)
+            burst_lists[block_idx - 1].append(seam_burst * w_prev)
+            seam_gmeans[block_idx - 1].append(seam_mean * w_prev)
+            sustained_lists[block_idx].append(seam_sust * w_next)
+            burst_lists[block_idx].append(seam_burst * w_next)
+            seam_gmeans[block_idx].append(seam_mean * w_next)
+        else:
+            sustained_lists[block_idx - 1].append(seam_sust)
+            burst_lists[block_idx - 1].append(seam_burst)
+            seam_gmeans[block_idx - 1].append(seam_mean)
+            sustained_lists[block_idx].append(seam_sust)
+            burst_lists[block_idx].append(seam_burst)
+            internal_gmeans[block_idx] = seam_mean
+
+    if block_count == 1:
+        if token_count >= 2:
+            diff_tail = (vid[:, :, 1:2] - vid[:, :, 0:1]).pow(2).mean(dim=1).sqrt() * (4.0 / 2.5)
+            tail_sust, tail_burst, tail_is_cut = _step_motion_scores(diff_tail)
+            if not tail_is_cut:
+                sustained_lists[0].append(tail_sust)
+                burst_lists[0].append(tail_burst)
+                internal_gmeans[0] = float(diff_tail.mean())
+        else:
+            return world_len, [0.0], [0.0], [0.0]
+
     scores, peak_steps, global_means = [], [], []
     for block_idx in range(block_count):
-        base = 5 * block_idx
-        if block_idx < block_count - 1:
-            diff_4f = (vid[:, :, base + 2:base + 5] - vid[:, :, base + 1:base + 4]).pow(2).mean(dim=1).sqrt()
-            step_scores = [
-                float(torch.quantile(diff_4f[:, step].flatten(), 0.98) - torch.quantile(diff_4f[:, step].flatten(), 0.50))
-                for step in range(3)
-            ]
-            # Also measure the cross-boundary 4f-to-4f transition (base-1 -> base+1, 5-frame span) so fast
-            # motion right across a 17-frame block seam is caught without introducing 1f-vs-4f VAE bias.
-            if block_idx > 0:
-                diff_seam = (vid[:, :, base + 1:base + 2] - vid[:, :, base - 1:base]).pow(2).mean(dim=1).sqrt() * (4.0 / 5.0)
-                seam_flat = diff_seam.flatten()
-                step_scores.append(float(torch.quantile(seam_flat, 0.98) - torch.quantile(seam_flat, 0.50)))
-                gmean = float(0.75 * diff_4f.mean() + 0.25 * diff_seam.mean())
-            else:
-                gmean = float(diff_4f.mean())
-            excess = sorted(step_scores, reverse=True)
-            peak_steps.append(excess[0])
-            scores.append(0.60 * excess[0] + 0.40 * excess[1])
-            global_means.append(gmean)
+        s_sorted = sorted(sustained_lists[block_idx], reverse=True)
+        b_sorted = sorted(burst_lists[block_idx], reverse=True)
+        if len(s_sorted) >= 2:
+            scores.append(0.60 * s_sorted[0] + 0.40 * s_sorted[1])
+        elif s_sorted:
+            scores.append(s_sorted[0])
         else:
-            if base == 0:
-                if token_count >= 2:
-                    diff_tail = (vid[:, :, 1:2] - vid[:, :, 0:1]).pow(2).mean(dim=1).sqrt() * (4.0 / 2.5)
-                else:
-                    scores.append(0.0)
-                    peak_steps.append(0.0)
-                    global_means.append(0.0)
-                    continue
-            else:
-                diff_tail = (vid[:, :, base + 1:base + 2] - vid[:, :, base - 1:base]).pow(2).mean(dim=1).sqrt() * (4.0 / 5.0)
-            flat = diff_tail.flatten()
-            tail_score = float(torch.quantile(flat, 0.98) - torch.quantile(flat, 0.50))
-            peak_steps.append(tail_score)
-            scores.append(tail_score)
-            global_means.append(float(diff_tail.mean()))
+            scores.append(0.0)
+        peak_steps.append(b_sorted[0] if b_sorted else 0.0)
+        if seam_gmeans[block_idx]:
+            seam_avg = sum(seam_gmeans[block_idx]) / len(seam_gmeans[block_idx])
+            global_means.append(0.75 * internal_gmeans[block_idx] + 0.25 * seam_avg)
+        else:
+            global_means.append(internal_gmeans[block_idx])
     return world_len, scores, peak_steps, global_means
 
 
-def _auto_motion_windows(video, abs_thresh=0.45, rel_ratio=0.55):
+def _auto_motion_windows(video, abs_thresh=0.72, rel_ratio=0.65):
     """Detect high-motion 17-frame H3 blocks directly in latent space without VAE decode."""
     world_len, scores, peak_steps, global_means = _auto_block_metrics(video)
-    clip_peak = max(peak_steps) if peak_steps else 0.0
-    gate = max(abs_thresh, clip_peak * rel_ratio)
-    burst_gate = max(0.75, gate + 0.10)
+    clip_sust_peak = max(scores) if scores else 0.0
+    gate = max(abs_thresh, clip_sust_peak * rel_ratio)
+    burst_gate = max(0.84, gate + 0.10)
     windows = []
     last_block = len(scores) - 1
     for block_idx, (score, peak_step, gmean) in enumerate(zip(scores, peak_steps, global_means)):
@@ -247,21 +295,21 @@ def _auto_motion_windows(video, abs_thresh=0.45, rel_ratio=0.55):
 
 
 def _auto_adaptive_block_dilations(
-    video, low_thresh=0.45, high_thresh=0.82, rel_ratio=0.55, max_dilation=4, mid_thresh=0.65
+    video, low_thresh=0.72, high_thresh=0.87, rel_ratio=0.65, max_dilation=4, mid_thresh=0.82, max_avg_dilation=2.40
 ):
     """Assign 1x (calm), 2x (moderate), 3x (fast), and optionally 4x (extreme) per 17-frame block."""
     world_len, scores, peak_steps, global_means = _auto_block_metrics(video)
-    clip_peak = max(peak_steps) if peak_steps else 0.0
-    low_gate = max(low_thresh, clip_peak * rel_ratio)
+    clip_sust_peak = max(scores) if scores else 0.0
+    low_gate = max(low_thresh, clip_sust_peak * rel_ratio)
     if max_dilation >= 4:
-        mid_base = 0.65 if mid_thresh is None else mid_thresh
+        mid_base = 0.82 if mid_thresh is None else mid_thresh
         mid_gate = max(mid_base, low_gate + 0.08)
-        high_gate = max(high_thresh, mid_gate + 0.12)
+        high_gate = max(high_thresh, mid_gate + 0.05)
     else:
         mid_gate = None
         high_gate = max(high_thresh, low_gate + 0.10)
 
-    block_dilations, windows = [], []
+    block_dilations = []
     last_block = len(scores) - 1
     for block_idx, (score, peak_step, gmean) in enumerate(zip(scores, peak_steps, global_means)):
         is_short_tail = block_idx == last_block and (world_len - block_idx * 17) <= 5
@@ -290,6 +338,45 @@ def _auto_adaptive_block_dilations(
             else:
                 dil = 1
         block_dilations.append(dil)
+
+    if max_avg_dilation is not None and len(block_dilations) >= 4:
+        block_weights = [
+            min(world_len, (idx + 1) * 17) - idx * 17
+            for idx in range(len(block_dilations))
+        ]
+        max_dilated_frames = max(world_len, int(round(world_len * float(max_avg_dilation))))
+        ranked_4x = sorted(
+            [idx for idx, d in enumerate(block_dilations) if d >= 4],
+            key=lambda idx: (peak_steps[idx], scores[idx]),
+            reverse=True,
+        )
+        protected = set(ranked_4x[:2])
+        while sum(d * w for d, w in zip(block_dilations, block_weights)) > max_dilated_frames:
+            chosen = None
+            weak_2x = [
+                idx for idx, d in enumerate(block_dilations)
+                if d == 2 and idx not in protected and (mid_gate is None or peak_steps[idx] < mid_gate)
+            ]
+            if weak_2x:
+                chosen = min(weak_2x, key=lambda idx: (peak_steps[idx], scores[idx]))
+            else:
+                high_cands = [idx for idx, d in enumerate(block_dilations) if d >= 3 and idx not in protected]
+                if high_cands:
+                    chosen = min(high_cands, key=lambda idx: (peak_steps[idx], scores[idx]))
+                else:
+                    rem_2x = [idx for idx, d in enumerate(block_dilations) if d == 2 and idx not in protected]
+                    if rem_2x:
+                        chosen = min(rem_2x, key=lambda idx: (peak_steps[idx], scores[idx]))
+                    else:
+                        any_dil = [idx for idx, d in enumerate(block_dilations) if d > 1]
+                        if any_dil:
+                            chosen = min(any_dil, key=lambda idx: (peak_steps[idx], scores[idx]))
+            if chosen is None:
+                break
+            block_dilations[chosen] -= 1
+
+    windows = []
+    for block_idx, dil in enumerate(block_dilations):
         if dil > 1:
             start = block_idx * 17
             end = min(world_len, (block_idx + 1) * 17)
@@ -475,6 +562,7 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
 
     MOTION_MODES = [
         "auto_adaptive_4x (1x/2x/3x/4x)",
+        "auto_adaptive_4x_bursts (1x/2x/3x/4x, fast 10s)",
         "auto_adaptive (1x/2x/3x)",
         "auto_2x",
         "auto_3x",
@@ -522,16 +610,16 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
                     "spatial_scale",
                     default=1.0,
                     min=1.0,
-                    max=3.0,
+                    max=4.0,
                     step=0.05,
-                    tooltip="1.0 = same-resolution temporal repair; 1.5 = 1.5x spatial upscale; 2.0 = 2.0x (1344x768 from 672x384); 2.85 = 1080p (1920x1088 from 672x384).",
+                    tooltip="1.0 = same-resolution temporal repair; 1.5 = 1.5x; 2.0 = 768p (1344x768 from 672x384); 2.85 = 1080p (1920x1088); up to 4.0 = 4x spatial (supported by TaoMate-RefVSR-upsampler).",
                 ),
                 io.Combo.Input(
                     "spatial_checkpoint",
                     options=_spatial_checkpoint_options(),
                     default="auto",
                     optional=True,
-                    tooltip="Spatial upscaler used when spatial_scale > 1.0. 'auto' prefers minimax_h3_latent_upscaler_3d_fp16.safetensors in models/latent_upscale_models/ and falls back to checkpoint.",
+                    tooltip="Spatial upscaler used when spatial_scale > 1.0 (e.g. TaoMate-RefVSR-upsampler.safetensors or minimax_h3_latent_upscaler_3d_fp16.safetensors in models/latent_upscale_models/). 'auto' picks an installed H3 spatial upscaler and falls back to checkpoint.",
                 ),
                 io.String.Input(
                     "manual_ranges",
@@ -563,12 +651,12 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
                 io.Image.Input(
                     "first_frame",
                     optional=True,
-                    tooltip="Optional full-resolution I2V/FL2V first frame image to anchor Pass-3 spatial upscale directly at target resolution (requires vae).",
+                    tooltip="Optional full-resolution I2V/FL2V first frame (or Ref2V <Picture 1>) to re-encode directly at Pass-3 HD resolution (requires vae).",
                 ),
                 io.Image.Input(
                     "last_frame",
                     optional=True,
-                    tooltip="Optional full-resolution FL2V last frame image to anchor Pass-3 spatial upscale directly at target resolution (requires vae).",
+                    tooltip="Optional full-resolution FL2V last frame (or Ref2V <Picture 2>) to re-encode directly at Pass-3 HD resolution (requires vae).",
                 ),
                 io.Latent.Input(
                     "guide_latent",
@@ -580,6 +668,11 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
                     default="",
                     optional=True,
                     tooltip="Optional hold_map JSON from another MiniMax H3 Temporal Upscaler to force the exact same dilation schedule on a separate latent.",
+                ),
+                io.Image.Input(
+                    "ref_image_3",
+                    optional=True,
+                    tooltip="Optional full-resolution Ref2V <Picture 3> to re-encode directly at Pass-3 HD resolution (requires vae).",
                 ),
             ],
             outputs=[
@@ -675,7 +768,7 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
     def execute(cls, samples, conditioning, checkpoint, motion_mode="auto_adaptive_4x (1x/2x/3x/4x)",
                 spatial_scale=1.0, spatial_checkpoint="auto", manual_ranges="", four_x_method="auto",
                 latent_sharpen=0.0, vae=None, first_frame=None, last_frame=None,
-                guide_latent=None, hold_map_override=""):
+                guide_latent=None, hold_map_override="", ref_image_3=None):
         video = _video(samples)
         src_audio = _audio(samples)
         world_len = (video.shape[2] - 2) // 5 * 17 + 5
@@ -701,11 +794,17 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
         if override_holds is not None:
             block_dilations = [override_holds[min(b * 17, world_len - 1)] for b in range(block_count)]
             dilation = max(block_dilations) if block_dilations else 1
-        elif motion_mode in ("auto_adaptive_4x (1x/2x/3x/4x)", "auto_adaptive (1x/2x/3x)"):
+        elif motion_mode in (
+            "auto_adaptive_4x (1x/2x/3x/4x)",
+            "auto_adaptive_4x_bursts (1x/2x/3x/4x, fast 10s)",
+            "auto_adaptive (1x/2x/3x)",
+        ):
             max_dil = 4 if "4x" in motion_mode else 3
-            low_thresh = 0.45
-            mid_thresh = 0.65 if max_dil >= 4 else None
-            high_thresh = 0.82 if max_dil >= 4 else 0.75
+            is_bursts = "bursts" in motion_mode
+            low_thresh = 0.76 if is_bursts else 0.72
+            mid_thresh = (0.85 if is_bursts else 0.82) if max_dil >= 4 else None
+            high_thresh = (0.88 if is_bursts else 0.87) if max_dil >= 4 else 0.84
+            max_avg_dil = 1.85 if is_bursts else 2.40
             if extra:
                 parts = [p.strip() for p in extra.split(",") if p.strip()]
                 try:
@@ -723,7 +822,12 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
                 except ValueError as err:
                     raise ValueError("Threshold overrides must be numbers like '0.45,0.65,0.82'.") from err
             block_dilations, windows, block_scores, gates = _auto_adaptive_block_dilations(
-                video, low_thresh=low_thresh, mid_thresh=mid_thresh, high_thresh=high_thresh, max_dilation=max_dil
+                video,
+                low_thresh=low_thresh,
+                mid_thresh=mid_thresh,
+                high_thresh=high_thresh,
+                max_dilation=max_dil,
+                max_avg_dilation=max_avg_dil,
             )
             dilation = max(block_dilations) if block_dilations else 1
             if max_dil >= 4:
@@ -738,7 +842,7 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
                 )
         elif motion_mode in ("auto_2x", "auto_3x", "auto_4x"):
             dilation = int(motion_mode[-2])
-            abs_thresh = 0.45
+            abs_thresh = 0.72
             if extra:
                 try:
                     abs_thresh = float(extra)
@@ -893,28 +997,70 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
         starts = list(accumulate([0, *holds]))
         kf_ckpt_path = spatial_path if use_decoupled_spatial else checkpoint_path
         hi_res_kfs = {}
+        hi_res_img_refs = {}
         has_kfs = any(bool(m.get("minimax_keyframes")) for _, m in conditioning)
-        if needs_spatial and has_kfs and vae is not None and (first_frame is not None or last_frame is not None):
+        first_img_refs = []
+        for _, m in conditioning:
+            if m.get("minimax_refs"):
+                first_img_refs = [
+                    b for b in m["minimax_refs"] if isinstance(b, dict) and b.get("kind") == "image"
+                ]
+                if first_img_refs:
+                    break
+        has_img_refs = bool(first_img_refs)
+        ref_imgs_provided = [img for img in (first_frame, last_frame, ref_image_3) if img is not None]
+        if needs_spatial and vae is not None and (
+            (has_kfs and (first_frame is not None or last_frame is not None))
+            or (not has_kfs and has_img_refs and ref_imgs_provided)
+        ):
             import comfy.utils as _comfy_utils
             tgt_px_h, tgt_px_w = int(target_hw[0]) * 16, int(target_hw[1]) * 16
-            if first_frame is not None:
-                img_f = _comfy_utils.common_upscale(
-                    first_frame[:1].movedim(-1, 1), tgt_px_w, tgt_px_h, "lanczos", "disabled"
-                ).movedim(1, -1)
-                hi_res_kfs["first"] = vae.encode(img_f).cpu()
-            if last_frame is not None:
-                img_l = _comfy_utils.common_upscale(
-                    last_frame[:1].movedim(-1, 1), tgt_px_w, tgt_px_h, "lanczos", "center"
-                ).movedim(1, -1)
-                hi_res_kfs["last"] = vae.encode(img_l).cpu()
-            if hasattr(vae, "patcher"):
+            vae_used = False
+            if has_kfs:
+                if first_frame is not None:
+                    img_f = _comfy_utils.common_upscale(
+                        first_frame[:1].movedim(-1, 1), tgt_px_w, tgt_px_h, "lanczos", "disabled"
+                    ).movedim(1, -1)
+                    hi_res_kfs["first"] = vae.encode(img_f).cpu()
+                    vae_used = True
+                if last_frame is not None:
+                    img_l = _comfy_utils.common_upscale(
+                        last_frame[:1].movedim(-1, 1), tgt_px_w, tgt_px_h, "lanczos", "center"
+                    ).movedim(1, -1)
+                    hi_res_kfs["last"] = vae.encode(img_l).cpu()
+                    vae_used = True
+                if hi_res_kfs:
+                    report += f"\nFull-res keyframe re-anchor ({tgt_px_w}x{tgt_px_h}): {', '.join(hi_res_kfs.keys())}."
+                    logging.info(
+                        "[MiniMaxH3TemporalUpscaler] Re-encoded true %dx%d keyframe(s): %s.",
+                        tgt_px_w, tgt_px_h, ", ".join(hi_res_kfs.keys()),
+                    )
+            elif has_img_refs and ref_imgs_provided:
+                tgt_area = min(float(tgt_px_w * tgt_px_h), 1344.0 * 768.0)
+                encoded_descs = []
+                for r_idx, (img, orig_blk) in enumerate(zip(ref_imgs_provided, first_img_refs)):
+                    ih, iw = int(img.shape[1]), int(img.shape[2])
+                    scale = min(1.0, math.sqrt(tgt_area / max(1, iw * ih)))
+                    tw = max(32, round(iw * scale / 32) * 32)
+                    th = max(32, round(ih * scale / 32) * 32)
+                    orig_cells = int(orig_blk.get("latent_h", 0)) * int(orig_blk.get("latent_w", 0))
+                    if (th // 16) * (tw // 16) <= orig_cells:
+                        continue
+                    img_r = _comfy_utils.common_upscale(
+                        img[:1].movedim(-1, 1), tw, th, "lanczos", "disabled"
+                    ).movedim(1, -1)
+                    hi_res_img_refs[r_idx] = (vae.encode(img_r).cpu(), th // 16, tw // 16)
+                    encoded_descs.append(f"ref{r_idx + 1}={tw}x{th}")
+                    vae_used = True
+                if encoded_descs:
+                    report += f"\nFull-res Ref2V re-encode: {', '.join(encoded_descs)}."
+                    logging.info(
+                        "[MiniMaxH3TemporalUpscaler] Re-encoded %d HD Ref2V reference image(s) for Pass 3: %s.",
+                        len(encoded_descs), ", ".join(encoded_descs),
+                    )
+            if vae_used and getattr(vae, "patcher", None) is not None:
                 model_management.unload_model_and_clones(vae.patcher)
                 model_management.soft_empty_cache()
-            report += f"\nFull-res keyframe re-anchor ({tgt_px_w}x{tgt_px_h}): {', '.join(hi_res_kfs.keys())}."
-            logging.info(
-                "[MiniMaxH3TemporalUpscaler] Re-encoded true %dx%d keyframe(s): %s.",
-                tgt_px_w, tgt_px_h, ", ".join(hi_res_kfs.keys()),
-            )
         adjusted = []
         upscaled_kf_cache = {}
         for embedding, metadata in conditioning:
@@ -979,7 +1125,16 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
             refs = metadata.get("minimax_refs")
             if refs and (needs_temporal or needs_spatial):
                 new_refs = []
+                img_ref_idx = 0
                 for blk in refs:
+                    if isinstance(blk, dict) and blk.get("kind") == "image":
+                        if img_ref_idx in hi_res_img_refs:
+                            r_lat, r_lh, r_lw = hi_res_img_refs[img_ref_idx]
+                            new_refs.append({**blk, "latent": r_lat, "latent_h": r_lh, "latent_w": r_lw})
+                        else:
+                            new_refs.append(dict(blk))
+                        img_ref_idx += 1
+                        continue
                     if isinstance(blk, dict) and blk.get("kind") in ("video", "video_audio") and blk.get("latent") is not None:
                         rlat = blk["latent"]
                         if getattr(rlat, "ndim", 0) == 5 and int(rlat.shape[2]) == int(video.shape[2]):
@@ -1074,6 +1229,9 @@ class MiniMaxH3UpscaleSchedule(io.ComfyNode):
                         "distilled_1step_desmear",
                         "distilled_2step_polish",
                         "distilled_1step_polish",
+                        "taomate_2step",
+                        "openregen_ic_2step",
+                        "openregen_ic_up3",
                         "beta",
                         "simple",
                         "normal",
@@ -1161,6 +1319,18 @@ class MiniMaxH3UpscaleSchedule(io.ComfyNode):
         if scheduler == "distilled_2step_polish":
             tail = torch.tensor([0.65, 0.32, 0.0], dtype=torch.float32)
             logging.info("[MiniMaxH3UpscaleSchedule] distilled_2step_polish -> 2 steps, tail=[0.65, 0.32, 0.0]")
+            return io.NodeOutput(tail)
+        if scheduler == "taomate_2step":
+            tail = torch.tensor([0.50, 0.3243, 0.0], dtype=torch.float32)
+            logging.info("[MiniMaxH3UpscaleSchedule] taomate_2step -> 2 steps, tail=[0.5, 0.3243, 0.0]")
+            return io.NodeOutput(tail)
+        if scheduler == "openregen_ic_2step":
+            tail = torch.tensor([0.72, 0.36, 0.0], dtype=torch.float32)
+            logging.info("[MiniMaxH3UpscaleSchedule] openregen_ic_2step -> 2 steps, tail=[0.72, 0.36, 0.0]")
+            return io.NodeOutput(tail)
+        if scheduler == "openregen_ic_up3":
+            tail = torch.tensor([0.834942, 0.696852, 0.468753, 0.0], dtype=torch.float32)
+            logging.info("[MiniMaxH3UpscaleSchedule] openregen_ic_up3 -> 3 steps, tail=[0.834942, 0.696852, 0.468753, 0.0]")
             return io.NodeOutput(tail)
 
         ms = model.get_model_object("model_sampling")
@@ -1634,12 +1804,19 @@ class MiniMaxH3TemporalVAEDecode(io.ComfyNode):
             free_gb = model_management.get_free_memory(vae.device) / (1024 ** 3)
         px_area = (int(video.shape[3]) * 16) * (int(video.shape[4]) * 16)
         area_scale = max(0.5, px_area / float(1344 * 768))
+        # Keep Sol-H3-VAE safely below WDDM spill on 8 GB GPUs at 1080p/2K
+        # (~0.38 GB per 5-latent block * area_scale on top of ~1.9 GB VAE weights + display reserve).
+        usable_act_gb = max(1.2, free_gb - 2.4)
         if free_gb >= 5.2 * area_scale:
             core_blocks = 13  # up to 65 latent tokens (~220 dilated frames) in one seam-free pass
         elif free_gb >= 3.8 * area_scale:
             core_blocks = 9   # up to 45 latent tokens
         else:
-            core_blocks = 6   # 30 latent tokens (~102 frames) for tight VRAM / 1080p+
+            max_total_blocks = max(3, int(usable_act_gb / (0.38 * area_scale)))
+            if num_blocks <= max_total_blocks:
+                core_blocks = num_blocks
+            else:
+                core_blocks = max(1, min(6, max_total_blocks - 2))
         halo_blocks = 0 if num_blocks <= core_blocks else 1
 
         chunk_max_t = min(total_t, (core_blocks + 2 * halo_blocks) * block_t)

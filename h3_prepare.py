@@ -129,6 +129,8 @@ def basalt_model_keys() -> tuple[str, ...]:
         for key, alias in BASALT_LLM_ALIASES.items():
             if low == alias.lower():
                 return (key,)
+        if "muse" in low or "glimmer" in low:
+            return ("basalt_muse_glimmer_15_30b",)
         if "uncensored" in low or "delamain" in low or "benthecarman" in low:
             return ("basalt_qwen4_35b_uncensored",)
         if "official" in low or "jesdga" in low:

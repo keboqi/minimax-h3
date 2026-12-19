@@ -1750,8 +1750,12 @@ def selftest() -> None:
         "h3_image_dit", "h3_image_vae", "h3_image_upsampler",
         *RELAYVSR_MODEL_KEYS,
         *RECAVSR_MODEL_KEYS,
+        *RECAVSR_BF16_MODEL_KEYS,
         *KANDINSKY_VSR_MODEL_KEYS,
-        *KANDINSKY_IMAGESR_MODEL_KEYS,
+        *KANDINSKY_IMAGESR_ALL_MODEL_KEYS,
+        *IDEOGRAM46_MODEL_KEYS,
+        *BASALT_LLM_MODEL_KEYS,
+        "ltx25_cq_video_enhancer_rank128",
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
         *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS, *BREEZE_TTS2_COMFY_MODEL_KEYS,
@@ -1773,6 +1777,8 @@ def selftest() -> None:
         "singularity_ref2va",
         "singularity_v2_fl2va",
         "singularity_v2_ref2va",
+        "singularity_v3_fl2va",
+        "singularity_v3_ref2va",
         "eros_max_v1_fl2va",
         "eros_max_v1_ref2va",
         "text_encoder",
@@ -1890,6 +1896,11 @@ def selftest() -> None:
     assert (
         MODEL_SPECS["singularity_v2_fl2va"].local_name
         == MODEL_SPECS["singularity_v2_ref2va"].local_name
+    )
+    assert set(PRELOAD_MODEL_KEYS).isdisjoint(PROFILE_MODEL_KEYS["singularity_v3"])
+    assert (
+        MODEL_SPECS["singularity_v3_fl2va"].local_name
+        == MODEL_SPECS["singularity_v3_ref2va"].local_name
     )
     assert set(PRELOAD_MODEL_KEYS).isdisjoint(PROFILE_MODEL_KEYS["10eros"])
     assert set(PRELOAD_MODEL_KEYS).isdisjoint(MING_IMAGE_LAYER_MODEL_KEYS)
@@ -2042,6 +2053,7 @@ def selftest() -> None:
         "original",
         "singularity",
         "singularity_v2",
+        "singularity_v3",
         "10eros",
     ]
     assert cfg["turbo_supported_modes"] == ["fl2va", "ref2va"]

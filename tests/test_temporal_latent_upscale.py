@@ -399,6 +399,18 @@ class TemporalLatentUpscaleTests(unittest.TestCase):
             self.assertEqual(int(decoded[18, 0, 0, 0].item()), 21)
             self.assertEqual(int(decoded[38, 0, 0, 0].item()), 89)
 
+            # 5. Upstream hard-cut filter, taomate_2step schedule, and TaoMate detector
+            hard_cut = torch.full((1, 16, 16), 1.2, dtype=torch.float32)
+            _sust, _burst, is_cut = mod._step_motion_scores(hard_cut)
+            self.assertTrue(is_cut)
+            (tm_sigmas,) = mod.MiniMaxH3UpscaleSchedule.execute(
+                model=None, samples=None, scheduler="taomate_2step", skip_if_unmasked=False
+            )
+            self.assertTrue(torch.allclose(tm_sigmas, torch.tensor([0.50, 0.3243, 0.0])))
+            ckpt_text = (ROOT / "custom_nodes" / "H3TemporalUpscaler" / "temporal_checkpoint.py").read_text(encoding="utf-8")
+            self.assertIn("class TaoMateSpatialLatentUpscaler", ckpt_text)
+            self.assertIn('is_taomate = "spatial_residual.depthwise.weight" in sd', ckpt_text)
+
 
 if __name__ == "__main__":
     unittest.main()

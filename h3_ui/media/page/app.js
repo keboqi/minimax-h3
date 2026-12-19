@@ -823,6 +823,7 @@
     $("resolution-box").hidden = !fields.resolution;
     $("seedvr2-box").hidden = !fields.seedvr2;
     $("ltx-box").hidden = !fields.ltx_model;
+    $("kandinsky-box").hidden = !fields.kandinsky_model;
     $("creativity-box").hidden = !fields.creativity;
     $("temperature-box").hidden = !fields.temperature;
     $("prompt-box").hidden = !fields.prompt;
@@ -849,6 +850,7 @@
         ...source, method,
         seed: Number($("seed").value || -1),
         seedvr2_model: $("seedvr2").value, ltx_model: $("ltx").value,
+        kandinsky_model: $("kandinsky")?.value,
         creativity: Number($("creativity").value ?? 4),
         temperature: Number($("temperature").value || 0),
         prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
@@ -1926,6 +1928,10 @@
       fillSelect($("resolution"), enhance.resolutions, enhance.resolution);
       fillSelect($("seedvr2"), enhance.seedvr2, enhance.seedvr2_default);
       $("seedvr2-help").textContent = enhance.seedvr2_help;
+      if (enhance.kandinsky) {
+        fillSelect($("kandinsky"), enhance.kandinsky, enhance.kandinsky_default);
+        $("kandinsky-help").textContent = enhance.kandinsky_help || "";
+      }
       fillSelect($("ltx"), enhance.ltx, enhance.ltx_default);
       $("add-tab-link").hidden = !app.boot.downloads;
       showAddTab("file");

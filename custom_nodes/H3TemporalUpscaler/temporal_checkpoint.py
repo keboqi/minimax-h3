@@ -288,6 +288,127 @@ class MiniMaxH3TemporalLatentUpscaler(MiniMaxH3LatentUpscaler):
         return torch.addcmul(mean, out, std)
 
 
+class _TaoMateSpatialResidual(nn.Module):
+    """Depthwise-separable 2D spatial residual block used by TaoMate-RefVSR-upsampler."""
+
+    def __init__(self, width, operations):
+        super().__init__()
+        self.depthwise = operations.Conv3d(
+            width, width, (1, 3, 3), padding=(0, 1, 1), groups=width
+        )
+        self.pointwise = operations.Conv3d(width, width, 1)
+
+    def forward(self, x):
+        hw = max(1, int(x.shape[3]) * int(x.shape[4]))
+        chunk_t = max(2, min(16, 65536 // hw))
+        for part in x.split(chunk_t, dim=2):
+            part.add_(self.pointwise(F.silu(self.depthwise(part.contiguous()))))
+        return x
+
+
+def _taomate_conv3d(layer, x):
+    """Run 3D convolution with area-aware temporal halo tiling to bound VRAM up to 4x spatial."""
+    frames = x.shape[2]
+    hw = max(1, int(x.shape[3]) * int(x.shape[4]))
+    tile_t = max(4, min(24, 98304 // hw))
+    if frames <= max(tile_t, 24) and frames * hw <= 196608:
+        return layer(x)
+    out = None
+    for start in range(0, frames, tile_t):
+        stop = min(start + tile_t, frames)
+        first = max(0, start - 1)
+        tile = layer(x[:, :, first:stop + 1].contiguous())
+        if out is None:
+            out = tile.new_empty(x.shape[0], layer.out_channels, *x.shape[2:])
+        out[:, :, start:stop].copy_(tile[:, :, start - first:stop - first])
+        del tile
+    return out
+
+
+class TaoMateSpatialLatentUpscaler(MiniMaxH3LatentUpscaler):
+    """Native loader/runner for TaoMate-RefVSR-upsampler.safetensors (512-ch + spatial_residual).
+
+    Supports both ComfyUI's native MiniMaxH3LatentUpscaleWithModel (.forward) and
+    MiniMaxH3TemporalUpscaler (.forward_temporal).
+    """
+
+    def __init__(self, in_channels=24, channels=512, in_blocks=12, out_blocks=12,
+                 temporal_kernel=5, dtype=torch.float32, operations=comfy.ops.disable_weight_init):
+        super().__init__(
+            in_channels=in_channels,
+            channels=channels,
+            in_blocks=in_blocks,
+            out_blocks=out_blocks,
+            temporal_kernel=temporal_kernel,
+            dtype=dtype,
+            operations=operations,
+        )
+        self.spatial_residual = _TaoMateSpatialResidual(channels, operations)
+        self.has_temporal = False
+        self.has_phase = False
+        self.has_deghost = False
+        self.native_4x = False
+        self.max_t_embed = 1.0
+
+    def memory_required(self, shape, size):
+        pixels = max(math.prod(shape[2:]), math.prod(size))
+        return shape[0] * self.conv_in.out_channels * pixels * 16 + 512 * 1024 * 1024
+
+    def _run_taomate_blocks(self, blocks, x, emb):
+        for block in blocks:
+            if hasattr(block, "dwconv"):
+                h = F.silu(block.norm(x.float()), inplace=True)
+                x.add_(block.pwconv(block.dwconv(h)))
+            else:
+                h = F.silu(block.in_layers[0](x.float()), inplace=True)
+                h = _taomate_conv3d(block.in_layers[2], h)
+                scale, shift = block.emb_layers(emb)[:, :, None, None, None].chunk(2, 1)
+                h = block.out_norm(h.float()).mul_(1 + scale).add_(shift)
+                x.add_(_taomate_conv3d(block.out_layers[2], F.silu(h, inplace=True)))
+            del h
+        return x
+
+    @torch.inference_mode()
+    def forward(self, x, size):
+        if x.ndim != 5 or x.shape[1] != 24:
+            raise ValueError("TaoMate-RefVSR upsampler expects a MiniMax H3 video latent [B,24,T,H,W].")
+        if tuple(x.shape[2:]) == tuple(size):
+            return x
+        scale = math.sqrt(math.prod(size[-2:]) / math.prod(x.shape[-2:]))
+        x_f = x.float()
+        mean = x_f.new_tensor(LATENTS_MEAN).view(1, -1, 1, 1, 1)
+        std = x_f.new_tensor(LATENTS_STD).view(1, -1, 1, 1, 1)
+        x_f = (x_f - mean) / std
+        use_bf16 = x_f.is_cuda and torch.cuda.is_bf16_supported()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            emb = self.embed(x_f.new_tensor([[scale - 1.0]])).expand(x_f.shape[0], -1)
+            h = self._run_taomate_blocks(self.in_blocks, _taomate_conv3d(self.conv_in, x_f), emb)
+            h = F.interpolate(h, size=size, mode="trilinear", align_corners=False)
+            h = self._run_taomate_blocks(self.out_blocks, self.spatial_residual(h), emb)
+            out = _taomate_conv3d(self.conv_out, F.silu(self.norm_out(h.float()), inplace=True))
+        return out.float() * std + mean
+
+    @torch.inference_mode()
+    def forward_temporal(
+        self,
+        x,
+        *,
+        target_hw=None,
+        spatial_scale=1.0,
+        ratio=1.0,
+        needs_temporal=False,
+        source_times=None,
+        target_times=None,
+        uniform_first=False,
+        uniform_times=None,
+        target_source_times=None,
+        t_embed_max=None,
+    ):
+        out_h, out_w = target_hw if target_hw is not None else (int(x.shape[3]), int(x.shape[4]))
+        out_t = len(target_times) if (needs_temporal and target_times is not None) else int(x.shape[2])
+        return self.forward(x, (out_t, out_h, out_w))
+
+
 def load_resizer(checkpoint_path, device=None):
     path_str = str(Path(checkpoint_path).resolve())
     mtime = os.path.getmtime(path_str)
@@ -300,6 +421,7 @@ def load_resizer(checkpoint_path, device=None):
     sd = _strip_prefix(comfy.utils.load_torch_file(path_str, safe_load=True))
     fast_disk = comfy.storage.state_dict_fast_disk(sd)
     dtype = sd["conv_in.weight"].dtype
+    is_taomate = "spatial_residual.depthwise.weight" in sd
     has_temporal = "t_embed.0.weight" in sd
     has_phase = "in_phase_mlp.0.weight" in sd and "out_phase_mlp.0.weight" in sd
     has_deghost = "deghost_bridge.out_proj.weight" in sd
@@ -310,20 +432,31 @@ def load_resizer(checkpoint_path, device=None):
             meta = sf.metadata() or {}
     native_4x = str(meta.get("native_4x", "")).strip().lower() in ("1", "true", "yes")
     max_t_embed = float(meta.get("max_t_embed", "3.0" if native_4x else "2.0"))
-    model = MiniMaxH3TemporalLatentUpscaler(
-        in_channels=sd["conv_in.weight"].shape[1],
-        channels=sd["conv_in.weight"].shape[0],
-        in_blocks=len({k.split(".")[1] for k in sd if k.startswith("in_blocks.") and ".in_layers." in k}),
-        out_blocks=len({k.split(".")[1] for k in sd if k.startswith("out_blocks.") and ".in_layers." in k}),
-        temporal_kernel=sd["in_blocks.1.dwconv.weight"].shape[2],
-        has_temporal=has_temporal,
-        has_phase=has_phase,
-        has_deghost=has_deghost,
-        native_4x=native_4x,
-        max_t_embed=max_t_embed,
-        dtype=dtype,
-        operations=comfy.ops.disable_weight_init,
-    )
+    if is_taomate:
+        model = TaoMateSpatialLatentUpscaler(
+            in_channels=sd["conv_in.weight"].shape[1],
+            channels=sd["conv_in.weight"].shape[0],
+            in_blocks=len({k.split(".")[1] for k in sd if k.startswith("in_blocks.") and ".in_layers." in k}),
+            out_blocks=len({k.split(".")[1] for k in sd if k.startswith("out_blocks.") and ".in_layers." in k}),
+            temporal_kernel=sd["in_blocks.1.dwconv.weight"].shape[2],
+            dtype=dtype,
+            operations=comfy.ops.disable_weight_init,
+        )
+    else:
+        model = MiniMaxH3TemporalLatentUpscaler(
+            in_channels=sd["conv_in.weight"].shape[1],
+            channels=sd["conv_in.weight"].shape[0],
+            in_blocks=len({k.split(".")[1] for k in sd if k.startswith("in_blocks.") and ".in_layers." in k}),
+            out_blocks=len({k.split(".")[1] for k in sd if k.startswith("out_blocks.") and ".in_layers." in k}),
+            temporal_kernel=sd["in_blocks.1.dwconv.weight"].shape[2],
+            has_temporal=has_temporal,
+            has_phase=has_phase,
+            has_deghost=has_deghost,
+            native_4x=native_4x,
+            max_t_embed=max_t_embed,
+            dtype=dtype,
+            operations=comfy.ops.disable_weight_init,
+        )
     model.requires_grad_(False).eval()
     comfy.model_management.archive_model_dtypes(model)
     load_device = device if device is not None else comfy.model_management.get_torch_device()

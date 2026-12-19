@@ -44,13 +44,12 @@ PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
-H3_AUDIO_T8_REF = "523e1af41530d83bc5e38825d43b8d48430669d3"  # v1.110.0: Director reference scopes, footage ingest & AV fixes
+H3_AUDIO_T8_REF = "e119f3f8ced7dc80835c47b844c1eee402cfc231"  # v1.111.1
 
-# ComfyUI main after v0.49.0: native Kandinsky ImageSR 2.0 support (#18511),
-# ACE Music V1 Flash comfy-kitchen fix (#18428), SAM 3 / 3.1 detection & object-pointer
-# fixes (#18394, #18453), seamless tiling (#18431), quantized weight dequant/GEMM
-# optimizations (#18415, #17861), and comfyui-frontend-package 1.62.3 (#18485).
-COMFY_REF = "54b3ffae67eac45e521394004a2cdec39181b26f"
+# ComfyUI main (2026-12-19, commit 3345662d): retains native Kandinsky ImageSR 2.0 support (#18511),
+# comfy-kitchen 0.2.44, and comfyui-frontend-package 1.62.3; requires rebased Realita patch v3
+# and our Kandinsky ImageSR 2.0 Flash 2B patch.
+COMFY_REF = "3345662d7ab15b79fad722a618152b8d3d4dc7a7"
 # Keep these versions aligned with the pinned ComfyUI requirements.
 COMFY_KITCHEN_VERSION = "0.2.44"
 COMFY_FRONTEND_VERSION = "1.62.3"
@@ -141,7 +140,7 @@ DRAMA3_SGLANG_PYTHON = "3.12"
 # CUDA-graph reference encodes (#3647), tensor parallelism (#3717), Fish Audio S2-Pro
 # TTS, and Fish Audio Realtime1-Mini Thinker + ATD (#5261, #5264, #5265, #5268).
 DRAMA3_SGLANG_OMNI_REPO = "https://github.com/sgl-project/sglang-omni.git"
-DRAMA3_SGLANG_OMNI_REF = "9563428e5a9c427ead98cf0372fe7184d3908bf9"
+DRAMA3_SGLANG_OMNI_REF = "178efb5ce091213cf11bd41a21aa1daebbe8876d"  # v0.3.0
 DRAMA3_HF_REPO = "fishaudio/drama-3"
 # October 29 FP8 repack; revision-specific directories invalidate older caches.
 DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
@@ -1104,7 +1103,7 @@ AMPHIONLIVE_PYTHON = "3.12"
 AMPHIONLIVE_REPO = "https://github.com/AmphionTeam/AmphionLive.git"
 # v1.0.0+ main: chunked duplex window attention, interruptible queued replies (#163),
 # 9B delegate schema & steer routing (#165), tool-call speech continuity (#166).
-AMPHIONLIVE_REF = "8dfe8651954768a0d3f9b5d7463e95be090956a9"
+AMPHIONLIVE_REF = "76706046757eef33ee32bc1a927832de6f31423c"  # v1.0.2
 AMPHIONLIVE_DOTS_REPO = "https://github.com/rednote-hilab/dots.tts.git"
 AMPHIONLIVE_DOTS_REF = "b65ca71"
 AMPHIONLIVE_NEMO_SPEC = "nemo_toolkit @ git+https://github.com/NVIDIA-NeMo/Speech.git@097dfe9e2f"
@@ -1219,7 +1218,7 @@ def amphionlive_install_commands(
     ]
 
 # Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
-BASALT_VERSION = "v0.7.3"
+BASALT_VERSION = "v0.10.0"
 BASALT_REPO = "jesdga95/basalt"
 BASALT_READY_MARKER = "h3-basalt-ready.txt"
 BASALT_PYTHON = "3.12"
@@ -1359,7 +1358,7 @@ def selftest() -> None:
     assert LTX_HDR_REQUIREMENTS == ("colour-science==0.4.6", "openimageio==3.0.12.0")
     assert KERNELS_VERSION == "0.16.0"
     assert TRANSFORMERS_REQUIREMENT == "transformers>=4.57.1,<5.18"
-    assert COMFY_REF == "54b3ffae67eac45e521394004a2cdec39181b26f"
+    assert COMFY_REF == "3345662d7ab15b79fad722a618152b8d3d4dc7a7"
     assert DRAMA3_REF == "cb44d7cbbe80f51611153579df58da69ee9dc01f"
     assert COMFY_KITCHEN_VERSION == "0.2.44"
     assert COMFY_FRONTEND_VERSION == "1.62.3"

@@ -11,7 +11,8 @@ from pathlib import Path
 LARRY_TIMESTEP_PATCH_VERSION = 2
 QWEN_SPECTRUM_PATCH_VERSION = 1
 TRT_VAE_PATCH_VERSION = 6
-REALITA_STREAMING_PATCH_VERSION = 2
+REALITA_STREAMING_PATCH_VERSION = 3
+KANDINSKY_IMAGESR_FLASH_PATCH_VERSION = 1
 TRT_VAE_NODE_REPO = "https://github.com/lihaoyun6/ComfyUI-H3VAE_TRT.git"
 TRT_VAE_NODE_REF = "4360e00867eca86ab61b3899216c0ec281367b46"
 
@@ -787,7 +788,7 @@ diff --git a/comfy/ldm/minimax/model.py b/comfy/ldm/minimax/model.py
 index fbfff2b370c..ce46e4cac1b 100644
 --- a/comfy/ldm/minimax/model.py
 +++ b/comfy/ldm/minimax/model.py
-@@ -16,18 +16,24 @@
+@@ -16,19 +16,25 @@
  velocity back, so _forward only ever sees the stream's own latent.
  """
  
@@ -799,6 +800,7 @@ index fbfff2b370c..ce46e4cac1b 100644
  
  import torch
  import torch.nn as nn
+ from comfy_kitchen.backends import eager
  
  import comfy.ldm.common_dit
  import comfy.ldm.modules.torus
@@ -1560,6 +1562,428 @@ def patch_comfy_realita_streaming(comfy_dir: Path) -> bool:
     print(
         f"[h3-node-patch v{REALITA_STREAMING_PATCH_VERSION}] applied SenseNova-Realita "
         f"streaming support (ComfyUI PR #18366) to {len(staged)} file(s) in {root}"
+    )
+    return True
+
+
+_KANDINSKY_FLASH_DETECTION_OLD = """\
+    kandinsky_imagesr_keys = ('visual_embeddings.in_layer.bias', 'visual_transformer_blocks.0.feed_forward.in_layer.weight', 'visual_transformer_blocks.0.visual_modulation_table')
+    if all('{}{}'.format(key_prefix, k) in state_dict_keys for k in kandinsky_imagesr_keys): # text-free Kandinsky 5 with baked modulation
+        dit_config = {}
+        dit_config["image_model"] = "kandinsky5"
+        dit_config["use_text"] = False
+        dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
+        dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        return dit_config
+"""
+
+_KANDINSKY_FLASH_DETECTION_NEW = """\
+    kandinsky_imagesr_keys = ('visual_embeddings.in_layer.bias', 'visual_transformer_blocks.0.feed_forward.in_layer.weight', 'visual_transformer_blocks.0.visual_modulation_table')
+    if all('{}{}'.format(key_prefix, k) in state_dict_keys for k in kandinsky_imagesr_keys): # text-free Kandinsky 5 with baked modulation
+        dit_config = {}
+        dit_config["image_model"] = "kandinsky5"
+        dit_config["use_text"] = False
+        dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
+        num_visual_blocks = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        dit_config["num_visual_blocks"] = num_visual_blocks
+        if '{}visual_transformer_blocks.0.self_attention.qkv.bias'.format(key_prefix) in state_dict_keys:
+            dit_config["flash_layout"] = tuple(
+                (
+                    state_dict['{}visual_transformer_blocks.{}.self_attention.qkv.bias'.format(key_prefix, i)].shape[0] // (3 * 128),
+                    state_dict['{}visual_transformer_blocks.{}.feed_forward.in_layer.weight'.format(key_prefix, i)].shape[0],
+                )
+                for i in range(num_visual_blocks)
+            )
+        return dit_config
+"""
+
+_KANDINSKY_FLASH_MODEL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        """\
+def attention(q, k, v, heads, transformer_options={}, preferred_attention=None):
+    if isinstance(q, AttentionTensorContainer):
+        q, k, v = q.take(), k.take(), v.take()
+    q = AttentionTensorContainer(q.transpose(1, 2))
+    k = AttentionTensorContainer(k.transpose(1, 2))
+    v = AttentionTensorContainer(v.transpose(1, 2))
+    return optimized_attention(
+        q, k, v,
+        heads=heads,
+        preferred_attention=preferred_attention,
+        skip_reshape=True,
+        transformer_options=transformer_options
+    )
+""",
+        """\
+def attention(q, k, v, heads, transformer_options={}, preferred_attention=None):
+    if isinstance(q, AttentionTensorContainer):
+        q, k, v = q.take(), k.take(), v.take()
+    q = AttentionTensorContainer(q.transpose(1, 2))
+    k = AttentionTensorContainer(k.transpose(1, 2))
+    v = AttentionTensorContainer(v.transpose(1, 2))
+    return optimized_attention(
+        q, k, v,
+        heads=heads,
+        preferred_attention=preferred_attention,
+        skip_reshape=True,
+        transformer_options=transformer_options
+    )
+
+
+def _flash_neighborhood_sdpa(q, k, v, window):
+    bs, h, w, heads, d = q.shape
+    out = torch.empty_like(q)
+
+    def _span(i, n):
+        end = min(i + 16, n)
+        a = (torch.arange(i, end, device=q.device) - window // 2).clamp(0, n - window)
+        left = max(0, min(i - window // 2, n - window))
+        right = max(window, min(end + window // 2, n))
+        delta = torch.arange(left, right, device=q.device)[None, :] - a[:, None]
+        return slice(i, end), slice(left, right), (delta >= 0) & (delta < window)
+
+    def _flat(t):
+        return t.flatten(1, 2).transpose(1, 2)
+
+    for i in range(0, h, 16):
+        rows, kr, mr = _span(i, h)
+        for j in range(0, w, 16):
+            cols, kc, mc = _span(j, w)
+            mask = (mr[:, None, :, None] & mc[None, :, None, :]).reshape(mr.size(0) * mc.size(0), -1)
+            y = torch.nn.functional.scaled_dot_product_attention(
+                _flat(q[:, rows, cols]), _flat(k[:, kr, kc]), _flat(v[:, kr, kc]), attn_mask=mask
+            )
+            out[:, rows, cols] = y.transpose(1, 2).reshape(bs, mr.size(0), mc.size(0), heads, d)
+    return out
+
+
+def _flash_neighborhood_attention(q, k, v, spatial_hw):
+    h, w = spatial_hw
+    q2, k2, v2 = (t.unflatten(1, (h, w)) for t in (q, k, v))
+    window = min(31, h, w)
+    window -= 1 - (window % 2)
+    if q2.is_cuda and window == 31:
+        try:
+            from natten.functional import na2d
+            options = {}
+            if torch.cuda.get_device_capability(q2.device) == (8, 9):
+                options = {"backend": "cutlass-fna", "q_tile_shape": (16, 2), "kv_tile_shape": (16, 8)}
+            return na2d(q2, k2, v2.contiguous(), kernel_size=(window, window), dilation=1, **options).flatten(1, 2)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception:
+            pass
+    return _flash_neighborhood_sdpa(q2, k2, v2, window).flatten(1, 2)
+""",
+    ),
+    (
+        """\
+class SelfAttention(nn.Module):
+    def __init__(self, num_channels, head_dim, operation_settings=None):
+        super().__init__()
+        self.comfy_attention = ComfyAttention()
+        assert num_channels % head_dim == 0
+        self.num_heads = num_channels // head_dim
+        self.head_dim = head_dim
+
+        operations = operation_settings.get("operations")
+        self.to_query = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.to_key = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.to_value = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.query_norm = operations.RMSNorm(head_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.key_norm = operations.RMSNorm(head_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+
+        self.out_layer = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+
+    def _compute_qk(self, x, freqs, proj_fn, norm):
+        result = proj_fn(x).view(*x.shape[:-1], self.num_heads, -1)
+        if comfy.model_management.in_training:
+            return apply_rope1(norm(result), freqs)
+        scale, _, offload_stream = comfy.ops.cast_bias_weight(norm, result, offloadable=True)
+        # the norms keep eps=None, for which F.rms_norm uses the float32 eps in half precision too
+        result = comfy.quant_ops.ck.rms_rope1(result, freqs, scale, torch.finfo(torch.float32).eps)
+        comfy.ops.uncast_bias_weight(norm, scale, None, offload_stream)
+        return result
+
+    def forward(self, x, freqs, transformer_options={}):
+        q = self._compute_qk(x, freqs, self.to_query, self.query_norm)
+        k = self._compute_qk(x, freqs, self.to_key, self.key_norm)
+        v = self.to_value(x).view(*x.shape[:-1], self.num_heads, -1)
+        q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
+        out = attention(q, k, v, self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
+        return self.out_layer(out)
+""",
+        """\
+class SelfAttention(nn.Module):
+    def __init__(self, num_channels, head_dim, num_heads=None, fused_qkv=False, operation_settings=None):
+        super().__init__()
+        self.comfy_attention = ComfyAttention()
+        self.fused_qkv = bool(fused_qkv)
+        if self.fused_qkv:
+            self.num_heads = int(num_heads)
+            inner_dim = self.num_heads * head_dim
+        else:
+            assert num_channels % head_dim == 0
+            self.num_heads = num_channels // head_dim
+            inner_dim = num_channels
+        self.head_dim = head_dim
+
+        operations = operation_settings.get("operations")
+        if self.fused_qkv:
+            self.qkv = operations.Linear(num_channels, 3 * inner_dim, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        else:
+            self.to_query = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+            self.to_key = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+            self.to_value = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.query_norm = operations.RMSNorm(head_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.key_norm = operations.RMSNorm(head_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+
+        self.out_layer = operations.Linear(inner_dim, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+
+    def _apply_qk_norm_rope(self, result, freqs, norm):
+        if comfy.model_management.in_training:
+            return apply_rope1(norm(result), freqs)
+        scale, _, offload_stream = comfy.ops.cast_bias_weight(norm, result, offloadable=True)
+        # the norms keep eps=None, for which F.rms_norm uses the float32 eps in half precision too
+        result = comfy.quant_ops.ck.rms_rope1(result, freqs, scale, torch.finfo(torch.float32).eps)
+        comfy.ops.uncast_bias_weight(norm, scale, None, offload_stream)
+        return result
+
+    def _compute_qk(self, x, freqs, proj_fn, norm):
+        return self._apply_qk_norm_rope(proj_fn(x).view(*x.shape[:-1], self.num_heads, -1), freqs, norm)
+
+    def forward(self, x, freqs, transformer_options={}, spatial_hw=None):
+        if self.fused_qkv:
+            q_raw, k_raw, v_raw = self.qkv(x).chunk(3, dim=-1)
+            q = self._apply_qk_norm_rope(q_raw.view(*x.shape[:-1], self.num_heads, -1), freqs, self.query_norm)
+            k = self._apply_qk_norm_rope(k_raw.view(*x.shape[:-1], self.num_heads, -1), freqs, self.key_norm)
+            v = v_raw.view(*x.shape[:-1], self.num_heads, -1)
+            out = _flash_neighborhood_attention(q, k, v, spatial_hw).flatten(2)
+            return self.out_layer(out)
+        q = self._compute_qk(x, freqs, self.to_query, self.query_norm)
+        k = self._compute_qk(x, freqs, self.to_key, self.key_norm)
+        v = self.to_value(x).view(*x.shape[:-1], self.num_heads, -1)
+        q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
+        out = attention(q, k, v, self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
+        return self.out_layer(out)
+""",
+    ),
+    (
+        """\
+class TransformerDecoderBlock(nn.Module):
+    def __init__(self, model_dim, time_dim, ff_dim, head_dim, num_baked=0, operation_settings=None):
+        super().__init__()
+        self.baked = num_baked > 0
+        if self.baked:
+            # zero-text checkpoints ship the modulation and the constant cross attention output per baked timestep
+            self.visual_modulation_table = nn.Parameter(torch.empty(num_baked, 6 * model_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")))
+            self.xattn_bias_table = nn.Parameter(torch.empty(num_baked, model_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")))
+        else:
+            self.visual_modulation = Modulation(time_dim, model_dim, 9, operation_settings=operation_settings)
+
+        operations = operation_settings.get("operations")
+        self.self_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.self_attention = SelfAttention(model_dim, head_dim, operation_settings=operation_settings)
+
+        if not self.baked:
+            self.cross_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+            self.cross_attention = CrossAttention(model_dim, head_dim, operation_settings=operation_settings)
+
+        self.feed_forward_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.feed_forward = FeedForward(model_dim, ff_dim, operation_settings=operation_settings)
+
+    def forward(self, visual_embed, text_embed, time_embed, freqs, transformer_options={}):
+        if self.baked:
+            # time_embed holds the interpolation weights over the baked timesteps
+            params = (time_embed @ comfy.ops.cast_to_input(self.visual_modulation_table, time_embed)).to(visual_embed.dtype).chunk(2, dim=-1)
+        else:
+            params = torch.chunk(self.visual_modulation(time_embed), 3, dim=-1)
+        # self attention
+        shift, scale, gate = get_shift_scale_gate(params[0])
+        visual_out = apply_scale_shift_norm(self.self_attention_norm, visual_embed, scale, shift)
+        visual_out = self.self_attention(visual_out, freqs, transformer_options=transformer_options)
+""",
+        """\
+class TransformerDecoderBlock(nn.Module):
+    def __init__(self, model_dim, time_dim, ff_dim, head_dim, num_baked=0, num_heads=None, fused_qkv=False, operation_settings=None):
+        super().__init__()
+        self.baked = num_baked > 0
+        if self.baked:
+            # zero-text checkpoints ship the modulation and the constant cross attention output per baked timestep
+            self.visual_modulation_table = nn.Parameter(torch.empty(num_baked, 6 * model_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")))
+            self.xattn_bias_table = nn.Parameter(torch.empty(num_baked, model_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")))
+        else:
+            self.visual_modulation = Modulation(time_dim, model_dim, 9, operation_settings=operation_settings)
+
+        operations = operation_settings.get("operations")
+        self.self_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.self_attention = SelfAttention(model_dim, head_dim, num_heads=num_heads, fused_qkv=fused_qkv, operation_settings=operation_settings)
+
+        if not self.baked:
+            self.cross_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+            self.cross_attention = CrossAttention(model_dim, head_dim, operation_settings=operation_settings)
+
+        self.feed_forward_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.feed_forward = FeedForward(model_dim, ff_dim, operation_settings=operation_settings)
+
+    def forward(self, visual_embed, text_embed, time_embed, freqs, transformer_options={}, spatial_hw=None):
+        if self.baked:
+            # time_embed holds the interpolation weights over the baked timesteps
+            params = (time_embed @ comfy.ops.cast_to_input(self.visual_modulation_table, time_embed)).to(visual_embed.dtype).chunk(2, dim=-1)
+        else:
+            params = torch.chunk(self.visual_modulation(time_embed), 3, dim=-1)
+        # self attention
+        shift, scale, gate = get_shift_scale_gate(params[0])
+        visual_out = apply_scale_shift_norm(self.self_attention_norm, visual_embed, scale, shift)
+        visual_out = self.self_attention(visual_out, freqs, transformer_options=transformer_options, spatial_hw=spatial_hw)
+""",
+    ),
+    (
+        """\
+        axes_dims=(16, 24, 24), rope_scale_factor=(1.0, 2.0, 2.0), baked_timesteps=None,
+        dtype=None, device=None, operations=None, **kwargs
+""",
+        """\
+        axes_dims=(16, 24, 24), rope_scale_factor=(1.0, 2.0, 2.0), baked_timesteps=None, flash_layout=None,
+        dtype=None, device=None, operations=None, **kwargs
+""",
+    ),
+    (
+        """\
+        self.visual_transformer_blocks = nn.ModuleList(
+            [TransformerDecoderBlock(model_dim, time_dim, ff_dim, head_dim, num_baked=num_baked, operation_settings=operation_settings) for _ in range(num_visual_blocks)]
+        )
+""",
+        """\
+        self.flash_layout = tuple(flash_layout) if flash_layout is not None else None
+        if self.flash_layout is not None:
+            self.visual_transformer_blocks = nn.ModuleList(
+                [TransformerDecoderBlock(model_dim, time_dim, blk_ff, head_dim, num_baked=num_baked, num_heads=blk_heads, fused_qkv=True, operation_settings=operation_settings) for blk_heads, blk_ff in self.flash_layout]
+            )
+            self.bridge = operations.Linear(model_dim, model_dim, bias=False, device=device, dtype=dtype)
+            self.bridge_bias = nn.Parameter(torch.empty(model_dim, device=device, dtype=dtype))
+        else:
+            self.visual_transformer_blocks = nn.ModuleList(
+                [TransformerDecoderBlock(model_dim, time_dim, ff_dim, head_dim, num_baked=num_baked, operation_settings=operation_settings) for _ in range(num_visual_blocks)]
+            )
+""",
+    ),
+    (
+        """\
+        blocks_replace = patches_replace.get("dit", {})
+        transformer_options["total_blocks"] = len(self.visual_transformer_blocks)
+        transformer_options["block_type"] = "double"
+        for i, block in enumerate(self.visual_transformer_blocks):
+            transformer_options["block_index"] = i
+            if ("double_block", i) in blocks_replace:
+                def block_wrap(args):
+                    return block(x=args["x"], context=args["context"], time_embed=args["time_embed"], freqs=args["freqs"], transformer_options=args.get("transformer_options"))
+                visual_embed = blocks_replace[("double_block", i)]({"x": visual_embed, "context": context, "time_embed": block_time, "freqs": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})["x"]
+            else:
+                visual_embed = block(visual_embed, context, block_time, freqs=freqs, transformer_options=transformer_options)
+""",
+        """\
+        spatial_hw = (visual_shape[2], visual_shape[3]) if self.flash_layout is not None else None
+        blocks_replace = patches_replace.get("dit", {})
+        transformer_options["total_blocks"] = len(self.visual_transformer_blocks)
+        transformer_options["block_type"] = "double"
+        for i, block in enumerate(self.visual_transformer_blocks):
+            if self.flash_layout is not None and i == 35:
+                visual_embed = visual_embed + self.bridge(visual_embed) + comfy.ops.cast_to_input(self.bridge_bias, visual_embed).to(visual_embed.dtype)
+            transformer_options["block_index"] = i
+            if ("double_block", i) in blocks_replace:
+                def block_wrap(args):
+                    return block(x=args["x"], context=args["context"], time_embed=args["time_embed"], freqs=args["freqs"], transformer_options=args.get("transformer_options"), spatial_hw=spatial_hw)
+                visual_embed = blocks_replace[("double_block", i)]({"x": visual_embed, "context": context, "time_embed": block_time, "freqs": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})["x"]
+            else:
+                visual_embed = block(visual_embed, context, block_time, freqs=freqs, transformer_options=transformer_options, spatial_hw=spatial_hw)
+""",
+    ),
+    (
+        """\
+        freqs = self.rope_encode_3d(t_len, h, w, device=x.device, dtype=x.dtype, transformer_options=transformer_options)
+""",
+        """\
+        if self.flash_layout is not None and (x.shape[3] < 62 or x.shape[4] < 62):
+            pad_h = max(0, 62 - x.shape[3])
+            pad_w = max(0, 62 - x.shape[4])
+            x = torch.nn.functional.pad(x.squeeze(2), (0, pad_w, 0, pad_h), mode="replicate").unsqueeze(2)
+        if self.flash_layout is not None:
+            freqs = self.rope_encode_3d(x.shape[2], x.shape[3], x.shape[4], device=x.device, dtype=x.dtype, transformer_options=transformer_options)
+        else:
+            freqs = self.rope_encode_3d(t_len, h, w, device=x.device, dtype=x.dtype, transformer_options=transformer_options)
+""",
+    ),
+)
+
+
+def _patch_comfy_kandinsky_imagesr_flash_sources(detection_src: str, model_src: str) -> tuple[str, str, bool]:
+    """Patch ComfyUI's Kandinsky5 detector & model for Flash 2B (fail-closed on drift)."""
+    det_patched = 'dit_config["flash_layout"]' in detection_src
+    mod_patched = "def _flash_neighborhood_attention(" in model_src and "flash_layout=None" in model_src
+    if det_patched and mod_patched:
+        return detection_src, model_src, False
+
+    new_det = detection_src
+    if not det_patched:
+        count = new_det.count(_KANDINSKY_FLASH_DETECTION_OLD)
+        if count != 1:
+            raise RuntimeError(
+                f"Kandinsky ImageSR Flash patch failed on comfy/model_detection.py "
+                f"(expected 1 match, found {count})"
+            )
+        new_det = new_det.replace(_KANDINSKY_FLASH_DETECTION_OLD, _KANDINSKY_FLASH_DETECTION_NEW, 1)
+
+    new_mod = model_src
+    if not mod_patched:
+        for idx, (old, new) in enumerate(_KANDINSKY_FLASH_MODEL_REPLACEMENTS):
+            count = new_mod.count(old)
+            if count != 1:
+                raise RuntimeError(
+                    f"Kandinsky ImageSR Flash patch failed on comfy/ldm/kandinsky5/model.py "
+                    f"hunk {idx} (expected 1 match, found {count})"
+                )
+            new_mod = new_mod.replace(old, new, 1)
+
+    return new_det, new_mod, (new_det != detection_src or new_mod != model_src)
+
+
+def patch_comfy_kandinsky_imagesr_flash(comfy_dir: Path) -> bool:
+    """Add native Kandinsky ImageSR 2.0 Flash 2B support to ComfyUI's Kandinsky5 loader.
+
+    Supports BF16, INT8 ConvRot, and W4A8 ConvRot Flash 2B checkpoints via ComfyUI's
+    native UNETLoader + KandinskyImageSRScheduler with zero extra venvs.
+    """
+    root = Path(comfy_dir)
+    det_path = root / "comfy" / "model_detection.py"
+    mod_path = root / "comfy" / "ldm" / "kandinsky5" / "model.py"
+    for path in (det_path, mod_path):
+        if not path.is_file():
+            raise RuntimeError(f"ComfyUI file required for Kandinsky ImageSR Flash patch is missing: {path}")
+    det_orig = det_path.read_text(encoding="utf-8")
+    mod_orig = mod_path.read_text(encoding="utf-8")
+    det_new, mod_new, changed = _patch_comfy_kandinsky_imagesr_flash_sources(det_orig, mod_orig)
+    if not changed:
+        return False
+    staged: list[tuple[Path, str]] = []
+    if det_new != det_orig:
+        compile(det_new, str(det_path), "exec")
+        staged.append((det_path, det_new))
+    if mod_new != mod_orig:
+        compile(mod_new, str(mod_path), "exec")
+        staged.append((mod_path, mod_new))
+    for target, patched in staged:
+        temporary = target.with_name(target.name + ".h3-patch")
+        try:
+            temporary.write_text(patched, encoding="utf-8")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    print(
+        f"[h3-node-patch v{KANDINSKY_IMAGESR_FLASH_PATCH_VERSION}] applied Kandinsky ImageSR 2.0 "
+        f"Flash 2B support to {len(staged)} file(s) in {root}"
     )
     return True
 

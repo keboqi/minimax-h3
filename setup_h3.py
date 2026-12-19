@@ -11,6 +11,7 @@ from importlib import metadata
 import importlib.util
 import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -71,6 +72,7 @@ from h3_models import prune_hf_cache, read_json, sync_models, write_json_atomic
 from h3_node_patches import (
     TRT_VAE_NODE_REF,
     TRT_VAE_NODE_REPO,
+    patch_comfy_kandinsky_imagesr_flash,
     patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
@@ -583,13 +585,21 @@ def install_pinned_numpy_stack() -> None:
     )
 
 
+def _onnxruntime_requirement() -> str:
+    """Use GPU ONNX Runtime on Linux/Windows x86_64 so controlnet_aux never installs CPU onnxruntime."""
+    is_x86_64 = platform.machine().lower() in {"x86_64", "amd64"}
+    if (sys.platform.startswith("linux") or sys.platform == "win32") and is_x86_64:
+        return "onnxruntime-gpu>=1.20,<2"
+    return "onnxruntime>=1.20,<2"
+
+
 def controlnet_aux_dependencies_importable() -> bool:
     """Check the dependency chains exercised by ControlNet Aux at startup."""
     probe = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import lazy_loader, matplotlib, pyparsing, skimage",
+            "import lazy_loader, matplotlib, onnxruntime, pyparsing, skimage",
         ],
         text=True,
         capture_output=True,
@@ -632,6 +642,7 @@ def install_controlnet_aux_requirements(requirements: Path) -> None:
         uv_pip(
             "-r",
             str(requirement_path),
+            _onnxruntime_requirement(),
             "--constraint",
             str(constraint_path),
         )
@@ -814,6 +825,7 @@ def install_environment(comfy: Path) -> None:
         clean_untracked=False,
     )
     patch_comfy_realita_streaming(comfy)
+    patch_comfy_kandinsky_imagesr_flash(comfy)
     install_comfy_requirements(comfy)
     app_constraint_path: Path | None = None
     try:
@@ -834,7 +846,7 @@ def install_environment(comfy: Path) -> None:
             "safetensors>=0.7",
             "einops>=0.8.2",
             "onnx>=1.19,<2",  # TensorRT compiler graph-based quantization detection
-            "onnxruntime>=1.20,<2",  # Optional Soundstage LaMa background generation.
+            _onnxruntime_requirement(),  # Optional Soundstage LaMa + controlnet_aux runtime.
             "decord==0.6.0",
             "imageio>=2.37.2",
             f"imageio-ffmpeg=={IMAGEIO_FFMPEG_VERSION}",

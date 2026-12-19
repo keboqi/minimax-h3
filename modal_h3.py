@@ -262,6 +262,7 @@ from h3_requirements import (  # noqa: E402
 from h3_node_patches import (  # noqa: E402
     TRT_VAE_NODE_REF,
     TRT_VAE_NODE_REPO,
+    patch_comfy_kandinsky_imagesr_flash,
     patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
@@ -346,6 +347,7 @@ def build(revision: str) -> None:
     comfy = Path(COMFY)
     checkout(COMFY_REPO, COMFY_REF, comfy)
     patch_comfy_realita_streaming(comfy)
+    patch_comfy_kandinsky_imagesr_flash(comfy)
 
     nodes = comfy / "custom_nodes"
     sources = {
@@ -587,10 +589,13 @@ def build(revision: str) -> None:
         )
         try:
             if requirements.parent.name == "comfyui_controlnet_aux":
+                # Upstream removed onnxruntime-gpu from requirements.txt and added an
+                # import-time CPU onnxruntime pip fallback; pre-install GPU runtime explicitly.
                 _run(
                     "uv", "pip", "install", "--system", "--upgrade",
                     "--constraint", install_constraints,
                     "-r", filtered_path,
+                    "onnxruntime-gpu>=1.20,<2",
                 )
             else:
                 _run(

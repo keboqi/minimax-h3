@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import inspect
+import json
 from pathlib import Path
 import queue
 import random
@@ -22,6 +23,7 @@ from h3_app.catalog import (
     H3_REGENERATE_MODELS,
     IMAGE_EXTENSIONS,
     INPUT_IMAGE_KANDINSKY_OPTIONS,
+    INPUT_IMAGE_KANDINSKY_SCALES,
     INPUT_IMAGE_UPSCALE_SLOTS,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     KANDINSKY_IMAGESR_OPTIONS,
@@ -78,6 +80,7 @@ from h3_app.workflows.upscale import (
     required_cq_image_enhance_nodes,
     required_seedvr2_image_upscale_nodes,
 )
+from h3_models import DEFAULT_KANDINSKY_IMAGESR_MODEL, KANDINSKY_IMAGESR_MODEL_CHOICES
 import h3_ui.media_controller as _mc
 
 from ..presentation import error_markdown
@@ -402,6 +405,7 @@ class MediaFinishingMixin:
         progress=gr.Progress(track_tqdm=False),
         *,
         creativity: int = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+        kandinsky_model: str = DEFAULT_KANDINSKY_IMAGESR_MODEL,
         temperature: float = UNLIMITED_SVG_DEFAULT_TEMPERATURE,
         layer_settings: str = "",
     ):
@@ -541,7 +545,9 @@ class MediaFinishingMixin:
                 from PIL import Image, ImageOps
 
                 family = option
-                model_name = "Kandinsky ImageSR 2.0"
+                if kandinsky_model not in KANDINSKY_IMAGESR_MODEL_CHOICES:
+                    raise H3Error(f"Unknown Kandinsky ImageSR model: {kandinsky_model}")
+                model_name = f"Kandinsky ImageSR 2.0 ({kandinsky_model})"
                 creativity_level = int(creativity)
                 if not 0 <= creativity_level <= 8:
                     raise H3Error("Kandinsky ImageSR creativity must be between 0 and 8.")
@@ -587,7 +593,7 @@ class MediaFinishingMixin:
             )
             available = set(self.services.object_info())
             if kandinsky_img:
-                required = required_kandinsky_imagesr_nodes()
+                required = required_kandinsky_imagesr_nodes(kandinsky_model)
             elif relay:
                 required = required_relayvsr_nodes(image=True)
             elif cq_image:
@@ -602,7 +608,7 @@ class MediaFinishingMixin:
                 )
             models = None
             if kandinsky_img:
-                downloaded = self.services.ensure_model_keys(kandinsky_imagesr_model_keys(option))
+                downloaded = self.services.ensure_model_keys(kandinsky_imagesr_model_keys(option, kandinsky_model))
             elif relay:
                 downloaded = self.services.ensure_model_keys(relayvsr_model_keys(option))
             elif cq_image:
@@ -630,6 +636,7 @@ class MediaFinishingMixin:
                     option=option,
                     source_images=[("gallery", staged)],
                     creativity=creativity_level,
+                    model_choice=kandinsky_model,
                     output_token=output_token,
                 )
             elif relay:
@@ -742,8 +749,21 @@ class MediaFinishingMixin:
             return
         if media_mode == "Image":
             creativity = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY
-            if option in KANDINSKY_IMAGESR_OPTIONS and str(ltx25_prompt or "").strip().isdigit():
-                creativity = int(str(ltx25_prompt).strip())
+            kandinsky_model = DEFAULT_KANDINSKY_IMAGESR_MODEL
+            if option in KANDINSKY_IMAGESR_OPTIONS:
+                raw_prompt = str(ltx25_prompt or "").strip()
+                if raw_prompt.isdigit():
+                    creativity = int(raw_prompt)
+                elif raw_prompt.startswith("{"):
+                    try:
+                        parsed = json.loads(raw_prompt)
+                    except (TypeError, ValueError):
+                        parsed = {}
+                    if isinstance(parsed, dict):
+                        if "creativity" in parsed:
+                            creativity = int(parsed["creativity"])
+                        if parsed.get("model"):
+                            kandinsky_model = str(parsed["model"])
             temperature = UNLIMITED_SVG_DEFAULT_TEMPERATURE
             if option == UNLIMITED_SVG and str(ltx25_prompt or "").strip():
                 temperature = validate_unlimited_svg_temperature(str(ltx25_prompt).strip())
@@ -757,6 +777,7 @@ class MediaFinishingMixin:
                 request,
                 progress,
                 creativity=creativity,
+                kandinsky_model=kandinsky_model,
                 temperature=temperature,
                 layer_settings=ltx25_prompt if option == LAYER_DECOMPOSITION else "",
             )
@@ -844,7 +865,7 @@ class MediaFinishingMixin:
                     check_kandinsky_imagesr_size(model_choice, width, height)
                 except Exception as exc:
                     raise gr.Error(f"Could not prepare {label}: {exc}") from exc
-                scale = KANDINSKY_IMAGESR_OPTIONS[model_choice]
+                scale = INPUT_IMAGE_KANDINSKY_SCALES[model_choice]
                 kandinsky_staged.append(
                     (
                         slot_key,
@@ -883,7 +904,7 @@ class MediaFinishingMixin:
             if kandinsky and kandinsky_staged:
                 progress(0, desc=f"Checking {model_choice}")
                 available = set(self.services.object_info())
-                missing = required_kandinsky_imagesr_nodes() - available
+                missing = required_kandinsky_imagesr_nodes(model_choice) - available
                 if missing:
                     raise H3Error(
                         f"{model_choice} requires current ComfyUI nodes: "

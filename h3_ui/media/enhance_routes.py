@@ -283,7 +283,13 @@ def install_media_work_routes(
                 raise H3Error("Creativity must be a whole number from 0 to 8.") from exc
             if not 0 <= creativity <= 8:
                 raise H3Error("Creativity must be between 0 and 8.")
-            prompt_value = str(creativity)
+            kandinsky_model = choice(
+                body.get("kandinsky_model"),
+                models.KANDINSKY_IMAGESR_MODEL_CHOICES,
+                "Kandinsky ImageSR model",
+                models.DEFAULT_KANDINSKY_IMAGESR_MODEL,
+            )
+            prompt_value = json.dumps({"creativity": creativity, "model": kandinsky_model})
         if method == UNLIMITED_SVG:
             temperature = validate_unlimited_svg_temperature(
                 body.get("temperature", catalog.UNLIMITED_SVG_DEFAULT_TEMPERATURE)

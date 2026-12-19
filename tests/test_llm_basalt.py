@@ -63,6 +63,11 @@ def test_basalt_model_catalog_and_requirements() -> None:
     assert DEFAULT_BASALT_LLM_MODEL == "basalt_qwen4_35b_official"
     assert "basalt_qwen4_35b_official" in BASALT_LLM_MODELS
     assert "basalt_qwen4_35b_uncensored" in BASALT_LLM_MODELS
+    assert "basalt_muse_glimmer_15_30b" in BASALT_LLM_MODELS
+    assert BASALT_LLM_ALIASES["basalt_muse_glimmer_15_30b"] == "muse-glimmer-1.5-30b"
+    assert MODEL_SPECS["basalt_muse_glimmer_15_30b"].folder == "basalt"
+    assert llm_config._normalize_basalt_model("muse-glimmer-1.5-30b") == "basalt_muse_glimmer_15_30b"
+    assert llm_config._normalize_basalt_model("Muse-Glimmer-1.5-30B NVFP4 · jesdga") == "basalt_muse_glimmer_15_30b"
     assert MODEL_SPECS["basalt_qwen4_35b_uncensored"].repo_id == BASALT_UNCENSORED_REPO
     assert MODEL_SPECS["basalt_qwen4_35b_uncensored"].folder == "basalt"
     assert MODEL_SPECS["basalt_qwen4_35b_official"].repo_id == BASALT_OFFICIAL_REPO
@@ -576,3 +581,8 @@ def test_runtime_and_gpu_defaults_are_late_bound(tmp_path, monkeypatch):
     remote = basalt_runtime.BasaltServerConfig(endpoint_url="https://example.invalid")
     basalt_runtime.ManagedBasaltServer(first, remote)._free_gpu_for_basalt()
     assert releases == ["studio", "explicit"]
+
+    # Muse-Glimmer-1.5-30B-NVFP4 defaults to 16 GiB VRAM headroom unless overridden.
+    monkeypatch.delenv("H3_BASALT_HEADROOM_MIB", raising=False)
+    assert basalt_runtime.basalt_headroom_mib("basalt_muse_glimmer_15_30b") == 16384.0
+    assert basalt_runtime.basalt_headroom_mib("basalt_qwen4_35b_official") == basalt_runtime.BASALT_HEADROOM_MIB

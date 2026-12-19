@@ -16,6 +16,8 @@ from h3_gpu import is_b300
 MODEL_REPO = "lilcheaty/MiniMax-H3-NVFP4"
 ORIGINAL_MODEL_REPO = "Comfy-Org/MiniMax-H3"
 SINGULARITY_MODEL_REPO = "WarmBloodAban/Minimax-h3_Singularity"
+SINGULARITY_V3_MODEL_REPO = "DataifyResearch/Minimax-h3_Singularity_V3"
+SINGULARITY_V3_REVISION = "84f681f33ae00fe194b508392da926555b502e95"
 EROS_MAX_REPO = "TenStrip/10Eros-Max"
 EROS_MAX_V1_REVISION = "875036a9e9c363483095c82ee5da18fee3cef08b"
 EROS_MAX_V1_REF2VA_REVISION = "252b9650c8477c61747ddf10f11c43eb82fc19a8"
@@ -66,6 +68,8 @@ BASALT_UNCENSORED_REPO = "Delamain21/Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4
 BASALT_UNCENSORED_FILE = "Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4.basalt"
 BASALT_OFFICIAL_REPO = "jesdga/Qwen4-35B-A3B-Basalt"
 BASALT_OFFICIAL_FILE = "Qwen4-35B-A3B-NVFP4.basalt"
+BASALT_MUSE_GLIMMER_REPO = "jesdga/Muse-Glimmer-1.5-Basalt"
+BASALT_MUSE_GLIMMER_REVISION = "cc9927ff66a17699b784c3840ca2537e61a841d3"
 
 HF_METADATA_WORKERS = 2
 HF_DOWNLOAD_WORKERS = 6
@@ -169,6 +173,47 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "Kandinsky ImageSR 2.0 · BF16 DiT",
         local_filename="kandinsky_imagesr_2.0_bf16.safetensors",
         revision="124c46dec91d01085e2f13cb791bb8ca04ff5722",
+    ),
+    "kandinsky_imagesr_int8": ModelSpec(
+        "kandinskylab/Kandinsky-ImageSR-2.0-INT8-ConvRot",
+        "diffusion_models",
+        "Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors",
+        "Kandinsky ImageSR 2.0 · 4B INT8 ConvRot DiT",
+        expected_sha256="0235bdb16fa3c6c1169975b247f70f52127ceecae76b58399955a2172ddaf084",
+        revision="5e70a96166b13154cad9f773d1fc3d66a27f3946",
+    ),
+    "kandinsky_imagesr_w4a8": ModelSpec(
+        "kandinskylab/Kandinsky-ImageSR-2.0-W4A8-ConvRot",
+        "diffusion_models",
+        "Kandinsky-ImageSR-2.0-W4A8-ConvRot.safetensors",
+        "Kandinsky ImageSR 2.0 · 4B W4A8 ConvRot DiT",
+        expected_sha256="230402d7e2fb34a3b1babc8bb2f6df7cf4a5e001f72f2a9f063cc4fae6d064fd",
+        revision="466774f4f160b1f1691599c878aa9bec888e33de",
+    ),
+    "kandinsky_imagesr_flash_bf16": ModelSpec(
+        "kandinskylab/Kandinsky-ImageSR-2.0-Flash",
+        "diffusion_models",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "Kandinsky ImageSR 2.0 Flash · 2B BF16 DiT",
+        local_filename="kandinsky_imagesr_2.0_flash_bf16.safetensors",
+        expected_sha256="c58b7ff67398e69290cf7a99c0eb0b2955d84a8af682067e45e2045579739b06",
+        revision="18fa6a871d88c80bc02c92cfe36e8d8eaf98bff6",
+    ),
+    "kandinsky_imagesr_flash_int8": ModelSpec(
+        "kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot",
+        "diffusion_models",
+        "Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors",
+        "Kandinsky ImageSR 2.0 Flash · 2B INT8 ConvRot DiT",
+        expected_sha256="8f40eb1821cf3391f54a688fa955c701d06cd577b27ac5b191636b6bd85f38d9",
+        revision="b20680de1a5f756a0fa0c4f25683c656460263e2",
+    ),
+    "kandinsky_imagesr_flash_w4a8": ModelSpec(
+        "kandinskylab/Kandinsky-ImageSR-2.0-Flash-W4A8-ConvRot",
+        "diffusion_models",
+        "Kandinsky-ImageSR-2.0-Flash-W4A8-ConvRot.safetensors",
+        "Kandinsky ImageSR 2.0 Flash · 2B W4A8 ConvRot DiT",
+        expected_sha256="9799324f007422b46fa077ab8e7144934c10c59ac8bba3c5826724c5d96dd1b4",
+        revision="1bea89bfd72162d39cb245c4d8bedba689372b71",
     ),
     "kandinsky_imagesr_vae": ModelSpec(
         "Comfy-Org/Lumina-Image-2",
@@ -594,6 +639,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         BASALT_OFFICIAL_FILE,
         "Local LLM · Qwen4-35B-A3B Official NVFP4 (Basalt, ~32.0 GB)",
     ),
+    "basalt_muse_glimmer_15_30b": ModelSpec(
+        BASALT_MUSE_GLIMMER_REPO,
+        "basalt",
+        "Muse-Glimmer-1.5-30B-NVFP4.basalt",
+        "Basalt Local LLM · Muse-Glimmer-1.5-30B NVFP4 (jesdga)",
+        expected_sha256="81e22de281e86879333edc91f5a0b1c9e0bbd98c58f9a6da013921260cab385e",
+        revision=BASALT_MUSE_GLIMMER_REVISION,
+    ),
     "lightvae_encoder": ModelSpec(
         "lightx2v/LightVAE", "vae/LightVAE", "lightvae-lite-h3-encoder.safetensors", "LightVAE Lite H3 encoder",
         expected_sha256="4b0e5af102da19324c64df40abbd95008d8acb0b9cf76e4704d74c8ac20cefac",
@@ -712,6 +765,22 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "Minimax-h3_Singularity_ref2va_v2_pruned_int8.safetensors",
         "Singularity V2 · pruned INT8",
         expected_sha256="d7637c2c35cd30facd9e93778c491f6d82f91c4a441aecbdb4c384a62a5f3d9f",
+    ),
+    "singularity_v3_fl2va": ModelSpec(
+        SINGULARITY_V3_MODEL_REPO,
+        "diffusion_models",
+        "Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors",
+        "Singularity V3 · INT8 ConvRot",
+        expected_sha256="3aa181e678330a715906865a68e6189fcc1202498092e9b98fe2e7eec095230c",
+        revision=SINGULARITY_V3_REVISION,
+    ),
+    "singularity_v3_ref2va": ModelSpec(
+        SINGULARITY_V3_MODEL_REPO,
+        "diffusion_models",
+        "Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors",
+        "Singularity V3 · INT8 ConvRot",
+        expected_sha256="3aa181e678330a715906865a68e6189fcc1202498092e9b98fe2e7eec095230c",
+        revision=SINGULARITY_V3_REVISION,
     ),
     "eros_max_v1_fl2va": ModelSpec(
         EROS_MAX_REPO,
@@ -1303,6 +1372,7 @@ PROFILE_MODEL_KEYS = {
     "original": ("original_fl2va", "original_ref2va"),
     "singularity": ("singularity_fl2va", "singularity_ref2va"),
     "singularity_v2": ("singularity_v2_fl2va", "singularity_v2_ref2va"),
+    "singularity_v3": ("singularity_v3_fl2va", "singularity_v3_ref2va"),
     "10eros": ("eros_max_v1_fl2va", "eros_max_v1_ref2va"),
 }
 PROFILE_LABELS = {
@@ -1311,6 +1381,7 @@ PROFILE_LABELS = {
     "original": "Original",
     "singularity": "Singularity",
     "singularity_v2": "Singularity V2",
+    "singularity_v3": "Singularity V3",
     "10eros": "10Eros v1.0",
 }
 BAKED_TURBO_PROFILES = frozenset({"10eros"})
@@ -1376,8 +1447,26 @@ KANDINSKY_VSR_MODEL_KEYS = (
     "kandinsky_vsr_latent_upscaler",
     "kandinsky_vsr_latent_upscaler_config",
 )
+KANDINSKY_IMAGESR_MODEL_CHOICES = {
+    "4B INT8 ConvRot": "kandinsky_imagesr_int8",
+    "4B W4A8 ConvRot": "kandinsky_imagesr_w4a8",
+    "4B BF16": "kandinsky_imagesr_dit",
+    "Flash 2B INT8 ConvRot": "kandinsky_imagesr_flash_int8",
+    "Flash 2B W4A8 ConvRot": "kandinsky_imagesr_flash_w4a8",
+    "Flash 2B BF16": "kandinsky_imagesr_flash_bf16",
+}
+DEFAULT_KANDINSKY_IMAGESR_MODEL = "4B INT8 ConvRot"
+KANDINSKY_IMAGESR_FLASH_DIT_KEYS = frozenset({
+    "kandinsky_imagesr_flash_bf16",
+    "kandinsky_imagesr_flash_int8",
+    "kandinsky_imagesr_flash_w4a8",
+})
+KANDINSKY_IMAGESR_ALL_MODEL_KEYS = (
+    *KANDINSKY_IMAGESR_MODEL_CHOICES.values(),
+    "kandinsky_imagesr_vae",
+)
 KANDINSKY_IMAGESR_MODEL_KEYS = (
-    "kandinsky_imagesr_dit",
+    KANDINSKY_IMAGESR_MODEL_CHOICES[DEFAULT_KANDINSKY_IMAGESR_MODEL],
     "kandinsky_imagesr_vae",
 )
 LAZY_POSTPROCESS_MODEL_KEYS = (
@@ -1385,7 +1474,7 @@ LAZY_POSTPROCESS_MODEL_KEYS = (
     *RECAVSR_MODEL_KEYS,
     "recavsr_dit_bf16",
     *KANDINSKY_VSR_MODEL_KEYS,
-    *KANDINSKY_IMAGESR_MODEL_KEYS,
+    *KANDINSKY_IMAGESR_ALL_MODEL_KEYS,
     *SEEDVR2_UPSCALE_MODEL_KEYS,
     "ltx25_pixel_upscaler_x2",
     "ltx25_decompression",
@@ -1671,10 +1760,12 @@ BREEZE_TTS2_COMFY_MODEL_KEYS = (
 BASALT_LLM_MODELS = {
     "basalt_qwen4_35b_official": "Qwen4-35B-A3B Official NVFP4 · jesdga (~32.0 GB)",
     "basalt_qwen4_35b_uncensored": "Qwen4-35B-A3B Uncensored NVFP4 · Delamain21 (~43.4 GB)",
+    "basalt_muse_glimmer_15_30b": "Muse-Glimmer-1.5-30B NVFP4 · jesdga (~19.3 GB)",
 }
 BASALT_LLM_ALIASES = {
     "basalt_qwen4_35b_official": "qwen4-35b-a3b",
     "basalt_qwen4_35b_uncensored": "qwen4-35b-a3b-uncensored",
+    "basalt_muse_glimmer_15_30b": "muse-glimmer-1.5-30b",
 }
 DEFAULT_BASALT_LLM_MODEL = "basalt_qwen4_35b_official"
 BASALT_LLM_MODEL_KEYS = tuple(BASALT_LLM_MODELS)

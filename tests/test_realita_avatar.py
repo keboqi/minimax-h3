@@ -56,6 +56,16 @@ class TestRealitaModelAndPatch(unittest.TestCase):
                 "comfy_extras/nodes_minimax_h3.py",
             },
         )
+        # Hunk 0 includes the ComfyUI 3345662d eager backend import context.
+        minimax_hunk0_old, minimax_hunk0_new = hunks["comfy/ldm/minimax/model.py"][0]
+        self.assertIn("from comfy_kitchen.backends import eager", minimax_hunk0_old)
+        patched_h0, h0_changed = _patch_comfy_realita_source(
+            "comfy/ldm/minimax/model.py",
+            minimax_hunk0_old,
+            [(minimax_hunk0_old, minimax_hunk0_new)],
+        )
+        self.assertTrue(h0_changed)
+        self.assertIn("import comfy.memory_management", patched_h0)
         # Already-upstream source is a clean no-op
         src, changed = _patch_comfy_realita_source(
             "comfy_extras/nodes_minimax_h3.py",
