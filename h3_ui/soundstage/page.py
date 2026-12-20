@@ -114,6 +114,7 @@ EXTRA_STATIC = {
 GENERATE, REMIX, REGENERATE = "generate", "remix", "regenerate"
 SETTING_FIELDS = {"temperature": float, "top_p": float, "top_k": int, "word_timing": bool, "parallel": int,
                   "retries": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool,
+                  "auto_vfx_layers": bool,
                   "tts_engine": str, "breeze_translate_mode": str, "breeze_translate_model": str,
                   "breeze_guidance_scale": float}
 # The Speak step's slider ranges, which the page draws and saved values are kept inside.
@@ -1086,11 +1087,13 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         body = dict(body or {})
         illustrate = body.get("illustrate")
         illustrate = data.get("auto_illustrate", False) if illustrate is None else bool(illustrate)
+        vfx_layers = body.get("vfx_layers")
+        vfx_layers = data.get("auto_vfx_layers", False) if vfx_layers is None else bool(vfx_layers)
         raw_stages = body.get("stages")
         active_stages = (
             {str(s) for s in raw_stages}
             if isinstance(raw_stages, (list, tuple, set)) and raw_stages
-            else {"prepare", "cast_and_audio", "speech", "illustrate"}
+            else {"prepare", "cast_and_audio", "speech", "illustrate", "vfx_layers"}
         )
         if illustrate and "illustrate" in active_stages and (video_export is None or not video_export.engines):
             raise H3Error("No image model is available for automatic illustrations.")
@@ -1127,6 +1130,11 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 return
             if draw:
                 run.message = " ".join(filter(None, [run.message, "Illustrations ready."]))
+            if vfx_layers and "vfx_layers" in active_stages and video_runs is not None and video_runs.produce_vfx_layers:
+                video_runs.produce_vfx_layers(run, owner, name, session, body)
+                if run.error or stopped(run):
+                    return
+                run.message = " ".join(filter(None, [run.message, "4B VFX & 4C 2.5D depth layers ready."]))
             run.status = "Done."
 
         def audio_steps(run, before_publish=None):

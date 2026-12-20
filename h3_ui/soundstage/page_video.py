@@ -130,11 +130,12 @@ class SaveRun(PageRun):
 
 
 class VideoRuns(Runs):
-    """Video activity plus the synchronous illustration step used by Auto."""
+    """Video activity plus the synchronous illustration and 4B/4C VFX steps used by Auto."""
 
-    def __init__(self, produce, **options):
+    def __init__(self, produce, *, produce_vfx_layers=None, **options):
         super().__init__(**options)
         self.produce = produce
+        self.produce_vfx_layers = produce_vfx_layers
 
 
 def drawing_job(export, run, owner, session, generate, input_names, values):
@@ -1152,10 +1153,33 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                      blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None,
                      shared=True)
 
-    install_effect_routes(app, api=api, export=export, store=store, gpu=gpu, runs=runs,
-                          owner_of=owner_of, session_of=session_of, project=project, payload=payload,
-                          mix_of=mix_of, check_available=check_available, video_settings=video_settings,
-                          plan_payload=plan_payload)
+    run_vfx_and_layers = install_effect_routes(
+        app, api=api, export=export, store=store, gpu=gpu, runs=runs,
+        owner_of=owner_of, session_of=session_of, project=project, payload=payload,
+        mix_of=mix_of, check_available=check_available, video_settings=video_settings,
+        plan_payload=plan_payload,
+    )
+
+    def produce_vfx_layers(run, owner, name, session, body):
+        """Run 4B (Depth + Normals + SAM 3.1) and 4C (2.5D depth layers) after stills exist."""
+        data, result = project(name)
+        settings = video_settings(data, export.engines)
+        root = export.deps.runtime_config().output_dir
+        audio = Path(result) if result else planning_audio(name, root)
+        stills = visuals.read_stills(audio, root)
+        drawn = [s for s in (stills.get("shots") if stills else ()) if s.get("file")]
+        if not drawn:
+            return
+        if run.stop_requested:
+            return
+        run.stage, run.status, run.job_id = "vfx", "Estimating depth & surface normals (4B)…", None
+        ensure_geometry_for_mix(run, owner, session, audio, settings["depth_model"], settings["normal_model"])
+        run.revision += 1
+        if run.stop_requested:
+            return
+        run_vfx_and_layers(run, owner, name, session, body)
+
+    runs.produce_vfx_layers = produce_vfx_layers
 
     @app.get(f"{api}/project/video/inspector", include_in_schema=False)
     @guarded

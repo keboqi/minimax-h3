@@ -304,7 +304,7 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   let oldestEnd = Infinity;
 
   const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
-  const maxSlots = ((normStyle === "vn" || normStyle === "ensemble") && !portrait) ? 3 : 2;
+  const maxSlots = ((normStyle === "vn" || normStyle === "ensemble" || normStyle === "bubble") && !portrait) ? 3 : 2;
 
   const seats = speakerSeats(lines, avatarMap, maxSlots);
   const lastSpokenAt = new Map();

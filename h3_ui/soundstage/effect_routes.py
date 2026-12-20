@@ -865,3 +865,64 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             name, file, request, effect_normal.NORMAL_FOLDER,
             r"([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{16}\.normal\.png",
         )
+
+    def run_vfx_and_layers_for_auto(run, owner, name, session, body):
+        """Run 4B SAM 3.1 segmentation (for missing shots) then 4C 2.5D depth layers inside Auto-produce."""
+        if run.stop_requested:
+            return
+        folder, items, _ = effect_inputs(name)
+        if not items:
+            return
+        # 4B: SAM 3.1 segmentation on drawn stills that don't have masks yet
+        pending_map = {}
+        for item in items:
+            if not item.get("regions"):
+                key = (item["image"], item["prompt"])
+                pending_map.setdefault(key, item)
+        pending = sorted(pending_map)
+        if pending and has_gpu():
+            run.stage, run.status, run.job_id = "vfx", f"Segmenting {len(pending)} shots with SAM 3.1 (4B)…", None
+            runtime = export.deps.runtime_config()
+            writer = writer_service(body)
+            decision_key = str((body or {}).get("gemini_api_key") or (writer[1] if len(writer) > 1 else "") or "")
+
+            def generate_sam():
+                services = export.deps.generation_services()
+                effect_regions.prepare(services)
+
+                def requests():
+                    for key in pending:
+                        item = pending_map[key]
+                        subjects = {
+                            s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
+                            for s in item.get("subjects_info") or () if s.get("key")
+                        }
+                        yield folder / key[0], key[1], _grounding_context(item), subjects
+
+                def update_status(message):
+                    if not run.stop_requested:
+                        run.status = message
+
+                results = effect_regions.segment_stills(
+                    requests(), services, runtime, writer=writer, api_key=decision_key,
+                    verify_masks=True, refine_roles=False, on_status=update_status,
+                )
+                for index, result in enumerate(results, 1):
+                    check_cancelled()
+                    if isinstance(result, Exception):
+                        continue
+                    run.status = f"SAM 3.1 segmented {index}/{len(pending)} shots (4B)…"
+                    yield run.status
+
+            run_visual_job(run, owner, session, generate_sam)
+            run.revision += 1
+        if run.stop_requested:
+            return
+        # 4C: Build 2.5D depth layers after finalized masks & depth maps
+        run.stage, run.status, run.job_id = "layers", "Building 2.5D depth layers (4C)…", None
+        folder, refreshed_items, _ = effect_inputs(name)
+        if refreshed_items:
+            depth_layers.generate_batch(folder, refreshed_items, run, mode="missing_and_outdated")
+            run.revision += 1
+
+    return run_vfx_and_layers_for_auto

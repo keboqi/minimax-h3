@@ -466,7 +466,7 @@ export function startWorkspace() {
   const repairWords = () => startRun("/words", () => ({}), renderWordRepair);
   const speak = (action, line) => startRun("/speak", () => ({action, line, writer: writerService()}), renderInspector);
 
-  const AUTO_STAGES = {script: "Script", cast: "Voices and sounds", music: "Background music", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating"};
+  const AUTO_STAGES = {script: "Script", cast: "Voices and sounds", music: "Background music", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating", vfx: "4B VFX", layers: "4C 2.5D Layers"};
   function autoRunning() { return Boolean(state.run?.active && state.run.auto); }
 
   function renderAuto() {
@@ -490,12 +490,12 @@ export function startWorkspace() {
       const hasShotPlan = Boolean(state.project?.video?.plan?.rows?.length);
       if (!state.project?.script?.prepared && !state.project?.result && hasNamedLines) {
         if (hasShotPlan) {
-          return {writer: writerService(), stages: ["cast_and_audio", "speech", "illustrate"]};
+          return {writer: writerService(), stages: ["cast_and_audio", "speech", "illustrate", "vfx_layers"]};
         }
         if (!confirm("This script already has speaker lines (Draft).\n\nPress OK to produce your exact script without rewriting, or Cancel to stop (use Rewrite script if you want AI to rewrite it first).")) {
           return;
         }
-        return {writer: writerService(), stages: ["cast_and_audio", "speech", "illustrate"]};
+        return {writer: writerService(), stages: ["cast_and_audio", "speech", "illustrate", "vfx_layers"]};
       }
       return {writer: writerService()};
     }, renderAuto);
@@ -1833,6 +1833,7 @@ export function startWorkspace() {
     $("auto").addEventListener("click", startAuto);
     $("auto-interrupt").addEventListener("click", interruptRun);
     $("auto-illustrate").addEventListener("change", (event) => saveSettings({auto_illustrate: event.target.checked}));
+    $("auto-vfx-layers")?.addEventListener("change", (event) => saveSettings({auto_vfx_layers: event.target.checked}));
     $("auto-save").addEventListener("change", (event) => saveSettings({auto_save_speakers: event.target.checked}));
     $("to-script").addEventListener("click", () => show("script"));
     $("make-missing").addEventListener("click", () => make("prepare"));

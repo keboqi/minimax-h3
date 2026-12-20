@@ -862,13 +862,22 @@ export function createUnifiedSubtitleRenderer({
     const radius = Math.max(14, Math.round(width * 0.0155));
     const tailSize = Math.max(16, Math.round(width * 0.016));
 
-    // Draw flanking virtual hosts and record their bounding boxes for speech tail anchors.
+    // Draw only actively speaking (highlighted) virtual hosts so silent bystanders never cause confusion.
     const avatarRects = new Map();
     for (const entry of cast) {
-      const sw = width * (portrait ? 0.30 : 0.22) * avatarScale;
-      const sh = height * (portrait ? 0.32 : 0.48) * avatarScale;
-      const sy = height - sh;
-      const sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
+      if (!entry.highlighted) continue;
+      const isCenter = entry.slot === "center";
+      const centerMul = isCenter ? 0.84 : 1;
+      const sw = width * (portrait ? 0.30 : 0.22) * avatarScale * centerMul;
+      const sh = height * (portrait ? 0.32 : 0.48) * avatarScale * centerMul;
+      const sx = entry.slot === "right"
+        ? width - sw - width * 0.015
+        : isCenter
+          ? (width - sw) * 0.5
+          : width * 0.015;
+      const sy = isCenter
+        ? Math.max(8, height * (1 - spec.bottomMarginFrac) - height * 0.11 - sh)
+        : height - sh;
       renderAvatarRig(ctx, entry, sx, sy, sw, sh, animTime, activeLines, stepDt, nowPlaying);
       avatarRects.set(entry.key, {sx, sy, sw, sh, slot: entry.slot});
     }
@@ -907,12 +916,13 @@ export function createUnifiedSubtitleRenderer({
       const bh = padY * 2 + rows.length * rowH - (rowH - fontPx) * 0.3;
 
       let bx, by;
-      if (av) {
+      const flankAv = av && av.slot !== "center" ? av : null;
+      if (flankAv) {
         const gap = Math.max(16, tailSize + 6);
-        bx = av.slot === "left"
-          ? Math.min(width - bw - 12, av.sx + av.sw * 0.82 + gap)
-          : Math.max(12, av.sx + av.sw * 0.18 - gap - bw);
-        by = Math.max(16, Math.min(height * (1 - spec.bottomMarginFrac) - bh, av.sy + av.sh * 0.42 - bh * 0.5));
+        bx = flankAv.slot === "left"
+          ? Math.min(width - bw - 12, flankAv.sx + flankAv.sw * 0.82 + gap)
+          : Math.max(12, flankAv.sx + flankAv.sw * 0.18 - gap - bw);
+        by = Math.max(16, Math.min(height * (1 - spec.bottomMarginFrac) - bh, flankAv.sy + flankAv.sh * 0.42 - bh * 0.5));
       } else {
         bx = (width - bw) * 0.5;
         by = Math.max(14, height * (1 - spec.bottomMarginFrac) - bh - centerStackOffset);
@@ -921,7 +931,7 @@ export function createUnifiedSubtitleRenderer({
 
       if (boxAlpha > 0.001) {
         const bubbleAlpha = Math.max(0.58, Math.min(0.95, boxAlpha + 0.42));
-        const tailY = av ? av.sy + av.sh * 0.44 : by + bh * 0.5;
+        const tailY = flankAv ? flankAv.sy + flankAv.sh * 0.44 : by + bh * 0.5;
         ctx.save();
         ctx.shadowColor = "rgba(0, 0, 0, 0.48)";
         ctx.shadowBlur = 14;
@@ -940,7 +950,7 @@ export function createUnifiedSubtitleRenderer({
         ctx.strokeStyle = narrator ? "rgba(148, 163, 184, 0.72)" : accent;
         ctx.lineWidth = Math.max(2, width * 0.0018);
         ctx.lineJoin = "round";
-        drawSpeechBubblePath(ctx, bx, by, bw, bh, narrator ? 8 : radius, av?.slot || null, tailY, tailSize);
+        drawSpeechBubblePath(ctx, bx, by, bw, bh, narrator ? 8 : radius, flankAv?.slot || null, tailY, tailSize);
         ctx.fill();
         ctx.shadowColor = "transparent";
         ctx.shadowBlur = 0;
@@ -956,7 +966,11 @@ export function createUnifiedSubtitleRenderer({
         const bPadX = Math.round(badgePx * 0.65);
         const bW = Math.min(bw * 0.75, tw + bPadX * 2);
         const bH = Math.round(badgePx * 1.42);
-        const bX = av?.slot === "right" ? bx + bw - bW - 12 : bx + 12;
+        const bX = av?.slot === "right"
+          ? bx + bw - bW - 12
+          : av?.slot === "center"
+            ? bx + (bw - bW) * 0.5
+            : bx + 12;
         const bY = by - bH * 0.62;
         ctx.fillStyle = "rgba(12, 18, 30, 0.94)";
         ctx.strokeStyle = accent;

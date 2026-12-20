@@ -2046,6 +2046,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     $("presets").replaceChildren(...buttons);
     $("word-timing").checked = settings.word_timing;
     $("auto-illustrate").checked = settings.auto_illustrate;
+    const autoVfx = $("auto-vfx-layers");
+    if (autoVfx) autoVfx.checked = Boolean(settings.auto_vfx_layers);
     $("auto-save").checked = settings.auto_save_speakers;
     // Leave the sliders alone while one is being dragged or typed in.
     if ($("speech-settings").contains(document.activeElement)) return;
