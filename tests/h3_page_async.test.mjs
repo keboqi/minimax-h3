@@ -44,6 +44,14 @@ function page(send = async () => ({})) {
   return {...context.page, node, calls};
 }
 
+test("reset changes only the saved Silent Acting strength", async () => {
+  const p = page();
+  Object.assign(p.app.s.values, {silent_acting: true, silent_acting_strength: 1.4});
+  await p.node("silent-acting-reset").listeners.click();
+  assert.equal(p.calls[0].path, "/settings");
+  assert.deepEqual(p.calls[0].body.changes, {silent_acting_strength: 0.5});
+});
+
 test("a failed prompt save blocks generation and can be retried", async () => {
   let fail = true;
   const p = page(async (path) => {

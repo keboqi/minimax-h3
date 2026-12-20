@@ -1872,7 +1872,10 @@ test("refined UI renders collision-free timeline, prompt syntax chips, timing me
 
   // 2. Prompt syntax quick-insert chips, Media quick mode switcher, Timing overlap meter
   page.state.inspectorTab = "prompt";
+  Object.assign(page.state.board.scenes[0], {silent_acting: true, silent_acting_strength: 1.4});
   page.renderInspector();
+  assert.equal(findAll(nodes.inspector, (n) => n.id === "scene-silent-acting-strength")[0].textContent, "1.40");
+  assert.equal(findAll(nodes.inspector, (n) => n.tag === "button" && n.textContent === "Reset to 0.50").length, 1);
   assert.equal(findAll(nodes.inspector, (n) => n.tag === "button" && n.className?.includes("syntax-chip")).length, 3);
   page.state.inspectorTab = "media";
   page.renderInspector();

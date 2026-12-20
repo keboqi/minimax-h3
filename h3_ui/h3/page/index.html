@@ -171,9 +171,10 @@
           <div class="seg wrap" role="group" aria-label="Size" id="tier"></div></div>
         <div class="row setting"><span class="small muted name">Silent Acting</span>
           <label class="inline small"><input type="checkbox" id="silent-acting"> Suppress unwanted lip/jaw speech motion (SOLRICKS v1 LoRA)</label></div>
-        <label class="row setting" id="silent-acting-strength-row" hidden><span class="small muted name">LoRA strength</span>
+        <div class="row setting wrap" id="silent-acting-strength-row" hidden><label class="small muted name" for="silent-acting-strength">LoRA strength</label>
           <input type="range" id="silent-acting-strength" min="0" max="2" step="0.05" class="grow">
-          <span class="mono small value" id="silent-acting-strength-value"></span></label>
+          <span class="mono small value" id="silent-acting-strength-value"></span>
+          <button type="button" class="link" id="silent-acting-reset">Reset to 0.50</button></div>
         <div class="row between line-above">
           <span class="small" id="resolution"></span>
           <button type="button" class="link" id="open-size">Exact size &amp; seed</button>

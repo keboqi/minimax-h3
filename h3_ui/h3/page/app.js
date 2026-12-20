@@ -560,6 +560,7 @@
     if (document.activeElement !== saInput) saInput.value = String(v("silent_acting_strength") ?? 0.5);
     $("silent-acting-strength-value").textContent = Number(saInput.value).toFixed(2);
     $("silent-acting-strength-row").hidden = !silentOn;
+    $("silent-acting-reset").disabled = busy || silentLocked;
     const auto = v("mode") === "First / last frame" && app.s.media.first_image;
     $("resolution").replaceChildren(h("span", {class: "mono", text: `${v("width")} × ${v("height")}`}),
       h("span", {class: "muted", text: ` · ${auto ? "from the first frame's ratio and the start-frame cap · " : ""}${app.s.resolution.replace(/\d+×\d+ · /, "")}`}));
@@ -975,6 +976,7 @@
     $("duration").addEventListener("input", () => { updateDurationDisplay($("duration").value); });
     $("duration").addEventListener("change", () => change("duration", {duration: Number($("duration").value)}));
     $("silent-acting").addEventListener("change", () => change("silent_acting", {silent_acting: $("silent-acting").checked}));
+    $("silent-acting-reset").addEventListener("click", () => change("silent_acting_strength", {silent_acting_strength: 0.5}));
     $("silent-acting-strength").addEventListener("input", () => {
       $("silent-acting-strength-value").textContent = Number($("silent-acting-strength").value).toFixed(2);
     });

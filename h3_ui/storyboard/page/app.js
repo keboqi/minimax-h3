@@ -2322,7 +2322,9 @@
           h("fieldset", {},
             h("div", {className: "inspector-config-head"},
               h("legend", {}, "Silent acting"),
-              h("span", {className: "small muted"}, item.silent_acting ? `LoRA ${Number(item.silent_acting_strength ?? 0.5).toFixed(2)}` : "Suppress unwanted lip/jaw speech")),
+              item.silent_acting
+                ? button("Reset to 0.50", () => choose({silent_acting_strength: 0.5}), "btn sm")
+                : h("span", {className: "small muted"}, "Suppress unwanted lip/jaw speech")),
             h("div", {className: "segmented two"},
               chip("Off", !item.silent_acting, () => choose({silent_acting: false})),
               chip("On", Boolean(item.silent_acting), () => choose({silent_acting: true}))),
