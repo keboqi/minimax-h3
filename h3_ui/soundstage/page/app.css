@@ -3057,8 +3057,20 @@ button.chain-link:hover { border-color: var(--accent); color: var(--accent); bac
 .shot-studio-controls-host {
   display: flex;
   align-items: center;
+  gap: 10px;
   flex: 1 1 auto;
   min-width: 0;
+}
+.shot-studio-hf-scrubber {
+  flex: 1 1 160px;
+  min-width: 80px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.shot-studio-hf-play,
+.shot-studio-hf-clock {
+  flex: none;
+  white-space: nowrap;
 }
 .shot-studio-controls-host #shot-studio-play-btn {
   flex: none;
@@ -3144,6 +3156,16 @@ button.chain-link:hover { border-color: var(--accent); color: var(--accent); bac
   height: 100%;
   object-fit: cover;
   display: block;
+}
+.shot-studio-hf-iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color-scheme: light;
+  pointer-events: none;
 }
 .shot-studio-empty,
 .shot-studio-motion-placeholder {

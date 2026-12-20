@@ -321,6 +321,8 @@ def install_script_routes(app: FastAPI, actions, *, api: str, store, owner_of, p
                 data["prepared"] = False
                 data["_script_rev"] = int(data.get("_script_rev") or 0) + 1
                 sync_sounds(actions, data)
+            if "prepared" in body and isinstance(body["prepared"], bool):
+                data["prepared"] = body["prepared"]
         return payload(owner_of(request), name)
 
     @app.post(f"{api}/project/rewrite", include_in_schema=False)

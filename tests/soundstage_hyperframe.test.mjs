@@ -268,3 +268,102 @@ test("stageFrame skips still-to-still fading across motion HyperFrame shots", ()
   assert.equal(f2.fading, true);
   assert.equal(f2.background.shot_id, "shot_2");
 });
+
+test("Finetune studio previews live HyperFrame animation on motion and hybrid shots before speech exists", () => {
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  const h = (tag, attrs = {}, ...children) => ({
+    tag,
+    attrs: attrs || {},
+    children: children.flat(Infinity).filter((c) => c != null && c !== false),
+    replaceChildren(...kids) { this.children = kids.flat(Infinity).filter((c) => c != null && c !== false); },
+  });
+  const nodes = new Map();
+  const $ = (id) => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        id, children: [], hidden: false, open: false,
+        classList: {remove() {}, add() {}, toggle() {}},
+        contains: () => false,
+        setAttribute(k, v) { this[k] = v; },
+        replaceWith(node) { nodes.set(id, node); },
+        replaceChildren(...kids) { this.children = kids; },
+      });
+    }
+    return nodes.get(id);
+  };
+  globalThis.window = {matchMedia: () => ({matches: false, addEventListener() {}}), localStorage: {getItem: () => null, setItem() {}}};
+  globalThis.document = {getElementById: $, createElement: (tag) => h(tag), createTextNode: (v) => ({textContent: String(v)}), querySelectorAll: () => []};
+  const findByClass = (root, cls) => {
+    if (!root || typeof root !== "object") return null;
+    if (String(root.attrs?.class || "").split(/\s+/).includes(cls)) return root;
+    for (const c of root.children || []) {
+      const hit = findByClass(c, cls);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  try {
+    const rows = [
+      {
+        index: 0, shot_id: "shot_1", status: "drawn", mode: "motion",
+        beat: "Math proof", prompt: "Geometry", transition: "Cut", subjects: [],
+        start: 0, end: 6,
+        hyperframe: {template_id: "full_video_title", brief: "Title", revision: 2, custom: true},
+        hyperframe_url: "/soundstage/api/video/hyperframe?name=Demo&shot_id=shot_1",
+      },
+      {
+        index: 1, shot_id: "shot_2", status: "todo", mode: "hybrid",
+        beat: "Overlay beat", prompt: "Classroom", transition: "Dissolve", subjects: [],
+        start: 6, end: 12,
+        hyperframe: {template_id: "callout_lower_third", brief: "Overlay", revision: 1, custom: true},
+        hyperframe_url: "/soundstage/api/video/hyperframe?name=Demo&shot_id=shot_2",
+      },
+    ];
+    const state = {
+      boot: {
+        gpu: false,
+        video: {
+          style_uses: {}, styles: {}, engines: [], effect_presets: {},
+          shot_modes: [
+            {id: "image", label: "Image + VFX"},
+            {id: "motion", label: "HyperFrame"},
+            {id: "hybrid", label: "Hybrid"},
+          ],
+          hyperframe_templates: [],
+        },
+      },
+      project: {
+        name: "Demo",
+        result: null,
+        video: {
+          engine: "gpt_image", preset: "Anime", orientation: "landscape", limit: 2,
+          timing_pending: true,
+          plan: {subjects: [], rows, counts: {drawn: 1, changed: 0, todo: 1}},
+        },
+      },
+      screen: "illustrate", illustrateView: "shots", shotPick: 0, shotFilter: "all",
+    };
+
+    const video = createVideo({state, $, h, clock: (s) => `${s}s`, getIllustrateLayout: () => "finetune"});
+    video.renderVideo();
+
+    const inspector = $("shot-inspector");
+    const motionIframe = findByClass(inspector, "shot-studio-hf-iframe");
+    assert.ok(motionIframe, "Expected live HyperFrame iframe in Finetune stage before speech exists");
+    assert.equal(motionIframe.src, "/soundstage/api/video/hyperframe?name=Demo&shot_id=shot_1&authoring=0");
+    assert.ok(findByClass(inspector, "shot-studio-hf-play"), "Expected Play button for unspoken HyperFrame preview");
+    assert.ok(findByClass(inspector, "shot-studio-hf-scrubber"), "Expected timeline scrubber for unspoken HyperFrame preview");
+    assert.equal(findByClass(inspector, "shot-studio-motion-placeholder"), null);
+
+    state.shotPick = 1;
+    video.renderVideo();
+    const hybridIframe = findByClass(inspector, "shot-studio-hf-iframe");
+    assert.ok(hybridIframe, "Expected live HyperFrame overlay iframe on unspoken hybrid shot");
+    assert.equal(hybridIframe.src, "/soundstage/api/video/hyperframe?name=Demo&shot_id=shot_2&authoring=0");
+    assert.ok(findByClass(inspector, "shot-studio-empty"), "Expected base slot behind hybrid overlay when still is not drawn");
+  } finally {
+    if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
+  }
+});

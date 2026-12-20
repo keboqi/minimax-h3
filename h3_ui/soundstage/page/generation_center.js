@@ -277,7 +277,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
 export function createGenerationCenter({
   state, $, h, clock,
   isRunning, castRunning, videoRunning,
-  rewrite, make, generateBackgroundMusic, speak, repairWords,
+  rewrite, setScriptPrepared = null, make, generateBackgroundMusic, speak, repairWords,
   planShots, drawImages, generateDepth, generateNormal, generateLayers, generateVideos, saveVideoToMedia,
   openDrawing, openEffectsPass, startAuto, openBatch,
   interruptRun, interruptCast, interruptVideo,
@@ -479,6 +479,13 @@ export function createGenerationCenter({
           ? `${plural(info.script.lines, "line")} in script · Writer: ${cfg?.writer.llm || "Global LLM"}${cfg?.writer.workflow ? ` (${cfg.writer.workflow})` : ""}.`
           : "Write or paste text in Script, or let the built-in writer structure it.",
         actions: [
+          info.script.ready && !info.script.prepared && setScriptPrepared
+            ? h("button", {
+              type: "button", class: "btn btn-small", disabled: audioBusy,
+              title: "Mark this script as prepared so Auto-produce and Batch produce use it as-is without rewriting",
+              onclick: () => setScriptPrepared(true),
+            }, "Mark prepared")
+            : null,
           h("button", {type: "button", class: "btn btn-small", disabled: audioBusy || !info.script.lines, onclick: runAndKeep(() => rewrite())},
             state.writing ? "Rewriting…" : "Rewrite script"),
           h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => (openWriterSettings ? openWriterSettings() : show("script")))}, "Writer settings"),

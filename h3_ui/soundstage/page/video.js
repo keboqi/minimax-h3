@@ -24,6 +24,67 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   let shotInspectorTab = "prompt";
   let lastScrolledShot = -1;
   let singleShotPlayback = null;
+  let studioHfPreview = null;
+
+  function stopStudioHfPreview() {
+    if (!studioHfPreview) return;
+    if (studioHfPreview.rafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(studioHfPreview.rafId);
+    }
+    studioHfPreview.rafId = 0;
+    studioHfPreview.playing = false;
+    try {
+      studioHfPreview.iframe?.contentWindow?.postMessage({type: "hf:pause"}, "*");
+    } catch { /* ignore */ }
+    if (studioHfPreview.playBtn) studioHfPreview.playBtn.textContent = "Play";
+  }
+
+  function seekStudioHfPreview(preview, t, isPlaying = false) {
+    if (!preview) return;
+    const dur = preview.duration;
+    preview.time = Math.max(0, Math.min(dur, Number(t) || 0));
+    try {
+      const win = preview.iframe?.contentWindow;
+      if (win) {
+        const tl = win.__timelines && Object.values(win.__timelines)[0];
+        if (tl && typeof tl.seek === "function") {
+          tl.seek(preview.time, {playing: isPlaying, exact: false});
+        } else if (typeof win.renderHyperframe === "function") {
+          win.renderHyperframe(preview.time, {playing: isPlaying, exact: false});
+        } else {
+          win.postMessage({type: "hf:seek", time: preview.time, playing: isPlaying, exact: false}, "*");
+        }
+      }
+    } catch { /* ignore */ }
+    if (preview.scrubber) preview.scrubber.value = String(preview.time);
+    if (preview.readout) preview.readout.textContent = `${preview.time.toFixed(2)}s / ${dur.toFixed(2)}s`;
+  }
+
+  function startStudioHfPreview(preview) {
+    if (!preview || studioHfPreview !== preview) return;
+    if (preview.time >= preview.duration - 0.04) preview.time = 0;
+    preview.playing = true;
+    preview.lastTick = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (preview.playBtn) preview.playBtn.textContent = "Pause";
+    const step = (now) => {
+      if (studioHfPreview !== preview || !preview.playing) return;
+      const dt = Math.min(0.1, Math.max(0, (now - preview.lastTick) / 1000));
+      preview.lastTick = now;
+      const next = preview.time + dt;
+      if (next >= preview.duration) {
+        seekStudioHfPreview(preview, preview.duration, false);
+        stopStudioHfPreview();
+        return;
+      }
+      seekStudioHfPreview(preview, next, true);
+      if (typeof requestAnimationFrame === "function") {
+        preview.rafId = requestAnimationFrame(step);
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      preview.rafId = requestAnimationFrame(step);
+    }
+  }
   const isApiEngine = (id) => Boolean(state.boot.video?.engines?.some((e) => e.id === id && e.api) || id === "gpt_image");
   const canDraw = () => Boolean(state.boot.gpu || isApiEngine(state.project?.video?.engine));
   const STATUS = {drawn: ["Drawn", "status-drawn"], changed: ["Changed", "status-changed"], todo: ["Not drawn", "status-todo"]};
@@ -1019,7 +1080,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const video = state.project.video;
     const box = $("shot-inspector");
     box.hidden = !rows.length;
-    if (box.hidden) { mountStageVideo(null); lastInspectorShot = -1; return; }
+    if (box.hidden) { stopStudioHfPreview(); studioHfPreview = null; mountStageVideo(null); lastInspectorShot = -1; return; }
     if (!rows[state.shotPick]) state.shotPick = 0;
     const row = rows[state.shotPick];
     const layoutMode = getIllustrateLayout();
@@ -1300,26 +1361,103 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         footEl);
 
       box.replaceChildren(studioStage, studioDock);
+      stopStudioHfPreview();
+      studioHfPreview = null;
       const mounted = Boolean(state.project.result && mountStageVideo({stageHost, controlsHost}));
       if (!mounted) {
-        controlsHost.replaceChildren(h("span", {class: "muted small num studio-shot-counter"},
-          `Shot ${row.index + 1} / ${rows.length}`,
-          video.timing_pending ? "" : ` · ${clock(row.start)}–${clock(row.end)}`));
-        stageHost.replaceChildren(h("div", {class: `shot-studio-frame${portrait ? " is-portrait" : ""}`},
-          row.mode === "motion"
-            ? h("div", {class: "shot-studio-motion-placeholder"},
-                h("span", {class: "shot-hf-badge"}, "HYPERFRAME"),
-                h("strong", {}, row.hyperframe?.template_id || "Motion composition"),
-                h("span", {class: "muted small"}, row.hyperframe?.brief || row.beat))
-            : (row.image
+        const hasHfPreview = Boolean((row.mode === "motion" || row.mode === "hybrid") && row.hyperframe_url);
+        if (hasHfPreview) {
+          const previewDur = video.timing_pending
+            ? 6.0
+            : Math.max(0.4, (Number(row.end) || 6.0) - (Number(row.start) || 0));
+          const sep = row.hyperframe_url.includes("?") ? "&" : "?";
+          const hfSrc = `${row.hyperframe_url}${sep}authoring=0`;
+          const iframe = h("iframe", {
+            class: "shot-studio-hf-iframe",
+            sandbox: "allow-scripts allow-same-origin",
+            allow: "autoplay",
+            allowtransparency: "true",
+            title: `HyperFrame preview for Shot ${row.index + 1}`,
+          });
+          const playBtn = h("button", {
+            type: "button",
+            class: "btn btn-small btn-primary shot-studio-hf-play",
+            onclick: () => {
+              if (!studioHfPreview) return;
+              if (studioHfPreview.playing) stopStudioHfPreview();
+              else startStudioHfPreview(studioHfPreview);
+            },
+          }, "Play");
+          const scrubber = h("input", {
+            type: "range",
+            class: "shot-studio-hf-scrubber",
+            min: "0",
+            max: String(previewDur),
+            step: "0.02",
+            value: "0",
+            "aria-label": "Preview HyperFrame timeline",
+            oninput: (e) => {
+              if (!studioHfPreview) return;
+              if (studioHfPreview.playing) stopStudioHfPreview();
+              seekStudioHfPreview(studioHfPreview, Number(e.target.value), false);
+            },
+          });
+          const readout = h("span", {class: "muted small num shot-studio-hf-clock"}, `0.00s / ${previewDur.toFixed(2)}s`);
+          const preview = {
+            rafId: 0,
+            playing: false,
+            time: 0,
+            duration: previewDur,
+            lastTick: 0,
+            iframe,
+            playBtn,
+            scrubber,
+            readout,
+          };
+          studioHfPreview = preview;
+          iframe.onload = () => {
+            if (studioHfPreview !== preview) return;
+            seekStudioHfPreview(preview, 0, false);
+            if (!prefersReducedMotion()) startStudioHfPreview(preview);
+          };
+          iframe.src = hfSrc;
+          controlsHost.replaceChildren(
+            h("span", {class: "muted small num studio-shot-counter"},
+              `Shot ${row.index + 1} / ${rows.length}`,
+              video.timing_pending ? " · Preview" : ` · ${clock(row.start)}–${clock(row.end)}`),
+            playBtn,
+            scrubber,
+            readout);
+          const baseLayer = row.mode === "hybrid"
+            ? (row.image
                 ? h("img", {src: row.image, alt: row.beat || `Shot ${row.index + 1}`})
-                : h("div", {class: "shot-studio-empty"}, h("strong", {}, "Not drawn yet"), h("span", {class: "small"}, row.beat)))));
+                : h("div", {class: "shot-studio-empty"}, h("strong", {}, "Not drawn yet"), h("span", {class: "small"}, row.beat)))
+            : null;
+          stageHost.replaceChildren(h("div", {class: `shot-studio-frame${portrait ? " is-portrait" : ""}`},
+            baseLayer,
+            iframe));
+        } else {
+          controlsHost.replaceChildren(h("span", {class: "muted small num studio-shot-counter"},
+            `Shot ${row.index + 1} / ${rows.length}`,
+            video.timing_pending ? "" : ` · ${clock(row.start)}–${clock(row.end)}`));
+          stageHost.replaceChildren(h("div", {class: `shot-studio-frame${portrait ? " is-portrait" : ""}`},
+            row.mode === "motion"
+              ? h("div", {class: "shot-studio-motion-placeholder"},
+                  h("span", {class: "shot-hf-badge"}, "HYPERFRAME"),
+                  h("strong", {}, row.hyperframe?.template_id || "Motion composition"),
+                  h("span", {class: "muted small"}, row.hyperframe?.brief || row.beat))
+              : (row.image
+                  ? h("img", {src: row.image, alt: row.beat || `Shot ${row.index + 1}`})
+                  : h("div", {class: "shot-studio-empty"}, h("strong", {}, "Not drawn yet"), h("span", {class: "small"}, row.beat)))));
+        }
       } else {
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => sync?.());
         else sync?.();
       }
       updateStudioPlayButton();
     } else {
+      stopStudioHfPreview();
+      studioHfPreview = null;
       mountStageVideo(null);
       box.replaceChildren(
         headEl,

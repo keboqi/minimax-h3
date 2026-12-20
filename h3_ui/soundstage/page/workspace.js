@@ -487,10 +487,15 @@ export function startWorkspace() {
       if (castRunning()) return;
       const text = state.project?.script?.text || "";
       const hasNamedLines = text.split("\n").some((line) => NAME.test(line));
+      const hasShotPlan = Boolean(state.project?.video?.plan?.rows?.length);
       if (!state.project?.script?.prepared && !state.project?.result && hasNamedLines) {
-        if (!confirm("This script already has speaker lines but was edited manually. Auto-produce will rewrite it with the AI writer before speaking.\n\nPress OK to rewrite and produce, or Cancel to keep your exact script (use Cast & Mix to produce without rewriting).")) {
+        if (hasShotPlan) {
+          return {writer: writerService(), stages: ["cast_and_audio", "speech", "illustrate"]};
+        }
+        if (!confirm("This script already has speaker lines (Draft).\n\nPress OK to produce your exact script without rewriting, or Cancel to stop (use Rewrite script if you want AI to rewrite it first).")) {
           return;
         }
+        return {writer: writerService(), stages: ["cast_and_audio", "speech", "illustrate"]};
       }
       return {writer: writerService()};
     }, renderAuto);
@@ -2499,6 +2504,13 @@ export function startWorkspace() {
     castRunning,
     videoRunning,
     rewrite,
+    setScriptPrepared: (prepared) => {
+      if (!state.project?.script) return;
+      state.project.script.prepared = Boolean(prepared);
+      saveScript({prepared: Boolean(prepared)}, {now: true});
+      renderScript();
+      generationCenter.render();
+    },
     make,
     generateBackgroundMusic,
     speak,
