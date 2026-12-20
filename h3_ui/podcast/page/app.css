@@ -5,12 +5,12 @@
   --mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 
   /* Warm Studio Light Palette (WCAG AA >= 4.5:1) */
-  --bg: #f4f3ee;
-  --surface: #ffffff;
-  --raised: #f8f7f4;
-  --surface-alt: #f8f7f4;
-  --line: #d8dbd5;
-  --line-soft: #e8eae5;
+  --bg: #e4e3db;
+  --surface: #f1f0e9;
+  --raised: #eae9e1;
+  --surface-alt: #eae9e1;
+  --line: #c9cac0;
+  --line-soft: #d9dad1;
   --text: #121917;
   --muted: #4a5652;
 
@@ -18,7 +18,7 @@
   --accent: #0d6e66;
   --accent-hover: #0a5851;
   --accent-ink: #ffffff;
-  --accent-soft: #e7f5f3;
+  --accent-soft: #cee6dc;
   --accent-border: #97d2ca;
   --accent-text: #0b5e57;
 
@@ -40,7 +40,7 @@
   --danger-soft: rgba(190, 18, 60, 0.12);
   --danger-border: #fda4af;
   --live-dot: #dc2626;
-  --lane: #ecebe4;
+  --lane: #e3e9e5;
 
   /* 4-Track Color Channels */
   --host-a: #1e40af;

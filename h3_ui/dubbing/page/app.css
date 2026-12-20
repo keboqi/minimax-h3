@@ -1,8 +1,8 @@
 /* The Dubbing page. Colors, type and controls follow the Soundstage page so the two read as one app. */
 :root {
-  --bg: #f2f5f3; --surface: #ffffff; --raised: #f7f9f8; --line: #dbe3df; --line-soft: #e8eeeb;
-  --text: #202e2b; --muted: #4f605a; --accent: #087f6c; --accent-hover: #066555; --accent-ink: #ffffff;
-  --accent-soft: #e3f1ec; --accent-text: #075b4e; --selected: #f2faf7; --lane: #eef2f0; --off: #c9d4cf;
+  --bg: #dfe5e1; --surface: #eff2ee; --raised: #e5ebe6; --line: #c1cfc7; --line-soft: #d4ded7;
+  --text: #202e2b; --muted: #4f605a; --accent: #066d5c; --accent-hover: #066555; --accent-ink: #ffffff;
+  --accent-soft: #cee6dc; --accent-text: #075b4e; --selected: #d9ebe3; --lane: #e3e9e5; --off: #c9d4cf;
   --flag: #94264f; --flag-bg: #fbe3ea; --warn: #8a420e; --warn-bg: #fdecdc; --info: #1d4f9a; --info-bg: #e3eefc;
   --quiet: #4b5a55; --quiet-bg: #eef2f0; --screen: #141c1a;
   --chrome: #141c1a; --chrome-raised: #1e2c28; --chrome-line: #3a4a45; --chrome-text: #e9f1ed; --chrome-muted: #a9bdb3; --chrome-accent: #66d8bb; --chrome-accent-hover: #8ee6cf;

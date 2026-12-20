@@ -127,21 +127,21 @@ H3_WORKSPACE_CSS = """
 @media (max-width: 600px) { .h3-compare-pair { grid-template-columns: 1fr; } }
 .h3-workspace {
   --layout-gap: 8px;
-  --h3-surface: #ffffff;
-  --h3-muted-surface: #f2f5f3;
+  --h3-surface: #eff2ee;
+  --h3-muted-surface: #dfe5e1;
   --h3-text: #202e2b;
-  --h3-muted: #596963;
-  --h3-border: #dbe3df;
-  --h3-accent: #087f6c;
-  --h3-focus: #087f6c;
-  --h3-accent-soft: #e3f1ec;
+  --h3-muted: #4e6058;
+  --h3-border: #c1cfc7;
+  --h3-accent: #066d5c;
+  --h3-focus: #066d5c;
+  --h3-accent-soft: #cee6dc;
   --h3-accent-ink: #065f51;
-  --h3-disclosure: #edf4f1;
-  --h3-disclosure-hover: #e0eee7;
-  --h3-disclosure-border: #b7ccc2;
+  --h3-disclosure: #e5ebe6;
+  --h3-disclosure-hover: #d6e3da;
+  --h3-disclosure-border: #a4bab0;
   --body-text-color: var(--h3-text);
   --body-text-color-subdued: var(--h3-muted);
-  --input-placeholder-color: #65766e;
+  --input-placeholder-color: #53645c;
   --block-background-fill: var(--h3-surface);
   --block-border-color: var(--h3-border);
   --input-background-fill: var(--h3-surface);
@@ -181,7 +181,7 @@ H3_WORKSPACE_CSS = """
   --h3-disclosure-border: #384152;
   --input-placeholder-color: #8b95a5;
 }
-body:has(.h3-workspace), .gradio-container:has(.h3-workspace) { background: #f2f5f3; }
+body:has(.h3-workspace), .gradio-container:has(.h3-workspace) { background: #dfe5e1; }
 /* The workspace fills the window; Gradio's own 32px side padding would only add empty margins. */
 .gradio-container:has(.h3-workspace) .main.app { padding: 8px clamp(0px, 1vw, 16px); }
 :is(.dark body, body.dark):has(.h3-workspace), .dark .gradio-container:has(.h3-workspace) { background: #0e1013; }

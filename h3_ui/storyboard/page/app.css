@@ -1,15 +1,15 @@
 :root {
-  --bg: #f1f4f2;
-  --surface: #ffffff;
-  --raised: #e8efec;
-  --line: #d4dfda;
+  --bg: #dfe5e1;
+  --surface: #eff2ee;
+  --raised: #e5ebe6;
+  --line: #c1cfc7;
   --dash: #9fb6ac;
   --text: #15211e;
   --muted: #465953;
-  --accent: #0b7a67;
+  --accent: #076d5c;
   --accent-ink: #ffffff;
-  --accent-soft: #dff2ec;
-  --accent-border: #0b7a67;
+  --accent-soft: #cee6dc;
+  --accent-border: #076d5c;
   --done: #065f46;
   --done-bg: #d1fae5;
   --warn: #78350f;
@@ -25,7 +25,7 @@
   --tok-cue: #23703a;
   --tok-cue-bg: #e8f3ea;
   --tok-tag: #8e3aa8;
-  --tok-ref: #0b7a67;
+  --tok-ref: #076d5c;
   --tok-ref-bg: #dff2ec;
   --tok-dialogue: #7a4b00;
   --tok-dialogue-bg: #fdf1dc;

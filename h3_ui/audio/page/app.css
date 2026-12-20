@@ -1,14 +1,14 @@
 :root {
-  --bg: #f2f5f3;
-  --surface: #ffffff;
-  --raised: #eaf1ee;
-  --line: #d6e1dc;
+  --bg: #dfe5e1;
+  --surface: #eff2ee;
+  --raised: #e5ebe6;
+  --line: #c1cfc7;
   --dash: #a2bbb0;
   --text: #182421;
   --muted: #4a5c56;
   --accent: #076e5d;
   --accent-ink: #ffffff;
-  --soft: #dff0ea;
+  --soft: #cee6dc;
   --ink: #065547;
   --warn-bg: #fbf1dc;
   --warn-ink: #6e4700;

@@ -1,15 +1,15 @@
 :root {
   --sans: Inter, "Source Sans 3", "Source Sans Pro", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
-  --bg: #f3f6f4; --surface: #ffffff; --raised: #f6f9f7; --line: #d6dfdb; --line-soft: #e6edea;
-  --text: #14201c; --muted: #4b5b55; --accent: #097261; --accent-hover: #065a4c; --accent-ink: #ffffff;
-  --accent-soft: #e0f2ec; --selected: #ecf7f3;
+  --bg: #dfe5e1; --surface: #eff2ee; --raised: #e5ebe6; --line: #c1cfc7; --line-soft: #d4ded7;
+  --text: #14201c; --muted: #4b5b55; --accent: #066d5c; --accent-hover: #065a4c; --accent-ink: #ffffff;
+  --accent-soft: #cee6dc; --selected: #d9ebe3;
   /* Ink: the brand mark and Auto, so the accent only marks the next move. */
   --ink: #14201c; --ink-fg: #ffffff; --ink-line: #384843; --ink-accent: #6ee7c8;
   --ok: #176239; --ok-bg: #e3f4ea; --ok-dot: #23a35a;
   --new: #1a4b96; --new-bg: #e3eefc; --reused: #475752; --reused-bg: #ebf0ee;
   --flag: #9b1d47; --flag-bg: #fce4ec; --warn: #8c400a; --warn-bg: #fdecd9;
-  --bed: #9cc0ef; --cue: #e3a23c; --lane: #eef2f0; --playhead: #17211e;
+  --bed: #9cc0ef; --cue: #e3a23c; --lane: #e3e9e5; --playhead: #17211e;
   --bed-soft: #f1f6fd; --bed-line: #c7dbf5; --cue-soft: #fdf6e8; --cue-line: #f2cf8e; --cue-ink: #6b4200;
   /* Script tokens, in the editor and the syntax strip. */
   --tok-cue: #23703a; --tok-cue-bg: #e8f3ea; --tok-tag: #8e3aa8; --tok-sound: #7a4b00; --tok-sound-bg: #fdf1dc; --tok-effect: #1f7486;
