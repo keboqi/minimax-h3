@@ -2540,21 +2540,9 @@ import {
     requestAnimationFrame(() => { fitQueued = false; fitFrame(); });
   };
 
-  // Follows the surrounding app's theme when framed; a page of its own follows the system.
-  const applyTheme = () => {
-    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
-    try {
-      if (window.parent !== window) dark = window.parent.document.body.classList.contains("dark");
-    } catch { /* Framed by another origin. */ }
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-  };
 
   const start = async () => {
-    applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
-    try {
-      new MutationObserver(applyTheme).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
-    } catch { /* Framed by another origin. */ }
     window.addEventListener("beforeunload", flushNow);
     new MutationObserver(queueFit).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"]});
     document.addEventListener("toggle", queueFit, true);

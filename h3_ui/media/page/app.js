@@ -1343,7 +1343,7 @@
     }
   });
 
-  // Frame and theme -----------------------------------------------------------
+  // Frame height -----------------------------------------------------------
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
@@ -1357,17 +1357,6 @@
     if (fitQueued) return;
     fitQueued = true;
     requestAnimationFrame(() => { fitQueued = false; fitFrame(); });
-  };
-  const detectParentDark = () => {
-    try {
-      if (window.parent !== window) return window.parent.document.body.classList.contains("dark");
-      const saved = localStorage.getItem("h3_studio_theme");
-      if (saved === "dark" || saved === "light") return saved === "dark";
-    } catch { /* Storage or the parent document may be unavailable. */ }
-    return matchMedia("(prefers-color-scheme: dark)").matches;
-  };
-  const applyTheme = () => {
-    document.documentElement.dataset.theme = detectParentDark() ? "dark" : "light";
   };
 
   const {compare, assign, assignEntry, renderTray, renderFilmstrip, renderCompareDecisions, renderCompareDiff, bindCompare} =
@@ -1879,11 +1868,7 @@
   };
 
   const start = async () => {
-    applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
-    try {
-      new MutationObserver(applyTheme).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
-    } catch { /* Framed by another origin. */ }
     new MutationObserver(queueFit).observe(document.body, {
       subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"],
     });

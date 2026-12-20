@@ -867,6 +867,9 @@ class StoryboardPageTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"{API}/boards/{second['id']}").json()["done"], 0)
 
     def test_page_and_assets_are_served(self):
+        html = self.client.get("/storyboard/").text
+        self.assertLess(html.index("/page-common/theme.js"), html.index("app.css"))
+        self.assertEqual(self.client.get("/page-common/theme.js").status_code, 200)
         self.assertIn("app.js", self.client.get("/storyboard/").text)
         self.assertEqual(self.client.get("/storyboard/app.js").status_code, 200)
         self.assertEqual(self.client.get("/storyboard/app.css").status_code, 200)

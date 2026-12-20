@@ -1119,7 +1119,7 @@ class UiContractTests(unittest.TestCase):
         self.assertIn(str(gradio_app.OUTPUTS_DIR / ".h3-workspace"), mount.call_args.kwargs["blocked_paths"])
         self.assertNotIn(".gradio-container", mounted_css)
 
-    def test_mounted_server_disables_gradio_footer_links(self) -> None:
+    def test_mounted_server_initializes_theme_before_gradio_and_disables_footer_links(self) -> None:
         from fastapi.testclient import TestClient
 
         with gradio_app.gr.Blocks() as demo:
@@ -1127,6 +1127,8 @@ class UiContractTests(unittest.TestCase):
         self.addCleanup(demo.close)
         app = gradio_app.build_server(demo, [])
         with TestClient(app) as client:
+            html = client.get("/").text
+            self.assertLess(html.index("<script data-studio>"), html.index("window.gradio_config"))
             response = client.get("/config")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["footer_links"], [])

@@ -84,33 +84,6 @@ export function toast(message, {error = false} = {}) {
   toastTimer = setTimeout(() => { box.hidden = true; }, error ? 8000 : 4000);
 }
 
-export function syncParentTheme() {
-  const apply = () => {
-    try {
-      const parentDoc = window.parent && window.parent !== window ? window.parent.document : null;
-      if (!parentDoc) return;
-      const isDark = parentDoc.documentElement.classList.contains("dark")
-        || parentDoc.body?.classList.contains("dark")
-        || parentDoc.documentElement.dataset.theme === "dark";
-      const isLight = parentDoc.documentElement.classList.contains("light")
-        || parentDoc.body?.classList.contains("light")
-        || parentDoc.documentElement.dataset.theme === "light";
-      if (isDark) document.documentElement.dataset.theme = "dark";
-      else if (isLight) document.documentElement.dataset.theme = "light";
-      else delete document.documentElement.dataset.theme;
-    } catch (_) { /* Cross-origin parent frames keep prefers-color-scheme. */ }
-  };
-  apply();
-  try {
-    const parentDoc = window.parent && window.parent !== window ? window.parent.document : null;
-    if (parentDoc && typeof MutationObserver !== "undefined") {
-      const obs = new MutationObserver(apply);
-      obs.observe(parentDoc.documentElement, {attributes: true, attributeFilter: ["class", "data-theme"]});
-      if (parentDoc.body) obs.observe(parentDoc.body, {attributes: true, attributeFilter: ["class", "data-theme"]});
-    }
-  } catch (_) { /* ignore */ }
-}
-
 export async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);

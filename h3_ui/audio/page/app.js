@@ -180,16 +180,7 @@
   };
   const analysisDrafts = {transcribe: "", align: ""};
 
-  // Theme & iframe height sync ------------------------------------------------
-  const applyTheme = () => {
-    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
-    try {
-      if (window.parent !== window && window.parent.document?.body) {
-        dark = window.parent.document.body.classList.contains("dark");
-      }
-    } catch { /* cross-origin frame */ }
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-  };
+  // Frame height ------------------------------------------------
 
   const fitFrame = () => {
     let frame = null;
@@ -1764,11 +1755,7 @@
   };
 
   const init = guard(async () => {
-    applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
-    try {
-      new MutationObserver(() => applyTheme()).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
-    } catch { /* standalone */ }
     new MutationObserver(queueFit).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"]});
     window.addEventListener("resize", queueFit);
 

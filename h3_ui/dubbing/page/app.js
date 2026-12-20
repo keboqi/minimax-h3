@@ -3,7 +3,7 @@
 // settings of the next analysis and dub, and polls the runs it started.
 
 import {api} from "./api.js";
-import {esc, icon, plural, syncParentTheme, toast} from "./ui.js";
+import {esc, icon, plural, toast} from "./ui.js";
 import {renderSource, bindSource, autoBody} from "./source.js";
 import {bindBatch} from "./batch.js";
 import {renderReview, bindReview} from "./review.js";
@@ -1077,7 +1077,6 @@ function bindChrome() {
 }
 
 async function start() {
-  syncParentTheme();
   try {
     app.boot = await api.get("boot");
   } catch (error) {

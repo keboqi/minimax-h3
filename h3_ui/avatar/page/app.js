@@ -132,15 +132,6 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     }
   };
 
-  const applyTheme = () => {
-    let dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    try {
-      if (window.parent && window.parent !== window) {
-        dark = window.parent.document.body.classList.contains("dark");
-      }
-    } catch { /* cross-origin */ }
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-  };
 
   const countSections = (text) => {
     const sections = sectionNames();
@@ -1560,10 +1551,6 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
   };
 
   const boot = async () => {
-    applyTheme();
-    try {
-      new MutationObserver(applyTheme).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
-    } catch { /* standalone */ }
 
     const data = await request("GET", "/boot");
     state.boot = data;

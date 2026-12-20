@@ -81,6 +81,7 @@ class ServerConfig:
     audio_extensions: frozenset[str]
     css: str
     thumbnail_dir: Path | None = None
+    initial_head: str = ""
 
 
 _HOP_BY_HOP_HEADERS = {
@@ -228,7 +229,7 @@ def build_server(
 
     if JOBS.store is not None:
         install_owner_cookie(app, JOBS.store)
-    app.add_middleware(QueueTransportHeadMiddleware)
+    app.add_middleware(QueueTransportHeadMiddleware, initial_head=config.initial_head)
     app.add_middleware(GZipMiddleware, minimum_size=1000)
     app.add_middleware(ReverseProxySchemeMiddleware)
     install_queue_transport(app)

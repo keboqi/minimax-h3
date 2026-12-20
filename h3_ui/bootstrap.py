@@ -157,6 +157,7 @@ THEME_TOGGLE_JS = """
   const apply = (dark, persist = false) => {
     document.body.classList.toggle("dark", dark);
     document.documentElement.classList.toggle("dark", dark);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
     const btn = document.getElementById("h3-theme-toggle");
     if (btn) {
       btn.setAttribute("aria-pressed", String(dark));
@@ -168,30 +169,13 @@ THEME_TOGGLE_JS = """
       try { localStorage.setItem(STORAGE_KEY, dark ? "dark" : "light"); } catch {}
     }
   };
-  const params = new URLSearchParams(window.location.search);
-  const queryTheme = params.get("__theme");
-  let saved = null;
-  try { saved = localStorage.getItem(STORAGE_KEY); } catch {}
-  if (queryTheme === "dark" || queryTheme === "light") {
-    apply(queryTheme === "dark", false);
-  } else if (saved === "dark" || saved === "light") {
-    apply(saved === "dark", false);
-  } else {
-    const initial = document.body.classList.contains("dark") || document.documentElement.classList.contains("dark");
-    apply(initial, false);
-  }
+  apply(document.documentElement.dataset.theme !== "light");
   document.addEventListener("click", (event) => {
     const btn = event.target.closest?.("#h3-theme-toggle");
     if (!btn) return;
     const isDark = document.body.classList.contains("dark");
     apply(!isDark, true);
   });
-  new MutationObserver(() => {
-    const btn = document.getElementById("h3-theme-toggle");
-    if (!btn) return;
-    const dark = document.body.classList.contains("dark");
-    if (btn.dataset.theme !== (dark ? "dark" : "light")) apply(dark, false);
-  }).observe(document.body, {attributes: true, attributeFilter: ["class"]});
 }
 """
 

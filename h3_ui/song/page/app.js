@@ -543,7 +543,7 @@
     }
   };
 
-  // Frame and theme, as on the other pages ----------------------------------
+  // Frame height, as on the other pages ----------------------------------
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
@@ -555,13 +555,6 @@
     if (fitQueued) return;
     fitQueued = true;
     requestAnimationFrame(() => { fitQueued = false; fitFrame(); });
-  };
-  const applyTheme = () => {
-    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
-    try {
-      if (window.parent !== window) dark = window.parent.document.body.classList.contains("dark");
-    } catch { /* Framed by another origin. */ }
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
   };
   const refresh = guard(async () => take(await request("GET", "/run?state=true")));
   // After an action that rewrote the draft, the boxes take the server's text even while focused.
@@ -658,11 +651,7 @@
   };
 
   const start = async () => {
-    applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
-    try {
-      new MutationObserver(applyTheme).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
-    } catch { /* Framed by another origin. */ }
     new MutationObserver(queueFit).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"]});
     document.addEventListener("toggle", queueFit, true);
     window.addEventListener("resize", queueFit);

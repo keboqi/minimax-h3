@@ -31,8 +31,9 @@ _SOCKET_ERRORS = (WebSocketDisconnect, RuntimeError, OSError)
 class QueueTransportHeadMiddleware:
     """Install the fetch bridge before Gradio starts page-load queue events."""
 
-    def __init__(self, app):
+    def __init__(self, app, initial_head=""):
         self.app = app
+        self.head = (initial_head + QUEUE_TRANSPORT_HEAD).encode("utf-8")
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope.get("path") != "/" or scope.get("method") != "GET":
@@ -52,8 +53,8 @@ class QueueTransportHeadMiddleware:
                 chunks.append(message.get("body", b""))
                 if not message.get("more_body", False):
                     body = re.sub(
-                        rb"(<head(?:\s[^>]*)?>)",
-                        lambda match: match.group(0) + QUEUE_TRANSPORT_HEAD.encode("utf-8"),
+                        rb"<head(?:\s[^>]*)?>(?:\s*<meta\s+charset=[^>]+>)?",
+                        lambda match: match.group(0) + self.head,
                         b"".join(chunks), count=1, flags=re.IGNORECASE,
                     )
                     headers = [(key, value) for key, value in start["headers"] if key != b"content-length"]

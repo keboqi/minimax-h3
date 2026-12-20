@@ -137,7 +137,7 @@
     polling: false,
   };
 
-  // Frame height & parent theme sync -------------------------------------------
+  // Frame height -------------------------------------------
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
@@ -155,13 +155,6 @@
       fitQueued = false;
       fitFrame();
     });
-  };
-  const applyTheme = () => {
-    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
-    try {
-      if (window.parent !== window) dark = window.parent.document.body.classList.contains("dark");
-    } catch { /* Framed by another origin. */ }
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
   };
 
   // Rendering helpers ----------------------------------------------------------
@@ -3411,14 +3404,7 @@
   };
 
   const start = () => {
-    applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
-    try {
-      new MutationObserver(applyTheme).observe(window.parent.document.body, {
-        attributes: true,
-        attributeFilter: ["class"],
-      });
-    } catch { /* Framed by another origin. */ }
 
     new MutationObserver(queueFit).observe(document.body, {
       subtree: true,
