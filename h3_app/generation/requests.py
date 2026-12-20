@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping
 
+from h3_app.settings import DEFAULT_SILENT_ACTING_STRENGTH
 from h3_gpu import default_flux3_model
 from h3_models import (
     DEFAULT_IDEOGRAM46_MODEL,
@@ -203,7 +204,7 @@ class H3SamplingInputs:
     codecopsd_vlm_drop: bool = True
     accelerator_preset: str = "Balanced"
     silent_acting: bool = False
-    silent_acting_strength: float = 1.4
+    silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH
 
 
 @dataclass

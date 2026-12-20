@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from contextlib import nullcontext
 import inspect
 import gradio as gr
+from h3_app.settings import DEFAULT_SILENT_ACTING_STRENGTH
 from h3_app.jobs import JOBS, CURRENT_JOB
 from h3_app.provenance import RUN_CONTEXT, render_snapshot
 
@@ -163,7 +164,7 @@ def owned_generation(callback, family: str, input_names=None, *, metadata_output
             "temporal_latent_upscale_steps": 2,
             "accelerator_preset": "Balanced",
             "silent_acting": False,
-            "silent_acting_strength": 1.4,
+            "silent_acting_strength": DEFAULT_SILENT_ACTING_STRENGTH,
             "video_encoder": "Original",
             "lightvae_decoder": "none",
             "latent_upscale_refine_lora": "Same as generation",

@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from h3_app import media_review, storyboard as sb, take_review
+from h3_app.settings import DEFAULT_SILENT_ACTING_STRENGTH
 from h3_app.http_cache import file_version
 from h3_app.storyboard import subtitles
 
@@ -195,7 +196,7 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "link": scene["link"], "flow": flow, "overlap": int(scene["overlap"]),
         "seed": int(scene["seed"]), "takes_per_run": int(scene["takes_per_run"]), "cast": list(scene["cast"]),
         "silent_acting": bool(scene.get("silent_acting", False)),
-        "silent_acting_strength": round(float(scene.get("silent_acting_strength", 1.4)), 2),
+        "silent_acting_strength": round(float(scene.get("silent_acting_strength", DEFAULT_SILENT_ACTING_STRENGTH)), 2),
         "mode": media["mode"], "runs_as": sb.runs_as(board, index), "state": state,
         "state_label": "Needs input" if state == sb.DRAFT and own else sb.STATE_NAMES[state],
         "previous_done": (not flow) or states[index - 1] == sb.DONE,

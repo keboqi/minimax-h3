@@ -662,7 +662,7 @@ class StoryboardWorkshopSkillTests(unittest.TestCase):
         by_key = {sc["key"]: sc for sc in board["scenes"]}
 
         self.assertTrue(by_key["vo_auto"]["silent_acting"])
-        self.assertEqual(by_key["vo_auto"]["silent_acting_strength"], 1.4)
+        self.assertEqual(by_key["vo_auto"]["silent_acting_strength"], 0.5)
         self.assertFalse(by_key["onscreen"]["silent_acting"])
         self.assertFalse(by_key["mixed"]["silent_acting"])
         self.assertFalse(by_key["broll_vo"]["silent_acting"])
@@ -689,7 +689,7 @@ class StoryboardWorkshopSkillTests(unittest.TestCase):
         exported = json.loads((export_dir / "spec.json").read_text(encoding="utf-8"))
         exp_by_key = {sc["key"]: sc for sc in exported["scenes"]}
         self.assertTrue(exp_by_key["vo_auto"]["silent_acting"])
-        self.assertEqual(exp_by_key["vo_auto"]["silent_acting_strength"], 1.4)
+        self.assertEqual(exp_by_key["vo_auto"]["silent_acting_strength"], 0.5)
         self.assertNotIn("silent_acting", exp_by_key["onscreen"])
 
 

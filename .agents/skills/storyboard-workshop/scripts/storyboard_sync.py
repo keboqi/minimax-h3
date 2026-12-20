@@ -1077,7 +1077,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             if sb.is_media(scene)
             else f"pic={spec['pictures']} vid={spec['videos']} aud={spec['audios']}"
             + (
-                f" silent={float(scene.get('silent_acting_strength', 1.4)):g}"
+                f" silent={float(scene.get('silent_acting_strength', 0.5)):g}"
                 if scene.get("silent_acting")
                 else ""
             )
@@ -1344,7 +1344,7 @@ def cmd_export_spec(args: argparse.Namespace) -> int:
         }
         if scene.get("silent_acting"):
             entry["silent_acting"] = True
-            entry["silent_acting_strength"] = round(float(scene.get("silent_acting_strength", 1.4)), 2)
+            entry["silent_acting_strength"] = round(float(scene.get("silent_acting_strength", 0.5)), 2)
         if media["first_image"]:
             rel = export_asset(media["first_image"], "media", media_out)
             if rel:
@@ -1628,7 +1628,7 @@ def cmd_import_spec(args: argparse.Namespace) -> int:
     print(f"{action} Storyboard '{final_board['name']}' (id={board_id})")
     print("  Changes:", json.dumps(changes, ensure_ascii=False))
     for i, (sc, st) in enumerate(zip(final_board["scenes"], states), 1):
-        sa_tag = f" · silent={float(sc.get('silent_acting_strength', 1.4)):g}" if sc.get("silent_acting") else ""
+        sa_tag = f" · silent={float(sc.get('silent_acting_strength', 0.5)):g}" if sc.get("silent_acting") else ""
         print(f"  #{i:02d} [{sc.get('key') or sc['id'][:8]}] {st:8s} · {sb.runs_as(final_board, i - 1)}{sa_tag} · {sc['title']}")
     return 0
 

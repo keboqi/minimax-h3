@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Generator
 
 from h3_app.catalog import (
+    DEFAULT_SILENT_ACTING_STRENGTH,
     BUILTIN_TURBO,
     COMFY_UPSCALE_OPTIONS,
     DEFAULT_SLA_PRESET,
@@ -144,7 +145,7 @@ class PreparedH3:
     temporal_upscale_mode: str = "auto_adaptive_4x (1x/2x/3x/4x)"
     temporal_upscale_steps: int = 2
     silent_acting_lora_name: str | None = None
-    silent_acting_strength: float = 1.4
+    silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH
 
 
 def _has_visual_conditioning(request: H3Request) -> bool:

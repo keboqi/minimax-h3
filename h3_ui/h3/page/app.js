@@ -557,7 +557,7 @@
     const saInput = $("silent-acting-strength");
     saInput.min = String(saLow);
     saInput.max = String(saHigh);
-    if (document.activeElement !== saInput) saInput.value = String(v("silent_acting_strength") ?? 1.4);
+    if (document.activeElement !== saInput) saInput.value = String(v("silent_acting_strength") ?? 0.5);
     $("silent-acting-strength-value").textContent = Number(saInput.value).toFixed(2);
     $("silent-acting-strength-row").hidden = !silentOn;
     const auto = v("mode") === "First / last frame" && app.s.media.first_image;

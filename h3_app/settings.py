@@ -25,6 +25,7 @@ from .decoder_intent import VideoDecoder
 H3_MIN_DURATION_SECONDS = 2
 H3_SINGLE_WINDOW_MAX_SECONDS = 15
 H3_MAX_DURATION_SECONDS = 60
+DEFAULT_SILENT_ACTING_STRENGTH = 0.5
 
 LIGHTX2V_4STEP = "LightX2V / 4-step 768p (FL2V v1.3 · Ref2V v1.0)"
 LIGHTX2V_8STEP = "LightX2V v1.1 / 8-step 768p"
@@ -195,7 +196,7 @@ class GenerationRequest:
     codecopsd_drop_rate: int = 66
     codecopsd_vlm_drop: bool = True
     silent_acting: bool = False
-    silent_acting_strength: float = 1.4
+    silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH
     fl2va_audio_1: Any = None
     fl2va_audio_2: Any = None
     fl2va_audio_3: Any = None

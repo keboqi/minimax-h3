@@ -7,7 +7,7 @@ from h3_app.settings import H3_MAX_DURATION_SECONDS, H3_MIN_DURATION_SECONDS
 
 import gradio as gr
 
-from h3_app.catalog import H3_EDIT_SIZE_CAP, H3_EDIT_SIZE_MATCH
+from h3_app.catalog import DEFAULT_SILENT_ACTING_STRENGTH, H3_EDIT_SIZE_CAP, H3_EDIT_SIZE_MATCH
 
 if TYPE_CHECKING:
     from ..services import H3ViewServices
@@ -96,10 +96,10 @@ def build_workspace_output(defaults, services, root, *, details_parent=None, det
                 0.0,
                 2.0,
                 step=0.05,
-                value=defaults.get("silent_acting_strength", 1.4),
+                value=defaults.get("silent_acting_strength", DEFAULT_SILENT_ACTING_STRENGTH),
                 visible=bool(defaults.get("silent_acting", False)),
                 label="Silent Acting strength",
-                info="Recommended starting strength: 1.4.",
+                info=f"Recommended starting strength: {DEFAULT_SILENT_ACTING_STRENGTH:g}.",
             )
         if details_link is not None:
             with gr.Row(elem_classes=["h3-settings-links"]):

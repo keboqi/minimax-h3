@@ -116,11 +116,11 @@ class SilentActingCatalogAndPolicyTests(unittest.TestCase):
         self.assertNotIn("silent_acting_lora", h3_models.PRELOAD_MODEL_KEYS)
 
         self.assertFalse(catalog.UI_DEFAULTS["silent_acting"])
-        self.assertEqual(catalog.UI_DEFAULTS["silent_acting_strength"], 1.4)
+        self.assertEqual(catalog.UI_DEFAULTS["silent_acting_strength"], 0.5)
         self.assertFalse(GenerationRequest().silent_acting)
-        self.assertEqual(GenerationRequest().silent_acting_strength, 1.4)
+        self.assertEqual(GenerationRequest().silent_acting_strength, 0.5)
         self.assertFalse(h3_page.setting_defaults()["silent_acting"])
-        self.assertEqual(h3_page.setting_defaults()["silent_acting_strength"], 1.4)
+        self.assertEqual(h3_page.setting_defaults()["silent_acting_strength"], 0.5)
 
     def test_resolve_settings_supports_all_video_modes_and_disables_for_image(self):
         for mode in ("Text to video", "First / last frame", "Reference media"):
@@ -155,7 +155,7 @@ class SilentActingCatalogAndPolicyTests(unittest.TestCase):
         old_args = tuple(catalog.UI_DEFAULTS.get(name) for name in GENERATION_FIELDS[:idx])
         parsed = GenerationArguments.from_positional(old_args)
         self.assertFalse(parsed.values["silent_acting"])
-        self.assertEqual(parsed.values["silent_acting_strength"], 1.4)
+        self.assertEqual(parsed.values["silent_acting_strength"], 0.5)
 
     def test_ensure_h3_silent_acting_delegates_to_ensure_models(self):
         with tempfile.TemporaryDirectory() as tmp:

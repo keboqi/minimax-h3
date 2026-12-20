@@ -9,6 +9,7 @@ import json
 from typing import Any, Callable
 
 from h3_app.catalog import (
+    DEFAULT_SILENT_ACTING_STRENGTH,
     AUTO_SOL_TOKEN_THRESHOLD,
     CHUNK_FEED_FORWARD_NODE,
     CORE_SAMPLER_NODE,
@@ -245,7 +246,7 @@ def add_model_stack(
     sla_preset: str = DEFAULT_SLA_PRESET,
     adapter_lora_name: str | None = None,
     silent_acting_lora_name: str | None = None,
-    silent_acting_strength: float = 1.4,
+    silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH,
     use_codecopsd: bool = False,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
     from h3_gpu import uses_pytorch_attention, validate_attention_mode
@@ -1419,7 +1420,7 @@ class H3GraphOptions:
     semantic_bridge_alpha: float = 0.10
     # T2VA / I2VA / Ref2VA: SOLRICKS Silent Acting motion LoRA.
     silent_acting_lora_name: str | None = None
-    silent_acting_strength: float = 1.4
+    silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH
     # Ref2VA only: reference-token codec pruning + reference-row LoRA.
     codecopsd: bool = False
     codecopsd_pruning: str = "default"
