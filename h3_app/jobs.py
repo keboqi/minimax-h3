@@ -24,9 +24,21 @@ class JobCancelled(RuntimeError):
 
 
 def request_requires_gpu(family, values):
-    """Resource policy for jobs that can run without the shared GPU."""
-    if family == "audio_music_duck":
+    """Whether a job needs the local inference lock from the start."""
+    if family in {"audio_music_duck", "drama3_remix", "podcast_refine", "dubbing_refine",
+                  "dubbing_enhance", "dubbing_lip_sync_assemble"}:
         return False
+    if family == "gallery":
+        # FFmpeg minterpolate uses CPU filters and an independent video encoder.
+        return not (len(values) >= 3 and values[0] == "Video" and values[2] == "48 fps interpolation")
+    if family == "dubbing_analyze":
+        from .dubbing.pipeline import analysis_requires_gpu
+
+        return analysis_requires_gpu(values)
+    if family == "dubbing_lines":
+        from .dubbing.pipeline import TRANSLATOR_GEMINI
+
+        return len(values) < 4 or values[3] != TRANSLATOR_GEMINI
     from .hosted_image import API_IMAGE_ENGINES
 
     if family in API_IMAGE_ENGINES:
@@ -616,7 +628,7 @@ class JobCoordinator:
             with self.gpu if requires_gpu else nullcontext():
                 job.check()
                 job.state = "preparing"
-                job.stage = "Preparing inputs and models" if requires_gpu else "Calling image API"
+                job.stage = "Preparing inputs and models" if requires_gpu else "Processing request"
                 if requires_gpu:
                     claim_family = job.family
                     if job.family == "gallery":
@@ -657,14 +669,23 @@ class JobCoordinator:
         """Own standalone GPU work; reuse a generation lease without relocking."""
         current = CURRENT_JOB.get()
         with self.lock:
-            owned = (
-                current is not None
-                and current.has_gpu
-                and self.active.get(current.id) is current
-            )
+            owned = current is not None and self.active.get(current.id) is current
         if owned:
             current.check()
-            yield current
+            if current.has_gpu:
+                yield current
+                return
+            # A CPU job can discover a missing model-generated asset. Keep its
+            # identity and cancellation signal while leasing only that step.
+            with self.gpu:
+                current.check()
+                for hook in list(self.gpu_claim_hooks):
+                    hook(family)
+                current.has_gpu = True
+                try:
+                    yield current
+                finally:
+                    current.has_gpu = False
             return
         with self.run(uuid.uuid4().hex, family) as job:
             token = CURRENT_JOB.set(job)

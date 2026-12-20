@@ -32,6 +32,10 @@
   const take = (answer) => {
     if (!answer) return;
     if (answer.state) app.s = answer.state;
+    if (answer.runs && answer.runs.generate?.id !== app.runs.generate?.id) {
+      app.progress = [];
+      app.take = 0;
+    }
     if (answer.runs) app.runs = answer.runs;
     if (answer.progress) app.progress = answer.progress;
     // A writer may finish before the first poll, so its answer is taken wherever it arrives.
@@ -595,9 +599,13 @@
       for (;;) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
         const before = app.runs;
-        const answer = await request("GET", "/run");
+        const selected = app.s.engine;
+        const answer = await request("GET", "/run?engine=" + encodeURIComponent(selected));
+        if (app.s.engine !== selected) continue;
         const settled = before.generate?.active && !answer.runs.generate?.active;
-        take(settled ? await request("GET", "/run?state=true") : answer);
+        const update = settled ? await request("GET", "/run?state=true") : answer;
+        if (app.s.engine !== selected) continue;
+        take(update);
         if (!Object.values(app.runs).some((run) => run?.active)) break;
       }
     } catch (error) {
@@ -625,9 +633,10 @@
     $("run").disabled = !(app.boot.gpu || engine().api) || !ready || Boolean(run?.active);
     $("stop").hidden = !run?.active;
     const status = $("run-status");
-    status.hidden = !run || (!run.active && !run.error && !run.status);
+    const background = app.runs.background?.active ? (engine().api ? "Local image job running" : "Cloud image job running") : "";
+    status.hidden = !background && !run?.active && !run?.error && !run?.status;
     status.className = run?.error ? "status error" : "status";
-    status.textContent = run?.error || run?.status || "";
+    status.textContent = [run?.error || run?.status, background].filter(Boolean).join(" · ");
   };
 
 
@@ -787,7 +796,7 @@
     $("layout").addEventListener("change", autosave);
     $("run").addEventListener("click", () => { app.progress = []; app.take = 0; startRun("/generate"); });
     $("stop").addEventListener("click", guard(async () => {
-      const answer = await post("/interrupt");
+      const answer = await post("/interrupt?run_id=" + encodeURIComponent(app.runs.generate.id));
       if (answer.message) toast(answer.message);
       take(answer);
     }));

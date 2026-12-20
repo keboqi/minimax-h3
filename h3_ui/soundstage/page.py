@@ -9,6 +9,8 @@ the page polls it, so it outlives the page that started it.
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import wraps
 import hashlib
@@ -50,6 +52,7 @@ from h3_app.soundstage.music_state import (
 from h3_app.soundstage.projects import layer_revisions
 from h3_app.soundstage.results import clips_dir, lossless_master_for, planning_audio, result_settings, take_keys
 from h3_app.errors import H3Error
+from h3_app.hosted_image import API_IMAGE_ENGINES
 from h3_app.generation import ace_music_flash as ace_music_flash_generation
 from h3_app.generation.requests import AceMusicFlashRequest
 from h3_app.project_transfer import clear_local_project_history_takes
@@ -82,7 +85,7 @@ from .page_script import boot_payload, install_script_routes, rewrite_project, s
 from .page_library import install_library_routes
 from .page_music import attach_music_clip, generate_track, mixed_audio, publish_mix
 from .page_store import editing, project_lock
-from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload
+from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload, video_settings
 from .result_view import clean_line
 from .page_adapter import generation_values, project_clip, SpeechProgress
 from .page_avatars import install_soundstage_avatar_routes
@@ -136,6 +139,14 @@ RUN_KIND = "speak"
 
 
 @dataclass
+class CloudRun(PageRun):
+    """The independent illustration job and the mix its stills belong to."""
+
+    stage: str = "plan"
+    source_result: str | None = None
+
+
+@dataclass
 class SpeakRun(PageRun):
     """Speaking, or Auto, which rewrites, makes the cast and speaks in turn (``stage``)."""
 
@@ -143,10 +154,23 @@ class SpeakRun(PageRun):
     task: str = "speak"
     stage: str | None = None
     slots: dict[str, str] = field(default_factory=dict)
+    cloud: CloudRun | None = None
+    stop_cloud: Callable[[], None] | None = None
+
+    def request_stop(self):
+        self.stop_requested = True
+        cancel = self.stop_cloud
+        if cancel:
+            cancel()
 
     def public(self, scene_id) -> dict[str, Any]:
-        return {**super().public(scene_id), "auto": self.auto, "task": self.task, "stage": self.stage,
-                "slots": dict(self.slots)}
+        payload = {**super().public(scene_id), "auto": self.auto, "task": self.task, "stage": self.stage,
+                   "slots": dict(self.slots)}
+        cloud = self.cloud
+        if cloud is not None:
+            payload["revision"] += cloud.revision
+            payload["status"] = f"{self.status} · Cloud illustrations: {cloud.status}"
+        return payload
 
 
 def _take_status(chunk: dict) -> str:
@@ -601,7 +625,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         """Atomic CPU-safe validate-and-apply for Workshop handoffs with digest and revision checks."""
         from .controls import SOUNDSTAGE_VOICE_SLOTS
         from .page_script import NEW_PROJECT, apply_writer_reply, failed as reply_failed
-        from .page_video import VIDEO_FIELDS, VIDEO_RANGES, video_settings
+        from .page_video import VIDEO_FIELDS, VIDEO_RANGES
         from h3_app.soundstage.visual_plan import check_plan_reply
 
         owner = owner_of(request)
@@ -907,7 +931,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         resolved_runtime=_resolved_runtime,
     )
 
-    def speak_job(run, owner: str, session, name: str, action: str, line=None, body=None) -> None:
+    def speak_job(run, owner: str, session, name: str, action: str, line=None, body=None, *, before_publish=None) -> None:
         """Speak, remix or regenerate a line from the project as it is saved now."""
         data, previous_result = project(name)
         start_script_rev = int(data.get("_script_rev") or 0)
@@ -936,7 +960,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 return
             soundtrack[MUSIC_FIELD] = track
             run.stage, run.job_id = "speak", None
-        if video_export is not None and previous_result:
+        if video_export is not None and previous_result and before_publish is None:
             # Upgrade an older timestamp plan against its own audio before replacing the mix.
             planning_mix(name, data, previous_result, video_export, store=store)
         values = generation_values(name, data, clips)
@@ -985,9 +1009,10 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 voice_descriptions=voice_descriptions,
             )
 
-        wrapped = owned_generation(render, "drama3")
+        family = "drama3_remix" if action == REMIX else "drama3"
+        wrapped = owned_generation(render, family)
         result = None
-        for update in run_job(run, owner, session, "drama3", values, wrapped, output_indices=(0,)):
+        for update in run_job(run, owner, session, family, values, wrapped, output_indices=(0,)):
             progress = SpeechProgress.read(update)
             if progress.status:
                 run.status = progress.status.splitlines()[0]
@@ -1003,6 +1028,13 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             return
         if result is None:
             raise H3Error("Speech returned no audio.")
+        if before_publish is not None:
+            # GPU admission has ended. Finish writing the source stills before
+            # replacing the mix and rebinding those stills to the speech clock.
+            previous_result = before_publish()
+            if run.stop_requested:
+                run.status = "Auto interrupted."
+                return
         if music_mix_id(soundtrack):
             run.status = "Mixing background music…"
         publish_mix(store, name, result, soundtrack, clips, stopped=lambda: run.stop_requested)
@@ -1011,11 +1043,15 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         script_changed = int(current_data.get("_script_rev") or 0) != start_script_rev
         if script_changed:
             run.message = "Speech ready, but the script was edited while speaking. Speak again to match your latest edits."
+            if before_publish is not None:
+                run.error = run.message
         elif video_export is not None:
             try:
                 carry_project_stills(store, name, previous_result, result, video_export)
             except H3Error as exc:
                 run.message = f"Speech ready. Illustrations need review: {exc}"
+                if before_publish is not None:
+                    run.error = run.message
         run.status = "Done."
 
     @app.post(f"{api}/speak", include_in_schema=False)
@@ -1039,11 +1075,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         return {"run": run_payload(owner, name)}
 
     def start_auto(owner: str, name: str, session, body: dict | None) -> SpeakRun:
-        """Auto: rewrite the script (unless it is prepared), make every missing voice and sound, then speak.
-
-        Each step starts only after the one before it worked, as the tab's Auto does; ``body``
-        carries the writer service for the rewrite, as the page's request does.
-        """
+        """Prepare the script, then overlap cloud illustrations with the audio pipeline."""
         if not gpu:
             raise H3Error("Open Soundstage in Studio to run Auto on the GPU.")
         if cast_jobs.runs.active(owner, name, "cast") is not None:
@@ -1083,6 +1115,21 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                         return
                 if stopped(run):
                     return
+            draw = illustrate and "illustrate" in active_stages
+            settings = video_settings(project(name)[0], video_export.engines) if draw else None
+            if draw and "speech" in active_stages and settings["engine"] in API_IMAGE_ENGINES:
+                parallel_audio(run, settings)
+            else:
+                audio_steps(run)
+                if draw and not run.error and not stopped(run):
+                    video_runs.produce(run, owner, name, session, body)
+            if run.error or stopped(run):
+                return
+            if draw:
+                run.message = " ".join(filter(None, [run.message, "Illustrations ready."]))
+            run.status = "Done."
+
+        def audio_steps(run, before_publish=None):
             if "cast_and_audio" in active_stages:
                 run.stage, run.status = "cast", "Making the missing voices and sounds…"
                 # Speakers the group already has a voice for (saved by an earlier chapter, say) reuse it.
@@ -1098,15 +1145,52 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                     return
             if "speech" in active_stages:
                 run.stage, run.status, run.job_id = "speak", "Speaking…", None
-                speak_job(run, owner, session, name, GENERATE, body=body)
+                speak_job(run, owner, session, name, GENERATE, body=body, before_publish=before_publish)
+
+        def parallel_audio(run, settings):
+            # Keep the GPU job ID on the parent so both jobs remain interruptible.
+            cloud = CloudRun(owner, name, "illustrate", status="Preparing…")
+            run.cloud = cloud
+
+            def cancel_cloud():
+                if cloud.stop_requested or cloud.done.is_set():
+                    return
+                cloud.stop_requested = True
+                if interrupt is not None and cloud.job_id:
+                    interrupt(session, family="drama3_visuals", job_id=cloud.job_id)
+
+            def draw_cloud():
+                try:
+                    if run.stop_requested:
+                        return
+                    video_runs.produce(cloud, owner, name, session, body, cloud_settings=settings)
+                    cloud.status = "Ready."
+                except Exception:
+                    cloud.status = "Stopped."
+                    raise
+                finally:
+                    cloud.done.set()
+
+            run.stop_cloud = cancel_cloud
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="soundstage-cloud") as pool:
+                future = pool.submit(copy_context().run, draw_cloud)
+
+                def join_cloud():
+                    run.stage, run.status, run.job_id = "illustrate", "Speech ready", None
+                    # Defer a cloud failure until the successful speech is saved.
+                    future.exception()
+                    return cloud.source_result
+
+                try:
+                    audio_steps(run, before_publish=join_cloud)
+                finally:
+                    cancel_cloud()
+                    run.stop_cloud = None
+                    run.revision += cloud.revision
+                    run.cloud = None
                 if run.error or stopped(run):
                     return
-            if illustrate and "illustrate" in active_stages:
-                video_runs.produce(run, owner, name, session, body)
-                if run.error or stopped(run):
-                    return
-                run.message = " ".join(filter(None, [run.message, "Illustrations ready."]))
-            run.status = "Done."
+                future.result()
 
         return runs.start(SpeakRun(owner, name, RUN_KIND, auto=True, stage="script"), work)
 
@@ -1220,9 +1304,11 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         if run is None:
             message = "This project isn't speaking."
         else:
-            run.stop_requested = True
+            run.request_stop()
             if run.job_id is None:
-                if run.auto:
+                if run.cloud:
+                    message = "Stopping Auto and cloud illustrations."
+                elif run.auto:
                     message = "Auto stops when the writer answers."
                 elif run.task == "music" or run.stage == "music":
                     message = "Music generation stops when the writer answers."

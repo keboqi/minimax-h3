@@ -17,7 +17,7 @@ from .job_admission import (
     require_owner,
     watch_acceptance,
 )
-from .job_bindings import GPU_QUEUE
+from .job_bindings import MIXED_QUEUE
 from .operations_view import page_heading
 
 JOB_SELECTION_JS = """
@@ -471,7 +471,7 @@ def build_jobs_view(root, *, get, post, summary, jobs_tab=None, other_tabs=()):
             outputs=outputs,
             api_name=False,
             trigger_mode="multiple",
-            **GPU_QUEUE,
+            **MIXED_QUEUE,
         )
         dispatched.failure(
             dispatch_failed,

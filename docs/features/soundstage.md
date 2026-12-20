@@ -30,11 +30,12 @@ Advanced draft. **Basic** and **Advanced** at the top switch the script mode.
 
 **Auto-produce**, at the top on every screen, does the whole production in one run: it rewrites the script with the writer (unless the writer already wrote it and it hasn't
 changed since, or the edits are small wording corrections), makes every missing voice and, in Advanced,
-every missing sound, then speaks. **Generate illustrations after speech** reuses the saved shot plan
-and existing drawings, adapting their timing; Batch has an explicit illustration override for its
-selected projects. Unchanged speech lines reuse their saved takes. See
+every missing sound, then speaks. **Generate illustrations** reuses the saved shot plan and existing
+drawings. Cloud image models can start once the script is ready, alongside voices, sounds and speech.
+Local image models wait for speech to finish. Auto fits the illustrations to the spoken timing.
+Batch has an explicit illustration override for its selected projects. Unchanged speech lines reuse their saved takes. See
 [Correcting a Sound Stage script](../examples/soundstage-incremental-edits.md) for adaptation limits.
-Each step starts only when the one before it worked. While it runs, the top bar shows its step and
+While Auto runs, the top bar shows its step and
 progress with **Interrupt**, the screens fill in as each step lands, and other voice, sound and
 speech jobs wait; it opens Mix & review when it finishes, or says which step stopped it and why.
 Interrupting it while the writer works stops it once the writer answers, before any GPU work. Its

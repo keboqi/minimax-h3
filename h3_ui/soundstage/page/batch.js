@@ -114,7 +114,7 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
       h("p", {class: "small muted"}, "Projects are produced in the order listed, by name, so Chapter 2 comes before Chapter 10. A speaker the group already has a voice for uses it, including voices an earlier project in the batch saved. A project the writer hasn't prepared is rewritten with the writer service set on Script in this tab."),
       h("label", {class: "check"}, h("input", {type: "checkbox", checked: batchState.illustrate,
         onchange: (event) => { batchState.illustrate = event.target.checked; }}),
-        "Generate illustrations after speech for every selected project (reuse existing plans)"),
+        "Generate illustrations for every selected project (reuse existing plans)"),
       gpu ? null : h("p", {class: "small batch-note warn"}, "Prepare only here: open Soundstage in Studio to start the batch."),
       h("div", {class: "batch-tools"},
         h("span", {class: "spacer"}),

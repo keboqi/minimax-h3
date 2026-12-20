@@ -302,6 +302,91 @@ class DecoderTests(unittest.TestCase):
 
 
 class MaintenanceTests(unittest.TestCase):
+    def test_independent_jobs_finish_while_gpu_is_held(self):
+        from h3_app.dubbing import pipeline
+
+        jobs = JobCoordinator()
+        claims = []
+        jobs.add_gpu_claim_hook(claims.append)
+        analysis = [None] * 21
+        analysis[2], analysis[4], analysis[6:9] = False, pipeline.PIPELINE_MAI, ["English", True, "Gemini"]
+
+        def execute(family, values):
+            accepted = jobs.accept("session", family, values)
+            with jobs.run("session", family, accepted=accepted) as job:
+                self.assertFalse(job.has_gpu)
+                self.assertFalse(job.requires_gpu)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with jobs.run("session", "h3"):
+                for family, values in (
+                    ("image", ["gpt_image"]), ("drama3_visuals", ["mix.mp3", "nano_banana"]),
+                    ("remake_edit", ["photo", "edit", "gpt_image"]),
+                    ("audio_music_duck", []), ("podcast_refine", []), ("drama3_remix", []),
+                    ("gallery", ["Video", "video.mp4", "48 fps interpolation"]),
+                    ("dubbing_analyze", analysis), ("dubbing_analyze", ["src", None, False, "", True, ""]),
+                    ("dubbing_lines", ["session", [], "English", "Gemini"]),
+                    ("dubbing_refine", []), ("dubbing_enhance", []), ("dubbing_lip_sync_assemble", []),
+                ):
+                    with self.subTest(family=family, values=values):
+                        future = pool.submit(execute, family, values)
+                        future.result(timeout=2)
+                self.assertEqual(claims, ["h3"])
+
+    def test_remix_borrows_gpu_for_missing_alignment_without_changing_job(self):
+        from h3_app.drama3.serving.alignment import _run_aligner
+
+        jobs = JobCoordinator()
+        claims = []
+        jobs.add_gpu_claim_hook(claims.append)
+        started, invoked = Event(), Event()
+
+        def align(*args):
+            self.assertTrue(CURRENT_JOB.get().has_gpu)
+            invoked.set()
+            return CURRENT_JOB.get().id
+
+        def remix():
+            with jobs.run("session", "drama3_remix") as job:
+                token = CURRENT_JOB.set(job)
+                try:
+                    started.set()
+                    self.assertEqual(_run_aligner("align_words"), job.id)
+                    self.assertFalse(job.has_gpu)
+                finally:
+                    CURRENT_JOB.reset(token)
+
+        with (patch("h3_app.jobs.JOBS", jobs), patch("h3_app.dubbing.tools.run", side_effect=align),
+              patch("h3_app.dubbing.tools.stop") as stop, ThreadPoolExecutor(max_workers=1) as pool):
+            with jobs.run("session", "h3"):
+                future = pool.submit(remix)
+                self.assertTrue(started.wait(2))
+                self.assertFalse(invoked.is_set())
+            future.result(timeout=3)
+            stop.assert_called_once()
+        self.assertEqual(claims, ["h3", "drama3_words"])
+        self.assertFalse(jobs.gpu.locked())
+
+    def test_hybrid_requests_keep_local_gpu_steps_exclusive(self):
+        from h3_app.dubbing import pipeline
+        from h3_app.jobs import request_requires_gpu
+
+        values = [None] * 21
+        values[2], values[4], values[6:9] = False, pipeline.PIPELINE_GEMINI, ["English", True, "Gemini"]
+        for index, value in ((2, True), (4, pipeline.PIPELINE_LOCAL), (8, pipeline.TRANSLATOR_HYMT)):
+            changed = values.copy()
+            changed[index] = value
+            self.assertTrue(request_requires_gpu("dubbing_analyze", changed))
+        values[6:9] = [pipeline.SAME_LANGUAGE, False, pipeline.TRANSLATOR_HYMT]
+        self.assertFalse(request_requires_gpu("dubbing_analyze", values))
+        values[20] = True
+        self.assertTrue(request_requires_gpu("dubbing_analyze", values))
+        self.assertTrue(request_requires_gpu("dubbing_analyze", []))
+        self.assertTrue(request_requires_gpu("dubbing_lines", ["session", [], "English", pipeline.TRANSLATOR_HYMT]))
+        self.assertTrue(request_requires_gpu("gallery", ["Video", "video.mp4", "SeedVR2"]))
+        self.assertTrue(request_requires_gpu("drama3_visuals", ["mix.mp3", "qwen"]))
+        self.assertTrue(request_requires_gpu("unknown", []))
+
     def test_maintenance_waits_and_nested_generation_does_not_relock(self):
         jobs = JobCoordinator()
         waiting, acquired = Event(), Event()

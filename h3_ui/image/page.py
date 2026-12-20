@@ -63,12 +63,23 @@ STATIC_TYPES = {"app.js": "application/javascript", "app.css": "text/css"}
 ROUTE = "/image"
 API = f"{ROUTE}/api"
 RUN_KEY = "image"
+HOSTED_KEY = "image-api"
 GENERATE, ENHANCE = "generate", "enhance"
 BUSY = {GENERATE: "An image is already being made.", ENHANCE: "The prompt writer is already running."}
 GENERATE_MODE, EDIT_MODE = "Text to image", "Image edit"
 MANUAL = catalog.QWEN_EDIT_SIZE_MANUAL
 WRITER_ENGINES = ("h3", "qwen", "flux3", "moss_image")
 REFERENCE_LIMIT = 24  # Kept in the draft; each model's own limit is checked when it runs.
+
+
+def generation_key(engine: str) -> str:
+    return HOSTED_KEY if engine in API_IMAGE_ENGINES else RUN_KEY
+
+
+def select_engine(state, engine):
+    if generation_key(engine) != generation_key(state["engine"]):
+        state["results"], state["other_results"] = state.get("other_results", []), state["results"]
+    state["engine"] = engine
 
 GROUPS = (
     ("Model & sampling", "Which weights load, Turbo, and how the image is sampled."),
@@ -325,13 +336,17 @@ class ImagePageState(OwnerPageState):
         # Earlier drafts stored absolute paths under the old output directory.
         uploads = self.owner_root(owner) / "uploads"
         references = [uploads / Path(path).name for path in saved.get("references") or [] if path]
-        return {
-            "engine": saved.get("engine") if saved.get("engine") in self.services.engines else self.services.engines[0],
+        state = {
+            "engine": saved.get("engine") or self.services.engines[0],
             "mode": EDIT_MODE if saved.get("mode") == EDIT_MODE else GENERATE_MODE,
             "prompt": str(saved.get("prompt") or ""), "references": files(references),
             "options": options, "writer": writer, "results": files(saved.get("results")),
+            "other_results": files(saved.get("other_results")),
             "ui": saved.get("ui") if isinstance(saved.get("ui"), dict) else {},
         }
+        if state["engine"] not in self.services.engines:
+            select_engine(state, self.services.engines[0])
+        return state
 
     def save(self, owner: str, state: dict[str, Any]) -> None:
         # The CPU workspace edits only API options in this shared Studio draft.
@@ -341,8 +356,9 @@ class ImagePageState(OwnerPageState):
         """Another page hands over one picture to edit with ``engine``."""
         with self.lock, ExitStack() as rollback:
             state = self.load(owner)
-            state.update(engine=engine if engine in self.services.engines else state["engine"],
-                         references=[self.keep(owner, path, rollback)], mode=EDIT_MODE)
+            if engine in self.services.engines:
+                select_engine(state, engine)
+            state.update(references=[self.keep(owner, path, rollback)], mode=EDIT_MODE)
             self.save(owner, state)
             rollback.pop_all()
 
@@ -413,7 +429,7 @@ class ImagePageState(OwnerPageState):
         if action == "engine":
             if changes.get("engine") not in self.services.engines:
                 raise H3Error("Choose an image model.")
-            state["engine"] = changes["engine"]
+            select_engine(state, changes["engine"])
         elif action == "mode":
             if changes.get("mode") not in (GENERATE_MODE, EDIT_MODE):
                 raise H3Error("Choose Generate or Edit.")
@@ -737,11 +753,15 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
         if (not gpu and engine not in API_IMAGE_ENGINES) or "image" not in JOBS.callbacks:
             raise H3Error("Open Image in Studio to generate on the GPU.")
 
-    def run_payloads(owner: str) -> dict[str, Any]:
-        return {kind: items.latest_public(owner, RUN_KEY) for kind, items in runs.items()}
+    def run_payloads(owner: str, key: str) -> dict[str, Any]:
+        other = RUN_KEY if key == HOSTED_KEY else HOSTED_KEY
+        background = runs[GENERATE].active(owner, other)
+        return {GENERATE: runs[GENERATE].latest_public(owner, key),
+                ENHANCE: runs[ENHANCE].latest_public(owner, RUN_KEY),
+                "background": background.public(None) if background else None}
 
     def answer(owner: str, state: dict[str, Any], **extra) -> dict[str, Any]:
-        return {"state": pages.describe(owner, state), "runs": run_payloads(owner), **extra}
+        return {"state": pages.describe(owner, state), "runs": run_payloads(owner, generation_key(state["engine"])), **extra}
 
     def edit(request: Request, change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
         return pages.edit(owner_of(request), change, answer)
@@ -895,11 +915,12 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
     install_media_routes(app, API, pages)
 
     # Long work -------------------------------------------------------------
-    def start(owner: str, kind: str, work: Callable[[ImageRun], None]) -> dict[str, Any]:
-        run = ImageRun(owner, RUN_KEY, kind)
+    def start(owner: str, kind: str, work: Callable[[ImageRun], None], engine: str) -> dict[str, Any]:
+        key = generation_key(engine)
+        run = ImageRun(owner, key if kind == GENERATE else RUN_KEY, kind)
         run.status = "Starting…"
         runs[kind].start(run, work)
-        return {"runs": run_payloads(owner)}
+        return {"runs": run_payloads(owner, key)}
 
     @app.post(f"{API}/generate", include_in_schema=False)
     @guarded
@@ -939,7 +960,8 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
                 if run.results:
                     with pages.lock:
                         latest = pages.load(owner)
-                        latest["results"] = list(run.results)
+                        selected = generation_key(latest["engine"]) == run.storyboard_id
+                        latest["results" if selected else "other_results"] = list(run.results)
                         pages.save(owner, latest)
             refs = [(f"Reference {idx}", ref_path) for idx, ref_path in enumerate(references, start=1) if ref_path]
             for path in run.results:
@@ -951,7 +973,7 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
             if not run.status.startswith(label):
                 run.status = f"{label} · {run.status}"
 
-        return start(owner, GENERATE, work)
+        return start(owner, GENERATE, work, engine)
 
     @app.post(f"{API}/enhance", include_in_schema=False)
     @guarded
@@ -983,22 +1005,27 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
             run.suggestion = suggestion
             run.status = f"{plain(status)} Preview ready; choose Accept or Keep original."
 
-        return start(owner, ENHANCE, work)
+        return start(owner, ENHANCE, work, engine)
 
     @app.get(f"{API}/run", include_in_schema=False)
     @guarded
-    def read_runs(request: Request, state: bool = False):
+    def read_runs(request: Request, state: bool = False, engine: str | None = None):
         owner = owner_of(request)
-        found: dict[str, Any] = {"runs": run_payloads(owner)}
-        generation = runs[GENERATE].latest(owner, RUN_KEY)
+        found: dict[str, Any] = {}
+        if state or engine is None:
+            with pages.lock:
+                draft = pages.load(owner)
+                engine = draft["engine"]
+                if state:
+                    found["state"] = pages.describe(owner, draft)
+        key = generation_key(engine)
+        found["runs"] = run_payloads(owner, key)
+        generation = runs[GENERATE].latest(owner, key)
         if generation is not None:
             found["progress"] = [{"path": path, "name": Path(path).name,
                                   "svg": Path(path).suffix.lower() == ".svg",
                                   "url": media_file_url(API, pages.grant(owner, path))}
                                  for path in generation.results]
-        if state:
-            with pages.lock:
-                found["state"] = pages.describe(owner, pages.load(owner))
         return found
 
     @app.post(f"{API}/rank", include_in_schema=False)
@@ -1040,10 +1067,14 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
 
     @app.post(f"{API}/interrupt", include_in_schema=False)
     @guarded
-    def stop(request: Request):
+    def stop(request: Request, run_id: str | None = None):
         owner = owner_of(request)
-        run = runs[GENERATE].active(owner, RUN_KEY)
+        with pages.lock:
+            key = generation_key(pages.load(owner)["engine"])
+        run = runs[GENERATE].active(owner, key)
+        if run_id and (run is None or run.id != run_id):
+            raise H3Error("The selected image job changed. Refresh its status before stopping it.")
         message = interrupt_active_run(request, run, "image", services.interrupt)
-        return {"message": message, "runs": run_payloads(owner)}
+        return {"message": message, "runs": run_payloads(owner, key)}
 
     return pages

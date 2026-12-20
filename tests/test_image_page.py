@@ -506,6 +506,44 @@ class ImagePageTests(unittest.TestCase):
         self.finished("generate")
         self.assertEqual(self.generated[0]["references"], [])
 
+    def test_hosted_image_finishes_while_local_image_holds_gpu(self):
+        from threading import Event
+
+        started, release = Event(), Event()
+
+        def render(engine, *args):
+            if engine == "qwen":
+                started.set()
+                if not release.wait(8):
+                    raise RuntimeError("Hosted generation was blocked behind the GPU")
+            yield from self.generate(engine, *args)
+
+        names = ("engine", "mode", "prompt", "reference_images", *self.services.job_fields)
+        JOBS.callbacks["image"] = owned_generation(render, "image", input_names=names)
+        self.post("/prompt", prompt="Two foxes")
+        local_id = self.post("/generate")["runs"]["generate"]["id"]
+        try:
+            self.assertTrue(started.wait(3))
+            self.assertEqual(self.client.post(f"{API}/generate").status_code, 400)
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test"}):
+                self.change("engine", engine="nano_banana")
+                answer = self.post("/generate")
+                self.assertEqual(answer["runs"]["background"]["id"], local_id)
+                self.assertEqual(self.client.post(f"{API}/interrupt?run_id={local_id}").status_code, 400)
+                hosted = self.finished("generate")
+                self.assertIsNone(hosted["runs"]["generate"]["error"])
+                self.assertTrue(hosted["runs"]["background"]["active"])
+                self.assertEqual([job["engine"] for job in self.generated], ["nano_banana"])
+                hosted_path = hosted["state"]["results"]["images"][0]["path"]
+        finally:
+            release.set()
+            self.change("engine", engine="qwen")
+            local = self.finished("generate")
+        self.assertIsNone(local["runs"]["generate"]["error"])
+        self.assertNotEqual(local["state"]["results"]["images"][0]["path"], hosted_path)
+        restored = self.change("engine", engine="nano_banana")
+        self.assertEqual(restored["results"]["images"][0]["path"], hosted_path)
+
     def test_completed_images_survive_an_interrupted_or_failed_batch(self):
         from h3_app.jobs import JobCancelled
 

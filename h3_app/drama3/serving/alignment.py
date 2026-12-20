@@ -84,9 +84,23 @@ def saved_alignment(take, chunk):
         return None
 
 
+def _run_aligner(*args, **kwargs):
+    """Remixes borrow the GPU only on a cache miss, including worker shutdown."""
+    from h3_app.dubbing import tools
+    from h3_app.jobs import CURRENT_JOB, JOBS
+
+    job = CURRENT_JOB.get()
+    if job is None or job.has_gpu:
+        return tools.run(*args, **kwargs)
+    with JOBS.maintenance("drama3_words"):
+        try:
+            return tools.run(*args, **kwargs)
+        finally:
+            tools.stop()
+
+
 def align_take(take, root, runtime, *, free_gpu, hf_token=None):
     """(start, end) samples of each script line in the tidied take, and each line's words in seconds."""
-    from h3_app.dubbing import tools
     from .renderer import tidied_take_samples
 
     lines = [spoken_text(line) for line in take.chunk.lines or (take.chunk.text,)]
@@ -108,8 +122,8 @@ def align_take(take, root, runtime, *, free_gpu, hf_token=None):
         with tempfile.TemporaryDirectory(prefix="drama3-align-") as directory:
             source = Path(directory) / "take.wav"
             source.write_bytes(wav)
-            reply = tools.run("align_lines", {"audio": str(source), "lines": lines}, runtime,
-                              free_gpu=free_gpu, hf_token=hf_token)
+            reply = _run_aligner("align_lines", {"audio": str(source), "lines": lines}, runtime,
+                                 free_gpu=free_gpu, hf_token=hf_token)
         bounds, words = reply["bounds"], reply.get("words") or [[] for _ in lines]
         # Validate before caching: incomplete results must remain retryable.
         words = _validate(lines, bounds, words, duration)
@@ -129,7 +143,6 @@ _default_align_take = align_take
 
 def align_takes(takes, root, runtime, *, free_gpu, hf_token=None, cache_only=False) -> list[tuple[list[tuple[int, int]] | None, list | None, str | None]]:
     """Batch-align multiple tidied takes in a single resident worker call, reusing per-take caches."""
-    from h3_app.dubbing import tools
     from h3_app.dubbing.tools_worker import aligned_line_words
     from h3_app.jobs import CURRENT_JOB
     from .renderer import tidied_take_samples
@@ -190,7 +203,7 @@ def align_takes(takes, root, runtime, *, free_gpu, hf_token=None, cache_only=Fal
             source = Path(directory) / f"take_{pos}.wav"
             source.write_bytes(wav)
             clips.append({"audio": str(source), "text": " ".join(lines), "duration": duration})
-        reply = tools.run("align_words", {"clips": clips}, runtime, free_gpu=free_gpu, hf_token=hf_token)
+        reply = _run_aligner("align_words", {"clips": clips}, runtime, free_gpu=free_gpu, hf_token=hf_token)
 
     reply_words = reply.get("words") or [None] * len(uncached)
     reply_errors = reply.get("errors") or [""] * len(uncached)

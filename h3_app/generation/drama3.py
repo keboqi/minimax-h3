@@ -82,7 +82,8 @@ def generate_drama3(request, services, runtime, *, progress=no_progress, free_gp
         from h3_app.drama3.serving.generate import generate_drama3_served
         from h3_models import resolve_hf_token
 
-        services.models.unload_prompt_rewriter()
+        if not request.remix_only:
+            services.models.unload_prompt_rewriter()
         if resolved_engine == ENGINE_BREEZE_TTS2:
             from h3_app.audio.serving import load_breeze_settings
 

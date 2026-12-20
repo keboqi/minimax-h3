@@ -220,7 +220,8 @@ def _bind_generation_api(actions):
     ):
         if callback is not None:
             for name in _api_names(api_name):
-                bind_gpu_action(gr.Button(visible=False).click, owned_view_generation(callback, "drama3", inputs),
+                family = "drama3_remix" if api_name == "remix_soundstage" else "drama3"
+                bind_gpu_action(gr.Button(visible=False).click, owned_view_generation(callback, family, inputs),
                                 inputs=inputs, outputs=speech_out, api_name=name, show_progress="hidden")
     for name in _api_names("enhance_soundstage_text"):
         bind_prompt_action(gr.Button(visible=False).click, actions.enhance_soundstage_text, inputs=writer,

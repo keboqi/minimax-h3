@@ -100,7 +100,10 @@ class Batches(RunQueues):
 
     def stopping(self, run: Run) -> None:
         # Auto checks this between its steps, so a stop during the rewrite ends it before the GPU.
-        run.stop_requested = True
+        if hasattr(run, "request_stop"):
+            run.request_stop()
+        else:
+            run.stop_requested = True
 
     def _execute(self, queue: RunQueue):
         if queue.options.get("strategy") != STRATEGY_STAGE_GROUPED:

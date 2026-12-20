@@ -55,12 +55,14 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
     payload = ctx.payload
 
     def frames(run: DubRun, owner, request_session, kind: str, callback: Callable, values: list, *, job=True):
-        """The handler's output frames: as an owned job with a GPU, else directly in this run."""
+        """Use Studio's job registry for both local and hosted work."""
         if job and gpu:
             from . import page as _page
 
-            yield from _page.run_job(run, owner, request_session, FAMILIES[kind],
-                               values, _page.owned_generation(callback, FAMILIES[kind]))
+            family = {"refine": "dubbing_refine", "enhance": "dubbing_enhance",
+                      "lip-sync-assemble": "dubbing_lip_sync_assemble"}.get(run.task, FAMILIES[kind])
+            yield from _page.run_job(run, owner, request_session, family,
+                                     values, _page.owned_generation(callback, family))
             return
         from h3_app.llm import gemini as llm_gemini
 

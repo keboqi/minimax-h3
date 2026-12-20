@@ -68,7 +68,7 @@ def ensure_project_idle(kind: str, project_id: str) -> None:
         soundstage_families = {
             "drama3", "drama3_visuals", "voice_design", "stable_audio",
             "drama3_voice", "drama3_sound", "drama3_prepare", "drama3_preload",
-            "drama3_words", "breeze_tts2",
+            "drama3_words", "drama3_remix", "breeze_tts2",
         }
         if any(job.family in soundstage_families for job in active_jobs):
             raise H3Error("Wait for the current Soundstage run to finish before clearing history takes.")
@@ -77,14 +77,15 @@ def ensure_project_idle(kind: str, project_id: str) -> None:
 
         dubbing_families = {
             FAMILY_ANALYZE, FAMILY_LINES, FAMILY_DUB, FAMILY_WORDS,
-            "dubbing_lip_sync", "dubbing_lip_sync_detect",
+            "dubbing_lip_sync", "dubbing_lip_sync_detect", "dubbing_lip_sync_assemble",
+            "dubbing_refine", "dubbing_enhance",
         }
         if any(job.family in dubbing_families for job in active_jobs):
             raise H3Error("Wait for the current Dubbing operation to finish before clearing history takes.")
     elif kind == "podcast":
         podcast_families = {
             "podcast_render", "podcast_align", "podcast_sfx",
-            "podcast_voice_design", "podcast_haru",
+            "podcast_voice_design", "podcast_haru", "podcast_refine",
         }
         for job in active_jobs:
             if job.family not in podcast_families:

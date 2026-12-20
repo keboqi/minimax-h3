@@ -1097,9 +1097,19 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         _, normal_count = ensure_geometry_for_mix(run, owner, session, audio, None, normal_model, target_images=target_images)
         return normal_count
 
-    def produce(run, owner, name, session, body):
-        """Auto's illustration step, sharing its run, cancellation and GPU job identity."""
-        _, audio, mix_settings, settings = mix_of(name, strict=True)
+    def produce(run, owner, name, session, body, *, cloud_settings=None):
+        """Draw against a fixed source until Auto binds the stills to the new speech."""
+        data, result = project(name)
+        settings = cloud_settings or video_settings(data, export.engines)
+        if cloud_settings is not None:
+            if settings["engine"] not in API_IMAGE_ENGINES:
+                raise H3Error("Only cloud image models can draw during speech generation.")
+            # A previous take may contain different dialogue. Plan new shots
+            # from the prepared script, retaining old clocks for existing art.
+            if result and not data.get("visual_plan") and not visuals.read_plan(result):
+                result = None
+            run.source_result = result
+        audio, mix_settings = planning_mix(name, data, result, export, strict=True, store=store)
         saved = visuals.read_plan(audio)
         if saved is None:
             run.stage, run.status, run.job_id = "plan", "Planning illustrations…", None
@@ -1128,13 +1138,15 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         if run.stop_requested:
             run.status = "Auto interrupted."
             return
-        current = video_payload(name, project(name)[0], str(audio), export, store=store)
+        current = video_payload(name, project(name)[0], result, export, store=store)
         if current["plan"]["rows"] and not any(current["plan"]["counts"].get(k) for k in ("changed", "todo")):
             return
         run.stage, run.status, run.job_id = "illustrate", "Drawing illustrations…", None
         values = [audio.name, settings["engine"], settings["style"], settings["limit"], settings["continuity"],
                   settings["orientation"], json.dumps("missing"), *export.values(owner)]
-        drawing_job(export, run, owner, session, export.generate, visuals.VIDEO_INPUT_NAMES, values)
+        generate = (partial(export.generate, mix=(audio, mix_settings))
+                    if settings["engine"] in API_IMAGE_ENGINES else export.generate)
+        drawing_job(export, run, owner, session, generate, visuals.VIDEO_INPUT_NAMES, values)
 
     runs = VideoRuns(produce, busy=busy, lock=admission_lock,
                      blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None,

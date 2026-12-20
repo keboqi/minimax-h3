@@ -454,6 +454,20 @@ def finish_separation(session: sessions.Session, *, runtime, free_gpu, hf_token=
     sessions.modify(session, apply)
 
 
+def analysis_requires_gpu(values) -> bool:
+    """Classify the page and Gradio analyze_source inputs, including optional local steps."""
+    if len(values) == 6:  # prepare_speech only extracts audio unless stems were requested.
+        return bool(values[2])
+    if len(values) < 21:
+        return True
+    separate, transcription = values[2], values[4]
+    if separate or transcription not in CLOUD_PIPELINES:
+        return True
+    same_language = str(values[6]).strip() == SAME_LANGUAGE
+    translate = bool(values[20]) if same_language else bool(values[7]) and transcription != PIPELINE_MANUAL
+    return translate and values[8] != TRANSLATOR_GEMINI
+
+
 def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[str | Analysis]:
     if request.pipeline not in PIPELINES:
         raise H3Error(f"Unknown transcription pipeline: {request.pipeline}")

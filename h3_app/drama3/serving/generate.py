@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import contextvars
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -23,7 +23,7 @@ from h3_app.soundstage import sounds as soundstage_sounds
 from h3_app.soundstage.results import CHARACTER_POSITIONS, SOUNDSTAGE_FAMILY, is_narrator, result_settings, script_fingerprint
 from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate, fresh_audio
-from h3_app.jobs import CURRENT_JOB, check_cancelled
+from h3_app.jobs import CURRENT_JOB, JOBS, check_cancelled
 from h3_app.provenance import write_snapshot
 from h3_app.workflows.drama3 import MAX_FRAMES, SPEAKER_TAG, request_cast, speaker_label
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
@@ -437,20 +437,19 @@ def _resolve_sounds_for_tree(
     if missing_specs and getattr(request, "remix_only", False) and is_cpu_only():
         raise H3Error("Remix needs saved sound clips for: " + ", ".join(missing_keys))
     if missing_specs:
-        generated_result: list[Any] = []
-        yield from _with_heartbeat(
-            f"Generating {len(missing_specs)} sound(s) with Stable Audio 3 Medium",
-            lambda _report: generated_result.append(
-                stable_audio.generate_sound_references(
-                    missing_specs,
-                    runtime,
-                    free_gpu=free_gpu,
-                    use_cache=True,
-                    hf_token=hf_token,
+        def make_sounds(_report):
+            # The worker holds the lease until inference exits, even if its
+            # caller stops polling the heartbeat.
+            job = CURRENT_JOB.get()
+            with JOBS.maintenance("drama3_sound") if job and not job.has_gpu else nullcontext():
+                return stable_audio.generate_sound_references(
+                    missing_specs, runtime, free_gpu=free_gpu, use_cache=True, hf_token=hf_token,
                 )
-            ),
+
+        batch = yield from _with_heartbeat(
+            f"Generating {len(missing_specs)} sound(s) with Stable Audio 3 Medium",
+            make_sounds,
         )
-        batch = generated_result[0] if generated_result else []
         if isinstance(batch, dict):
             for key, path in batch.items():
                 clip_by_key[str(key).casefold()] = Path(path)
@@ -944,7 +943,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                         if word_timing or len(take.chunk.lines) > 1 or take.chunk.index in cued_take_indices:
                             alignment_notes.append(f"chunk {take.chunk.index + 1}: {exc}")
         finally:
-            tools.stop()  # release alignment VRAM before the next speech job
+            # A cache-only remix must not evict another job's resident aligner.
+            current = CURRENT_JOB.get()
+            if current is None or current.has_gpu:
+                tools.stop()
     if remix_only:
         yield GenerationUpdate(None, f"Mixing {len(ordered)} saved takes and {len(sound_nodes)} sound cues on CPU…")
     rate = renderer.resolve_mix_rate(ordered, has_sounds=bool(sound_nodes))

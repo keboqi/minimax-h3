@@ -731,7 +731,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertEqual(project["video"]["plan"]["rows"][1]["prompt"], "A bright plum.")
         self.assertEqual(visuals.read_plan(self.mix)["style"], "old style")
 
-    def auto_client(self, speak_callback=None):
+    def auto_client(self, speak_callback=None, *, prepare_callback=None, interrupt=None):
         from dataclasses import replace
         from h3_app.generation.results import GenerationUpdate
         from h3_ui.soundstage.controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS
@@ -745,12 +745,12 @@ class SoundstagePageVideoTests(unittest.TestCase):
 
         handlers = SoundstageHandlers(SoundstageServices(lambda: self.runtime, None, None, None))
         actions = replace(SoundstageActions.of(handlers, interrupt=None), generate_soundstage=speak_callback or speak,
-                          prepare_soundstage_cast=prepare)
+                          prepare_soundstage_cast=prepare_callback or prepare)
         app = FastAPI()
         install_owner_cookie(app, self.store)
         install_soundstage_page(app, actions, store=self.store, output_dir=self.runtime.output_dir,
                                 takes_dir=lambda: self.root / "takes", runtime_config=lambda: self.runtime,
-                                video_export=self.export)
+                                video_export=self.export, interrupt=interrupt)
         return TestClient(app)
 
     def anchored_images(self):
@@ -878,16 +878,156 @@ class SoundstagePageVideoTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("Auto did not finish.")
 
+    def cloud_project(self):
+        self.export.engines.append(("GPT Image", "gpt_image"))
+        self.store.mark_soundstage_generated("Night Market", "")
+        with self.store.edit_soundstage_project("Night Market") as data:
+            data.update(prepared=True, auto_illustrate=True, video_engine="gpt_image")
+        plan = {"shots": [dict(cue=0, offset=offset, transition="cut", beat="Plums", prompt="A plum stall.")
+                          for offset in (0, .5)]}
+        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(plan)}))
+
+    def test_auto_cloud_draw_overlaps_cast_and_speech_then_binds_stills(self):
+        from PIL import Image
+        from h3_app.generation.results import GenerationUpdate
+        from h3_ui.soundstage.controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS
+
+        self.cloud_project()
+        drawing, speaking = Event(), Event()
+
+        def prepare(*values):
+            self.assertTrue(drawing.wait(3), "cloud drawing did not start during cast")
+            yield (*[gr.skip()] * (3 * SOUNDSTAGE_VOICE_SLOTS), "Ready.",
+                   *[gr.skip()] * (2 * SOUNDSTAGE_SOUND_SLOTS), "Ready.", "Ready.")
+
+        def speak(*values, publish):
+            speaking.set()
+            yield GenerationUpdate(str(self.mix), "Done.")
+
+        def draw(result, engine, style, limit, continuity, orientation, only, *values, mix):
+            audio, settings = mix
+            self.assertTrue(settings["untimed"])
+            self.assertEqual(json.loads(only), "missing")
+            drawing.set()
+            self.assertTrue(speaking.wait(3), "cloud drawing blocked GPU speech")
+            shots = visuals.plan_shots_for(visuals.read_plan(audio), settings["duration"], style, orientation)
+            images = []
+            for index in range(len(shots)):
+                image = self.root / f"cloud-{index}.png"
+                Image.new("RGB", (64, 36), "green").save(image)
+                images.append(image)
+            visuals.keep_stills(audio, self.runtime.output_dir, shots, images, {},
+                                total_frames=settings["duration"] * visuals.FPS)
+            yield str(audio), "Drawn."
+
+        self.export.generate = draw
+        client = self.auto_client(speak, prepare_callback=prepare)
+        self.ok(client.post(f"{API}/auto", params=NAME, json={}))
+        run = self.wait_auto(client)
+        self.assertIsNone(run["error"], run)
+        self.assertTrue(drawing.is_set() and speaking.is_set())
+        stills = visuals.read_stills(self.mix, self.runtime.output_dir)
+        self.assertEqual(len(stills["shots"]), 2)
+        self.assertEqual(stills["shots"][1]["first_frame"], visuals.FPS)
+
+    def test_auto_cloud_failure_still_publishes_speech(self):
+        self.cloud_project()
+
+        def fail(*args, mix):
+            raise RuntimeError("Image provider unavailable")
+
+        self.export.generate = fail
+        client = self.auto_client()
+        self.ok(client.post(f"{API}/auto", params=NAME, json={}))
+        run = self.wait_auto(client)
+        self.assertIn("Image provider unavailable", run["error"])
+        self.assertEqual(self.store.soundstage_project("Night Market")[1], str(self.mix))
+
+    def test_auto_cloud_plans_from_current_script_and_honors_disabled_override(self):
+        self.export.engines.append(("GPT Image", "gpt_image"))
+        with self.store.edit_soundstage_project("Night Market") as data:
+            data.update(prepared=True, auto_illustrate=True, video_engine="gpt_image")
+        plan = {"shots": [dict(cue=0, offset=offset, transition="cut", beat="Plums", prompt="A plum stall.")
+                          for offset in (0, .5)]}
+        calls = []
+
+        def draw(*args, mix):
+            calls.append(mix[1]["untimed"])
+            yield gr.skip(), "Done."
+
+        self.export.generate = draw
+        client = self.auto_client()
+        with patch("h3_ui.soundstage.page_video.plan_shots", return_value=(plan, [])) as planner:
+            self.ok(client.post(f"{API}/auto", params=NAME, json={"illustrate": False}))
+            self.assertIsNone(self.wait_auto(client)["error"])
+            planner.assert_not_called()
+            self.ok(client.post(f"{API}/auto", params=NAME, json={}))
+            run = self.wait_auto(client)
+            self.assertIsNone(run["error"], run)
+            planner.assert_called_once()
+            self.assertTrue(planner.call_args.args[0]["untimed"])
+            self.assertEqual(calls, [True])
+
+    def test_interrupt_auto_stops_cloud_and_gpu_jobs(self):
+        from h3_app.generation.results import GenerationUpdate
+
+        self.cloud_project()
+        drawing, speaking, release = Event(), Event(), Event()
+        interrupted = {}
+
+        def draw(*args, mix):
+            drawing.set()
+            release.wait(5)
+            yield gr.skip(), "Stopped."
+
+        def speak(*values, publish):
+            speaking.set()
+            release.wait(5)
+            yield GenerationUpdate(str(self.mix), "Stopped.")
+
+        def interrupt(session, *, family, job_id):
+            interrupted[family] = job_id
+            return "Stopping."
+
+        self.export.generate = draw
+        client = self.auto_client(speak, interrupt=interrupt)
+        self.ok(client.post(f"{API}/auto", params=NAME, json={}))
+        try:
+            self.assertTrue(drawing.wait(3) and speaking.wait(3))
+            run = self.ok(client.get(f"{API}/run", params=NAME))["run"]
+            self.assertIn("Cloud illustrations", run["status"])
+            self.ok(client.post(f"{API}/interrupt", params=NAME))
+        finally:
+            release.set()
+            run = self.wait_auto(client)
+        self.assertTrue(run["stop_requested"])
+        self.assertEqual(set(interrupted), {"drama3", "drama3_visuals"})
+        self.assertEqual(len(set(interrupted.values())), 2)
+
     def test_auto_illustrations_reuse_existing_plan_even_with_another_minimum(self):
+        from h3_app.generation.results import GenerationUpdate
+
         self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
         with self.store.edit_soundstage_project("Night Market") as data:
             data.update(prepared=True, auto_illustrate=True, video_limit=64)
-        client = self.auto_client()
+        order = []
+
+        def speak(*values, publish):
+            yield GenerationUpdate(str(self.mix), "Done.")
+            order.append("speech finished")
+
+        def draw(*args):
+            order.append("local drawing")
+            yield from self.fake_export(*args)
+
+        self.export.generate = draw
+        client = self.auto_client(speak)
         with patch("h3_ui.soundstage.page_video.plan_shots") as planner:
             self.ok(client.post(f"{API}/auto", params=NAME, json={}))
             run = self.wait_auto(client)
         self.assertIsNone(run["error"])
         planner.assert_not_called()
+        self.assertEqual(order, ["speech finished", "local drawing"])
         self.assertEqual(len(self.renders), 1)
         self.assertEqual(self.drawn_only, "missing")
         self.assertEqual(self.store.soundstage_project("Night Market")[0]["video_limit"], 2)

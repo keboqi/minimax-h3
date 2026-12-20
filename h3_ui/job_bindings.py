@@ -12,13 +12,21 @@ from h3_app.provenance import RUN_CONTEXT, render_snapshot
 GPU_QUEUE = {"concurrency_id": "h3-gpu", "concurrency_limit": 1}
 PROMPT_QUEUE = {"concurrency_id": "h3-prompt", "concurrency_limit": 4}
 IMAGE_QUEUE = {"concurrency_id": "h3-image", "concurrency_limit": 12}
+# Allow mixed endpoints to reach the job coordinator while Gradio's GPU queue
+# is occupied. The coordinator still serializes their local model requests.
+MIXED_QUEUE = {"concurrency_id": "h3-mixed", "concurrency_limit": 8}
 
 
 def bind_gpu_action(trigger, callback=None, **options):
     """Register generation or maintenance with the same GPU queue policy."""
     reference_map = options.pop("reference_map", None)
     resolver = options.pop("resolver", None)
-    queue = IMAGE_QUEUE if getattr(callback, "job_family", None) == "image" else GPU_QUEUE
+    family = getattr(callback, "job_family", None)
+    queue = GPU_QUEUE
+    if family == "image":
+        queue = IMAGE_QUEUE
+    elif family in {"gallery", "dubbing_analyze", "drama3_remix"}:
+        queue = MIXED_QUEUE
     component = getattr(trigger, "__self__", None)
     if getattr(callback, "job_family", None) and (
         getattr(component, "visible", True) is not False
