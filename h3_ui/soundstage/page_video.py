@@ -167,7 +167,7 @@ def video_settings(data: dict, engines: list) -> dict:
             "style": style, "preset": visuals.preset_for(style), "limit": limit,
             "orientation": visuals.orientation_of(data.get("video_orientation")),
             "export_resolution": resolution_of(data.get("video_export_resolution")),
-            "continuity": data.get("video_continuity") is True,
+            "continuity": data.get("video_continuity") is not False,
             "subtitles": data.get("video_subtitles") is not False,
             "effects_enabled": data.get("video_effects") is not False,
             "effects_override_reduced_motion": data.get("video_effects_override_reduced_motion") is True,

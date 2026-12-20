@@ -112,7 +112,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertEqual(boot["default_style"], DEFAULT_STYLE)
         video = self.project()["video"]
         self.assertEqual((video["engine"], video["preset"], video["limit"], video["continuity"]),
-                         ("qwen", DEFAULT_STYLE, 2, False))
+                         ("qwen", DEFAULT_STYLE, 2, True))
         self.assertEqual(video["plan"], {"rows": [], "subjects": [], "art_style": "", "counts": {}, "stale": False, "saved": False, "saved_settings": None})
         self.assertIsNone(video["latest"])
 
@@ -512,7 +512,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertIsNone(run["error"])
         self.assertEqual(run["status"], "Drew 2 images.")
         name, engine, style, limit, continuity, values = self.renders[-1]
-        self.assertEqual((name, engine, style, limit, continuity), (self.mix.name, "qwen", STYLE_PRESETS[DEFAULT_STYLE], 2, False))
+        self.assertEqual((name, engine, style, limit, continuity), (self.mix.name, "qwen", STYLE_PRESETS[DEFAULT_STYLE], 2, True))
         self.assertEqual(values, (8, -1))  # The Image tab's defaults until the studio hands its settings over.
         video = self.project()["video"]
         self.assertIsNone(video["latest"])  # Nothing is rendered until it is saved to Media.
@@ -557,6 +557,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
                                           style, limit, continuity, orientation, *values, only=json.loads(only))
 
         self.export.generate = progressive
+        self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_continuity": False}))
         self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
         self.ok(self.client.post(f"{API}/project/video/draw", params=NAME))
         try:
