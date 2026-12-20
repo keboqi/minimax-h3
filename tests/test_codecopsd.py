@@ -280,6 +280,19 @@ class CodecOpsdGraphTests(unittest.TestCase):
         self.assertEqual({(n["inputs"]["width"], n["inputs"]["height"]) for n in encodes}, {(640, 384), (1280, 768)})
         # Base stage and swapped refinement LoRA stage both wrap with CodecOPSDLoRA.
         self.assertGreaterEqual(len(loras), 2)
+        # Only the base pass needs a dense first step. Both refinement steps stay sparse.
+        # Follow the active models since swapping LoRAs leaves unused nodes in the graph.
+        schedules = {}
+        for node in graph.values():
+            if node["class_type"] != "BasicGuider":
+                continue
+            model = graph[node["inputs"]["model"][0]]
+            refinement = model["class_type"] == catalog.H3_REFINEMENT_COMPILER_GUARD_NODE
+            while model["class_type"] != catalog.SLA_ATTENTION_NODE:
+                model = graph[model["inputs"]["model"][0]]
+            inputs = model["inputs"]
+            schedules["refine" if refinement else "base"] = (inputs["dense_steps"], inputs["dense_last_steps"])
+        self.assertEqual(schedules, {"base": ("0", 0), "refine": ("", 0)})
 
     def test_codecopsd_settings_invalidate_conditioning_cache_key(self):
         def cache_key(graph):
@@ -387,6 +400,8 @@ class CodecOpsdPreparationAndProvisioningTests(unittest.TestCase):
                 stage_file=Mock(),
             ),
             models=generation_services.ModelsServices(
+                ensure_ace_music_flash_models=Mock(return_value=False),
+                missing_ace_music_flash_model_names=Mock(return_value=[]),
                 ensure_audio_vae=Mock(return_value=False),
                 ensure_base_video_vae=Mock(return_value=False),
                 ensure_h3_latent_upscaler_model=Mock(return_value=False),
