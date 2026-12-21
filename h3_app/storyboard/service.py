@@ -298,12 +298,23 @@ class StoryboardService:
             board["name"] = (str(name).strip() or board["name"])[:120]
         return self.change(owner, storyboard_id, edit)[0]
 
-    def set_subtitle_settings(self, owner, storyboard_id, *, auto_subtitles=None, subtitle_language=None):
+    def set_subtitle_settings(
+        self,
+        owner,
+        storyboard_id,
+        *,
+        auto_subtitles=None,
+        subtitle_language=None,
+        subtitle_options=None,
+    ):
         def edit(board):
             if auto_subtitles is not None:
                 board["auto_subtitles"] = auto_subtitles
             if subtitle_language is not None:
                 board["subtitle_language"] = subtitle_language
+            if subtitle_options is not None:
+                parsed = subtitles.SubtitleExportOptions.from_request(subtitle_options)
+                board["subtitle_options"] = parsed.to_dict()
         return self.change(owner, storyboard_id, edit)[0]
 
     def set_score_settings(self, owner, storyboard_id, *, auto_score: bool):
@@ -972,7 +983,11 @@ class StoryboardService:
                     end = start + 0.1
                 prior_words = prior.get("words") or []
                 words = prior_words if prior_words and word_pieces(text, prior_words) else []
-                updated_lines.append({"text": text, "start": round(start, 3), "end": round(end, 3), "words": words})
+                speaker = " ".join(str(cue.get("speaker") if "speaker" in cue else prior.get("speaker") or "").split())
+                entry = {"text": text, "start": round(start, 3), "end": round(end, 3), "words": words}
+                if speaker:
+                    entry["speaker"] = speaker
+                updated_lines.append(entry)
                 trans = " ".join(str(cue.get("translation") or "").split())
                 if trans:
                     has_any_translation = True
@@ -1337,6 +1352,8 @@ class StoryboardService:
         branched["auto_score"] = bool(board.get("auto_score", False))
         if "subtitle_language" in board:
             branched["subtitle_language"] = board["subtitle_language"]
+        if "subtitle_options" in board:
+            branched["subtitle_options"] = dict(board["subtitle_options"])
         for member in source["cast"]:
             branched["cast"].append(self._copy_cast(branch_id, member["name"], member["image"], from_branch_source=True))
         self.save(owner, branch_id, branched)
@@ -1673,15 +1690,17 @@ class StoryboardService:
                       for scene in board["scenes"]]
         with_subtitles = any(take_lines)
         captions: list[dict] = []
-        if with_subtitles:
-            elapsed_frames = 0
-            for index, (item, total) in enumerate(zip(clips, totals)):
-                start = int(item["trim_frames"])
+        total_rendered_frames = 0
+        for index, (item, total) in enumerate(zip(clips, totals)):
+            start = int(item["trim_frames"])
+            if with_subtitles and take_lines[index]:
                 captions.extend(subtitles.shifted_lines(
-                    take_lines[index], start / model.FPS, total / model.FPS, (elapsed_frames - start) / model.FPS,
+                    take_lines[index], start / model.FPS, total / model.FPS, (total_rendered_frames - start) / model.FPS,
                 ))
-                elapsed_frames += total - start
-        opts = subtitle_options or subtitles.SubtitleExportOptions()
+            total_rendered_frames += max(0, total - start)
+        opts = subtitle_options or subtitles.SubtitleExportOptions.from_request(board.get("subtitle_options"))
+        rich_opts = opts.rich_options()
+        use_rich_overlay = bool(burn_subtitles and rich_opts.uses_canvas_overlay)
         srt_text = subtitles.subtitle_text(captions, web=False, layout="original")
         has_translations = any(line.get("translation") for line in captions)
         if burn_subtitles and not srt_text:
@@ -1836,7 +1855,11 @@ class StoryboardService:
                 count = videos.count("[")
                 graph = ";".join(chains) + f";{videos}concat=n={count}:v=1:a=0[v]"
                 tracks = []
-                if burn_subtitles:
+                if burn_subtitles and use_rich_overlay:
+                    overlay_idx = len(clips)
+                    arguments += ["-f", "image2pipe", "-vcodec", "png", "-r", str(model.FPS), "-i", "pipe:0"]
+                    graph += f";[v][{overlay_idx}:v]overlay=0:0:shortest=1:format=auto[burned]"
+                elif burn_subtitles:
                     # A relative filter path works on Windows as well as Unix.
                     cwd = temporary.enter_context(TemporaryDirectory(prefix="h3-storyboard-captions-"))
                     script = subtitles.render_ass(captions, width=width, height=height, options=opts)
@@ -1860,7 +1883,22 @@ class StoryboardService:
                     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial.resolve()),
                 ]
             try:
-                process = run_media_process(cmd, timeout=timeout, partial_outputs=(partial,), cwd=cwd)
+                if burn_subtitles and use_rich_overlay:
+                    from h3_app.rich_subtitle_overlay import run_ffmpeg_with_rich_overlay
+
+                    process = run_ffmpeg_with_rich_overlay(
+                        cmd,
+                        lines=subtitles.build_rich_lines(captions, opts),
+                        options=rich_opts,
+                        width=width,
+                        height=height,
+                        fps=float(model.FPS),
+                        duration=max(0.05, total_rendered_frames / float(model.FPS)),
+                        timeout=timeout,
+                        cwd=cwd,
+                    )
+                else:
+                    process = run_media_process(cmd, timeout=timeout, partial_outputs=(partial,), cwd=cwd)
             except FileNotFoundError as exc:
                 partial.unlink(missing_ok=True)
                 raise H3Error("FFmpeg isn't installed in this environment.") from exc

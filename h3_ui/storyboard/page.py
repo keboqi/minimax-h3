@@ -388,13 +388,19 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     def subtitle_settings(storyboard_id: str, request: Request, body: dict = Body(...)):
         enabled = body.get("auto_subtitles")
         language = body.get("subtitle_language")
-        if ("auto_subtitles" in body or "subtitle_language" not in body) and not isinstance(enabled, bool):
+        options = body.get("subtitle_options")
+        has_any = any(k in body for k in ("auto_subtitles", "subtitle_language", "subtitle_options"))
+        if ("auto_subtitles" in body or not has_any) and not isinstance(enabled, bool):
             raise H3Error("Choose whether subtitles should be generated automatically.")
         if "subtitle_language" in body and language not in subtitles.TARGET_LANGUAGES:
             raise H3Error("Choose a subtitle translation language.")
         owner = owner_of(request)
         board = handlers.service.set_subtitle_settings(
-            owner, storyboard_id, auto_subtitles=enabled, subtitle_language=language,
+            owner,
+            storyboard_id,
+            auto_subtitles=enabled if "auto_subtitles" in body else None,
+            subtitle_language=language if "subtitle_language" in body else None,
+            subtitle_options=options if "subtitle_options" in body else None,
         )
         return payload(owner, storyboard_id, board=board)
 
@@ -1224,6 +1230,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                 "index": idx,
                 "start": round(float(line["start"]), 3),
                 "end": round(float(line["end"]), 3),
+                "speaker": str(line.get("speaker") or ""),
                 "text": line["text"],
                 "translation": cached[idx] if cached and idx < len(cached) else "",
                 "words": [
@@ -1261,6 +1268,29 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         require_idle(owner, storyboard_id, "resetting subtitles")
         board = handlers.service.reset_take_subtitles(owner, storyboard_id, take_id)
         return payload(owner, storyboard_id, board=board)
+
+    @app.get(f"{api}/boards/{{storyboard_id}}/subtitles.json", include_in_schema=False)
+    @guarded
+    def board_subtitles_json(storyboard_id: str, request: Request, translation: str = ""):
+        board = handlers.service.load(owner_of(request), storyboard_id)
+        captions = handlers.service.board_captions(board, translation_language=translation)
+        cues = [
+            {
+                "index": idx,
+                "start": round(float(line["start"]), 3),
+                "end": round(float(line["end"]), 3),
+                "speaker": str(line.get("speaker") or ""),
+                "text": line["text"],
+                "translation": str(line.get("translation") or ""),
+                "words": [
+                    {"text": str(w.get("text", "")), "start": round(float(w["start"]), 3), "end": round(float(w["end"]), 3)}
+                    for w in (line.get("words") or ())
+                    if isinstance(w, dict) and "start" in w and "end" in w
+                ],
+            }
+            for idx, line in enumerate(captions)
+        ]
+        return {"cues": cues, "language": translation}
 
     @app.get(f"{api}/boards/{{storyboard_id}}/subtitles.{{ext}}", include_in_schema=False)
     def board_subtitles_download(storyboard_id: str, ext: str, request: Request,

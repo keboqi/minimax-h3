@@ -1,0 +1,129 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  canvas { display: block; }
+</style>
+<canvas id="overlay"></canvas>
+<script src="/avatar.js"></script>
+<script src="/rich_subtitles.js"></script>
+<script>
+(() => {
+  const RS = window.H3RichSubtitles;
+  const canvas = document.getElementById("overlay");
+  const ctx = canvas.getContext("2d", { alpha: true });
+
+  let state = null;
+  let lastSig = null;
+  let nextChange = Infinity;
+  let blankPngB64 = "";
+
+  window.prepareOverlay = async ({ lines = [], speakers = [], sounds = [], options = {}, width = 1280, height = 720, fps = 24 } = {}) => {
+    canvas.width = Math.max(1, Math.round(width));
+    canvas.height = Math.max(1, Math.round(height));
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    blankPngB64 = canvas.toDataURL("image/png").split(",")[1];
+
+    const style = RS.normalizeDialogueStyle(options.style ?? options.subtitle_style, "classic");
+    const showAvatar = Boolean(options.show_avatar ?? options.showAvatar);
+    const avatarMode = String(options.avatar_mode ?? options.avatarMode ?? "single");
+    const avatarId = String(options.avatar_id ?? options.avatarId ?? "").trim();
+    const defaultSpeaker = String(options.default_speaker ?? options.defaultSpeaker ?? "Narrator").trim() || "Narrator";
+    const singleAvatar = (showAvatar && avatarMode === "single" && avatarId)
+      ? { avatarId, flipX: Boolean(options.avatar_flip_x ?? options.avatarFlipX), name: defaultSpeaker }
+      : null;
+
+    const roster = showAvatar && RS.styleUsesAvatars(style)
+      ? RS.dialogueRoster(lines, speakers, { singleAvatar, defaultSpeaker })
+      : { avatarMap: new Map(), ids: new Set() };
+
+    const puppets = new Map();
+    const Av = window.H3PodcastAvatar;
+    if (showAvatar && Av?.loadPuppet && roster.ids.size) {
+      const useSmall = canvas.width < 1920;
+      await Promise.all([...roster.ids].map(async (id) => {
+        try {
+          const puppet = await Av.loadPuppet(id, "/api", useSmall);
+          if (puppet) {
+            await puppet.ensureExpressions?.();
+            puppets.set(id, puppet);
+          }
+        } catch {}
+      }));
+    }
+
+    const renderer = RS.createUnifiedSubtitleRenderer({
+      video: {
+        subtitle_style: style,
+        subtitle_size: Number(options.size ?? options.subtitle_size ?? 100),
+        avatar_size: Number(options.avatar_size ?? options.avatarSize ?? 50),
+        dialogue_opacity: Number(options.opacity ?? options.dialogue_opacity ?? (style === "classic" ? 66 : 30)),
+        karaoke: options.karaoke !== false,
+        show_speaker: Boolean(options.show_speaker ?? options.showSpeaker),
+        default_speaker: defaultSpeaker,
+        hide_narrator_label: Boolean(options.hide_narrator_label),
+        show_avatar: showAvatar,
+      },
+      puppets,
+      width: canvas.width,
+      height: canvas.height,
+      fps: Number(fps) || 24,
+      live: false,
+    });
+
+    await document.fonts?.ready?.catch?.(() => {});
+    state = {
+      lines,
+      sounds,
+      style,
+      showAvatar,
+      defaultSpeaker,
+      avatarMap: roster.avatarMap,
+      puppets,
+      portrait: canvas.height > canvas.width,
+      linger: Number(options.linger) || 0,
+      renderer,
+    };
+    lastSig = null;
+    nextChange = Infinity;
+    return blankPngB64;
+  };
+
+  window.renderOverlayFrame = (time) => {
+    if (!state) return "EMPTY";
+    const scene = RS.resolveDialogueFrame(state.lines, state.avatarMap, time, state.style, {
+      portrait: state.portrait,
+      sounds: state.sounds,
+      showAvatar: state.showAvatar,
+      linger: state.linger,
+      defaultSpeaker: state.defaultSpeaker,
+    });
+    const linesToShow = scene.activeLines.length ? scene.activeLines : (scene.primaryLine ? [scene.primaryLine] : []);
+    const hasContent = Boolean(linesToShow.length || scene.cast.length || scene.sfx?.length);
+    if (!hasContent) {
+      if (lastSig === "EMPTY") return "EMPTY";
+      lastSig = "EMPTY";
+      nextChange = Infinity;
+      return "EMPTY";
+    }
+    const animated = scene.cast.some((c) => state.puppets.has(c.avatarId));
+    const sig = `${linesToShow.map((x) => x.index).join(",")}|${scene.sfx?.join("|") || ""}`;
+    if (!animated && sig === lastSig && time < nextChange) {
+      return "REUSE";
+    }
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const drew = state.renderer(ctx, time, scene);
+    if (!drew) {
+      lastSig = "EMPTY";
+      nextChange = Infinity;
+      return "EMPTY";
+    }
+    lastSig = sig;
+    nextChange = RS.nextSubtitleWordChange(linesToShow.map((x) => x.line), time, {
+      style: state.style,
+      sounds: state.sounds,
+    });
+    return canvas.toDataURL("image/png").split(",")[1];
+  };
+})();
+</script>

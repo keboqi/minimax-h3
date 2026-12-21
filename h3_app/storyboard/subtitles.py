@@ -17,6 +17,14 @@ from typing import Any
 from requests import RequestException, Timeout
 
 from h3_app.burned_subtitles import word_pieces
+from h3_app.rich_subtitles import (
+    DEFAULT_AVATAR_SIZE,
+    DEFAULT_CLASSIC_OPACITY,
+    DEFAULT_SPEAKER_NAME,
+    DEFAULT_VIDEO_SUBTITLE_STYLE,
+    RichSubtitleOptions,
+    resolve_speaker_label,
+)
 from h3_app.dubbing import gemini as dub_gemini
 from h3_app.dubbing.segments import TARGET_LANGUAGES, parse_translation_reply
 from h3_app.dubbing.tools_worker import ASR_RATE
@@ -53,6 +61,47 @@ class SubtitleExportOptions:
     size: int = 100
     karaoke: bool = True
     backdrop: bool = True
+    style: str = DEFAULT_VIDEO_SUBTITLE_STYLE
+    opacity: int = DEFAULT_CLASSIC_OPACITY
+    show_speaker: bool = False
+    default_speaker: str = DEFAULT_SPEAKER_NAME
+    show_avatar: bool = False
+    avatar_mode: str = "single"
+    avatar_id: str = ""
+    avatar_flip_x: bool = False
+    avatar_size: int = DEFAULT_AVATAR_SIZE
+
+    def rich_options(self) -> RichSubtitleOptions:
+        return RichSubtitleOptions(
+            style=self.style,
+            size=self.size,
+            opacity=self.opacity,
+            karaoke=self.karaoke,
+            show_speaker=self.show_speaker,
+            default_speaker=self.default_speaker,
+            show_avatar=self.show_avatar,
+            avatar_mode=self.avatar_mode,
+            avatar_id=self.avatar_id,
+            avatar_flip_x=self.avatar_flip_x,
+            avatar_size=self.avatar_size,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layout": self.layout,
+            "size": self.size,
+            "karaoke": self.karaoke,
+            "backdrop": self.opacity > 0,
+            "style": self.style,
+            "opacity": self.opacity,
+            "show_speaker": self.show_speaker,
+            "default_speaker": self.default_speaker,
+            "show_avatar": self.show_avatar,
+            "avatar_mode": self.avatar_mode,
+            "avatar_id": self.avatar_id,
+            "avatar_flip_x": self.avatar_flip_x,
+            "avatar_size": self.avatar_size,
+        }
 
     @classmethod
     def from_request(cls, options) -> "SubtitleExportOptions":
@@ -63,15 +112,27 @@ class SubtitleExportOptions:
         layout = str(options.get("layout", "bilingual") or "bilingual")
         if layout not in SUBTITLE_LAYOUTS:
             raise H3Error("Choose a valid subtitle layout (original, bilingual, or translated).")
-        raw_size = options.get("size", 100)
-        try:
-            size = int(raw_size)
-        except (TypeError, ValueError) as exc:
-            raise H3Error("Subtitle size must be a percentage.") from exc
-        size = max(50, min(180, size))
-        karaoke = bool(options.get("karaoke", True))
-        backdrop = bool(options.get("backdrop", True))
-        return cls(layout=layout, size=size, karaoke=karaoke, backdrop=backdrop)
+        rich = RichSubtitleOptions.from_dict(
+            options,
+            default_style=DEFAULT_VIDEO_SUBTITLE_STYLE,
+            default_show_speaker=False,
+            default_show_avatar=False,
+        )
+        return cls(
+            layout=layout,
+            size=rich.size,
+            karaoke=rich.karaoke,
+            backdrop=rich.opacity > 0,
+            style=rich.style,
+            opacity=rich.opacity,
+            show_speaker=rich.show_speaker,
+            default_speaker=rich.default_speaker,
+            show_avatar=rich.show_avatar,
+            avatar_mode=rich.avatar_mode,
+            avatar_id=rich.avatar_id,
+            avatar_flip_x=rich.avatar_flip_x,
+            avatar_size=rich.avatar_size,
+        )
 
 
 @dataclass(frozen=True)
@@ -262,16 +323,22 @@ def take_lines(take: dict) -> list[dict]:
     duration = end - start
     if duration <= 0:
         return []
-    texts = []
+    entries: list[tuple[str, str]] = []
     for block in re.findall(r"<d>(.*?)</d>", inputs.get("prompt", ""), re.I | re.S):
+        spk_match = re.match(r"^\s*\[([^\]\n]+)\]", block)
+        speaker = spk_match.group(1).strip() if spk_match else ""
         body = re.sub(r"^\s*\[[^\]\n]+\]", "", block, count=1)
         body = re.sub(r"<(?:scenetrans|cutoff)>", " ", body, flags=re.I)
-        texts.extend(wrap(" ".join(body.split()), width=62))
-    length = sum(map(len, texts))
+        for chunk in wrap(" ".join(body.split()), width=62):
+            entries.append((speaker, chunk))
+    length = sum(len(caption) for _, caption in entries)
     lines = []
-    for caption in texts:
+    for speaker, caption in entries:
         stop = start + duration * len(caption) / length
-        lines.append({"text": caption, "start": start, "end": stop})
+        item: dict[str, Any] = {"text": caption, "start": start, "end": stop}
+        if speaker:
+            item["speaker"] = speaker
+        lines.append(item)
         start = stop
     return lines
 
@@ -385,6 +452,48 @@ def subtitle_text(lines: list[dict], *, web: bool, translation_size: tuple[int, 
     return ("WEBVTT\n\n" if web else "") + ("\n\n".join(cues) + "\n" if cues else "")
 
 
+def build_rich_lines(
+    captions: list[dict],
+    options: SubtitleExportOptions | None = None,
+) -> list[dict[str, Any]]:
+    """Convert timeline-shifted storyboard captions into unified rich-subtitle line dicts."""
+    opts = options or SubtitleExportOptions()
+    has_translations = any(line.get("translation") for line in captions)
+    out: list[dict[str, Any]] = []
+    for line in captions:
+        start = float(line.get("start", 0.0))
+        end = float(line.get("end", 0.0))
+        if end <= start:
+            continue
+        speaker = str(line.get("speaker") or "").strip()
+        orig = str(line.get("text") or "").strip()
+        trans = str(line.get("translation") or "").strip()
+        if opts.layout == "translated" and has_translations and trans:
+            out.append({"speaker": speaker, "text": trans, "start": start, "end": end})
+        else:
+            if not orig:
+                continue
+            pieces = word_pieces(orig, line.get("words"))
+            words_obj = (
+                {
+                    "lead": pieces[0],
+                    "items": [{"text": piece, "start": a, "end": b} for piece, a, b in pieces[1]],
+                }
+                if pieces else None
+            )
+            entry: dict[str, Any] = {
+                "speaker": speaker,
+                "text": orig,
+                "start": start,
+                "end": end,
+                "words": words_obj,
+            }
+            if opts.layout == "bilingual" and trans:
+                entry["secondary"] = {"text": trans, "start": start, "end": end}
+            out.append(entry)
+    return out
+
+
 def render_ass(
     captions: list[dict],
     *,
@@ -398,12 +507,27 @@ def render_ass(
     opts = options or SubtitleExportOptions()
     has_translations = any(line.get("translation") for line in captions)
     if opts.layout == "translated" and has_translations:
-        lines = [Line(None, line.get("translation") or line["text"], line["start"], line["end"])
-                 for line in captions]
+        lines = [
+            Line(
+                resolve_speaker_label(line.get("speaker"), show_speaker=opts.show_speaker, default_speaker=opts.default_speaker),
+                line.get("translation") or line["text"],
+                line["start"],
+                line["end"],
+            )
+            for line in captions
+        ]
         below = None
     else:
-        lines = [Line(None, line["text"], line["start"], line["end"],
-                      word_pieces(line["text"], line.get("words"))) for line in captions]
+        lines = [
+            Line(
+                resolve_speaker_label(line.get("speaker"), show_speaker=opts.show_speaker, default_speaker=opts.default_speaker),
+                line["text"],
+                line["start"],
+                line["end"],
+                word_pieces(line["text"], line.get("words")),
+            )
+            for line in captions
+        ]
         below = ([Line(None, line["translation"], line["start"], line["end"])
                   for line in captions if line.get("translation")]
                  if opts.layout == "bilingual" else None)
@@ -415,5 +539,6 @@ def render_ass(
         below=below,
         linger=0,
         karaoke=opts.karaoke,
-        backdrop=opts.backdrop,
+        backdrop=opts.opacity > 0,
+        box_opacity=opts.opacity / 100.0,
     )

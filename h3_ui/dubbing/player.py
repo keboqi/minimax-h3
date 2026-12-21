@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from html import escape
 import hashlib
+import json
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -45,12 +46,38 @@ const bind = (root) => {
   const fullscreen = root.querySelector("[data-fullscreen]");
   bindFullscreen(root, fullscreen, (message) => { state.textContent = message; }, signal);
   const subtitles = root.querySelector("[data-subtitles]"), musicToggle = root.querySelector("[data-music-toggle]");
+  const captionBox = root.querySelector(".h3-dub-player-caption");
   const captionTranslation = root.querySelector("[data-caption-translation]");
   const captionSource = root.querySelector("[data-caption-source]");
+  const screenEl = root.querySelector(".h3-dub-player-screen");
   const list = root.querySelector("[data-cues]"), cues = [...root.querySelectorAll("[data-cues] li")];
   const duration = Number(root.dataset.duration) || 0;
   let dragging = false, lit = null;
-  players.set(root, { controller, media: [voice, ...followers], revision: root.dataset.revision, fullscreen });
+
+  // Unified rich subtitle canvas overlay (when `/page-common/rich_subtitles.js` is loaded).
+  let richCues = [];
+  const cuesScript = root.querySelector("script[data-subtitle-cues]");
+  if (cuesScript) {
+    try { richCues = JSON.parse(cuesScript.textContent || "[]"); } catch (_) { richCues = []; }
+  }
+  let richOptions = {
+    style: "classic", size: 100, opacity: 66, karaoke: true,
+    show_speaker: false, default_speaker: "Narrator",
+    show_avatar: false, avatar_mode: "single", avatar_id: "", avatar_size: 50,
+  };
+  let richLinesMode = null;
+  let richLines = [];
+  const richOverlay = (window.H3RichSubtitles && screenEl)
+    ? window.H3RichSubtitles.createRichSubtitleOverlay({ container: screenEl, avatarApiBase: "/avatar/api", linger: 0 })
+    : null;
+  if (richOverlay && captionBox) captionBox.style.display = "none";
+  root.__h3SetSubtitleOptions = (next) => {
+    richOptions = { ...richOptions, ...(next || {}) };
+    render();
+  };
+  root.__h3GetSubtitleOptions = () => ({ ...richOptions });
+  root.__h3HasMultiSpeakers = () => new Set(richCues.map((c) => String(c.speaker || "").trim()).filter(Boolean)).size > 1;
+  players.set(root, { controller, media: [voice, ...followers], revision: root.dataset.revision, fullscreen, richOverlay });
   const on = (target, name, handler, options) => target?.addEventListener(name, handler, { ...options, signal });
 
   // Keep picture tightly locked for lip-sync (~90 ms threshold via gentle rate nudge, hard seek > 350 ms).
@@ -119,8 +146,23 @@ const bind = (root) => {
       light(cue, ".h3-dub-cue-translation", shown(cue, "translation"), isActive, time);
       light(cue, ".h3-dub-cue-source", shown(cue, "source"), isActive, time);
     }
-    caption(captionTranslation, ".h3-dub-cue-translation", "translation", mode === "translation" || mode === "both");
-    caption(captionSource, ".h3-dub-cue-source", "source", mode === "source" || mode === "both");
+    if (richOverlay && window.H3RichSubtitles) {
+      if (richLinesMode !== mode) {
+        richLinesMode = mode;
+        richLines = window.H3RichSubtitles.buildDubLines(richCues, mode);
+      }
+      richOverlay.sync({
+        container: screenEl,
+        visible: mode !== "off" && richLines.length > 0,
+        time,
+        playing: !voice.paused && !voice.ended,
+        lines: richLines,
+        options: richOptions,
+      });
+    } else {
+      caption(captionTranslation, ".h3-dub-cue-translation", "translation", mode === "translation" || mode === "both");
+      caption(captionSource, ".h3-dub-cue-source", "source", mode === "source" || mode === "both");
+    }
     for (const cue of cues) {
       cue.classList.toggle("active", active.includes(cue));
       cue.classList.toggle("past", !active.includes(cue)
@@ -203,6 +245,7 @@ const setup = () => {
   for (const [root, player] of [...players]) {
     if (!root.isConnected) {
       player.controller.abort();
+      player.richOverlay?.destroy();
       player.media.forEach((media) => media.pause());
       players.delete(root);
     }
@@ -225,6 +268,7 @@ element.__h3TeardownPlayers = () => {
   observer.disconnect();
   for (const [root, player] of [...players]) {
     player.controller.abort();
+    player.richOverlay?.destroy();
     player.media.forEach((media) => media.pause());
     players.delete(root);
   }
@@ -324,9 +368,27 @@ def player_html(player: Player, *, key: str, url=file_url, viewer: bool = False)
     note = ("" if viewer or player.music is not None else
             '<p class="h3-dub-player-note">This source was analyzed without vocal separation, so the dub plays '
             "as one mix with its background.</p>")
+    cues_json = json.dumps(
+        [
+            {
+                "speaker": _speaker(cue.get("speaker") or ""),
+                "start": round(float(cue["start"]), 3),
+                "end": round(float(cue["end"]), 3),
+                "shown_start": round(float(cue.get("shown_start", cue["start"])), 3),
+                "shown_end": round(float(cue.get("shown_end", cue["end"])), 3),
+                "source": str(cue.get("source") or ""),
+                "source_words": cue.get("source_words") or [],
+                "translation": str(cue.get("translation") or ""),
+                "translation_words": cue.get("translation_words") or [],
+            }
+            for cue in player.lines
+        ],
+        ensure_ascii=False,
+    ).replace("</", "<\\/")
     revision = hashlib.sha256(cues.encode()).hexdigest()[:16]
     return (
         f'<div class="h3-dub-player" data-dub-fullscreen data-revision="{revision}" data-duration="{player.duration:.3f}" data-subtitles="translation">'
+        f'<script type="application/json" data-subtitle-cues>{cues_json}</script>'
         f'{"" if viewer else _take_warning(player.lines)}'
         f'<div class="h3-dub-player-screen">{screen}<div class="h3-dub-player-caption" aria-hidden="true">'
         '<span data-caption-translation></span><span data-caption-source></span></div></div>'

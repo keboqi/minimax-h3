@@ -26,7 +26,7 @@ _HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Robots-Tag": "noindex, nofollow",
 }
-_POLICY = ("default-src 'none'; media-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+_POLICY = ("default-src 'none'; media-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
            "base-uri 'none'; form-action 'none'")
 
 PAGE_CSS = """
@@ -146,6 +146,7 @@ def page_html(share: shares.Share, token: str) -> str:
             "<meta name=\"robots\" content=\"noindex, nofollow\"><meta name=\"referrer\" content=\"no-referrer\">"
             f"<title>{title}</title><style>{PAGE_CSS}{PLAYER_FULLSCREEN_CSS}</style></head><body>"
             f"<main><header><h1>{title}</h1>{language}</header>{body}</main>"
+            "<script src=\"/page-common/rich_subtitles.js\"></script>"
             f"<script>{{ const element = document.body;{PLAYER_JS}}}</script></body></html>")
 
 

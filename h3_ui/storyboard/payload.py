@@ -298,6 +298,7 @@ def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
         "auto_subtitles": board.get("auto_subtitles", False),
         "auto_score": bool(board.get("auto_score", False)),
         "subtitle_language": board.get("subtitle_language", subtitles.TARGET_LANGUAGES[0]),
+        "subtitle_options": subtitles.SubtitleExportOptions.from_request(board.get("subtitle_options")).to_dict(),
         "total": clock(elapsed), "done": done, "pending": len(states) - done,
         "queue": list(board["queue"]), "scenes": scenes, "generated": bool(board["takes"]),
         "cast": [{**_media(storyboard_id, member["image"], picture=True), "name": member["name"]}

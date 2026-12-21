@@ -88,26 +88,18 @@ VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_mod
                 "video_enhance_prompt": bool}
 _FULL_VIDEO_PATCH_FIELDS = frozenset({"video_engine", "video_depth_model", "video_normal_model", "video_limit"})
 _PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
-LIMITS = (1, 64)
-# The subtitles' size on the video, in percent of their usual size: lowest, highest, step.
-SUBTITLE_SIZES = (50, 200, 10)
-AVATAR_SIZES = (50, 160, 10)
-DIALOGUE_OPACITIES = (0, 100, 5)
-SUBTITLE_STYLES = (
-    ("classic", "Classic"),
-    ("vn", "Visual Novel"),
-    ("rpg", "RPG Box"),
-    ("cinema", "Cinematic"),
-    ("ensemble", "Ensemble Lanes"),
-    ("bubble", "Speech Bubble"),
-    ("kinetic", "Kinetic Pop"),
-    ("lower_third", "Lower-Third"),
-    ("caption", "Broadcast CC"),
+from h3_app.rich_subtitles import (
+    AVATAR_SIZES,
+    DEFAULT_AVATAR_SIZE,
+    DEFAULT_DIALOGUE_OPACITY,
+    DEFAULT_SOUNDSTAGE_SUBTITLE_STYLE as DEFAULT_SUBTITLE_STYLE,
+    DIALOGUE_OPACITIES,
+    SUBTITLE_SIZES,
+    SUBTITLE_STYLES,
+    SUBTITLE_STYLE_IDS,
 )
-SUBTITLE_STYLE_IDS = tuple(key for key, _ in SUBTITLE_STYLES)
-DEFAULT_SUBTITLE_STYLE = "cinema"
-DEFAULT_AVATAR_SIZE = 50
-DEFAULT_DIALOGUE_OPACITY = 30
+
+LIMITS = (1, 64)
 VIDEO_RANGES = {
     "video_limit": LIMITS,
     "video_subtitle_size": SUBTITLE_SIZES,

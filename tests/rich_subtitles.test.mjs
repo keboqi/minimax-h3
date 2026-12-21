@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import RS from "../h3_ui/page_static/rich_subtitles.js";
+
+function mockCanvasContext() {
+  const texts = [];
+  const rects = [];
+  const ctx = {
+    font: "",
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    lineJoin: "miter",
+    textAlign: "left",
+    textBaseline: "top",
+    shadowColor: "",
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    filter: "",
+    globalAlpha: 1,
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    arc() {},
+    clip() {},
+    fill() {},
+    stroke() {},
+    clearRect() {},
+    rect(x, y, w, h) { rects.push({ x, y, w, h }); },
+    roundRect(x, y, w, h) { rects.push({ x, y, w, h }); },
+    fillRect(x, y, w, h) { rects.push({ x, y, w, h }); },
+    strokeText() {},
+    drawImage() {},
+    createLinearGradient() { return { addColorStop() {} }; },
+    measureText(text) {
+      const m = /(\d+(?:\.\d+)?)px/.exec(this.font || "");
+      const px = m ? Number(m[1]) : 16;
+      return { width: String(text || "").length * px * 0.56 };
+    },
+    fillText(text, x, y) {
+      texts.push({ text: String(text), x, y, fillStyle: this.fillStyle, font: this.font });
+    },
+  };
+  return { ctx, texts, rects };
+}
+
+test("all 9 styles render cleanly without avatars, with speaker ON (default Narrator) and speaker OFF", () => {
+  const lineUnnamed = {
+    speaker: "",
+    text: "Hello world from storyboard",
+    start: 0,
+    end: 3,
+    words: [
+      { text: "Hello", start: 0.0, end: 0.5 },
+      { text: "world", start: 0.6, end: 1.1 },
+      { text: "from", start: 1.2, end: 1.5 },
+      { text: "storyboard", start: 1.6, end: 2.5 },
+    ],
+    secondary: {
+      text: "来自故事板的问候",
+      start: 0,
+      end: 3,
+    },
+  };
+
+  for (const style of RS.DIALOGUE_STYLES) {
+    // Speaker ON -> unnamed line defaults to "Narrator"
+    const on = mockCanvasContext();
+    const rOn = RS.createUnifiedSubtitleRenderer({
+      video: {
+        subtitle_style: style,
+        subtitle_size: 100,
+        dialogue_opacity: 40,
+        karaoke: true,
+        show_speaker: true,
+        default_speaker: "Narrator",
+        show_avatar: false,
+      },
+      width: 1280,
+      height: 720,
+    });
+    const drewOn = rOn(on.ctx, 0.8, {
+      cast: [],
+      activeLines: [{ index: 0, line: lineUnnamed }],
+      primaryLine: { index: 0, line: lineUnnamed },
+      sounds: [],
+    });
+    assert.equal(drewOn, true, `style ${style} should draw with speaker ON`);
+    const joinedOn = on.texts.map((t) => t.text).join(" ");
+    assert.match(joinedOn, /Narrator/i, `style ${style} should show default Narrator when speaker ON`);
+    assert.match(joinedOn, /Hello/, `style ${style} should render primary text`);
+    assert.match(joinedOn, /来/, `style ${style} should render bilingual secondary text`);
+
+    // Speaker OFF -> "Narrator" must NOT appear
+    const off = mockCanvasContext();
+    const rOff = RS.createUnifiedSubtitleRenderer({
+      video: {
+        subtitle_style: style,
+        subtitle_size: 100,
+        dialogue_opacity: 40,
+        karaoke: false,
+        show_speaker: false,
+        default_speaker: "Narrator",
+        show_avatar: false,
+      },
+      width: 1280,
+      height: 720,
+    });
+    const drewOff = rOff(off.ctx, 0.8, {
+      cast: [],
+      activeLines: [{ index: 0, line: lineUnnamed }],
+      primaryLine: { index: 0, line: lineUnnamed },
+      sounds: [],
+    });
+    assert.equal(drewOff, true, `style ${style} should draw with speaker OFF`);
+    const joinedOff = off.texts.map((t) => t.text).join(" ");
+    assert.doesNotMatch(joinedOff, /Narrator/i, `style ${style} should hide speaker label when speaker OFF`);
+  }
+});
+
+test("single-avatar mode maps unnamed lines to one shared virtual host and respects showAvatar toggle", () => {
+  const lines = [
+    { speaker: "", text: "Welcome to the video!", start: 0, end: 2.5 },
+  ];
+  const map = RS.buildSpeakerAvatarMap([], {
+    singleAvatar: { avatarId: "host_single", flipX: false, name: "Narrator" },
+  });
+  const onScene = RS.resolveDialogueFrame(lines, map, 1.0, "vn", { showAvatar: true });
+  assert.equal(onScene.cast.length, 1);
+  assert.equal(onScene.cast[0].avatarId, "host_single");
+  assert.equal(onScene.cast[0].speaking, true);
+
+  const offScene = RS.resolveDialogueFrame(lines, map, 1.0, "vn", { showAvatar: false });
+  assert.equal(offScene.cast.length, 0);
+});
+
+test("buildDubLines and buildStoryboardLines normalize bilingual and dual-timing cues", () => {
+  const dubCues = [
+    {
+      speaker: "Speaker 1",
+      start: 0.5,
+      end: 2.0,
+      shown_start: 0.4,
+      shown_end: 2.2,
+      source: "Good morning",
+      source_words: [{ text: "Good", start: 0.5, end: 0.9 }, { text: "morning", start: 1.0, end: 1.8 }],
+      translation: "早上好",
+      translation_words: [],
+    },
+  ];
+  const both = RS.buildDubLines(dubCues, "both");
+  assert.equal(both.length, 1);
+  assert.equal(both[0].text, "早上好");
+  assert.equal(both[0].secondary.text, "Good morning");
+  assert.equal(both[0].start, 0.4);
+  assert.equal(both[0].end, 2.2);
+
+  const sbCues = [
+    { speaker: "Elena", text: "Hello", translation: "你好", start: 0, end: 2 },
+  ];
+  const sbBilingual = RS.buildStoryboardLines(sbCues, "bilingual");
+  assert.equal(sbBilingual[0].text, "Hello");
+  assert.equal(sbBilingual[0].secondary.text, "你好");
+  const sbTranslated = RS.buildStoryboardLines(sbCues, "translated");
+  assert.equal(sbTranslated[0].text, "你好");
+  assert.equal(sbTranslated[0].secondary, undefined);
+});

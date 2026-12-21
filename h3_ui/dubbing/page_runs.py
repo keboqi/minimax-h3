@@ -458,7 +458,8 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         if picture not in ("original", "lipsync"):
             raise H3Error("Choose which picture to export: Original or Lip sync.")
         source = {"video": str(result.video), "subtitles": str(result.translated_subtitles),
-                  "mode": mode, "lip_sync": picture == "lipsync"}
+                  "mode": mode, "lip_sync": picture == "lipsync",
+                  "subtitle_options": body.get("subtitle_options")}
         return start(request, EXPORT, session_id, "export", handlers.export_subtitles, [source],
                      reader(1, file_index=0), job=False, session_id=session_id)
 

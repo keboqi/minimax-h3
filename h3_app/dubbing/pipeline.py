@@ -2411,18 +2411,60 @@ def _video_size(source: Path) -> tuple[int, int] | None:
     return (width, height) if proc.returncode == 0 and width > 0 and height > 0 else None
 
 
+def _video_fps(source: Path) -> float:
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(source)],
+            capture_output=True, text=True, timeout=15,
+        )
+        for line in (proc.stdout or "").splitlines():
+            raw = line.strip()
+            if not raw or raw in ("0/0", "N/A"):
+                continue
+            if "/" in raw:
+                num, den = raw.split("/", 1)
+                if float(den) > 0:
+                    val = float(num) / float(den)
+                    if 5.0 <= val <= 120.0:
+                        return val
+            else:
+                val = float(raw)
+                if 5.0 <= val <= 120.0:
+                    return val
+    except Exception:
+        pass
+    return 24.0
+
+
 def export_subtitled_video(
-    video: str, subtitles: str, *, runtime, mode: str = "translation", lip_sync: bool = False,
+    video: str,
+    subtitles: str,
+    *,
+    runtime,
+    mode: str = "translation",
+    lip_sync: bool = False,
+    subtitle_options: dict | None = None,
 ) -> Path:
     """Burn a finished dub's subtitles into a new export, preserving its audio tracks.
 
     ``mode`` ("translation", "source" or "both") picks the rows as the result player shows them,
-    with word-by-word highlighting where words are aligned. A dub saved without its player burns
-    the plain translated ``subtitles`` file instead. ``lip_sync`` selects the companion picture
-    while keeping the base dub's player and subtitle timings.
+    with word-by-word highlighting where words are aligned. ``subtitle_options`` configures any of
+    the 9 rich subtitle styles (defaulting to Classic ASS fast path). ``lip_sync`` selects the
+    companion picture while keeping the base dub's player and subtitle timings.
     """
+    from h3_app.dubbing.text import dub_rich_lines
+    from h3_app.rich_subtitles import RichSubtitleOptions
+
     if mode not in SUBTITLE_MODES:
         raise H3Error(f"Unknown subtitles choice: {mode}.")
+    opts = RichSubtitleOptions.from_dict(
+        subtitle_options,
+        default_style="classic",
+        default_show_speaker=False,
+        default_show_avatar=False,
+    )
     root = (runtime.outputs_dir / "dubbing").resolve()
     dub, captions = Path(video).resolve(), Path(subtitles).resolve()
     if (dub.parent != root or captions.parent != root or dub.suffix != ".mp4"
@@ -2446,30 +2488,71 @@ def export_subtitled_video(
     overrun = duration - picture if picture else duration
     player = load_player(dub)
     size = _video_size(source) or (1280, 720)
-    script = dub_subtitles(player, mode, *size) if player is not None and player.lines else None
-    drawn = target.with_name(f".{target.stem}.ass")
-    if script is not None:
-        drawn.write_text(script, encoding="utf-8")
-        filters = f"ass={_filter_path(drawn)}"
+    use_rich_overlay = bool(opts.uses_canvas_overlay and player is not None and player.lines)
+    if use_rich_overlay:
+        from h3_app.rich_subtitle_overlay import run_ffmpeg_with_rich_overlay
+
+        fps = _video_fps(source)
+        partial = target.with_name(f".{target.stem}.partial{target.suffix}")
+        base_chain = (
+            f"[0:v]tpad=stop_mode=clone:stop_duration={overrun:.3f}[base];[base][1:v]overlay=0:0:shortest=1:format=auto[burned]"
+            if overrun > 0.05
+            else "[0:v][1:v]overlay=0:0:shortest=1:format=auto[burned]"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(source),
+            "-f", "image2pipe", "-vcodec", "png", "-r", f"{fps:.6f}", "-i", "pipe:0",
+            "-filter_complex", base_chain,
+            "-map", "[burned]", "-map", "0:a?", "-map", "0:s?",
+            "-t", f"{duration:.3f}",
+            "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "copy", "-c:s", "copy", "-movflags", "+faststart", str(partial),
+        ]
+        try:
+            proc = run_ffmpeg_with_rich_overlay(
+                cmd,
+                lines=dub_rich_lines(player, mode),
+                options=opts,
+                width=size[0],
+                height=size[1],
+                fps=fps,
+                duration=duration,
+                timeout=runtime.generation_timeout,
+            )
+            if proc.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
+                partial.unlink(missing_ok=True)
+                raise H3Error(f"Exporting video with rich subtitles failed: {proc.stderr.strip()[-500:] or 'ffmpeg error'}")
+            partial.replace(target)
+            result = target
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
     else:
-        mode = "translation"
-        filters = f"subtitles={_filter_path(captions)}"
-    if overrun > 0.05:
-        filters = f"tpad=stop_mode=clone:stop_duration={overrun:.3f}," + filters
-    # The selectable subtitle tracks are kept alongside the burned-in ones.
-    try:
-        result = _ffmpeg(["-i", str(source), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
-                          "-vf", filters, "-t", f"{duration:.3f}", "-c:v", "libx264", "-crf", "18",
-                          "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-c:s", "copy",
-                          "-movflags", "+faststart"], target, timeout=runtime.generation_timeout,
-                         action="Exporting video with burned-in subtitles")
-    finally:
-        drawn.unlink(missing_ok=True)
+        script = dub_subtitles(player, mode, *size, options=opts) if player is not None and player.lines else None
+        drawn = target.with_name(f".{target.stem}.ass")
+        if script is not None:
+            drawn.write_text(script, encoding="utf-8")
+            filters = f"ass={_filter_path(drawn)}"
+        else:
+            mode = "translation"
+            filters = f"subtitles={_filter_path(captions)}"
+        if overrun > 0.05:
+            filters = f"tpad=stop_mode=clone:stop_duration={overrun:.3f}," + filters
+        # The selectable subtitle tracks are kept alongside the burned-in ones.
+        try:
+            result = _ffmpeg(["-i", str(source), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+                              "-vf", filters, "-t", f"{duration:.3f}", "-c:v", "libx264", "-crf", "18",
+                              "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-c:s", "copy",
+                              "-movflags", "+faststart"], target, timeout=runtime.generation_timeout,
+                             action="Exporting video with burned-in subtitles")
+        finally:
+            drawn.unlink(missing_ok=True)
     original = read_snapshot(source) or read_snapshot(dub) or {}
     write_snapshot(result, {"family": DUB_FAMILY, "source_asset_ids": [original["asset_id"]]
                            if original.get("asset_id") else [], "settings": {
         **original.get("settings", {}), "source": source.name, "burned_subtitles": True,
-        "subtitle_file": captions.name, "subtitle_mode": mode}})
+        "subtitle_file": captions.name, "subtitle_mode": mode, "subtitle_options": opts.to_dict()}})
     return result
 
 

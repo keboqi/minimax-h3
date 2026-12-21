@@ -350,11 +350,93 @@ def _output_stem(session: sessions.Session, language: str) -> str:
     return f"{name}_{tag}_{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:8]}"
 
 
-def dub_subtitles(player: Player, mode: str, width: int, height: int) -> str | None:
+def _format_speaker_name(speaker: str) -> str:
+    match = re.fullmatch(r"speaker(\d+)", str(speaker or "").strip(), re.I)
+    return f"Speaker {match.group(1)}" if match else str(speaker or "").strip()
+
+
+def dub_rich_lines(player: Player, mode: str) -> list[dict]:
+    """Convert a dub Player's lines into unified rich-subtitle line dicts for overlay export."""
+    out: list[dict] = []
+    for cue in player.lines:
+        spk = _format_speaker_name(cue.get("speaker") or "")
+        t_start = float(cue.get("shown_start", cue["start"]))
+        t_end = float(cue.get("shown_end", cue["end"]))
+        s_start = float(cue["start"])
+        s_end = float(cue["end"])
+        trans = str(cue.get("translation") or "").strip()
+        src = str(cue.get("source") or "").strip()
+
+        def _words_obj(text: str, raw_words):
+            pieces = word_pieces(text, raw_words)
+            if not pieces:
+                return None
+            return {
+                "lead": pieces[0],
+                "items": [{"text": piece, "start": a, "end": b} for piece, a, b in pieces[1]],
+            }
+
+        if mode == "source":
+            if not src or s_end <= s_start:
+                continue
+            out.append({
+                "speaker": spk,
+                "text": src,
+                "start": s_start,
+                "end": s_end,
+                "words": _words_obj(src, cue.get("source_words")),
+            })
+        elif mode == "translation":
+            if not trans or t_end <= t_start:
+                continue
+            out.append({
+                "speaker": spk,
+                "text": trans,
+                "start": t_start,
+                "end": t_end,
+                "words": _words_obj(trans, cue.get("translation_words")),
+            })
+        else:
+            start = min(t_start if trans else s_start, s_start if src else t_start)
+            end = max(t_end if trans else s_end, s_end if src else t_end)
+            if (not trans and not src) or end <= start:
+                continue
+            entry: dict = {
+                "speaker": spk,
+                "text": trans or src,
+                "start": start,
+                "end": end,
+                "words": _words_obj(trans, cue.get("translation_words")) if trans else _words_obj(src, cue.get("source_words")),
+            }
+            if trans and src:
+                entry["secondary"] = {
+                    "text": src,
+                    "start": s_start,
+                    "end": s_end,
+                    "words": _words_obj(src, cue.get("source_words")),
+                }
+            out.append(entry)
+    return out
+
+
+def dub_subtitles(
+    player: Player,
+    mode: str,
+    width: int,
+    height: int,
+    *,
+    options=None,
+) -> str | None:
     """A dub's subtitles as an ASS script for burning in, as its result player shows them: the
     translation timed to the dub, the original words timed to the source, or both, the original
     smaller under the translation. Aligned words light up as they are spoken. None with no lines."""
-    def rows(field: str) -> list[Line]:
+    from h3_app.rich_subtitles import RichSubtitleOptions, resolve_speaker_label
+
+    opts = options if isinstance(options, RichSubtitleOptions) else RichSubtitleOptions.from_dict(
+        options, default_style="classic", default_show_speaker=False, default_show_avatar=False,
+    )
+
+    def rows(field: str, *, include_speaker: bool = True) -> list[Line]:
         shown = []
         for cue in player.lines:
             text = str(cue.get(field) or "")
@@ -363,12 +445,31 @@ def dub_subtitles(player: Player, mode: str, width: int, height: int) -> str | N
             # The translation follows the dub, which Smart timing may start a little earlier or later.
             start, end = ((cue.get("shown_start", cue["start"]), cue.get("shown_end", cue["end"]))
                           if field == "translation" else (cue["start"], cue["end"]))
-            shown.append(Line(None, text, float(start), float(end), word_pieces(text, cue.get(f"{field}_words"))))
+            speaker = (
+                resolve_speaker_label(
+                    _format_speaker_name(cue.get("speaker") or ""),
+                    show_speaker=opts.show_speaker,
+                    default_speaker=opts.default_speaker,
+                )
+                if include_speaker else None
+            )
+            shown.append(Line(speaker, text, float(start), float(end), word_pieces(text, cue.get(f"{field}_words"))))
         return shown
 
-    main = rows("source" if mode == "source" else "translation")
-    below = rows("source") if mode == "both" else None
+    main = rows("source" if mode == "source" else "translation", include_speaker=True)
+    below = rows("source", include_speaker=False) if mode == "both" else None
     if not main and not below:
         return None
-    return ass_subtitles(main, width=width, height=height, row=DUB_TRANSLATION, below=below,
-                         below_row=DUB_SOURCE, linger=0.0)
+    return ass_subtitles(
+        main,
+        width=width,
+        height=height,
+        size=opts.size,
+        row=DUB_TRANSLATION,
+        below=below,
+        below_row=DUB_SOURCE,
+        linger=0.0,
+        karaoke=opts.karaoke,
+        backdrop=opts.opacity > 0,
+        box_opacity=opts.opacity / 100.0,
+    )

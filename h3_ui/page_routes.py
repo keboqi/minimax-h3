@@ -132,6 +132,7 @@ def file_response(
     )
 
 COMMON_STATIC = Path(__file__).with_name("page_static")
+VIRTUAL_HOSTS_STATIC = Path(__file__).with_name("virtual_hosts")
 COMMON_STATIC_TYPES = {
     "theme.js": "application/javascript",
     "common.js": "application/javascript",
@@ -139,8 +140,15 @@ COMMON_STATIC_TYPES = {
     "audio_kit.js": "application/javascript",
     "audio_kit.css": "text/css",
     "subtitle_kit.js": "application/javascript",
+    "rich_subtitles.js": "application/javascript",
+    "rich_subtitles_ui.js": "application/javascript",
     "motion_guide_kit.js": "application/javascript",
     "motion_guide_kit.css": "text/css",
+}
+COMMON_VIRTUAL_HOST_TYPES = {
+    "avatar.js": "application/javascript",
+    "avatar_picker.js": "application/javascript",
+    "avatar_picker.css": "text/css",
 }
 
 
@@ -152,12 +160,16 @@ def install_common_static(app: FastAPI) -> None:
 
     @app.get("/page-common/{name}", include_in_schema=False)
     def common_page_asset(name: str, request: Request):
-        if name not in COMMON_STATIC_TYPES or not (COMMON_STATIC / name).is_file():
+        if name in COMMON_STATIC_TYPES and (COMMON_STATIC / name).is_file():
+            path, media_type = COMMON_STATIC / name, COMMON_STATIC_TYPES[name]
+        elif name in COMMON_VIRTUAL_HOST_TYPES and (VIRTUAL_HOSTS_STATIC / name).is_file():
+            path, media_type = VIRTUAL_HOSTS_STATIC / name, COMMON_VIRTUAL_HOST_TYPES[name]
+        else:
             raise HTTPException(status_code=404)
         return file_response(
-            COMMON_STATIC / name,
+            path,
             request=request,
-            media_type=COMMON_STATIC_TYPES[name],
+            media_type=media_type,
             cache="no-cache",
         )
 

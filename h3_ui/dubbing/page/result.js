@@ -88,6 +88,43 @@ function showExportChoice(app) {
   }
 }
 
+function getDubSubtitleOptions(app) {
+  return {
+    style: "classic",
+    size: 100,
+    opacity: 66,
+    karaoke: true,
+    show_speaker: false,
+    default_speaker: "Narrator",
+    show_avatar: false,
+    avatar_mode: "single",
+    avatar_id: "",
+    avatar_size: 50,
+    ...(app.subtitleOptions || {}),
+  };
+}
+
+function mountDubSubtitleControls(app) {
+  const host = document.getElementById("dub-rich-subtitle-controls");
+  const UI = window.H3RichSubtitleUI;
+  if (!host || !UI) return;
+  const root = playerRoot();
+  const hasSpeakers = root?.__h3HasMultiSpeakers ? root.__h3HasMultiSpeakers() : false;
+  const opts = getDubSubtitleOptions(app);
+  const node = UI.renderRichSubtitleControls({
+    options: opts,
+    hasSpeakerSeparation: hasSpeakers,
+    avatarApiBase: "/avatar/api",
+    compact: true,
+    onChange: (next) => {
+      app.subtitleOptions = next;
+      playerRoot()?.__h3SetSubtitleOptions?.(next);
+      mountDubSubtitleControls(app);
+    },
+  });
+  host.replaceChildren(node);
+}
+
 function exportCard(app, result) {
   const run = app.runs.export;
   const same = app.session.same;
@@ -106,6 +143,7 @@ function exportCard(app, result) {
         ${option("translation", same ? "New text" : esc(app.session.target_language || "Translation"))}
         ${option("source", same ? "What was said" : esc(app.session.spoken || "Original"))}
         ${option("both", "Both")}</div></div>
+      <div id="dub-rich-subtitle-controls"></div>
       <div class="run-status" data-run="export" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
       <div class="row row-wrap">
         <button type="button" class="btn btn-small" data-action="export" data-busy="export" ${result.export ? "" : 'data-locked="true" disabled'}>Export video</button>
@@ -350,6 +388,8 @@ export async function afterResult(app) {
     mounted.node.__h3SyncPlayers?.();
   }
   applyView(app);
+  playerRoot()?.__h3SetSubtitleOptions?.(getDubSubtitleOptions(app));
+  mountDubSubtitleControls(app);
   filterCues(app);
 }
 
@@ -407,7 +447,10 @@ export function bindResult(app) {
       app.go("review");
     } else if (action === "jump-failed") jumpTo(session.result.failed[0]);
     else if (action === "export") app.startRun("export", {
-      session: session.id, subtitles: exportChoice(app), picture: playerVideo(app),
+      session: session.id,
+      subtitles: exportChoice(app),
+      picture: playerVideo(app),
+      subtitle_options: getDubSubtitleOptions(app),
     });
     else if (action === "align") app.startRun("align", {session: session.id});
     else if (action === "fill-gaps") {

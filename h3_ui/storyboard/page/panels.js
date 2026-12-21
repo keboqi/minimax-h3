@@ -7,7 +7,7 @@
       openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
       projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
       renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
-      syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
+      syncSubtitleVisibility, applyRichSubtitleOptions, startAuto, stopAuto, resumeAuto, loadStorage,
       startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation, matchResolution,
       pendingTranslations, translationKey, bulkTranslations, bulkTranslationKey,
     } = ctx;
@@ -668,6 +668,13 @@
                     h("span", {className: "small muted"},
                       cue.words?.length ? `Word-aligned · ${cue.words.length} words` : "Line-level timing")),
                   h("div", {className: "sub-cue-inputs"},
+                    (state.subtitleShowSpeaker || cue.speaker) ? h("label", {className: "field"}, "Speaker",
+                      h("input", {
+                        type: "text",
+                        value: cue.speaker || "",
+                        placeholder: "Narrator",
+                        oninput: (event) => { cue.speaker = event.target.value; },
+                      })) : null,
                     h("label", {className: "field"}, "Original",
                       h("input", {
                         type: "text",
@@ -702,7 +709,7 @@
                   h("p", {className: "small muted grow"}, "Saving preserves word timings whenever the words still match."),
                   button("Save cue edits", async () => {
                     const data = await act(() => request("PUT", boardUrl(`/takes/${activeTake.id}/subtitles`), {
-                      cues: cues.map((c) => ({start: c.start, end: c.end, text: c.text, translation: c.translation})),
+                      cues: cues.map((c) => ({start: c.start, end: c.end, speaker: c.speaker || "", text: c.text, translation: c.translation})),
                       language,
                     }), "Saved subtitle edits.");
                     if (data) {
@@ -714,31 +721,99 @@
               ],
       );
 
+      const RS = globalThis.H3RichSubtitles;
+      const RSUI = globalThis.H3RichSubtitleUI;
       const layout = state.subtitleLayout || "bilingual";
       const size = Number(state.subtitleSize || 100);
-      const exportSummary = `${state.burnSubtitles ? "Burned ASS" : "Soft SRT"} · ${layout} · ${size}%`;
+      const subStyle = state.subtitleStyle || "classic";
+      const opacity = Number.isFinite(Number(state.subtitleOpacity)) ? Number(state.subtitleOpacity) : (state.subtitleBackdrop === false ? 0 : 66);
+      const styleLabel = (RS?.DIALOGUE_STYLE_OPTIONS?.find((o) => o.id === subStyle)?.label) || subStyle;
+      const burnKind = subStyle === "classic" ? "Burned ASS" : `Burned ${styleLabel}`;
+      const exportSummary = `${state.burnSubtitles ? burnKind : "Soft SRT"} · ${layout} · ${size}%`;
       const previewOrig = (previewCue?.text || "Sample dialogue caption line").trim();
       const previewTrans = (previewCue?.translation || `(${language} translation preview)`).trim();
+      const previewSpeaker = (previewCue?.speaker || "").trim();
       const previewWords = previewCue?.words?.length
-        ? previewCue.words.map((w) => w.text)
-        : previewOrig.split(/\s+/).filter(Boolean);
-      const highlightCount = Math.min(previewWords.length, Math.max(1, (state.subtitlePreviewWordIdx ?? Math.floor(previewWords.length / 2)) + 1));
-      const pastText = previewWords.slice(0, highlightCount).join(" ") + (highlightCount < previewWords.length ? " " : "");
-      const restText = previewWords.slice(highlightCount).join(" ");
-      const origFontPx = size === 85 ? "12.5px" : size === 120 ? "17px" : "14.5px";
-      const transFontPx = size === 85 ? "10.5px" : size === 120 ? "14px" : "12px";
-      const showOrigRow = layout === "original" || layout === "bilingual";
-      const showTransRow = layout === "translated" || layout === "bilingual";
+        ? previewCue.words
+        : previewOrig.split(/\s+/).filter(Boolean).map((w, i, arr) => ({
+            text: w,
+            start: i * 0.35,
+            end: (i + 1) * 0.35,
+          }));
+      const wordIdx = Math.min(Math.max(0, previewWords.length - 1), state.subtitlePreviewWordIdx ?? Math.floor(previewWords.length / 2));
+      const sampleTime = previewWords[wordIdx] ? (Number(previewWords[wordIdx].start) + 0.05) : 0.5;
+      const previewCanvas = h("canvas", {
+        width: 640,
+        height: 220,
+        style: "width:100%;height:auto;display:block;border-radius:8px;background:linear-gradient(135deg,#182032,#0c111d);",
+        "aria-label": "Rich subtitle canvas preview",
+      });
+      if (RS) {
+        const ctx2d = previewCanvas.getContext("2d");
+        const sampleLine = RS.buildStoryboardLines([{
+          speaker: previewSpeaker,
+          text: previewOrig,
+          translation: previewTrans,
+          start: 0,
+          end: 99,
+          words: previewWords,
+        }], layout)[0];
+        if (ctx2d && sampleLine) {
+          const r = RS.createUnifiedSubtitleRenderer({
+            video: {
+              subtitle_style: subStyle,
+              subtitle_size: size,
+              dialogue_opacity: opacity,
+              karaoke: state.subtitleKaraoke !== false,
+              show_speaker: Boolean(state.subtitleShowSpeaker),
+              default_speaker: "Narrator",
+              show_avatar: false,
+            },
+            width: 640,
+            height: 220,
+            fps: 30,
+            live: true,
+          });
+          r(ctx2d, sampleTime, { cast: [], activeLines: [{ index: 0, line: sampleLine }], primaryLine: { index: 0, line: sampleLine }, sounds: [] });
+        }
+      }
       const liveCaptionMonitor = h("div", {className: "sub-live-preview", "aria-label": "Live caption appearance preview"},
         h("div", {className: "sub-live-top"},
-          h("span", {className: "sub-live-tag mono"}, state.burnSubtitles ? "ASS BURN-IN" : "SOFT SRT TRACK"),
-          h("span", {className: "sub-live-tag mono"}, `${size}% · ${layout}`)),
-        h("div", {className: state.subtitleBackdrop === false ? "sub-live-caption no-backdrop" : "sub-live-caption"},
-          showOrigRow ? h("div", {className: "sub-live-orig", style: `font-size:${origFontPx}`},
-            state.subtitleKaraoke !== false
-              ? [h("span", {className: "sub-live-past"}, pastText), restText]
-              : previewOrig) : null,
-          showTransRow ? h("div", {className: "sub-live-trans", style: `font-size:${transFontPx}`}, previewTrans) : null));
+          h("span", {className: "sub-live-tag mono"}, state.burnSubtitles ? `${styleLabel.toUpperCase()} BURN-IN` : "SOFT SRT TRACK"),
+          h("span", {className: "sub-live-tag mono"}, `${size}% · ${opacity}% · ${layout}`)),
+        previewCanvas);
+      const richControlsNode = RSUI ? RSUI.renderRichSubtitleControls({
+        options: {
+          style: subStyle,
+          size,
+          opacity,
+          karaoke: state.subtitleKaraoke !== false,
+          show_speaker: Boolean(state.subtitleShowSpeaker),
+          default_speaker: "Narrator",
+          show_avatar: Boolean(state.subtitleShowAvatar),
+          avatar_mode: "single",
+          avatar_id: state.subtitleAvatarId || "",
+          avatar_size: Number(state.subtitleAvatarSize || 50),
+        },
+        hasSpeakerSeparation: cues.some((c) => Boolean(String(c?.speaker || "").trim())),
+        avatarApiBase: "/avatar/api",
+        onChange: (next) => {
+          if (typeof applyRichSubtitleOptions === "function") {
+            applyRichSubtitleOptions(next);
+          } else {
+            state.subtitleStyle = next.style;
+            state.subtitleSize = next.size;
+            state.subtitleOpacity = next.opacity;
+            state.subtitleBackdrop = next.opacity > 0;
+            state.subtitleKaraoke = next.karaoke;
+            state.subtitleShowSpeaker = next.show_speaker;
+            state.subtitleShowAvatar = next.show_avatar;
+            state.subtitleAvatarId = next.avatar_id;
+            state.subtitleAvatarSize = next.avatar_size;
+            renderInspector();
+          }
+        },
+      }) : null;
       const rightCol = h("div", {className: "sub-studio-col"},
         h("h3", {}, "Live Monitor & Export"),
         liveCaptionMonitor,
@@ -749,12 +824,14 @@
               state.burnSubtitles = false;
               renderInspector();
             }, "", {"aria-pressed": String(!state.burnSubtitles)}),
-            button("Burned-in (ASS)", () => {
+            button("Burned-in video", () => {
               state.burnSubtitles = true;
               renderInspector();
             }, "", {"aria-pressed": String(Boolean(state.burnSubtitles))})),
           h("span", {className: "small muted"}, state.burnSubtitles
-            ? "Renders styled ASS captions into video pixels via FFmpeg libass."
+            ? (subStyle === "classic"
+              ? "Burns Classic captions into video pixels via fast FFmpeg libass."
+              : `Burns ${styleLabel} rich captions into video pixels via single-pass overlay.`)
             : "Muxes switchable SRT tracks into MP4 without re-encoding captions.")),
         h("div", {className: "column", style: "gap:5px"},
           h("span", {className: "small muted"}, "Caption rows"),
@@ -763,33 +840,15 @@
             className: "sub-segmented",
             ariaLabel: "Caption rows",
             onChange: (next) => {
-              state.subtitleLayout = next;
-              renderInspector();
+              if (typeof applyRichSubtitleOptions === "function") applyRichSubtitleOptions({ layout: next });
+              else { state.subtitleLayout = next; renderInspector(); }
             },
           })),
         h("div", {className: "sub-card-box"},
           h("div", {className: "row"},
-            h("strong", {className: "small"}, "Caption appearance"),
-            h("span", {className: "mono small muted"}, `${size}%`)),
-          h("div", {className: "sub-segmented"},
-            ...[85, 100, 120].map((pct) => button(`${pct}%`, () => {
-              state.subtitleSize = pct;
-              renderInspector();
-            }, "", {"aria-pressed": String(size === pct)}))),
-          h("label", {className: "check-label small"},
-            h("input", {
-              type: "checkbox",
-              checked: state.subtitleKaraoke !== false,
-              onchange: (event) => { state.subtitleKaraoke = event.target.checked; renderInspector(); },
-            }),
-            "Karaoke word highlight (#8ee6cf)"),
-          h("label", {className: "check-label small"},
-            h("input", {
-              type: "checkbox",
-              checked: state.subtitleBackdrop !== false,
-              onchange: (event) => { state.subtitleBackdrop = event.target.checked; renderInspector(); },
-            }),
-            "Dark caption backdrop box")),
+            h("strong", {className: "small"}, "Rich subtitle style"),
+            h("span", {className: "mono small muted"}, `${styleLabel} · ${size}%`)),
+          richControlsNode),
         h("div", {className: "sub-card-box"},
           h("label", {className: "check-label small"},
             h("input", {
