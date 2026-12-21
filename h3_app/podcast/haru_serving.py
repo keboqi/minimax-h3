@@ -3120,6 +3120,7 @@ def render_dual_stem_scenes_batch(
     target_duration_s: int | None = None,
     language_override: str | None = None,
     auto_qc: bool = True,
+    max_auto_retries: int = 1,
     on_scene_done: Callable[[int, dict[str, Any]], None] | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
@@ -3181,6 +3182,7 @@ def render_dual_stem_scenes_batch(
                 chain_prev_scene=True,
                 ensure_server_ready=(step_num == 1),
                 auto_qc=auto_qc,
+                max_auto_retries=max(0, int(max_auto_retries)),
                 num_takes=eff_takes,
                 on_frame_progress=_seq_frame_prog,
                 report=report,
@@ -3321,7 +3323,7 @@ def render_dual_stem_scenes_batch(
             raise
 
     # Clean isolated 1× sequential recovery pass for any chapter flagged during the parallel wave.
-    if auto_qc:
+    if auto_qc and max(0, int(max_auto_retries)) > 0:
         from . import decision as podcast_decision
 
         flagged_indices = [

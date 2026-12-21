@@ -432,26 +432,35 @@
   function syncRetryTakesControls() {
     const n = Math.max(1, Math.min(4, Math.round(Number(state.retryTakes || 1))));
     state.retryTakes = n;
+    const noRetry = n <= 1 && Boolean(state.retryNoRetry);
     const backend = state.project?.serving?.backend || "haru_vllm";
     const canPar = supportsParallelBackend(backend);
     const sessLbl = isAmphionBackend(backend)
       ? "AmphionLive"
-      : (isFishRealtimeBackend(backend) ? "Fish Realtime1-Mini" : "vLLM");
+      : (isFishRealtimeBackend(backend)
+        ? "Fish Realtime1-Mini"
+        : (isGeminiLiveBackend(backend)
+          ? "Gemini Live 1"
+          : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "vLLM")));
     const sel = $("retry-takes");
-    if (sel) sel.value = String(n);
+    if (sel) sel.value = noRetry ? "1_no_retry" : String(n);
     const hint = $("retry-takes-hint");
     if (hint) {
-      if (n <= 1) {
+      if (noRetry) {
+        hint.textContent = "1 take · 2 sessions · no retry";
+      } else if (n <= 1) {
         hint.textContent = "1 take · 2 sessions";
       } else if (canPar) {
         hint.textContent = `${n}× parallel · ${n * 2} ${sessLbl} sessions`;
       } else {
-        hint.textContent = `${n} takes · sequential (llama.cpp)`;
+        hint.textContent = `${n} takes · sequential`;
       }
     }
     const btn = $("btn-render-one");
     if (btn) {
-      if (n <= 1) {
+      if (noRetry) {
+        btn.textContent = "Generate 1 Take (No Retry)";
+      } else if (n <= 1) {
         btn.textContent = "Regenerate Selected Chapter";
       } else if (canPar) {
         btn.textContent = `Regenerate ${n} Takes in Parallel`;
@@ -4376,7 +4385,14 @@
     if (sc) { sc.needs_retake = Boolean(e.target.checked); markDirty(); }
   });
   $("retry-takes")?.addEventListener("change", (e) => {
-    state.retryTakes = Math.max(1, Math.min(4, Math.round(Number(e.target.value || 1))));
+    const raw = String(e.target.value || "1");
+    if (raw === "1_no_retry") {
+      state.retryTakes = 1;
+      state.retryNoRetry = true;
+    } else {
+      state.retryNoRetry = false;
+      state.retryTakes = Math.max(1, Math.min(4, Math.round(Number(raw || 1))));
+    }
     syncRetryTakesControls();
   });
 
@@ -4471,8 +4487,11 @@
     if (!state.project || !sc) return;
     stopTakePreview();
     const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
-    const takes = Math.max(1, Math.min(4, Math.round(Number($("retry-takes")?.value || state.retryTakes || 1))));
+    const rawTakes = String($("retry-takes")?.value || (state.retryNoRetry ? "1_no_retry" : String(state.retryTakes || 1)));
+    const noRetry = rawTakes === "1_no_retry";
+    const takes = noRetry ? 1 : Math.max(1, Math.min(4, Math.round(Number(rawTakes || 1))));
     state.retryTakes = takes;
+    state.retryNoRetry = noRetry;
     if (!await startProjectRun("/project/render", {
       scene_id: sc.scene_id,
       language: $("retry-scene-language")?.value ?? (sc.language || ""),
@@ -4480,6 +4499,7 @@
       guidance_scale: Number($("retry-cfg").value),
       director_tweak: $("retry-tweak").value.trim(),
       auto_qc: autoQc,
+      max_auto_retries: noRetry ? 0 : 1,
       takes,
     })) return;
     const durS = $("retry-duration-s").value || 60;

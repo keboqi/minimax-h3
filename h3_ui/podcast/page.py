@@ -998,6 +998,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 raise H3Error(f"takes must be an integer between 1 and {podcast_schema.MAX_PARALLEL_TAKES}.") from exc
         else:
             takes_count = 1
+        raw_retries = body.get("max_auto_retries")
+        if raw_retries is not None:
+            try:
+                max_auto_retries = max(0, min(2, int(raw_retries)))
+            except (TypeError, ValueError) as exc:
+                raise H3Error("max_auto_retries must be an integer between 0 and 2.") from exc
+        else:
+            max_auto_retries = 1
 
         indices = _resolve_scene_indices(proj, scene_id, require_match=True)
         if not scene_id and only_pending:
@@ -1071,6 +1079,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 target_duration_s=int(duration_override) if duration_override is not None else None,
                 language_override=language_override,
                 auto_qc=auto_qc,
+                max_auto_retries=max_auto_retries,
                 on_scene_done=_on_done,
                 on_progress=lambda info: _set_run_progress(
                     active_run.id,

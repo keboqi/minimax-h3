@@ -7,7 +7,7 @@
 <title>Podcast Studio — 4-Track Audio Workstation</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@500;600&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
 <link rel="stylesheet" href="app.css">
 <link rel="stylesheet" href="avatar_picker.css">
 </head>
@@ -309,8 +309,20 @@
                   </svg>
                   <span>AI Planner</span>
                 </button>
-                <button type="button" class="btn btn-small" id="btn-check-script" title="Check all chapters with Gemini Decision (gemini-decision-2)">Check Script</button>
-                <button type="button" class="btn btn-small mono" id="btn-toggle-json" aria-pressed="false">JSON</button>
+                <details class="menu" id="script-inspect-menu">
+                  <summary class="btn btn-small" title="Power tools: Script QC, JSON preview &amp; chapter summary options">Inspect ▾</summary>
+                  <div class="popover inspect-popover">
+                    <div class="popover-head">
+                      <span class="eyebrow">Power Inspector</span>
+                    </div>
+                    <button type="button" class="btn btn-small" id="btn-check-script" title="Check all chapters with Gemini Decision (gemini-decision-2)">Check Script (Gemini QC)</button>
+                    <button type="button" class="btn btn-small mono" id="btn-toggle-json" aria-pressed="false">Toggle Raw JSON</button>
+                    <label class="inline-field small" id="edit-embed-prev-wrap" title="Embed previous chapter topic and closing summary into Haru's [Situation] card (off by default so hosts step straight into this chapter)">
+                      <input type="checkbox" id="edit-embed-prev-summary">
+                      <span>Embed prev summary</span>
+                    </label>
+                  </div>
+                </details>
                 <button type="button" class="btn btn-small btn-primary" id="btn-save-script">Save Changes</button>
               </div>
             </div>
@@ -341,31 +353,15 @@
                     <span class="small muted">Window (s)</span>
                     <input type="number" id="edit-scene-duration" min="20" max="300" step="5" value="60" style="width:74px">
                   </label>
-                  <label class="inline-field small" id="edit-embed-prev-wrap" title="Embed previous chapter topic and closing summary into Haru's [Situation] card (off by default so hosts step straight into this chapter)">
-                    <input type="checkbox" id="edit-embed-prev-summary">
-                    <span>Embed prev summary</span>
-                  </label>
                   <div class="seg" role="group" aria-label="First speaker lock" id="first-speaker-seg">
                     <button type="button" data-first="host_a" aria-pressed="true">Host A opens</button>
                     <button type="button" data-first="host_b" aria-pressed="false">Host B opens</button>
                   </div>
+                  <button type="button" class="rail-link" id="btn-script-try-live">Test in Live →</button>
                   <button type="button" class="btn btn-xs danger-btn" id="btn-delete-scene">Remove</button>
                 </div>
               </div>
               <div id="script-decision-bar" class="decision-bar" hidden></div>
-              <div class="flow-strip" id="script-flow-strip">
-                <div class="flow-chain">
-                  <span class="flow-label">How Haru directs this chapter:</span>
-                  <span class="flow-pill">1. Ordered Beats</span>
-                  <span class="muted" aria-hidden="true">+</span>
-                  <span class="flow-pill">2. Shared Facts &amp; Stances</span>
-                  <span class="muted" aria-hidden="true">+</span>
-                  <button type="button" class="flow-pill flow-link" id="btn-script-goto-cast">Step 2 Host Personas</button>
-                  <span class="muted" aria-hidden="true">→</span>
-                  <strong class="flow-target">Live Audio (Step 3)</strong>
-                </div>
-                <button type="button" class="rail-link" id="btn-script-try-live">Test in Live Studio →</button>
-              </div>
 
               <div class="dual-grid" id="script-dual-grid">
                 <!-- Layer 1: Talking Points Outline -->
@@ -703,22 +699,27 @@
                 <button type="button" class="btn btn-primary" id="btn-render-all">Batch Render All</button>
               </div>
             </div>
-            <div class="engine-options-bar">
-              <span class="eyebrow">Engine &amp; Batch</span>
-              <select id="render-backend-select" class="select-subtle" aria-label="Podcast serving engine"></select>
-              <select id="render-model-select" class="select-subtle" aria-label="Podcast model"></select>
-              <select id="render-context-select" class="select-subtle" aria-label="Context window"></select>
-              <select id="render-parallel-select" class="select-subtle" aria-label="Parallel chapters">
-                <option value="1">1× Sequential (Recommended · Best quality &amp; 3.5s tail)</option>
-                <option value="2">2× Parallel (Faster · auto-recovers bad takes 1×)</option>
-                <option value="3">3× Parallel (Faster · auto-recovers bad takes 1×)</option>
-                <option value="4">4× Parallel (Fastest · auto-recovers bad takes 1×)</option>
-              </select>
-              <label class="inline-field small engine-qc-toggle" title="Run local + Gemini Decision QC after each chapter and auto-retry once if a take fails">
-                <input type="checkbox" id="render-auto-qc" checked>
-                <span>Auto-QC &amp; Retry</span>
-              </label>
-            </div>
+            <details class="disclosure-bar" id="render-engine-drawer">
+              <summary>
+                <span>Engine &amp; Batch · Serving / Model / Parallelism / Auto-QC</span>
+                <span>Configure ▾</span>
+              </summary>
+              <div class="engine-options-bar">
+                <select id="render-backend-select" class="select-subtle" aria-label="Podcast serving engine"></select>
+                <select id="render-model-select" class="select-subtle" aria-label="Podcast model"></select>
+                <select id="render-context-select" class="select-subtle" aria-label="Context window"></select>
+                <select id="render-parallel-select" class="select-subtle" aria-label="Parallel chapters">
+                  <option value="1">1× Sequential (Recommended · Best quality &amp; 3.5s tail)</option>
+                  <option value="2">2× Parallel (Faster · auto-recovers bad takes 1×)</option>
+                  <option value="3">3× Parallel (Faster · auto-recovers bad takes 1×)</option>
+                  <option value="4">4× Parallel (Fastest · auto-recovers bad takes 1×)</option>
+                </select>
+                <label class="inline-field small engine-qc-toggle" title="Run local + Gemini Decision QC after each chapter and auto-retry once if a take fails">
+                  <input type="checkbox" id="render-auto-qc" checked>
+                  <span>Auto-QC &amp; Retry</span>
+                </label>
+              </div>
+            </details>
           </section>
 
           <div class="cols-3">
@@ -839,10 +840,6 @@
                   </label>
                 </div>
                 <label class="field">
-                  <span class="row-between"><span class="label">Beat adherence / Guidance scale (1.50 freer – 1.90 stricter)</span><strong class="mono" id="retry-cfg-val">1.70</strong></span>
-                  <input type="range" id="retry-cfg" min="1.5" max="1.9" step="0.05" value="1.7">
-                </label>
-                <label class="field">
                   <span class="label">One-line director tweak (optional on retry)</span>
                   <textarea id="retry-tweak" rows="3" placeholder="e.g. Dig deeper into the real-world benchmark numbers and keep the banter lively"></textarea>
                 </label>
@@ -852,16 +849,29 @@
                     <span class="small muted mono" id="retry-takes-hint">1 take · 2 sessions</span>
                   </span>
                   <select id="retry-takes" aria-label="Parallel retake count">
+                    <option value="1_no_retry">1 Take (Single generate · no retry)</option>
                     <option value="1" selected>1 Take (Standard · auto-QC retry)</option>
                     <option value="2">2 Takes in Parallel (4 vLLM sessions · keeps best)</option>
                     <option value="3">3 Takes in Parallel (6 vLLM sessions · keeps best)</option>
                     <option value="4">4 Takes in Parallel (8 vLLM sessions · keeps best)</option>
                   </select>
                 </label>
-                <label class="inline-field small">
-                  <input type="checkbox" id="retry-needs-retake">
-                  <span>Flag chapter for next Studio GPU pass</span>
-                </label>
+                <details class="disclosure-inline" id="retry-advanced-drawer">
+                  <summary>
+                    <span>Guidance CFG &amp; Studio GPU Pass</span>
+                    <strong class="mono" id="retry-cfg-val">1.70</strong>
+                  </summary>
+                  <div class="disclosure-inline-body">
+                    <label class="field">
+                      <span class="label">Beat adherence / Guidance scale (1.50 freer – 1.90 stricter)</span>
+                      <input type="range" id="retry-cfg" min="1.5" max="1.9" step="0.05" value="1.7">
+                    </label>
+                    <label class="inline-field small">
+                      <input type="checkbox" id="retry-needs-retake">
+                      <span>Flag chapter for next Studio GPU pass</span>
+                    </label>
+                  </div>
+                </details>
                 <div class="row-gap wrap-gap">
                   <button type="button" class="btn" id="btn-save-retake">Save Retake Notes</button>
                   <button type="button" class="btn btn-primary flex-1-min" id="btn-render-one">Regenerate Selected Chapter</button>
@@ -986,24 +996,26 @@
                 <button type="button" class="btn btn-xs" id="btn-add-sfx-cue">+ Pin to word</button>
               </div>
               <div class="card-body stack-sm scroll-y">
-                <!-- Content-Adaptive Style & SFX Level Guide -->
-                <div class="sfx-direction-box stack-xs">
-                  <div class="row-between wrap-gap">
-                    <span class="eyebrow">Adaptive Sound Design</span>
+                <!-- Collapsible Content-Adaptive Style & SFX Level Guide -->
+                <details class="disclosure-inline" id="sfx-style-drawer">
+                  <summary>
+                    <span>Adaptive Sound Design</span>
                     <span class="chip chip-ok mono" id="sfx-budget-chip">Balanced · 3–6 cues</span>
+                  </summary>
+                  <div class="disclosure-inline-body">
+                    <div class="grid-2">
+                      <label class="field">
+                        <span class="label">Show Style</span>
+                        <select id="sfx-profile-select" aria-label="Podcast SFX style profile"></select>
+                      </label>
+                      <label class="field">
+                        <span class="label">SFX Level (Low → Rich)</span>
+                        <select id="sfx-level-select" aria-label="Podcast SFX density level"></select>
+                      </label>
+                    </div>
+                    <div id="sfx-adaptive-summary" class="small muted"></div>
                   </div>
-                  <div class="grid-2">
-                    <label class="field">
-                      <span class="label">Show Style</span>
-                      <select id="sfx-profile-select" aria-label="Podcast SFX style profile"></select>
-                    </label>
-                    <label class="field">
-                      <span class="label">SFX Level (Low → Rich)</span>
-                      <select id="sfx-level-select" aria-label="Podcast SFX density level"></select>
-                    </label>
-                  </div>
-                  <div id="sfx-adaptive-summary" class="small muted"></div>
-                </div>
+                </details>
 
                 <div class="tabs-bar" role="tablist" aria-label="SFX planner mode">
                   <button type="button" role="tab" id="tab-sfx-cues" aria-selected="true">Cue Editor</button>
@@ -1747,22 +1759,29 @@
 
               <!-- Sticky Pinned Bottom Footer: Always-Reachable On-Air Pivot Controls -->
               <div class="live-console-footer stack-xs">
-                <div class="row-between wrap-gap">
-                  <div class="seg" role="group" aria-label="Who opens or reacts first" id="live-first-seg">
-                    <button type="button" data-first="host_a" aria-pressed="true">Host A leads</button>
-                    <button type="button" data-first="host_b" aria-pressed="false">Host B leads</button>
+                <details class="disclosure-inline" id="live-tuning-drawer">
+                  <summary>
+                    <span>Engine Tuning · Lead / Anti-Loop</span>
+                    <span>CFG <strong class="mono" id="live-cfg-val">1.70</strong> ▾</span>
+                  </summary>
+                  <div class="disclosure-inline-body">
+                    <div class="row-between wrap-gap">
+                      <div class="seg" role="group" aria-label="Who opens or reacts first" id="live-first-seg">
+                        <button type="button" data-first="host_a" aria-pressed="true">Host A leads</button>
+                        <button type="button" data-first="host_b" aria-pressed="false">Host B leads</button>
+                      </div>
+                      <label class="inline-field small" title="Automatically detect repetition spirals and pivot to a fresh angle">
+                        <input type="checkbox" id="live-anti-loop" checked>
+                        <span>Auto anti-loop</span>
+                      </label>
+                      <label class="inline-field small">
+                        <span>CFG</span>
+                        <input type="range" id="live-cfg" min="1.5" max="1.9" step="0.05" value="1.7" style="width:96px">
+                      </label>
+                    </div>
                   </div>
-                  <label class="inline-field small" title="Automatically detect repetition spirals and pivot to a fresh angle">
-                    <input type="checkbox" id="live-anti-loop" checked>
-                    <span>Auto anti-loop</span>
-                  </label>
-                  <label class="inline-field small">
-                    <span>CFG <strong class="mono" id="live-cfg-val">1.70</strong></span>
-                    <input type="range" id="live-cfg" min="1.5" max="1.9" step="0.05" value="1.7" style="width:88px">
-                  </label>
-                </div>
+                </details>
                 <button type="button" class="btn btn-primary btn-block" id="btn-live-pivot" disabled>Apply Live Pivot (On Next Pause)</button>
-                <p class="small muted live-footer-hint">Update topic, background, personas, twist, or beats and click <strong>Apply Live Pivot</strong> — hosts transition on the next pause without restarting.</p>
               </div>
             </aside>
           </div>
