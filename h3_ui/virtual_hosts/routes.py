@@ -428,6 +428,8 @@ def install_avatar_routes(
             "default_edit_model": default_edit,
             "fast_sheet_models": fast_sheet_models,
             "default_fast_sheet_model": default_fast_sheet,
+            "upscale_models": creator.avatar_upscale_models(gpu_available=gpu_ok),
+            "default_upscale_model": creator.DEFAULT_AVATAR_UPSCALE_MODEL,
             "pipelines": pipelines,
             "default_pipeline": "fast_sheet",
             "default_expression_preset": "full",
@@ -1085,6 +1087,92 @@ def install_avatar_routes(
             family=edit_spec["family"],
             values=[],
             status=f"Regenerating {len(layer_keys)} avatar layer{'s' if len(layer_keys) != 1 else ''} with {edit_spec['label']}…",
+            work_gen=_work,
+            conflict_key=f"avatar:{avatar_id}",
+        )
+        return {"run": public_run(run, pid or "avatar_creator")}
+
+    @app.post(f"{api}/avatars/{{avatar_id}}/layers/upscale", include_in_schema=False)
+    @guarded
+    def upscale_avatar_layers_route(avatar_id: str, request: Request, body: dict = Body(...)):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        if is_cpu_only():
+            raise H3Error(f"Avatar upscaling requires Studio GPU. {CPU_ONLY_MESSAGE}")
+        gen_services = _gpu_image_services()
+        if gen_services is None:
+            raise H3Error("Local GPU image upscaling services are unavailable in this runtime.")
+        owner = owner_of(request)
+        session = session_of(request)
+        raw_model = str(body.get("upscale_model") or body.get("model") or "").strip()
+        if raw_model and raw_model not in creator.AVATAR_UPSCALE_MODELS:
+            raise H3Error(f"Unknown avatar upscale model: {raw_model}")
+        upscale_model = creator.normalize_avatar_upscale_model(raw_model)
+        creativity = int(body.get("creativity") if body.get("creativity") is not None else 4)
+        seed = int(body.get("seed") if body.get("seed") is not None else -1)
+        force_offload = bool(body.get("force_offload", False))
+        pid = str(body.get("project_id") or "").strip()
+        proj = load_project(pid) if (pid and load_project is not None) else None
+        rt = services.runtime()
+        av_store = avatar_store()
+        host = av_store.get_custom_avatar(avatar_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail=f"Custom virtual host '{avatar_id}' not found.")
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            def _report(msg: str) -> None:
+                pct = 20
+                low = msg.lower()
+                if "preparing" in low or "unloading" in low:
+                    pct = 30
+                elif "upscaling" in low:
+                    pct = 55
+                elif "aligning" in low:
+                    pct = 80
+                elif "re-slicing" in low or "rebundling" in low:
+                    pct = 90
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage=msg, percent=pct)
+
+            yield f"Upscaling '{host['name']}' source layers with {upscale_model}…"
+            updated, up_info = creator.upscale_avatar_sources_and_rebundle(
+                avatar_store=av_store,
+                avatar_id=avatar_id,
+                upscale_model=upscale_model,
+                creativity=creativity,
+                seed=seed,
+                force_offload=force_offload,
+                services=gen_services,
+                runtime=rt,
+                project=proj,
+                report=_report,
+            )
+            layers_info = _attach_layer_urls(creator.list_avatar_source_layers(av_store, updated["id"]))
+            if set_run_progress:
+                set_run_progress(active_run.id, stage="Avatar upscaled & rebundled", percent=100)
+            fw, fh = up_info["from"]
+            tw, th = up_info["to"]
+            cnt = up_info["count"]
+            status_msg = (
+                f"Upscaled {cnt} layers ({fw}×{fh} → {tw}×{th}) with {upscale_model} & rebundled '{updated['name']}'!"
+            )
+            active_run.result = {
+                "avatar": updated,
+                "avatars": av_store.list_presets(),
+                "layers": layers_info,
+                "upscale": up_info,
+                "status": status_msg,
+            }
+            yield status_msg
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=pid or "avatar_creator",
+            kind="avatar_upscale",
+            family="upscale",
+            values=[],
+            status=f"Upscaling '{host['name']}' with {upscale_model}…",
             work_gen=_work,
             conflict_key=f"avatar:{avatar_id}",
         )

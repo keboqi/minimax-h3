@@ -9,19 +9,42 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
+import random
 import shutil
 from tempfile import TemporaryDirectory
 from threading import Lock
+import time
 from typing import Any, Callable
 import uuid
 
 import numpy as np
 from PIL import Image, ImageOps
 
+from h3_app.catalog import (
+    INPUT_IMAGE_KANDINSKY_SCALES,
+    KANDINSKY_IMAGESR_2X,
+    KANDINSKY_IMAGESR_4X,
+    KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+    KANDINSKY_IMAGESR_FLASH_2X,
+    KANDINSKY_IMAGESR_FLASH_4X,
+    KANDINSKY_IMAGESR_MAX_OUTPUT_SIDE,
+)
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.outputs import OutputContext, resolve_seedvr2_input_upscale_outputs
 from h3_app.podcast import haru_serving
 from h3_app.podcast.schema import atomic_write_json, path_lock
+from h3_app.workflows.kandinsky_imagesr import (
+    build_kandinsky_imagesr_graph,
+    check_kandinsky_imagesr_size,
+    kandinsky_imagesr_model_keys,
+    required_kandinsky_imagesr_nodes,
+)
+from h3_app.workflows.upscale import (
+    build_seedvr2_image_upscale_graph,
+    required_seedvr2_image_upscale_nodes,
+)
+from h3_models import SEEDVR2_MODEL_CHOICES
 from . import decision as vh_decision
 from . import nextgen
 from . import store as podcast_avatars
@@ -1248,8 +1271,8 @@ def rebundle_avatar_from_sources(
             thumb_webp=thumb_webp,
         )
         meta["expressions"] = list(plan.expressions)
-        meta["width"] = int(meta.get("width") or bw)
-        meta["height"] = int(meta.get("height") or bh)
+        meta["width"] = int(bw)
+        meta["height"] = int(bh)
         meta["style"] = style
         meta["dirty"] = False
         meta["rig_version"] = podcast_avatars.HOST_RIG_VERSION
@@ -1354,3 +1377,235 @@ def _publish_sources(staged: Path, destination: Path, files: list[str]) -> None:
             else:
                 (destination / name).unlink(missing_ok=True)
         raise
+
+
+DEFAULT_AVATAR_UPSCALE_MODEL = KANDINSKY_IMAGESR_2X
+AVATAR_UPSCALE_KANDINSKY_ORDER: tuple[str, ...] = (
+    KANDINSKY_IMAGESR_2X,
+    KANDINSKY_IMAGESR_FLASH_2X,
+    KANDINSKY_IMAGESR_4X,
+    KANDINSKY_IMAGESR_FLASH_4X,
+)
+AVATAR_UPSCALE_MODELS: tuple[str, ...] = (
+    *AVATAR_UPSCALE_KANDINSKY_ORDER,
+    *SEEDVR2_MODEL_CHOICES,
+)
+
+
+def normalize_avatar_upscale_model(raw: str | None) -> str:
+    clean = str(raw or "").strip()
+    return clean if clean in AVATAR_UPSCALE_MODELS else DEFAULT_AVATAR_UPSCALE_MODEL
+
+
+def avatar_upscale_models(*, gpu_available: bool) -> list[dict[str, Any]]:
+    """Return selectable GPU image upscalers for post-generation virtual host upscaling."""
+    kandinsky_labels = {
+        KANDINSKY_IMAGESR_2X: "Kandinsky ImageSR 2x (4B · Default)",
+        KANDINSKY_IMAGESR_FLASH_2X: "Kandinsky ImageSR Flash 2x (2B · Fast)",
+        KANDINSKY_IMAGESR_4X: "Kandinsky ImageSR 4x (4B)",
+        KANDINSKY_IMAGESR_FLASH_4X: "Kandinsky ImageSR Flash 4x (2B · Fast)",
+    }
+    items: list[dict[str, Any]] = []
+    for mid in AVATAR_UPSCALE_KANDINSKY_ORDER:
+        items.append({
+            "id": mid,
+            "label": kandinsky_labels.get(mid, mid),
+            "scale": int(INPUT_IMAGE_KANDINSKY_SCALES[mid]),
+            "requires_gpu": True,
+            "available": bool(gpu_available),
+        })
+    for mid in SEEDVR2_MODEL_CHOICES:
+        items.append({
+            "id": mid,
+            "label": f"SeedVR2 · {mid} (2x)",
+            "scale": 2,
+            "requires_gpu": True,
+            "available": bool(gpu_available),
+        })
+    return items
+
+
+def upscale_avatar_sources_and_rebundle(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+    upscale_model: str = DEFAULT_AVATAR_UPSCALE_MODEL,
+    creativity: int = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+    seed: int = -1,
+    force_offload: bool = False,
+    services: Any,
+    runtime: RuntimeConfig,
+    project: dict[str, Any] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Upscale all saved source layer images (e.g. the 6 Fast 6-in-1 panels) and rebundle `.bcpuppet`."""
+    entry = avatar_store.get_custom_avatar(avatar_id)
+    if entry is None:
+        raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
+    if services is None:
+        raise H3Error("Local GPU image upscaling services are unavailable in this runtime.")
+
+    model_choice = normalize_avatar_upscale_model(upscale_model)
+    is_kandinsky = model_choice in INPUT_IMAGE_KANDINSKY_SCALES
+    scale = int(INPUT_IMAGE_KANDINSKY_SCALES[model_choice]) if is_kandinsky else 2
+    creativity_val = max(0, min(8, int(creativity if creativity is not None else KANDINSKY_IMAGESR_DEFAULT_CREATIVITY)))
+
+    sdir = avatar_store.sources_dir(avatar_id)
+    with path_lock(sdir):
+        base_png = sdir / "base.png"
+        if not base_png.is_file():
+            raise H3Error(
+                "This virtual host has no saved source images to upscale."
+            )
+        meta = _source_metadata(sdir)
+        pipeline = str(meta.get("pipeline") or "classic")
+        if pipeline == "nextgen":
+            raise H3Error(
+                "Next-Gen WebGL2 hosts are already 2K RGBA part sheets and cannot be RGB-upscaled."
+            )
+
+        plan = layer_plan(pipeline, saved_dir=sdir)
+        all_keys = [k for k in dict.fromkeys(("base", *plan.keys)) if (sdir / f"{k}.png").is_file()]
+        rgb_keys = [k for k in all_keys if k != "partmap"]
+        has_partmap = "partmap" in all_keys
+        if not rgb_keys:
+            raise H3Error("No source portrait images found to upscale.")
+
+        with Image.open(base_png) as bim:
+            old_w, old_h = ImageOps.exif_transpose(bim).size
+        for key in rgb_keys:
+            with Image.open(sdir / f"{key}.png") as im:
+                iw, ih = ImageOps.exif_transpose(im).size
+            if is_kandinsky:
+                check_kandinsky_imagesr_size(model_choice, iw, ih)
+            elif max(iw, ih) * scale > KANDINSKY_IMAGESR_MAX_OUTPUT_SIDE:
+                raise H3Error(
+                    f"{model_choice} would produce {iw * scale}×{ih * scale}, over the "
+                    f"{KANDINSKY_IMAGESR_MAX_OUTPUT_SIDE}-pixel limit."
+                )
+
+        if project is not None:
+            haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+
+        report(f"Checking {model_choice} nodes…")
+        available_nodes = set(services.execution.object_info())
+        required_nodes = (
+            required_kandinsky_imagesr_nodes(model_choice)
+            if is_kandinsky
+            else required_seedvr2_image_upscale_nodes()
+        )
+        missing = required_nodes - available_nodes
+        if missing:
+            raise H3Error(
+                f"{model_choice} requires current ComfyUI nodes: " + ", ".join(sorted(missing))
+            )
+
+        report(f"Preparing {model_choice} weights…")
+        if is_kandinsky:
+            services.models.ensure_model_keys(kandinsky_imagesr_model_keys(model_choice))
+            models_cfg = None
+        else:
+            models_cfg = services.models.load_model_config()
+            services.models.ensure_seedvr2_upscale_models(models_cfg, model_choice)
+
+        if force_offload:
+            report("Unloading resident GPU models…")
+            services.models.unload_comfy_models()
+
+        staged_rgb: list[tuple[str, str]] = [
+            (key, services.media.stage_file(str(sdir / f"{key}.png"), "avatar_upscale"))
+            for key in rgb_keys
+        ]
+        output_token = uuid.uuid4().hex
+        if is_kandinsky:
+            graph = build_kandinsky_imagesr_graph(
+                option=model_choice,
+                source_images=staged_rgb,
+                creativity=creativity_val,
+                output_token=output_token,
+            )
+        else:
+            actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
+            graph = build_seedvr2_image_upscale_graph(
+                source_images=[(key, staged_path, float(scale)) for key, staged_path in staged_rgb],
+                seed=actual_seed,
+                models=models_cfg,
+                model_choice=model_choice,
+                output_token=output_token,
+            )
+
+        report(f"Upscaling {len(rgb_keys)} source images with {model_choice}…")
+        client_id = str(uuid.uuid4())
+        queued_at = time.time()
+        prompt_id = services.execution.submit_prompt(graph, client_id)
+        for stage, _completed, _total, _step, _step_total in services.execution.poll_comfy_progress(prompt_id, graph):
+            if stage:
+                report(f"Upscaling ({model_choice}): {stage}")
+        history = services.execution.wait_for_history(prompt_id)
+        resolved = resolve_seedvr2_input_upscale_outputs(
+            history,
+            queued_at,
+            output_token,
+            rgb_keys,
+            context=OutputContext(runtime),
+        )
+
+        report("Aligning upscaled layers & categorical partmap…")
+        with TemporaryDirectory(dir=sdir, prefix=".upscale-") as temp:
+            staged_dir = Path(temp)
+            with Image.open(resolved["base"]) as base_up:
+                base_rgb_im = ImageOps.exif_transpose(base_up).convert("RGB")
+                new_w, new_h = base_rgb_im.size
+                base_rgb_im.save(staged_dir / "base.png", "PNG")
+
+            files_to_publish = ["base.png"]
+            for key in rgb_keys:
+                if key == "base":
+                    continue
+                with Image.open(resolved[key]) as up_im:
+                    rgb_im = ImageOps.exif_transpose(up_im).convert("RGB")
+                    if rgb_im.size != (new_w, new_h):
+                        rgb_im = rgb_im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                    rgb_im.save(staged_dir / f"{key}.png", "PNG")
+                files_to_publish.append(f"{key}.png")
+
+            if has_partmap:
+                # Preserve exact 13-color categorical segmentation labels without interpolation artifacts.
+                with Image.open(sdir / "partmap.png") as pm_im:
+                    pm_up = pm_im.convert("RGB").resize((new_w, new_h), Image.Resampling.NEAREST)
+                    pm_up.save(staged_dir / "partmap.png", "PNG")
+                files_to_publish.append("partmap.png")
+
+            meta.update(
+                width=int(new_w),
+                height=int(new_h),
+                dirty=True,
+                upscaled_with=model_choice,
+                upscaled_from=[int(old_w), int(old_h)],
+            )
+            atomic_write_json(staged_dir / "meta.json", meta)
+            files_to_publish.append("meta.json")
+            _publish_sources(staged_dir, sdir, files_to_publish)
+
+        for tmp_out in resolved.values():
+            try:
+                Path(tmp_out).unlink(missing_ok=True)
+            except OSError:
+                pass
+        shutil.rmtree(avatar_store.root / ".small" / entry["id"] / "sources", ignore_errors=True)
+
+        report("Re-slicing upscaled layers & rebundling .bcpuppet…")
+        updated = rebundle_avatar_from_sources(
+            avatar_store=avatar_store,
+            avatar_id=entry["id"],
+            report=report,
+        )
+
+    upscale_info = {
+        "model": model_choice,
+        "scale": scale,
+        "from": [int(old_w), int(old_h)],
+        "to": [int(new_w), int(new_h)],
+        "count": len(all_keys),
+    }
+    return updated, upscale_info

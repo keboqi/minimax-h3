@@ -413,8 +413,18 @@
           <button type="button" class="btn compact" id="btn-vh-rename">Rename</button>
           <button type="button" class="btn compact quiet" id="btn-vh-clean" hidden
                   title="Remove local generation files after reviewing the finished host.">Clean up sources</button>
+          <button type="button" class="btn compact danger-outline" id="btn-vh-delete">Delete Host</button>
         </div>
-        <button type="button" class="btn compact danger-outline" id="btn-vh-delete">Delete Host</button>
+        <div class="row tight wrap" id="vh-manage-upscale-row" hidden style="width:100%">
+          <select id="vh-manage-upscale-model" class="field tight" style="flex:1;min-width:170px" aria-label="Avatar upscale model">
+            <option value="Kandinsky ImageSR 2x" selected>Kandinsky ImageSR 2x (4B · Default)</option>
+            <option value="Kandinsky ImageSR Flash 2x">Kandinsky ImageSR Flash 2x (2B · Fast)</option>
+            <option value="Kandinsky ImageSR 4x">Kandinsky ImageSR 4x (4B)</option>
+            <option value="Kandinsky ImageSR Flash 4x">Kandinsky ImageSR Flash 4x (2B · Fast)</option>
+          </select>
+          <button type="button" class="btn compact" id="btn-vh-manage-upscale"
+                  title="Upscale all saved source layers (e.g. 6 Fast 6-in-1 panels) on GPU and rebundle .bcpuppet.">Upscale &amp; Rebundle</button>
+        </div>
       </div>
 
       <details class="vh-quality small" id="vh-quality" hidden></details>
@@ -1292,6 +1302,25 @@
               <input type="text" id="vh-layers-note" class="field tight" placeholder="e.g. keep mouth slightly smaller, zero green edge spill">
             </label>
             <button type="button" class="btn primary compact" id="btn-vh-layers-regen-sel" disabled>Regenerate Selected (0)</button>
+          </div>
+
+          <!-- Upscale Source Layers & Rebundle Dock -->
+          <div class="vh-layers-regen-dock stack" id="vh-layers-upscale-bar" style="gap:8px" hidden>
+            <div class="row between tight">
+              <strong class="small">Upscale &amp; Rebundle</strong>
+              <span class="pill quiet-pill mono" id="vh-layers-dims-pill" hidden></span>
+            </div>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Upscale model (GPU)</span>
+              <select id="vh-layers-upscale-model" class="field tight" aria-label="Layer upscale model">
+                <option value="Kandinsky ImageSR 2x" selected>Kandinsky ImageSR 2x (4B · Default)</option>
+                <option value="Kandinsky ImageSR Flash 2x">Kandinsky ImageSR Flash 2x (2B · Fast)</option>
+                <option value="Kandinsky ImageSR 4x">Kandinsky ImageSR 4x (4B)</option>
+                <option value="Kandinsky ImageSR Flash 4x">Kandinsky ImageSR Flash 4x (2B · Fast)</option>
+              </select>
+            </label>
+            <button type="button" class="btn compact" id="btn-vh-layers-upscale">Upscale All Layers &amp; Rebundle</button>
+            <span class="small muted" style="line-height:1.4">Upscales all saved source images (preserving flat partmap colors) and repacks <code>.bcpuppet</code>.</span>
           </div>
 
           <p class="small muted" style="margin:0;line-height:1.45">Regenerating updates raw source edits without overwriting your live puppet until you click <strong>Rebundle .bcpuppet</strong>.</p>

@@ -812,7 +812,9 @@
       ? "Ming-Image 0.2 Design-Layer creates editable transparent layers. Model weights download on first use."
       : fields.svg
         ? "Baidu Unlimited-SVG redraws the selected image into an editable SVG vector file. Model weights download on first use."
-        : app.boot.enhance.method_help;
+        : fields.kandinsky_model
+          ? "Kandinsky ImageSR 2.0 prompt-free image enhancement — choose 4B or Flash 2B model below."
+          : app.boot.enhance.method_help;
     const targetMode = app.batch ? (batchEnhanceMode() || app.mode) : (app.item?.mode || app.mode);
     $("enhance-run").textContent = fields.layers ? "Configure layers"
       : fields.svg ? (app.batch ? `Convert ${app.batch.size} images to SVG` : "Convert selected image to SVG")
