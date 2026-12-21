@@ -75,7 +75,23 @@ export function backendSupportsRuntimeBeats(backendId, backends = []) {
   if (hit && typeof hit.supports_runtime_beats === "boolean") {
     return hit.supports_runtime_beats;
   }
-  return backendId === "amphion_live" || backendId === "fish_realtime1_mini";
+  return backendId === "amphion_live" || backendId === "fish_realtime1_mini" || backendId === "gemini_live";
+}
+
+export function backendSupportsVision(backendId, backends = []) {
+  const hit = (backends || []).find((b) => b.id === backendId);
+  if (hit && typeof hit.supports_vision === "boolean") {
+    return hit.supports_vision;
+  }
+  return backendId === "gemini_live" || backendId === "gemini_live_duplex";
+}
+
+export function backendIsCloud(backendId, backends = []) {
+  const hit = (backends || []).find((b) => b.id === backendId);
+  if (hit && typeof hit.is_cloud === "boolean") {
+    return hit.is_cloud;
+  }
+  return backendId === "gemini_live" || backendId === "gemini_live_duplex";
 }
 
 function resampleFloatToPcm16(input, srcRate, dstRate = TARGET_SR) {
@@ -152,6 +168,7 @@ export function initVirtualHostLive({
     backends: [],
     modelsByBackend: {},
     speakers: [],
+    geminiVoices: [],
     personas: [],
     languages: [],
     vram: null,
@@ -167,6 +184,14 @@ export function initVirtualHostLive({
     userName: prefs.userName || "You",
     greetOnStart: prefs.greetOnStart !== false,
     vadMode: prefs.vadMode === "ptt" ? "ptt" : "auto", // "auto" | "ptt"
+    seeEnabled: Boolean(prefs.seeEnabled), // user opt-in for 1 FPS camera vision
+
+    // Camera / Vision runtime
+    cameraStatus: "off", // "off" | "requesting" | "active" | "denied" | "unavailable" | "ended"
+    cameraStream: null,
+    cameraTimer: null,
+    cameraCanvas: null,
+    cameraError: "",
 
     // Persona editor working state
     beats: [],
@@ -227,6 +252,18 @@ export function initVirtualHostLive({
 
   const currentSupportsBeats = () =>
     backendSupportsRuntimeBeats(state.backend, state.backends);
+
+  const currentSupportsVision = () =>
+    backendSupportsVision(state.backend, state.backends);
+
+  const currentIsCloud = () =>
+    backendIsCloud(state.backend, state.backends);
+
+  const currentSupportsTextChat = () => {
+    const meta = currentBackendMeta();
+    if (meta && typeof meta.supports_text_chat === "boolean") return meta.supports_text_chat;
+    return state.backend !== "gemini_live_duplex";
+  };
 
   const currentPersonaObj = () =>
     (state.personas || []).find((p) => p.persona_id === state.selectedPersonaId) || null;
@@ -319,6 +356,8 @@ export function initVirtualHostLive({
       setConsoleTab(state.consoleTab);
       loadConfig().catch((err) => toast?.(err?.message || "Could not load Live Talk config.", true));
       syncHostSwitcher();
+    } else if (!state.active) {
+      teardownCamera();
     }
     syncRailSummary();
   }
@@ -367,6 +406,7 @@ export function initVirtualHostLive({
     state.backends = data.backends || [];
     state.modelsByBackend = data.models_by_backend || {};
     state.speakers = data.speakers || [];
+    state.geminiVoices = data.gemini_live_voices || [];
     state.personas = data.personas || [];
     state.languages = data.languages || [];
     state.loaded = true;
@@ -378,7 +418,12 @@ export function initVirtualHostLive({
     if (!state.modelPath || !models.some((m) => m.id === state.modelPath)) {
       state.modelPath = models[0]?.id || "";
     }
-    if (!state.voiceKey && state.speakers.length) {
+    if (currentIsCloud()) {
+      const validGem = (state.geminiVoices || []).some((v) => `gemini:${v.id}` === state.voiceKey);
+      if (state.voiceKey && !validGem) {
+        state.voiceKey = "";
+      }
+    } else if (!state.voiceKey && state.speakers.length) {
       const firstValid = state.speakers.find((s) => s.valid_for_haru) || state.speakers[0];
       state.voiceKey = firstValid?.key || "";
     } else if (state.voiceKey && !state.speakers.some((s) => s.key === state.voiceKey)) {
@@ -412,6 +457,14 @@ export function initVirtualHostLive({
     const pill = $("vh-live-vram-pill");
     if (!pill) return;
     const v = state.vram;
+    if (currentIsCloud()) {
+      const ready = Boolean(v?.api_key_ready ?? v?.haru_state === "warm");
+      pill.textContent = ready ? "Cloud API · Ready (No GPU)" : "Cloud API · Set Gemini Key";
+      pill.className = `pill mono ${ready ? "good" : "warn"}`;
+      if ($("btn-vh-live-evict")) $("btn-vh-live-evict").disabled = true;
+      syncRailSummary();
+      return;
+    }
     if (!v) {
       pill.textContent = "Server: idle";
       pill.className = "pill quiet-pill mono";
@@ -511,20 +564,36 @@ export function initVirtualHostLive({
     const caps = $("vh-live-backend-caps");
     const meta = currentBackendMeta();
     const supportsBeats = currentSupportsBeats();
+    const supportsVision = currentSupportsVision();
+    const isCloud = currentIsCloud();
+    const supportsText = currentSupportsTextChat();
     if (caps && meta) {
-      caps.replaceChildren(
-        h("span", { class: "pill good mono", text: "Live Voice + Text" }),
+      const badges = [
+        h("span", { class: "pill good mono", text: supportsText ? "Live Voice + Text" : "Full-Duplex Voice" }),
         h("span", {
           class: `pill mono ${supportsBeats ? "good" : "quiet-pill"}`,
-          text: supportsBeats ? "Runtime Beats ✓" : "Runtime Beats: Off (Haru)",
+          text: supportsBeats ? "Runtime Beats ✓" : "Runtime Beats: Embedded",
         }),
         h("span", {
+          class: `pill mono ${supportsVision ? "good" : "quiet-pill"}`,
+          text: supportsVision ? "Camera Vision (1 FPS) ✓" : "Audio Only",
+        }),
+      ];
+      if (isCloud) {
+        badges.push(h("span", { class: "pill info mono", text: "Cloud API · Built-in Voices" }));
+      } else {
+        badges.push(h("span", {
           class: `pill mono ${meta.requires_voice_preset ? "warn" : "quiet-pill"}`,
           text: meta.requires_voice_preset ? "Voice Clip Required" : "Voice Cloning Optional",
-        }),
-      );
+        }));
+      }
+      caps.replaceChildren(...badges);
     }
 
+    if (!supportsVision && state.cameraStream) {
+      teardownCamera();
+    }
+    syncCameraUI();
     renderBeatsUI();
   }
 
@@ -532,6 +601,57 @@ export function initVirtualHostLive({
     const sel = $("vh-live-voice");
     if (!sel) return;
     const meta = currentBackendMeta();
+    if (currentIsCloud()) {
+      const gVoices = state.geminiVoices || [];
+      const groups = [
+        { key: "male", label: "Gemini Live · Male Voices" },
+        { key: "female", label: "Gemini Live · Female Voices" },
+        { key: "default", label: "Gemini Live · Default Preset" },
+      ];
+      const children = [
+        h("option", {
+          value: "",
+          selected: !state.voiceKey,
+          text: "Auto Gemini Voice (match host gender)",
+        }),
+      ];
+      const used = new Set();
+      for (const grp of groups) {
+        const list = gVoices.filter((v) => (v.gender || "default") === grp.key);
+        if (!list.length) continue;
+        list.forEach((v) => used.add(v.id));
+        children.push(
+          h("optgroup", { label: grp.label },
+            list.map((v) => {
+              const styleBit = v.style ? ` · ${v.style}` : "";
+              const pitchBit = v.pitch ? ` (${v.pitch})` : "";
+              const text = v.label || `${v.id}${styleBit}${pitchBit}`;
+              return h("option", {
+                value: `gemini:${v.id}`,
+                selected: state.voiceKey === `gemini:${v.id}`,
+                text,
+              });
+            }),
+          ),
+        );
+      }
+      const rest = gVoices.filter((v) => !used.has(v.id));
+      if (rest.length) {
+        children.push(
+          ...rest.map((v) =>
+            h("option", {
+              value: `gemini:${v.id}`,
+              selected: state.voiceKey === `gemini:${v.id}`,
+              text: v.label || v.id,
+            }),
+          ),
+        );
+      }
+      sel.replaceChildren(...children);
+      sel.value = state.voiceKey || "";
+      if ($("btn-vh-live-voice-preview")) $("btn-vh-live-voice-preview").disabled = true;
+      return;
+    }
     const reqVoice = Boolean(meta?.requires_voice_preset);
     const items = state.speakers || [];
     const grouped = new Map();
@@ -1175,6 +1295,224 @@ export function initVirtualHostLive({
     if ($("vh-live-mic-meter")) $("vh-live-mic-meter").style.width = "0%";
   }
 
+  // ---- Camera / Vision Capture (1 FPS JPEG over WS for Vision-Capable Backends) ----
+
+  function syncCameraUI() {
+    const btn = $("btn-vh-live-camera");
+    const statusEl = $("vh-live-camera-status");
+    const box = $("vh-live-camera-box");
+    const hint = $("vh-live-camera-hint");
+    const canSee = currentSupportsVision();
+    const camActive = state.cameraStatus === "active" && Boolean(state.cameraStream);
+    const liveSeeing = Boolean(state.active && canSee && state.seeEnabled && camActive);
+
+    if (btn) {
+      btn.disabled = !canSee || state.cameraStatus === "requesting";
+      btn.setAttribute("aria-pressed", String(Boolean(canSee && state.seeEnabled)));
+      if (!canSee) {
+        btn.textContent = "See: N/A";
+        btn.title = "Camera vision requires Gemini Live 1 or Gemini Live Duplex 1";
+      } else if (state.cameraStatus === "requesting") {
+        btn.textContent = "Camera…";
+        btn.title = "Requesting camera access";
+      } else if (state.seeEnabled) {
+        btn.textContent = camActive ? "See: On" : "See: Retry";
+        btn.title = "Click to turn off live camera sharing";
+      } else {
+        btn.textContent = "See: Off";
+        btn.title = "Click to let the virtual host see your camera (1 FPS)";
+      }
+    }
+
+    if (statusEl) {
+      if (!canSee) {
+        statusEl.textContent = "Vision: N/A";
+        statusEl.className = "pill quiet-pill mono";
+      } else if (liveSeeing) {
+        statusEl.textContent = "Seeing · 1 FPS";
+        statusEl.className = "pill good mono";
+      } else if (state.cameraStatus === "requesting") {
+        statusEl.textContent = "Camera Starting…";
+        statusEl.className = "pill info mono";
+      } else if (state.cameraStatus === "active") {
+        statusEl.textContent = "Camera Ready";
+        statusEl.className = "pill good mono";
+      } else if (state.cameraStatus === "denied") {
+        statusEl.textContent = "Camera Denied";
+        statusEl.className = "pill warn mono";
+      } else if (state.cameraStatus === "unavailable") {
+        statusEl.textContent = "No Camera";
+        statusEl.className = "pill warn mono";
+      } else if (state.cameraStatus === "ended") {
+        statusEl.textContent = "Camera Lost";
+        statusEl.className = "pill warn mono";
+      } else {
+        statusEl.textContent = "Camera Off";
+        statusEl.className = "pill quiet-pill mono";
+      }
+    }
+
+    if (box) {
+      box.hidden = !(canSee && state.seeEnabled && camActive);
+    }
+    if (hint) {
+      hint.textContent = liveSeeing
+        ? "Sharing 1 FPS JPEG frames with host"
+        : (camActive ? "Camera ready · will share at 1 FPS when you Go Live" : "Camera off");
+    }
+  }
+
+  function stopVideoCaptureLoop() {
+    if (state.cameraTimer) {
+      clearInterval(state.cameraTimer);
+      state.cameraTimer = null;
+    }
+  }
+
+  function captureAndSendVideoFrame() {
+    if (
+      !state.active
+      || !state.ws
+      || state.ws.readyState !== WebSocket.OPEN
+      || !currentSupportsVision()
+      || !state.seeEnabled
+      || state.cameraStatus !== "active"
+    ) {
+      return;
+    }
+    const video = $("vh-live-camera-preview");
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+    const maxDim = 768;
+    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+    const w = Math.max(64, Math.round(video.videoWidth * scale));
+    const hPx = Math.max(64, Math.round(video.videoHeight * scale));
+    if (!state.cameraCanvas && typeof document?.createElement === "function") {
+      state.cameraCanvas = document.createElement("canvas");
+    }
+    const canvas = state.cameraCanvas;
+    if (!canvas) return;
+    canvas.width = w;
+    canvas.height = hPx;
+    const ctx = canvas.getContext?.("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, w, hPx);
+    const dataUrl = canvas.toDataURL?.("image/jpeg", 0.72) || "";
+    const comma = dataUrl.indexOf(",");
+    if (comma < 0) return;
+    const b64 = dataUrl.slice(comma + 1);
+    if (!b64) return;
+    try {
+      state.ws.send(JSON.stringify({ type: "video_frame", mime_type: "image/jpeg", data: b64 }));
+    } catch { /* ignore */ }
+  }
+
+  function startVideoCaptureLoop() {
+    stopVideoCaptureLoop();
+    if (!state.active || !currentSupportsVision() || !state.seeEnabled || state.cameraStatus !== "active") {
+      return;
+    }
+    captureAndSendVideoFrame();
+    state.cameraTimer = setInterval(captureAndSendVideoFrame, 1000);
+  }
+
+  function teardownCamera({ resetStatus = true } = {}) {
+    stopVideoCaptureLoop();
+    const video = $("vh-live-camera-preview");
+    if (video && "srcObject" in video) {
+      try { video.srcObject = null; } catch { /* ignore */ }
+    }
+    if (state.cameraStream) {
+      for (const t of state.cameraStream.getTracks?.() || []) {
+        try { t.onended = null; t.stop(); } catch { /* ignore */ }
+      }
+      state.cameraStream = null;
+    }
+    if (resetStatus) {
+      state.cameraStatus = "off";
+      state.cameraError = "";
+    }
+    if (state.active && state.ws && state.ws.readyState === WebSocket.OPEN) {
+      try { state.ws.send(JSON.stringify({ type: "vision_state", enabled: false })); } catch { /* ignore */ }
+    }
+    syncCameraUI();
+  }
+
+  async function startCamera() {
+    if (!currentSupportsVision()) {
+      teardownCamera();
+      return false;
+    }
+    if (state.cameraStream && state.cameraStatus === "active") {
+      if (state.active && state.ws?.readyState === WebSocket.OPEN) {
+        try { state.ws.send(JSON.stringify({ type: "vision_state", enabled: true })); } catch { /* ignore */ }
+        startVideoCaptureLoop();
+      }
+      syncCameraUI();
+      return true;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      state.cameraStatus = "unavailable";
+      state.cameraError = "Browser camera API unavailable";
+      syncCameraUI();
+      toast?.("Camera unavailable in this browser — continuing with voice only.", true);
+      return false;
+    }
+    state.cameraStatus = "requesting";
+    state.cameraError = "";
+    syncCameraUI();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 768 }, height: { ideal: 768 }, facingMode: "user" },
+        audio: false,
+      });
+      if (!state.seeEnabled || !currentSupportsVision()) {
+        for (const t of stream.getTracks?.() || []) {
+          try { t.stop(); } catch { /* ignore */ }
+        }
+        state.cameraStatus = "off";
+        syncCameraUI();
+        return false;
+      }
+      state.cameraStream = stream;
+      state.cameraStatus = "active";
+      const video = $("vh-live-camera-preview");
+      if (video) {
+        video.srcObject = stream;
+        video.play?.().catch?.(() => {});
+      }
+      const tracks = stream.getVideoTracks?.() || stream.getTracks?.() || [];
+      for (const track of tracks) {
+        track.onended = () => {
+          if (state.cameraStream !== stream) return;
+          teardownCamera({ resetStatus: false });
+          state.cameraStatus = "ended";
+          syncCameraUI();
+          toast?.("Camera disconnected — continuing with voice only.", true);
+        };
+      }
+      if (state.active && state.ws?.readyState === WebSocket.OPEN) {
+        try { state.ws.send(JSON.stringify({ type: "vision_state", enabled: true })); } catch { /* ignore */ }
+        startVideoCaptureLoop();
+      }
+      syncCameraUI();
+      return true;
+    } catch (err) {
+      const name = String(err?.name || "");
+      const denied = name === "NotAllowedError" || name === "PermissionDeniedError";
+      state.cameraStatus = denied ? "denied" : "unavailable";
+      state.cameraError = err?.message || name || "camera error";
+      state.cameraStream = null;
+      syncCameraUI();
+      toast?.(
+        denied
+          ? "Camera permission denied — continuing with voice only."
+          : `Camera unavailable (${state.cameraError}) — continuing with voice only.`,
+        true,
+      );
+      return false;
+    }
+  }
+
   // ---- Transcript Helpers ----
 
   function syncTurnCount() {
@@ -1244,8 +1582,14 @@ export function initVirtualHostLive({
     }
     if ($("btn-vh-live-stop")) $("btn-vh-live-stop").hidden = !state.active;
     if ($("btn-vh-live-pivot")) $("btn-vh-live-pivot").disabled = !state.active;
-    if ($("btn-vh-live-send")) $("btn-vh-live-send").disabled = !state.active;
-    if ($("vh-live-chat-input")) $("vh-live-chat-input").disabled = !state.active;
+    const textAllowed = state.active && currentSupportsTextChat();
+    if ($("btn-vh-live-send")) $("btn-vh-live-send").disabled = !textAllowed;
+    if ($("vh-live-chat-input")) {
+      $("vh-live-chat-input").disabled = !textAllowed;
+      if (!currentSupportsTextChat()) {
+        $("vh-live-chat-input").placeholder = "Gemini Live Duplex 1 is voice + vision only (no mid-call text chat)";
+      }
+    }
     if ($("btn-vh-live-mic-mute")) {
       $("btn-vh-live-mic-mute").disabled = !state.active;
       $("btn-vh-live-mic-mute").setAttribute("aria-pressed", String(state.micMuted));
@@ -1272,6 +1616,7 @@ export function initVirtualHostLive({
     if ($("vh-live-clock")) {
       $("vh-live-clock").classList?.toggle("is-live", state.active);
     }
+    syncCameraUI();
     renderBeatsUI();
   }
 
@@ -1284,6 +1629,7 @@ export function initVirtualHostLive({
         sock.close();
       } catch { /* ignore */ }
     }
+    stopVideoCaptureLoop();
     teardownMicrophone();
     teardownPlaybackAudio();
     getStagePreview?.()?.stopLive?.();
@@ -1334,6 +1680,7 @@ export function initVirtualHostLive({
 
     ws.onopen = () => {
       if (state.ws !== ws) return;
+      const visionRequested = Boolean(state.seeEnabled && currentSupportsVision());
       ws.send(JSON.stringify({
         type: "start",
         avatar_id: host.id,
@@ -1344,10 +1691,14 @@ export function initVirtualHostLive({
         user_name: state.userName || "You",
         greet_on_start: Boolean(state.greetOnStart),
         vad_mode: state.vadMode,
+        see_enabled: visionRequested,
         serving: currentServingPayload(),
         persona: currentPersonaPayload(),
       }));
       startMicrophone(ws);
+      if (visionRequested) {
+        startCamera();
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -1364,8 +1715,12 @@ export function initVirtualHostLive({
         state.sessionId = msg.session_id || "";
         state.activeSupportsBeats = Boolean(msg.supports_runtime_beats);
         syncControlsEnabled();
+        if (msg.supports_vision && state.seeEnabled && state.cameraStatus === "active") {
+          startVideoCaptureLoop();
+        }
         const beatTag = state.activeSupportsBeats ? " · Runtime Beats ON" : "";
-        appendMarker(`● Live with ${msg.host_name} via ${msg.backend_label}${beatTag}`);
+        const seeTag = msg.vision_active ? " · Camera Vision ON" : "";
+        appendMarker(`● Live with ${msg.host_name} via ${msg.backend_label}${beatTag}${seeTag}`);
         if ($("vh-stage-tag")) $("vh-stage-tag").textContent = `ON AIR · ${String(msg.backend_label || "").toUpperCase()}`;
         if ($("vh-load-status")) $("vh-load-status").textContent = `On Air · Talk to ${msg.host_name}`;
       } else if (msg.type === "frame") {
@@ -1433,8 +1788,8 @@ export function initVirtualHostLive({
       toast?.(`${meta.short} requires a Voice Preset. Pick one or upload a clip first.`, true);
       return;
     }
-    if (!isGpu?.() && !state.endpointUrl.trim()) {
-      toast?.("Live Talk requires Studio GPU or a remote server URL under Serving Settings.", true);
+    if (!isGpu?.() && !state.endpointUrl.trim() && !currentIsCloud()) {
+      toast?.("Live Talk requires Studio GPU, Gemini Live (Cloud), or a remote server URL under Serving Settings.", true);
       return;
     }
     state.preparing = true;
@@ -1655,6 +2010,22 @@ export function initVirtualHostLive({
       }
       syncControlsEnabled();
     });
+
+    $("btn-vh-live-camera")?.addEventListener("click", safely(async () => {
+      if (!currentSupportsVision()) {
+        toast?.("Camera vision requires Gemini Live 1 or Gemini Live Duplex 1.", true);
+        return;
+      }
+      if (state.seeEnabled && state.cameraStatus === "active") {
+        state.seeEnabled = false;
+        savePrefs({ seeEnabled: false });
+        teardownCamera();
+      } else {
+        state.seeEnabled = true;
+        savePrefs({ seeEnabled: true });
+        await startCamera();
+      }
+    }));
 
     $("vh-live-vad-seg")?.querySelectorAll("button[data-vad]").forEach((btn) => {
       btn.addEventListener("click", () => {

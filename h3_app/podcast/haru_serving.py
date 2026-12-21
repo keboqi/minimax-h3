@@ -56,9 +56,10 @@ from h3_requirements import (
     vllm_omni_ref,
 )
 
-from . import amphion_serving, fish_realtime_serving
+from . import amphion_serving, fish_realtime_serving, gemini_live_serving
 from .schema import (
     AMPHION_DEFAULT_BEAT_MODE,
+    CLOUD_SERVING_BACKENDS,
     DEFAULT_GUIDANCE_SCALE,
     DEFAULT_PARALLEL_SCENES,
     DEFAULT_SCENE_DURATION_S,
@@ -81,6 +82,7 @@ from .schema import (
     default_model_for_backend,
     default_port_for_backend,
     default_serving,
+    is_cloud_serving_backend,
     resolve_project_file,
     resolve_scene_index,
     save_archived_scene_take,
@@ -783,6 +785,8 @@ class HaruServerConfig:
                 gpu_count=max(1, len(fish_realtime_serving.detect_gpu_topology())),
                 remote=bool(endpoint_url),
             )
+        elif backend in CLOUD_SERVING_BACKENDS:
+            ctx_tokens = 131072
         else:
             ctx_tokens = effective_haru_max_model_len(
                 raw_ctx if raw_ctx is not None else base["max_model_len"],
@@ -805,6 +809,8 @@ class HaruServerConfig:
             return amphion_serving.amphion_http_base_url(self.endpoint_url, self.port)
         if self.backend == "fish_realtime1_mini":
             return fish_realtime_serving.fish_http_base_url(self.endpoint_url, self.port)
+        if self.backend in CLOUD_SERVING_BACKENDS:
+            return self.endpoint_url.rstrip("/") or "https://generativelanguage.googleapis.com"
         if self.endpoint_url:
             parsed = urlsplit(self.endpoint_url)
             if parsed.scheme in {"ws", "wss"}:
@@ -819,6 +825,10 @@ class HaruServerConfig:
             return amphion_serving.amphion_ws_urls(self.endpoint_url, self.port)
         if self.backend == "fish_realtime1_mini":
             return (f"{self.base_url}/v1/chat/completions",)
+        if self.backend == "gemini_live":
+            return (self.endpoint_url.strip() or gemini_live_serving.GEMINI_BIDI_WS_URL,)
+        if self.backend == "gemini_live_duplex":
+            return (self.endpoint_url.strip() or gemini_live_serving.GEMINI_INTERACTIONS_WS_URL,)
         parsed = urlsplit(self.base_url)
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
         root = urlunsplit((ws_scheme, parsed.netloc, "", "", ""))
@@ -1275,6 +1285,8 @@ def shared_haru_server(
                 _HARU_SERVER = amphion_serving.ManagedAmphionServer(runtime, config)
             elif config.backend == "fish_realtime1_mini":
                 _HARU_SERVER = fish_realtime_serving.ManagedFishRealtimeServer(runtime, config)
+            elif config.backend in CLOUD_SERVING_BACKENDS:
+                _HARU_SERVER = gemini_live_serving.ManagedGeminiLiveServer(runtime, config)
             else:
                 _HARU_SERVER = ManagedHaruServer(runtime, config)
         return _HARU_SERVER
@@ -1372,6 +1384,30 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
     """Summarize single-GPU VRAM availability and Haru / Audio Tools residency for the topbar VRAM pill."""
     mem = gpu_runtime.gpu_memory()
     cfg = HaruServerConfig.from_project(project or {})
+    if cfg.backend in CLOUD_SERVING_BACKENDS:
+        cloud_ready = bool(cfg.endpoint_url) or gemini_live_serving.has_gemini_live_api_key(cfg.model_path)
+        audio_loaded = sorted(audio_tools.loaded_models())
+        free_gib = round(mem[0] / 1024.0, 1) if mem else None
+        total_gib = round(mem[1] / 1024.0, 1) if mem else None
+        used_gib = round((mem[1] - mem[0]) / 1024.0, 1) if mem else None
+        return {
+            "backend": cfg.backend,
+            "endpoint_url": cfg.base_url,
+            "model_path": cfg.model_path,
+            "haru_state": "warm" if cloud_ready else "evicted",
+            "cloud": True,
+            "api_key_ready": cloud_ready,
+            "audio_tools_loaded": audio_loaded,
+            "free_gib": free_gib,
+            "used_gib": used_gib,
+            "total_gib": total_gib,
+            "estimated_haru_gib": 0.0,
+            "gpu_profile": gpu_profile(),
+            "context_tokens": 131072,
+            "gpu_peak_context_tokens": 131072,
+            "restart_needed": False,
+            "cpu_only": is_cpu_only(),
+        }
     with _HARU_LOCK:
         srv = _HARU_SERVER
         managed_running = srv is not None and srv.running()
@@ -1885,12 +1921,20 @@ class HaruDuplexPair:
 def open_duplex_pair(
     config: HaruServerConfig,
     **kwargs: Any,
-) -> tuple[HaruDuplexPair | amphion_serving.AmphionDuplexPair | fish_realtime_serving.FishRealtimeDuplexPair, DuplexTick]:
+) -> tuple[
+    HaruDuplexPair
+    | amphion_serving.AmphionDuplexPair
+    | fish_realtime_serving.FishRealtimeDuplexPair
+    | gemini_live_serving.GeminiLiveDuplexPair,
+    DuplexTick,
+]:
     """Open a cross-wired dual-host full-duplex pair using the backend configured on ``config``."""
     if config.backend == "amphion_live":
         return amphion_serving.AmphionDuplexPair.open(config, **kwargs)
     if config.backend == "fish_realtime1_mini":
         return fish_realtime_serving.FishRealtimeDuplexPair.open(config, **kwargs)
+    if config.backend in CLOUD_SERVING_BACKENDS:
+        return gemini_live_serving.GeminiLiveDuplexPair.open(config, **kwargs)
     return HaruDuplexPair.open(config, **kwargs)
 
 
@@ -2211,6 +2255,10 @@ def _run_crosswired_websocket_scene(
                     rate_lbl = "12.5 Hz AmphionLive"
                 elif config.backend == "fish_realtime1_mini":
                     rate_lbl = "Fish Realtime1-Mini"
+                elif config.backend == "gemini_live":
+                    rate_lbl = "Gemini Live 1"
+                elif config.backend == "gemini_live_duplex":
+                    rate_lbl = "Gemini Live Duplex 1"
                 else:
                     rate_lbl = "7.5 Hz"
                 report(
@@ -2379,14 +2427,20 @@ def render_dual_stem_scene(
 
     host_a_cfg = project["speakers"]["host_a"]
     host_b_cfg = project["speakers"]["host_b"]
-    preset_a_path = resolve_preset_audio(host_a_cfg.get("preset_id") or "", runtime)
-    preset_b_path = resolve_preset_audio(host_b_cfg.get("preset_id") or "", runtime)
-    preset_a_transcript = resolve_preset_transcript(
-        host_a_cfg.get("preset_id") or "", runtime, fallback=str(host_a_cfg.get("preview_text") or "")
-    )
-    preset_b_transcript = resolve_preset_transcript(
-        host_b_cfg.get("preset_id") or "", runtime, fallback=str(host_b_cfg.get("preview_text") or "")
-    )
+    if is_cloud_serving_backend(cfg.backend):
+        preset_a_path: Path | None = None
+        preset_b_path: Path | None = None
+        preset_a_transcript = ""
+        preset_b_transcript = ""
+    else:
+        preset_a_path = resolve_preset_audio(host_a_cfg.get("preset_id") or "", runtime)
+        preset_b_path = resolve_preset_audio(host_b_cfg.get("preset_id") or "", runtime)
+        preset_a_transcript = resolve_preset_transcript(
+            host_a_cfg.get("preset_id") or "", runtime, fallback=str(host_a_cfg.get("preview_text") or "")
+        )
+        preset_b_transcript = resolve_preset_transcript(
+            host_b_cfg.get("preset_id") or "", runtime, fallback=str(host_b_cfg.get("preview_text") or "")
+        )
 
     prev_scene_ok = scene_index > 0 and not bool(scenes[scene_index - 1].get("needs_retake"))
     prev_a = (
@@ -2421,8 +2475,16 @@ def render_dual_stem_scene(
 
     prev_a_samples = load_mono_24k(prev_a) if prev_a is not None and prev_a.is_file() else None
     prev_b_samples = load_mono_24k(prev_b) if prev_b is not None and prev_b.is_file() else None
-    ref_a_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_a_path, prev_a_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
-    ref_b_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_b_path, prev_b_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
+    ref_a_b64 = (
+        base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_a_path, prev_a_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
+        if preset_a_path is not None
+        else ""
+    )
+    ref_b_b64 = (
+        base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_b_path, prev_b_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
+        if preset_b_path is not None
+        else ""
+    )
     clean_ref_a_b64: str | None = None
     clean_ref_b_b64: str | None = None
 
@@ -2831,7 +2893,15 @@ def render_dual_stem_scene(
         backend_session_lbl = (
             "AmphionLive"
             if cfg.backend == "amphion_live"
-            else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "vLLM-Omni")
+            else (
+                "Fish Realtime1-Mini"
+                if cfg.backend == "fish_realtime1_mini"
+                else (
+                    "Gemini Live 1"
+                    if cfg.backend == "gemini_live"
+                    else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "vLLM-Omni")
+                )
+            )
         )
         report(
             f"Launching {eff_takes} takes for {sid} ({mode_lbl}"
@@ -3089,7 +3159,15 @@ def render_dual_stem_scenes_batch(
     engine_label = (
         "AmphionLive"
         if cfg.backend == "amphion_live"
-        else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "Haru")
+        else (
+            "Fish Realtime1-Mini"
+            if cfg.backend == "fish_realtime1_mini"
+            else (
+                "Gemini Live 1"
+                if cfg.backend == "gemini_live"
+                else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "Haru")
+            )
+        )
     )
     _push_progress(0, {}, stage=f"Warming {engine_label} server")
     server = shared_haru_server(runtime, cfg)
@@ -3115,7 +3193,15 @@ def render_dual_stem_scenes_batch(
     backend_par_lbl = (
         "AmphionLive"
         if cfg.backend == "amphion_live"
-        else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "vLLM-Omni")
+        else (
+            "Fish Realtime1-Mini"
+            if cfg.backend == "fish_realtime1_mini"
+            else (
+                "Gemini Live 1"
+                if cfg.backend == "gemini_live"
+                else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "vLLM-Omni")
+            )
+        )
     )
 
     def _emit_batch_status() -> None:

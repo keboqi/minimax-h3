@@ -24,7 +24,7 @@ from h3_app.virtual_hosts import store as podcast_avatars
 from h3_app.llm import decisions
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
-from h3_app.podcast import amphion_serving, fish_realtime_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
+from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
 from h3_app.podcast import refine as podcast_refine
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
@@ -317,10 +317,12 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             raise H3Error(f"{action} requires Studio (GPU). {CPU_ONLY_MESSAGE}")
 
     def _require_haru_target(proj: dict[str, Any], action: str) -> None:
-        has_remote = bool(str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
-        if is_cpu_only() and not has_remote:
+        serving = proj.get("serving") or {}
+        has_remote = bool(str(serving.get("endpoint_url") or "").strip())
+        is_cloud = podcast_schema.is_cloud_serving_backend(serving.get("backend"))
+        if is_cpu_only() and not has_remote and not is_cloud:
             raise H3Error(
-                f"{action} requires Studio (GPU) or a configured remote Haru Server URL. "
+                f"{action} requires Studio (GPU), a cloud backend (Gemini Live), or a configured remote Haru Server URL. "
                 "Save your changes here in Workshop, then open or push this project to Studio to render."
             )
 
@@ -354,6 +356,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 {"id": "haru_llama", "label": "haru_llama (GGUF CPU-Split · ~18 GiB)", "default_port": 8097},
                 {"id": "amphion_live", "label": "AmphionLive-1.0 (Full-Duplex · 13–29 GiB)", "default_port": 8765},
                 {"id": "fish_realtime1_mini", "label": "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · SGLang-Omni)", "default_port": 8093},
+                {"id": "gemini_live", "label": "Gemini Live 1 (Cloud API · No GPU · Timed Beats)", "default_port": 443, "cloud": True},
+                {"id": "gemini_live_duplex", "label": "Gemini Live Duplex 1 (Cloud API · Full-Duplex · Tier 1+ for 2 Hosts)", "default_port": 443, "cloud": True},
             ],
             "haru_models": [
                 {"id": "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", "label": "Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)"},
@@ -362,6 +366,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             ],
             "amphion_models": list(amphion_serving.AMPHION_MODEL_PRESETS),
             "fish_realtime_models": list(fish_realtime_serving.FISH_REALTIME_MODEL_PRESETS),
+            "gemini_live_models": list(gemini_live_serving.GEMINI_LIVE_MODEL_PRESETS),
+            "gemini_live_duplex_models": list(gemini_live_serving.GEMINI_LIVE_DUPLEX_MODEL_PRESETS),
+            "gemini_live_voices": list(gemini_live_serving.GEMINI_LIVE_VOICES),
             "fish_realtime_max_context_tokens": fish_realtime_serving.fish_gpu_peak_context_tokens(
                 gpu_total_gib,
                 gpu_count=max(1, len(fish_realtime_serving.detect_gpu_topology())),
@@ -929,7 +936,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def vram_evict_route(request: Request, id: str | None = None):
         owner_of(request)
         proj = store().load(id) if id else None
-        has_remote = bool(proj and str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
+        serving = (proj.get("serving") or {}) if proj else {}
+        if podcast_schema.is_cloud_serving_backend(serving.get("backend")):
+            return {
+                "evicted": False,
+                "vram": haru_serving.vram_lifecycle_status(proj, fresh=True),
+                "status": "Cloud Gemini Live backend uses no local GPU VRAM.",
+            }
+        has_remote = bool(proj and str(serving.get("endpoint_url") or "").strip())
         if is_cpu_only() and not has_remote:
             return {
                 "evicted": False,

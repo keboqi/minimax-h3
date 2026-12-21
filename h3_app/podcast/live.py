@@ -44,6 +44,7 @@ from .schema import (
     archive_current_scene_take,
     reset_take_analysis,
     clamp,
+    is_cloud_serving_backend,
     next_scene_id,
     normalize_language_code,
     normalize_scene,
@@ -789,8 +790,12 @@ class LiveSimulatorRunner:
         self.config = haru_serving.HaruServerConfig.from_project(project)
         self.host_a_cfg = dict(project["speakers"]["host_a"])
         self.host_b_cfg = dict(project["speakers"]["host_b"])
-        self.preset_a_path = resolve_preset_audio(self.host_a_cfg.get("preset_id") or "", runtime)
-        self.preset_b_path = resolve_preset_audio(self.host_b_cfg.get("preset_id") or "", runtime)
+        if is_cloud_serving_backend(self.config.backend):
+            self.preset_a_path: Path | None = None
+            self.preset_b_path: Path | None = None
+        else:
+            self.preset_a_path = resolve_preset_audio(self.host_a_cfg.get("preset_id") or "", runtime)
+            self.preset_b_path = resolve_preset_audio(self.host_b_cfg.get("preset_id") or "", runtime)
 
         self.pan_a = float(self.host_a_cfg.get("pan", -0.2))
         self.pan_b = float(self.host_b_cfg.get("pan", 0.2))
@@ -1258,21 +1263,33 @@ class LiveSimulatorRunner:
             card_a["reference_transcript"] = tx_a_ref
         if tx_b_ref:
             card_b["reference_transcript"] = tx_b_ref
+        if str(self.host_a_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+            card_a["gemini_voice"] = str(self.host_a_cfg.get("preset_id") or "")
+        if str(self.host_b_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+            card_b["gemini_voice"] = str(self.host_b_cfg.get("preset_id") or "")
         self._active_lang = resolved_lang
         # Only drop the 3.5 s audio tail on language switches or actual repetition loops.
         # Keep the live audio tail on monologue handoffs, rollovers, and manual pivots for seamless continuity!
         is_repetition_break = bool(anti_loop_nudge and anti_loop_reason == "repetition")
         use_tail = is_pivot and not lang_changed and not is_repetition_break
         anchor_sec = LIVE_ANCHOR_SECONDS if is_pivot else ANCHOR_SECONDS
-        ref_a_b64 = build_live_ref_b64(
-            self.preset_a_path,
-            list(self.ring_a) if use_tail else [],
-            anchor_seconds=anchor_sec,
+        ref_a_b64 = (
+            build_live_ref_b64(
+                self.preset_a_path,
+                list(self.ring_a) if use_tail else [],
+                anchor_seconds=anchor_sec,
+            )
+            if self.preset_a_path is not None
+            else ""
         )
-        ref_b_b64 = build_live_ref_b64(
-            self.preset_b_path,
-            list(self.ring_b) if use_tail else [],
-            anchor_seconds=anchor_sec,
+        ref_b_b64 = (
+            build_live_ref_b64(
+                self.preset_b_path,
+                list(self.ring_b) if use_tail else [],
+                anchor_seconds=anchor_sec,
+            )
+            if self.preset_b_path is not None
+            else ""
         )
 
         live_temp = LIVE_ANTI_LOOP_TEMPERATURE if anti_loop_nudge else LIVE_TEMPERATURE
@@ -2176,10 +2193,10 @@ class LiveInteractiveHostRunner:
         ai_preset_id = str(self.ai_cfg.get("preset_id") or "").strip()
         self.ai_preset_wav: Path | None = None
         self.ai_preset_transcript = ""
-        if ai_preset_id:
+        if ai_preset_id and not is_cloud_serving_backend(self.config.backend):
             self.ai_preset_wav = resolve_preset_audio(ai_preset_id, runtime)
             self.ai_preset_transcript = resolve_preset_transcript(ai_preset_id, runtime)
-        elif vh_live.backend_requires_voice_preset(self.config.backend):
+        elif not ai_preset_id and vh_live.backend_requires_voice_preset(self.config.backend):
             ai_lbl = "Host A" if self.ai_role == "host_a" else "Host B"
             raise H3Error(
                 f"{ai_lbl} ({self.ai_cfg.get('name') or ai_lbl}) needs a bound Voice Preset in Step 2 "
@@ -2387,6 +2404,14 @@ class LiveInteractiveHostRunner:
                 ref_transcript=self.ai_preset_transcript,
                 greet=bool(hdir.greet_on_start if not is_pivot else bool(nudge_text or direction.twist)),
                 vad_mode=self.vad_mode,
+            )
+        if is_cloud_serving_backend(self.config.backend):
+            return vh_live.GeminiLiveSingleSession.open(
+                self.config,
+                direction=hdir,
+                voice_key=str(self.ai_cfg.get("preset_id") or ""),
+                greet=bool(hdir.greet_on_start if not is_pivot else bool(nudge_text or direction.twist)),
+                see_enabled=False,
             )
         return vh_live.HaruSingleSession.open(
             self.config,

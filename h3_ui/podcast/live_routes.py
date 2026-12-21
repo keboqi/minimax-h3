@@ -260,40 +260,55 @@ def install_live_routes(
         owner = owner_of(request)
         session = session_of(request)
         proj = store().load(id)
-        has_remote = bool(str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
-        if is_cpu_only() and not has_remote:
+        serving = proj.get("serving") or {}
+        has_remote = bool(str(serving.get("endpoint_url") or "").strip())
+        is_cloud = podcast_schema.is_cloud_serving_backend(serving.get("backend"))
+        if is_cpu_only() and not has_remote and not is_cloud:
             raise H3Error(
-                "Live Studio requires Studio (GPU) or a configured remote Haru Server URL. "
+                "Live Studio requires Studio (GPU), a cloud backend (Gemini Live), or a configured remote Haru Server URL. "
                 "You can still author and generate Live Scenarios here in Workshop."
             )
         rt = services.runtime()
         cfg = haru_serving.HaruServerConfig.from_project(proj)
         human_role = str((body or {}).get("human_role") or "").strip().lower()
-        if human_role in {"host_a", "host_b"}:
-            ai_role = "host_b" if human_role == "host_a" else "host_a"
-            ai_cfg = proj["speakers"][ai_role]
-            ai_preset = str(ai_cfg.get("preset_id") or "").strip()
-            if ai_preset:
-                podcast_speakers.resolve_preset_audio(ai_preset, rt)
-            elif vh_live.backend_requires_voice_preset(cfg.backend):
-                ai_lbl = "Host A" if ai_role == "host_a" else "Host B"
-                raise H3Error(
-                    f"{ai_lbl} ({ai_cfg.get('name') or ai_lbl}) needs a bound Voice Preset in Step 2 "
-                    f"for {vh_live.backend_display_name(cfg.backend)}."
-                )
-        else:
-            # Validate both speaker presets before warming up Haru.
-            podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"].get("preset_id") or "", rt)
-            podcast_speakers.resolve_preset_audio(proj["speakers"]["host_b"].get("preset_id") or "", rt)
+        if not is_cloud:
+            if human_role in {"host_a", "host_b"}:
+                ai_role = "host_b" if human_role == "host_a" else "host_a"
+                ai_cfg = proj["speakers"][ai_role]
+                ai_preset = str(ai_cfg.get("preset_id") or "").strip()
+                if ai_preset:
+                    podcast_speakers.resolve_preset_audio(ai_preset, rt)
+                elif vh_live.backend_requires_voice_preset(cfg.backend):
+                    ai_lbl = "Host A" if ai_role == "host_a" else "Host B"
+                    raise H3Error(
+                        f"{ai_lbl} ({ai_cfg.get('name') or ai_lbl}) needs a bound Voice Preset in Step 2 "
+                        f"for {vh_live.backend_display_name(cfg.backend)}."
+                    )
+            else:
+                # Validate both speaker presets before warming up Haru.
+                podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"].get("preset_id") or "", rt)
+                podcast_speakers.resolve_preset_audio(proj["speakers"]["host_b"].get("preset_id") or "", rt)
 
-        srv = haru_serving.shared_haru_server(rt, cfg)
-        if srv.healthy(timeout=1.0) and not srv.sleeping:
-            return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj)}
+        with owner_context(owner):
+            srv = haru_serving.shared_haru_server(rt, cfg)
+            if srv.healthy(timeout=1.0) and not srv.sleeping:
+                return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj)}
+            if is_cloud:
+                srv.ensure_ready(None, report=lambda _m: None)
+                return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj, fresh=True)}
 
         engine_name = (
             "AmphionLive"
             if cfg.backend == "amphion_live"
-            else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "Haru")
+            else (
+                "Fish Realtime1-Mini"
+                if cfg.backend == "fish_realtime1_mini"
+                else (
+                    "Gemini Live 1"
+                    if cfg.backend == "gemini_live"
+                    else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "Haru")
+                )
+            )
         )
 
         def _do(active_run: PageRun):
@@ -430,11 +445,13 @@ def install_live_routes(
 
             st = store()
             proj = st.load(id)
-            has_remote = bool(str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
-            if is_cpu_only() and not has_remote:
+            serving = proj.get("serving") or {}
+            has_remote = bool(str(serving.get("endpoint_url") or "").strip())
+            is_cloud = podcast_schema.is_cloud_serving_backend(serving.get("backend"))
+            if is_cpu_only() and not has_remote and not is_cloud:
                 await ws.send_json({
                     "type": "error",
-                    "error": "Live Studio requires Studio (GPU) or a configured remote Haru Server URL.",
+                    "error": "Live Studio requires Studio (GPU), a cloud backend (Gemini Live), or a configured remote Haru Server URL.",
                 })
                 await ws.close(code=1008)
                 return

@@ -1924,3 +1924,30 @@ dialog.library {
   .btn.icon { width: 44px; height: 44px; }
   .vh-expr-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.vh-camera-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  background: rgba(0, 0, 0, 0.25);
+}
+.vh-camera-preview {
+  width: 96px;
+  height: 54px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: #0b0d12;
+  transform: scaleX(-1);
+  flex-shrink: 0;
+}
+.vh-camera-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--muted, #9aa4b2);
+}
+

@@ -32,7 +32,7 @@ from h3_app.audio.serving import s2pro as s2pro_serving
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.podcast.live_mic import LiveMicBuffer
-from h3_app.podcast import amphion_serving, fish_realtime_serving, haru_serving
+from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving
 from h3_app.podcast.live import (
     LIVE_ANCHOR_SECONDS,
     LIVE_FRAME_PERIOD_S,
@@ -52,9 +52,11 @@ from h3_app.podcast.schema import (
     SAMPLE_RATE_NATIVE,
     SERVING_BACKENDS,
     TIMED_BEAT_BACKENDS,
+    backend_supports_vision as _schema_backend_supports_vision,
     clamp,
     default_model_for_backend,
     default_port_for_backend,
+    is_cloud_serving_backend,
     normalize_language_code,
     parse_beat_at_s,
 )
@@ -86,6 +88,8 @@ VIRTUAL_HOST_LIVE_BACKENDS: tuple[dict[str, Any], ...] = (
         "supports_runtime_beats": True,
         "supports_live_pivot": True,
         "supports_text_chat": True,
+        "supports_vision": False,
+        "is_cloud": False,
         "requires_voice_preset": False,
     },
     {
@@ -97,6 +101,34 @@ VIRTUAL_HOST_LIVE_BACKENDS: tuple[dict[str, Any], ...] = (
         "supports_runtime_beats": True,
         "supports_live_pivot": True,
         "supports_text_chat": True,
+        "supports_vision": False,
+        "is_cloud": False,
+        "requires_voice_preset": False,
+    },
+    {
+        "id": "gemini_live",
+        "label": "Gemini Live 1 (Cloud · See + Listen + Speak · Runtime Beats)",
+        "short": "Gemini Live 1",
+        "default_port": default_port_for_backend("gemini_live"),
+        "default_model": default_model_for_backend("gemini_live"),
+        "supports_runtime_beats": True,
+        "supports_live_pivot": True,
+        "supports_text_chat": True,
+        "supports_vision": True,
+        "is_cloud": True,
+        "requires_voice_preset": False,
+    },
+    {
+        "id": "gemini_live_duplex",
+        "label": "Gemini Live Duplex 1 (Cloud · Full-Duplex See + Listen + Speak)",
+        "short": "Gemini Live Duplex 1",
+        "default_port": default_port_for_backend("gemini_live_duplex"),
+        "default_model": default_model_for_backend("gemini_live_duplex"),
+        "supports_runtime_beats": False,
+        "supports_live_pivot": True,
+        "supports_text_chat": False,
+        "supports_vision": True,
+        "is_cloud": True,
         "requires_voice_preset": False,
     },
     {
@@ -108,6 +140,8 @@ VIRTUAL_HOST_LIVE_BACKENDS: tuple[dict[str, Any], ...] = (
         "supports_runtime_beats": False,
         "supports_live_pivot": True,
         "supports_text_chat": True,
+        "supports_vision": False,
+        "is_cloud": False,
         "requires_voice_preset": True,
     },
     {
@@ -119,6 +153,8 @@ VIRTUAL_HOST_LIVE_BACKENDS: tuple[dict[str, Any], ...] = (
         "supports_runtime_beats": False,
         "supports_live_pivot": True,
         "supports_text_chat": True,
+        "supports_vision": False,
+        "is_cloud": False,
         "requires_voice_preset": True,
     },
 )
@@ -129,6 +165,16 @@ _BACKEND_META_MAP: dict[str, dict[str, Any]] = {item["id"]: item for item in VIR
 def backend_supports_runtime_beats(backend: str | None) -> bool:
     """True when the realtime serving backend supports mid-call runtime beat injection without reconnect."""
     return str(backend or "").strip() in TIMED_BEAT_BACKENDS
+
+
+def backend_supports_vision(backend: str | None) -> bool:
+    """True when the realtime serving backend supports live camera/video input."""
+    return _schema_backend_supports_vision(backend)
+
+
+def backend_is_cloud(backend: str | None) -> bool:
+    """True when the realtime serving backend runs over a cloud API with no local GPU."""
+    return is_cloud_serving_backend(backend)
 
 
 def backend_requires_voice_preset(backend: str | None) -> bool:
@@ -946,6 +992,132 @@ class FishRealtimeSingleSession:
             self._temp_ref_dir = None
 
 
+class GeminiLiveSingleSession:
+    """Single-host cloud session for ``gemini_live`` (``gemini-live-1``) and ``gemini_live_duplex`` (``gemini-live-duplex-1``)."""
+
+    def __init__(
+        self,
+        stream: gemini_live_serving.GeminiLiveStream,
+        *,
+        backend: str,
+        direction: HostLiveDirection,
+        see_enabled: bool = False,
+    ) -> None:
+        self._stream = stream
+        self._backend = backend
+        self._direction = direction
+        self._see_enabled = bool(see_enabled)
+        self.supports_runtime_beats = backend == gemini_live_serving.GEMINI_LIVE_BACKEND
+        self.supports_vision = True
+
+    @classmethod
+    def open(
+        cls,
+        config: haru_serving.HaruServerConfig,
+        *,
+        direction: HostLiveDirection,
+        voice_key: str = "",
+        greet: bool = True,
+        see_enabled: bool = False,
+        timeout: float = 30.0,
+    ) -> tuple["GeminiLiveSingleSession", HostTick]:
+        instructions, lang = compile_single_host_instructions(direction, for_fish=False)
+        extra_blocks: list[str] = []
+        if see_enabled:
+            extra_blocks.append(
+                f"Live camera vision is enabled: you can see {direction.user_name} through 1 FPS camera frames "
+                "whenever their camera is active. React naturally to what you see when relevant without being creepy."
+            )
+        if config.backend == gemini_live_serving.GEMINI_LIVE_DUPLEX_BACKEND and direction.beats:
+            beat_lines = [
+                f"- {str(b.get('cue') or '').strip()}: {str(b.get('text') or '').strip()}".strip(": ")
+                for b in direction.beats
+                if str(b.get("text") or b.get("cue") or "").strip()
+            ]
+            if beat_lines:
+                extra_blocks.append("Conversation beats to weave in naturally:\n" + "\n".join(beat_lines))
+        if extra_blocks:
+            instructions = f"{instructions}\n\n" + "\n\n".join(extra_blocks)
+
+        voice_name = gemini_live_serving.resolve_gemini_voice(
+            voice_key,
+            gender_hint=direction.host_gender or direction.persona,
+            role="host_a",
+        )
+        stream = gemini_live_serving.GeminiLiveStream.open(
+            backend=config.backend,
+            model_path=config.model_path,
+            endpoint_url=config.endpoint_url,
+            instructions=instructions,
+            voice_name=voice_name,
+            temperature=VH_LIVE_TEMPERATURE,
+            timeout=timeout,
+            label=f"vhost_{config.backend}",
+        )
+        sess = cls(stream, backend=config.backend, direction=direction, see_enabled=see_enabled)
+        try:
+            if greet and stream.protocol == "bidi":
+                stream.send_text(_greeting_cue_text(direction, lang), respond=True)
+            else:
+                stream.send_audio_24k(np.zeros(FRAME_SAMPLES, dtype=np.float32))
+            tick0 = HostTick(
+                frame=np.zeros(FRAME_SAMPLES, dtype=np.float32),
+                text="",
+                meta={"speaking": False, "is_pad": True, "voice": voice_name},
+            )
+            return sess, tick0
+        except Exception:
+            sess.close()
+            raise
+
+    def step(self, user_frame_24k: np.ndarray, *, tick_label: str = "tick") -> HostTick:
+        del tick_label
+        self._stream.send_audio_24k(user_frame_24k)
+        out = self._stream.pop_tick(FRAME_SAMPLES)
+        return HostTick(
+            frame=out["frame"],
+            text=out["text"],
+            meta={
+                "is_pad": out["is_pad"],
+                "speaking": out["speaking"],
+                "barge_in": out["barge_in"],
+                "user_text": out["user_text"],
+                "requires_reconnection": out["requires_reconnection"],
+                "buffered_samples": out["buffered_samples"],
+            },
+        )
+
+    def send_video_frame(self, jpeg_b64: str, *, mime_type: str = "image/jpeg") -> None:
+        self._stream.send_video_frame(jpeg_b64, mime_type=mime_type)
+
+    def inject_beat(self, text: str, *, immediate: bool = True) -> None:
+        if not self._stream.send_text(text, respond=immediate):
+            raise H3Error(
+                "Runtime beat injection is not supported on Gemini Live Duplex 1. "
+                "Switch to Gemini Live 1, AmphionLive, or Fish Realtime1-Mini."
+            )
+
+    def send_user_text(self, text: str) -> bool:
+        return self._stream.send_text(text, respond=True)
+
+    def update_instructions_inline(self, direction: HostLiveDirection) -> bool:
+        if self._stream.protocol != "bidi":
+            return False
+        self._direction = direction
+        instructions, _lang = compile_single_host_instructions(direction, for_fish=False)
+        cue = f"[Live Persona & Context Update — embody immediately without announcing]:\n{instructions}"
+        return self._stream.send_text(cue, respond=False)
+
+    def signal_user_turn_end(self) -> None:
+        self._stream.signal_turn_end()
+
+    def is_in_reply(self) -> bool:
+        return self._stream.is_in_reply()
+
+    def close(self) -> None:
+        self._stream.close()
+
+
 # ---------------------------------------------------------------------------
 # Virtual Host Live Interactive Runner (7.5 Hz loop + Runtime Beats + Pivots)
 # ---------------------------------------------------------------------------
@@ -962,6 +1134,7 @@ class VirtualHostLiveRunner:
         direction: HostLiveDirection,
         voice_key: str = "",
         vad_mode: str = "auto",
+        see_enabled: bool = False,
         on_event: Callable[[dict[str, Any]], None],
     ) -> None:
         self.session_id = f"vhl_{uuid.uuid4().hex[:10]}"
@@ -974,10 +1147,10 @@ class VirtualHostLiveRunner:
 
         self.preset_wav: Path | None = None
         self.preset_transcript: str = ""
-        if self.voice_key:
+        if self.voice_key and not backend_is_cloud(self.config.backend):
             self.preset_wav = resolve_preset_audio(self.voice_key, runtime)
             self.preset_transcript = resolve_preset_transcript(self.voice_key, runtime)
-        elif backend_requires_voice_preset(self.config.backend):
+        elif not self.voice_key and backend_requires_voice_preset(self.config.backend):
             raise H3Error(
                 f"{backend_display_name(self.config.backend)} requires a Voice Preset. "
                 "Select a saved voice or upload a 3–30 s clip first."
@@ -986,6 +1159,8 @@ class VirtualHostLiveRunner:
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
         self._mic = LiveMicBuffer()
+        self._vision_enabled = bool(see_enabled and backend_supports_vision(self.config.backend))
+        self._pending_video_frame: tuple[str, str] | None = None
 
         self._text_queue: queue.Queue[str] = queue.Queue()
         self._beat_queue: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -997,14 +1172,41 @@ class VirtualHostLiveRunner:
         self._host_text_buf = ""
         self._host_quiet_ticks = 0
         self._elapsed_s = 0.0
-        self._session: HaruSingleSession | AmphionSingleSession | FishRealtimeSingleSession | None = None
+        self._session: (
+            HaruSingleSession
+            | AmphionSingleSession
+            | FishRealtimeSingleSession
+            | GeminiLiveSingleSession
+            | None
+        ) = None
 
     @property
     def supports_runtime_beats(self) -> bool:
         return backend_supports_runtime_beats(self.config.backend)
 
+    @property
+    def supports_vision(self) -> bool:
+        return backend_supports_vision(self.config.backend)
+
     def push_user_pcm16(self, raw_bytes: bytes) -> None:
         self._mic.push(raw_bytes)
+
+    def push_video_frame(self, jpeg_b64: str, mime_type: str = "image/jpeg") -> None:
+        if not self.supports_vision:
+            return
+        clean = str(jpeg_b64 or "").strip()
+        if not clean or len(clean) > 700_000:
+            return
+        with self._lock:
+            if not self._vision_enabled:
+                return
+            self._pending_video_frame = (clean, str(mime_type or "image/jpeg").strip() or "image/jpeg")
+
+    def set_vision_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._vision_enabled = bool(enabled and self.supports_vision)
+            if not self._vision_enabled:
+                self._pending_video_frame = None
 
     def send_user_text(self, text: str) -> None:
         clean = str(text or "").strip()[:1000]
@@ -1064,7 +1266,13 @@ class VirtualHostLiveRunner:
         *,
         is_pivot: bool = False,
         user_text_prompt: str = "",
-    ) -> tuple[HaruSingleSession | AmphionSingleSession | FishRealtimeSingleSession, HostTick]:
+    ) -> tuple[
+        HaruSingleSession
+        | AmphionSingleSession
+        | FishRealtimeSingleSession
+        | GeminiLiveSingleSession,
+        HostTick,
+    ]:
         ref_b64 = self._build_ref_b64(use_tail=is_pivot)
         if self.config.backend == "amphion_live":
             return AmphionSingleSession.open(
@@ -1081,6 +1289,14 @@ class VirtualHostLiveRunner:
                 ref_transcript=self.preset_transcript,
                 greet=(direction.greet_on_start if not is_pivot else False),
                 vad_mode=self.vad_mode,
+            )
+        if backend_is_cloud(self.config.backend):
+            return GeminiLiveSingleSession.open(
+                self.config,
+                direction=direction,
+                voice_key=self.voice_key,
+                greet=(direction.greet_on_start if not is_pivot else False),
+                see_enabled=self._vision_enabled,
             )
         return HaruSingleSession.open(
             self.config,
@@ -1138,6 +1354,11 @@ class VirtualHostLiveRunner:
             if tick_data.meta.get("barge_in"):
                 self.on_event({"type": "barge_in", "elapsed_s": elapsed})
 
+            user_txt = str(tick_data.meta.get("user_text") or "").strip()
+            if user_txt:
+                self._recent_exchanges.append((self.direction.user_name, user_txt[-240:]))
+                self.on_event({"type": "user_transcript", "text": user_txt, "elapsed_s": elapsed})
+
             env, vis = virtual_host_store.extract_live_lip_subframes(tick_data.frame, text_hint=tick_data.text)
             self.on_event({
                 "type": "frame",
@@ -1164,6 +1385,8 @@ class VirtualHostLiveRunner:
                 "backend": self.config.backend,
                 "backend_label": engine_lbl,
                 "supports_runtime_beats": self.supports_runtime_beats,
+                "supports_vision": self.supports_vision,
+                "vision_active": bool(self.supports_vision and self._vision_enabled),
                 "host_name": self.direction.host_name,
                 "sample_rate": SAMPLE_RATE_NATIVE,
                 "frame_samples": FRAME_SAMPLES,
@@ -1224,6 +1447,8 @@ class VirtualHostLiveRunner:
                     })
                     if isinstance(self._session, FishRealtimeSingleSession):
                         self._session.update_instructions(next_dir)
+                        inline_ok = True
+                    elif isinstance(self._session, GeminiLiveSingleSession) and self._session.update_instructions_inline(next_dir):
                         inline_ok = True
                     else:
                         old_sess = self._session
@@ -1325,6 +1550,15 @@ class VirtualHostLiveRunner:
                                 "auto": True,
                                 "elapsed_s": elapsed,
                             })
+
+                # Flush latest camera frame (1 FPS) into vision-capable sessions.
+                video_payload: tuple[str, str] | None = None
+                with self._lock:
+                    if self._vision_enabled and self._pending_video_frame is not None:
+                        video_payload = self._pending_video_frame
+                        self._pending_video_frame = None
+                if video_payload is not None and isinstance(self._session, GeminiLiveSingleSession):
+                    self._session.send_video_frame(video_payload[0], mime_type=video_payload[1])
 
                 # Step audio frame (7.5 Hz)
                 user_frame, turn_ended = self._mic.pop_frame()

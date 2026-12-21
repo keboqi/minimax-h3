@@ -15,7 +15,7 @@ from h3_app.audio import speakers as shared_speakers
 from h3_app.errors import H3Error
 from h3_app.llm.config import is_global_backend, load_llm_settings
 from h3_app.llm.gemini import owner_context
-from h3_app.podcast import amphion_serving, fish_realtime_serving, haru_serving
+from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
 from h3_app.virtual_hosts import live as vh_live
@@ -90,6 +90,8 @@ def _models_by_backend() -> dict[str, list[dict[str, str]]]:
         ],
         "amphion_live": list(amphion_serving.AMPHION_MODEL_PRESETS),
         "fish_realtime1_mini": list(fish_realtime_serving.FISH_REALTIME_MODEL_PRESETS),
+        "gemini_live": list(gemini_live_serving.GEMINI_LIVE_MODEL_PRESETS),
+        "gemini_live_duplex": list(gemini_live_serving.GEMINI_LIVE_DUPLEX_MODEL_PRESETS),
     }
 
 
@@ -173,6 +175,7 @@ def install_virtual_host_live_routes(
             "fish_realtime_context_options": list(fish_realtime_serving.FISH_REALTIME_CONTEXT_OPTIONS),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],
             "speakers": podcast_speakers.list_shared_presets(rt),
+            "gemini_live_voices": list(gemini_live_serving.GEMINI_LIVE_VOICES),
             "personas": persona_store().list_personas(),
             "vram": vram,
             "global_llm": global_llm_summary(owner),
@@ -427,24 +430,30 @@ def install_virtual_host_live_routes(
         voice_key = str(body.get("voice_key") or "").strip()
         cfg = vh_live.build_serving_config(serving)
         has_remote = bool(cfg.endpoint_url)
-        if is_cpu_only() and not has_remote:
+        is_cloud = vh_live.backend_is_cloud(cfg.backend)
+        if is_cpu_only() and not has_remote and not is_cloud:
             raise H3Error(
-                "Live Virtual Host conversation requires Studio (GPU) or a configured remote realtime server URL. "
+                "Live Virtual Host conversation requires Studio (GPU), a cloud backend (Gemini Live), "
+                "or a configured remote realtime server URL. "
                 "You can still manage & generate Persona Presets here in Workshop."
             )
         rt = services.runtime()
-        if voice_key:
+        if voice_key and not is_cloud:
             podcast_speakers.resolve_preset_audio(voice_key, rt)
-        elif vh_live.backend_requires_voice_preset(cfg.backend):
+        elif not voice_key and vh_live.backend_requires_voice_preset(cfg.backend):
             raise H3Error(
                 f"{vh_live.backend_display_name(cfg.backend)} requires a Voice Preset. "
                 "Select a saved voice or upload a 3–30 s clip first."
             )
 
-        srv = haru_serving.shared_haru_server(rt, cfg)
-        probe_proj = {"serving": serving}
-        if srv.healthy(timeout=1.0) and not srv.sleeping:
-            return {"ready": True, "vram": haru_serving.vram_lifecycle_status(probe_proj, fresh=True)}
+        with owner_context(owner):
+            srv = haru_serving.shared_haru_server(rt, cfg)
+            probe_proj = {"serving": serving}
+            if srv.healthy(timeout=1.0) and not srv.sleeping:
+                return {"ready": True, "vram": haru_serving.vram_lifecycle_status(probe_proj, fresh=True)}
+            if is_cloud:
+                srv.ensure_ready(None, report=lambda _m: None)
+                return {"ready": True, "vram": haru_serving.vram_lifecycle_status(probe_proj, fresh=True)}
 
         engine_name = vh_live.backend_display_name(cfg.backend)
 
@@ -528,10 +537,10 @@ def install_virtual_host_live_routes(
 
             serving = init_msg.get("serving") if isinstance(init_msg.get("serving"), dict) else {}
             cfg = vh_live.build_serving_config(serving)
-            if is_cpu_only() and not cfg.endpoint_url:
+            if is_cpu_only() and not cfg.endpoint_url and not vh_live.backend_is_cloud(cfg.backend):
                 await ws.send_json({
                     "type": "error",
-                    "error": "Live Virtual Host conversation requires Studio (GPU) or a configured remote server URL.",
+                    "error": "Live Virtual Host conversation requires Studio (GPU), a cloud backend (Gemini Live), or a configured remote server URL.",
                 })
                 await ws.close(code=1008)
                 return
@@ -566,6 +575,7 @@ def install_virtual_host_live_routes(
                 direction=direction,
                 voice_key=str(init_msg.get("voice_key") or ""),
                 vad_mode=str(init_msg.get("vad_mode") or "auto"),
+                see_enabled=bool(init_msg.get("see_enabled", False)),
                 on_event=_push,
             )
             live_manager.register(runner)
@@ -621,6 +631,13 @@ def install_virtual_host_live_routes(
                         runner.update_beats(msg.get("beats"))
                     elif mtype == "pivot":
                         runner.request_pivot(msg)
+                    elif mtype == "video_frame":
+                        runner.push_video_frame(
+                            str(msg.get("data") or ""),
+                            str(msg.get("mime_type") or "image/jpeg"),
+                        )
+                    elif mtype == "vision_state":
+                        runner.set_vision_enabled(bool(msg.get("enabled", False)))
                     elif mtype == "stop":
                         runner.stop()
 

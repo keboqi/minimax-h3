@@ -57,13 +57,34 @@ PREV_TAIL_SECONDS = 3.5
 BACKCHANNEL_LEVELS = ("", "low", "mid", "high")
 
 DEFAULT_SERVING_BACKEND = "haru_vllm"
-SERVING_BACKENDS = ("haru_vllm", "haru_llama", "amphion_live", "fish_realtime1_mini")
-PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live", "fish_realtime1_mini"})
-TIMED_BEAT_BACKENDS = frozenset({"amphion_live", "fish_realtime1_mini"})
+SERVING_BACKENDS = (
+    "haru_vllm",
+    "haru_llama",
+    "amphion_live",
+    "fish_realtime1_mini",
+    "gemini_live",
+    "gemini_live_duplex",
+)
+PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live", "fish_realtime1_mini", "gemini_live"})
+TIMED_BEAT_BACKENDS = frozenset({"amphion_live", "fish_realtime1_mini", "gemini_live"})
+CLOUD_SERVING_BACKENDS = frozenset({"gemini_live", "gemini_live_duplex"})
+VISION_SERVING_BACKENDS = frozenset({"gemini_live", "gemini_live_duplex"})
 AMPHION_DEFAULT_PORT = 8765
 AMPHION_DEFAULT_MODEL = "AmphionLive/AmphionLive-1.0-9B"
 FISH_REALTIME_DEFAULT_PORT = 8093
 FISH_REALTIME_DEFAULT_MODEL = "fishaudio/realtime1-mini-thinker"
+GEMINI_LIVE_DEFAULT_MODEL = "gemini-live-1"
+GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = "gemini-live-duplex-1"
+
+
+def is_cloud_serving_backend(backend: str | None) -> bool:
+    """True when the realtime backend runs against a cloud API (no local GPU/VRAM required)."""
+    return str(backend or "").strip() in CLOUD_SERVING_BACKENDS
+
+
+def backend_supports_vision(backend: str | None) -> bool:
+    """True when the realtime backend accepts live 1 FPS camera/video frames."""
+    return str(backend or "").strip() in VISION_SERVING_BACKENDS
 FISH_REALTIME_CONTEXT_RANGE: tuple[int, int] = (4096, 131072)
 FISH_REALTIME_DEFAULT_CONTEXT = 16384
 
@@ -330,6 +351,8 @@ def default_port_for_backend(backend: str) -> int:
         return AMPHION_DEFAULT_PORT
     if backend == "fish_realtime1_mini":
         return FISH_REALTIME_DEFAULT_PORT
+    if backend in CLOUD_SERVING_BACKENDS:
+        return 443
     if backend == "haru_llama":
         return 8097
     return 8098
@@ -341,6 +364,10 @@ def default_model_for_backend(backend: str) -> str:
         return _AMPHION_MODEL_ALIASES["4b"] if profile == "l4" else AMPHION_DEFAULT_MODEL
     if backend == "fish_realtime1_mini":
         return FISH_REALTIME_DEFAULT_MODEL
+    if backend == "gemini_live":
+        return GEMINI_LIVE_DEFAULT_MODEL
+    if backend == "gemini_live_duplex":
+        return GEMINI_LIVE_DUPLEX_DEFAULT_MODEL
     return _HARU_MODEL_ALIASES["4b"] if profile in {"l4", "l40s"} else _HARU_MODEL_ALIASES["nvfp4"]
 
 
@@ -367,6 +394,11 @@ def default_serving() -> dict[str, Any]:
         default_port = int(os.getenv("H3_PODCAST_FISH_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(FISH_REALTIME_DEFAULT_PORT))))
         endpoint_url = os.getenv("H3_PODCAST_FISH_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
         default_ctx = FISH_REALTIME_DEFAULT_CONTEXT
+    elif backend in CLOUD_SERVING_BACKENDS:
+        model_path = default_model
+        default_port = 443
+        endpoint_url = ""
+        default_ctx = 131072
     else:
         raw_model = os.getenv("H3_PODCAST_HARU_MODEL", default_model).strip()
         model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or default_model
@@ -1291,7 +1323,8 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         serving["backend"] = DEFAULT_SERVING_BACKEND
     serving["endpoint_url"] = _validate_endpoint_url(str(serving.get("endpoint_url") or ""))
     fallback_port = default_port_for_backend(serving["backend"])
-    serving["port"] = max(1024, min(65535, int(serving.get("port") or fallback_port)))
+    min_port = 1 if is_cloud_serving_backend(serving["backend"]) else 1024
+    serving["port"] = max(min_port, min(65535, int(serving.get("port") or fallback_port)))
     fallback_model = default_model_for_backend(serving["backend"])
     serving["model_path"] = str(serving.get("model_path") or fallback_model).strip() or fallback_model
     serving["sleep_mode"] = "off" if str(serving.get("sleep_mode") or "auto").lower() == "off" else "auto"

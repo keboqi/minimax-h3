@@ -200,7 +200,7 @@ window.H3PodcastLive = (() => {
       if (!listEl) return;
       const state = getState();
       const curBackend = state.project?.serving?.backend;
-      const isTimedBackend = curBackend === "amphion_live" || curBackend === "fish_realtime1_mini";
+      const isTimedBackend = curBackend === "amphion_live" || curBackend === "fish_realtime1_mini" || curBackend === "gemini_live";
       if (modeBadgeEl) {
         modeBadgeEl.textContent = isTimedBackend ? "Timed · Live inject" : "Embedded";
         modeBadgeEl.title = isTimedBackend
@@ -309,7 +309,7 @@ window.H3PodcastLive = (() => {
           },
         });
         const curBackend = state.project?.serving?.backend;
-        const isTimedBackend = curBackend === "amphion_live" || curBackend === "fish_realtime1_mini";
+        const isTimedBackend = curBackend === "amphion_live" || curBackend === "fish_realtime1_mini" || curBackend === "gemini_live";
         const atWrap = isTimedBackend
           ? h("label", {
               class: "beat-time-wrap mono",

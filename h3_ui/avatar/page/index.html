@@ -531,6 +531,15 @@
               <button type="button" class="seg-btn" data-vad="ptt" aria-pressed="false">Push-to-Talk</button>
             </div>
             <button type="button" class="btn compact" id="btn-vh-live-mic-mute" aria-pressed="false" disabled>Mic Live</button>
+            <button type="button" class="btn compact" id="btn-vh-live-camera" aria-pressed="false" title="Share 1 FPS camera with vision-capable models (Gemini Live)">See: Off</button>
+            <span class="pill quiet-pill mono" id="vh-live-camera-status" title="Camera vision status">Vision: N/A</span>
+          </div>
+        </div>
+
+        <div class="vh-camera-box" id="vh-live-camera-box" hidden>
+          <video id="vh-live-camera-preview" class="vh-camera-preview" autoplay muted playsinline></video>
+          <div class="vh-camera-meta">
+            <span class="small mono" id="vh-live-camera-hint">Camera preview · 1 FPS when on air</span>
           </div>
         </div>
 

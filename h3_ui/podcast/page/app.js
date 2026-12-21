@@ -283,41 +283,65 @@
   };
   const isAmphionBackend = (backend = state.project?.serving?.backend) => backend === "amphion_live";
   const isFishRealtimeBackend = (backend = state.project?.serving?.backend) => backend === "fish_realtime1_mini";
+  const isGeminiLiveBackend = (backend = state.project?.serving?.backend) => backend === "gemini_live";
+  const isGeminiLiveDuplexBackend = (backend = state.project?.serving?.backend) => backend === "gemini_live_duplex";
+  const isCloudBackend = (backend = state.project?.serving?.backend) => (
+    backend === "gemini_live" || backend === "gemini_live_duplex"
+  );
   const isTimedBeatBackend = (backend = state.project?.serving?.backend) => (
-    backend === "amphion_live" || backend === "fish_realtime1_mini"
+    backend === "amphion_live" || backend === "fish_realtime1_mini" || backend === "gemini_live"
   );
   const supportsParallelBackend = (backend = state.project?.serving?.backend) => (
-    backend === "haru_vllm" || backend === "amphion_live" || backend === "fish_realtime1_mini"
+    backend === "haru_vllm" || backend === "amphion_live" || backend === "fish_realtime1_mini" || backend === "gemini_live"
   );
   const engineDisplayName = (backend = state.project?.serving?.backend) => (
     isAmphionBackend(backend)
       ? "AmphionLive"
-      : (isFishRealtimeBackend(backend) ? "Fish Realtime1-Mini" : "Haru")
+      : (isFishRealtimeBackend(backend)
+        ? "Fish Realtime1-Mini"
+        : (isGeminiLiveBackend(backend)
+          ? "Gemini Live 1"
+          : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "Haru")))
   );
   const defaultContextForBackend = (backend = state.project?.serving?.backend) => (
-    isAmphionBackend(backend) ? 16384 : (isFishRealtimeBackend(backend) ? 16384 : 32768)
+    isCloudBackend(backend) ? 131072 : (isAmphionBackend(backend) ? 16384 : (isFishRealtimeBackend(backend) ? 16384 : 32768))
   );
   const defaultPortForBackend = (backend) => {
     const fromBoot = (state.boot?.serving_backends || []).find((b) => b.id === backend)?.default_port;
     if (fromBoot) return Number(fromBoot);
     if (backend === "amphion_live") return 8765;
     if (backend === "fish_realtime1_mini") return 8093;
+    if (isCloudBackend(backend)) return 443;
     if (backend === "haru_llama") return 8097;
     return 8098;
   };
+  const DEFAULT_GEMINI_LIVE_MODELS = [
+    { id: "gemini-live-1", label: "Gemini Live 1 (Cloud · 70+ langs · Runtime Beats · 1 FPS Vision)" },
+  ];
+  const DEFAULT_GEMINI_LIVE_DUPLEX_MODELS = [
+    { id: "gemini-live-duplex-1", label: "Gemini Live Duplex 1 (Cloud · Full-Duplex Audio + 1 FPS Vision)" },
+  ];
   const modelsForBackend = (backend = state.project?.serving?.backend) => (
     isAmphionBackend(backend)
       ? [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)]
       : (isFishRealtimeBackend(backend)
         ? [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)]
-        : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)])
+        : (isGeminiLiveBackend(backend)
+          ? [...(state.boot?.gemini_live_models || DEFAULT_GEMINI_LIVE_MODELS)]
+          : (isGeminiLiveDuplexBackend(backend)
+            ? [...(state.boot?.gemini_live_duplex_models || DEFAULT_GEMINI_LIVE_DUPLEX_MODELS)]
+            : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)])))
   );
   const defaultModelForBackend = (backend = state.project?.serving?.backend) => (
     modelsForBackend(backend)[0]?.id || (isAmphionBackend(backend)
       ? "AmphionLive/AmphionLive-1.0-9B"
       : (isFishRealtimeBackend(backend)
         ? "fishaudio/realtime1-mini-thinker"
-        : "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"))
+        : (isGeminiLiveBackend(backend)
+          ? "gemini-live-1"
+          : (isGeminiLiveDuplexBackend(backend)
+            ? "gemini-live-duplex-1"
+            : "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"))))
   );
   const isKnownModelForOtherBackend = (modelId, targetBackend) => {
     const clean = String(modelId || "").trim();
@@ -325,7 +349,9 @@
     const allOther = [
       ...(isAmphionBackend(targetBackend) ? [] : [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)]),
       ...(isFishRealtimeBackend(targetBackend) ? [] : [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)]),
-      ...((!isAmphionBackend(targetBackend) && !isFishRealtimeBackend(targetBackend)) ? [] : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]),
+      ...(isGeminiLiveBackend(targetBackend) ? [] : [...(state.boot?.gemini_live_models || DEFAULT_GEMINI_LIVE_MODELS)]),
+      ...(isGeminiLiveDuplexBackend(targetBackend) ? [] : [...(state.boot?.gemini_live_duplex_models || DEFAULT_GEMINI_LIVE_DUPLEX_MODELS)]),
+      ...((!isAmphionBackend(targetBackend) && !isFishRealtimeBackend(targetBackend) && !isCloudBackend(targetBackend)) ? [] : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]),
     ];
     return allOther.some((m) => m.id === clean);
   };
@@ -335,6 +361,8 @@
     { id: "haru_llama", label: "haru_llama (GGUF CPU-Split · ~18 GiB)", default_port: 8097 },
     { id: "amphion_live", label: "AmphionLive-1.0 (Full-Duplex · 13–29 GiB)", default_port: 8765 },
     { id: "fish_realtime1_mini", label: "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · SGLang-Omni)", default_port: 8093 },
+    { id: "gemini_live", label: "Gemini Live 1 (Cloud API · No GPU · Timed Beats)", default_port: 443, cloud: true },
+    { id: "gemini_live_duplex", label: "Gemini Live Duplex 1 (Cloud API · Full-Duplex · Tier 1+ for 2 Hosts)", default_port: 443, cloud: true },
   ];
   const servingBackendsList = () => [...(state.boot?.serving_backends || DEFAULT_SERVING_BACKENDS)];
   const inferBackendForModel = (modelId, currentBackend = "haru_vllm") => {
@@ -348,8 +376,14 @@
     if (fishList.some((m) => m.id === clean) || /^fishaudio\/realtime1-mini/i.test(clean)) {
       return "fish_realtime1_mini";
     }
+    if (/^gemini-live-duplex/i.test(clean)) {
+      return "gemini_live_duplex";
+    }
+    if (/^gemini-live/i.test(clean)) {
+      return "gemini_live";
+    }
     const haruList = [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)];
-    if ((haruList.some((m) => m.id === clean) || /^higurashi-ai\/haru/i.test(clean)) && isTimedBeatBackend(currentBackend)) {
+    if ((haruList.some((m) => m.id === clean) || /^higurashi-ai\/haru/i.test(clean)) && (isTimedBeatBackend(currentBackend) || isCloudBackend(currentBackend))) {
       return "haru_vllm";
     }
     return currentBackend;
@@ -358,7 +392,7 @@
     if (!state.project) return;
     const prev = state.project.serving || {};
     const curPort = Number(prev.port || 0);
-    const nextPort = (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093)
+    const nextPort = (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093 || curPort === 443)
       ? defaultPortForBackend(nextBackend)
       : curPort;
     const resolvedModel = nextModel
@@ -561,17 +595,27 @@
   function syncServingPopoverForBackend(backend, { switchDefaults = false } = {}) {
     const amp = isAmphionBackend(backend);
     const fish = isFishRealtimeBackend(backend);
+    const gemLive = isGeminiLiveBackend(backend);
+    const gemDuplex = isGeminiLiveDuplexBackend(backend);
     const titleEl = $("serving-engine-title");
     if (titleEl) {
       titleEl.textContent = amp
         ? "AmphionLive-1.0 Serving Engine"
-        : (fish ? "Fish Audio Realtime1-Mini Serving Engine" : "Haru-122B Serving Engine");
+        : (fish
+          ? "Fish Audio Realtime1-Mini Serving Engine"
+          : (gemLive
+            ? "Gemini Live 1 (Cloud API)"
+            : (gemDuplex ? "Gemini Live Duplex 1 (Cloud API)" : "Haru-122B Serving Engine")));
     }
     const rateEl = $("serving-engine-rate");
     if (rateEl) {
       rateEl.textContent = amp
         ? "12.5 Hz full-duplex · Timed beats"
-        : (fish ? "Audio Thinker + S2-Pro · Timed beats" : "7.5 Hz full-duplex · Embedded beats");
+        : (fish
+          ? "Audio Thinker + S2-Pro · Timed beats"
+          : (gemLive
+            ? "Cloud Live API · 24 kHz PCM · Timed beats · No GPU"
+            : (gemDuplex ? "Cloud Full-Duplex · 24 kHz PCM · Embedded beats · No GPU" : "7.5 Hz full-duplex · Embedded beats")));
     }
     const urlLabel = $("serving-url-label");
     if (urlLabel) {
@@ -579,13 +623,17 @@
         ? "Endpoint URL (blank = local managed amphion_live)"
         : (fish
           ? "Thinker Endpoint URL (blank = local managed fish_realtime1_mini)"
-          : "Endpoint URL (blank = local managed haru_vllm)");
+          : (gemLive || gemDuplex
+            ? "Custom WebSocket Endpoint (optional · blank = Google Gemini API)"
+            : "Endpoint URL (blank = local managed haru_vllm)"));
     }
     const urlInput = $("serving-url");
     if (urlInput) {
       urlInput.placeholder = amp
         ? "ws://127.0.0.1:8765"
-        : (fish ? "http://127.0.0.1:8093" : "http://127.0.0.1:8098");
+        : (fish
+          ? "http://127.0.0.1:8093"
+          : (gemLive || gemDuplex ? "Auto (Gemini Live API via API key)" : "http://127.0.0.1:8098"));
     }
     const modelInput = $("serving-model");
     if (modelInput) modelInput.placeholder = defaultModelForBackend(backend);
@@ -598,20 +646,20 @@
     if (switchDefaults) {
       const portEl = $("serving-port");
       const curPort = Number(portEl?.value || 0);
-      if (portEl && (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093)) {
+      if (portEl && (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093 || curPort === 443)) {
         portEl.value = String(defaultPortForBackend(backend));
       }
       if (modelInput && isKnownModelForOtherBackend(modelInput.value, backend)) {
         modelInput.value = defaultModelForBackend(backend);
       }
     }
-    const remote = Boolean(($("serving-url")?.value || "").trim());
+    const remote = Boolean(($("serving-url")?.value || "").trim()) || isCloudBackend(backend);
     const curModel = modelInput?.value || state.project?.serving?.model_path || defaultModelForBackend(backend);
     const curCtx = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || defaultContextForBackend(backend));
     syncContextWindowSelect($("serving-context-window"), curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
     updateContextWindowHint(curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
   }
-  const canRunHaru = () => hasGpu() || hasRemoteHaru();
+  const canRunHaru = () => hasGpu() || hasRemoteHaru() || isCloudBackend();
   const isJobActive = () => Boolean(state.activeRun?.active);
   const isBusy = (op = null) => (op ? state.busyOps.has(op) : state.busyOps.size > 0);
   const NO_GPU_TIP = "Requires Studio (GPU). Save your changes here in Workshop, then open or push this project in Studio.";
@@ -1768,7 +1816,25 @@
       uploadBtn.title = jobBusy ? JOB_BUSY_TIP : "";
     }
     const spks = state.project.speakers;
-    const presets = state.boot?.speakers || [];
+    const rawPresets = state.boot?.speakers || [];
+    const geminiVoiceCards = (state.boot?.gemini_live_voices || []).map((v) => {
+      const genderTag = v.gender === "male" ? "Male" : (v.gender === "female" ? "Female" : "Default");
+      const pitchTag = v.pitch ? ` · ${v.pitch}` : "";
+      return {
+        key: `gemini:${v.id}`,
+        name: v.id,
+        group: "Gemini Live",
+        description: `${genderTag}${pitchTag}${v.style ? ` — ${v.style}` : ""}`,
+        transcript: "",
+        language: "multi",
+        valid_for_haru: false,
+        is_gemini_live: true,
+        gender: genderTag,
+        pitch: v.pitch || "",
+        style: v.style || "",
+      };
+    });
+    const presets = isCloudBackend() ? [...geminiVoiceCards, ...rawPresets] : [...rawPresets, ...geminiVoiceCards];
     const byKey = new Map(presets.map((p) => [p.key, p]));
 
     $("host-slots").replaceChildren(...["host_a", "host_b"].map((role) => {
@@ -1784,15 +1850,17 @@
             h("div", {},
               h("div", { class: "row-gap-sm wrap-gap" },
                 h("strong", { class: isA ? "host-a-text" : "host-b-text", text: `${isA ? "Host A" : "Host B"} · ${cfg.name}` }),
-                preset ? h("span", { class: "chip chip-ok mono", text: "24 kHz Ready" }) : null,
+                preset
+                  ? h("span", { class: "chip chip-ok mono", text: preset.is_gemini_live ? "Gemini Voice" : "24 kHz Ready" })
+                  : (isCloudBackend() ? h("span", { class: "chip mono", text: "Auto Gemini Voice" }) : null),
               ),
               h("div", {
                 class: "mono small muted",
                 text: preset
-                  ? `${preset.name} (${preset.duration_s || "?"}s)`
-                  : hasBrief
-                    ? "No preset bound · Voice Design brief ready"
-                    : "No shared preset bound yet",
+                  ? (preset.is_gemini_live ? `${preset.name} (${preset.description})` : `${preset.name} (${preset.duration_s || "?"}s)`)
+                  : (isCloudBackend()
+                    ? "Auto-picked Gemini voice · or bind one below"
+                    : (hasBrief ? "No preset bound · Voice Design brief ready" : "No shared preset bound yet")),
               }),
             ),
           ),
@@ -1924,7 +1992,9 @@
           h("div", { class: "row-between" },
             h("span", {
               class: "small",
-              text: `${p.group}${p.language ? ` · ${p.language.toUpperCase()}` : ""}${p.valid_for_haru ? " · Haru OK" : ""}`,
+              text: p.is_gemini_live
+                ? `Gemini Live · ${p.gender}${p.pitch ? ` · ${p.pitch}` : ""}`
+                : `${p.group}${p.language ? ` · ${p.language.toUpperCase()}` : ""}${p.valid_for_haru ? " · Haru OK" : ""}`,
             }),
             h("button", {
               type: "button",
@@ -1933,10 +2003,12 @@
               onclick: guard(async () => {
                 const slot = state.project.speakers[state.hostSlot];
                 slot.preset_id = p.key;
-                slot.name = p.name;
-                if (p.description) {
-                  slot.voice_description = p.description;
-                  if (!slot.speaking_style) slot.speaking_style = p.description;
+                if (!p.is_gemini_live) {
+                  slot.name = p.name;
+                  if (p.description) {
+                    slot.voice_description = p.description;
+                    if (!slot.speaking_style) slot.speaking_style = p.description;
+                  }
                 }
                 await persistProject();
                 toast(`Bound "${p.name}" to ${slotLabel}.`);

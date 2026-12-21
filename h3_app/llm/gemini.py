@@ -100,6 +100,8 @@ LIGHT_MODELS = frozenset({
     "gemini-decision-2",
     "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
+    "gemini-live-1",
+    "gemini-live-duplex-1",
 })
 
 

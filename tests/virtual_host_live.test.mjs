@@ -4,7 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-import { backendSupportsRuntimeBeats, initVirtualHostLive } from "../h3_ui/avatar/page/virtual_hosts_live.js";
+import {
+  backendSupportsRuntimeBeats,
+  backendSupportsVision,
+  initVirtualHostLive,
+} from "../h3_ui/avatar/page/virtual_hosts_live.js";
 
 test("Virtual Host flushes partial mic packets before release and ignores stopped calls", async (t) => {
   const sent = [];
@@ -73,15 +77,167 @@ test("Virtual Host flushes partial mic packets before release and ignores stoppe
   assert.equal(stopped, 2);
 });
 
-test("backendSupportsRuntimeBeats matches AmphionLive and Fish Realtime1-Mini only", () => {
+test("backendSupportsRuntimeBeats and backendSupportsVision match backend capabilities", () => {
   assert.equal(backendSupportsRuntimeBeats("amphion_live"), true);
   assert.equal(backendSupportsRuntimeBeats("fish_realtime1_mini"), true);
+  assert.equal(backendSupportsRuntimeBeats("gemini_live"), true);
+  assert.equal(backendSupportsRuntimeBeats("gemini_live_duplex"), false);
   assert.equal(backendSupportsRuntimeBeats("haru_vllm"), false);
   assert.equal(backendSupportsRuntimeBeats("haru_llama"), false);
   assert.equal(
     backendSupportsRuntimeBeats("custom_rt", [{ id: "custom_rt", supports_runtime_beats: true }]),
     true,
   );
+  assert.equal(backendSupportsVision("gemini_live"), true);
+  assert.equal(backendSupportsVision("gemini_live_duplex"), true);
+  assert.equal(backendSupportsVision("amphion_live"), false);
+  assert.equal(backendSupportsVision("haru_vllm"), false);
+});
+
+test("Virtual Host See option gates on selected backend and reacts to camera status", async (t) => {
+  const sent = [];
+  let socket;
+  let videoTrack;
+  let camStopped = 0;
+  const makeEl = (extra = {}) => ({
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    className: "",
+    title: "",
+    value: "",
+    attrs: {},
+    classList: { toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    replaceChildren() {},
+    addEventListener(ev, fn) { this[ev] = fn; },
+    ...extra,
+  });
+  const els = {
+    "btn-vh-live-start": makeEl(),
+    "btn-vh-live-camera": makeEl(),
+    "vh-live-camera-status": makeEl(),
+    "vh-live-camera-box": makeEl({ hidden: true }),
+    "vh-live-camera-hint": makeEl(),
+    "vh-live-camera-preview": makeEl({ videoWidth: 640, videoHeight: 480, play: async () => {} }),
+    "vh-live-backend": makeEl(),
+    "vh-live-backend-caps": makeEl(),
+  };
+  class AudioContext {
+    sampleRate = 24000;
+    createGain() { return { gain: {}, connect() {} }; }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createScriptProcessor() { return { connect() {}, disconnect() {} }; }
+    async close() {}
+  }
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) { sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  for (const [key, value] of Object.entries({
+    window: { AudioContext, location: { protocol: "http:", host: "localhost" } },
+    document: {
+      getElementById: (id) => els[id] || null,
+      createElement: (tag) => {
+        if (tag === "canvas") {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage() {} }),
+            toDataURL: () => "data:image/jpeg;base64,RkFLRV9KUEVH",
+          };
+        }
+        return makeEl();
+      },
+    },
+    localStorage: { getItem: () => JSON.stringify({ backend: "amphion_live" }), setItem() {} },
+    navigator: {
+      mediaDevices: {
+        getUserMedia: async (constraints) => {
+          if (constraints.video) {
+            videoTrack = { stop() { camStopped++; }, onended: null };
+            return { getTracks: () => [videoTrack], getVideoTracks: () => [videoTrack] };
+          }
+          return { getTracks: () => [{ stop() {} }] };
+        },
+      },
+    },
+    WebSocket: Socket,
+  })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, key, old);
+      else delete globalThis[key];
+    });
+  }
+
+  const ctrl = initVirtualHostLive({
+    req: async (method, url) => {
+      if (url.startsWith("/virtual-hosts/live/config")) {
+        return {
+          backends: [
+            { id: "amphion_live", label: "Amphion", short: "Amphion", supports_runtime_beats: true, supports_vision: false, is_cloud: false },
+            { id: "gemini_live", label: "Gemini Live 1", short: "Gemini Live 1", supports_runtime_beats: true, supports_vision: true, is_cloud: true },
+          ],
+          models_by_backend: {
+            amphion_live: [{ id: "AmphionLive/AmphionLive-1.0-9B", label: "9B" }],
+            gemini_live: [{ id: "gemini-live-1", label: "Gemini Live 1" }],
+          },
+          gemini_live_voices: [{ id: "Puck", label: "Puck" }],
+          speakers: [],
+          personas: [],
+          languages: [],
+          vram: { haru_state: "warm", api_key_ready: true },
+        };
+      }
+      return { ready: true };
+    },
+    getSelectedHost: () => ({ id: "rin", name: "Rin" }),
+    isGpu: () => false,
+    toast() {},
+  });
+  ctrl.init();
+  ctrl.setViewMode("live");
+  await new Promise((r) => setTimeout(r, 10));
+
+  // On non-vision backend (amphion_live), See button is disabled and status is Vision: N/A.
+  assert.equal(els["btn-vh-live-camera"].disabled, true);
+  assert.equal(els["vh-live-camera-status"].textContent, "Vision: N/A");
+
+  // Switch to gemini_live -> See button becomes enabled.
+  await els["vh-live-backend"].change({ target: { value: "gemini_live" } });
+  assert.equal(els["btn-vh-live-camera"].disabled, false);
+  assert.equal(els["vh-live-camera-status"].textContent, "Camera Off");
+
+  // Toggle See On -> camera starts and status becomes Camera Ready.
+  await els["btn-vh-live-camera"].click();
+  assert.equal(els["vh-live-camera-status"].textContent, "Camera Ready");
+  assert.equal(els["vh-live-camera-box"].hidden, false);
+
+  // Start call on CPU-only mode -> sends see_enabled: true and streams JPEG frame.
+  await els["btn-vh-live-start"].click();
+  socket.onopen();
+  await new Promise((r) => setTimeout(r, 10));
+  const startMsg = JSON.parse(sent[0]);
+  assert.equal(startMsg.type, "start");
+  assert.equal(startMsg.see_enabled, true);
+
+  socket.onmessage({ data: JSON.stringify({ type: "ready", session_id: "s1", host_name: "Rin", backend_label: "Gemini Live 1", supports_runtime_beats: true, supports_vision: true, vision_active: true }) });
+  assert.equal(els["vh-live-camera-status"].textContent, "Seeing · 1 FPS");
+  const parsedSent = sent.filter((s) => typeof s === "string").map((s) => JSON.parse(s));
+  assert.ok(parsedSent.some((m) => m.type === "video_frame" && m.data === "RkFLRV9KUEVH"));
+
+  // Simulate camera disconnect mid-call -> status updates to Camera Lost and notifies server.
+  videoTrack.onended();
+  assert.equal(els["vh-live-camera-status"].textContent, "Camera Lost");
+  const afterDrop = sent.filter((s) => typeof s === "string").map((s) => JSON.parse(s));
+  assert.ok(afterDrop.some((m) => m.type === "vision_state" && m.enabled === false));
+  ctrl.stopCall(true);
+  assert.ok(camStopped >= 1);
 });
 
 test("createSingleHostPreview live mode buffers 30 Hz visemes and responds to barge-in & user voice", () => {
