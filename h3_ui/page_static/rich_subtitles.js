@@ -1162,7 +1162,7 @@
           ctx.filter = "brightness(0.75) saturate(0.84)";
           ctx.globalAlpha = 0.92;
         }
-        ctx.drawImage(rec.canvas, sx - sw * 0.16, sy - sh * 0.04, sw * 1.32, sh * 1.32);
+        ctx.drawImage(rec.canvas, sx, sy, sw, sh);
         ctx.restore();
         ctx.strokeStyle = ringColor || (entry.speaking ? speakerAccentColor(entry.name) : "rgba(255, 255, 255, 0.35)");
         ctx.lineWidth = Math.max(2, width * 0.0022);
@@ -1185,28 +1185,73 @@
       return true;
     }
 
-    function drawCharSlot(ctx, entry, time, activeLines, stepDt, nowPlaying, rect = null) {
-      let sw, sh, sx, sy;
-      if (rect) {
-        ({ sw, sh, sx, sy } = rect);
-      } else if (style === "vn") {
-        const centerMul = entry.slot === "center" ? 0.84 : 1;
-        sw = width * (portrait ? 0.48 : 0.34) * avatarScale * centerMul;
-        sh = height * (portrait ? 0.46 : 0.76) * avatarScale * centerMul;
-        const vnBottom = Math.max(0.14, Math.min(0.32, (portrait ? 0.22 : 0.20) * boxScale));
-        const centerLift = entry.slot === "center" ? height * 0.032 : 0;
-        sy = height * (1 - vnBottom) - sh - centerLift;
-        sx = entry.slot === "left" ? width * 0.03 : entry.slot === "right" ? width - sw - width * 0.03 : (width - sw) * 0.5;
-      } else if (style === "rpg") {
-        sw = width * (portrait ? 0.30 : 0.22) * avatarScale;
-        sh = height * (portrait ? 0.34 : 0.54) * avatarScale;
-        sy = height - sh - height * 0.05;
-        sx = entry.slot === "left" ? width * 0.035 : width - sw - width * 0.035;
-      } else {
-        sw = width * (portrait ? 0.32 : 0.24) * avatarScale;
-        sh = height * (portrait ? 0.34 : 0.52) * avatarScale;
-        sy = height - sh;
-        sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
+    // Reserve space at the edges without moving the caption baseline.
+    function flankDialogue(cast) {
+      const rpg = style === "rpg";
+      const badge = style === "lower_third";
+      const inset = width * (rpg || badge ? 0.035 : 0.015);
+      const gap = width * 0.008;
+      const leftCount = cast.length === 1 && cast[0].slot === "right" ? 0 : Math.ceil(cast.length / 2);
+      const columns = Math.max(leftCount, cast.length - leftCount);
+      const wide = style === "vn" || style === "ensemble";
+      const limit = wide ? 0.42 : rpg || style === "cinema" ? 0.30 : 0.23;
+      const available = width * limit - inset - gap * (columns - 1);
+      const maxW = available / columns;
+      const baseW = width * (portrait ? (rpg ? 0.30 : 0.32) : (rpg ? 0.22 : 0.24));
+      const baseH = height * (portrait ? 0.34 : rpg ? 0.54 : 0.52);
+      const fit = Math.min(avatarScale, maxW / baseW);
+      let sw = baseW * fit, sh = baseH * fit;
+      let bottom = rpg ? 0.95 : style === "cinema" ? 1 : 0.96;
+      if (style === "vn") {
+        bottom = 1 - (portrait ? 0.22 : 0.20) * boxScale;
+        const zoom = Math.min(avatarScale, maxW / (width * (portrait ? 0.48 : 0.34)), 0.95);
+        sw = width * (portrait ? 0.48 : 0.34) * zoom;
+        sh = height * (portrait ? 0.46 : 0.76) * zoom;
+      } else if (style === "ensemble") {
+        bottom = 1 - SUBTITLE_RENDER_SPEC.styles.ensemble.bottomMarginFrac - 0.14;
+      } else if (badge) {
+        sw = sh = Math.min(maxW, height * 0.22, Math.max(52, height * 0.135 * Math.max(0.75, avatarScale)));
+        bottom = 1 - SUBTITLE_RENDER_SPEC.styles.lower_third.bottomMarginFrac;
+      }
+      const sy = height * bottom - sh;
+      // Keep the original outer seats even when additional speakers join.
+      const ordered = [...cast].sort((a, b) => Number(a.slot === "right") - Number(b.slot === "right"));
+      return ordered.map((entry, index) => {
+        const left = index < leftCount;
+        const offset = inset + (left ? index : cast.length - 1 - index) * (sw + gap);
+        const sx = left ? offset : width - offset - sw;
+        return { ...entry, slot: left ? "left" : "right", rect: { sx, sy, sw, sh }, reserve: offset + sw };
+      });
+    }
+
+    // Stack only cards that would actually overlap, keeping short exchanges
+    // beside the corresponding speakers on opposite sides.
+    function placeCard(cards, x, w, h, bottom, gap) {
+      let y = bottom - h;
+      for (const card of cards) {
+        if (x < card.x + card.w + gap && x + w + gap > card.x) {
+          y = Math.min(y, card.y - h - gap);
+        }
+      }
+      y = Math.max(14, y);
+      cards.push({ x, w, y });
+      return y;
+    }
+
+    function captionWidth(cast) {
+      if (!cast.length) return width;
+      const edge = Math.max(...cast.map(entry => entry.reserve));
+      return width - 2 * (edge + width * 0.015);
+    }
+
+    function drawCharSlot(ctx, entry, time, activeLines, stepDt, nowPlaying, baseline = null) {
+      let { sx, sy, sw, sh } = entry.rect;
+      if (baseline !== null) {
+        const fit = Math.min(1, baseline / sh);
+        sx += sw * (1 - fit) / 2;
+        sw *= fit;
+        sh *= fit;
+        sy = baseline - sh;
       }
       if (!renderAvatarRig(ctx, entry, sx, sy, sw, sh, time, activeLines, stepDt, nowPlaying)) return;
 
@@ -1253,10 +1298,10 @@
 
     // ---- Style 1: Classic ----
 
-    function drawClassic(ctx, time, linesToShow) {
+    function drawClassic(ctx, time, linesToShow, cast) {
       const spec = SUBTITLE_RENDER_SPEC.styles.classic;
       const baseFontPx = Math.round(Math.min(width * spec.maxFontWidthFrac, Math.max(12, width * spec.fontWidthFrac * scale)));
-      const maxW = Math.max(100, width * spec.maxWidthFrac);
+      const maxW = Math.min(width * spec.maxWidthFrac, captionWidth(cast));
       const padX = Math.round(baseFontPx * 0.72);
       const padY = Math.round(baseFontPx * 0.36);
       const innerMaxW = Math.max(80, maxW - padX * 2);
@@ -1389,20 +1434,10 @@
       const radius = Math.max(7, Math.round(width * 0.0085));
       const hasAvatars = cast.length > 0;
 
-      for (const entry of cast) {
-        const centerMul = entry.slot === "center" ? 0.82 : 0.92;
-        const sw = width * (portrait ? 0.34 : 0.22) * avatarScale * centerMul;
-        const sh = height * (portrait ? 0.36 : 0.48) * avatarScale * centerMul;
-        const sy = Math.max(8, bottomY - height * 0.14 - sh);
-        const sx = entry.slot === "left"
-          ? marginX
-          : entry.slot === "right"
-            ? width - marginX - sw
-            : (width - sw) * 0.5;
-        renderAvatarRig(ctx, entry, sx, sy, sw, sh, animTime, activeLines, stepDt, nowPlaying);
+      if (!count) {
+        for (const entry of cast) drawCharSlot(ctx, entry, animTime, activeLines, stepDt, nowPlaying);
+        return cast.length > 0;
       }
-
-      if (!count) return hasAvatars;
 
       const fontPx = Math.max(12, Math.round(baseFontPx * (count === 3 ? 0.84 : count === 2 ? 0.92 : 1)));
       const headerPx = Math.max(11, Math.round(fontPx * 0.84));
@@ -1446,6 +1481,7 @@
 
       const unifiedH = Math.min(height * 0.38, Math.max(...cards.map((c) => c.cardH)));
       const cardY = Math.max(8, bottomY - unifiedH);
+      for (const entry of cast) drawCharSlot(ctx, entry, animTime, activeLines, stepDt, nowPlaying, cardY);
 
       ctx.save();
       ctx.textAlign = "left";
@@ -1563,18 +1599,7 @@
 
       const avatarRects = new Map();
       for (const entry of cast) {
-        const isCenter = entry.slot === "center";
-        const centerMul = isCenter ? 0.84 : 1;
-        const sw = width * (portrait ? 0.30 : 0.22) * avatarScale * centerMul;
-        const sh = height * (portrait ? 0.32 : 0.48) * avatarScale * centerMul;
-        const sx = entry.slot === "right"
-          ? width - sw - width * 0.015
-          : isCenter
-            ? (width - sw) * 0.5
-            : width * 0.015;
-        const sy = isCenter
-          ? Math.max(8, height * (1 - spec.bottomMarginFrac) - height * 0.11 - sh)
-          : height - sh;
+        const { sx, sy, sw, sh } = entry.rect;
         if (renderAvatarRig(ctx, entry, sx, sy, sw, sh, animTime, activeLines, stepDt, nowPlaying)) {
           avatarRects.set(entry.key, { sx, sy, sw, sh, slot: entry.slot });
         }
@@ -1587,12 +1612,13 @@
       const padX = Math.round(fontPx * 1.0);
       const padY = Math.round(fontPx * 0.62);
       const rowH = fontPx * 1.38;
-      const maxBubbleW = width * (visibleLines.length > 1 ? 0.42 : (avatarRects.size ? 0.56 : (portrait ? 0.86 : 0.68)));
+      const bubbleInset = cast.length ? Math.max(...cast.map(entry => entry.reserve)) + tailSize + 6 : 0;
+      const maxBubbleW = Math.min(width * (visibleLines.length > 1 ? 0.42 : 0.56), width - bubbleInset * 2);
 
       ctx.save();
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      let centerStackOffset = 0;
+      const cards = [];
 
       for (const { line } of visibleLines) {
         const narrator = lineIsNarratorStyle(line);
@@ -1602,7 +1628,7 @@
         const accent = speakerAccentColor(speakerLabel || line.speaker);
         const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
         ctx.font = fontDecl;
-        const innerMaxW = Math.max(90, maxBubbleW - padX * 2);
+        const innerMaxW = Math.max(1, maxBubbleW - padX * 2);
         const rows = wrapTimedLines(ctx, line, innerMaxW, fontDecl, 4);
         const secondary = wrapSecondaryRows(ctx, line, innerMaxW, fontPx, 2);
         if (!rows.length && !secondary) continue;
@@ -1626,23 +1652,12 @@
         const bw = Math.min(maxBubbleW, Math.max(fontPx * 7, contentW + padX * 2));
         const bh = padY * 2 + rows.length * rowH + secH - (rowH - fontPx) * 0.3;
 
-        let bx, by;
-        const flankAv = av && av.slot !== "center" ? av : null;
-        if (flankAv) {
-          const gap = Math.max(16, tailSize + 6);
-          bx = flankAv.slot === "left"
-            ? Math.min(width - bw - 12, flankAv.sx + flankAv.sw * 0.82 + gap)
-            : Math.max(12, flankAv.sx + flankAv.sw * 0.18 - gap - bw);
-          by = Math.max(16, Math.min(height * (1 - spec.bottomMarginFrac) - bh, flankAv.sy + flankAv.sh * 0.42 - bh * 0.5));
-        } else {
-          bx = (width - bw) * 0.5;
-          by = Math.max(14, height * (1 - spec.bottomMarginFrac) - bh - centerStackOffset);
-          centerStackOffset += bh + (speakerLabel ? 22 : 12);
-        }
+        const bx = !av ? (width - bw) / 2 : av.slot === "left" ? bubbleInset : width - bubbleInset - bw;
+        const by = placeCard(cards, bx, bw, bh, height * (1 - spec.bottomMarginFrac), fontPx * 1.25);
 
         if (boxAlpha > 0.001) {
           const bubbleAlpha = Math.max(0.58, Math.min(0.95, boxAlpha + 0.42));
-          const tailY = flankAv ? flankAv.sy + flankAv.sh * 0.44 : by + bh * 0.5;
+          const tailY = av ? av.sy + av.sh * 0.44 : by + bh * 0.5;
           ctx.save();
           ctx.shadowColor = "rgba(0, 0, 0, 0.48)";
           ctx.shadowBlur = 14;
@@ -1661,7 +1676,7 @@
           ctx.strokeStyle = narrator ? "rgba(148, 163, 184, 0.72)" : accent;
           ctx.lineWidth = Math.max(2, width * 0.0018);
           ctx.lineJoin = "round";
-          drawSpeechBubblePath(ctx, bx, by, bw, bh, narrator ? 10 : radius, flankAv?.slot || null, tailY, tailSize);
+          drawSpeechBubblePath(ctx, bx, by, bw, bh, narrator ? 10 : radius, av?.slot || null, tailY, tailSize);
           ctx.fill();
           ctx.shadowColor = "transparent";
           ctx.shadowBlur = 0;
@@ -1678,7 +1693,7 @@
           const bH = Math.round(badgePx * 1.42);
           const bX = av?.slot === "right"
             ? bx + bw - bW - 12
-            : (!flankAv)
+            : (!av)
               ? bx + (bw - bW) * 0.5
               : bx + 12;
           const bY = by - bH * 0.62;
@@ -1699,7 +1714,7 @@
 
         ctx.font = fontDecl;
         const bodyColor = narrator ? palette.narrator : palette.unspoken;
-        const alignCenter = !flankAv;
+        const alignCenter = !av;
         let cursorY = by + padY;
         for (const row of rows) {
           drawWordRow(ctx, row, bx + padX, cursorY, fontPx, bodyColor, time, {
@@ -1728,7 +1743,7 @@
 
     // ---- Style 7: Kinetic Pop (with bilingual secondary strip & optional speaker/avatar) ----
 
-    function drawKinetic(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying) {
+    function drawKinetic(ctx, time, cast, linesToShow) {
       const spec = SUBTITLE_RENDER_SPEC.styles.kinetic;
       const visibleLines = linesToShow.slice(0, 3);
       if (!visibleLines.length && !cast.length) return false;
@@ -1738,33 +1753,7 @@
 
       ctx.save();
       let bottomAnchor = height * (1 - spec.bottomMarginFrac);
-
-      // Estimate stack height for optional centered avatar placement.
-      const rowHEst = baseFontPx * spec.activeScale * 1.15;
-      const pillPxEst = showSpeaker ? Math.max(11, Math.round(baseFontPx * 0.46)) : 0;
-      const hasAnySec = visibleLines.some(({ line }) => Boolean(line?.secondary?.text));
-      const secEst = hasAnySec ? Math.round(baseFontPx * 0.85) : 0;
-      const perLineH = rowHEst + (pillPxEst ? pillPxEst * 1.65 + 10 : 0) + secEst + 14;
-      const stackTopY = bottomAnchor - visibleLines.length * perLineH;
-
-      const speakingCast = cast.filter((c) => c.speaking || c.highlighted);
-      const kineticCast = speakingCast.length ? speakingCast.slice(0, 2) : cast.slice(0, 1);
-      if (kineticCast.length) {
-        const sw = width * (portrait ? 0.28 : 0.17) * avatarScale;
-        const sh = height * (portrait ? 0.24 : 0.34) * avatarScale;
-        const gap = width * 0.02;
-        const totalAvW = kineticCast.length * sw + (kineticCast.length - 1) * gap;
-        const startAvX = (width - totalAvW) * 0.5;
-        const avY = Math.max(8, stackTopY - sh + sh * 0.14);
-        kineticCast.forEach((entry, idx) => {
-          renderAvatarRig(ctx, entry, startAvX + idx * (sw + gap), avY, sw, sh, animTime, activeLines, stepDt, nowPlaying);
-        });
-      }
-
-      if (!visibleLines.length) {
-        ctx.restore();
-        return kineticCast.length > 0;
-      }
+      const textWidth = captionWidth(cast);
 
       for (let li = visibleLines.length - 1; li >= 0; li--) {
         const { line } = visibleLines[li];
@@ -1773,7 +1762,7 @@
         const accent = speakerAccentColor(speakerLabel || line.speaker);
 
         // Optional bilingual secondary strip directly under kinetic words.
-        const secondary = wrapSecondaryRows(ctx, line, width * 0.86, Math.round(baseFontPx * 0.72), 2);
+        const secondary = wrapSecondaryRows(ctx, line, textWidth * 0.86, Math.round(baseFontPx * 0.72), 2);
         if (secondary) {
           const sPadX = Math.round(secondary.fontPx * 0.7);
           const sPadY = Math.round(secondary.fontPx * 0.26);
@@ -1784,7 +1773,7 @@
             for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
             if (rw > sMaxW) sMaxW = rw;
           }
-          const sbw = Math.min(width * 0.88, sMaxW + sPadX * 2);
+          const sbw = Math.min(textWidth * 0.88, sMaxW + sPadX * 2);
           const sbh = secondary.rows.length * secondary.rowH + sPadY * 2 - (secondary.rowH - secondary.fontPx) * 0.3;
           const sbx = (width - sbw) * 0.5;
           const sby = bottomAnchor - sbh;
@@ -1845,7 +1834,7 @@
         });
 
         const totalW = measured.reduce((sum, m, i) => sum + m.w + (i > 0 ? spaceW : 0), 0);
-        const maxRowW = width * 0.88;
+        const maxRowW = textWidth * 0.88;
         const fitScale = totalW > maxRowW ? maxRowW / totalW : 1;
         const effW = totalW * fitScale;
         const rowH = baseFontPx * spec.activeScale * 1.15;
@@ -1922,12 +1911,12 @@
 
     // ---- Style 8: Lower-Third (auto-adapts without medallion & without speaker header) ----
 
-    function drawLowerThird(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying) {
+    function drawLowerThird(ctx, time, cast, linesToShow) {
       const spec = SUBTITLE_RENDER_SPEC.styles.lower_third;
       const visibleLines = linesToShow.slice(0, 3);
       if (!visibleLines.length && !cast.length) return false;
       const baseFontPx = Math.round(Math.min(width * 0.04, Math.max(12, width * 0.0185 * scale)));
-      const marginX = width * spec.marginXFrac;
+      const marginX = cast.length ? (width - captionWidth(cast)) / 2 : width * spec.marginXFrac;
       const bottomY = height * (1 - spec.bottomMarginFrac);
       const radius = Math.max(6, Math.round(width * 0.0075));
       const outlineText = boxAlpha <= 0.35;
@@ -1936,19 +1925,11 @@
       const rowH = fontPx * 1.36;
       const padX = Math.round(fontPx * 0.9);
       const padY = Math.round(fontPx * 0.52);
-      const medallionSize = Math.round(Math.min(height * 0.22, Math.max(52, height * 0.135 * Math.max(0.75, avatarScale))));
-
-      if (!visibleLines.length) {
-        for (const entry of cast) {
-          const mx = entry.slot === "right" ? width - marginX - medallionSize : marginX;
-          const my = bottomY - medallionSize;
-          renderAvatarRig(ctx, entry, mx, my, medallionSize, medallionSize, animTime, activeLines, stepDt, nowPlaying, { circular: true });
-        }
-        return true;
-      }
-
-      const slotMaxW = multi ? (width - marginX * 2 - width * 0.025) * 0.5 : width * (portrait ? 0.88 : 0.68);
-      let extraOffsetY = 0;
+      if (!visibleLines.length) return true;
+      const available = width - marginX * 2;
+      const split = multi && !portrait && available >= width * 0.60;
+      const cardMaxW = split ? (available - width * 0.025) / 2 : Math.min(available, width * (portrait ? 0.88 : 0.68));
+      const cards = [];
 
       ctx.save();
       ctx.textAlign = "left";
@@ -1961,10 +1942,6 @@
         const side = castEntry?.slot === "right" || (multi && idx === 1 && !castEntry) ? "right" : "left";
         const accent = speakerAccentColor(speakerLabel || line.speaker);
         const cueTag = speakerLabel ? extractCueBadge(line.cues) : "";
-        const hasMedallion = Boolean(castEntry);
-        const medGap = hasMedallion ? Math.round(fontPx * 0.65) : 0;
-        const cardMaxW = Math.max(140, slotMaxW - (hasMedallion ? medallionSize + medGap : 0));
-
         const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
         ctx.font = fontDecl;
         const innerW = Math.max(80, cardMaxW - padX * 2 - 6);
@@ -1992,20 +1969,10 @@
         const cardW = Math.min(cardMaxW, Math.max(headerW + padX * 2 + 12, contentW + padX * 2 + 12));
         const headerH = speakerLabel ? namePx * 1.48 : 0;
         const secH = secondary ? (3 + secondary.rows.length * secondary.rowH) : 0;
-        const cardH = Math.max(hasMedallion ? medallionSize * 0.84 : 0, padY * 2 + headerH + rows.length * rowH + secH);
+        const cardH = padY * 2 + headerH + rows.length * rowH + secH;
 
-        const stackLift = idx >= 2 ? extraOffsetY : 0;
-        const cardY = Math.max(10, bottomY - cardH - stackLift);
-        if (idx === 0) extraOffsetY = cardH + 10;
-
-        let cardX;
-        if (idx >= 2) {
-          cardX = (width - cardW) * 0.5;
-        } else if (side === "right") {
-          cardX = width - marginX - (hasMedallion ? medallionSize + medGap : 0) - cardW;
-        } else {
-          cardX = marginX + (hasMedallion ? medallionSize + medGap : 0);
-        }
+        const cardX = side === "right" ? width - marginX - cardW : marginX;
+        const cardY = placeCard(cards, cardX, cardW, cardH, bottomY, 10);
 
         if (boxAlpha > 0.001) {
           const bgAlpha = Math.max(0.55, Math.min(0.94, boxAlpha + 0.35));
@@ -2066,14 +2033,7 @@
           }
         }
 
-        if (hasMedallion) {
-          const medX = side === "right" ? cardX + cardW + medGap : cardX - medGap - medallionSize;
-          const medY = cardY + (cardH - medallionSize) * 0.5;
-          renderAvatarRig(ctx, castEntry, medX, medY, medallionSize, medallionSize, animTime, activeLines, stepDt, nowPlaying, {
-            circular: true,
-            ringColor: accent,
-          });
-        }
+
       });
 
       ctx.restore();
@@ -2082,7 +2042,7 @@
 
     // ---- Style 9: Broadcast CC (auto-adapts without avatar & without speaker prefix) ----
 
-    function drawCaption(ctx, time, animTime, cast, linesToShow, activeLines, sounds, stepDt, nowPlaying) {
+    function drawCaption(ctx, time, cast, linesToShow, sounds) {
       const spec = SUBTITLE_RENDER_SPEC.styles.caption;
       const sfxBadges = activeSoundCaptions(sounds, time);
       const visibleLines = linesToShow.slice(0, 3);
@@ -2093,14 +2053,7 @@
       const fontPx = Math.max(12, Math.round(baseFontPx * (visibleLines.length >= 3 ? 0.82 : multi ? 0.90 : 1)));
       const padX = Math.round(fontPx * 0.85);
       const padY = Math.round(fontPx * 0.42);
-      const avSw = width * (portrait ? 0.24 : 0.16) * avatarScale;
-      const avSh = height * (portrait ? 0.24 : 0.34) * avatarScale;
-      const activeEntry = (visibleLines.length ? castEntryForLine(cast, visibleLines[visibleLines.length - 1].line) : null)
-        || cast.find((c) => c.speaking || c.highlighted)
-        || cast[0]
-        || null;
-      const leftReserve = activeEntry ? avSw + width * 0.035 : 0;
-      const maxW = Math.max(120, Math.min(width * spec.maxWidthFrac, width - leftReserve - width * 0.04));
+      const maxW = Math.min(width * spec.maxWidthFrac, captionWidth(cast));
       const innerMaxW = Math.max(80, maxW - padX * 2);
       const rowH = fontPx * 1.38;
       const ccAlpha = boxAlpha > 0.001 ? Math.max(spec.minOpaqueAlpha, boxAlpha) : 0;
@@ -2153,15 +2106,12 @@
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
       let anchorBottom = height * (1 - spec.bottomMarginFrac);
-      let boxLeft = (width - maxW) * 0.5;
 
       if (blocks.length) {
         const bw = Math.min(maxW, contentW + padX * 2);
         const bh = totalH + padY * 2 - (rowH - fontPx) * 0.3;
-        const minBx = activeEntry ? avSw + width * 0.028 : width * 0.02;
-        const bx = Math.max(minBx, (width - bw) * 0.5);
+        const bx = (width - bw) * 0.5;
         const by = Math.max(8, anchorBottom - bh);
-        boxLeft = bx;
         if (ccAlpha > 0.001) {
           ctx.fillStyle = `rgba(0, 0, 0, ${ccAlpha.toFixed(3)})`;
           ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
@@ -2199,12 +2149,6 @@
         anchorBottom = by - 8;
       }
 
-      if (activeEntry) {
-        const sy = Math.max(8, height - avSh - height * 0.02);
-        const sx = Math.max(width * 0.015, boxLeft - avSw - width * 0.012);
-        renderAvatarRig(ctx, { ...activeEntry, slot: "left" }, sx, sy, avSw, avSh, animTime, activeLines, stepDt, nowPlaying);
-      }
-
       if (sfxBadges.length) {
         const sfxPx = Math.max(11, Math.round(baseFontPx * 0.8));
         const sfxText = sfxBadges.join("  ");
@@ -2235,51 +2179,29 @@
 
     // ---- Main Draw Entry Point (also covers vn, rpg, cinema) ----
 
-    // Keep native portrait positions where they fit. For larger casts, reserve
-    // a strip below the captions so no two speakers share an avatar position.
     function draw(ctx, time, scene = {}, options = null) {
-      const cast = scene.cast || [];
-      const nativeLimit = style === "classic" ? 0
-        : ["caption", "kinetic", "lower_third"].includes(style) ? 1
-        : ["vn", "ensemble", "bubble"].includes(style) ? 3 : 2;
-      const maxScale = portrait ? 0.65 : 0.9;
-      if (!showAvatar || !cast.length || (cast.length <= nativeLimit
-          && (cast.length === 1 || avatarScale <= maxScale)
-          && (!cast.some(entry => entry.slot === "center") || nativeLimit === 3))) {
-        return drawContent(ctx, time, scene, options);
-      }
-      const cell = width * 0.94 / cast.length;
-      const sw = Math.min(cell * 0.92, width * (portrait ? 0.34 : 0.21) * avatarScale, height * 0.24);
-      const sh = Math.min(height * 0.32, sw * 1.36);
-      const gap = height * 0.015;
-      ctx.save();
-      ctx.translate(0, -sh - gap);
-      drawContent(ctx, time, {...scene, cast: []}, options);
-      ctx.restore();
-      cast.forEach((entry, index) => {
-        const sx = width * 0.03 + cell * (index + 0.5) - sw / 2;
-        drawCharSlot(ctx, entry, options?.animTime ?? time, scene.activeLines || [],
-          options?.dt ?? fixedDt, options?.playing ?? true, { sx, sy: height - sh - gap, sw, sh });
-      });
-      return true;
-    }
-
-    const drawContent = function drawContent(ctx, time, { cast = [], activeLines = [], primaryLine = null, sounds = [] } = {}, options = null) {
-      const effectiveCast = showAvatar ? cast : [];
+      const { activeLines = [], primaryLine = null, sounds = [] } = scene;
+      const effectiveCast = showAvatar && scene.cast?.length ? flankDialogue(scene.cast) : [];
       const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
-      if (style === "classic") {
-        if (!linesToShow.length) return false;
-        return drawClassic(ctx, time, linesToShow);
-      }
       const stepDt = options?.dt ?? fixedDt;
       const nowPlaying = options?.playing !== undefined ? Boolean(options.playing) : true;
       const animTime = options?.animTime !== undefined ? options.animTime : time;
 
+      if (style === "classic" || style === "caption" || style === "kinetic" || style === "lower_third") {
+        for (const entry of effectiveCast) {
+          const { sx, sy, sw, sh } = entry.rect;
+          renderAvatarRig(ctx, entry, sx, sy, sw, sh, animTime, activeLines, stepDt, nowPlaying,
+            style === "lower_third" ? { circular: true, ringColor: speakerAccentColor(entry.name) } : {});
+        }
+        if (style === "classic") {
+          return linesToShow.length ? drawClassic(ctx, time, linesToShow, effectiveCast) : effectiveCast.length > 0;
+        }
+      }
       if (style === "kinetic") {
-        return drawKinetic(ctx, time, animTime, effectiveCast, linesToShow, activeLines, stepDt, nowPlaying);
+        return drawKinetic(ctx, time, effectiveCast, linesToShow);
       }
       if (style === "caption") {
-        return drawCaption(ctx, time, animTime, effectiveCast, linesToShow, activeLines, sounds, stepDt, nowPlaying);
+        return drawCaption(ctx, time, effectiveCast, linesToShow, sounds);
       }
       if (!effectiveCast.length && !linesToShow.length) return false;
 
@@ -2290,7 +2212,7 @@
         return drawBubble(ctx, time, animTime, effectiveCast, linesToShow, activeLines, stepDt, nowPlaying);
       }
       if (style === "lower_third") {
-        return drawLowerThird(ctx, time, animTime, effectiveCast, linesToShow, activeLines, stepDt, nowPlaying);
+        return drawLowerThird(ctx, time, effectiveCast, linesToShow);
       }
 
       // ---- Styles 2, 3, 4: Visual Novel (vn), RPG Box (rpg), Cinematic (cinema) ----
@@ -2311,14 +2233,14 @@
         ctx.fillRect(0, 0, width, topH);
       }
 
-      if (style === "vn") {
+      if (style === "vn" && !linesToShow.length) {
         for (const entry of effectiveCast) drawCharSlot(ctx, entry, animTime, activeLines, stepDt, nowPlaying);
       }
 
       if (linesToShow.length) {
-        const hasLeft = effectiveCast.some((c) => c.slot === "left");
-        const hasRight = effectiveCast.some((c) => c.slot === "right");
-        const noChars = !hasLeft && !hasRight;
+        const leftInset = Math.max(0, ...effectiveCast.map(c => c.slot === "left" ? c.reserve || 0 : 0));
+        const rightInset = Math.max(0, ...effectiveCast.map(c => c.slot === "right" ? c.reserve || 0 : 0));
+        const noChars = !effectiveCast.length;
         const baseFontPx = Math.round(Math.min(width * 0.046, Math.max(width * 0.012, width * 0.0205 * scale)));
         const strokeW = Math.max(1.5, width * 0.0014);
         const vnRadius = Math.max(7, Math.round(width * 0.0075));
@@ -2351,9 +2273,8 @@
           bh = height * Math.max(rpgSpec.heightMinFrac, Math.min(rpgSpec.heightMaxFrac, baseFrac));
           maxBh = height * rpgSpec.heightMaxFrac;
           bottomMargin = height * rpgSpec.bottomMarginFrac;
-          const sidePad = Math.min(width * 0.46, width * (0.04 + (portrait ? 0.28 : 0.21) * avatarScale));
-          padL = hasLeft ? sidePad : baseFontPx * 1.35;
-          padR = hasRight ? sidePad : baseFontPx * 1.35;
+          padL = leftInset ? leftInset + width * 0.03 - bx : baseFontPx * 1.35;
+          padR = rightInset ? rightInset + width * 0.03 - bx : baseFontPx * 1.35;
         } else {
           bx = 0;
           bw = width;
@@ -2361,9 +2282,8 @@
           bh = height * Math.max(cinemaSpec.heightMinFrac, Math.min(cinemaSpec.heightMaxFrac, baseFrac));
           maxBh = height * cinemaSpec.heightMaxFrac;
           bottomMargin = 0;
-          const sidePad = Math.min(width * 0.46, width * (0.03 + (portrait ? 0.31 : 0.23) * avatarScale));
-          padL = hasLeft ? sidePad : width * (noChars ? 0.08 : 0.04);
-          padR = hasRight ? sidePad : width * (noChars ? 0.08 : 0.04);
+          padL = leftInset ? leftInset + width * 0.03 - bx : width * (noChars ? 0.08 : 0.04);
+          padR = rightInset ? rightInset + width * 0.03 - bx : width * (noChars ? 0.08 : 0.04);
         }
 
         const textX = bx + padL;
@@ -2446,6 +2366,7 @@
         by = height - bh - bottomMargin;
 
         if (style === "vn") {
+          for (const entry of effectiveCast) drawCharSlot(ctx, entry, animTime, activeLines, stepDt, nowPlaying, by);
           if (boxAlpha > 0) {
             if (typeof ctx.createLinearGradient === "function") {
               const grad = ctx.createLinearGradient(0, by, 0, by + bh);
@@ -2687,7 +2608,7 @@
         for (const entry of effectiveCast) drawCharSlot(ctx, entry, animTime, activeLines, stepDt, nowPlaying);
       }
       return true;
-    };
+    }
 
     draw.setConfig = setConfig;
     draw.setTracks = setTracks;

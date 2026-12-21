@@ -534,9 +534,18 @@ test("all subtitle styles draw each simultaneous host once in landscape and port
           const label = [style, width, count, size].join("/");
           assert.equal(scene.cast.length, count, label);
           const rects = [];
+          const captions = [];
+          let offsetY = 0;
+          const stack = [];
           const ctx = new Proxy({
             measureText: text => ({width: text.length * 8}),
-            drawImage: (img, x, y, w, h) => rects.push({id: img.id, x, y, w, h}),
+            save() { stack.push(offsetY); },
+            restore() { offsetY = stack.pop(); },
+            translate(x, y) { offsetY += y; },
+            fillText(text, x, y) {
+              if (text.trim() === "Hello") captions.push({x, y: y + offsetY});
+            },
+            drawImage: (img, x, y, w, h) => rects.push({id: img.id, x, y: y + offsetY, w, h}),
             createLinearGradient: () => ({addColorStop() {}}),
           }, {get: (obj, key) => obj[key] ?? (() => {})});
           const draw = create({
@@ -549,6 +558,29 @@ test("all subtitle styles draw each simultaneous host once in landscape and port
           for (const {x, y, w, h} of rects.sort((a, b) => a.x - b.x)) {
             assert.ok(x >= edge && y >= 0 && x + w <= width && y + h <= height, label);
             edge = x + w;
+          }
+          const aboveBox = style === "vn" || style === "ensemble";
+          const edgeLimit = width * (aboveBox ? 0.43 : 0.31);
+          assert.ok(rects.every(r => r.x + r.w <= edgeLimit || r.x >= width - edgeLimit), label);
+          if (count !== 2) continue;
+          // After a third speaker leaves, a remaining host may still have the center seat.
+          for (const slots of [["left", "center"], ["center", "right"]]) {
+            rects.length = captions.length = 0;
+            const cast = scene.cast.map((entry, i) => ({
+              ...entry, slot: slots[i], speaking: !i, highlighted: !i,
+            }));
+            draw(ctx, 1, {cast, activeLines: scene.activeLines.slice(0, 1), primaryLine: scene.activeLines[0]});
+            const [left, right] = rects.sort((a, b) => a.x - b.x);
+            assert.ok(left.x < width * 0.05 && right.x + right.w > width * 0.95, label);
+            assert.ok(captions.length, label);
+            for (const {x, y} of captions) {
+              if (aboveBox) {
+                assert.ok(y >= Math.max(left.y + left.h, right.y + right.h), label);
+              } else {
+                assert.ok(x > left.x + left.w && x < right.x, label);
+              }
+              assert.ok(y > height * (size === 50 ? 0.75 : 0.63) && y < height, label);
+            }
           }
         }
       }
