@@ -146,6 +146,9 @@ def _collect_referenced_virtual_hosts(
             "style": str((entry or {}).get("style") or "custom"),
             "gender": str((entry or {}).get("gender") or ""),
             "look": str((entry or {}).get("look") or "Custom .bcpuppet package"),
+            "default_voice_key": str((entry or {}).get("default_voice_key") or ""),
+            "source_prompt": str((entry or {}).get("source_prompt") or ""),
+            "source_ref_ext": "",
             "thumb_ext": "",
             "bundled": False,
         }
@@ -158,6 +161,12 @@ def _collect_referenced_virtual_hosts(
                     plan_out.add_file(cand, f"virtual_hosts/{aid}{ext}")
                     meta["thumb_ext"] = ext
                     break
+            resolved_ref = vhost_store.resolve_source_ref_path(aid)
+            if resolved_ref is not None:
+                ref_path, _ = resolved_ref
+                ref_ext = ref_path.suffix.lower()
+                plan_out.add_file(ref_path, f"virtual_hosts/{aid}.ref{ref_ext}")
+                meta["source_ref_ext"] = ref_ext
         bundled.append(meta)
     return bundled
 
@@ -202,24 +211,37 @@ def _restore_referenced_virtual_hosts(entries: list[dict[str, Any]], src: _Archi
                     src.materialize_direct(arc_thumb, vhost_store.custom_dir / f"{aid}{thumb_ext}")
                 except (H3Error, KeyError, OSError):
                     pass
+        source_ref_ext = str(entry.get("source_ref_ext") or "").strip().lower()
+        if source_ref_ext in (".png", ".webp", ".jpg", ".jpeg"):
+            arc_ref = f"virtual_hosts/{aid}.ref{source_ref_ext}"
+            if src.has_entry(arc_ref):
+                try:
+                    src.materialize_direct(arc_ref, vhost_store.custom_dir / f"{aid}.ref{source_ref_ext}")
+                except (H3Error, KeyError, OSError):
+                    pass
         rig_type = (
             "mesh_webgl2"
             if (model.get("rig_type") == "mesh_webgl2" or model.get("version") in (2, "2"))
             else "baocut_v1"
         )
         pipeline = str((model.get("rig") or {}).get("pipeline") or ("nextgen" if rig_type == "mesh_webgl2" else "classic"))
-        vhost_store.upsert_custom_avatar_entry(
-            {
-                "id": aid,
-                "name": str(entry.get("name") or model.get("name") or aid)[:60],
-                "style": str(entry.get("style") or (model.get("profile") or {}).get("id") or "custom")[:32],
-                "gender": str(entry.get("gender") or ""),
-                "look": str(entry.get("look") or "Custom .bcpuppet package"),
-                "rig_type": rig_type,
-                "pipeline": pipeline,
-                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            }
-        )
+        vhost_entry = {
+            "id": aid,
+            "name": str(entry.get("name") or model.get("name") or aid)[:60],
+            "style": str(entry.get("style") or (model.get("profile") or {}).get("id") or "custom")[:32],
+            "gender": str(entry.get("gender") or ""),
+            "look": str(entry.get("look") or "Custom .bcpuppet package"),
+            "rig_type": rig_type,
+            "pipeline": pipeline,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        if str(entry.get("default_voice_key") or "").strip():
+            vhost_entry["default_voice_key"] = str(entry.get("default_voice_key") or "").strip()
+        if str(entry.get("source_prompt") or "").strip():
+            vhost_entry["source_prompt"] = str(entry.get("source_prompt") or "").strip()
+        if source_ref_ext in (".png", ".webp", ".jpg", ".jpeg") and (vhost_store.custom_dir / f"{aid}.ref{source_ref_ext}").is_file():
+            vhost_entry["source_ref"] = f"{aid}.ref{source_ref_ext}"
+        vhost_store.upsert_custom_avatar_entry(vhost_entry)
 
 
 def _update_stills_record_file(stills_record: Path, source_name: str) -> None:

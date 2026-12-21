@@ -26,8 +26,8 @@ from h3_app.hosted_image import API_IMAGE_ENGINES, HOSTED_IMAGE_PROVIDERS
 from h3_app.soundstage.results import SOUNDSTAGE_FAMILY
 from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL, QWEN_EDIT_SIZE_MATCH
 from h3_app.burned_subtitles import Line, ass_subtitles, word_pieces
-from h3_app.soundstage.visual_plan import (ORIENTATIONS, compile_plan, parenthesis_end, plan_art_style, sheet_prompt,
-                                      shot_cap, subjects)
+from h3_app.soundstage.visual_plan import (ORIENTATIONS, adapt_character_prompt, compile_plan, parenthesis_end,
+                                      plan_art_style, sheet_prompt, shot_cap, subjects)
 from h3_app.soundstage.visuals import (
     TRANSITIONS,
     TRANSITION_FADE_FRAMES,
@@ -56,6 +56,7 @@ from h3_app.soundstage.visuals import (
     portrait_version,
     prompt_key,
     read_plan,
+    resolve_character_seed_portraits,
     read_stills,
     rebind_stills,
     render_video,
@@ -327,16 +328,40 @@ def _parallel_images(tasks, captured, engine="gpt_image"):
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+def _generate_character_portrait(controller, engine, key, prompt, seed_spec, square, label):
+    """Generate or adapt a character portrait, conditioning on an existing character image when available."""
+    if isinstance(seed_spec, dict) and seed_spec.get("path") and Path(seed_spec["path"]).is_file():
+        seed_path = str(seed_spec["path"])
+        if not seed_spec.get("adapt_style", True):
+            yield gr.skip(), f"{label} · Reused existing character"
+            return seed_path
+        ref_tag = reference_tag(engine, 1, 1) or "the reference image"
+        adapt_prompt = adapt_character_prompt(
+            key,
+            seed_spec.get("anchor") or key,
+            seed_spec.get("art_style"),
+            seed_spec.get("direction") or "",
+            ref_tag=ref_tag,
+        )
+        return (yield from _stream(
+            controller.generate(engine, "Image edit", adapt_prompt, [seed_path], square),
+            f"{label} · Adapting existing character",
+        ))
+    return (yield from _stream(controller.generate(engine, "Text to image", prompt, [], square), label))
+
+
 def illustrate_shots(controller, engine, shots, captured, use_references, finished=None, portraits=None,
-                     orientation="landscape", *, on_shot=None):
+                     orientation="landscape", *, on_shot=None, seed_portraits=None):
     if engine not in API_IMAGE_ENGINES:
         return (yield from _illustrate_shots_serial(controller, engine, shots, captured, use_references,
-                                                    finished, portraits, orientation, on_shot=on_shot))
+                                                    finished, portraits, orientation, on_shot=on_shot,
+                                                    seed_portraits=seed_portraits))
     finished = {"portraits": {}, "shots": []} if finished is None else finished
     drawn = finished.setdefault("portraits", {})
     details = finished.setdefault("shot_details", {})
     done = finished.setdefault("shots", [])
     portraits = portraits or {}
+    seed_portraits = seed_portraits or {}
     options = dict(captured)
     widescreen(engine, options, orientation)
     limit = reference_limit(engine, options.get("qwen__turbo_variant", "Off")) if use_references else 0
@@ -347,8 +372,9 @@ def illustrate_shots(controller, engine, shots, captured, use_references, finish
     def portrait_task(key):
         def task(values):
             _size(engine, values, PORTRAIT_SIZE, PORTRAIT_SIZE)
-            return (yield from _stream(controller.generate(engine, "Text to image", portraits[key], [], values),
-                                       f"Portrait · {key}"))
+            return (yield from _generate_character_portrait(
+                controller, engine, key, portraits[key], seed_portraits.get(key), values, f"Portrait · {key}",
+            ))
         return task
 
     if missing:
@@ -386,7 +412,7 @@ def illustrate_shots(controller, engine, shots, captured, use_references, finish
 
 
 def _illustrate_shots_serial(controller, engine, shots, captured, use_references, finished=None, portraits=None,
-                     orientation="landscape", *, on_shot=None):
+                     orientation="landscape", *, on_shot=None, seed_portraits=None):
     """Draw every scene from its text, then match its characters to their portraits.
 
     ``portraits`` maps character keys to portrait prompts; only characters some shot shows are drawn,
@@ -403,6 +429,7 @@ def _illustrate_shots_serial(controller, engine, shots, captured, use_references
     limit = reference_limit(engine, captured.get("qwen__turbo_variant", "Off")) if use_references else 0
     slots = max(0, limit - 1)  # The scene itself takes the first input.
     portraits = portraits or {}
+    seed_portraits = seed_portraits or {}
     cast = list(dict.fromkeys(key for shot in shots for key in visible_face_references(shot) if key in portraits))
     drawn = {}
     if slots:
@@ -416,8 +443,9 @@ def _illustrate_shots_serial(controller, engine, shots, captured, use_references
                 yield gr.skip(), f"{label} · Reused"
                 continue
             yield gr.skip(), label
-            drawn[key] = yield from _stream(
-                controller.generate(engine, "Text to image", portraits[key], [], square), label)
+            drawn[key] = yield from _generate_character_portrait(
+                controller, engine, key, portraits[key], seed_portraits.get(key), square, label,
+            )
             finished["portraits"][key] = drawn[key]
     shot_records = []
     versions = {name: portrait_version(path) for name, path in drawn.items()}
@@ -612,7 +640,7 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
 
 
 def draw_stills(controller, deps, result_name, engine, style, limit, use_references, orientation, *values,
-                only=None, mix=None):
+                only=None, mix=None, project_data=None):
     """Draw a mix's saved shot plan in ``style`` and ``orientation`` and keep the images as its stills;
     yields (record or skip, status).
 
@@ -681,8 +709,11 @@ def draw_stills(controller, deps, result_name, engine, style, limit, use_referen
             "portraits": {name: Path(path).name for name, path in finished["portraits"].items()}},
             extras=extras, total_frames=ceil(duration * FPS), portraits=kept, orientation=orientation)
 
+    seed_portraits = resolve_character_seed_portraits(
+        saved, style, deps.runtime_config(), project_data=project_data,
+    )
     yield from illustrate_shots(controller, engine, [shots[i] for i in picked], captured, use_references,
-                                finished, prompts, orientation, on_shot=publish)
+                                finished, prompts, orientation, on_shot=publish, seed_portraits=seed_portraits)
     stills_record = folder / STILLS_RECORD
     with _FINISHED_LOCK:
         _FINISHED.pop(key, None)  # A fresh drawing of the same settings draws new illustrations.
@@ -874,10 +905,10 @@ def video_export(controller, deps, triggers=()):
     ``triggers`` are the studio events (opening it, switching task) on which each owner's Image
     tab values are handed to the export, as Remake and Storyboard take the MiniMax H3 settings.
     """
-    def generate(result_name, engine, style, limit, use_references, orientation, only, *values, mix=None):
+    def generate(result_name, engine, style, limit, use_references, orientation, only, *values, mix=None, project_data=None):
         try:
             yield from draw_stills(controller, deps, result_name, engine, style, limit, use_references, orientation,
-                                   *values, only=json.loads(only) if only else None, mix=mix)
+                                   *values, only=json.loads(only) if only else None, mix=mix, project_data=project_data)
         except H3Error as exc:
             raise gr.Error(str(exc)) from exc
 

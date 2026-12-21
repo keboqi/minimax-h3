@@ -62,10 +62,212 @@ def install_avatar_routes(
         lib_fn = getattr(services, "library", None) if services is not None else None
         return lib_fn() if callable(lib_fn) else lib_fn
 
+    def _runtime() -> Any:
+        rt_fn = getattr(services, "runtime", None) if services is not None else None
+        return rt_fn() if callable(rt_fn) else rt_fn
+
+    def _free_gpu() -> None:
+        fn = getattr(services, "free_gpu", None) if services is not None else None
+        if callable(fn):
+            fn()
+
+    def _hf_token() -> str | None:
+        fn = getattr(services, "hf_token", None) if services is not None else None
+        if callable(fn):
+            return fn()
+        from h3_models import resolve_hf_token
+
+        return resolve_hf_token()
+
+    def _default_voice_suggestion(host: dict[str, Any]) -> tuple[str, str]:
+        name = str(host.get("name") or host.get("id") or "Host").strip()
+        gender = str(host.get("gender") or "").strip().lower()
+        age = str(host.get("age") or "").strip().lower()
+        age_phrase = {
+            "child": "young child",
+            "teen": "teenage",
+            "twenties": "young adult in their twenties",
+            "thirties": "adult in their thirties",
+        }.get(age, "young adult")
+        sex_phrase = gender if gender in ("male", "female") else "warm expressive"
+        desc = (
+            f"{age_phrase.capitalize()} {sex_phrase} voice, natural conversational cadence, "
+            "clear articulation, warm studio timbre. Clean dry studio speech, no music or noise."
+        )
+        preview = (
+            f"Hi, I'm {name}! Thanks for stopping by — let's dive right into today's story together."
+        )
+        return desc, preview
+
     @app.get(f"{api}/avatars", include_in_schema=False)
     @guarded
     def list_avatars_route():
         return {"avatars": avatar_store().list_presets()}
+
+    @app.get(f"{api}/avatars/voices", include_in_schema=False)
+    @guarded
+    def list_avatar_voices_route():
+        from urllib.parse import quote
+        from h3_app.audio import library as voice_library
+        from h3_app.audio import voice_design as shared_vd
+
+        rt = _runtime()
+        if rt is None:
+            return {"voices": [], "groups": [], "engines": [], "can_generate": False}
+        voices = []
+        for preset in voice_library.list_voices(rt):
+            item = voice_library.serialize_voice(preset)
+            ver = item.get("audio_version") or ""
+            item["audio_url"] = (
+                f"{api}/avatars/voices/audio?key={quote(preset.key)}"
+                + (f"&v={quote(ver)}" if ver else "")
+            )
+            voices.append(item)
+        can_gen = not is_cpu_only()
+        engines = [
+            {"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"},
+            {"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign"},
+        ]
+        return {
+            "voices": voices,
+            "groups": voice_library.list_voice_groups(rt),
+            "engines": engines,
+            "default_engine": shared_vd.ENGINE_QWEN,
+            "can_generate": can_gen,
+        }
+
+    @app.get(f"{api}/avatars/voices/audio", include_in_schema=False)
+    @guarded
+    def avatar_voice_audio_route(request: Request, key: str = "", v: str = ""):
+        from h3_app.audio import library as voice_library
+
+        rt = _runtime()
+        if rt is None:
+            raise HTTPException(status_code=404, detail="Voice library unavailable")
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="Missing voice key")
+        try:
+            preset = voice_library.load_voice(clean_key, rt)
+        except H3Error as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        suffix = preset.audio.suffix.lower()
+        media_type = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".flac": "audio/flac",
+            ".ogg": "audio/ogg",
+            ".m4a": "audio/mp4",
+        }.get(suffix, "application/octet-stream")
+        cache_hdr = "private, max-age=31536000, immutable" if v else "private, no-cache"
+        return file_response(preset.audio, request=request, media_type=media_type, cache=cache_hdr)
+
+    @app.patch(f"{api}/avatars/{{avatar_id}}/voice", include_in_schema=False)
+    @guarded
+    def assign_avatar_voice_route(avatar_id: str, body: dict = Body(...)):
+        from h3_app.audio import library as voice_library
+
+        voice_key = str(body.get("voice_key") if "voice_key" in body else body.get("default_voice_key") or "").strip()
+        rt = _runtime()
+        if voice_key and rt is not None:
+            voice_library.load_voice(voice_key, rt)
+        store = avatar_store()
+        updated = store.set_default_voice(avatar_id, voice_key)
+        status = (
+            f"Assigned default voice '{voice_key}' to '{updated['name']}'."
+            if voice_key
+            else f"Cleared default voice for '{updated['name']}'."
+        )
+        return {
+            "avatar": updated,
+            "avatars": store.list_presets(),
+            "status": status,
+        }
+
+    @app.post(f"{api}/avatars/{{avatar_id}}/voice/generate", include_in_schema=False)
+    @guarded
+    def generate_avatar_voice_route(avatar_id: str, request: Request, body: dict = Body(...)):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        if is_cpu_only():
+            raise H3Error(f"Voice generation requires GPU. {CPU_ONLY_MESSAGE}")
+        owner = owner_of(request)
+        session = session_of(request)
+        store = avatar_store()
+        host = store.get_avatar(avatar_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail=f"Virtual host '{avatar_id}' not found.")
+        rt = _runtime()
+        if rt is None:
+            raise H3Error("Runtime configuration is unavailable.")
+
+        from h3_app.audio import library as voice_library
+        from h3_app.audio import voice_design as shared_vd
+
+        suggested_desc, suggested_preview = _default_voice_suggestion(host)
+        description = str(body.get("description") or "").strip() or suggested_desc
+        preview_text = str(body.get("preview_text") or "").strip() or suggested_preview
+        engine = str(body.get("engine") or shared_vd.ENGINE_QWEN).strip() or shared_vd.ENGINE_QWEN
+        if engine not in (shared_vd.ENGINE_BREEZE, shared_vd.ENGINE_QWEN):
+            engine = shared_vd.ENGINE_QWEN
+        language = str(body.get("language") or "Auto").strip() or "Auto"
+        save_name = str(body.get("save_name") or host.get("name") or host["id"]).strip()[:60]
+        group = str(body.get("group") or "Virtual Hosts").strip()[:40] or "Virtual Hosts"
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            if set_run_progress:
+                set_run_progress(active_run.id, stage=f"Generating voice ({engine})…", percent=20)
+            yield f"Generating default voice for '{host['name']}' with {engine}…"
+            candidates = shared_vd.design_voice_candidates(
+                description,
+                preview_text,
+                rt,
+                engine=engine,
+                language=language,
+                count=1,
+                free_gpu=_free_gpu,
+                hf_token=_hf_token(),
+                report=lambda msg: set_run_progress(active_run.id, stage=msg, percent=55) if set_run_progress else None,
+            )
+            best = next((c for c in candidates if c.audio_path and c.audio_path.is_file()), None)
+            if best is None or best.audio_path is None:
+                err = next((c.error for c in candidates if c.error), "Voice generation produced no audio.")
+                raise H3Error(err)
+            if set_run_progress:
+                set_run_progress(active_run.id, stage="Saving voice to library…", percent=85)
+            saved = voice_library.save_voice(
+                save_name,
+                best.audio_path,
+                best.transcript or preview_text,
+                rt,
+                description=description,
+                group=group,
+            )
+            updated = store.set_default_voice(avatar_id, saved.key)
+            if set_run_progress:
+                set_run_progress(active_run.id, stage="Default voice ready", percent=100)
+            serialized = voice_library.serialize_voice(saved)
+            active_run.result = {
+                "avatar": updated,
+                "avatars": store.list_presets(),
+                "voice": serialized,
+                "voice_key": saved.key,
+                "status": f"Generated & assigned default voice '{saved.name}' to '{updated['name']}'.",
+            }
+            yield active_run.result["status"]
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=f"avatar_voice:{avatar_id}",
+            kind="avatar_voice",
+            family="voice_design",
+            values=[],
+            status=f"Generating default voice for '{host['name']}'…",
+            work_gen=_work,
+            conflict_key=f"avatar_voice:{avatar_id}",
+        )
+        return {"run": public_run(run, f"avatar_voice:{avatar_id}")}
 
     @app.get(f"{api}/avatars/create/config", include_in_schema=False)
     @guarded
@@ -447,6 +649,15 @@ def install_avatar_routes(
         cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
         return file_response(path, request=request, cache=versioned_cache if v else cache_hdr, media_type=mime)
 
+    @app.get(f"{api}/avatars/{{avatar_id}}/source-ref", include_in_schema=False)
+    @guarded
+    def avatar_source_ref_route(avatar_id: str, request: Request, v: str = ""):
+        resolved = avatar_store().resolve_source_ref_path(avatar_id)
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="No raw creation reference image saved for this avatar.")
+        path, mime = resolved
+        return file_response(path, request=request, cache=versioned_cache if v else "private, no-cache", media_type=mime)
+
     @app.get(f"{api}/avatars/{{avatar_id}}/model.json", include_in_schema=False)
     @guarded
     def avatar_model_route(avatar_id: str, request: Request, v: str = ""):
@@ -686,13 +897,29 @@ def install_avatar_routes(
     @app.patch(f"{api}/avatars/{{avatar_id}}", include_in_schema=False)
     @guarded
     def rename_avatar_route(avatar_id: str, body: dict = Body(...)):
-        new_name = str(body.get("name") or "").strip()
         store = avatar_store()
-        entry = store.rename_custom_avatar(avatar_id, new_name)
+        new_name = str(body.get("name") or "").strip()
+        has_voice = "default_voice_key" in body or "voice_key" in body
+        has_source_prompt = "source_prompt" in body
+        entry = None
+        if new_name:
+            entry = store.rename_custom_avatar(avatar_id, new_name)
+        if has_voice:
+            from h3_app.audio import library as voice_library
+
+            voice_key = str(body.get("default_voice_key") if "default_voice_key" in body else body.get("voice_key") or "").strip()
+            rt = _runtime()
+            if voice_key and rt is not None:
+                voice_library.load_voice(voice_key, rt)
+            entry = store.set_default_voice(avatar_id, voice_key)
+        if has_source_prompt:
+            entry = store.set_creation_source(avatar_id, prompt=str(body.get("source_prompt") or ""))
+        if entry is None:
+            entry = store.rename_custom_avatar(avatar_id, new_name)
         return {
             "avatar": entry,
             "avatars": store.list_presets(),
-            "status": f"Renamed virtual host to '{entry['name']}'.",
+            "status": f"Updated virtual host '{entry['name']}'.",
         }
 
     @app.delete(f"{api}/avatars/{{avatar_id}}/sources", include_in_schema=False)

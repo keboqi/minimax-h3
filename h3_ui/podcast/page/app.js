@@ -4077,9 +4077,15 @@
         cur.avatar_id = nextCfg.avatar_id || "";
         cur.enabled = nextCfg.enabled !== false;
         cur.flip_x = Boolean(nextCfg.flip_x);
+        const speakerPatch = { avatar: cur };
+        const hostDefaultVoice = String(nextCfg.default_voice_key || "").trim();
+        if (cur.avatar_id && !String(cfg.preset_id || "").trim() && hostDefaultVoice) {
+          cfg.preset_id = hostDefaultVoice;
+          speakerPatch.preset_id = hostDefaultVoice;
+        }
         renderStep2Speakers();
         syncAvatarStages();
-        await persistProject({ speakers: { [role]: { avatar: cur } } });
+        await persistProject({ speakers: { [role]: speakerPatch } });
       }),
     });
   });

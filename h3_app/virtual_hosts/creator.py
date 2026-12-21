@@ -197,6 +197,8 @@ def import_base_avatar_image(
     ddir.mkdir(parents=True, exist_ok=True)
 
     _prepare_portrait(src, ddir, tw, th)
+    ref_ext = src.suffix.lower() if src.suffix.lower() in (".png", ".webp", ".jpg", ".jpeg") else ".png"
+    shutil.copy2(src, ddir / f"ref{ref_ext}")
 
     meta = {
         "draft_id": draft_id,
@@ -206,7 +208,7 @@ def import_base_avatar_image(
         "height": th,
         "user_prompt": "",
         "full_prompt": "",
-        "has_reference": False,
+        "has_reference": True,
         "source_name": src.name,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -503,6 +505,17 @@ def build_puppet_from_draft(
         entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
         podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
         save_sources(avatar_id=entry["id"])
+        raw_prompt = str(meta.get("user_prompt") or "").strip()
+        raw_ref = next(
+            (cand for ext in (".png", ".webp", ".jpg", ".jpeg") if (cand := ddir / f"ref{ext}").is_file()),
+            None,
+        )
+        if raw_prompt or raw_ref is not None:
+            entry = avatar_store.set_creation_source(
+                entry["id"],
+                prompt=raw_prompt if raw_prompt else None,
+                ref_image_path=raw_ref,
+            )
         meta["built_avatar_id"] = entry["id"]
         atomic_write_json(meta_path, meta)
         if pipe != "nextgen":

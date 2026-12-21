@@ -2087,6 +2087,7 @@ export function startWorkspace() {
     apiBase: API,
     onCatalogChange: () => {
       if (state.project && state.screen === "cast") renderCast();
+      if (state.project && state.screen === "video") renderVideo();
     },
   });
   // Revisions enable immutable caching. If the catalog stalls, previews can still revalidate by ETag.
@@ -2094,6 +2095,54 @@ export function startWorkspace() {
     avatarPicker?.loadCatalog().catch(() => {}),
     new Promise(resolve => setTimeout(resolve, 2000)),
   ]);
+
+  function openAddExistingCharacter() {
+    if (!avatarPicker || !state.project) return;
+    let added = false;
+    avatarPicker.open({
+      speakerName: "Add Existing Character",
+      avatarId: "",
+      enabled: true,
+      flipX: false,
+      projectId: state.project.name,
+      previewHint: "Pick an existing virtual host to add as a speaker (pre-fills name, avatar & default voice).",
+      onSelect: async (nextCfg) => {
+        const aid = String(nextCfg?.avatar_id || "").trim();
+        if (!aid || added) return;
+        added = true;
+        try {
+          await flushEdits();
+          const res = await api(named("/project/cast/add-character"), {method: "POST", body: {avatar_id: aid}});
+          if (!res) return;
+          const {added_slot: addedSlot, ...rest} = res;
+          if (!reconcile(rest)) return;
+          avatarPicker.close?.();
+          if (typeof addedSlot === "number") pickSlot("voice", addedSlot);
+          renderAll();
+          const meta = avatarPicker.findAvatar(aid);
+          toast(`Added existing character "${meta?.name || aid}" to Cast.`);
+        } catch (error) {
+          added = false;
+          toast(error.message || "Could not add existing character.");
+        }
+      },
+    });
+  }
+
+  function openCharacterAvatar(item) {
+    if (!avatarPicker || !state.project || !item) return;
+    avatarPicker.open({
+      speakerName: `${item.key} (Visual Reference)`,
+      avatarId: item.avatar_id || "",
+      enabled: true,
+      flipX: false,
+      projectId: state.project.name,
+      previewHint: "Choose an existing virtual host to lock this character's face & identity across shots (or None to clear).",
+      onSelect: (nextCfg) => {
+        editSubject({kind: "characters", key: item.key, avatar_id: nextCfg?.avatar_id || ""});
+      },
+    });
+  }
 
   function openSpeakerAvatar(speaker) {
     if (!avatarPicker || !state.project || !speaker) return;
@@ -2147,6 +2196,7 @@ export function startWorkspace() {
     ICONS,
     onCastRendered: () => layout.renderCastOverview(state.project),
     openAvatarPicker: avatarPicker ? openSpeakerAvatar : null,
+    openAddExistingCharacter: avatarPicker ? openAddExistingCharacter : null,
     openAvatarCreator: avatarPicker?.openCreator,
     avatarMeta: avatarPicker?.findAvatar,
     avatarThumb: avatarPicker?.thumbUrl,
@@ -2475,6 +2525,9 @@ export function startWorkspace() {
     writerService,
     editShot,
     editSubject,
+    openCharacterAvatar: avatarPicker ? openCharacterAvatar : null,
+    avatarMeta: avatarPicker?.findAvatar,
+    avatarThumb: avatarPicker?.thumbUrl,
     show: (...args) => show(...args),
     toneColor: (...args) => toneColor(...args),
     speakerTone: (...args) => speakerTone(...args),

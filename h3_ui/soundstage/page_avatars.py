@@ -56,9 +56,22 @@ def install_soundstage_avatar_routes(
             return {}
 
         with editing(store, pid) as data:
-            data[f"voice_{slot}_avatar_id"] = str(avatar_id or "").strip()
-            if avatar_id:
+            clean_id = str(avatar_id or "").strip()
+            data[f"voice_{slot}_avatar_id"] = clean_id
+            if clean_id:
                 data[f"voice_{slot}_avatar_enabled"] = True
+                preset = data.get(f"voice_{slot}_preset")
+                has_voice = (bool(preset) and preset != "Upload / record") or bool(data.get(f"voice_{slot}_audio"))
+                if not has_voice:
+                    default_voice = _avatar_store().get_default_voice(clean_id)
+                    if default_voice:
+                        try:
+                            from h3_app.audio import library as voice_library
+
+                            voice_library.load_voice(default_voice, resolved_runtime())
+                            data[f"voice_{slot}_preset"] = default_voice
+                        except Exception:
+                            pass
         return payload(owner, pid)
 
     _gen_services_fn = getattr(getattr(video_export, "deps", None), "generation_services", None)

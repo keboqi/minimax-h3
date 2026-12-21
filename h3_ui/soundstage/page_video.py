@@ -693,14 +693,36 @@ def plan_rows(name, current, duration, record, settings, *, root=None, audio=Non
 
 
 def plan_payload(name: str, current: dict | None, duration: float, record: dict | None, voices: dict[str, str],
-                 root, audio, settings: dict) -> dict:
+                 root, audio, settings: dict, *, project_data: dict | None = None, runtime=None) -> dict:
     """The plan drawing would use, with the shot statuses and each subject's looks and Cast voice."""
+    from h3_app.soundstage.visual_plan import character_references
+    from h3_app.soundstage.visuals import style_matches_avatar
+
     rows = plan_rows(name, current, duration, record, settings, root=root, audio=audio)
     if not rows:
         return {"rows": [], "subjects": [], "art_style": "", "counts": {}}
     plan = current["plan"]
     portraits = visuals.kept_portraits(record, root, audio)
     current_keys = visuals.portrait_keys(current, settings["style"])
+    explicit_refs = character_references(plan)
+    raw_refs = plan.get("character_references") if isinstance(plan.get("character_references"), dict) else {}
+    cast_avatars: dict[str, str] = {}
+    if isinstance(project_data, dict):
+        shown = int(project_data.get("shown_slots") or 0)
+        for slot in range(max(shown, 16)):
+            aid = str(project_data.get(f"voice_{slot}_avatar_id") or "").strip()
+            sname = str(project_data.get(f"voice_{slot}_save_name") or "").strip()
+            if aid and sname:
+                cast_avatars[sname.casefold()] = aid
+    avatar_styles: dict[str, str] = {}
+    if runtime is not None and (explicit_refs or cast_avatars):
+        try:
+            from h3_app.virtual_hosts import store as vh_store
+
+            for item in vh_store.VirtualHostStore.for_runtime(runtime).list_presets():
+                avatar_styles[str(item.get("id") or "")] = str(item.get("style") or "")
+        except Exception:
+            pass
     found = []
     for key, (kind, anchor) in subjects(plan).items():
         entry = {"kind": kind, "key": key, "anchor": anchor,
@@ -713,6 +735,24 @@ def plan_payload(name: str, current: dict | None, duration: float, record: dict 
             if kept:
                 entry.update(portrait=still_url(name, Path(kept[0]).name),
                              portrait_current=kept[1] in current_keys.get(key, ()))
+            ref = explicit_refs.get(key) or {}
+            raw_ref = raw_refs.get(key) if isinstance(raw_refs.get(key), dict) else {}
+            explicit_aid = str(ref.get("avatar_id") or "").strip()
+            cast_aid = cast_avatars.get(key.casefold()) or (cast_avatars.get(str(entry.get("speaker") or "").casefold()) if entry.get("speaker") else "")
+            eff_aid = explicit_aid or cast_aid
+            adapt_override = ref.get("adapt_style") if isinstance(ref.get("adapt_style"), bool) else (
+                raw_ref.get("adapt_style") if isinstance(raw_ref.get("adapt_style"), bool) else None
+            )
+            eff_adapt = adapt_override if isinstance(adapt_override, bool) else (
+                not style_matches_avatar(avatar_styles.get(eff_aid, ""), settings.get("style", ""))
+                if eff_aid else True
+            )
+            entry.update(
+                avatar_id=eff_aid,
+                avatar_source="plan" if explicit_aid else ("cast" if cast_aid else ""),
+                adapt_style=eff_adapt,
+                adapt_style_explicit=isinstance(adapt_override, bool),
+            )
         found.append(entry)
     counts = {status: sum(row["status"] == status for row in rows) for status in ("drawn", "changed", "todo")}
     mode_counts = {mode: sum(row.get("mode", "image") == mode for row in rows) for mode in SHOT_MODES}
@@ -773,7 +813,8 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
             record = project_stills(record, view.shots, view.previous_shots)
         voices = mix_settings["voices"] if current else {}
         stale = saved is not None and current is None
-        plan = {**plan_payload(name, current, duration, record, voices, root, audio, settings),
+        plan = {**plan_payload(name, current, duration, record, voices, root, audio, settings,
+                               project_data=data, runtime=export.deps.runtime_config()),
                 "stale": stale, "saved": saved is not None,
                 # The Minimum shots the saved plan was made for, so the page can set it back and show it again.
                 "saved_settings": {"limit": saved.get("limit")} if stale else None}
@@ -1145,8 +1186,27 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         run.stage, run.status, run.job_id = "illustrate", "Drawing illustrations…", None
         values = [audio.name, settings["engine"], settings["style"], settings["limit"], settings["continuity"],
                   settings["orientation"], json.dumps("missing"), *export.values(owner)]
-        generate = (partial(export.generate, mix=(audio, mix_settings))
-                    if settings["engine"] in API_IMAGE_ENGINES else export.generate)
+        def _bind_generate(fn, *, mix_arg=None, proj_data=None):
+            import inspect
+
+            kwargs = {}
+            if mix_arg is not None:
+                kwargs["mix"] = mix_arg
+            if proj_data is not None:
+                try:
+                    params = inspect.signature(fn).parameters
+                    if "project_data" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        kwargs["project_data"] = proj_data
+                except (TypeError, ValueError):
+                    pass
+            return partial(fn, **kwargs) if kwargs else fn
+
+        proj_data = project(name)[0]
+        generate = _bind_generate(
+            export.generate,
+            mix_arg=(audio, mix_settings) if settings["engine"] in API_IMAGE_ENGINES else None,
+            proj_data=proj_data,
+        )
         drawing_job(export, run, owner, session, generate, visuals.VIDEO_INPUT_NAMES, values)
 
     runs = VideoRuns(produce, busy=busy, lock=admission_lock,
@@ -1281,9 +1341,19 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     @app.patch(f"{api}/project/video/subject", include_in_schema=False)
     @guarded
     def edit_plan_subject(name: str, request: Request, body: dict = Body(...)):
-        """Change how a character, prop or place looks in every shot that mentions it."""
-        return edit_plan(name, lambda plan: edit_subject(plan, str(body.get("kind") or ""), str(body.get("key") or ""),
-                                                         body.get("anchor")))(request)
+        """Change how a character, prop or place looks, or bind an existing avatar reference."""
+        kwargs: dict[str, Any] = {}
+        if "avatar_id" in body:
+            kwargs["avatar_id"] = body.get("avatar_id")
+        if "adapt_style" in body:
+            kwargs["adapt_style"] = body.get("adapt_style")
+        return edit_plan(name, lambda plan: edit_subject(
+            plan,
+            str(body.get("kind") or ""),
+            str(body.get("key") or ""),
+            body.get("anchor") if "anchor" in body else None,
+            **kwargs,
+        ))(request)
 
     @app.post(f"{api}/project/video/plan", include_in_schema=False)
     @guarded
@@ -1371,7 +1441,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         """
         owner = owner_of(request)
         _, audio, _mix_settings, settings = mix_of(name, strict=True)
-        result = project(name)[1]
+        data, result = project(name)
         if not result and settings["engine"] not in API_IMAGE_ENGINES:
             raise H3Error("Speak the project before drawing images.")
         if not has_gpu() and settings["engine"] not in API_IMAGE_ENGINES:
@@ -1386,8 +1456,18 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             raise H3Error("Draw all shots, the missing ones, or a list of shots.")
         values = [audio.name, settings["engine"], settings["style"], settings["limit"], settings["continuity"],
                   settings["orientation"], json.dumps(only), *export.values(owner)]
-        generate = (partial(export.generate, mix=(audio, _mix_settings))
-                    if settings["engine"] in API_IMAGE_ENGINES else export.generate)
+        import inspect
+
+        gen_kwargs = {}
+        if settings["engine"] in API_IMAGE_ENGINES:
+            gen_kwargs["mix"] = (audio, _mix_settings)
+        try:
+            gen_params = inspect.signature(export.generate).parameters
+            if "project_data" in gen_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values()):
+                gen_kwargs["project_data"] = data
+        except (TypeError, ValueError):
+            pass
+        generate = partial(export.generate, **gen_kwargs) if gen_kwargs else export.generate
         return start_drawing(request, owner, name, DRAW, generate, visuals.VIDEO_INPUT_NAMES, values)
 
     @app.post(f"{api}/project/video/preview", include_in_schema=False)

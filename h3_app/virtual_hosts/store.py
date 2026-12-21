@@ -420,6 +420,176 @@ class PodcastAvatarStore:
     def _custom_index_path(self) -> Path:
         return self.custom_dir / "index.json"
 
+    @property
+    def _voice_defaults_path(self) -> Path:
+        return self.root / "voice_defaults.json"
+
+    def _load_voice_defaults(self) -> dict[str, str]:
+        with path_lock(self._voice_defaults_path):
+            try:
+                raw = json.loads(self._voice_defaults_path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, OSError, ValueError):
+                return {}
+            if not isinstance(raw, dict):
+                return {}
+            out: dict[str, str] = {}
+            for k, v in raw.items():
+                aid = normalize_avatar_id(k)
+                val = str(v or "").strip()
+                if aid and val:
+                    out[aid] = val
+            return out
+
+    def _save_voice_defaults(self, mapping: dict[str, str]) -> None:
+        clean = {
+            aid: str(val).strip()
+            for aid, val in mapping.items()
+            if normalize_avatar_id(aid) and str(val or "").strip()
+        }
+        with path_lock(self._voice_defaults_path):
+            atomic_write_json(self._voice_defaults_path, clean)
+
+    def get_default_voice(self, avatar_id: str) -> str:
+        aid = normalize_avatar_id(avatar_id)
+        if not aid:
+            return ""
+        if aid not in BUILTIN_BY_ID:
+            for entry in self._load_custom_index():
+                if entry.get("id") == aid:
+                    val = str(entry.get("default_voice_key") or "").strip()
+                    if val:
+                        return val
+                    break
+        return self._load_voice_defaults().get(aid, "")
+
+    def set_default_voice(self, avatar_id: str, voice_key: str) -> dict[str, Any]:
+        """Assign or clear the default voice library key for any builtin or custom virtual host."""
+        aid = normalize_avatar_id(avatar_id)
+        if not aid:
+            raise H3Error("Invalid avatar ID.")
+        clean_key = str(voice_key or "").strip()
+        if aid in BUILTIN_BY_ID:
+            defaults = self._load_voice_defaults()
+            if clean_key:
+                defaults[aid] = clean_key
+            else:
+                defaults.pop(aid, None)
+            self._save_voice_defaults(defaults)
+            found = self.get_avatar(aid)
+            if found is None:
+                raise H3Error(f"Virtual host '{aid}' not found.")
+            return found
+        with self._meta_lock:
+            entries = self._load_custom_index()
+            found_entry: dict[str, Any] | None = None
+            for entry in entries:
+                if entry.get("id") == aid:
+                    if clean_key:
+                        entry["default_voice_key"] = clean_key
+                    else:
+                        entry.pop("default_voice_key", None)
+                    entry["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    found_entry = dict(entry)
+                    break
+            if found_entry is None or not (self.custom_dir / f"{aid}.bcpuppet").is_file():
+                raise H3Error(f"Custom virtual host '{aid}' not found.")
+            self._save_custom_index(entries)
+        defaults = self._load_voice_defaults()
+        if aid in defaults:
+            defaults.pop(aid, None)
+            self._save_voice_defaults(defaults)
+        found = self.get_avatar(aid)
+        if found is None:
+            raise H3Error(f"Custom virtual host '{aid}' not found.")
+        return found
+
+    def get_avatar(self, avatar_id: str) -> dict[str, Any] | None:
+        aid = normalize_avatar_id(avatar_id)
+        if not aid:
+            return None
+        for item in self.list_presets():
+            if item["id"] == aid:
+                return item
+        return None
+
+    def resolve_source_ref_path(self, avatar_id: str) -> tuple[Path, str] | None:
+        """Return the raw creation reference image path and MIME type if saved for this custom host."""
+        aid = normalize_avatar_id(avatar_id)
+        if not aid or not aid.startswith("custom-"):
+            return None
+        for ext, mime in ((".png", "image/png"), (".webp", "image/webp"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg")):
+            cand = self.custom_dir / f"{aid}.ref{ext}"
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand, mime
+        return None
+
+    def set_creation_source(
+        self,
+        avatar_id: str,
+        *,
+        prompt: str | None = None,
+        ref_image_path: str | Path | None = None,
+        clear_ref: bool = False,
+    ) -> dict[str, Any]:
+        """Link a raw creation description and/or reference image durably to a custom virtual host."""
+        aid = normalize_avatar_id(avatar_id)
+        if not aid or not aid.startswith("custom-"):
+            raise H3Error("Only custom virtual hosts can store creation sources.")
+        saved_ref_name: str | None = None
+        if clear_ref:
+            for ext in (".png", ".webp", ".jpg", ".jpeg"):
+                (self.custom_dir / f"{aid}.ref{ext}").unlink(missing_ok=True)
+            saved_ref_name = ""
+        elif ref_image_path is not None:
+            src = Path(ref_image_path)
+            if src.is_file() and src.stat().st_size > 0:
+                ext = src.suffix.lower()
+                if ext not in (".png", ".webp", ".jpg", ".jpeg"):
+                    ext = ".png"
+                for old_ext in (".png", ".webp", ".jpg", ".jpeg"):
+                    if old_ext != ext:
+                        (self.custom_dir / f"{aid}.ref{old_ext}").unlink(missing_ok=True)
+                target = self.custom_dir / f"{aid}.ref{ext}"
+                _atomic_write_bytes(target, src.read_bytes())
+                saved_ref_name = target.name
+        with self._meta_lock:
+            entries = self._load_custom_index()
+            found_entry: dict[str, Any] | None = None
+            for entry in entries:
+                if entry.get("id") == aid:
+                    if prompt is not None:
+                        clean_prompt = str(prompt).strip()
+                        if clean_prompt:
+                            entry["source_prompt"] = clean_prompt
+                        else:
+                            entry.pop("source_prompt", None)
+                    if saved_ref_name is not None:
+                        if saved_ref_name:
+                            entry["source_ref"] = saved_ref_name
+                        else:
+                            entry.pop("source_ref", None)
+                    entry["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    found_entry = dict(entry)
+                    break
+            if found_entry is None or not (self.custom_dir / f"{aid}.bcpuppet").is_file():
+                raise H3Error(f"Custom virtual host '{aid}' not found.")
+            self._save_custom_index(entries)
+        found = self.get_avatar(aid)
+        if found is None:
+            raise H3Error(f"Custom virtual host '{aid}' not found.")
+        return found
+
+    def resolve_portrait_image(self, avatar_id: str) -> tuple[Path, str]:
+        """Return the highest-quality portrait image for an avatar (prefers editable `base.png` over thumbnail)."""
+        aid = normalize_avatar_id(avatar_id)
+        if not aid:
+            raise H3Error("Invalid avatar ID.")
+        if aid.startswith("custom-"):
+            base_png = self.custom_dir / f"{aid}.sources" / "base.png"
+            if base_png.is_file() and base_png.stat().st_size > 0:
+                return base_png, "image/png"
+        return self.resolve_thumbnail_path(aid)
+
     def _load_custom_index(self) -> list[dict[str, Any]]:
         with self._meta_lock:
             try:
@@ -478,6 +648,7 @@ class PodcastAvatarStore:
         return f"{stat.st_mtime_ns:x}-{stat.st_size:x}-{_SMALL_CANVAS[0]}x{_SMALL_CANVAS[1]}"
 
     def list_presets(self) -> list[dict[str, Any]]:
+        voice_defaults = self._load_voice_defaults()
         out: list[dict[str, Any]] = []
         for item in BAOCUT_BUILTIN_HOSTS:
             aid = item["id"]
@@ -496,8 +667,9 @@ class PodcastAvatarStore:
                 "rig_type": "baocut_v1",
                 "cached": bool(revision),
                 "asset_rev": revision,
+                "default_voice_key": voice_defaults.get(aid, ""),
             })
-        out.extend(self._custom_catalog(include_rig=True))
+        out.extend(self._custom_catalog(include_rig=True, voice_defaults=voice_defaults))
         return out
 
     def resolve_package_path(self, avatar_id: str, *, download: bool = True) -> Path:
@@ -747,7 +919,15 @@ class PodcastAvatarStore:
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         self.upsert_custom_avatar_entry(entry)
-        return {**entry, "zh": "", "age": "", "source": "custom", "license": "Custom", "cached": True}
+        return {
+            **entry,
+            "zh": "",
+            "age": "",
+            "source": "custom",
+            "license": "Custom",
+            "cached": True,
+            "default_voice_key": "",
+        }
 
     def sources_dir(self, avatar_id: str) -> Path:
         aid = normalize_avatar_id(avatar_id)
@@ -873,13 +1053,21 @@ class PodcastAvatarStore:
             "license": "Custom",
             "cached": True,
             "has_sources": self.has_editable_sources(aid),
+            "default_voice_key": str(found.get("default_voice_key") or ""),
         }
 
     def list_custom_avatars(self) -> list[dict[str, Any]]:
         """Return only user-created / uploaded custom `.bcpuppet` virtual hosts."""
         return self._custom_catalog()
 
-    def _custom_catalog(self, *, include_rig: bool = False, only_id: str = "") -> list[dict[str, Any]]:
+    def _custom_catalog(
+        self,
+        *,
+        include_rig: bool = False,
+        only_id: str = "",
+        voice_defaults: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        fallback_voices = voice_defaults if voice_defaults is not None else self._load_voice_defaults()
         out = []
         for entry in self._load_custom_index():
             aid = entry["id"]
@@ -889,6 +1077,9 @@ class PodcastAvatarStore:
             if not revision:
                 continue
             has_sources = self.has_editable_sources(aid)
+            default_voice = str(entry.get("default_voice_key") or fallback_voices.get(aid, "")).strip()
+            source_prompt = str(entry.get("source_prompt") or "").strip()
+            has_source_ref = self.resolve_source_ref_path(aid) is not None
             out.append({
                 "id": aid,
                 "name": str(entry.get("name") or aid),
@@ -903,6 +1094,9 @@ class PodcastAvatarStore:
                 "license": "Custom",
                 "cached": True,
                 "has_sources": has_sources,
+                "default_voice_key": default_voice,
+                "source_prompt": source_prompt,
+                "has_source_ref": has_source_ref,
             })
             if include_rig:
                 out[-1].update(
@@ -946,7 +1140,15 @@ class PodcastAvatarStore:
             if found is None or not (self.custom_dir / f"{aid}.bcpuppet").is_file():
                 raise H3Error(f"Custom virtual host '{aid}' not found.")
             self._save_custom_index(entries)
-        return {**found, "zh": "", "age": "", "source": "custom", "license": "Custom", "cached": True}
+        return {
+            **found,
+            "zh": "",
+            "age": "",
+            "source": "custom",
+            "license": "Custom",
+            "cached": True,
+            "default_voice_key": str(found.get("default_voice_key") or ""),
+        }
 
     def delete_custom_avatar(self, avatar_id: str) -> bool:
         aid = normalize_avatar_id(avatar_id)
@@ -955,7 +1157,7 @@ class PodcastAvatarStore:
         src_dir = self.sources_dir(aid)
         with path_lock(src_dir), path_lock(self.custom_dir / f"{aid}.bcpuppet"):
             removed = False
-            for suffix in (".bcpuppet", ".png", ".webp", ".jpg"):
+            for suffix in (".bcpuppet", ".png", ".webp", ".jpg", ".ref.png", ".ref.webp", ".ref.jpg", ".ref.jpeg"):
                 p = self.custom_dir / f"{aid}{suffix}"
                 if p.is_file():
                     p.unlink(missing_ok=True)
@@ -967,6 +1169,10 @@ class PodcastAvatarStore:
             with self._meta_lock:
                 entries = [e for e in self._load_custom_index() if e.get("id") != aid]
                 self._save_custom_index(entries)
+            defaults = self._load_voice_defaults()
+            if aid in defaults:
+                defaults.pop(aid, None)
+                self._save_voice_defaults(defaults)
         return removed
 
 

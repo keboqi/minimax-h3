@@ -33,6 +33,10 @@ def install_avatar_routes(
             speaker = project["speakers"][role]
             avatar = dict(speaker.get("avatar") or podcast_schema.default_avatar(role))
             speaker["avatar"] = {**avatar, "avatar_id": avatar_id, "enabled": True}
+            if avatar_id and not str(speaker.get("preset_id") or "").strip():
+                default_voice = avatar_store().get_default_voice(avatar_id)
+                if default_voice:
+                    speaker["preset_id"] = default_voice
 
         store().edit(pid, bind)
         return project_payload(owner, pid)

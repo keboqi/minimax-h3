@@ -18,7 +18,7 @@ const startOf = (shot) => shot.start;
 
 // The Illustrate step: the shot plan and its characters and places, drawn into stills that slide
 // along the mix in the shared player. Save to Media renders them as a video from the player.
-export function createVideo({state, $, h, API = "/soundstage/api", api = null, named = (p) => p, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, openLine = () => {}, openCastSpeaker = () => {}, jumpToScript = () => {}, focusTimelineShot = () => {}, mountStageVideo = () => false, onPickShot = () => {}, getIllustrateLayout = () => "split", setIllustrateLayout = () => {}, syncTimelineScroll = () => {}, getTimelineAutoScroll = () => true}) {
+export function createVideo({state, $, h, API = "/soundstage/api", api = null, named = (p) => p, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, openCharacterAvatar = null, avatarMeta = null, avatarThumb = null, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, openLine = () => {}, openCastSpeaker = () => {}, jumpToScript = () => {}, focusTimelineShot = () => {}, mountStageVideo = () => false, onPickShot = () => {}, getIllustrateLayout = () => "split", setIllustrateLayout = () => {}, syncTimelineScroll = () => {}, getTimelineAutoScroll = () => true}) {
   const SHOT_VIEW_KEY = "h3-soundstage-shot-view";
   let shotViewMode = readPref(SHOT_VIEW_KEY, "grid") === "list" ? "list" : "grid";
   let shotInspectorTab = "prompt";
@@ -912,6 +912,15 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
             title: `Open ${item.speaker}'s voice in Cast & sounds`,
             onclick: () => openCastSpeaker(item.speaker),
           }, "Cast voice") : null;
+          const useAvatarBtn = kind === "characters" && openCharacterAvatar ? h("button", {
+            type: "button",
+            class: "btn btn-small",
+            disabled: busy,
+            title: item.avatar_id
+              ? "Change or clear the existing virtual host used as this character's visual reference"
+              : "Link an existing virtual host as this character's visual reference portrait",
+            onclick: () => openCharacterAvatar(item),
+          }, item.avatar_id ? "Change avatar…" : "Use avatar…") : null;
           const createAvatarBtn = kind === "characters" ? h("button", {
             type: "button",
             class: "btn btn-small look-avatar-btn",
@@ -920,6 +929,32 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
               : "Open Virtual Host Creator pre-filled with this character's looks description",
             onclick: () => openCreateVirtualHost(item, anchorInput.value),
           }, "Create avatar ↗") : null;
+          const linkedAvatarMeta = kind === "characters" && item.avatar_id && avatarMeta ? avatarMeta(item.avatar_id) : null;
+          const linkedAvatarBar = kind === "characters" && item.avatar_id ? h("div", {
+            class: "row tight wrap",
+            style: {gap: "8px", alignItems: "center", padding: "4px 6px", borderRadius: "6px", background: "rgba(255,255,255,0.04)"},
+          },
+            avatarThumb ? h("img", {
+              src: avatarThumb(item.avatar_id),
+              alt: linkedAvatarMeta?.name || item.avatar_id,
+              style: {width: "24px", height: "24px", borderRadius: "4px", objectFit: "cover"},
+            }) : null,
+            h("span", {class: "small"},
+              `Ref: ${linkedAvatarMeta?.name || item.avatar_id}`,
+              item.avatar_source === "cast" ? " (from Cast)" : ""),
+            h("label", {
+              class: "check small",
+              style: {marginLeft: "auto"},
+              title: "When checked, redraws the character's portrait into this project's art style & wardrobe before matching shots. Uncheck to reuse the avatar portrait directly.",
+            },
+              h("input", {
+                type: "checkbox",
+                checked: item.adapt_style !== false,
+                disabled: busy,
+                onchange: (event) => editSubject({kind: "characters", key: item.key, adapt_style: Boolean(event.target.checked)}),
+              }),
+              "Adapt to scene style"),
+          ) : null;
           return h("article", {
             class: `look-card${item.conflicts?.length ? " look-warn" : ""}${state.focusSubject === item.key ? " look-highlight" : ""}`,
             "data-subject": item.key,
@@ -931,7 +966,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                 h("span", {class: "muted small"}, `In ${plural(item.uses, "shot")}`),
                 item.portrait && item.portrait_current === false ? h("span", {class: "status status-changed"}, "Looks changed") : null,
                 castVoiceBtn,
+                useAvatarBtn,
                 createAvatarBtn),
+              linkedAvatarBar,
               voice,
               h("label", {class: "field"}, h("span", {class: "label"}, "Looks in every shot"), anchorInput)));
         })));

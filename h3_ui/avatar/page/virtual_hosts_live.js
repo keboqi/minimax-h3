@@ -1981,6 +1981,16 @@ export function initVirtualHostLive({
     },
     onHostChanged() {
       syncHostSwitcher();
+      const host = getSelectedHost?.();
+      const defaultVoice = String(host?.default_voice_key || "").trim();
+      if (defaultVoice && !state.active && state.voiceKey !== defaultVoice) {
+        const exists = (state.speakers || []).some((s) => s.key === defaultVoice);
+        if (exists || !(state.speakers || []).length) {
+          state.voiceKey = defaultVoice;
+          savePrefs({ voiceKey: state.voiceKey });
+          renderVoiceControls();
+        }
+      }
     },
     onCatalogChanged() {
       syncHostSwitcher();

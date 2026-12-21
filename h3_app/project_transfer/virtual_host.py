@@ -42,6 +42,34 @@ def _export_virtual_host(plan_out: _ExportPlan, avatar_id: str, *, runtime) -> s
             thumb_ext = ext
             break
 
+    default_voice_key = str(entry.get("default_voice_key") or "").strip()
+    default_voice_meta: dict[str, Any] | None = None
+    if default_voice_key:
+        try:
+            from h3_app.audio import library as voice_library
+
+            preset = voice_library.load_voice(default_voice_key, runtime)
+            if preset.audio.is_file():
+                ext = preset.audio.suffix.lower() or ".wav"
+                plan_out.add_file(preset.audio, f"default_voice{ext}")
+                default_voice_meta = {
+                    "key": preset.key,
+                    "name": preset.name,
+                    "group": preset.group,
+                    "transcript": preset.transcript,
+                    "description": preset.description,
+                    "ext": ext,
+                }
+        except Exception:
+            default_voice_meta = None
+
+    source_ref_ext = ""
+    resolved_ref = store.resolve_source_ref_path(entry["id"])
+    if resolved_ref is not None:
+        ref_path, _ = resolved_ref
+        source_ref_ext = ref_path.suffix.lower()
+        plan_out.add_file(ref_path, f"source_ref{source_ref_ext}")
+
     portable_meta = {
         "id": entry["id"],
         "name": entry["name"],
@@ -49,7 +77,12 @@ def _export_virtual_host(plan_out: _ExportPlan, avatar_id: str, *, runtime) -> s
         "gender": entry.get("gender") or "",
         "look": entry.get("look") or "Custom .bcpuppet package",
         "thumb_ext": thumb_ext,
+        "default_voice_key": default_voice_key,
+        "source_prompt": str(entry.get("source_prompt") or "").strip(),
+        "source_ref_ext": source_ref_ext,
     }
+    if default_voice_meta is not None:
+        portable_meta["default_voice"] = default_voice_meta
     plan_out.writestr("virtual_host.json", json.dumps(portable_meta, ensure_ascii=False, indent=2))
     return str(entry.get("name") or avatar_id)
 
@@ -130,6 +163,10 @@ def _import_virtual_host(
         thumb_bytes: bytes | None = None
         if thumb_ext in _THUMB_EXTS and src.has_entry(f"thumb{thumb_ext}"):
             thumb_bytes = src.read_bytes(f"thumb{thumb_ext}")
+        source_ref_ext = str(raw_meta.get("source_ref_ext") or "").strip().lower()
+        source_ref_bytes: bytes | None = None
+        if source_ref_ext in (".png", ".webp", ".jpg", ".jpeg") and src.has_entry(f"source_ref{source_ref_ext}"):
+            source_ref_bytes = src.read_bytes(f"source_ref{source_ref_ext}")
 
         with _StagingTransaction() as tx:
             staged_pkg = tx.stage_file(pkg_dest)
@@ -138,6 +175,10 @@ def _import_virtual_host(
                 thumb_dest = _contained_path(store.custom_dir, store.custom_dir / f"{target_id}{thumb_ext}")
                 staged_thumb = tx.stage_file(thumb_dest)
                 staged_thumb.write_bytes(thumb_bytes)
+            if source_ref_bytes is not None:
+                ref_dest = _contained_path(store.custom_dir, store.custom_dir / f"{target_id}.ref{source_ref_ext}")
+                staged_ref = tx.stage_file(ref_dest)
+                staged_ref.write_bytes(source_ref_bytes)
             # Restore editable layer sources if bundled in the export archive
             src_names = [n for n in src.prefix_entries("sources/") if "/" not in n[len("sources/"):]]
             if src_names:
@@ -152,6 +193,36 @@ def _import_virtual_host(
                     staged_s.write_bytes(src.read_bytes(sname))
             tx.commit()
 
+        default_voice_key = str(raw_meta.get("default_voice_key") or "").strip()
+        raw_voice = raw_meta.get("default_voice")
+        if default_voice_key and isinstance(raw_voice, dict):
+            try:
+                from tempfile import TemporaryDirectory
+                from h3_app.audio import library as voice_library
+
+                try:
+                    voice_library.load_voice(default_voice_key, runtime)
+                except Exception:
+                    v_ext = str(raw_voice.get("ext") or ".wav").strip().lower()
+                    arc_voice = f"default_voice{v_ext}"
+                    if src.has_entry(arc_voice):
+                        with TemporaryDirectory(prefix="h3_vh_voice_") as tmp_dir:
+                            tmp_audio = Path(tmp_dir) / f"voice{v_ext}"
+                            tmp_audio.write_bytes(src.read_bytes(arc_voice))
+                            saved = voice_library.save_voice(
+                                str(raw_voice.get("name") or target_name),
+                                tmp_audio,
+                                str(raw_voice.get("transcript") or ""),
+                                runtime,
+                                description=str(raw_voice.get("description") or ""),
+                                group=str(raw_voice.get("group") or "Virtual Hosts"),
+                            )
+                            default_voice_key = saved.key
+            except Exception:
+                pass
+        elif not default_voice_key and existing:
+            default_voice_key = str(existing.get("default_voice_key") or "").strip()
+
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         entry = {
             "id": target_id,
@@ -162,6 +233,15 @@ def _import_virtual_host(
             "created_at": str(existing.get("created_at") or now) if existing else now,
             "updated_at": now,
         }
+        source_prompt = str(raw_meta.get("source_prompt") or "").strip()
+        if not source_prompt and existing:
+            source_prompt = str(existing.get("source_prompt") or "").strip()
+        if default_voice_key:
+            entry["default_voice_key"] = default_voice_key
+        if source_prompt:
+            entry["source_prompt"] = source_prompt
+        if source_ref_bytes is not None:
+            entry["source_ref"] = f"{target_id}.ref{source_ref_ext}"
         store.upsert_custom_avatar_entry(entry)
 
     return _transfer_result("virtual_host", orig_id, orig_name, target_id, target_name, status, src=src, tx=tx)

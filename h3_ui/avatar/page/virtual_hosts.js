@@ -128,6 +128,81 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   let prefillApplied = false;
   let pendingPrefillStyle = "";
   let liveTalk = null;
+  let voiceCatalog = { voices: [], engines: [], default_engine: "", can_generate: false };
+  let voiceGenBusy = false;
+
+  const suggestVoiceBrief = (item) => {
+    const name = item?.name || item?.id || "Host";
+    const gender = String(item?.gender || "").trim().toLowerCase();
+    const age = String(item?.age || "").trim().toLowerCase();
+    const agePhrase = { child: "Young child", teen: "Teenage", twenties: "Young adult in their twenties", thirties: "Adult in their thirties" }[age] || "Young adult";
+    const sexPhrase = (gender === "male" || gender === "female") ? gender : "warm expressive";
+    return {
+      description: `${agePhrase} ${sexPhrase} voice, natural conversational cadence, clear articulation, warm studio timbre. Clean dry studio speech, no music or noise.`,
+      preview_text: `Hi, I'm ${name}! Thanks for stopping by — let's dive right into today's story together.`,
+    };
+  };
+
+  const loadVoiceCatalog = async () => {
+    try {
+      const data = await req("GET", "/avatars/voices");
+      voiceCatalog = {
+        voices: Array.isArray(data?.voices) ? data.voices : [],
+        engines: Array.isArray(data?.engines) ? data.engines : [],
+        default_engine: data?.default_engine || "",
+        can_generate: Boolean(data?.can_generate),
+      };
+    } catch {
+      voiceCatalog = { voices: [], engines: [], default_engine: "", can_generate: false };
+    }
+    const engSel = $("vh-voice-gen-engine");
+    if (engSel && voiceCatalog.engines.length) {
+      const prev = engSel.value;
+      engSel.replaceChildren(...voiceCatalog.engines.map((e) => h("option", { value: e.id, text: e.label })));
+      engSel.value = voiceCatalog.engines.some((e) => e.id === prev) ? prev : (voiceCatalog.default_engine || voiceCatalog.engines[0].id);
+    }
+    syncDefaultVoiceControls(hosts.findAvatar(selectedId));
+  };
+
+  const syncDefaultVoiceControls = (item) => {
+    const box = $("vh-default-voice-box");
+    const sel = $("vh-default-voice-select");
+    const prevBtn = $("btn-vh-voice-preview");
+    const genToggle = $("btn-vh-voice-gen-toggle");
+    const genRun = $("btn-vh-voice-gen-run");
+    if (!box || !sel) return;
+    box.hidden = !item;
+    if (!item) return;
+    const currentKey = String(item.default_voice_key || "").trim();
+    const opts = [h("option", { value: "", text: "None (assign per project)" })];
+    const hasCurrent = !currentKey || voiceCatalog.voices.some((v) => v.key === currentKey);
+    if (currentKey && !hasCurrent) {
+      opts.push(h("option", { value: currentKey, text: `${currentKey} (saved)` }));
+    }
+    for (const v of voiceCatalog.voices) {
+      const label = v.group && v.group !== "Global" ? `${v.name} (${v.group})` : v.name;
+      opts.push(h("option", { value: v.key, text: label }));
+    }
+    sel.replaceChildren(...opts);
+    sel.value = currentKey;
+    if (prevBtn) prevBtn.disabled = !currentKey;
+    if (genToggle) {
+      genToggle.disabled = !voiceCatalog.can_generate && !isGpu?.();
+      genToggle.title = genToggle.disabled ? "Voice generation requires GPU" : "Generate & assign a new default voice for this host";
+    }
+    if (genRun) genRun.disabled = voiceGenBusy || (!voiceCatalog.can_generate && !isGpu?.());
+    const brief = suggestVoiceBrief(item);
+    if ($("vh-voice-gen-desc") && !$("vh-voice-gen-desc").dataset.editedFor) {
+      $("vh-voice-gen-desc").value = brief.description;
+    } else if ($("vh-voice-gen-desc") && $("vh-voice-gen-desc").dataset.editedFor !== item.id) {
+      $("vh-voice-gen-desc").value = brief.description;
+      $("vh-voice-gen-desc").dataset.editedFor = "";
+    }
+    if ($("vh-voice-gen-preview") && $("vh-voice-gen-preview").dataset.editedFor !== item.id) {
+      $("vh-voice-gen-preview").value = brief.preview_text;
+      $("vh-voice-gen-preview").dataset.editedFor = "";
+    }
+  };
 
   const isModelUsable = (modelId, listKey = "base_models") => {
     const canGpu = Boolean(isGpu?.());
@@ -291,6 +366,26 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }
     if ($("vh-detail-look")) $("vh-detail-look").textContent = item?.look || "";
     if ($("vh-look-box")) $("vh-look-box").hidden = !item?.look;
+    const hasSrcPrompt = Boolean(item?.source_prompt);
+    const hasSrcRef = Boolean(item?.has_source_ref);
+    if ($("vh-source-box")) $("vh-source-box").hidden = !(hasSrcPrompt || hasSrcRef);
+    if ($("vh-source-prompt")) {
+      $("vh-source-prompt").textContent = hasSrcPrompt
+        ? item.source_prompt
+        : (hasSrcRef ? "Created from uploaded / imported reference image." : "");
+    }
+    if ($("vh-source-ref-link") && $("vh-source-ref-img")) {
+      if (hasSrcRef && item?.id) {
+        const refUrl = `${apiBase}/avatars/${encodeURIComponent(item.id)}/source-ref${item.asset_rev ? `?v=${encodeURIComponent(item.asset_rev)}` : ""}`;
+        $("vh-source-ref-link").href = refUrl;
+        $("vh-source-ref-img").src = refUrl;
+        $("vh-source-ref-link").hidden = false;
+      } else {
+        $("vh-source-ref-link").hidden = true;
+        $("vh-source-ref-img").removeAttribute("src");
+      }
+    }
+    syncDefaultVoiceControls(item);
     if ($("vh-custom-actions")) $("vh-custom-actions").hidden = !(item && item.source === "custom");
     if ($("btn-vh-upgrade")) $("btn-vh-upgrade").hidden = !item?.can_upgrade;
     if ($("btn-vh-clean")) $("btn-vh-clean").hidden = !item?.has_sources;
@@ -387,7 +482,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   };
 
   const refresh = async (preferredId = "") => {
-    await hosts.loadCatalog(true);
+    await Promise.all([hosts.loadCatalog(true), loadVoiceCatalog()]);
     const target = hosts.findAvatar(preferredId) || hosts.findAvatar(selectedId) || hosts.getCatalog()[0];
     await selectHost(target?.id);
     liveTalk?.onCatalogChanged();
@@ -686,13 +781,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }
   };
 
-  const applyCreatePrefill = async (prefill) => {
-    if (!prefill || prefillApplied) return;
+  const applyCreatePrefill = async (prefill, { force = false } = {}) => {
+    if (!prefill || (prefillApplied && !force)) return;
     prefillApplied = true;
-    if (prefill.name && $("vh-create-name") && !$("vh-create-name").value.trim()) {
+    if (prefill.name && $("vh-create-name") && (force || !$("vh-create-name").value.trim())) {
       $("vh-create-name").value = prefill.name.slice(0, 60);
     }
-    if (prefill.prompt && $("vh-create-prompt") && !$("vh-create-prompt").value.trim()) {
+    if (prefill.prompt !== undefined && $("vh-create-prompt") && (force || !$("vh-create-prompt").value.trim())) {
       $("vh-create-prompt").value = prefill.prompt;
     }
     if (prefill.style) {
@@ -1810,6 +1905,93 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       } finally {
         busy = "";
         syncCreatorButtons();
+      }
+    }));
+
+    $("btn-vh-reuse-source")?.addEventListener("click", safely(async () => {
+      const item = hosts.findAvatar(selectedId);
+      if (!item) return;
+      const refUrl = item.has_source_ref ? `${apiBase}/avatars/${encodeURIComponent(item.id)}/source-ref` : "";
+      $("btn-open-vh-creator")?.click();
+      clearPrefillRef();
+      await applyCreatePrefill({
+        name: item.name || "",
+        prompt: item.source_prompt || "",
+        refUrl,
+        style: item.style || "",
+        source: item.name || "Virtual Host",
+      }, { force: true });
+    }));
+
+    $("vh-default-voice-select")?.addEventListener("change", safely(async (e) => {
+      if (!selectedId) return;
+      const voiceKey = String(e.target.value || "").trim();
+      const res = await req("PATCH", `/avatars/${encodeURIComponent(selectedId)}/voice`, { voice_key: voiceKey });
+      if (res?.avatars) hosts.setCatalog(res.avatars);
+      syncDefaultVoiceControls(hosts.findAvatar(selectedId));
+      liveTalk?.onHostChanged();
+      toast?.(res?.status || "Updated default voice.");
+    }));
+
+    $("btn-vh-voice-preview")?.addEventListener("click", safely(async () => {
+      const item = hosts.findAvatar(selectedId);
+      const voiceKey = String(item?.default_voice_key || "").trim();
+      if (!voiceKey) return;
+      const pv = ensureStage();
+      const url = `${apiBase}/avatars/voices/audio?key=${encodeURIComponent(voiceKey)}`;
+      if (pv?.playAudioUrl) {
+        if (pv.playing && pv.mode === "audio") {
+          pv.stop();
+        } else {
+          await pv.playAudioUrl(url);
+        }
+      }
+    }));
+
+    $("btn-vh-voice-gen-toggle")?.addEventListener("click", () => {
+      const drawer = $("vh-voice-gen-drawer");
+      if (!drawer) return;
+      drawer.hidden = !drawer.hidden;
+      $("btn-vh-voice-gen-toggle")?.setAttribute("aria-expanded", String(!drawer.hidden));
+    });
+
+    $("vh-voice-gen-desc")?.addEventListener("input", () => {
+      if ($("vh-voice-gen-desc")) $("vh-voice-gen-desc").dataset.editedFor = selectedId;
+    });
+    $("vh-voice-gen-preview")?.addEventListener("input", () => {
+      if ($("vh-voice-gen-preview")) $("vh-voice-gen-preview").dataset.editedFor = selectedId;
+    });
+
+    $("btn-vh-voice-gen-run")?.addEventListener("click", safely(async () => {
+      const item = hosts.findAvatar(selectedId);
+      if (!item || voiceGenBusy) return;
+      voiceGenBusy = true;
+      const statusEl = $("vh-voice-gen-status");
+      const runBtn = $("btn-vh-voice-gen-run");
+      if (runBtn) runBtn.disabled = true;
+      if (statusEl) statusEl.textContent = "Starting voice generation…";
+      try {
+        const res = await req("POST", `/avatars/${encodeURIComponent(item.id)}/voice/generate`, {
+          description: ($("vh-voice-gen-desc")?.value || "").trim(),
+          preview_text: ($("vh-voice-gen-preview")?.value || "").trim(),
+          engine: $("vh-voice-gen-engine")?.value || voiceCatalog.default_engine || "",
+          save_name: item.name || item.id,
+        });
+        const finalRun = await waitForVhRun(res.run.id, (r) => {
+          if (statusEl) statusEl.textContent = r.stage || r.status || "Generating voice…";
+        });
+        if (finalRun?.result?.avatars) hosts.setCatalog(finalRun.result.avatars);
+        await loadVoiceCatalog();
+        syncDefaultVoiceControls(hosts.findAvatar(item.id));
+        liveTalk?.onHostChanged();
+        if (statusEl) statusEl.textContent = finalRun?.result?.status || "Default voice ready!";
+        toast?.(finalRun?.result?.status || "Generated & assigned default voice.");
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err?.message || "Voice generation failed.";
+        throw err;
+      } finally {
+        voiceGenBusy = false;
+        if (runBtn) runBtn.disabled = false;
       }
     }));
 

@@ -239,8 +239,28 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         preset = data.get(f"voice_{slot}_preset")
         if _is_saved(preset, UPLOAD_VOICE) or clip(data.get(f"voice_{slot}_audio")):
             return
+        if runtime is None:
+            return
+        avatar_id = str(data.get(f"voice_{slot}_avatar_id") or "").strip()
+        if avatar_id:
+            try:
+                from h3_app.virtual_hosts import store as vh_store
+                from h3_app.audio import library as voice_library
+
+                rt = runtime()
+                dv = vh_store.VirtualHostStore.for_runtime(rt).get_default_voice(avatar_id)
+                if dv:
+                    saved = voice_library.load_voice(dv, rt)
+                    data[f"voice_{slot}_preset"] = saved.key
+                    if not (data.get(f"voice_{slot}_save_name") or "").strip():
+                        data[f"voice_{slot}_save_name"] = saved.name
+                    if saved.description and not (data.get(f"voice_{slot}_description") or "").strip():
+                        data[f"voice_{slot}_description"] = saved.description
+                    return
+            except Exception:
+                pass
         name = data.get(f"voice_{slot}_save_name") or ""
-        if not name.strip() or runtime is None:
+        if not name.strip():
             return
         try:
             saved = (match or soundstage_speakers.speaker_matcher(runtime(), _setting(data, "speaker_group")))(name)
@@ -328,6 +348,20 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             data.update({f"{prefix}_{key}": val for key, val in values.items()})
             if body.get("source") == "upload":
                 data[f"{prefix}_preset"] = upload
+            elif kind == "voice" and "avatar_id" in values and values["avatar_id"]:
+                if not _is_saved(data.get(f"{prefix}_preset"), upload) and not data.get(f"{prefix}_audio"):
+                    try:
+                        from h3_app.virtual_hosts import store as vh_store
+                        from h3_app.audio import library as voice_library
+
+                        rt = runtime() if runtime is not None else None
+                        if rt is not None:
+                            dv = vh_store.VirtualHostStore.for_runtime(rt).get_default_voice(values["avatar_id"])
+                            if dv:
+                                voice_library.load_voice(dv, rt)
+                                data[f"{prefix}_preset"] = dv
+                    except Exception:
+                        pass
             elif kind == "voice" and "save_name" in body:
                 match_saved(data, slot)
             new_name = str(values.get("save_name") or "").strip() if kind == "voice" else ""
@@ -462,6 +496,61 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     def remove_clip(name: str, kind: str, slot: int, request: Request):
         set_clip(name, kind, slot_of(kind, slot, name=name), None)
         return payload(owner_of(request), name)
+
+    @app.post(f"{api}/project/cast/add-character", include_in_schema=False)
+    @guarded
+    def add_existing_character(name: str, request: Request, body: dict = Body(...)):
+        """Add (or fill an empty) speaker slot pre-populated from an existing Virtual Host."""
+        from h3_app.virtual_hosts import store as vh_store
+        from h3_app.audio import library as voice_library
+
+        avatar_id = str(body.get("avatar_id") or "").strip()
+        if not avatar_id:
+            raise H3Error("Choose an existing virtual host avatar first.")
+        rt = runtime() if runtime is not None else None
+        if rt is None:
+            raise H3Error("Runtime configuration is unavailable.")
+        av_store = vh_store.VirtualHostStore.for_runtime(rt)
+        host = av_store.get_avatar(avatar_id)
+        if host is None:
+            raise H3Error(f"Virtual host '{avatar_id}' not found.")
+
+        chosen_slot: list[int] = []
+
+        def change(data):
+            shown = max(1, min(int(data.get("shown_slots") or 1), SOUNDSTAGE_VOICE_SLOTS))
+            target = None
+            for slot in range(shown):
+                has_name = bool(str(data.get(f"voice_{slot}_save_name") or "").strip())
+                has_preset = _is_saved(data.get(f"voice_{slot}_preset"), UPLOAD_VOICE)
+                has_audio = bool(data.get(f"voice_{slot}_audio"))
+                has_avatar = bool(str(data.get(f"voice_{slot}_avatar_id") or "").strip())
+                if not (has_name or has_preset or has_audio or has_avatar):
+                    target = slot
+                    break
+            if target is None:
+                if shown >= SOUNDSTAGE_VOICE_SLOTS:
+                    raise H3Error(f"Maximum of {SOUNDSTAGE_VOICE_SLOTS} speaker slots reached.")
+                target = shown
+                data["shown_slots"] = shown + 1
+            data[f"voice_{target}_save_name"] = str(host.get("name") or avatar_id).strip()
+            data[f"voice_{target}_avatar_id"] = host["id"]
+            data[f"voice_{target}_avatar_enabled"] = True
+            dv = str(host.get("default_voice_key") or "").strip()
+            if dv:
+                try:
+                    saved = voice_library.load_voice(dv, rt)
+                    data[f"voice_{target}_preset"] = saved.key
+                    if saved.description:
+                        data[f"voice_{target}_description"] = saved.description
+                except Exception:
+                    pass
+            chosen_slot.append(target)
+
+        edit(name, change)
+        out = payload(owner_of(request), name)
+        out["added_slot"] = chosen_slot[0] if chosen_slot else 0
+        return out
 
     @app.post(f"{api}/project/slots", include_in_schema=False)
     @guarded

@@ -819,6 +819,90 @@ def portrait_prompts(saved, style, *, with_setting=False):
             for name, (kind, anchor) in subjects(saved["plan"]).items() if kind == "characters"}
 
 
+_AVATAR_STYLE_MATCHES = {
+    "anime": ("anime", "japanese comic", "manga"),
+    "chibi": ("2d cartoon", "children's book", "chibi"),
+    "editorial": ("editorial illustration", "flat illustration", "digital painting"),
+    "studio3d": ("3d animation",),
+}
+
+
+def style_matches_avatar(avatar_style: str, project_style: str) -> bool:
+    """Return True when a Virtual Host's native style already aligns with the project's visual style."""
+    av = str(avatar_style or "").strip().lower()
+    proj = str(project_style or "").strip().lower()
+    if not av or not proj:
+        return False
+    return any(token in proj for token in _AVATAR_STYLE_MATCHES.get(av, (av,)))
+
+
+def resolve_character_seed_portraits(saved, style, runtime, *, project_data=None):
+    """Resolve existing character portrait images (Virtual Hosts or explicit refs) for visual conditioning.
+
+    Returns ``{character_key: {"path": Path, "adapt_style": bool, "avatar_id": str, "anchor": str, "art_style": str | None, "direction": str}}``.
+    """
+    from h3_app.soundstage.visual_plan import character_references, subjects
+    from h3_app.virtual_hosts import store as vh_store
+
+    plan = saved.get("plan") if isinstance(saved, dict) else saved
+    if not isinstance(plan, dict):
+        return {}
+    chars = {name: anchor for name, (kind, anchor) in subjects(plan).items() if kind == "characters"}
+    if not chars:
+        return {}
+
+    explicit = character_references(plan)
+    cast_avatars: dict[str, str] = {}
+    if isinstance(project_data, dict):
+        shown = int(project_data.get("shown_slots") or 0)
+        for slot in range(max(shown, 16)):
+            aid = str(project_data.get(f"voice_{slot}_avatar_id") or "").strip()
+            sname = str(project_data.get(f"voice_{slot}_save_name") or "").strip()
+            if aid and sname:
+                cast_avatars[sname.casefold()] = aid
+
+    art_style = legacy_art_style(saved, style) if isinstance(saved, dict) and "plan" in saved else None
+    direction = reference_direction(style)
+    vhost_store = None
+    out = {}
+    for name, anchor in chars.items():
+        ref = explicit.get(name) or {}
+        avatar_id = str(ref.get("avatar_id") or cast_avatars.get(name.casefold()) or "").strip()
+        explicit_image = str(ref.get("image") or "").strip()
+        adapt_override = ref.get("adapt_style")
+        seed_path = None
+        av_style = ""
+
+        if explicit_image:
+            cand = Path(explicit_image)
+            if not cand.is_absolute() and runtime is not None:
+                cand = Path(runtime.output_dir) / explicit_image
+            if cand.is_file():
+                seed_path = cand
+
+        if seed_path is None and avatar_id and runtime is not None:
+            try:
+                if vhost_store is None:
+                    vhost_store = vh_store.VirtualHostStore.for_runtime(runtime)
+                meta = vhost_store.get_avatar(avatar_id)
+                av_style = str((meta or {}).get("style") or "")
+                seed_path, _ = vhost_store.resolve_portrait_image(avatar_id)
+            except Exception:
+                seed_path = None
+
+        if seed_path is not None and seed_path.is_file():
+            adapt_style = adapt_override if isinstance(adapt_override, bool) else (not style_matches_avatar(av_style, style))
+            out[name] = {
+                "path": seed_path,
+                "adapt_style": adapt_style,
+                "avatar_id": avatar_id,
+                "anchor": anchor,
+                "art_style": art_style,
+                "direction": direction,
+            }
+    return out
+
+
 def portrait_keys(saved, style):
     """The prompt fingerprints a kept portrait may carry and still be current, by character."""
     from h3_app.soundstage.visual_plan import sheet_prompt, subjects

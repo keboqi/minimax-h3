@@ -69,6 +69,35 @@ def _bound_avatar_ids(project_data: dict[str, Any]) -> list[str]:
     return seen
 
 
+def cmd_characters(args: argparse.Namespace) -> int:
+    """List reusable existing characters (Virtual Hosts with default voices + saved Voice Library)."""
+    from h3_app.audio import library as voice_library
+    from h3_app.virtual_hosts import store as vh_store
+
+    _store, runtime = _make_runtime(Path(args.workspace))
+    av_store = vh_store.VirtualHostStore.for_runtime(runtime)
+    hosts = av_store.list_presets()
+    voices = [voice_library.serialize_voice(v) for v in voice_library.list_voices(runtime)]
+    if args.json:
+        print(json.dumps({"virtual_hosts": hosts, "voices": voices}, indent=2, ensure_ascii=False))
+        return 0
+    custom = [h for h in hosts if h.get("source") == "custom"]
+    builtin = [h for h in hosts if h.get("source") != "custom"]
+    print(f"Reusable Virtual Hosts ({len(custom)} custom, {len(builtin)} builtin):")
+    for h in (*custom, *builtin):
+        tag = "custom" if h.get("source") == "custom" else h.get("style", "preset")
+        dv = h.get("default_voice_key") or "none"
+        src = (" +base.png" if h.get("has_sources") else "") + (" +ref" if h.get("has_source_ref") else "")
+        desc = h.get("source_prompt") or h.get("look", "")
+        print(f"  [{tag:8s}] {h['id']} · {h['name']} (default_voice={dv}{src}) — {desc}")
+    print(f"\nSaved Voice Library ({len(voices)} voices):")
+    for v in voices:
+        desc = (v.get("description") or "").strip()
+        short = (desc[:72] + "…") if len(desc) > 72 else desc
+        print(f"  [{v['group']:14s}] {v['key']} — {short}")
+    return 0
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     from h3_app.project_transfer.remote import fetch_remote_projects
 
@@ -214,7 +243,16 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
         desc = str(data.get(f"voice_{idx}_description") or "").strip()
         preview = str(data.get(f"voice_{idx}_preview_text") or "").strip()
         voice_file = str(data.get(f"voice_{idx}_voice_file") or data.get(f"voice_{idx}_audio") or "").strip()
-        entry = {"speaker_id": idx, "name": name, "preset": preset, "description": desc, "preview_text": preview, "voice_file": voice_file}
+        avatar_id = str(data.get(f"voice_{idx}_avatar_id") or "").strip()
+        entry = {
+            "speaker_id": idx,
+            "name": name,
+            "preset": preset,
+            "description": desc,
+            "preview_text": preview,
+            "voice_file": voice_file,
+            "avatar_id": avatar_id,
+        }
         cast_entries.append(entry)
         slot_names[idx] = name
 
@@ -262,6 +300,9 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
         if shallow:
             warnings.append(f"Shallow reading direction: {shallow}")
 
+    from h3_app.virtual_hosts import store as vh_store
+
+    av_store = vh_store.VirtualHostStore.for_runtime(runtime)
     no_sex = [e["name"] for e in cast_entries if e["description"] and e["name"] in voices_without_sex([e])]
     if no_sex:
         errors.append(f"Cast voice description(s) missing explicit sex (male/female): {no_sex}")
@@ -272,6 +313,8 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
             if e["preset"] == "Voice design":
                 warnings.append(f"Cast slot '{e['name']}' selects a library key called 'Voice design'. "
                                 "Clear the preset for a new described voice.")
+            continue
+        if e["avatar_id"] and av_store.get_default_voice(e["avatar_id"]):
             continue
         if not e["voice_file"] and not e["description"]:
             warnings.append(f"Cast slot '{e['name']}' has neither a voice file nor a voice design description.")
@@ -307,6 +350,26 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
         unknown_mentions = sorted(m for m in used_mentions if m not in known_subjects)
         if unknown_mentions:
             errors.append(f"Visual plan references undefined @subjects: {unknown_mentions}")
+
+        raw_char_refs = plan.get("character_references")
+        if raw_char_refs is not None:
+            if not isinstance(raw_char_refs, dict):
+                errors.append("Visual plan character_references must be a dictionary.")
+            else:
+                char_keys = set((plan.get("characters") or {}).keys())
+                for ckey, cval in raw_char_refs.items():
+                    if ckey not in char_keys:
+                        errors.append(f"character_references key '{ckey}' is not defined in plan['characters'].")
+                        continue
+                    spec = {"avatar_id": cval} if isinstance(cval, str) else (cval if isinstance(cval, dict) else {})
+                    aid = str(spec.get("avatar_id") or "").strip()
+                    img = str(spec.get("image") or "").strip()
+                    if aid and av_store.get_avatar(aid) is None:
+                        warnings.append(f"character_references['{ckey}'] references unknown avatar_id '{aid}'.")
+                    if img:
+                        img_path = Path(img) if Path(img).is_absolute() else (runtime.output_dir / img)
+                        if not img_path.is_file():
+                            warnings.append(f"character_references['{ckey}'] image not found: {img}")
 
         if spoken_audio is not None:
             duration = float(result_settings(spoken_audio).get("duration") or 0.0)
@@ -852,6 +915,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--url", default=os.getenv("H3_WORKSHOP_URL", ""), required=not os.getenv("H3_WORKSHOP_URL"))
     p_list.add_argument("--api-key", default=os.getenv("H3_WORKSHOP_API_KEY", ""))
     p_list.set_defaults(func=cmd_list)
+
+    p_chars = sub.add_parser("characters", help="List reusable existing Virtual Hosts (with default voices) and saved voices in a local workspace.")
+    p_chars.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_chars.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_chars.set_defaults(func=cmd_characters)
 
     p_pull = sub.add_parser("pull", help="Pull a project from a remote Workshop into a local workspace.")
     p_pull.add_argument("--url", default=os.getenv("H3_WORKSHOP_URL", ""), required=not os.getenv("H3_WORKSHOP_URL"))

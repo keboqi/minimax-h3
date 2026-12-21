@@ -180,6 +180,50 @@ def sheet_prompt(kind, key, anchor, art_style, art_direction):
         f"{body}{backdrop} No text, labels or captions."]))
 
 
+def adapt_character_prompt(key, anchor, art_style, art_direction, *, ref_tag="the reference image"):
+    """Re-render an existing character's identity (Virtual Host or prior portrait) into a new story's style & wardrobe."""
+    body = (
+        f"Redraw the exact same person from {ref_tag} as a waist-up portrait of {key}: {anchor}. "
+        "Preserve their facial identity, eye color, hairstyle, and recognizable features while adapting "
+        "the rendering style, lighting, and wardrobe to match this description and art direction. "
+        "One single figure from the waist up, facing the viewer, centered, calm expression. "
+        "Only this one view of this one person. Plain light grey background, even soft lighting. "
+        "No text, labels or captions."
+    )
+    return "\n".join(filter(None, [
+        f"Art style: {art_style}" if art_style else None,
+        art_direction,
+        body,
+    ]))
+
+
+def character_references(plan):
+    """Optional existing-character portrait bindings: ``{character_key: {avatar_id, image, adapt_style}}``."""
+    raw = plan.get("character_references") if isinstance(plan, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    known_chars = {k for k, (kind, _) in subjects(plan).items() if kind == "characters"}
+    out = {}
+    for key, val in raw.items():
+        clean_key = str(key or "").strip()
+        if not clean_key or clean_key not in known_chars:
+            continue
+        if isinstance(val, str):
+            val = {"avatar_id": val.strip()} if val.strip() else {}
+        if not isinstance(val, dict):
+            continue
+        avatar_id = str(val.get("avatar_id") or "").strip()
+        image = str(val.get("image") or "").strip()
+        adapt_style = val.get("adapt_style")
+        if avatar_id or image:
+            out[clean_key] = {
+                "avatar_id": avatar_id,
+                "image": image,
+                "adapt_style": adapt_style if isinstance(adapt_style, bool) else None,
+            }
+    return out
+
+
 def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape", art_style=None):
     """The plan's shots on the mix clock, each prompt in the given frame and style.
 
@@ -361,16 +405,50 @@ def edit_shot(
     return {**plan, "shots": [*rows[:index], row, *rows[index + 1:]]}
 
 
-def edit_subject(plan, kind, key, anchor):
-    """A copy of ``plan`` with one character's, prop's or place's looks changed."""
-    if not _text(anchor):
-        raise H3Error("Describe how it looks.")
+_UNSET = object()
+
+
+def edit_subject(plan, kind, key, anchor=None, *, avatar_id=_UNSET, adapt_style=_UNSET):
+    """A copy of ``plan`` with one character's, prop's or place's looks or existing-avatar reference changed."""
     if kind == "characters" and all(plan.get(name) is None for name in KINDS) and "continuity" in plan:
         kind = "continuity"  # a legacy plan keeps its characters there
     group = plan.get(kind) if kind in (*KINDS, "continuity") else None
     if not isinstance(group, dict) or key not in group:
         raise H3Error("That character, prop or place is not in the current shot plan. Reload the page.")
-    return {**plan, kind: {**group, key: " ".join(anchor.split())}}
+    updated = dict(plan)
+    if anchor is not None:
+        if not _text(anchor):
+            raise H3Error("Describe how it looks.")
+        updated[kind] = {**group, key: " ".join(anchor.split())}
+    if kind in ("characters", "continuity") and (avatar_id is not _UNSET or adapt_style is not _UNSET):
+        refs = dict(plan.get("character_references") or {}) if isinstance(plan.get("character_references"), dict) else {}
+        cur = refs.get(key)
+        cur_dict = {"avatar_id": cur.strip()} if isinstance(cur, str) and cur.strip() else (dict(cur) if isinstance(cur, dict) else {})
+        if avatar_id is not _UNSET:
+            clean_aid = str(avatar_id or "").strip()
+            if not clean_aid:
+                cur_dict.pop("avatar_id", None)
+            else:
+                cur_dict["avatar_id"] = clean_aid
+        if adapt_style is not _UNSET:
+            if isinstance(adapt_style, bool):
+                cur_dict["adapt_style"] = adapt_style
+            elif adapt_style is None:
+                cur_dict.pop("adapt_style", None)
+        if cur_dict.get("avatar_id") or cur_dict.get("image"):
+            refs[key] = cur_dict
+        elif isinstance(cur_dict.get("adapt_style"), bool):
+            # Allow storing adapt_style override even when avatar comes from Cast binding
+            refs[key] = cur_dict
+        else:
+            refs.pop(key, None)
+        if refs:
+            updated["character_references"] = refs
+        else:
+            updated.pop("character_references", None)
+    elif anchor is None:
+        raise H3Error("Describe how it looks.")
+    return updated
 
 
 def mentions(plan):

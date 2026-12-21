@@ -214,12 +214,25 @@ window.H3AvatarPicker = (() => {
       return modal;
     }
 
+    function defaultVoiceAudioUrl(meta) {
+      const key = String(meta?.default_voice_key || "").trim();
+      return key ? `${apiBase}/avatars/voices/audio?key=${encodeURIComponent(key)}` : "";
+    }
+
     function updateAuditionHint() {
       if (!modal) return;
-      if (activeOpts?.previewHint) {
+      const meta = findAvatar(currentCfg.avatar_id);
+      if (activeOpts?.previewHint && activeOpts?.previewAudioUrl) {
         modal.hintEl.textContent = activeOpts.previewHint;
       } else if (activeOpts?.previewAudioUrl) {
         modal.hintEl.textContent = "Click Try with Voice to audition with this speaker's voice clip.";
+      } else if (meta?.default_voice_key) {
+        const label = meta.default_voice_key.includes("/")
+          ? meta.default_voice_key.split("/").slice(1).join("/")
+          : meta.default_voice_key;
+        modal.hintEl.textContent = `Default host voice: ${label} — click Try with Voice to audition.`;
+      } else if (activeOpts?.previewHint) {
+        modal.hintEl.textContent = activeOpts.previewHint;
       } else {
         modal.hintEl.textContent = "No voice clip yet — clicking Try runs a 5 s lip-sync demo.";
       }
@@ -237,7 +250,8 @@ window.H3AvatarPicker = (() => {
         const kindTag = meta.rig_type === "mesh_webgl2"
           ? "Next-Gen WebGL2"
           : (meta.source === "custom" ? "Custom" : (meta.style || "preset"));
-        modal.infoEl.textContent = `${meta.name}${meta.zh ? ` · ${meta.zh}` : ""}${meta.look ? ` — ${meta.look}` : ""}`;
+        const voiceNote = meta.default_voice_key ? ` · Default voice: ${meta.default_voice_key}` : "";
+        modal.infoEl.textContent = `${meta.name}${meta.zh ? ` · ${meta.zh}` : ""}${meta.look ? ` — ${meta.look}` : ""}${voiceNote}`;
         modal.footStatus.textContent = `Selected: ${meta.name}${meta.zh ? ` · ${meta.zh}` : ""} (${kindTag})`;
       } else if (currentCfg.avatar_id) {
         modal.infoEl.textContent = currentCfg.avatar_id;
@@ -254,7 +268,8 @@ window.H3AvatarPicker = (() => {
 
     function emitSelection() {
       if (typeof activeOpts?.onSelect === "function") {
-        activeOpts.onSelect({ ...currentCfg });
+        const meta = findAvatar(currentCfg.avatar_id);
+        activeOpts.onSelect({ ...currentCfg, default_voice_key: meta?.default_voice_key || "" });
       }
     }
 
@@ -348,9 +363,11 @@ window.H3AvatarPicker = (() => {
         preview.stop();
         return;
       }
-      const audioUrl = typeof activeOpts?.getPreviewAudioUrl === "function"
+      const callerUrl = typeof activeOpts?.getPreviewAudioUrl === "function"
         ? activeOpts.getPreviewAudioUrl()
         : activeOpts?.previewAudioUrl;
+      const meta = findAvatar(currentCfg.avatar_id);
+      const audioUrl = callerUrl || defaultVoiceAudioUrl(meta);
       if (audioUrl) {
         try {
           await preview.playAudioUrl(audioUrl);
