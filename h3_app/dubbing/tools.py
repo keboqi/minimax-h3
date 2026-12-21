@@ -15,7 +15,7 @@ from h3_app import audio_tools
 from h3_app.dubbing import tools_worker as layout
 from h3_app.errors import H3Error
 from h3_app.workers import env as worker_env
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
 from h3_app.workers.resident import ResidentWorker, WorkerSlot
 from h3_requirements import (
     DUB_TOOLS_READY_MARKER as READY_MARKER,
@@ -83,7 +83,7 @@ def _make_room(op: str, worker, free_gpu, payload: dict | None = None) -> None:
 
     Nothing is freed when the op's model is already loaded or the GPU has room.
     """
-    from h3_app.gpu_runtime import gpu_memory, release_idle_servers
+    from h3_app.gpu_runtime import gpu_memory, release_idle_servers, release_local_gpu_workers
 
     needed, prefix = _op_model_requirements(op, payload)
     if not needed or any(name.startswith(prefix) for name in worker.loaded):
@@ -99,7 +99,11 @@ def _make_room(op: str, worker, free_gpu, payload: dict | None = None) -> None:
         worker.request({"op": "unload", "model": name}, 300)
     if not short():
         return
-    free_gpu()
+    release_local_gpu_workers(keep="dub_tools")
+    if not short():
+        return
+    if free_gpu is not None:
+        free_gpu()
     audio_tools.stop()
     from . import cohere_transcribe, diarization
 
@@ -116,8 +120,11 @@ def _make_room(op: str, worker, free_gpu, payload: dict | None = None) -> None:
 def run(op: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = None,
         report=None) -> dict:
     """Send one request to the resident worker, preparing the environment and GPU room first."""
-    if is_cpu_only():
+    if not supports_local_gpu("dub_tools"):
         raise H3Error(CPU_ONLY_MESSAGE)
+    from h3_app.gpu_runtime import register_local_gpu_worker
+
+    register_local_gpu_worker("dub_tools", stop)
     report = report or (lambda _message: None)
     from h3_app.gpu_runtime import persist_caches
     from h3_app.jobs import JOBS

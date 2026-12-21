@@ -13,7 +13,7 @@ from h3_app import gpu_runtime
 from h3_app.errors import H3Error
 from h3_app.workers import env as worker_env
 from h3_app.workers.resident import RequestFailed, ResidentWorker as BaseResidentWorker, WorkerSlot
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, supports_local_gpu
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,7 @@ class SingleBundleWorkerSpec:
     install_commands: Callable
     weights_ready: Callable[[Path], bool]
     setup_timeout: int = 1800
+    local_gpu_capability: str | None = None
 
 
 class SingleBundleWorker:
@@ -121,7 +122,7 @@ class SingleBundleWorker:
             return set(worker.loaded) if worker is not None else set()
 
     def make_room(self, free_gpu) -> None:
-        gpu_runtime.make_vram_room(self.spec.load_headroom_mib, free_gpu)
+        gpu_runtime.make_vram_room(self.spec.load_headroom_mib, free_gpu, keep_worker=self.spec.family)
 
     def run_request(
         self,
@@ -134,8 +135,11 @@ class SingleBundleWorker:
         hf_token: str | None = None,
         report: Callable[[str], None] | None = None,
     ) -> dict:
-        if is_cpu_only():
+        if is_cpu_only() and not (
+            self.spec.local_gpu_capability and supports_local_gpu(self.spec.local_gpu_capability)
+        ):
             raise H3Error(CPU_ONLY_MESSAGE)
+        gpu_runtime.register_local_gpu_worker(self.spec.family, self.stop)
         from h3_app.jobs import JOBS
 
         def emit_console(message: str) -> None:

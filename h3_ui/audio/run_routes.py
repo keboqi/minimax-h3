@@ -23,7 +23,7 @@ from h3_app.errors import H3Error
 from h3_app.generation.requests import Drama3Request
 from h3_app.jobs import CURRENT_JOB, JOBS, Job
 from h3_app.llm.gemini import owner_context
-from h3_gpu import is_cpu_only
+from h3_gpu import supports_local_gpu
 
 from ..page_routes import interrupt_active_run, owner_of, session_of
 from ..page_runs import Run, guarded
@@ -433,7 +433,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         owner = owner_of(request)
         if pages.active_run(owner, "translate") is not None:
             raise H3Error("Transcript translation is already running.")
-        gpu_available = not is_cpu_only()
+        gpu_available = supports_local_gpu("dub_tools")
         default_translator = audio_translate.TRANSLATOR_HYMT if gpu_available else audio_translate.TRANSLATOR_LLM
         target_language = str(body.get("target_language") or body.get("language") or "").strip()
         translator = str(body.get("translator") or default_translator).strip()

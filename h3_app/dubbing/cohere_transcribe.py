@@ -62,6 +62,7 @@ _MANAGER = _CohereBundleWorker(
         install_commands=install_commands,
         weights_ready=layout.weights_ready,
         setup_timeout=2400,
+        local_gpu_capability="cohere_transcribe",
     )
 )
 

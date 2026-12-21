@@ -12,15 +12,100 @@ import subprocess
 
 
 CPU_ONLY_ENV = "H3_CPU_ONLY"
+LOCAL_GPU_ENV = "H3_LOCAL_GPU"
 CPU_ONLY_MESSAGE = (
     "No GPU backend is attached to this CPU Workshop endpoint. "
     "Open the GPU Studio endpoint (h3) to run GPU generation."
 )
+LOCAL_GPU_CAPABILITIES: frozenset[str] = frozenset({
+    "voice_design",
+    "stable_audio",
+    "dub_tools",
+    "cohere_transcribe",
+    "diarization",
+    "kandinsky_imagesr_flash",
+})
+
+_LOCAL_GPU_CACHE: tuple[bool, tuple[str, int] | None] = (False, None)
 
 
-def is_cpu_only() -> bool:
-    """True when serving the full UI without a GPU or ComfyUI backend."""
-    return os.environ.get(CPU_ONLY_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+def is_cpu_only(env: Mapping[str, str] | None = None) -> bool:
+    """True when serving the full UI without a ComfyUI/datacenter Studio backend."""
+    source = os.environ if env is None else env
+    return str(source.get(CPU_ONLY_ENV, "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def detect_local_gpu(*, refresh: bool = False) -> tuple[str, int] | None:
+    """Return ``(gpu_name, total_vram_mib)`` for local GPU 0 via ``nvidia-smi``, or ``None``."""
+    global _LOCAL_GPU_CACHE
+    checked, cached = _LOCAL_GPU_CACHE
+    if checked and not refresh:
+        return cached
+    detected: tuple[str, int] | None = None
+    try:
+        rows = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits", "-i", "0"],
+            text=True, timeout=10, stderr=subprocess.DEVNULL,
+        ).strip().splitlines()
+        if rows:
+            name, _, memory = rows[0].partition(",")
+            gpu_name = name.strip()
+            vram_mib = int(float(memory.strip().split()[0]))
+            if gpu_name and vram_mib > 0:
+                detected = (gpu_name, vram_mib)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        detected = None
+    _LOCAL_GPU_CACHE = (True, detected)
+    return detected
+
+
+def reset_local_gpu_cache() -> None:
+    """Clear the cached ``nvidia-smi`` probe (primarily for tests)."""
+    global _LOCAL_GPU_CACHE
+    _LOCAL_GPU_CACHE = (False, None)
+
+
+def has_local_gpu(env: Mapping[str, str] | None = None) -> bool:
+    """True when a local CUDA GPU is available for lightweight Workshop workers.
+
+    In full Studio mode (``H3_CPU_ONLY`` unset), always returns ``True``.
+    In Workshop mode (``H3_CPU_ONLY=1``), returns ``True`` only when ``H3_LOCAL_GPU`` is
+    explicitly enabled (``1``/``true``/``yes``/``on``) or ``auto`` with a detected local
+    NVIDIA GPU. Remote CPU Workshop endpoints leave ``H3_LOCAL_GPU`` unset or ``0``.
+    """
+    if not is_cpu_only(env):
+        return True
+    source = os.environ if env is None else env
+    raw = str(source.get(LOCAL_GPU_ENV, "")).strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw == "auto":
+        return detect_local_gpu() is not None
+    return False
+
+
+def supports_local_gpu(capability: str | None = None, env: Mapping[str, str] | None = None) -> bool:
+    """True when ``capability`` can run on the active Studio GPU or local Workshop GPU."""
+    if not is_cpu_only(env):
+        return True
+    if not has_local_gpu(env):
+        return False
+    if capability is None:
+        return True
+    return capability in LOCAL_GPU_CAPABILITIES
+
+
+def local_gpu_summary(env: Mapping[str, str] | None = None) -> dict[str, object]:
+    """Structured status for UI boot payloads and local Workshop startup logs."""
+    enabled = has_local_gpu(env)
+    info = detect_local_gpu() if enabled else None
+    return {
+        "enabled": enabled,
+        "workshop_assist": bool(is_cpu_only(env) and enabled),
+        "gpu_name": info[0] if info else "",
+        "vram_mib": info[1] if info else 0,
+        "capabilities": sorted(LOCAL_GPU_CAPABILITIES) if enabled else [],
+    }
 
 
 DATACENTER_PROFILES = frozenset({"l4", "l40s", "a100", "h100", "h200", "b200", "b300"})

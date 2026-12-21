@@ -27,7 +27,7 @@ from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
 from h3_app.workers import env as worker_env
 from h3_app.workers.resident import ResidentWorker, WorkerSlot
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
 from h3_requirements import (
     DIARIZATION_READY_MARKER as READY_MARKER,
     diarization_fingerprint as fingerprint,
@@ -141,8 +141,10 @@ def _make_room(worker, free_gpu) -> None:
         return
     audio_tools.stop()
     from . import cohere_transcribe
+    from h3_app.gpu_runtime import release_local_gpu_workers
 
     cohere_transcribe.stop()
+    release_local_gpu_workers(keep="diarization")
     if not short():
         return
     if free_gpu is not None:
@@ -161,10 +163,12 @@ def run(
     report: Callable[[str], None] = lambda _message: None,
 ) -> dict[str, Any]:
     """Send one request to the resident Pyannote + WeSpeaker worker."""
-    if is_cpu_only():
+    if not supports_local_gpu("diarization"):
         raise H3Error(CPU_ONLY_MESSAGE)
-    from h3_app.gpu_runtime import persist_caches
+    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
     from h3_app.jobs import JOBS
+
+    register_local_gpu_worker("diarization", stop)
 
     JOBS.add_gpu_claim_hook(release_for_job)
     with _SLOT.lock:

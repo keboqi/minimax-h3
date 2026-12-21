@@ -775,6 +775,7 @@ def serve(data: Path, volume, *, port: int, script_dir: Path, workspace_data: Pa
     from h3_ui.media_console import media_runtime
 
     os.environ["H3_CPU_ONLY"] = "1"
+    os.environ.setdefault("H3_LOCAL_GPU", "0")
     manager = ModelManager(data, volume)
     runtime = media_runtime(data, script_dir)
     if workspace_data is not None:
@@ -817,8 +818,20 @@ def main() -> None:
     from h3_app.workspace_store import default_store
 
     previous_cpu_only = os.environ.get("H3_CPU_ONLY")
+    previous_local_gpu = os.environ.get("H3_LOCAL_GPU")
     os.environ["H3_CPU_ONLY"] = "1"
+    os.environ.setdefault("H3_LOCAL_GPU", "auto")
     try:
+        from h3_gpu import local_gpu_summary
+
+        gpu_info = local_gpu_summary()
+        if gpu_info["workshop_assist"]:
+            label = f"{gpu_info['gpu_name']} ({gpu_info['vram_mib']} MiB)" if gpu_info["gpu_name"] else "forced"
+            print(
+                f"[workshop] Local GPU assist enabled: {label} — "
+                "VoiceDesign, Stable Audio, Dub/ASR tools, Kandinsky ImageSR Flash",
+                flush=True,
+            )
         script_dir = Path(__file__).resolve().parent
         runtime = RuntimeConfig.from_environment(script_dir)
         for folder in (runtime.input_dir, runtime.output_dir, runtime.outputs_dir):
@@ -868,6 +881,10 @@ def main() -> None:
             os.environ.pop("H3_CPU_ONLY", None)
         else:
             os.environ["H3_CPU_ONLY"] = previous_cpu_only
+        if previous_local_gpu is None:
+            os.environ.pop("H3_LOCAL_GPU", None)
+        else:
+            os.environ["H3_LOCAL_GPU"] = previous_local_gpu
 
 
 if __name__ == "__main__":

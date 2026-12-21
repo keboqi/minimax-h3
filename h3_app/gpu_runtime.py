@@ -82,6 +82,7 @@ def gpu_memory() -> tuple[float, float, str] | None:
 
 
 _VRAM_RELEASERS: list[Callable[[], None]] = []
+_LOCAL_WORKERS: dict[str, Callable[[], object]] = {}
 _RELEASERS_LOCK = threading.Lock()
 
 
@@ -92,6 +93,23 @@ def register_vram_releaser(releaser: Callable[[], None]) -> None:
             _VRAM_RELEASERS.append(releaser)
 
 
+def register_local_gpu_worker(name: str, stopper: Callable[[], object]) -> None:
+    """Register a resident lightweight GPU worker so peer workers can evict it when VRAM is tight."""
+    with _RELEASERS_LOCK:
+        _LOCAL_WORKERS[str(name)] = stopper
+
+
+def release_local_gpu_workers(*, keep: str = "") -> None:
+    """Stop registered resident local-GPU workers except ``keep`` to reclaim VRAM on 12 GB cards."""
+    with _RELEASERS_LOCK:
+        items = [(name, fn) for name, fn in _LOCAL_WORKERS.items() if name != keep]
+    for _name, stopper in items:
+        try:
+            stopper()
+        except Exception:
+            pass
+
+
 def release_idle_servers() -> None:
     """Release VRAM held by registered persistent GPU servers (e.g., SGLang-Omni)."""
     with _RELEASERS_LOCK:
@@ -100,12 +118,23 @@ def release_idle_servers() -> None:
         releaser()
 
 
-def make_vram_room(headroom_mib: float, free_gpu: Callable[[], object], *, evict_servers: bool = True) -> bool:
-    """Ensure at least ``headroom_mib`` free VRAM, freeing ComfyUI first and idle servers second."""
+def make_vram_room(
+    headroom_mib: float,
+    free_gpu: Callable[[], object] | None,
+    *,
+    evict_servers: bool = True,
+    keep_worker: str = "",
+) -> bool:
+    """Ensure at least ``headroom_mib`` free VRAM, freeing peer local workers, ComfyUI, then idle servers."""
     memory = gpu_memory()
     if memory is None or memory[0] >= headroom_mib:
         return True
-    free_gpu()
+    release_local_gpu_workers(keep=keep_worker)
+    memory = gpu_memory()
+    if memory is not None and memory[0] >= headroom_mib:
+        return True
+    if free_gpu is not None:
+        free_gpu()
     memory = gpu_memory()
     if memory is not None and memory[0] < headroom_mib:
         if not evict_servers:

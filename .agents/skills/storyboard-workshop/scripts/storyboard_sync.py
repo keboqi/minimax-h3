@@ -1988,9 +1988,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
             )
 
     os.environ["H3_CPU_ONLY"] = "1"
+    os.environ.setdefault("H3_LOCAL_GPU", "auto")
     os.environ["ENABLE_CLOUDFLARE_TUNNEL"] = "false"
     os.environ["GRADIO_SHARE"] = "false"
     _load_dotenv_into_env()
+
+    from h3_gpu import local_gpu_summary
+
+    gpu_info = local_gpu_summary()
+    if gpu_info["workshop_assist"]:
+        label = f"{gpu_info['gpu_name']} ({gpu_info['vram_mib']} MiB)" if gpu_info["gpu_name"] else "forced"
+        print(
+            f"[local-workshop] Local GPU assist enabled: {label} — "
+            "VoiceDesign, Stable Audio, Dub/ASR tools, Kandinsky ImageSR Flash",
+            flush=True,
+        )
 
     import h3_workshop
     from h3_app.config import RuntimeConfig

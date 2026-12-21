@@ -1,0 +1,183 @@
+"""Resident local-GPU worker manager for Kandinsky ImageSR 2.0 Flash (2B) without ComfyUI.
+
+Reuses the isolated CUDA environment from :mod:`h3_app.audio_tools` (``h3/audio-tools-venv``)
+so no extra virtualenv is needed. Weights are stored under ``<comfy_dir>/models`` using the
+same filenames as ComfyUI Studio (``diffusion_models/kandinsky_imagesr_2.0_flash_bf16.safetensors``
+and ``vae/ae.safetensors``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+import os
+from pathlib import Path
+import time
+import uuid
+
+from h3_app import audio_tools
+from h3_app.errors import H3Error
+from h3_app.imaging import kandinsky_imagesr_worker as layout
+from h3_app.workers import env as worker_env
+from h3_app.workers.resident import RequestFailed, ResidentWorker as _ResidentWorker, WorkerSlot
+from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
+
+LABEL = "Kandinsky ImageSR 2.0 Flash"
+FAMILY = "kandinsky_imagesr_flash"
+# 2B BF16 DiT (~4.0 GB) + FLUX.1 VAE (~0.35 GB) + tiled activations headroom.
+LOAD_HEADROOM_MIB = 7 * 1024
+WORKER = Path(__file__).with_name("kandinsky_imagesr_worker.py")
+
+__all__ = ["FAMILY", "LABEL", "RequestFailed", "loaded_models", "release_for_job", "stop", "upscale_images"]
+
+
+def log_dir(runtime) -> Path:
+    path = Path(os.getenv("H3_KANDINSKY_FLASH_LOG_DIR") or runtime.output_dir / "kandinsky_flash")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def models_dir(runtime) -> Path:
+    return (runtime.comfy_dir / "models").resolve()
+
+
+class ResidentWorker(_ResidentWorker):
+    def __init__(self, python: Path, models: Path, log: Path):
+        super().__init__(
+            python,
+            WORKER,
+            models,
+            log,
+            label=LABEL,
+            env={"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+        )
+
+
+_SLOT = WorkerSlot()
+
+
+def stop() -> bool:
+    """Exit the resident worker and release all of its VRAM."""
+    return _SLOT.stop()
+
+
+def loaded_models() -> set[str]:
+    with _SLOT.lock:
+        worker = _SLOT.running()
+        return set(worker.loaded) if worker is not None else set()
+
+
+def release_for_job(family: str) -> None:
+    if family != FAMILY:
+        stop()
+
+
+def _ensure_weights(runtime, python: Path, log: Path, *, hf_token: str | None = None, report=None) -> None:
+    models = models_dir(runtime)
+    if layout.weights_ready(models):
+        return
+    if report is not None:
+        report("Downloading Kandinsky ImageSR 2.0 Flash 2B + FLUX.1 VAE weights…")
+    token = hf_token
+    if not token:
+        from h3_models import resolve_hf_token
+
+        token = resolve_hf_token()
+    env = {"HF_XET_HIGH_PERFORMANCE": "1", **({"HF_TOKEN": token} if token else {})}
+    for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        env[key] = "0"
+    worker_env.run_process(
+        [str(python), str(WORKER), "download", str(models)],
+        log,
+        timeout=runtime.generation_timeout,
+        env=env,
+        label=f"{LABEL} download",
+    )
+    from h3_app.gpu_runtime import persist_caches
+
+    persist_caches()
+
+
+def _worker_for(runtime, *, free_gpu, hf_token: str | None = None, report=None) -> ResidentWorker:
+    from h3_app.gpu_runtime import make_vram_room
+
+    logs = log_dir(runtime)
+    worker = _SLOT.running()
+    if worker is None:
+        setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
+        if report is not None:
+            report("Preparing local CUDA environment for Kandinsky ImageSR 2.0 Flash…")
+        python = audio_tools.prepare(runtime, setup_log)
+        _ensure_weights(runtime, python, setup_log, hf_token=hf_token, report=report)
+        _SLOT.stop()
+        make_vram_room(LOAD_HEADROOM_MIB, free_gpu, keep_worker=FAMILY)
+        _SLOT.worker = ResidentWorker(
+            python,
+            models_dir(runtime),
+            logs / f"worker_{time.strftime('%Y%m%d-%H%M%S')}.log",
+        )
+    return _SLOT.worker
+
+
+def upscale_images(
+    items: Sequence[tuple[str, str | Path]],
+    *,
+    scale: float = 2.0,
+    creativity: float = 4.0,
+    runtime,
+    free_gpu: Callable[[], object] | None = None,
+    hf_token: str | None = None,
+    output_dir: Path | None = None,
+    output_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> dict[str, Path]:
+    """Upscale one or more ``(slot_key, source_path)`` images with Kandinsky ImageSR 2.0 Flash."""
+    if not supports_local_gpu("kandinsky_imagesr_flash"):
+        raise H3Error(CPU_ONLY_MESSAGE)
+    if not items:
+        raise H3Error("Select at least one image to upscale.")
+
+    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
+    from h3_app.jobs import JOBS
+
+    register_local_gpu_worker(FAMILY, stop)
+    JOBS.add_gpu_claim_hook(release_for_job)
+
+    dest_root = Path(output_dir) if output_dir is not None else (Path(runtime.output_dir) / "kandinsky_flash_out")
+    dest_root.mkdir(parents=True, exist_ok=True)
+    token = output_token or uuid.uuid4().hex
+    payload_items = []
+    expected: dict[str, Path] = {}
+    for slot_key, src in items:
+        src_path = Path(src).resolve()
+        if not src_path.is_file():
+            raise H3Error(f"Source image not found: {src_path}")
+        out_path = dest_root / f"{token}_{slot_key}.png"
+        payload_items.append({
+            "key": slot_key,
+            "source": str(src_path),
+            "output": str(out_path.resolve()),
+            "scale": float(scale),
+            "creativity": float(creativity),
+        })
+        expected[slot_key] = out_path
+
+    with _SLOT.lock:
+        worker = _worker_for(runtime, free_gpu=free_gpu, hf_token=hf_token, report=report)
+        if report is not None:
+            report(f"Upscaling {len(payload_items)} image(s) with Kandinsky ImageSR 2.0 Flash ({scale:g}×)…")
+        reply = _SLOT.request(
+            worker,
+            {"op": "upscale", "scale": float(scale), "creativity": float(creativity), "items": payload_items},
+            runtime.generation_timeout,
+        )
+    persist_caches()
+    out: dict[str, Path] = {}
+    for item in (reply or {}).get("results") or []:
+        key = str(item.get("key") or "")
+        path = Path(item["output"])
+        if key and path.is_file():
+            out[key] = path
+    missing = [k for k in expected if k not in out]
+    if missing:
+        raise H3Error(f"Kandinsky ImageSR 2.0 Flash did not produce output for: {', '.join(missing)}")
+    return out

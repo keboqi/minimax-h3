@@ -54,7 +54,7 @@ from h3_app.project_transfer import (
     rename_local_project,
     resolve_project_thumbnail,
 )
-from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only, local_gpu_summary
 from h3_app.project_transfer import tailscale
 from h3_app.project_transfer.remote import (
     TransferCancelToken,
@@ -1210,6 +1210,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "engines": pages.engines(),
                 "jobs": pages.jobs_snapshot(owner),
                 "cpu_only": is_cpu_only(),
+                "local_gpu": local_gpu_summary(),
                 **session(owner),
             }
 

@@ -591,6 +591,67 @@ class MediaFinishingMixin:
             yield self.gallery_media_progress_result(
                 f"Preparing `{source.name}` for {family}"
             )
+            if kandinsky_img:
+                from h3_gpu import is_cpu_only, supports_local_gpu
+                from h3_models import KANDINSKY_IMAGESR_FLASH_DIT_KEYS
+
+                if is_cpu_only() and supports_local_gpu("kandinsky_imagesr_flash"):
+                    dit_key = KANDINSKY_IMAGESR_MODEL_CHOICES[kandinsky_model]
+                    if dit_key not in KANDINSKY_IMAGESR_FLASH_DIT_KEYS:
+                        raise H3Error(
+                            "Local Workshop GPU supports Kandinsky ImageSR 2.0 Flash (2B). "
+                            "Select a Flash 2B model choice or run 4B on Studio GPU."
+                        )
+                    from h3_app.imaging import kandinsky_imagesr as local_kandinsky
+
+                    if force_offload:
+                        yield self.gallery_media_progress_result(
+                            f"Unloading resident models before {family}"
+                        )
+                        from h3_app.gpu_runtime import release_local_gpu_workers
+
+                        release_local_gpu_workers()
+                    yield self.gallery_media_progress_result(
+                        f"Running {family} locally on GPU (Flash 2B) · creativity {creativity_level}"
+                    )
+                    output_token = uuid.uuid4().hex
+                    runtime = self.services.runtime()
+                    out_map = local_kandinsky.upscale_images(
+                        [("gallery", source)],
+                        scale=float(scale_by),
+                        creativity=float(creativity_level),
+                        runtime=runtime,
+                        free_gpu=None,
+                        output_dir=Path(runtime.output_dir) / "h3" / "input_upscale",
+                        output_token=output_token,
+                    )
+                    result = str(out_map["gallery"])
+                    snapshot_settings: dict[str, Any] = {
+                        "source": source.name,
+                        "source_resolution": f"{source_width}×{source_height}",
+                        "target_resolution": f"{target_width}×{target_height}",
+                        "model": "Kandinsky ImageSR 2.0 Flash (2B BF16 · Local GPU)",
+                        "method": option,
+                        "creativity": creativity_level,
+                    }
+                    self.services.write_snapshot(
+                        result,
+                        {
+                            "job_id": f"local-kandinsky-{output_token[:8]}",
+                            "family": family,
+                            "settings": snapshot_settings,
+                        },
+                    )
+                    progress(1, desc="Complete")
+                    yield self.gallery_media_processed_result(
+                        "Image",
+                        result,
+                        option,
+                        time.monotonic() - started,
+                        request,
+                    )
+                    return
+
             available = set(self.services.object_info())
             if kandinsky_img:
                 required = required_kandinsky_imagesr_nodes(kandinsky_model)
@@ -902,41 +963,77 @@ class MediaFinishingMixin:
         results = dict(unchanged_results)
         try:
             if kandinsky and kandinsky_staged:
-                progress(0, desc=f"Checking {model_choice}")
-                available = set(self.services.object_info())
-                missing = required_kandinsky_imagesr_nodes(model_choice) - available
-                if missing:
-                    raise H3Error(
-                        f"{model_choice} requires current ComfyUI nodes: "
-                        + ", ".join(sorted(missing))
+                from h3_gpu import is_cpu_only, supports_local_gpu
+
+                if is_cpu_only() and supports_local_gpu("kandinsky_imagesr_flash"):
+                    from h3_app.catalog import KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X
+
+                    if model_choice not in (KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X):
+                        raise H3Error(
+                            f"{model_choice} requires Studio GPU (ComfyUI). "
+                            "Select Kandinsky ImageSR Flash 2x or 4x on local Workshop GPU."
+                        )
+                    from h3_app.imaging import kandinsky_imagesr as local_kandinsky
+
+                    if force_offload:
+                        progress(0, desc="Unloading resident models")
+                        from h3_app.gpu_runtime import release_local_gpu_workers
+
+                        release_local_gpu_workers()
+                    progress(0.2, desc=f"Upscaling inputs locally with {model_choice}")
+                    runtime = self.services.runtime()
+                    resolved_sources = [
+                        (
+                            slot_key,
+                            Path(path) if Path(path).is_file() else (Path(runtime.input_dir) / path),
+                        )
+                        for slot_key, path in kandinsky_staged
+                    ]
+                    out_map = local_kandinsky.upscale_images(
+                        resolved_sources,
+                        scale=float(INPUT_IMAGE_KANDINSKY_SCALES[model_choice]),
+                        creativity=float(KANDINSKY_IMAGESR_DEFAULT_CREATIVITY),
+                        runtime=runtime,
+                        free_gpu=None,
+                        output_dir=Path(runtime.output_dir) / "h3" / "input_upscale",
                     )
-                self.services.ensure_model_keys(kandinsky_imagesr_model_keys(model_choice))
-                if force_offload:
-                    progress(0, desc="Unloading resident models")
-                    self.services.unload_comfy_models()
-                output_token = uuid.uuid4().hex
-                graph = build_kandinsky_imagesr_graph(
-                    option=model_choice,
-                    source_images=kandinsky_staged,
-                    creativity=KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
-                    output_token=output_token,
-                )
-                client_id = str(uuid.uuid4())
-                queued_at = time.time()
-                prompt_id = self.services.submit_prompt(graph, client_id)
-                for stage, completed, total, step, step_total in self.services.poll_comfy_progress(
-                    prompt_id, graph
-                ):
-                    if step is not None and step_total:
-                        progress((step, step_total), desc=f"Upscaling inputs: {stage}")
-                    elif total:
-                        progress((completed, total), desc=f"Upscaling inputs: {stage}")
-                history = self.services.wait_for_history(prompt_id)
-                results.update(
-                    self.services.resolve_seedvr2_input_upscale_outputs(
-                        history, queued_at, output_token, generated_keys
+                    results.update({k: str(v) for k, v in out_map.items()})
+                else:
+                    progress(0, desc=f"Checking {model_choice}")
+                    available = set(self.services.object_info())
+                    missing = required_kandinsky_imagesr_nodes(model_choice) - available
+                    if missing:
+                        raise H3Error(
+                            f"{model_choice} requires current ComfyUI nodes: "
+                            + ", ".join(sorted(missing))
+                        )
+                    self.services.ensure_model_keys(kandinsky_imagesr_model_keys(model_choice))
+                    if force_offload:
+                        progress(0, desc="Unloading resident models")
+                        self.services.unload_comfy_models()
+                    output_token = uuid.uuid4().hex
+                    graph = build_kandinsky_imagesr_graph(
+                        option=model_choice,
+                        source_images=kandinsky_staged,
+                        creativity=KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+                        output_token=output_token,
                     )
-                )
+                    client_id = str(uuid.uuid4())
+                    queued_at = time.time()
+                    prompt_id = self.services.submit_prompt(graph, client_id)
+                    for stage, completed, total, step, step_total in self.services.poll_comfy_progress(
+                        prompt_id, graph
+                    ):
+                        if step is not None and step_total:
+                            progress((step, step_total), desc=f"Upscaling inputs: {stage}")
+                        elif total:
+                            progress((completed, total), desc=f"Upscaling inputs: {stage}")
+                    history = self.services.wait_for_history(prompt_id)
+                    results.update(
+                        self.services.resolve_seedvr2_input_upscale_outputs(
+                            history, queued_at, output_token, generated_keys
+                        )
+                    )
             elif staged:
                 actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
                 progress(0, desc="Checking SeedVR2 input upscaler")

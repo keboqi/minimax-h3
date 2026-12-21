@@ -58,7 +58,7 @@ from h3_app.generation.requests import AceMusicFlashRequest
 from h3_app.project_transfer import clear_local_project_history_takes
 from h3_app.take_cleanup import register_project_busy_check
 from h3_app.prompt_writers.soundstage import SOUNDSTAGE_PROMPT_FAILED, DRAMA3_SCRIPT_ADVANCED
-from h3_gpu import is_cpu_only
+from h3_gpu import is_cpu_only, local_gpu_summary, supports_local_gpu
 
 from ..job_bindings import owned_generation
 from ..page_progress import ProgressRuns
@@ -442,6 +442,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         owner_of(request)
         music_models = _music_models()
         return {"gpu": has_gpu(),
+                "local_gpu": local_gpu_summary(),
                 "background_music": any(m["available"] for m in music_models),
                 "music_models": music_models,
                 "tts_engines": [{"id": ENGINE_DRAMA3, "label": "Drama 3"},
@@ -878,6 +879,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
 
     def require_music(model_id: str = audio_music.MUSIC_MODEL_MUSIC3) -> str:
         chosen = audio_music.normalize_music_model(model_id)
+        if chosen == audio_music.MUSIC_MODEL_STABLE_AUDIO:
+            if not supports_local_gpu("stable_audio"):
+                raise H3Error("Open Soundstage in Studio to generate background music.")
+            if runtime_config is None:
+                raise H3Error("Stable Audio 3 Medium is unavailable here.")
+            return chosen
         if not has_gpu():
             raise H3Error("Open Soundstage in Studio to generate background music.")
         if chosen == audio_music.MUSIC_MODEL_MUSIC3 and generate_music is None:

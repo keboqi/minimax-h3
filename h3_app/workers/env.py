@@ -22,7 +22,7 @@ from typing import Callable
 
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
 
 # Inherited interpreter settings would leak ComfyUI's packages into the venv.
 SCRUBBED_ENV = ("PYTHONPATH", "PYTHONHOME", "PIP_CONSTRAINT", "UV_CONSTRAINT", "VIRTUAL_ENV")
@@ -487,7 +487,7 @@ def prepare_venv(venv: Path, log: Path, *, name: str, label: str, fingerprint: s
                  install_commands: Callable[[Path, list[str]], list[list[str]]], timeout: float,
                  env: dict[str, str] | None = None, report: Callable[[str], None] | None = None) -> Path:
     """Prepare a GPU worker with live progress, cancellation and per-step timeouts."""
-    if is_cpu_only():
+    if not supports_local_gpu():
         raise H3Error(CPU_ONLY_MESSAGE)
 
     def run_steps(commands: list[list[str]]) -> None:

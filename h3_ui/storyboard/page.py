@@ -30,7 +30,7 @@ from h3_app.jobs import JOBS
 from h3_app.project_transfer import build_clear_takes_outcome
 from h3_app.provenance import read_snapshot
 from h3_app.take_cleanup import register_project_busy_check
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, local_gpu_summary, supports_local_gpu
 from h3_app.storyboard import clip, subtitles
 from h3_app.storyboard.model import MAX_TAKES_PER_RUN, OVERLAP_FRAMES
 
@@ -282,6 +282,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         owner = owner_of(request)
         return {
             "gpu": gpu and not is_cpu_only(),
+            "local_gpu": local_gpu_summary(),
+            "subtitles_gpu": (gpu and not is_cpu_only()) or supports_local_gpu("dub_tools"),
             "boards": [{"id": row["id"], "name": row["name"], "generated": bool(row["generated"])}
                        for row in handlers.service.list(owner)],
             "seconds": [sb.SCENE_SECONDS[0], sb.SCENE_SECONDS[-1]],
@@ -306,7 +308,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         owner_of(request)
         return {
             "gpu": gpu and not is_cpu_only(),
-            "features": {"auto_resume": True},
+            "local_gpu": local_gpu_summary(),
+            "features": {"auto_resume": True, "local_subtitles_gpu": supports_local_gpu("dub_tools")},
             "seconds": [sb.SCENE_SECONDS[0], sb.SCENE_SECONDS[-1]],
             "tail_frames": sb.TAIL_FRAMES,
             "max_takes": MAX_TAKES_PER_RUN,
@@ -1328,7 +1331,9 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     @app.post(f"{api}/boards/{{storyboard_id}}/subtitle-translations", include_in_schema=False)
     @guarded
     def translate_subtitles(storyboard_id: str, request: Request, body: dict = Body(...)):
-        translation = subtitles.Translation.from_request(body, gpu_available=gpu and not is_cpu_only())
+        translation = subtitles.Translation.from_request(
+            body, gpu_available=(gpu and not is_cpu_only()) or supports_local_gpu("dub_tools")
+        )
         force = body.get("force", False)
         if not isinstance(force, bool):
             raise H3Error("Choose whether to regenerate the subtitle translation.")
@@ -1395,9 +1400,9 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     @app.post(f"{api}/boards/{{storyboard_id}}/subtitles", include_in_schema=False)
     @guarded
     def generate_subtitles(storyboard_id: str, request: Request, body: dict = Body(default={})):
-        if is_cpu_only():
-            raise H3Error(CPU_ONLY_MESSAGE)
-        if not gpu:
+        if not ((gpu and not is_cpu_only()) or supports_local_gpu("dub_tools")):
+            if is_cpu_only():
+                raise H3Error(CPU_ONLY_MESSAGE)
             raise H3Error("Audio subtitles are generated on the GPU endpoint.")
         owner = owner_of(request)
         board = handlers.service.load(owner, storyboard_id)
@@ -1445,7 +1450,10 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         if not isinstance(burn_subtitles, bool):
             raise H3Error("Choose whether to burn subtitles into the export.")
         translation = (
-            subtitles.Translation.from_request(body.get("translation"), gpu_available=gpu and not is_cpu_only())
+            subtitles.Translation.from_request(
+                body.get("translation"),
+                gpu_available=(gpu and not is_cpu_only()) or supports_local_gpu("dub_tools"),
+            )
             if export else None
         )
         subtitle_options = (

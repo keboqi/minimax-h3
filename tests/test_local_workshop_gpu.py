@@ -1,0 +1,159 @@
+"""Tests for local Workshop GPU assist policy, VRAM eviction, and Kandinsky ImageSR Flash worker."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+import h3_gpu
+from h3_app import audio_tools, gpu_runtime
+from h3_app.dubbing import cohere_transcribe, diarization, tools as dub_tools
+from h3_app.errors import H3Error
+from h3_app.imaging import kandinsky_imagesr, kandinsky_imagesr_worker
+from h3_app.workers import env as worker_env
+from h3_app.workers.managed import SingleBundleWorker, SingleBundleWorkerSpec
+
+
+class LocalWorkshopGpuPolicyTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        h3_gpu.reset_local_gpu_cache()
+
+    def test_modal_cpu_workshop_stays_strictly_cpu_only(self) -> None:
+        env = {"H3_CPU_ONLY": "1"}
+        self.assertTrue(h3_gpu.is_cpu_only(env))
+        self.assertFalse(h3_gpu.has_local_gpu(env))
+        for cap in h3_gpu.LOCAL_GPU_CAPABILITIES:
+            self.assertFalse(h3_gpu.supports_local_gpu(cap, env))
+
+        env_zero = {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "0"}
+        self.assertFalse(h3_gpu.has_local_gpu(env_zero))
+        self.assertFalse(h3_gpu.supports_local_gpu("voice_design", env_zero))
+
+    def test_forced_local_gpu_enables_only_small_capabilities(self) -> None:
+        env = {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "1"}
+        self.assertTrue(h3_gpu.is_cpu_only(env))
+        self.assertTrue(h3_gpu.has_local_gpu(env))
+        for cap in h3_gpu.LOCAL_GPU_CAPABILITIES:
+            self.assertTrue(h3_gpu.supports_local_gpu(cap, env))
+        self.assertFalse(h3_gpu.supports_local_gpu("minimax_h3", env))
+        self.assertFalse(h3_gpu.supports_local_gpu("haru_122b", env))
+
+    def test_auto_mode_follows_detect_local_gpu(self) -> None:
+        env = {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "auto"}
+        with patch.object(h3_gpu, "detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)):
+            self.assertTrue(h3_gpu.has_local_gpu(env))
+            self.assertTrue(h3_gpu.supports_local_gpu("kandinsky_imagesr_flash", env))
+            summary = h3_gpu.local_gpu_summary(env)
+            self.assertTrue(summary["enabled"])
+            self.assertTrue(summary["workshop_assist"])
+            self.assertEqual(summary["gpu_name"], "NVIDIA GeForce RTX 3080 Ti")
+            self.assertEqual(summary["vram_mib"], 12288)
+        with patch.object(h3_gpu, "detect_local_gpu", return_value=None):
+            self.assertFalse(h3_gpu.has_local_gpu(env))
+            self.assertFalse(h3_gpu.supports_local_gpu("voice_design", env))
+
+    def test_full_studio_always_supports_all_capabilities(self) -> None:
+        env: dict[str, str] = {}
+        self.assertFalse(h3_gpu.is_cpu_only(env))
+        self.assertTrue(h3_gpu.has_local_gpu(env))
+        self.assertTrue(h3_gpu.supports_local_gpu("minimax_h3", env))
+        self.assertTrue(h3_gpu.supports_local_gpu("kandinsky_imagesr_flash", env))
+
+
+class LocalGpuVramEvictionTests(unittest.TestCase):
+    def test_release_local_gpu_workers_keeps_active_worker(self) -> None:
+        stopped: list[str] = []
+        gpu_runtime.register_local_gpu_worker("test_worker_a", lambda: stopped.append("a"))
+        gpu_runtime.register_local_gpu_worker("test_worker_b", lambda: stopped.append("b"))
+        try:
+            gpu_runtime.release_local_gpu_workers(keep="test_worker_a")
+            self.assertEqual(stopped, ["b"])
+        finally:
+            with gpu_runtime._RELEASERS_LOCK:
+                gpu_runtime._LOCAL_WORKERS.pop("test_worker_a", None)
+                gpu_runtime._LOCAL_WORKERS.pop("test_worker_b", None)
+
+    def test_make_vram_room_evicts_peer_workers_before_comfy_free(self) -> None:
+        events: list[str] = []
+        gpu_runtime.register_local_gpu_worker("test_peer", lambda: events.append("evict_peer"))
+        try:
+            # First probe short (2000 MiB < 7000 MiB), after peer eviction plenty (10000 MiB).
+            with patch.object(gpu_runtime, "gpu_memory", side_effect=[(2000.0, 12288.0, ""), (10000.0, 12288.0, "")]):
+                ok = gpu_runtime.make_vram_room(7000.0, lambda: events.append("free_comfy"), keep_worker="test_self")
+            self.assertTrue(ok)
+            self.assertEqual(events, ["evict_peer"])
+        finally:
+            with gpu_runtime._RELEASERS_LOCK:
+                gpu_runtime._LOCAL_WORKERS.pop("test_peer", None)
+
+
+class WorkerGateTests(unittest.TestCase):
+    def test_cpu_only_without_local_gpu_blocks_all_workers(self) -> None:
+        with patch.dict(os.environ, {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "0"}, clear=False):
+            with self.assertRaises(H3Error):
+                audio_tools.run("voice_design", {}, Mock(), free_gpu=lambda: None)
+            with self.assertRaises(H3Error):
+                dub_tools.run("transcribe", {}, Mock(), free_gpu=lambda: None)
+            with self.assertRaises(H3Error):
+                diarization.run("diarize", {}, Mock(), free_gpu=lambda: None)
+            with self.assertRaises(H3Error):
+                kandinsky_imagesr.upscale_images([("a", "x.png")], runtime=Mock())
+            with self.assertRaises(H3Error):
+                worker_env.prepare_venv(
+                    Path("x"), Path("x.log"), name="n", label="l",
+                    fingerprint="f", ready_marker="m", install_commands=lambda *_: [], timeout=10,
+                )
+
+    def test_heavy_single_bundle_worker_stays_blocked_even_with_local_gpu(self) -> None:
+        spec = SingleBundleWorkerSpec(
+            family="heavy_model",
+            name="Heavy",
+            label="Heavy",
+            worker_script=Path("dummy.py"),
+            venv_env_var="DUMMY_VENV",
+            default_venv_dirname="dummy-venv",
+            log_env_var="DUMMY_LOG",
+            default_log_dirname="dummy",
+            load_headroom_mib=40000,
+            ready_marker="ready.txt",
+            fingerprint=lambda: "fp",
+            install_commands=lambda *_: [],
+            weights_ready=lambda _: True,
+            local_gpu_capability=None,
+        )
+        mgr = SingleBundleWorker(spec)
+        with patch.dict(os.environ, {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "1"}, clear=False):
+            with self.assertRaises(H3Error):
+                mgr.run_request({}, runtime=Mock(), free_gpu=None, release_hook=lambda _: None)
+
+    def test_cohere_transcribe_has_local_gpu_capability(self) -> None:
+        self.assertEqual(cohere_transcribe._MANAGER.spec.local_gpu_capability, "cohere_transcribe")
+
+
+class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
+    def test_compute_sigma_matches_comfyui_scheduler(self) -> None:
+        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(1.0, 0.0), 0.005, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(1.0, 4.0), 0.05, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(2.0, 4.0), 0.15, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(4.0, 4.0), 0.244, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(4.0, 8.0), 0.38, places=6)
+
+    def test_weights_ready_requires_both_dit_and_vae(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertFalse(kandinsky_imagesr_worker.weights_ready(root))
+            dit = kandinsky_imagesr_worker.dit_path(root)
+            vae = kandinsky_imagesr_worker.vae_path(root)
+            dit.parent.mkdir(parents=True, exist_ok=True)
+            vae.parent.mkdir(parents=True, exist_ok=True)
+            dit.write_bytes(b"0" * 1_100_000)
+            self.assertFalse(kandinsky_imagesr_worker.weights_ready(root))
+            vae.write_bytes(b"0" * 1_100_000)
+            self.assertTrue(kandinsky_imagesr_worker.weights_ready(root))
+
+
+if __name__ == "__main__":
+    unittest.main()

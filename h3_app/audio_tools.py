@@ -15,7 +15,7 @@ import time
 from h3_app import audio_tools_worker as layout
 from h3_app.errors import H3Error
 from h3_app.workers import env as worker_env
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
 from h3_app.workers.resident import RequestFailed, ResidentWorker as _ResidentWorker, WorkerSlot
 from h3_requirements import (
     AUDIO_TOOLS_READY_MARKER as READY_MARKER,
@@ -106,7 +106,7 @@ def _make_room(model: str, free_gpu, *, evict: bool = True) -> bool:
     """
     from h3_app.gpu_runtime import make_vram_room
 
-    return make_vram_room(LOAD_HEADROOM_MIB[model], free_gpu, evict_servers=evict)
+    return make_vram_room(LOAD_HEADROOM_MIB[model], free_gpu, evict_servers=evict, keep_worker="audio_tools")
 
 
 def _worker_for(model: str, runtime, *, free_gpu, hf_token: str | None, evict: bool = True):
@@ -134,11 +134,12 @@ def _worker_for(model: str, runtime, *, free_gpu, hf_token: str | None, evict: b
 
 def run(model: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = None) -> dict:
     """Send one request to the resident worker, starting it and fetching weights as needed."""
-    if is_cpu_only():
+    if not supports_local_gpu(model):
         raise H3Error(CPU_ONLY_MESSAGE)
     from h3_app.jobs import JOBS
-    from h3_app.gpu_runtime import persist_caches
+    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
 
+    register_local_gpu_worker("audio_tools", stop)
     JOBS.add_gpu_claim_hook(release_for_job)
     with _SLOT.lock:
         worker = _worker_for(model, runtime, free_gpu=free_gpu, hf_token=hf_token)
@@ -153,10 +154,12 @@ def preload(model: str, runtime, *, free_gpu, hf_token: str | None = None) -> bo
     True once it is loaded (or already was); False when the GPU has no room for it,
     leaving the first request to make room as usual.
     """
-    if is_cpu_only():
+    if not supports_local_gpu(model):
         raise H3Error(CPU_ONLY_MESSAGE)
+    from h3_app.gpu_runtime import register_local_gpu_worker
     from h3_app.jobs import JOBS
 
+    register_local_gpu_worker("audio_tools", stop)
     JOBS.add_gpu_claim_hook(release_for_job)
     with _SLOT.lock:
         if model in loaded_models():

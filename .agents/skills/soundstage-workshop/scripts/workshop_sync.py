@@ -873,8 +873,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
             raise SystemExit(f"Port {args.host}:{args.port} is already in use. Stop the existing server or pass --port <other>.")
 
     os.environ["H3_CPU_ONLY"] = "1"
+    os.environ.setdefault("H3_LOCAL_GPU", "auto")
     os.environ["ENABLE_CLOUDFLARE_TUNNEL"] = "false"
     os.environ["GRADIO_SHARE"] = "false"
+
+    from h3_gpu import local_gpu_summary
+
+    gpu_info = local_gpu_summary()
+    if gpu_info["workshop_assist"]:
+        label = f"{gpu_info['gpu_name']} ({gpu_info['vram_mib']} MiB)" if gpu_info["gpu_name"] else "forced"
+        print(
+            f"[local-workshop] Local GPU assist enabled: {label} — "
+            "VoiceDesign, Stable Audio, Dub/ASR tools, Kandinsky ImageSR Flash",
+            flush=True,
+        )
 
     from h3_app.gpt_image import read_dotenv
 

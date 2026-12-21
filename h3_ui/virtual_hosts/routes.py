@@ -15,7 +15,7 @@ from h3_app.catalog import IMAGE_EXTENSIONS
 from h3_app.errors import H3Error
 from h3_app.virtual_hosts import creator
 from h3_app.virtual_hosts import store as hosts
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, supports_local_gpu
 
 from ..page_fields import library_items, library_source
 from ..page_routes import (
@@ -182,10 +182,10 @@ def install_avatar_routes(
             {k: v for k, v in pv.items() if k != "audio_path"}
             for pv in _soundstage_project_voices(rt)
         ]
-        can_gen = not is_cpu_only()
+        can_gen = supports_local_gpu("voice_design")
         engines = [
-            {"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"},
             {"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign"},
+            *([] if is_cpu_only() else [{"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"}]),
         ]
         return {
             "voices": voices,
@@ -267,7 +267,7 @@ def install_avatar_routes(
     def generate_avatar_voice_route(avatar_id: str, request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        if is_cpu_only():
+        if not supports_local_gpu("voice_design"):
             raise H3Error(f"Voice generation requires GPU. {CPU_ONLY_MESSAGE}")
         owner = owner_of(request)
         session = session_of(request)
@@ -286,7 +286,7 @@ def install_avatar_routes(
         description = str(body.get("description") or "").strip() or suggested_desc
         preview_text = str(body.get("preview_text") or "").strip() or suggested_preview
         engine = str(body.get("engine") or shared_vd.ENGINE_QWEN).strip() or shared_vd.ENGINE_QWEN
-        if engine not in (shared_vd.ENGINE_BREEZE, shared_vd.ENGINE_QWEN):
+        if is_cpu_only() or engine not in (shared_vd.ENGINE_BREEZE, shared_vd.ENGINE_QWEN):
             engine = shared_vd.ENGINE_QWEN
         language = str(body.get("language") or "Auto").strip() or "Auto"
         save_name = str(body.get("save_name") or host.get("name") or host["id"]).strip()[:60]
@@ -1097,10 +1097,10 @@ def install_avatar_routes(
     def upscale_avatar_layers_route(avatar_id: str, request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        if is_cpu_only():
+        if not supports_local_gpu("kandinsky_imagesr_flash"):
             raise H3Error(f"Avatar upscaling requires Studio GPU. {CPU_ONLY_MESSAGE}")
         gen_services = _gpu_image_services()
-        if gen_services is None:
+        if gen_services is None and not (is_cpu_only() and supports_local_gpu("kandinsky_imagesr_flash")):
             raise H3Error("Local GPU image upscaling services are unavailable in this runtime.")
         owner = owner_of(request)
         session = session_of(request)

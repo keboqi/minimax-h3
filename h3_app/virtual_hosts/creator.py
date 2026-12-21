@@ -1442,10 +1442,24 @@ def upscale_avatar_sources_and_rebundle(
     entry = avatar_store.get_custom_avatar(avatar_id)
     if entry is None:
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
-    if services is None:
-        raise H3Error("Local GPU image upscaling services are unavailable in this runtime.")
+
+    from h3_gpu import is_cpu_only, supports_local_gpu
 
     model_choice = normalize_avatar_upscale_model(upscale_model)
+    use_local_flash = (services is None or is_cpu_only()) and supports_local_gpu("kandinsky_imagesr_flash")
+    if use_local_flash:
+        if model_choice == KANDINSKY_IMAGESR_2X:
+            model_choice = KANDINSKY_IMAGESR_FLASH_2X
+        elif model_choice == KANDINSKY_IMAGESR_4X:
+            model_choice = KANDINSKY_IMAGESR_FLASH_4X
+        elif model_choice not in (KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X):
+            raise H3Error(
+                f"{model_choice} requires Studio GPU (ComfyUI). "
+                "Select Kandinsky ImageSR Flash 2x or 4x on local Workshop GPU."
+            )
+    elif services is None:
+        raise H3Error("Local GPU image upscaling services are unavailable in this runtime.")
+
     is_kandinsky = model_choice in INPUT_IMAGE_KANDINSKY_SCALES
     scale = int(INPUT_IMAGE_KANDINSKY_SCALES[model_choice]) if is_kandinsky else 2
     creativity_val = max(0, min(8, int(creativity if creativity is not None else KANDINSKY_IMAGESR_DEFAULT_CREATIVITY)))
@@ -1484,71 +1498,89 @@ def upscale_avatar_sources_and_rebundle(
                     f"{KANDINSKY_IMAGESR_MAX_OUTPUT_SIDE}-pixel limit."
                 )
 
-        if project is not None:
+        if project is not None and not use_local_flash:
             haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
-        report(f"Checking {model_choice} nodes…")
-        available_nodes = set(services.execution.object_info())
-        required_nodes = (
-            required_kandinsky_imagesr_nodes(model_choice)
-            if is_kandinsky
-            else required_seedvr2_image_upscale_nodes()
-        )
-        missing = required_nodes - available_nodes
-        if missing:
-            raise H3Error(
-                f"{model_choice} requires current ComfyUI nodes: " + ", ".join(sorted(missing))
-            )
+        if use_local_flash:
+            from h3_app.imaging import kandinsky_imagesr as local_kandinsky
 
-        report(f"Preparing {model_choice} weights…")
-        if is_kandinsky:
-            services.models.ensure_model_keys(kandinsky_imagesr_model_keys(model_choice))
-            models_cfg = None
+            if force_offload:
+                report("Unloading resident GPU models…")
+                from h3_app.gpu_runtime import release_local_gpu_workers
+
+                release_local_gpu_workers()
+            resolved_paths = local_kandinsky.upscale_images(
+                [(key, sdir / f"{key}.png") for key in rgb_keys],
+                scale=float(scale),
+                creativity=float(creativity_val),
+                runtime=runtime,
+                free_gpu=None,
+                report=report,
+            )
+            resolved = {key: str(path) for key, path in resolved_paths.items()}
         else:
-            models_cfg = services.models.load_model_config()
-            services.models.ensure_seedvr2_upscale_models(models_cfg, model_choice)
-
-        if force_offload:
-            report("Unloading resident GPU models…")
-            services.models.unload_comfy_models()
-
-        staged_rgb: list[tuple[str, str]] = [
-            (key, services.media.stage_file(str(sdir / f"{key}.png"), "avatar_upscale"))
-            for key in rgb_keys
-        ]
-        output_token = uuid.uuid4().hex
-        if is_kandinsky:
-            graph = build_kandinsky_imagesr_graph(
-                option=model_choice,
-                source_images=staged_rgb,
-                creativity=creativity_val,
-                output_token=output_token,
+            report(f"Checking {model_choice} nodes…")
+            available_nodes = set(services.execution.object_info())
+            required_nodes = (
+                required_kandinsky_imagesr_nodes(model_choice)
+                if is_kandinsky
+                else required_seedvr2_image_upscale_nodes()
             )
-        else:
-            actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
-            graph = build_seedvr2_image_upscale_graph(
-                source_images=[(key, staged_path, float(scale)) for key, staged_path in staged_rgb],
-                seed=actual_seed,
-                models=models_cfg,
-                model_choice=model_choice,
-                output_token=output_token,
-            )
+            missing = required_nodes - available_nodes
+            if missing:
+                raise H3Error(
+                    f"{model_choice} requires current ComfyUI nodes: " + ", ".join(sorted(missing))
+                )
 
-        report(f"Upscaling {len(rgb_keys)} source images with {model_choice}…")
-        client_id = str(uuid.uuid4())
-        queued_at = time.time()
-        prompt_id = services.execution.submit_prompt(graph, client_id)
-        for stage, _completed, _total, _step, _step_total in services.execution.poll_comfy_progress(prompt_id, graph):
-            if stage:
-                report(f"Upscaling ({model_choice}): {stage}")
-        history = services.execution.wait_for_history(prompt_id)
-        resolved = resolve_seedvr2_input_upscale_outputs(
-            history,
-            queued_at,
-            output_token,
-            rgb_keys,
-            context=OutputContext(runtime),
-        )
+            report(f"Preparing {model_choice} weights…")
+            if is_kandinsky:
+                services.models.ensure_model_keys(kandinsky_imagesr_model_keys(model_choice))
+                models_cfg = None
+            else:
+                models_cfg = services.models.load_model_config()
+                services.models.ensure_seedvr2_upscale_models(models_cfg, model_choice)
+
+            if force_offload:
+                report("Unloading resident GPU models…")
+                services.models.unload_comfy_models()
+
+            staged_rgb: list[tuple[str, str]] = [
+                (key, services.media.stage_file(str(sdir / f"{key}.png"), "avatar_upscale"))
+                for key in rgb_keys
+            ]
+            output_token = uuid.uuid4().hex
+            if is_kandinsky:
+                graph = build_kandinsky_imagesr_graph(
+                    option=model_choice,
+                    source_images=staged_rgb,
+                    creativity=creativity_val,
+                    output_token=output_token,
+                )
+            else:
+                actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
+                graph = build_seedvr2_image_upscale_graph(
+                    source_images=[(key, staged_path, float(scale)) for key, staged_path in staged_rgb],
+                    seed=actual_seed,
+                    models=models_cfg,
+                    model_choice=model_choice,
+                    output_token=output_token,
+                )
+
+            report(f"Upscaling {len(rgb_keys)} source images with {model_choice}…")
+            client_id = str(uuid.uuid4())
+            queued_at = time.time()
+            prompt_id = services.execution.submit_prompt(graph, client_id)
+            for stage, _completed, _total, _step, _step_total in services.execution.poll_comfy_progress(prompt_id, graph):
+                if stage:
+                    report(f"Upscaling ({model_choice}): {stage}")
+            history = services.execution.wait_for_history(prompt_id)
+            resolved = resolve_seedvr2_input_upscale_outputs(
+                history,
+                queued_at,
+                output_token,
+                rgb_keys,
+                context=OutputContext(runtime),
+            )
 
         report("Aligning upscaled layers & categorical partmap…")
         with TemporaryDirectory(dir=sdir, prefix=".upscale-") as temp:

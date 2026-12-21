@@ -68,7 +68,7 @@ from h3_app.comfy import ComfyClient
 from h3_app.jobs import gpu_maintenance, JOBS, CURRENT_JOB
 from h3_app.provenance import RUN_CONTEXT, write_snapshot, render_snapshot
 from h3_app.errors import H3Error
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, has_local_gpu, is_cpu_only, local_gpu_summary
 from h3_app.catalog import (
     AUDIO_EXTENSIONS,
     AUTO_RESOLUTION_MEGAPIXEL_PRESETS,
@@ -693,6 +693,11 @@ llm_runtime.services = llm_runtime.RuntimeServices(
 def unload_all_models() -> tuple[str, str]:
     """Unload every resident ComfyUI model and refresh the backend summary."""
     if is_cpu_only():
+        if has_local_gpu():
+            from h3_app.gpu_runtime import release_local_gpu_workers
+
+            release_local_gpu_workers()
+            return ("Local Workshop GPU workers unloaded and VRAM released.", backend_status())
         return (CPU_ONLY_MESSAGE, backend_status())
     local_was_loaded = unload_prompt_rewriter()
     basalt_stopped = False
@@ -731,6 +736,13 @@ def _catalog_inventory(mode, limit):
 
 def backend_status() -> str:
     if is_cpu_only():
+        if has_local_gpu():
+            info = local_gpu_summary()
+            gpu_label = f"{info['gpu_name']} ({info['vram_mib']} MiB)" if info["gpu_name"] else "Local CUDA GPU"
+            return (
+                f"Workshop + Local GPU · {gpu_label} — VoiceDesign, Stable Audio, Dub/ASR tools and "
+                "Kandinsky ImageSR Flash are enabled locally (ComfyUI and heavy Studio models remain disabled)."
+            )
         return (
             "CPU Workshop · No GPU backend attached (ComfyUI, SGLang-Omni and GPU workers are disabled). "
             "All UI pages, Media library, Models manager (on Modal), prompt writers, project editing and GPT Image API remain available."
