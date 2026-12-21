@@ -360,3 +360,48 @@ def test_podcast_render_scene_on_cpu_only_with_gemini_live(
     assert len(sockets) >= 2
     assert sockets[0].sent[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"
     assert sockets[1].sent[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
+
+
+def test_gemini_live_timed_beat_never_interrupts_active_speech(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Timed beats with respond=True must defer while target speaks and stay silent while partner speaks."""
+    monkeypatch.setenv("GEMINI_FREE_API_KEY", "test-free-key")
+    sockets: list[FakeGeminiWS] = []
+
+    def _connect(url: str, **kwargs: Any) -> FakeGeminiWS:
+        ws = FakeGeminiWS(url, incoming=[{"setupComplete": {}}], **kwargs)
+        sockets.append(ws)
+        return ws
+
+    cfg = haru_serving.HaruServerConfig.from_project({"serving": {"backend": "gemini_live"}})
+    with patch("h3_app.podcast.gemini_live_serving.websocket.create_connection", side_effect=_connect):
+        pair, _tick0 = haru_serving.open_duplex_pair(
+            cfg,
+            card_a={"speaker_name": "Alex", "gender": "male", "language": "en"},
+            card_b={"speaker_name": "Maya", "gender": "female", "language": "en"},
+            speak_first_a=True,
+            step_pace_s=0.0,
+        )
+        try:
+            # Simulate Host A actively speaking.
+            pair._stream_a._in_reply = True
+            before_a = len(sockets[0].sent)
+            before_b = len(sockets[1].sent)
+
+            # 1) Beat for Host A while Host A is speaking -> must be DEFERRED (not sent yet).
+            pair.inject_text("host_a", "Deferred cue for Alex", respond=True)
+            assert len(sockets[0].sent) == before_a
+
+            # 2) Beat for Host B while Host A is speaking -> sent silently (turnComplete=False) so Host A isn't cut off.
+            pair.inject_text("host_b", "Silent cue for Maya", respond=True)
+            assert len(sockets[1].sent) == before_b + 1
+            assert sockets[1].sent[-1]["clientContent"]["turnComplete"] is False
+
+            # 3) Once Host A finishes speaking (mutual pause), step() flushes Host A's deferred cue.
+            pair._stream_a._in_reply = False
+            pair.step(np.zeros(FRAME_SAMPLES, dtype=np.float32), np.zeros(FRAME_SAMPLES, dtype=np.float32))
+            assert len(sockets[0].sent) > before_a
+            flushed = [m for m in sockets[0].sent[before_a:] if "clientContent" in m]
+            assert len(flushed) == 1
+            assert flushed[0]["clientContent"]["turnComplete"] is True
+        finally:
+            pair.close()

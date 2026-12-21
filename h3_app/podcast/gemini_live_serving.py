@@ -850,6 +850,11 @@ class GeminiLiveDuplexPair:
         self._trail_b = 0
         self._idle_ticks_a = 0
         self._idle_ticks_b = 0
+        self._cue_lock = threading.Lock()
+        self._pending_cues: dict[str, deque[tuple[str, bool]]] = {
+            "host_a": deque(),
+            "host_b": deque(),
+        }
 
     @classmethod
     def open(
@@ -968,12 +973,50 @@ class GeminiLiveDuplexPair:
     def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
         if self._closed:
             raise H3Error("Gemini Live duplex pair is closed.")
-        target = self._stream_b if role == "host_b" else self._stream_a
-        if not target.send_text(text, respond=respond):
+        if self._protocol == "interactions":
             raise H3Error(
                 "Mid-session text/beat injection is not supported on gemini-live-duplex-1. "
                 "Use gemini-live-1 for timed live beats."
             )
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        key = "host_b" if role == "host_b" else "host_a"
+        a_busy = self._stream_a.is_in_reply()
+        b_busy = self._stream_b.is_in_reply()
+        # Never send `turnComplete=True` while either host is mid-utterance — on Gemini Live
+        # that immediately interrupts and truncates the active speech.
+        if not a_busy and not b_busy:
+            target = self._stream_b if key == "host_b" else self._stream_a
+            target.send_text(clean, respond=bool(respond))
+            return
+        # If the partner is speaking and the target host is listening, inject silently (`turnComplete=False`)
+        # so the target weaves the beat naturally into its upcoming reply without cutting anyone off.
+        target_busy = b_busy if key == "host_b" else a_busy
+        if not target_busy:
+            target = self._stream_b if key == "host_b" else self._stream_a
+            target.send_text(clean, respond=False)
+            return
+        # Target host is currently speaking: queue until its turn finishes so we never chop mid-sentence.
+        with self._cue_lock:
+            self._pending_cues[key].append((clean, bool(respond)))
+
+    def _flush_pending_cues(self, a_busy: bool, b_busy: bool) -> None:
+        if self._protocol == "interactions":
+            return
+        for key, target_busy, partner_busy, stream in (
+            ("host_a", a_busy, b_busy, self._stream_a),
+            ("host_b", b_busy, a_busy, self._stream_b),
+        ):
+            if target_busy:
+                continue
+            with self._cue_lock:
+                if not self._pending_cues[key]:
+                    continue
+                cue_text, want_respond = self._pending_cues[key].popleft()
+            # Only trigger an immediate turn (`turnComplete=True`) on a clean mutual pause;
+            # if the partner is speaking, attach silently (`turnComplete=False`) for the next turn.
+            stream.send_text(cue_text, respond=(want_respond and not partner_busy))
 
     def is_in_reply(self, role: str) -> bool:
         target = self._stream_b if role == "host_b" else self._stream_a
@@ -1000,6 +1043,7 @@ class GeminiLiveDuplexPair:
         #     then pause pure-silence uploads (with periodic keepalive) to stay comfortably within 65k TPM.
         a_busy = self._stream_a.is_in_reply()
         b_busy = self._stream_b.is_in_reply()
+        self._flush_pending_cues(a_busy, b_busy)
         zero = np.zeros(FRAME_SAMPLES, dtype=np.float32)
 
         if self._protocol == "interactions":
