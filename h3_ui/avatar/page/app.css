@@ -543,11 +543,46 @@ dialog.library {
 
 .vh-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.32fr) minmax(380px, 0.94fr);
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr) 10px var(--vh-stage-width, clamp(360px, 28vw, 440px));
+  column-gap: 4px;
+  row-gap: 14px;
   align-items: start;
 }
 .vh-workspace[hidden] { display: none; }
+.vh-workspace-splitter {
+  align-self: stretch;
+  min-height: 220px;
+  cursor: col-resize;
+  position: relative;
+  border-radius: 6px;
+  touch-action: none;
+  user-select: none;
+}
+.vh-workspace-splitter::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 3px;
+  height: 54px;
+  border-radius: 999px;
+  background: var(--border, rgba(255, 255, 255, .16));
+  transition: background 120ms ease, height 120ms ease, width 120ms ease;
+}
+.vh-workspace-splitter:hover::before,
+.vh-workspace-splitter:focus-visible::before,
+.vh-workspace-splitter.is-dragging::before {
+  background: var(--accent, #f0b429);
+  width: 4px;
+  height: 88px;
+}
+.vh-workspace[data-vh-view="live"] .vh-workspace-splitter { display: none; }
+body.vh-resizing,
+body.vh-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
 .vh-col-left {
   padding: 16px;
   display: flex;
@@ -611,10 +646,10 @@ dialog.library {
 
 .vh-gallery {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(146px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
   grid-auto-rows: max-content;
-  gap: 11px;
-  max-height: 70vh;
+  gap: 10px;
+  max-height: 76vh;
   overflow-y: auto;
   padding: 2px;
 }
@@ -2038,6 +2073,7 @@ dialog.library {
   .vh-layers-workbench {
     grid-template-columns: 1fr;
   }
+  .vh-workspace-splitter { display: none; }
   .vh-workspace[data-vh-view="live"] .vh-transcript-col {
     grid-column: auto;
     order: 0;

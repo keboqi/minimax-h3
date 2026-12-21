@@ -1072,6 +1072,81 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       renderGallery();
     });
 
+    // Resizable Host Cast / Preview Stage split (persisted in localStorage)
+    (() => {
+      const ws = $("virtual-hosts-workspace");
+      const splitter = $("vh-workspace-splitter");
+      if (!ws || !splitter) return;
+      const STORAGE_KEY = "h3_vh_stage_width_px";
+      const MIN_STAGE = 320;
+      const MIN_LEFT = 360;
+      const clampStage = (px) => {
+        const wsW = ws.getBoundingClientRect?.().width || window.innerWidth || 1280;
+        const maxStage = Math.max(MIN_STAGE + 40, Math.round(wsW - MIN_LEFT - 18));
+        return Math.max(MIN_STAGE, Math.min(maxStage, Math.round(px)));
+      };
+      const applyStageWidth = (px, { persist = false } = {}) => {
+        if (px === null) {
+          ws.style.removeProperty("--vh-stage-width");
+          if (persist) {
+            try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+          }
+          return;
+        }
+        const clamped = clampStage(px);
+        ws.style.setProperty("--vh-stage-width", `${clamped}px`);
+        if (persist) {
+          try { localStorage.setItem(STORAGE_KEY, String(clamped)); } catch { /* ignore */ }
+        }
+      };
+      try {
+        const saved = Number(localStorage.getItem(STORAGE_KEY));
+        if (Number.isFinite(saved) && saved >= MIN_STAGE) {
+          ws.style.setProperty("--vh-stage-width", `${Math.round(saved)}px`);
+        }
+      } catch { /* ignore */ }
+
+      let dragging = false;
+      let lastPx = null;
+      const onMove = (e) => {
+        if (!dragging) return;
+        const rect = ws.getBoundingClientRect();
+        lastPx = clampStage(rect.right - e.clientX);
+        applyStageWidth(lastPx);
+      };
+      const stopDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        splitter.classList.remove("is-dragging");
+        document.body?.classList.remove("vh-resizing");
+        if (lastPx !== null) applyStageWidth(lastPx, { persist: true });
+      };
+      splitter.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 && e.pointerType === "mouse") return;
+        e.preventDefault();
+        dragging = true;
+        lastPx = null;
+        splitter.classList.add("is-dragging");
+        document.body?.classList.add("vh-resizing");
+        try { splitter.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+      });
+      splitter.addEventListener("pointermove", onMove);
+      splitter.addEventListener("pointerup", stopDrag);
+      splitter.addEventListener("pointercancel", stopDrag);
+      splitter.addEventListener("dblclick", () => applyStageWidth(null, { persist: true }));
+      splitter.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home") return;
+        e.preventDefault();
+        if (e.key === "Home") {
+          applyStageWidth(null, { persist: true });
+          return;
+        }
+        const cur = ws.querySelector?.(".vh-col-right")?.getBoundingClientRect?.().width || 440;
+        const delta = e.key === "ArrowLeft" ? 24 : -24;
+        applyStageWidth(cur + delta, { persist: true });
+      });
+    })();
+
     $("vh-backdrop-seg")?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-backdrop]");
       if (!btn) return;
