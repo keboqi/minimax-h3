@@ -1062,9 +1062,107 @@ dialog.library {
 
 .vh-creator-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
   gap: 16px;
   align-items: start;
+}
+.vh-creator-top-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.vh-name-field {
+  flex: 1 1 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.vh-source-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+}
+.vh-attach-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color .14s ease, color .14s ease, background-color .14s ease;
+}
+.vh-attach-pill:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.vh-mode-cards,
+.vh-pipeline-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.vh-mode-card {
+  gap: 4px;
+  padding: 10px 12px;
+}
+.vh-inline-config {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--raised);
+}
+.vh-adv-details {
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+}
+.vh-adv-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+.vh-adv-details[open] > summary {
+  color: var(--text);
+}
+.vh-creator-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.vh-cta-main {
+  flex: 1 1 180px;
+  min-height: 38px;
+  font-size: 13.5px;
+}
+.vh-creator-right-foot {
+  padding: 12px 14px;
+  background: var(--raised);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vh-framing-hint {
+  font-size: 11.5px;
+  text-align: center;
 }
 .vh-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .vh-style-cards {
@@ -1191,7 +1289,7 @@ dialog.library {
   background: var(--bg);
 }
 .vh-preview-stage {
-  height: 390px;
+  height: 410px;
   border-radius: 10px;
   border: 1px solid var(--cinema-border);
   background: radial-gradient(circle at 50% 35%, #1c322b 0%, #0b1310 78%);

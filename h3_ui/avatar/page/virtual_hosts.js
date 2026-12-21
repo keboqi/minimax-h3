@@ -571,10 +571,22 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if ($("vh-expr-section")) $("vh-expr-section").hidden = isNextGen || isFastSheet;
     if ($("vh-edit-model-wrap")) $("vh-edit-model-wrap").hidden = isFastSheet;
     if ($("vh-step2-sheet-model-wrap")) $("vh-step2-sheet-model-wrap").hidden = !isFastSheet;
+    if ($("vh-fast-sheet-bar")) $("vh-fast-sheet-bar").hidden = !isFastSheet;
+    if ($("vh-quick-mode-cards")) {
+      $("vh-quick-mode-cards").querySelectorAll("button[data-quick-mode]").forEach((btn) => {
+        const isSel = (btn.dataset.quickMode === "fast_sheet") === isFastSheet;
+        btn.classList.toggle("is-selected", isSel);
+        btn.setAttribute("aria-checked", String(isSel));
+        btn.disabled = Boolean(busy);
+      });
+    }
+    if ($("vh-quick-rig-badge")) {
+      $("vh-quick-rig-badge").textContent = isNextGen ? "WebGL2 · 25×2K" : (pipe === "classic" ? "Classic" : "5 Edits");
+    }
     if ($("vh-edit-model-label")) {
       $("vh-edit-model-label").textContent = isNextGen
         ? "Multi-layer engine · Uses Nano Banana 3 (Gemini API)"
-        : "Other layers · Partmap uses Nano Banana 3 (Gemini API)";
+        : "Layer edit model · Partmap uses Nano Banana 3";
     }
     if ($("vh-create-edit-model")) {
       $("vh-create-edit-model").disabled = Boolean(busy) || isNextGen;
@@ -617,6 +629,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     creatorStep = step === 2 ? 2 : 1;
     if ($("vh-creator-step1-pane")) $("vh-creator-step1-pane").hidden = creatorStep !== 1;
     if ($("vh-creator-step2-pane")) $("vh-creator-step2-pane").hidden = creatorStep !== 2;
+    if ($("vh-source-seg-wrap")) $("vh-source-seg-wrap").hidden = creatorStep !== 1;
     if ($("vh-step-1")) {
       $("vh-step-1").classList.toggle("is-active", creatorStep === 1);
       $("vh-step-1").classList.toggle("is-done", Boolean(draft) && creatorStep === 2);
@@ -660,28 +673,32 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const isBusy = Boolean(busy);
     if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu || (canBase && canEdit) || canSheet;
     setCreatorStep(creatorStep);
+    const isFastSheet = pipeline === "fast_sheet";
     const fastSheetBtn = $("btn-vh-create-fast-sheet");
     if (fastSheetBtn) {
+      fastSheetBtn.hidden = !isFastSheet;
       fastSheetBtn.disabled = !canSheet || isBusy;
       fastSheetBtn.textContent = busy === "fast-sheet"
         ? "Generating 6-in-1 Sheet…"
-        : "Fast Generate (1 Call)";
+        : "Create Host (1 Call)";
     }
     const oneClickBtn = $("btn-vh-create-oneclick");
     if (oneClickBtn) {
+      oneClickBtn.hidden = isFastSheet;
       oneClickBtn.disabled = !canBase || !canEdit || isBusy;
       oneClickBtn.textContent = busy === "oneclick-base"
         ? "1/2 Generating Base Portrait…"
         : (busy === "oneclick-build"
           ? "2/2 Auto-Rigging & Packing…"
-          : "One-Click Generate");
+          : "Create Host");
     }
     const baseBtn = $("btn-vh-create-base");
     if (baseBtn) {
+      baseBtn.hidden = isFastSheet;
       baseBtn.disabled = !canBase || isBusy;
       baseBtn.textContent = busy === "base"
-        ? "Generating Base Portrait…"
-        : (draft ? "1. Regenerate Base" : "1. Base Portrait Only");
+        ? "Generating Base…"
+        : (draft ? "Regenerate Base" : "Preview Base First");
     }
     const buildBtn = $("btn-vh-create-build");
     if (buildBtn) {
@@ -689,14 +706,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       buildBtn.textContent = (busy === "build" || busy === "oneclick-build")
         ? (pipeline === "nextgen" ? "Splitting Multi-Layer WebGL2 Rig…" : (pipeline === "fast_sheet" ? "Generating & Splitting 6-in-1 Sheet…" : "Auto-Generating Layers & Packing…"))
         : (failedBuildModel === `${pipeline}:${editModelId}`
-          ? "2. Retry Build"
+          ? "Retry Build"
           : (pipeline === "nextgen"
-            ? "2. Build Next-Gen WebGL2 Rig (.bcpuppet)"
+            ? "Build WebGL2 Rig (.bcpuppet)"
             : (pipeline === "fast_sheet"
-              ? "2. Build Fast 6-in-1 .bcpuppet (1 Call)"
+              ? "Build Fast 6-in-1 (1 Call)"
               : (pipeline === "compact"
-                ? "2. Build Multiplexed .bcpuppet (5 Edits)"
-                : "2. Auto-Generate Layers & Pack .bcpuppet"))));
+                ? "Build .bcpuppet (5 Edits)"
+                : "Build .bcpuppet"))));
       buildBtn.title = failedBuildModel === `${pipeline}:${editModelId}`
         ? "Reuse matching saved layers and regenerate failed or missing ones." : "";
     }
@@ -819,6 +836,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     prefillRefFile = null;
     if ($("vh-prefill-ref-bar")) $("vh-prefill-ref-bar").hidden = true;
     if ($("vh-prefill-ref-img")) $("vh-prefill-ref-img").removeAttribute("src");
+    if ($("vh-ref-attach-label")) $("vh-ref-attach-label").textContent = "Add Reference Photo";
     if ($("vh-create-mode-badge") && sourceMode === "generate") {
       $("vh-create-mode-badge").textContent = activeRefFile() ? "I2I Reference" : "T2I";
     }
@@ -1052,6 +1070,20 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const btn = e.target.closest("button[data-pipeline]");
       if (!btn || busy) return;
       if ($("vh-create-pipeline")) $("vh-create-pipeline").value = btn.dataset.pipeline;
+      syncCreatorButtons();
+    });
+
+    $("vh-quick-mode-cards")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-quick-mode]");
+      if (!btn || busy) return;
+      const sel = $("vh-create-pipeline");
+      if (sel) {
+        if (btn.dataset.quickMode === "fast_sheet") {
+          sel.value = "fast_sheet";
+        } else if (sel.value === "fast_sheet") {
+          sel.value = "compact";
+        }
+      }
       syncCreatorButtons();
     });
 
@@ -1821,7 +1853,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const picked = e.target.files?.[0] || null;
       if (picked) {
         prefillRefFile = null;
+        if ($("vh-prefill-ref-img") && typeof URL?.createObjectURL === "function") {
+          try { $("vh-prefill-ref-img").src = URL.createObjectURL(picked); } catch { /* noop */ }
+        }
+        if ($("vh-prefill-ref-label")) $("vh-prefill-ref-label").textContent = picked.name || "Reference photo attached";
+        if ($("vh-prefill-ref-bar")) $("vh-prefill-ref-bar").hidden = false;
+        if ($("vh-ref-attach-label")) $("vh-ref-attach-label").textContent = "Change Reference";
+      } else if (!prefillRefFile) {
         if ($("vh-prefill-ref-bar")) $("vh-prefill-ref-bar").hidden = true;
+        if ($("vh-ref-attach-label")) $("vh-ref-attach-label").textContent = "Add Reference Photo";
       }
       if ($("vh-create-mode-badge")) $("vh-create-mode-badge").textContent = activeRefFile() ? "I2I Reference" : "T2I";
     });

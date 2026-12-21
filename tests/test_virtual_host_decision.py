@@ -693,3 +693,61 @@ def test_false_positive_partmap_and_subtle_smile_flags_suppressed(tmp_path: Path
     res_bad_expr = vh_decision.audit_sliced_puppet(puppet_bytes, pipeline="compact")
     assert res_bad_expr is not None
     assert any(f["source_key"] == "mux_smile_wide" for f in res_bad_expr["flagged_layers"])
+
+
+def test_mouth_border_antialiased_front_hair_and_neck_do_not_punch_mouth_holes(tmp_path: Path):
+    """Anti-aliased dark-red(mouth)+yellow(face) border pixels classify as bright red (front_hair)
+    or orange (neck). They must not leak onto front_hair.png or punch transparent holes through
+    mouth_*.png / break half-mouth closed-lip erasure."""
+    import io
+    import zipfile
+    import numpy as np
+
+    _base, _pm, _bald, paths = _write_compact_fixture(tmp_path)
+    pm_arr = np.asarray(Image.open(paths["partmap"]).convert("RGB"), dtype=np.uint8).copy()
+    # Find the mouth pixels in partmap and ring them with anti-aliased red (front_hair) + orange (neck)
+    mouth_mask = (pm_arr[..., 0] > 90) & (pm_arr[..., 0] < 190) & (pm_arr[..., 1] < 40) & (pm_arr[..., 2] < 40)
+    ys, xs = np.where(mouth_mask)
+    assert ys.size > 0
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    # Paint a 2px bright-red (front_hair) and orange (neck) halo along the top/bottom of the closed mouth
+    pm_arr[max(0, y0 - 2):y0, x0:x1 + 1] = (205, 45, 10)   # classifies as front_hair
+    pm_arr[y1 + 1:y1 + 3, x0:x1 + 1] = (230, 95, 15)       # classifies as neck
+    Image.fromarray(pm_arr).save(paths["partmap"])
+
+    puppet_bytes, _thumb = slicer.slice_and_pack_bcpuppet(
+        name="AA Mouth Halo Host",
+        style="anime",
+        base_path=paths["base"],
+        partmap_path=paths["partmap"],
+        bald_path=paths["bald"],
+        lids_path=paths["mux_lids_open"],
+        mouth_paths={"open": paths["mux_lids_open"], "wide": paths["mux_smile_wide"], "round": paths["mux_surprised_round"]},
+        expression_paths={"smile": paths["mux_smile_wide"], "surprised": paths["mux_surprised_round"]},
+        mux_expressions={"smile", "surprised"},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+
+    with zipfile.ZipFile(io.BytesIO(puppet_bytes)) as zf:
+        model = json.loads(zf.read("model.json"))
+        ml = next(l for l in model["layers"] if l["id"] == "mouth")
+        # Mouth interior along the original closed-mouth row must stay solidly opaque (no alpha hole)
+        for tex in ("textures/mouth_closed.png", "textures/mouth_half.png", "textures/mouth_round.png"):
+            arr = np.asarray(Image.open(io.BytesIO(zf.read(tex))).convert("RGBA"))
+            cy = int((y0 + y1) // 2) - ml["y"]
+            cx0 = max(0, x0 - ml["x"])
+            cx1 = min(arr.shape[1], x1 - ml["x"] + 1)
+            assert int(arr[cy, cx0:cx1, 3].min()) >= 250, f"{tex} has alpha hole along closed-mouth row"
+
+        # front_hair.png must not contain stray mouth-border pixels overlapping the mouth box
+        fh = next((l for l in model["layers"] if l["id"] == "front_hair"), None)
+        if fh is not None:
+            farr = np.asarray(Image.open(io.BytesIO(zf.read(fh["texture"]))).convert("RGBA"))
+            ox0 = max(ml["x"], fh["x"]) - fh["x"]
+            oy0 = max(ml["y"], fh["y"]) - fh["y"]
+            ox1 = min(ml["x"] + ml["w"], fh["x"] + fh["w"]) - fh["x"]
+            oy1 = min(ml["y"] + ml["h"], fh["y"] + fh["h"]) - fh["y"]
+            if ox1 > ox0 and oy1 > oy0:
+                assert int(np.count_nonzero(farr[oy0:oy1, ox0:ox1, 3] > 10)) == 0

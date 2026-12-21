@@ -1384,6 +1384,29 @@ def slice_and_pack_bcpuppet(
     headwear_m = parts["clothes"] & (yy < int(hy + hh * 0.25)) & (~face_core_m)
     if np.any(headwear_m):
         front_hair_m = front_hair_m | headwear_m
+    # Strip anti-aliased dark-red+yellow (`mouth`+`face`) specks in the lower face that classify as
+    # `front_hair`/`side_hair`/`back_hair` while being completely enclosed inside `face_core_m`.
+    # Otherwise they leak onto `front_hair.png` over the mouth and punch holes in `face_interior`/`mouth_gate`.
+    def _strip_lower_face_islands(mask: np.ndarray) -> np.ndarray:
+        if not np.any(mask):
+            return mask
+        try:
+            from scipy import ndimage
+
+            labeled, count = ndimage.label(mask)
+            if count == 0:
+                return mask
+            outside_or_upper = (~face_core_m) | (yy < int(head_cy))
+            keep_labels = np.unique(labeled[outside_or_upper & (labeled > 0)])
+            if keep_labels.size == count:
+                return mask
+            return np.isin(labeled, keep_labels) if keep_labels.size else np.zeros_like(mask)
+        except Exception:
+            return mask
+
+    front_hair_m = _strip_lower_face_islands(front_hair_m)
+    side_hair_m = _strip_lower_face_islands(side_hair_m)
+    back_hair_m = _strip_lower_face_islands(back_hair_m)
     hair_all_m = front_hair_m | side_hair_m | back_hair_m
     body_m = ((parts["clothes"] & (~headwear_m)) | parts["neck"]) & below_chin
 
@@ -1745,7 +1768,7 @@ def slice_and_pack_bcpuppet(
     if abs(m_cx - head_cx) > hw * 0.28 or not hy + hh * 0.45 < m_cy < hy + hh * 0.97:
         warnings.append("Mouth appears outside the lower center of the face. Check the partmap.")
 
-    face_interior = face_core_m & (~body_m) & (~hair_all_m) & (~parts["ears"])
+    face_interior = _fill_holes(face_core_m & (~body_m) & (~hair_all_m) & (~parts["ears"]))
     safe_mouth_interior = face_interior & (~_dilate_mask(~face_interior, size=7))
     mouth_surface = safe_mouth_interior if np.any(safe_mouth_interior & _dilate_mask(m_seed_m, size=9)) else face_interior
     mouth_gate = (
