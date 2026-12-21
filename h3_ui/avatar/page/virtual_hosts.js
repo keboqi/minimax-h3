@@ -583,6 +583,22 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if ($("vh-quick-rig-badge")) {
       $("vh-quick-rig-badge").textContent = isNextGen ? "WebGL2 · 25×2K" : (pipe === "classic" ? "Classic" : "5 Edits");
     }
+    if ($("vh-adv-model-summary")) {
+      const shortLabel = (selId, fallback) => {
+        const el = $(selId);
+        const txt = el?.selectedOptions?.[0]?.textContent || fallback;
+        return String(txt).replace(/\s*\([^)]*\)\s*/g, "").trim() || fallback;
+      };
+      if (isFastSheet) {
+        $("vh-adv-model-summary").textContent = shortLabel("vh-create-sheet-model", "Sunburst Medium");
+      } else {
+        const baseLbl = shortLabel("vh-create-model", "GPT Image");
+        const editLbl = isNextGen ? "Nano Banana 3" : shortLabel("vh-create-edit-model", "GPT Image");
+        $("vh-adv-model-summary").textContent = baseLbl === editLbl
+          ? `${baseLbl} · NB3 partmap`
+          : `Base: ${baseLbl} · Layers: ${editLbl}`;
+      }
+    }
     if ($("vh-edit-model-label")) {
       $("vh-edit-model-label").textContent = isNextGen
         ? "Multi-layer engine · Uses Nano Banana 3 (Gemini API)"

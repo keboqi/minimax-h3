@@ -429,7 +429,7 @@ def install_avatar_routes(
             "fast_sheet_models": fast_sheet_models,
             "default_fast_sheet_model": default_fast_sheet,
             "pipelines": pipelines,
-            "default_pipeline": "compact",
+            "default_pipeline": "fast_sheet",
             "default_expression_preset": "full",
             "aspects": [
                 {"id": aid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}

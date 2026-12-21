@@ -904,9 +904,9 @@
           </div>
 
           <!-- STEP 1 PANE -->
-          <div id="vh-creator-step1-pane" class="stack" style="gap:14px">
+          <div id="vh-creator-step1-pane" class="stack" style="gap:10px">
             <!-- Art Style Selector -->
-            <div class="stack" style="gap:6px">
+            <div class="stack" style="gap:5px">
               <div class="row between tight wrap">
                 <span class="track-label">Art Style</span>
                 <span class="small mono muted">2:3 · 1024×1536</span>
@@ -929,8 +929,8 @@
             </div>
 
             <!-- AI GENERATE PANEL -->
-            <div id="vh-create-panel-generate" class="stack" style="gap:12px">
-              <div class="stack" style="gap:6px">
+            <div id="vh-create-panel-generate" class="stack" style="gap:10px">
+              <div class="stack" style="gap:5px">
                 <div class="row between tight wrap">
                   <label class="track-label" for="vh-create-prompt">Character Description</label>
                   <label class="vh-attach-pill" title="Attach an optional reference photo for I2I likeness">
@@ -939,7 +939,7 @@
                     <input type="file" id="vh-create-ref" accept=".png,.jpg,.jpeg,.webp" hidden>
                   </label>
                 </div>
-                <textarea id="vh-create-prompt" class="field" rows="3" placeholder="Hair, eyes, outfit, vibe — e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt"></textarea>
+                <textarea id="vh-create-prompt" class="field" rows="2" placeholder="Hair, eyes, outfit, vibe — e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt"></textarea>
                 <div id="vh-prefill-ref-bar" class="vh-prefill-ref-bar" hidden>
                   <img id="vh-prefill-ref-img" class="vh-prefill-ref-thumb" alt="Character reference">
                   <div class="stack" style="gap:1px;min-width:0;flex:1">
@@ -957,14 +957,14 @@
                   <button type="button" class="btn compact quiet" id="btn-vh-next-step2">All Rig Options &rarr;</button>
                 </div>
                 <div class="vh-mode-cards" id="vh-quick-mode-cards" role="radiogroup" aria-label="Generation mode">
-                  <button type="button" class="vh-choice-card vh-mode-card" data-quick-mode="fast_sheet" aria-checked="false" role="radio">
+                  <button type="button" class="vh-choice-card vh-mode-card is-selected" data-quick-mode="fast_sheet" aria-checked="true" role="radio">
                     <div class="row between tight">
                       <strong>Fast 6-in-1</strong>
                       <span class="pill good">1 Call</span>
                     </div>
                     <span>All 6 rig panels on one sheet — fastest &amp; lowest cost</span>
                   </button>
-                  <button type="button" class="vh-choice-card vh-mode-card is-selected" data-quick-mode="rig" aria-checked="true" role="radio">
+                  <button type="button" class="vh-choice-card vh-mode-card" data-quick-mode="rig" aria-checked="false" role="radio">
                     <div class="row between tight">
                       <strong>High-Detail Rig</strong>
                       <span class="pill quiet-pill" id="vh-quick-rig-badge">5 Edits</span>
@@ -974,7 +974,7 @@
                 </div>
 
                 <!-- Inline Sheet Model Picker (shown only when Fast 6-in-1 is selected) -->
-                <div id="vh-fast-sheet-bar" class="vh-inline-config" hidden>
+                <div id="vh-fast-sheet-bar" class="vh-inline-config">
                   <span class="small muted">Sheet model</span>
                   <select id="vh-create-sheet-model" class="field tight" style="flex:1" aria-label="Fast 6-in-1 contact sheet model">
                     <option value="gpt_image_sunburst" selected>GPT Image 2.5 Sunburst · Medium (2×3 · 1088×1920)</option>
@@ -985,7 +985,10 @@
 
               <!-- Collapsible Advanced Options -->
               <details class="vh-adv-details">
-                <summary>Advanced · Base model &amp; prompts</summary>
+                <summary>
+                  <span>Advanced · Base model &amp; prompts</span>
+                  <span class="small mono vh-adv-model-summary" id="vh-adv-model-summary">GPT Image 2.5 Sunburst · Medium</span>
+                </summary>
                 <div class="stack" style="gap:10px;margin-top:10px">
                   <label class="stack" style="gap:4px">
                     <span class="small muted">Base portrait model (used by High-Detail Rig &amp; Preview Base)</span>
@@ -1011,9 +1014,9 @@
 
               <!-- Clean Primary Action Footer -->
               <div class="vh-creator-footer">
-                <button type="button" class="btn primary vh-cta-main" id="btn-vh-create-fast-sheet" hidden title="Generate all 6 rig panels on a single image, split &amp; pack .bcpuppet in 1 API call.">Create Host (1 Call)</button>
-                <button type="button" class="btn primary vh-cta-main" id="btn-vh-create-oneclick" title="Generate base portrait and auto-rig &amp; pack .bcpuppet in one flow.">Create Host</button>
-                <button type="button" class="btn" id="btn-vh-create-base" title="Generate only the base portrait first so you can inspect framing before rigging.">Preview Base First</button>
+                <button type="button" class="btn primary vh-cta-main" id="btn-vh-create-fast-sheet" title="Generate all 6 rig panels on a single image, split &amp; pack .bcpuppet in 1 API call.">Create Host (1 Call)</button>
+                <button type="button" class="btn primary vh-cta-main" id="btn-vh-create-oneclick" hidden title="Generate base portrait and auto-rig &amp; pack .bcpuppet in one flow.">Create Host</button>
+                <button type="button" class="btn" id="btn-vh-create-base" hidden title="Generate only the base portrait first so you can inspect framing before rigging.">Preview Base First</button>
               </div>
             </div>
 
@@ -1058,11 +1061,11 @@
             <div class="stack" style="gap:6px">
               <span class="track-label">Rig Pipeline</span>
               <div class="vh-pipeline-grid" id="vh-pipeline-cards" role="radiogroup" aria-label="Generation pipeline">
-                <button type="button" class="vh-choice-card" data-pipeline="fast_sheet" aria-checked="false" role="radio">
+                <button type="button" class="vh-choice-card is-selected" data-pipeline="fast_sheet" aria-checked="true" role="radio">
                   <strong>Fast 6-in-1</strong>
                   <span>1 call · Sunburst / NB3 2K</span>
                 </button>
-                <button type="button" class="vh-choice-card is-selected" data-pipeline="compact" aria-checked="true" role="radio">
+                <button type="button" class="vh-choice-card" data-pipeline="compact" aria-checked="false" role="radio">
                   <strong>Multiplexed</strong>
                   <span>5 edits · SIFT + Blush</span>
                 </button>
@@ -1076,8 +1079,8 @@
                 </button>
               </div>
               <select id="vh-create-pipeline" class="field tight" aria-label="Generation pipeline" hidden>
-                <option value="fast_sheet">Fast 6-in-1 Sheet (.bcpuppet · 1 call)</option>
-                <option value="compact" selected>Fast Multiplexed (.bcpuppet · 5 edits)</option>
+                <option value="fast_sheet" selected>Fast 6-in-1 Sheet (.bcpuppet · 1 call)</option>
+                <option value="compact">Fast Multiplexed (.bcpuppet · 5 edits)</option>
                 <option value="nextgen">Next-Gen WebGL2 Rig (NB3 · 5 passes / 25 × 2K layers)</option>
                 <option value="classic">Classic Safe Base (.bcpuppet · 7–12 edits)</option>
               </select>

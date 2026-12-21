@@ -575,7 +575,7 @@ def test_compact_full_defaults_and_nano_banana_3_partmap(tmp_path: Path, monkeyp
         services=type("S", (), {"runtime": lambda self: None})(),
     )
     cfg = TestClient(app).get("/avatar/api/avatars/create/config").json()
-    assert cfg["default_pipeline"] == "compact"
+    assert cfg["default_pipeline"] == "fast_sheet"
     assert cfg["default_expression_preset"] == "full"
 
     # Verify compact+full always routes partmap to Nano Banana 3 while routing other layers to edit_model
