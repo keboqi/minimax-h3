@@ -60,6 +60,7 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
         subtitle_size: state.project.video?.subtitle_size,
         subtitle_style: state.project.video?.subtitle_style,
         avatar_size: state.project.video?.avatar_size,
+        avatar_hold: state.project.video?.avatar_hold,
         dialogue_opacity: state.project.video?.dialogue_opacity,
         effects_enabled: state.project.video?.effects_enabled,
         effects_override_reduced_motion: state.project.video?.effects_override_reduced_motion,
@@ -76,6 +77,7 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
           prevVideo.subtitles !== nextVideo?.subtitles
           || prevVideo.subtitle_size !== nextVideo?.subtitle_size
           || prevVideo.subtitle_style !== nextVideo?.subtitle_style
+          || prevVideo.avatar_hold !== nextVideo?.avatar_hold
           || prevVideo.avatar_size !== nextVideo?.avatar_size
           || prevVideo.dialogue_opacity !== nextVideo?.dialogue_opacity
           || prevVideo.effects_enabled !== nextVideo?.effects_enabled
@@ -118,6 +120,7 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
           video_export_resolution: "export_resolution", video_continuity: "continuity",
           video_subtitles: "subtitles", video_subtitle_size: "subtitle_size",
           video_subtitle_style: "subtitle_style", video_avatar_size: "avatar_size",
+          video_avatar_hold: "avatar_hold",
           video_dialogue_opacity: "dialogue_opacity",
           video_effects: "effects_enabled", video_effects_override_reduced_motion: "effects_override_reduced_motion",
           video_story_profile: "story_profile", video_planned_policy: "planned_video_policy"};

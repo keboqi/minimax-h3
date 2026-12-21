@@ -19,6 +19,7 @@ from requests import RequestException, Timeout
 from h3_app.burned_subtitles import word_pieces
 from h3_app.rich_subtitles import (
     DEFAULT_AVATAR_SIZE,
+    DEFAULT_AVATAR_HOLD,
     DEFAULT_CLASSIC_OPACITY,
     DEFAULT_SPEAKER_NAME,
     DEFAULT_VIDEO_SUBTITLE_STYLE,
@@ -70,6 +71,7 @@ class SubtitleExportOptions:
     avatar_id: str = ""
     avatar_flip_x: bool = False
     avatar_size: int = DEFAULT_AVATAR_SIZE
+    avatar_hold: int = DEFAULT_AVATAR_HOLD
     speaker_avatars: dict[str, str] = field(default_factory=dict)
 
     def rich_options(self) -> RichSubtitleOptions:

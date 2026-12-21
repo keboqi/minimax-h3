@@ -141,6 +141,21 @@
             },
           }),
           avSizeReadout),
+        el("div", { class: "row", style: { display: "flex", alignItems: "center", gap: "5px", flexWrap: "wrap" },
+          title: "Seconds to keep an idle avatar after speech ends. Set 0 to hide it immediately." },
+          el("span", { class: "small muted" }, "Avatar hold"),
+          el("input", {
+            type: "number", min: "0", max: "86400", step: "1", value: String(current.avatar_hold),
+            style: { width: "66px" }, "aria-label": "Avatar hold (seconds)",
+            onchange: ({ target }) => {
+              if (target.validity.valid && target.value !== "") emit({ avatar_hold: target.valueAsNumber });
+              else target.value = String(current.avatar_hold);
+            },
+          }), "s",
+          ...[0, 6, 12, RS.DEFAULT_AVATAR_HOLD].map(seconds => el("button", {
+            type: "button", "aria-label": "Set avatar hold to " + seconds + " seconds",
+            onclick: () => emit({ avatar_hold: seconds }),
+          }, seconds + "s"))),
       );
     }
 

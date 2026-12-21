@@ -81,7 +81,7 @@ from .project_visuals import planning_mix, project_mix, save_project_plan
 VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_model": str, "video_style": str,
                 "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
                 "video_subtitle_size": int, "video_subtitle_style": str,
-                "video_avatar_size": int, "video_dialogue_opacity": int,
+                "video_avatar_size": int, "video_avatar_hold": int, "video_dialogue_opacity": int,
                 "video_effects": bool,
                 "video_effects_override_reduced_motion": bool, "video_export_resolution": str,
                 "video_story_profile": str, "video_planned_policy": str,
@@ -89,7 +89,9 @@ VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_mod
 _FULL_VIDEO_PATCH_FIELDS = frozenset({"video_engine", "video_depth_model", "video_normal_model", "video_limit"})
 _PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
 from h3_app.rich_subtitles import (
+    AVATAR_HOLD_RANGE,
     AVATAR_SIZES,
+    DEFAULT_AVATAR_HOLD,
     DEFAULT_AVATAR_SIZE,
     DEFAULT_DIALOGUE_OPACITY,
     DEFAULT_SOUNDSTAGE_SUBTITLE_STYLE as DEFAULT_SUBTITLE_STYLE,
@@ -104,6 +106,7 @@ VIDEO_RANGES = {
     "video_limit": LIMITS,
     "video_subtitle_size": SUBTITLE_SIZES,
     "video_avatar_size": AVATAR_SIZES,
+    "video_avatar_hold": AVATAR_HOLD_RANGE,
     "video_dialogue_opacity": DIALOGUE_OPACITIES,
 }
 PLAN, DRAW, SAVE, PREVIEW, DEPTH, NORMAL = "plan", "draw", "save", "preview", "depth", "normal"
@@ -167,6 +170,7 @@ def video_settings(data: dict, engines: list) -> dict:
             "subtitle_size": int(data.get("video_subtitle_size") or 100),
             "subtitle_style": subtitle_style,
             "avatar_size": int(DEFAULT_AVATAR_SIZE if avatar_size is None else avatar_size),
+            "avatar_hold": data.get("video_avatar_hold", DEFAULT_AVATAR_HOLD),
             "dialogue_opacity": int(DEFAULT_DIALOGUE_OPACITY if dialogue_opacity is None else dialogue_opacity),
             "story_profile": normalize_story_profile(data.get("video_story_profile")),
             "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy")),
@@ -585,6 +589,7 @@ def dialogue_export_config(
         "subtitle_style": style,
         "subtitle_size": int(settings.get("subtitle_size") or 100),
         "avatar_size": int(DEFAULT_AVATAR_SIZE if avatar_size is None else avatar_size),
+        "avatar_hold": settings.get("avatar_hold", DEFAULT_AVATAR_HOLD),
         "dialogue_opacity": int(DEFAULT_DIALOGUE_OPACITY if dialogue_opacity is None else dialogue_opacity),
         "speakers": speakers,
         "lines": lines,
@@ -911,6 +916,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                     dialogue_cfg is None
                     or (
                         made.get("effects_revision") == (scene.revision if scene else None)
+                        and made.get("avatar_hold", DEFAULT_AVATAR_HOLD) == settings.get("avatar_hold", DEFAULT_AVATAR_HOLD)
                         and int(DEFAULT_AVATAR_SIZE if made_avatar is None else made_avatar) == int(settings["avatar_size"])
                         and int(DEFAULT_DIALOGUE_OPACITY if made_opacity is None else made_opacity) == int(settings["dialogue_opacity"])
                     )
@@ -1015,6 +1021,7 @@ def boot_payload(engines: list) -> dict:
             "subtitle_styles": [{"id": key, "label": label} for key, label in SUBTITLE_STYLES],
             "default_subtitle_style": DEFAULT_SUBTITLE_STYLE,
             "default_avatar_size": DEFAULT_AVATAR_SIZE,
+            "default_avatar_hold": DEFAULT_AVATAR_HOLD,
             "default_dialogue_opacity": DEFAULT_DIALOGUE_OPACITY,
             "shot_modes": [{"id": mode, "label": SHOT_MODE_LABELS[mode]} for mode in SHOT_MODES],
             "story_profiles": list(STORY_PROFILES.values()),
@@ -1638,6 +1645,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             takes_dir=takes_dir(), always_include=True,
         ) or {"subtitles": bool(video["subtitles"]), "subtitle_style": str(video.get("subtitle_style") or "classic"),
               "subtitle_size": int(video["subtitle_size"]),
+              "avatar_hold": video.get("avatar_hold", DEFAULT_AVATAR_HOLD),
               "avatar_size": int(video.get("avatar_size") or DEFAULT_AVATAR_SIZE),
               "dialogue_opacity": int(video["dialogue_opacity"]),
               "lines": list(timeline["lines"])}

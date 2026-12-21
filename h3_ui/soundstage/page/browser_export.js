@@ -406,7 +406,7 @@ export function createStageExportRenderer({
     const {shot, background, fading, index} = frame;
     const dynamic = shotNeedsDynamicCompositor(shot);
     const scene = useUnifiedSubtitles
-      ? resolveDialogueFrame(lines, avatarMap, time, dialogueStyle, {portrait: height > width, sounds})
+      ? resolveDialogueFrame(lines, avatarMap, time, dialogueStyle, {portrait: height > width, sounds, avatarHold: dialogue?.avatar_hold})
       : null;
     const animated = Boolean(puppets && scene?.cast.some(entry => puppets.has(entry.avatarId)));
     const baseStatic = !animated && !fading && shotIsStatic(shot, enabled, focusOn);

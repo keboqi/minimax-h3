@@ -941,6 +941,7 @@ export function startWorkspace() {
       subtitles: Boolean(videoCfg.subtitles),
       subtitleSize: videoCfg.subtitle_size ?? 100,
       avatarSize: videoCfg.avatar_size,
+      avatarHold: videoCfg.avatar_hold,
       dialogueOpacity: videoCfg.dialogue_opacity,
       time,
       playing: !mix.paused,

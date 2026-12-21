@@ -626,6 +626,7 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
         dialogue_opacity = scene.dialogue.get("dialogue_opacity")
         dialogue_meta = {
             "subtitle_style": scene.dialogue.get("subtitle_style") or "cinema",
+            "avatar_hold": scene.dialogue.get("avatar_hold", 18),
             "avatar_size": int(50 if avatar_size is None else avatar_size),
             "dialogue_opacity": int(30 if dialogue_opacity is None else dialogue_opacity),
         }

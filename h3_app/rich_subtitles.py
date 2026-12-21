@@ -30,6 +30,8 @@ DEFAULT_SOUNDSTAGE_SUBTITLE_STYLE = "cinema"
 DEFAULT_VIDEO_SUBTITLE_STYLE = "classic"
 DEFAULT_SUBTITLE_SIZE = 100
 DEFAULT_AVATAR_SIZE = 50
+DEFAULT_AVATAR_HOLD = 18
+AVATAR_HOLD_RANGE = (0, 86400)
 DEFAULT_DIALOGUE_OPACITY = 30
 DEFAULT_CLASSIC_OPACITY = 66
 DEFAULT_SPEAKER_NAME = "Narrator"
@@ -81,6 +83,7 @@ class RichSubtitleOptions:
     avatar_flip_x: bool = False
     avatar_size: int = DEFAULT_AVATAR_SIZE
     speaker_avatars: dict[str, str] = field(default_factory=dict)
+    avatar_hold: int = DEFAULT_AVATAR_HOLD
 
     @property
     def uses_canvas_overlay(self) -> bool:
@@ -184,6 +187,11 @@ class RichSubtitleOptions:
             speaker_avatars=speaker_avatars,
             avatar_flip_x=avatar_flip_x,
             avatar_size=avatar_size,
+            avatar_hold=clamp_int(
+                raw.get("avatar_hold"), default=DEFAULT_AVATAR_HOLD,
+                low=AVATAR_HOLD_RANGE[0], high=AVATAR_HOLD_RANGE[1],
+                error_message="Avatar hold must be a number of seconds.",
+            ),
         )
 
 

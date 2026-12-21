@@ -64,7 +64,7 @@
       dialogueState.avatarMap,
       time,
       dialogueState.style,
-      {portrait: dialogueState.portrait, sounds: stageSounds},
+      {portrait: dialogueState.portrait, sounds: stageSounds, avatarHold: dialogueState.avatarHold},
     );
     const animated = castInfo.cast.some(entry => dialogueState.puppets.has(entry.avatarId));
     const sfxKey = castInfo.sfx?.length ? castInfo.sfx.join("|") : "";
@@ -147,6 +147,7 @@
         avatarMap: roster.avatarMap,
         puppets,
         portrait: height > width,
+        avatarHold: dialogue.avatar_hold,
         drawDialogue,
       };
     }

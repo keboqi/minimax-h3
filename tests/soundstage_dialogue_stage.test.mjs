@@ -25,6 +25,30 @@ const SPEAKERS = [
   { slot: 4, name: "Hidden", avatar: { avatar_id: "host-mio", enabled: false, flip_x: false } },
 ];
 
+test("avatar hold expires independently of text and responds to edits on a paused frame", () => {
+  const lines = [{ speaker: "Mia", start: 0, end: 2, text: "Hello" }];
+  for (const [resolve, map] of [
+    [computeStageCast, buildSpeakerAvatarMap(SPEAKERS)],
+    [rich.computeStageCast, rich.videoAvatarMap({ show_avatar: true, avatar_mode: "per_speaker", speaker_avatars: { Mia: "host-rin" } })],
+    [rich.computeStageCast, rich.videoAvatarMap({ show_avatar: true, avatar_mode: "single", avatar_id: "host-rin" })],
+  ]) {
+    const at = (time, avatarHold) => resolve(lines, map, time, "rpg", { avatarHold });
+    assert.equal(at(1, 0).cast.length, 1);
+    assert.equal(at(2, 0).cast.length, 0);
+    assert.equal(at(2, 0).primaryLine.line, lines[0]);
+    assert.equal(at(2, 6).cast.length, 1);
+    assert.equal(at(7.99, 6).cast.length, 1);
+    assert.equal(at(8, 6).cast.length, 1);
+    assert.equal(at(8.01, 6).cast.length, 0);
+    assert.equal(at(8.01, 12).cast.length, 1);
+    assert.equal(at(8.01, 0).cast.length, 0);
+    assert.equal(at(19.99).cast.length, 1);
+    assert.equal(at(20.01).cast.length, 0);
+    assert.equal(at(20.01, 23).cast.length, 1);
+    assert.equal(at(25.01, 23).cast.length, 0);
+  }
+});
+
 const LINES = [
   { speaker: "Mia", start: 0.0, end: 2.5, text: "Welcome back to the harbor." },
   { speaker: "Leo", start: 2.8, end: 5.2, text: "Took me long enough to get here." },
@@ -554,14 +578,24 @@ test("all subtitle styles draw each simultaneous host once in landscape and port
           });
           draw(ctx, 1, scene);
           assert.deepEqual(rects.map(r => r.id).sort(), Object.values(assignments), label);
-          let edge = 0;
-          for (const {x, y, w, h} of rects.sort((a, b) => a.x - b.x)) {
-            assert.ok(x >= edge && y >= 0 && x + w <= width && y + h <= height, label);
-            edge = x + w;
+          const flanked = ["classic", "cinema", "rpg"].includes(style);
+          for (const [i, {x, y, w, h}] of rects.entries()) {
+            assert.ok(w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= width + 0.01 && y + h <= height + 0.01, label);
+            for (const r of rects.slice(i + 1)) {
+              assert.ok(x + w <= r.x + 0.01 || r.x + r.w <= x + 0.01 ||
+                y + h <= r.y + 0.01 || r.y + r.h <= y + 0.01, label);
+            }
+            if (flanked) assert.ok(x + w <= width * 0.31 || x >= width * 0.69, label);
+            if (style === "lower_third") assert.equal(w, h, label);
           }
-          const aboveBox = style === "vn" || style === "ensemble";
-          const edgeLimit = width * (aboveBox ? 0.43 : 0.31);
-          assert.ok(rects.every(r => r.x + r.w <= edgeLimit || r.x >= width - edgeLimit), label);
+          if (style === "kinetic") {
+            const mid = rects.reduce((sum, r) => sum + r.x + r.w / 2, 0) / count;
+            assert.ok(Math.abs(mid - width / 2) < 1, label);
+          }
+          if (style === "bubble" || style === "ensemble") {
+            assert.equal(captions.length, count, label);
+            assert.ok(captions.every(c => c.y > height * 0.8), label);
+          }
           if (count !== 2) continue;
           // After a third speaker leaves, a remaining host may still have the center seat.
           for (const slots of [["left", "center"], ["center", "right"]]) {
@@ -570,20 +604,77 @@ test("all subtitle styles draw each simultaneous host once in landscape and port
               ...entry, slot: slots[i], speaking: !i, highlighted: !i,
             }));
             draw(ctx, 1, {cast, activeLines: scene.activeLines.slice(0, 1), primaryLine: scene.activeLines[0]});
+            const activeOnly = ["bubble", "kinetic", "lower_third"].includes(style);
+            assert.equal(rects.length, activeOnly ? 1 : 2, label);
+            if (activeOnly) assert.equal(rects[0].id, "host0", label);
             const [left, right] = rects.sort((a, b) => a.x - b.x);
-            assert.ok(left.x < width * 0.05 && right.x + right.w > width * 0.95, label);
+            if (flanked) assert.ok(left.x < width * 0.05 && right.x + right.w > width * 0.95, label);
             assert.ok(captions.length, label);
             for (const {x, y} of captions) {
-              if (aboveBox) {
+              if (style === "vn" || style === "ensemble") {
                 assert.ok(y >= Math.max(left.y + left.h, right.y + right.h), label);
-              } else {
+              } else if (flanked) {
                 assert.ok(x > left.x + left.w && x < right.x, label);
+              } else if (style === "caption") {
+                assert.ok(x > right.x + right.w, label);
               }
-              assert.ok(y > height * (size === 50 ? 0.75 : 0.63) && y < height, label);
+              assert.ok(y > height * 0.75 && y < height, label);
             }
           }
         }
       }
     }
   }
+});
+
+test("lower_third renders narrator avatar when the narrator has an enabled avatar", (t) => {
+  const prevAvatar = globalThis.H3PodcastAvatar;
+  const prevDocument = globalThis.document;
+  t.after(() => {
+    if (prevAvatar === undefined) delete globalThis.H3PodcastAvatar;
+    else globalThis.H3PodcastAvatar = prevAvatar;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+  });
+  globalThis.document = { createElement: () => ({}) };
+  globalThis.H3PodcastAvatar = {
+    HostRigState: class { step() {} },
+    PuppetCanvasRenderer: class {
+      constructor(canvas) { this.canvas = canvas; }
+      setPuppet(puppet) { this.puppet = puppet; this.canvas.id = puppet.id; }
+      render() {}
+    },
+  };
+  const speakers = [
+    { slot: 0, name: "Narrator", avatar: { avatar_id: "host-narrator", enabled: true, flip_x: false } },
+  ];
+  const lines = [
+    { speaker: "Narrator", start: 0, end: 4, text: "The beam hits two parallel lines." },
+  ];
+  const map = buildSpeakerAvatarMap(speakers);
+  const scene = computeStageCast(lines, map, 1.0, "lower_third");
+  assert.equal(scene.cast.length, 1);
+
+  const rects = [];
+  const texts = [];
+  const ctx = new Proxy({
+    measureText: (text) => ({ width: text.length * 8 }),
+    fillText(text, x, y) { texts.push({ text, x, y }); },
+    drawImage: (img, x, y, w, h) => rects.push({ id: img.id, x, y, w, h }),
+    createLinearGradient: () => ({ addColorStop() {} }),
+  }, { get: (obj, key) => obj[key] ?? (() => {}) });
+
+  const draw = createUnifiedSubtitleRenderer({
+    video: { subtitle_style: "lower_third", subtitle_size: 100, avatar_size: 50, dialogue_opacity: 30 },
+    getPuppet: (id) => ({ id }),
+    width: 1280,
+    height: 720,
+  });
+  const ok = draw(ctx, 1.0, scene);
+  assert.equal(ok, true);
+  assert.equal(rects.length, 1, "lower_third should render narrator avatar medallion");
+  assert.equal(rects[0].id, "host-narrator");
+  assert.equal(rects[0].w, rects[0].h);
+  assert.ok(texts.some((t) => t.text.includes("parallel")), "lower_third should still render narrator text");
+  assert.equal(texts.some((t) => t.text.toUpperCase() === "NARRATOR"), false, "lower_third should keep omitting narrator name header");
 });

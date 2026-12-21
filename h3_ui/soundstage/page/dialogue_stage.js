@@ -6,7 +6,8 @@ import {activeSpeech, recentSpeech} from "./stage.js";
 import {activeSoundCaptions, createUnifiedSubtitleRenderer, fitMinCanvasSize, nextSubtitleWordChange} from "./subtitle_renderer.js";
 
 const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
-const CONVERSATION_WINDOW_SEC = 18;
+export const DEFAULT_AVATAR_HOLD = 18;
+const SEAT_PAIRING_WINDOW_SEC = 18;
 const SEAT_ORDER = ["left", "right", "center"];
 const SPEAKER_ACCENT_PALETTE = [
   "#fde047", // warm gold
@@ -44,6 +45,39 @@ export const DIALOGUE_STYLE_OPTIONS = Object.freeze([
 export const AVATAR_FREE_STYLES = new Set();
 export const DEFAULT_DIALOGUE_STYLE = "cinema";
 export const DEFAULT_AVATAR_SIZE = 50;
+
+export function avatarHoldControl(value = DEFAULT_AVATAR_HOLD, disabled, onChange) {
+  const group = document.createElement("fieldset");
+  group.className = "dialogue-slider avatar-hold";
+  group.id = "dialogue-avatar-hold";
+  group.disabled = disabled;
+  group.title = "Seconds to keep an idle avatar after speech ends. Set 0 to hide it immediately.";
+  const input = document.createElement("input");
+  input.type = "number";
+  input.min = "0";
+  input.max = "86400";
+  input.step = "1";
+  input.setAttribute("aria-label", "Avatar hold (seconds)");
+  input.value = String(value);
+  function commit(seconds) {
+    input.value = String(seconds);
+    if (seconds === value) return;
+    value = seconds;
+    onChange(seconds);
+  }
+  input.onchange = () => commit(input.validity.valid && input.value !== "" ? input.valueAsNumber : value);
+  group.append("Hold", input, "s");
+  for (const seconds of [0, 6, 12, DEFAULT_AVATAR_HOLD]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = seconds + "s";
+    button.setAttribute("aria-label", "Set avatar hold to " + seconds + " seconds");
+    button.onclick = () => commit(seconds);
+    group.append(button);
+  }
+  return group;
+}
+
 export const DEFAULT_DIALOGUE_OPACITY = 30;
 
 export function styleUsesAvatars(style) {
@@ -139,10 +173,10 @@ export function normalizeDialogueStyle(style) {
 }
 
 /** Resolve the dialogue scene (cast, active lines, primary line, sounds, sfx) at a timestamp for any subtitle style. */
-export function resolveDialogueFrame(lines, avatarMap, time, style, {portrait = false, sounds = []} = {}) {
+export function resolveDialogueFrame(lines, avatarMap, time, style, {portrait = false, sounds = [], avatarHold} = {}) {
   const norm = normalizeDialogueStyle(style);
   const sfx = norm === "caption" ? activeSoundCaptions(sounds, time) : [];
-  return {...computeStageCast(lines, avatarMap, time, norm, {portrait}), sounds, sfx};
+  return {...computeStageCast(lines, avatarMap, time, norm, {portrait, avatarHold}), sounds, sfx};
 }
 
 export function detectCueReaction(text, cues = "") {
@@ -242,7 +276,7 @@ function speakerSeats(lines, avatarMap) {
     const id = avatarMap.get(String(line.speaker || "").trim().toLowerCase())?.avatarId;
     if (!id) continue;
     if (!partners.has(id)) partners.set(id, new Map());
-    if (previous && previous.id !== id && line.start - previous.end <= CONVERSATION_WINDOW_SEC) {
+    if (previous && previous.id !== id && line.start - previous.end <= SEAT_PAIRING_WINDOW_SEC) {
       const weight = line.start < previous.end ? 4 : 1;
       for (const [a, b] of [[id, previous.id], [previous.id, id]]) {
         const counts = partners.get(a);
@@ -271,7 +305,7 @@ function speakerSeats(lines, avatarMap) {
  * Determine which characters are on stage at `time` and which side/slot each occupies.
  * Keeps conversing characters in stable left/right slots instead of jumping every line.
  */
-export function computeStageCast(lines, avatarMap, time, style, { portrait = false } = {}) {
+export function computeStageCast(lines, avatarMap, time, style, { portrait = false, avatarHold = DEFAULT_AVATAR_HOLD } = {}) {
   const normStyle = normalizeDialogueStyle(style);
   if (!lines?.length) {
     return { cast: [], activeLines: [], primaryLine: null };
@@ -280,7 +314,7 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   avatarMap ??= new Map();
   const cached = scenes.get(avatarMap);
   if (cached && cached.selection === selection && cached.style === normStyle && cached.portrait === portrait &&
-      time >= cached.from && time < cached.holdEnd && time - CONVERSATION_WINDOW_SEC <= cached.oldestEnd) {
+      time >= cached.from && time < cached.holdEnd && cached.avatarHold === avatarHold && time - avatarHold <= cached.oldestEnd) {
     return cached.scene;
   }
   const activeLines = [];
@@ -297,8 +331,9 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
   const seats = speakerSeats(lines, avatarMap);
   const lastSpokenAt = new Map();
-  for (const i of recentSpeech(lines, time, CONVERSATION_WINDOW_SEC)) {
+  for (const i of recentSpeech(lines, time, avatarHold)) {
     const ln = lines[i];
+    if (avatarHold === 0 && ln.end <= time) continue;
     const key = String(ln.speaker || "").trim().toLowerCase();
     if (!avatarMap.has(key)) continue;
     oldestEnd = Math.min(oldestEnd, ln.end);
@@ -356,7 +391,7 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   });
 
   const scene = {cast, activeLines, primaryLine};
-  scenes.set(avatarMap, {selection, style: normStyle, portrait, from: time, holdEnd, oldestEnd, scene});
+  scenes.set(avatarMap, {selection, style: normStyle, portrait, avatarHold, from: time, holdEnd, oldestEnd, scene});
   return scene;
 }
 
@@ -571,14 +606,14 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     });
   }
 
-  function updateCast(style, time, lines, speakers, sounds, portrait, playing) {
+  function updateCast(style, time, lines, speakers, sounds, portrait, playing, avatarHold) {
     const newRoster = roster?.lines !== lines || roster?.speakers !== speakers;
     if (newRoster) {
       roster = dialogueRoster(lines, speakers);
       lastDrawSig = "";
     }
     const { avatarMap, ids } = roster;
-    const scene = {...computeStageCast(lines, avatarMap, time, style, {portrait}), sounds: sounds || []};
+    const scene = {...computeStageCast(lines, avatarMap, time, style, {portrait, avatarHold}), sounds: sounds || []};
     const unchanged = stateRef?.scene === scene && stateRef?.style === style;
     stateRef = {time, playing, style, avatarMap, scene};
     if (unchanged && !status) return;
@@ -624,6 +659,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     subtitles,
     subtitleSize = 100,
     avatarSize = DEFAULT_AVATAR_SIZE,
+    avatarHold = DEFAULT_AVATAR_HOLD,
     dialogueOpacity = DEFAULT_DIALOGUE_OPACITY,
     time,
     playing,
@@ -656,7 +692,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
       width: w,
       height: ch,
     });
-    updateCast(normStyle, time, lines, speakers, sounds, portrait, playing);
+    updateCast(normStyle, time, lines, speakers, sounds, portrait, playing, avatarHold);
     if (styleUsesAvatars(normStyle) && roster.ids.size > 0) {
       ensureTracks(projectName, mixVersion);
     }

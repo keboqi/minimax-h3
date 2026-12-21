@@ -4,6 +4,7 @@ import {stageLayers} from "./stage.js";
 import {effectsEnabled} from "./effects.js";
 import {bindFullscreen} from "./fullscreen.js";
 import {
+  avatarHoldControl,
   DEFAULT_AVATAR_SIZE,
   DEFAULT_DIALOGUE_OPACITY,
   DEFAULT_DIALOGUE_STYLE,
@@ -649,6 +650,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     if (styleSel) styleSel.disabled = !on;
     const avRange = $("dialogue-avatar-size");
     if (avRange) avRange.disabled = !on;
+    const hold = $("dialogue-avatar-hold");
+    if (hold) hold.disabled = !on;
     const opRange = $("dialogue-box-opacity");
     if (opRange) opRange.disabled = !on;
     refreshVideoFile();
@@ -760,7 +763,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           id: "dialogue-tune-controls",
           hidden: false,
           role: "group",
-          "aria-label": "Dialogue avatar size and box opacity",
+          "aria-label": "Dialogue avatar and box settings",
         },
           h("label", {
             class: "dialogue-slider",
@@ -780,6 +783,12 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               oninput: (event) => setAvatarSize(event.target.value),
             }),
             h("span", {id: "dialogue-avatar-size-value", class: "num small muted"}, `${avVal}%`)),
+          avatarHoldControl(video.avatar_hold, !video.subtitles, seconds => {
+            state.project.video.avatar_hold = seconds;
+            refreshVideoFile();
+            saveVideo({video_avatar_hold: seconds}, {later: true});
+            sync();
+          }),
           h("label", {class: "dialogue-slider", title: "Adjust subtitle box opacity (0% = no box, 100% = solid)"},
             h("span", {class: "muted small"}, "Box"),
             h("input", {

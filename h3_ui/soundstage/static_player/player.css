@@ -194,6 +194,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 .dialogue-tune-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .dialogue-slider { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.avatar-hold { border: 0; margin: 0; padding: 0; gap: 3px; }
+.avatar-hold input[type="number"] { width: 64px; min-width: 0; padding: 4px; font: inherit; }
+.avatar-hold button { padding: 3px 5px; min-height: 26px; font: inherit; }
 .dialogue-slider input[type="range"] { width: 68px; accent-color: var(--accent); cursor: pointer; }
 .dialogue-slider .num { min-width: 32px; text-align: right; }
 .stage-interact-seg button { font-size: 12px; padding: 0 9px; min-height: 24px; }

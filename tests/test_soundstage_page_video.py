@@ -2469,6 +2469,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
                 "video_subtitles": True,
                 "video_subtitle_style": "rpg",
                 "video_avatar_size": 110,
+                "video_avatar_hold": 6,
                 "video_dialogue_opacity": 80,
             },
         ))
@@ -2500,6 +2501,13 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertTrue(saved_vid["latest"]["current"])
         self.assertEqual(saved_vid["latest"]["subtitle_style"], "rpg")
         self.assertEqual(saved_vid["latest"]["effects_revision"], before_save["effects_revision"])
+
+        self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_avatar_hold": 0}))
+        after_hold = self.project()["video"]
+        self.assertNotEqual(after_hold["effects_revision"], before_save["effects_revision"])
+        self.assertFalse(after_hold["latest"]["current"])
+        self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_avatar_hold": 6}))
+        self.assertTrue(self.project()["video"]["latest"]["current"])
 
         # Changing avatar_size or dialogue_opacity or avatar_id must invalidate effects_revision and latest["current"].
         self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_avatar_size": 125}))

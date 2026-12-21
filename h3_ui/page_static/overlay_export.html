@@ -76,6 +76,7 @@
       avatarMap,
       puppets,
       portrait: canvas.height > canvas.width,
+      avatarHold: options.avatar_hold,
       linger: Number(options.linger) || 0,
       renderer,
     };
@@ -91,6 +92,7 @@
       sounds: state.sounds,
       showAvatar: state.showAvatar,
       linger: state.linger,
+      avatarHold: state.avatarHold,
       defaultSpeaker: state.defaultSpeaker,
     });
     const linesToShow = scene.activeLines.length ? scene.activeLines : (scene.primaryLine ? [scene.primaryLine] : []);

@@ -783,7 +783,7 @@
             const lines = RS.buildStoryboardLines(cues, layout);
             const map = RS.videoAvatarMap(options);
             const time = previewCue ? Math.max(previewCue.start, Math.min(sampleTime, previewCue.end - 0.001)) : sampleTime;
-            const frame = RS.computeStageCast(lines.length ? lines : [sampleLine], map, time, subStyle);
+            const frame = RS.computeStageCast(lines.length ? lines : [sampleLine], map, time, subStyle, {avatarHold: options.avatar_hold});
             const ids = new Set(frame.cast.map(entry => entry.avatarId));
             Promise.allSettled([...ids].map(async id => {
               const puppet = await avatar.loadPuppet(id, "/avatar/api", true);

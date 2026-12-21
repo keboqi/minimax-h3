@@ -296,7 +296,7 @@ def compute_invalidation_plan(
 
     # 4. Render Spec delivery metadata diff (subtitles / avatar style -> export stale only, 0 GPU seconds)
     if isinstance(export_meta, dict) and export_meta:
-        render_keys = ("video_subtitle_style", "video_subtitle_size", "video_avatar_size", "video_dialogue_opacity")
+        render_keys = ("video_subtitle_style", "video_subtitle_size", "video_avatar_size", "video_avatar_hold", "video_dialogue_opacity")
         for key in render_keys:
             if key in export_meta and draft.get(key) is not None and export_meta[key] != draft.get(key):
                 plan.export_stale = True

@@ -24,6 +24,7 @@ def test_rich_subtitle_defaults_to_classic_for_video_studios():
     opts = RichSubtitleOptions.from_dict(None)
     assert opts.style == DEFAULT_VIDEO_SUBTITLE_STYLE == "classic"
     assert opts.size == 100
+    assert opts.avatar_hold == 18
     assert opts.opacity == DEFAULT_CLASSIC_OPACITY
     assert opts.karaoke is True
     assert opts.show_speaker is False
@@ -58,10 +59,12 @@ def test_rich_subtitle_legacy_backdrop_and_single_avatar_mode():
         "avatar_mode": "single",
         "avatar_id": "host_alice",
         "avatar_size": 120,
+        "avatar_hold": 0,
     })
     assert single_av.has_active_avatar is True
     assert single_av.avatar_id == "host_alice"
     assert single_av.avatar_size == 120
+    assert single_av.to_dict()["avatar_hold"] == 0
 
     # Classic only needs the canvas when an avatar is assigned.
     classic_av = RichSubtitleOptions.from_dict({

@@ -135,6 +135,7 @@ class SoundstageAvatarsTests(unittest.TestCase):
         initial = self.client.get("/soundstage/api/project", params={"name": "Demo"}).json()["video"]
         self.assertEqual(initial["subtitle_style"], "cinema")
         self.assertEqual(initial["avatar_size"], 50)
+        self.assertEqual(initial["avatar_hold"], 18)
         self.assertEqual(initial["dialogue_opacity"], 30)
 
         for style in ("vn", "rpg", "cinema", "classic"):
@@ -157,10 +158,11 @@ class SoundstageAvatarsTests(unittest.TestCase):
         r_tune = self.client.patch(
             "/soundstage/api/project/video",
             params={"name": "Demo"},
-            json={"video_avatar_size": 130, "video_dialogue_opacity": 45},
+            json={"video_avatar_size": 130, "video_avatar_hold": 0, "video_dialogue_opacity": 45},
         )
         self.assertEqual(r_tune.status_code, 200)
         self.assertEqual(r_tune.json()["video"]["avatar_size"], 130)
+        self.assertEqual(r_tune.json()["video"]["avatar_hold"], 0)
         self.assertEqual(r_tune.json()["video"]["dialogue_opacity"], 45)
 
         r_zero = self.client.patch(

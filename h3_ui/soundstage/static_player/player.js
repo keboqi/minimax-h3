@@ -1,7 +1,7 @@
 import {stageLayers, stageTimeline, stageFrame, showStageStills, paintStage, activeSpeech} from "./stage.js";
 import {effectsEnabled, effectTrack, lastAtOrBefore, preloadShotAssets, prepareStageEffects} from "./effects.js";
 import {
-  DEFAULT_AVATAR_SIZE, DEFAULT_DIALOGUE_OPACITY, DEFAULT_DIALOGUE_STYLE,
+  avatarHoldControl, DEFAULT_AVATAR_SIZE, DEFAULT_DIALOGUE_OPACITY, DEFAULT_DIALOGUE_STYLE,
   DIALOGUE_STYLE_OPTIONS, dialogueRoster, resolveDialogueFrame, styleUsesAvatars,
 } from "./dialogue_stage.js";
 import {createUnifiedSubtitleRenderer} from "./subtitle_renderer.js";
@@ -232,6 +232,12 @@ function setupSubtitles(scene, portrait, schedule) {
   const avatarControl = $("#dialogue-avatar-control");
   const avatarRange = $("#dialogue-avatar-size");
   const avatarVal = $("#dialogue-avatar-size-value");
+  let avatarHold = dialogue.avatar_hold;
+  const holdControl = avatarHoldControl(avatarHold, false, seconds => {
+    avatarHold = seconds;
+    schedule();
+  });
+  avatarControl.after(holdControl);
   const opacityRange = $("#dialogue-box-opacity");
   const opacityVal = $("#dialogue-box-opacity-value");
 
@@ -299,6 +305,7 @@ function setupSubtitles(scene, portrait, schedule) {
     styleSelect.value = subtitleStyle;
     avatarControl.hidden = !styleUsesAvatars(subtitleStyle);
     avatarRange.disabled = !subtitlesOn;
+    holdControl.disabled = !subtitlesOn;
     avatarRange.value = String(avatarSize);
     avatarVal.textContent = `${avatarSize}%`;
     opacityRange.disabled = !subtitlesOn;
@@ -347,7 +354,7 @@ function setupSubtitles(scene, portrait, schedule) {
     },
     draw(time, playing) {
       if (!subtitlesOn) return;
-      const cast = resolveDialogueFrame(lines, avatarMap, time, subtitleStyle, {portrait, sounds: scene.sounds});
+      const cast = resolveDialogueFrame(lines, avatarMap, time, subtitleStyle, {portrait, sounds: scene.sounds, avatarHold});
       for (const entry of cast.cast) loadHost(entry.avatarId);
       ctx.clearRect(0, 0, overlay.width, overlay.height);
       renderer(ctx, time, {...cast, playing});

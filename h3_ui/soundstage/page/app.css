@@ -1428,6 +1428,9 @@ label.batch-row:hover { background: var(--raised); }
 .dialogue-tune-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .dialogue-tune-controls[hidden] { display: none; }
 .dialogue-slider { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.avatar-hold { border: 0; margin: 0; padding: 0; gap: 3px; }
+.avatar-hold input[type="number"] { width: 64px; min-width: 0; padding: 4px; font: inherit; }
+.avatar-hold button { padding: 3px 5px; min-height: 26px; font: inherit; }
 .dialogue-slider input[type="range"] { width: 72px; accent-color: var(--accent); cursor: pointer; }
 .dialogue-slider .num { min-width: 34px; text-align: right; }
 
