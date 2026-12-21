@@ -2144,6 +2144,22 @@ export function startWorkspace() {
     });
   }
 
+  async function setHostDefaultVoice(slot) {
+    if (!state.project) return;
+    try {
+      await flushEdits();
+      const res = await api(`${named("/project/cast/set-host-default-voice")}&slot=${encodeURIComponent(slot)}`, {method: "POST"});
+      if (!res) return;
+      const {avatar: _av, avatars, voice_key: _vk, status, ...rest} = res;
+      if (avatars) avatarPicker?.setCatalog?.(avatars);
+      reconcile(rest);
+      renderAll();
+      toast(status || "Updated virtual host default voice.");
+    } catch (error) {
+      toast(error.message || "Could not set host default voice.");
+    }
+  }
+
   function openSpeakerAvatar(speaker) {
     if (!avatarPicker || !state.project || !speaker) return;
     const av = speaker.avatar || {avatar_id: "", enabled: true, flip_x: false};
@@ -2198,6 +2214,7 @@ export function startWorkspace() {
     openAvatarPicker: avatarPicker ? openSpeakerAvatar : null,
     openAddExistingCharacter: avatarPicker ? openAddExistingCharacter : null,
     openAvatarCreator: avatarPicker?.openCreator,
+    setHostDefaultVoice: avatarPicker ? setHostDefaultVoice : null,
     avatarMeta: avatarPicker?.findAvatar,
     avatarThumb: avatarPicker?.thumbUrl,
     openLine: (index) => openLine(index),

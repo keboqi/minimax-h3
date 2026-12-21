@@ -104,6 +104,61 @@ def install_avatar_routes(
     def list_avatars_route():
         return {"avatars": avatar_store().list_presets()}
 
+    def _workspace_store() -> Any:
+        st_fn = getattr(services, "store", None) if services is not None else None
+        if st_fn is not None:
+            return st_fn() if callable(st_fn) else st_fn
+        try:
+            from h3_app.jobs import JOBS
+
+            return getattr(JOBS, "store", None)
+        except Exception:
+            return None
+
+    def _soundstage_project_voices(rt: Any) -> list[dict[str, Any]]:
+        ws_store = _workspace_store()
+        if ws_store is None or rt is None or not hasattr(ws_store, "soundstage_projects"):
+            return []
+        from h3_app.soundstage.results import clips_dir as ss_clips_dir
+        from h3_app.soundstage.slots import SOUNDSTAGE_VOICE_SLOTS
+
+        clips_root = ss_clips_dir(rt.output_dir)
+        found: list[dict[str, Any]] = []
+        try:
+            project_names = list(ws_store.soundstage_projects())
+        except Exception:
+            return []
+        for entry in project_names:
+            proj_name = entry[0] if isinstance(entry, (tuple, list)) and entry else str(entry)
+            try:
+                data, _ = ws_store.soundstage_project(proj_name)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            shown = max(1, min(int(data.get("shown_slots") or 1), SOUNDSTAGE_VOICE_SLOTS))
+            for slot in range(shown):
+                raw_audio = str(data.get(f"voice_{slot}_audio") or "").strip()
+                if not raw_audio:
+                    continue
+                cand = Path(raw_audio)
+                if not cand.is_absolute():
+                    cand = clips_root / raw_audio
+                if not cand.is_file():
+                    continue
+                speaker_name = str(data.get(f"voice_{slot}_save_name") or "").strip() or f"Speaker {slot}"
+                found.append({
+                    "id": f"soundstage:{proj_name}:{slot}",
+                    "project": proj_name,
+                    "slot": slot,
+                    "name": speaker_name,
+                    "avatar_id": str(data.get(f"voice_{slot}_avatar_id") or "").strip(),
+                    "description": str(data.get(f"voice_{slot}_description") or "").strip(),
+                    "transcript": str(data.get(f"voice_{slot}_transcript") or "").strip(),
+                    "audio_path": cand,
+                })
+        return found
+
     @app.get(f"{api}/avatars/voices", include_in_schema=False)
     @guarded
     def list_avatar_voices_route():
@@ -113,7 +168,7 @@ def install_avatar_routes(
 
         rt = _runtime()
         if rt is None:
-            return {"voices": [], "groups": [], "engines": [], "can_generate": False}
+            return {"voices": [], "project_voices": [], "groups": [], "engines": [], "can_generate": False}
         voices = []
         for preset in voice_library.list_voices(rt):
             item = voice_library.serialize_voice(preset)
@@ -123,6 +178,10 @@ def install_avatar_routes(
                 + (f"&v={quote(ver)}" if ver else "")
             )
             voices.append(item)
+        project_voices = [
+            {k: v for k, v in pv.items() if k != "audio_path"}
+            for pv in _soundstage_project_voices(rt)
+        ]
         can_gen = not is_cpu_only()
         engines = [
             {"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"},
@@ -130,6 +189,7 @@ def install_avatar_routes(
         ]
         return {
             "voices": voices,
+            "project_voices": project_voices,
             "groups": voice_library.list_voice_groups(rt),
             "engines": engines,
             "default_engine": shared_vd.ENGINE_QWEN,
@@ -169,9 +229,26 @@ def install_avatar_routes(
 
         voice_key = str(body.get("voice_key") if "voice_key" in body else body.get("default_voice_key") or "").strip()
         rt = _runtime()
-        if voice_key and rt is not None:
-            voice_library.load_voice(voice_key, rt)
         store = avatar_store()
+        if voice_key.startswith("soundstage:"):
+            if rt is None:
+                raise H3Error("Runtime configuration is unavailable.")
+            matched = next((pv for pv in _soundstage_project_voices(rt) if pv["id"] == voice_key), None)
+            if matched is None:
+                raise H3Error("That Soundstage project voice clip could not be found.")
+            host = store.get_avatar(avatar_id)
+            save_name = str(matched["name"] or (host or {}).get("name") or avatar_id).strip()[:60]
+            saved = voice_library.save_voice(
+                save_name,
+                matched["audio_path"],
+                matched["transcript"],
+                rt,
+                description=matched["description"],
+                group="Virtual Hosts",
+            )
+            voice_key = saved.key
+        elif voice_key and rt is not None:
+            voice_library.load_voice(voice_key, rt)
         updated = store.set_default_voice(avatar_id, voice_key)
         status = (
             f"Assigned default voice '{voice_key}' to '{updated['name']}'."
@@ -181,6 +258,7 @@ def install_avatar_routes(
         return {
             "avatar": updated,
             "avatars": store.list_presets(),
+            "voice_key": voice_key,
             "status": status,
         }
 

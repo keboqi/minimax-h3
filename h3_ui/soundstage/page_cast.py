@@ -497,6 +497,56 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         set_clip(name, kind, slot_of(kind, slot, name=name), None)
         return payload(owner_of(request), name)
 
+    @app.post(f"{api}/project/cast/set-host-default-voice", include_in_schema=False)
+    @guarded
+    def set_host_default_voice(name: str, slot: int, request: Request):
+        """Promote this speaker's voice clip (or saved voice) to be its bound Virtual Host's default voice."""
+        from h3_app.audio import library as voice_library
+        from h3_app.virtual_hosts import store as vh_store
+
+        slot = slot_of("voice", slot, name=name)
+        rt = runtime() if runtime is not None else None
+        if rt is None:
+            raise H3Error("Runtime configuration is unavailable.")
+        data, _ = store.soundstage_project(name)
+        avatar_id = str(data.get(f"voice_{slot}_avatar_id") or "").strip()
+        if not avatar_id:
+            raise H3Error("Assign a Virtual Host avatar to this speaker first.")
+        av_store = vh_store.VirtualHostStore.for_runtime(rt)
+        host = av_store.get_avatar(avatar_id)
+        if host is None:
+            raise H3Error(f"Virtual host '{avatar_id}' not found.")
+
+        preset = data.get(f"voice_{slot}_preset")
+        if _is_saved(preset, UPLOAD_VOICE):
+            voice_library.load_voice(preset, rt)
+            voice_key = str(preset)
+        else:
+            audio_path = clip(data.get(f"voice_{slot}_audio"))
+            if not audio_path or not Path(audio_path).is_file():
+                raise H3Error("Generate or upload a voice clip for this speaker first.")
+            save_name = str(data.get(f"voice_{slot}_save_name") or host.get("name") or avatar_id).strip()[:60]
+            transcript = str(data.get(f"voice_{slot}_transcript") or "").strip()
+            description = str(data.get(f"voice_{slot}_description") or "").strip()
+            saved = voice_library.save_voice(
+                save_name,
+                audio_path,
+                transcript,
+                rt,
+                description=description,
+                group="Virtual Hosts",
+            )
+            voice_key = saved.key
+        updated = av_store.set_default_voice(avatar_id, voice_key)
+        out = payload(owner_of(request), name)
+        out.update(
+            avatar=updated,
+            avatars=av_store.list_presets(),
+            voice_key=voice_key,
+            status=f"Set '{voice_key}' as default voice for virtual host '{updated['name']}'.",
+        )
+        return out
+
     @app.post(f"{api}/project/cast/add-character", include_in_schema=False)
     @guarded
     def add_existing_character(name: str, request: Request, body: dict = Body(...)):

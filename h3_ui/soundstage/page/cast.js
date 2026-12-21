@@ -1,7 +1,7 @@
 import {clearDblClick, createPreviewPlayer, prefersReducedMotion} from "./layout.js";
 
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAddExistingCharacter = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAddExistingCharacter = null, openAvatarCreator = null, setHostDefaultVoice = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
   const preview = createPreviewPlayer(() => previewAudio);
   let slotTab = "source";
   const wireLimit = () => (getCastLayout() === "finetune" ? 6 : 5);
@@ -404,6 +404,14 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           ),
           h("div", {class: "h3-av-summary-actions"},
             h("button", {type: "button", class: "btn btn-small", onclick: () => openAvatarPicker(speaker)}, "Choose Avatar…"),
+            av.avatar_id && speaker.clip && setHostDefaultVoice && (!meta?.default_voice_key || speaker.preset !== meta.default_voice_key)
+              ? h("button", {
+                  type: "button",
+                  class: "btn btn-small",
+                  title: "Save this speaker's voice clip and set it as this virtual host's default voice everywhere",
+                  onclick: () => setHostDefaultVoice(slot),
+                }, "Set as Host Default")
+              : null,
             meta?.default_voice_key && speaker.preset !== meta.default_voice_key
               ? h("button", {
                   type: "button",

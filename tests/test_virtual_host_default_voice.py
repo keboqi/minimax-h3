@@ -402,3 +402,53 @@ def test_creation_source_persists_across_cleanup_transfer_and_route(tmp_path: Pa
     assert dst_store.resolve_source_ref_path(res["target_id"]) is not None
 
 
+def test_soundstage_project_voice_promoted_as_host_default_voice(tmp_path: Path):
+    from h3_app.soundstage.results import clips_dir as ss_clips_dir
+    from h3_app.workspace_store import WorkspaceStore
+
+    rt = _make_runtime(tmp_path)
+    ws = WorkspaceStore(tmp_path / "state")
+    cdir = ss_clips_dir(rt.output_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    clip_wav = _make_wav(cdir / "narrator_clip.wav")
+
+    ws.save_soundstage_project("Geometry Mystery", {
+        "shown_slots": 1,
+        "voice_0_save_name": "narrator",
+        "voice_0_audio": clip_wav.name,
+        "voice_0_avatar_id": "host-rin",
+        "voice_0_description": "Warm mid-thirties Mandarin storyteller. Clean dry studio speech, no music or noise.",
+        "voice_0_transcript": "放学后的阳光斜斜地照在创客教室的木桌上。",
+    })
+
+    app = FastAPI()
+    av_store = vh_store.VirtualHostStore.for_runtime(rt)
+    vh_routes.install_avatar_routes(
+        app,
+        api="/avatar/api",
+        avatar_store=lambda: av_store,
+        services=SimpleNamespace(runtime=lambda: rt, store=lambda: ws),
+    )
+    client = TestClient(app)
+
+    list_res = client.get("/avatar/api/avatars/voices")
+    assert list_res.status_code == 200
+    proj_voices = list_res.json()["project_voices"]
+    assert len(proj_voices) == 1
+    pv = proj_voices[0]
+    assert pv["id"] == "soundstage:Geometry Mystery:0"
+    assert pv["name"] == "narrator"
+    assert pv["avatar_id"] == "host-rin"
+
+    assign_res = client.patch("/avatar/api/avatars/host-rin/voice", json={"voice_key": pv["id"]})
+    assert assign_res.status_code == 200
+    assigned_key = assign_res.json()["voice_key"]
+    assert av_store.get_default_voice("host-rin") == assigned_key
+    saved = voice_library.load_voice(assigned_key, rt)
+    assert saved.group == "Virtual Hosts"
+    assert saved.name == "narrator"
+    assert saved.audio.is_file()
+    assert "放学后的阳光" in saved.transcript
+
+
+

@@ -128,7 +128,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   let prefillApplied = false;
   let pendingPrefillStyle = "";
   let liveTalk = null;
-  let voiceCatalog = { voices: [], engines: [], default_engine: "", can_generate: false };
+  let voiceCatalog = { voices: [], project_voices: [], engines: [], default_engine: "", can_generate: false };
   let voiceGenBusy = false;
 
   const suggestVoiceBrief = (item) => {
@@ -148,12 +148,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const data = await req("GET", "/avatars/voices");
       voiceCatalog = {
         voices: Array.isArray(data?.voices) ? data.voices : [],
+        project_voices: Array.isArray(data?.project_voices) ? data.project_voices : [],
         engines: Array.isArray(data?.engines) ? data.engines : [],
         default_engine: data?.default_engine || "",
         can_generate: Boolean(data?.can_generate),
       };
     } catch {
-      voiceCatalog = { voices: [], engines: [], default_engine: "", can_generate: false };
+      voiceCatalog = { voices: [], project_voices: [], engines: [], default_engine: "", can_generate: false };
     }
     const engSel = $("vh-voice-gen-engine");
     if (engSel && voiceCatalog.engines.length) {
@@ -179,9 +180,25 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if (currentKey && !hasCurrent) {
       opts.push(h("option", { value: currentKey, text: `${currentKey} (saved)` }));
     }
-    for (const v of voiceCatalog.voices) {
-      const label = v.group && v.group !== "Global" ? `${v.name} (${v.group})` : v.name;
-      opts.push(h("option", { value: v.key, text: label }));
+    if (voiceCatalog.voices.length) {
+      const libGroup = h("optgroup", { label: "Saved Voice Library" }, voiceCatalog.voices.map((v) => {
+        const label = v.group && v.group !== "Global" ? `${v.name} (${v.group})` : v.name;
+        return h("option", { value: v.key, text: label });
+      }));
+      opts.push(libGroup);
+    }
+    const projVoices = Array.isArray(voiceCatalog.project_voices) ? voiceCatalog.project_voices : [];
+    if (projVoices.length) {
+      const sortedProj = [...projVoices].sort((a, b) => {
+        const aMatch = a.avatar_id === item.id ? 0 : 1;
+        const bMatch = b.avatar_id === item.id ? 0 : 1;
+        return aMatch - bMatch;
+      });
+      const projGroup = h("optgroup", { label: "Soundstage Project Voices (auto-saves to library)" }, sortedProj.map((pv) => {
+        const star = pv.avatar_id === item.id ? "★ " : "";
+        return h("option", { value: pv.id, text: `${star}${pv.name} — ${pv.project}` });
+      }));
+      opts.push(projGroup);
     }
     sel.replaceChildren(...opts);
     sel.value = currentKey;
@@ -1926,8 +1943,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     $("vh-default-voice-select")?.addEventListener("change", safely(async (e) => {
       if (!selectedId) return;
       const voiceKey = String(e.target.value || "").trim();
+      const wasProjectVoice = voiceKey.startsWith("soundstage:");
       const res = await req("PATCH", `/avatars/${encodeURIComponent(selectedId)}/voice`, { voice_key: voiceKey });
       if (res?.avatars) hosts.setCatalog(res.avatars);
+      if (wasProjectVoice) await loadVoiceCatalog();
       syncDefaultVoiceControls(hosts.findAvatar(selectedId));
       liveTalk?.onHostChanged();
       toast?.(res?.status || "Updated default voice.");
