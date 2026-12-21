@@ -736,20 +736,17 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
         timeline.append(entry)
 
     dialogue_active = bool(isinstance(dialogue, dict) and dialogue.get("subtitles"))
-    uses_avatars = bool(
-        dialogue_active
-        and str(dialogue.get("subtitle_style") or "cinema").strip().lower() != "classic"
+    uses_avatars = dialogue_active and any(
+        (sp.get("avatar") or {}).get("avatar_id") and (sp.get("avatar") or {}).get("enabled", True)
+        for sp in dialogue.get("speakers", [])
     )
     avatar_store = None
     if uses_avatars:
-        try:
-            from h3_app.virtual_hosts import store as virtual_host_store
+        from types import SimpleNamespace
+        from h3_app.virtual_hosts.store import VirtualHostStore
 
-            base_root = output_dir or (inferred_stills.parent if inferred_stills is not None else None)
-            if base_root is not None:
-                avatar_store = virtual_host_store.VirtualHostStore(Path(base_root))
-        except Exception:
-            avatar_store = None
+        base_root = output_dir or (inferred_stills.parent if inferred_stills is not None else None)
+        avatar_store = VirtualHostStore.for_runtime(SimpleNamespace(outputs_dir=base_root))
     avatar_tracks_body = (
         json.dumps(dialogue.get("avatar_tracks") or {}, separators=(",", ":")).encode("utf-8")
         if uses_avatars

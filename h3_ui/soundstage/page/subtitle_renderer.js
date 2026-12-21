@@ -398,9 +398,11 @@ export function createUnifiedSubtitleRenderer({
     ctx.shadowOffsetY = 0;
   }
 
-  function drawCharSlot(ctx, entry, time, activeLines, stepDt, nowPlaying) {
+  function drawCharSlot(ctx, entry, time, activeLines, stepDt, nowPlaying, rect = null) {
     let sw, sh, sx, sy;
-    if (style === "vn") {
+    if (rect) {
+      ({ sw, sh, sx, sy } = rect);
+    } else if (style === "vn") {
       const centerMul = entry.slot === "center" ? 0.84 : 1;
       sw = width * (portrait ? 0.48 : 0.34) * avatarScale * centerMul;
       sh = height * (portrait ? 0.46 : 0.76) * avatarScale * centerMul;
@@ -419,30 +421,7 @@ export function createUnifiedSubtitleRenderer({
       sy = height - sh;
       sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
     }
-    const rec = getRig(entry, sw, sh);
-    if (!rec) return;
-    const spkLine = activeLines.find(({line}) => String(line.speaker || "").trim().toLowerCase() === entry.key);
-    if (spkLine && rec.lastLineIdx !== spkLine.index) {
-      rec.lastLineIdx = spkLine.index;
-      applyLineReaction(rec.rig, spkLine.line);
-    }
-    const selfIn = (nowPlaying && entry.speaking)
-      ? sampleSpeakerLip(entry.key, time, activeLines, tracks)
-      : {mouthOpen: 0, vowel: 0};
-    const partnerIn = (!entry.speaking && nowPlaying && activeLines.length > 0)
-      ? {mouthOpen: 0.45, vowel: 0}
-      : {mouthOpen: 0, vowel: 0};
-    rec.rig.mirrored = rec.renderer.flipX;
-    rec.rig.step(stepDt, time, selfIn, partnerIn);
-    rec.renderer.render(rec.rig, {speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0});
-
-    ctx.save();
-    if (!entry.highlighted) {
-      ctx.filter = "brightness(0.72) saturate(0.84)";
-      ctx.globalAlpha = 0.92;
-    }
-    ctx.drawImage(rec.canvas, sx, sy, sw, sh);
-    ctx.restore();
+    if (!renderAvatarRig(ctx, entry, sx, sy, sw, sh, time, activeLines, stepDt, nowPlaying)) return;
 
     if (style === "rpg") {
       const baseFontPx = Math.round(Math.min(width * 0.046, Math.max(width * 0.012, width * 0.0205 * scale)));
@@ -862,10 +841,8 @@ export function createUnifiedSubtitleRenderer({
     const radius = Math.max(14, Math.round(width * 0.0155));
     const tailSize = Math.max(16, Math.round(width * 0.016));
 
-    // Draw only actively speaking (highlighted) virtual hosts so silent bystanders never cause confusion.
     const avatarRects = new Map();
     for (const entry of cast) {
-      if (!entry.highlighted) continue;
       const isCenter = entry.slot === "center";
       const centerMul = isCenter ? 0.84 : 1;
       const sw = width * (portrait ? 0.30 : 0.22) * avatarScale * centerMul;
@@ -1415,7 +1392,36 @@ export function createUnifiedSubtitleRenderer({
     return true;
   }
 
-  const draw = function draw(ctx, time, {cast = [], activeLines = [], primaryLine = null, sounds = []} = {}, options = null) {
+  // Keep native portrait positions where they fit. For larger casts, reserve
+  // a strip below the captions so no two speakers share an avatar position.
+  function draw(ctx, time, scene = {}, options = null) {
+    const cast = scene.cast || [];
+    const nativeLimit = style === "classic" ? 0
+      : ["caption", "kinetic", "lower_third"].includes(style) ? 1
+      : ["vn", "ensemble", "bubble"].includes(style) ? 3 : 2;
+    const maxScale = portrait ? 0.65 : 0.9;
+    if (!cast.length || (cast.length <= nativeLimit
+        && (cast.length === 1 || avatarScale <= maxScale)
+        && (!cast.some(entry => entry.slot === "center") || nativeLimit === 3))) {
+      return drawContent(ctx, time, scene, options);
+    }
+    const cell = width * 0.94 / cast.length;
+    const sw = Math.min(cell * 0.92, width * (portrait ? 0.34 : 0.21) * avatarScale, height * 0.24);
+    const sh = Math.min(height * 0.32, sw * 1.36);
+    const gap = height * 0.015;
+    ctx.save();
+    ctx.translate(0, -sh - gap);
+    drawContent(ctx, time, {...scene, cast: []}, options);
+    ctx.restore();
+    cast.forEach((entry, index) => {
+      const sx = width * 0.03 + cell * (index + 0.5) - sw / 2;
+      drawCharSlot(ctx, entry, options?.animTime ?? time, scene.activeLines || [],
+        options?.dt ?? fixedDt, options?.playing ?? true, { sx, sy: height - sh - gap, sw, sh });
+    });
+    return true;
+  }
+
+  const drawContent = function drawContent(ctx, time, {cast = [], activeLines = [], primaryLine = null, sounds = []} = {}, options = null) {
     const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
     if (style === "classic") {
       if (!linesToShow.length) return false;
@@ -1804,12 +1810,13 @@ export function createUnifiedSubtitleRenderer({
   };
 
   draw.bandFor = (scene) => {
+    if (scene?.cast?.length) return null;
     if (style === "classic") {
       const bandH = Math.ceil(height * 0.36);
       const top = Math.max(0, height - bandH);
       return {y: top, h: height - top};
     }
-    if (style === "cinema" || style === "ensemble" || style === "bubble" || style === "lower_third" || style === "kinetic" || style === "caption" || scene?.cast?.length) return null;
+    if (style === "cinema" || style === "ensemble" || style === "bubble" || style === "lower_third" || style === "kinetic" || style === "caption") return null;
     const bh = style === "vn"
       ? height * SUBTITLE_RENDER_SPEC.styles.vn.heightMaxFrac
       : height * SUBTITLE_RENDER_SPEC.styles.rpg.heightMaxFrac;

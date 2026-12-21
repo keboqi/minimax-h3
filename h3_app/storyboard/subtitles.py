@@ -70,6 +70,7 @@ class SubtitleExportOptions:
     avatar_id: str = ""
     avatar_flip_x: bool = False
     avatar_size: int = DEFAULT_AVATAR_SIZE
+    speaker_avatars: dict[str, str] = field(default_factory=dict)
 
     def rich_options(self) -> RichSubtitleOptions:
         return RichSubtitleOptions(**{f.name: getattr(self, f.name) for f in fields(RichSubtitleOptions)})

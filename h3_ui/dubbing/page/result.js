@@ -97,11 +97,10 @@ function mountDubSubtitleControls(app) {
   const UI = window.H3RichSubtitleUI;
   if (!host || !UI || !window.H3RichSubtitles) return;
   const root = playerRoot();
-  const hasSpeakers = root?.__h3HasMultiSpeakers ? root.__h3HasMultiSpeakers() : false;
   const opts = getDubSubtitleOptions(app);
   const node = UI.renderRichSubtitleControls({
     options: opts,
-    hasSpeakerSeparation: hasSpeakers,
+    speakerNames: root?.__h3SubtitleSpeakers?.() || [],
     avatarApiBase: "/avatar/api",
     compact: true,
     onChange: (next) => {

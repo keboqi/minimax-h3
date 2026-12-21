@@ -2507,6 +2507,7 @@ def export_subtitled_video(
         try:
             proc = run_ffmpeg_with_rich_overlay(
                 cmd,
+                runtime=runtime,
                 lines=dub_rich_lines(player, mode),
                 options=opts,
                 width=size[0],

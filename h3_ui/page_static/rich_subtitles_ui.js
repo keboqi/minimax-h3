@@ -47,7 +47,7 @@
 
   function renderRichSubtitleControls({
     options = {},
-    hasSpeakerSeparation = false,
+    speakerNames = [],
     avatarApiBase = "/avatar/api",
     onChange = () => {},
     compact = false,
@@ -59,6 +59,12 @@
       style, size, opacity, karaoke, show_speaker: showSpeaker, default_speaker: defaultSpeaker,
       show_avatar: showAvatar, avatar_id: avatarId, avatar_size: avatarSize,
     } = current;
+    const names = new Map();
+    for (const speaker of [...Object.keys(current.speaker_avatars), ...speakerNames]) {
+      const name = String(speaker || "").trim();
+      if (name && !names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
+    }
+    const hasSpeakerSeparation = names.size > 0;
     const supportsAvatars = RS.styleUsesAvatars(style);
     const emit = (patch) => onChange({ ...current, ...patch });
 
@@ -84,29 +90,41 @@
     });
 
     if (supportsAvatars && showAvatar) {
-      const avSelect = el("select", {
-        "aria-label": "Virtual host avatar",
-        onchange: (e) => emit({ avatar_id: e.target.value, avatar_mode: "single" }),
-      }, el("option", { value: "", selected: !avatarId }, "Choose a single avatar…"));
-
-      const populate = (list) => {
-        const currentVal = avatarId;
-        avSelect.replaceChildren(
-          el("option", { value: "", selected: !currentVal }, list.length ? "Select an avatar…" : "No avatars found (create in Avatar Studio)"),
-          ...list.map((av) => el("option", { value: av.id, selected: av.id === currentVal }, av.name || av.id)),
-        );
-        if (currentVal && !list.some((a) => a.id === currentVal)) {
-          avSelect.append(el("option", { value: currentVal, selected: true }, currentVal));
-        }
+      const picker = (label, selected, onSelect) => {
+        const select = el("select", {
+          "aria-label": label, onchange: e => onSelect(e.target.value),
+        });
+        const populate = list => {
+          select.replaceChildren(
+            el("option", { value: "", selected: !selected }, list.length ? "No avatar" : "No avatars available"),
+            ...list.map(av => el("option", { value: av.id, selected: av.id === selected }, av.name || av.id)),
+          );
+          if (selected && !list.some(av => av.id === selected)) {
+            select.append(el("option", { value: selected, selected: true }, selected));
+          }
+        };
+        if (cachedAvatars) populate(cachedAvatars);
+        else fetchAvatarPresets(avatarApiBase).then(populate);
+        return el("label", { class: "field small" }, label, select);
       };
-
-      if (Array.isArray(cachedAvatars)) populate(cachedAvatars);
-      else fetchAvatarPresets(avatarApiBase).then(populate);
-
+      const perSpeaker = current.avatar_mode === "per_speaker";
+      avatarSelectWrap.append(el("label", { class: "field small" }, "Avatar assignment",
+        el("select", { onchange: e => emit({ avatar_mode: e.target.value }) },
+          el("option", { value: "single", selected: !perSpeaker }, "One shared avatar"),
+          el("option", { value: "per_speaker", selected: perSpeaker }, "One avatar per speaker"))));
+      if (perSpeaker) {
+        if (!names.size) avatarSelectWrap.append(el("span", { class: "small muted" }, "Add speaker names to your captions to assign avatars."));
+        for (const name of names.values()) {
+          avatarSelectWrap.append(picker(name, current.speaker_avatars[name], id => {
+            const next = { ...current.speaker_avatars, [name]: id };
+            if (!id) delete next[name];
+            emit({ speaker_avatars: next });
+          }));
+        }
+      } else {
+        avatarSelectWrap.append(picker("Virtual host avatar", avatarId, avatar_id => emit({ avatar_id })));
+      }
       avatarSelectWrap.append(
-        el("label", { class: "field small", style: { display: "flex", flexDirection: "column", gap: "3px" } },
-          el("span", { class: "small muted" }, hasSpeakerSeparation ? "Single avatar (shared)" : "Single avatar for all lines"),
-          avSelect),
         el("div", { class: "row", style: { display: "flex", alignItems: "center", gap: "8px" } },
           el("span", { class: "small muted" }, "Avatar size"),
           el("input", {

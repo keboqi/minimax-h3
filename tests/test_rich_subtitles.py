@@ -63,14 +63,15 @@ def test_rich_subtitle_legacy_backdrop_and_single_avatar_mode():
     assert single_av.avatar_id == "host_alice"
     assert single_av.avatar_size == 120
 
-    # Classic style never shows avatars even if show_avatar is toggled on.
+    # Classic only needs the canvas when an avatar is assigned.
     classic_av = RichSubtitleOptions.from_dict({
         "style": "classic",
         "show_avatar": True,
         "avatar_mode": "single",
         "avatar_id": "host_alice",
     })
-    assert classic_av.has_active_avatar is False
+    assert classic_av.has_active_avatar is True
+    assert classic_av.uses_canvas_overlay is True
 
 
 def test_resolve_speaker_label_defaults_to_narrator_when_on():
@@ -186,3 +187,52 @@ def test_dubbing_rich_lines_and_ass_options():
     assert ass_text is not None
     assert "Speaker 1:" in ass_text
     assert "Narrator:" in ass_text
+
+
+def test_per_speaker_avatars_round_trip_and_enable_classic_canvas():
+    options = sb_subtitles.SubtitleExportOptions.from_request({
+        "show_avatar": True, "avatar_mode": "per_speaker",
+        "speaker_avatars": {" Mia ": " host-rin ", "Leo": "host-ren", "Guest": ""},
+    })
+    assert options.speaker_avatars == {"Mia": "host-rin", "Leo": "host-ren"}
+    assert options.rich_options().uses_canvas_overlay
+    assert sb_subtitles.SubtitleExportOptions.from_request(options.to_dict()) == options
+    for patch in ({"show_avatar": False}, {"speaker_avatars": {}}):
+        assert not RichSubtitleOptions.from_dict({**options.to_dict(), **patch}).uses_canvas_overlay
+    with pytest.raises(H3Error):
+        RichSubtitleOptions.from_dict({"speaker_avatars": {"Mia": ["host-rin"]}})
+
+
+def test_classic_soundstage_export_includes_assigned_hosts_only_when_enabled():
+    from h3_ui.soundstage.page_video import dialogue_export_config
+
+    settings = {"subtitles": True, "subtitle_style": "classic"}
+    data = {"shown_slots": 2, "voice_0_avatar_id": "host-rin", "voice_1_avatar_id": "host-ren"}
+    config = dialogue_export_config(data, settings, None)
+    assert [s["avatar"]["avatar_id"] for s in config["speakers"]] == ["host-rin", "host-ren"]
+    data.update(voice_0_avatar_enabled=False, voice_1_avatar_enabled=False)
+    assert dialogue_export_config(data, settings, None) is None
+
+
+def test_overlay_serves_host_models_and_textures():
+    from urllib.request import urlopen
+    from h3_app.rich_subtitle_overlay import _serve_overlay_assets
+
+    class Store:
+        def read_model_json(self, avatar_id):
+            return {"id": avatar_id}
+
+        def read_texture_bytes(self, avatar_id, path, *, small):
+            assert path == "parts/face 1.png" and small
+            return avatar_id.encode(), "image/png"
+
+    server = _serve_overlay_assets(Store())
+    try:
+        base = f"http://127.0.0.1:{server.server_port}/api/avatars"
+        with urlopen(f"{base}/host-rin/model.json", timeout=5) as response:
+            assert response.read() == b'{"id": "host-rin"}'
+        with urlopen(f"{base}/host-ren/tex/parts/face%201.png?size=small", timeout=5) as response:
+            assert response.read() == b"host-ren"
+    finally:
+        server.shutdown()
+        server.server_close()

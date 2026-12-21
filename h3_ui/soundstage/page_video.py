@@ -553,8 +553,6 @@ def dialogue_export_config(
     if not subtitles_on and not always_include:
         return None
     style = str(settings.get("subtitle_style") or DEFAULT_SUBTITLE_STYLE).strip().lower()
-    if style == "classic" and not always_include:
-        return None
     speakers: list[dict] = []
     shown = min(int(data.get("shown_slots") or 1), 16)
     for slot in range(shown):
@@ -574,6 +572,10 @@ def dialogue_export_config(
                 "flip_x": bool(data.get(f"voice_{slot}_avatar_flip")),
             },
         })
+    if style == "classic" and not always_include and not any(
+        sp["avatar"]["enabled"] and sp["avatar"]["avatar_id"] for sp in speakers
+    ):
+        return None
     resolved_timeline = timeline if timeline is not None else (timeline_payload(mix_settings) if mix_settings else {})
     lines = list(resolved_timeline.get("lines") or [])
     avatar_size = settings.get("avatar_size")

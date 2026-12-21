@@ -1,5 +1,5 @@
 // Sound Stage enhanced game-dialogue subtitle & multi-character virtual host stage.
-// Supports 4 styles: classic, vn (Visual Novel), rpg (RPG Portrait Box), cinema (Cinematic Letterbox).
+// All subtitle styles share the same cast and speaker activity.
 
 import {createHostLoader} from "./host_loader.js";
 import {activeSpeech, recentSpeech} from "./stage.js";
@@ -7,6 +7,7 @@ import {activeSoundCaptions, createUnifiedSubtitleRenderer, fitMinCanvasSize, ne
 
 const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
 const CONVERSATION_WINDOW_SEC = 18;
+const SEAT_ORDER = ["left", "right", "center"];
 const SPEAKER_ACCENT_PALETTE = [
   "#fde047", // warm gold
   "#7dd3fc", // sky blue
@@ -40,7 +41,7 @@ export const DIALOGUE_STYLE_OPTIONS = Object.freeze([
   { id: "lower_third", label: "Lower-Third" },
   { id: "caption", label: "Broadcast CC" },
 ]);
-export const AVATAR_FREE_STYLES = new Set(["classic"]);
+export const AVATAR_FREE_STYLES = new Set();
 export const DEFAULT_DIALOGUE_STYLE = "cinema";
 export const DEFAULT_AVATAR_SIZE = 50;
 export const DEFAULT_DIALOGUE_OPACITY = 30;
@@ -141,17 +142,7 @@ export function normalizeDialogueStyle(style) {
 export function resolveDialogueFrame(lines, avatarMap, time, style, {portrait = false, sounds = []} = {}) {
   const norm = normalizeDialogueStyle(style);
   const sfx = norm === "caption" ? activeSoundCaptions(sounds, time) : [];
-  if (styleUsesAvatars(norm)) {
-    return {...computeStageCast(lines, avatarMap, time, norm, {portrait}), sounds, sfx};
-  }
-  const {lit, active} = activeSpeech(lines, time);
-  const activeLines = [];
-  for (const idx of lit) {
-    if (lines[idx].end > time) activeLines.push({index: idx, line: lines[idx]});
-  }
-  const held = !activeLines.length && active >= 0 && lines[active].end + 0.6 > time;
-  const primaryLine = activeLines.at(-1) ?? (held ? {index: active, line: lines[active]} : null);
-  return {cast: [], activeLines, primaryLine, sounds, sfx};
+  return {...computeStageCast(lines, avatarMap, time, norm, {portrait}), sounds, sfx};
 }
 
 export function detectCueReaction(text, cues = "") {
@@ -242,9 +233,9 @@ const seating = new WeakMap();
 
 // Assign seats once per script, independent of playhead order. Prefer opposite
 // sides for frequent partners, especially when they speak over one another.
-function speakerSeats(lines, avatarMap, slots) {
+function speakerSeats(lines, avatarMap) {
   const cached = seating.get(avatarMap);
-  if (cached?.lines === lines && cached.slots === slots) return cached.seats;
+  if (cached?.lines === lines) return cached.seats;
   const partners = new Map();
   let previous = null;
   for (const line of lines) {
@@ -261,19 +252,18 @@ function speakerSeats(lines, avatarMap, slots) {
     previous = {id, end: line.end};
   }
   const seats = new Map();
-  const order = slots === 3 ? ["left", "right", "center"] : ["left", "right"];
-  const usage = new Map(order.map(slot => [slot, 0]));
+  const usage = new Map(SEAT_ORDER.map(slot => [slot, 0]));
   for (const [id, counts] of partners) {
-    const cost = new Map(order.map(slot => [slot, 0]));
+    const cost = new Map(SEAT_ORDER.map(slot => [slot, 0]));
     for (const [partner, weight] of counts) {
       const slot = seats.get(partner);
       if (slot) cost.set(slot, cost.get(slot) + weight);
     }
-    const seat = [...order].sort((a, b) => cost.get(a) - cost.get(b) || usage.get(a) - usage.get(b))[0];
+    const seat = [...SEAT_ORDER].sort((a, b) => cost.get(a) - cost.get(b) || usage.get(a) - usage.get(b))[0];
     seats.set(id, seat);
     usage.set(seat, usage.get(seat) + 1);
   }
-  seating.set(avatarMap, {lines, slots, seats});
+  seating.set(avatarMap, {lines, seats});
   return seats;
 }
 
@@ -283,10 +273,11 @@ function speakerSeats(lines, avatarMap, slots) {
  */
 export function computeStageCast(lines, avatarMap, time, style, { portrait = false } = {}) {
   const normStyle = normalizeDialogueStyle(style);
-  if (!lines?.length || !avatarMap || !styleUsesAvatars(normStyle)) {
+  if (!lines?.length) {
     return { cast: [], activeLines: [], primaryLine: null };
   }
   const selection = activeSpeech(lines, time);
+  avatarMap ??= new Map();
   const cached = scenes.get(avatarMap);
   if (cached && cached.selection === selection && cached.style === normStyle && cached.portrait === portrait &&
       time >= cached.from && time < cached.holdEnd && time - CONVERSATION_WINDOW_SEC <= cached.oldestEnd) {
@@ -304,9 +295,7 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   let oldestEnd = Infinity;
 
   const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
-  const maxSlots = ((normStyle === "vn" || normStyle === "ensemble" || normStyle === "bubble") && !portrait) ? 3 : 2;
-
-  const seats = speakerSeats(lines, avatarMap, maxSlots);
+  const seats = speakerSeats(lines, avatarMap);
   const lastSpokenAt = new Map();
   for (const i of recentSpeech(lines, time, CONVERSATION_WINDOW_SEC)) {
     const ln = lines[i];
@@ -321,8 +310,8 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   // active speaker claim an empty or idle (non-speaking) seat so active speakers stay visible.
   const primaryKey = String(primaryLine?.line.speaker || "").trim().toLowerCase();
   const priority = key => key === primaryKey ? 2 : Number(speakingSet.has(key));
-  const seatOrder = maxSlots === 3 ? ["left", "right", "center"] : ["left", "right"];
   const occupants = new Map();
+  const slots = ["left", "center", "right"];
   const displacedSpeaking = [];
   for (const key of lastSpokenAt.keys()) {
     const slot = seats.get(avatarMap.get(key).avatarId);
@@ -340,14 +329,16 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   if (displacedSpeaking.length) {
     displacedSpeaking.sort((a, b) => priority(b) - priority(a) || lastSpokenAt.get(b) - lastSpokenAt.get(a));
     for (const key of displacedSpeaking) {
-      const targetSlot = seatOrder.find((slot) => !occupants.has(slot))
-        ?? seatOrder
+      const targetSlot = SEAT_ORDER.find((slot) => !occupants.has(slot))
+        ?? SEAT_ORDER
           .filter((slot) => priority(occupants.get(slot)) === 0)
           .sort((a, b) => lastSpokenAt.get(occupants.get(a)) - lastSpokenAt.get(occupants.get(b)))[0];
-      if (targetSlot) occupants.set(targetSlot, key);
+      // Add a position for simultaneous speech when every regular seat is busy.
+      const slot = targetSlot || `extra-${slots.length}`;
+      if (!targetSlot) slots.push(slot);
+      occupants.set(slot, key);
     }
   }
-  const slots = style === "cinema" ? ["right", "left"] : ["left", "center", "right"];
   const cast = slots.filter(slot => occupants.has(slot)).map(slot => {
     const key = occupants.get(slot);
     const info = avatarMap.get(key);
@@ -404,7 +395,7 @@ export function sampleSpeakerLip(speakerKey, time, activeLines, tracks) {
 
 /**
  * Live interactive Sound Stage subtitle & multi-character virtual host overlay controller.
- * Renders all 4 styles (classic, vn, rpg, cinema) onto a single stage canvas via the
+ * Renders all subtitle styles onto a single stage canvas via the
  * Single-Authority Render Spec (subtitle_renderer.js) so preview and export never drift.
  */
 export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChange, loadHost }) {
@@ -587,20 +578,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
       lastDrawSig = "";
     }
     const { avatarMap, ids } = roster;
-    let scene;
-    if (!styleUsesAvatars(style)) {
-      const selection = activeSpeech(lines, time);
-      const activeLines = [];
-      for (const index of selection.lit) {
-        if (lines[index].end > time) activeLines.push({index, line: lines[index]});
-      }
-      const activeIdx = selection.active;
-      const held = !activeLines.length && activeIdx >= 0 && lines[activeIdx].end + 0.6 > time;
-      const primaryLine = activeLines.at(-1) ?? (held ? {index: activeIdx, line: lines[activeIdx]} : null);
-      scene = {cast: [], activeLines, primaryLine, sounds: sounds || []};
-    } else {
-      scene = {...computeStageCast(lines, avatarMap, time, style, { portrait }), sounds: sounds || []};
-    }
+    const scene = {...computeStageCast(lines, avatarMap, time, style, {portrait}), sounds: sounds || []};
     const unchanged = stateRef?.scene === scene && stateRef?.style === style;
     stateRef = {time, playing, style, avatarMap, scene};
     if (unchanged && !status) return;

@@ -72,7 +72,7 @@ const bind = (root) => {
     render();
   };
   root.__h3GetSubtitleOptions = () => ({ ...richOptions });
-  root.__h3HasMultiSpeakers = () => new Set(richCues.map((c) => String(c.speaker || "").trim()).filter(Boolean)).size > 1;
+  root.__h3SubtitleSpeakers = () => richCues.map(c => c.speaker);
   players.set(root, { controller, media: [voice, ...followers], revision: root.dataset.revision, fullscreen, richOverlay });
   const on = (target, name, handler, options) => target?.addEventListener(name, handler, { ...options, signal });
 

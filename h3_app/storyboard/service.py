@@ -1888,6 +1888,7 @@ class StoryboardService:
 
                     process = run_ffmpeg_with_rich_overlay(
                         cmd,
+                        runtime=self.runtime(),
                         lines=subtitles.build_rich_lines(captions, opts),
                         options=rich_opts,
                         width=width,

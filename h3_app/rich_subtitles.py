@@ -7,7 +7,7 @@ used across Soundstage, Storyboard, and Dubbing.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from h3_app.errors import H3Error
@@ -24,7 +24,7 @@ SUBTITLE_STYLES: tuple[tuple[str, str], ...] = (
     ("caption", "Broadcast CC"),
 )
 SUBTITLE_STYLE_IDS: tuple[str, ...] = tuple(key for key, _ in SUBTITLE_STYLES)
-AVATAR_FREE_STYLES: frozenset[str] = frozenset({"classic"})
+AVATAR_FREE_STYLES: frozenset[str] = frozenset()
 
 DEFAULT_SOUNDSTAGE_SUBTITLE_STYLE = "cinema"
 DEFAULT_VIDEO_SUBTITLE_STYLE = "classic"
@@ -80,11 +80,12 @@ class RichSubtitleOptions:
     avatar_id: str = ""
     avatar_flip_x: bool = False
     avatar_size: int = DEFAULT_AVATAR_SIZE
+    speaker_avatars: dict[str, str] = field(default_factory=dict)
 
     @property
     def uses_canvas_overlay(self) -> bool:
         """True when burn-in requires the Canvas overlay renderer rather than plain FFmpeg libass."""
-        return self.style != "classic"
+        return self.style != "classic" or self.has_active_avatar
 
     @property
     def has_active_avatar(self) -> bool:
@@ -92,7 +93,7 @@ class RichSubtitleOptions:
             return False
         if self.avatar_mode == "single":
             return bool(self.avatar_id.strip())
-        return True
+        return bool(self.speaker_avatars)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -154,6 +155,14 @@ class RichSubtitleOptions:
         if avatar_mode not in AVATAR_MODES:
             avatar_mode = "single"
         avatar_id = str(raw.get("avatar_id") or "").strip()
+        assignments = raw.get("speaker_avatars", {})
+        if not isinstance(assignments, dict) or any(
+            not isinstance(name, str) or not isinstance(host, str) for name, host in assignments.items()
+        ):
+            raise H3Error("Choose a virtual host for each speaker.")
+        speaker_avatars = {
+            name.strip(): host.strip() for name, host in assignments.items() if name.strip() and host.strip()
+        }
         avatar_flip_x = bool(raw.get("avatar_flip_x", False))
         avatar_size = clamp_int(
             raw.get("avatar_size"),
@@ -172,6 +181,7 @@ class RichSubtitleOptions:
             show_avatar=show_avatar,
             avatar_mode=avatar_mode,
             avatar_id=avatar_id,
+            speaker_avatars=speaker_avatars,
             avatar_flip_x=avatar_flip_x,
             avatar_size=avatar_size,
         )

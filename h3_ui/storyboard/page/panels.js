@@ -667,7 +667,7 @@
                     h("span", {className: "small muted"},
                       cue.words?.length ? `Word-aligned · ${cue.words.length} words` : "Line-level timing")),
                   h("div", {className: "sub-cue-inputs"},
-                    (options.show_speaker || cue.speaker) ? h("label", {className: "field"}, "Speaker",
+                    (options.show_speaker || cue.speaker || (options.show_avatar && options.avatar_mode === "per_speaker")) ? h("label", {className: "field"}, "Speaker",
                       h("input", {
                         type: "text",
                         value: cue.speaker || "",
@@ -723,7 +723,10 @@
       const RS = globalThis.H3RichSubtitles;
       const RSUI = globalThis.H3RichSubtitleUI;
       const styleLabel = (RS?.DIALOGUE_STYLE_OPTIONS?.find((o) => o.id === subStyle)?.label) || subStyle;
-      const burnKind = subStyle === "classic" ? "Burned ASS" : `Burned ${styleLabel}`;
+      const hasAvatar = options.show_avatar && (options.avatar_mode === "per_speaker"
+        ? Object.values(options.speaker_avatars || {}).some(Boolean) : options.avatar_id);
+      const useAss = subStyle === "classic" && !hasAvatar;
+      const burnKind = useAss ? "Burned ASS" : `Burned ${styleLabel}`;
       const exportSummary = `${state.burnSubtitles ? burnKind : "Soft SRT"} · ${layout} · ${size}%`;
       const previewOrig = (previewCue?.text || "Sample dialogue caption line").trim();
       const previewTrans = (previewCue?.translation || `(${language} translation preview)`).trim();
@@ -732,8 +735,8 @@
         ? previewCue.words
         : previewOrig.split(/\s+/).filter(Boolean).map((w, i, arr) => ({
             text: w,
-            start: i * 0.35,
-            end: (i + 1) * 0.35,
+            start: (previewCue?.start || 0) + i * 0.35,
+            end: (previewCue?.start || 0) + (i + 1) * 0.35,
           }));
       const wordIdx = Math.min(Math.max(0, previewWords.length - 1), state.subtitlePreviewWordIdx ?? Math.floor(previewWords.length / 2));
       const sampleTime = previewWords[wordIdx] ? (Number(previewWords[wordIdx].start) + 0.05) : 0.5;
@@ -754,7 +757,9 @@
           words: previewWords,
         }], layout)[0];
         if (ctx2d && sampleLine) {
+          const puppets = new Map();
           const r = RS.createUnifiedSubtitleRenderer({
+            puppets,
             video: {
               subtitle_style: subStyle,
               subtitle_size: size,
@@ -762,14 +767,33 @@
               karaoke: options.karaoke,
               show_speaker: Boolean(options.show_speaker),
               default_speaker: options.default_speaker,
-              show_avatar: false,
+              show_avatar: Boolean(hasAvatar),
+              avatar_size: options.avatar_size,
             },
             width: 640,
             height: 220,
             fps: 30,
             live: true,
           });
-          r(ctx2d, sampleTime, { cast: [], activeLines: [{ index: 0, line: sampleLine }], primaryLine: { index: 0, line: sampleLine }, sounds: [] });
+          const selected = { index: previewIdx, line: sampleLine };
+          const scene = { cast: [], activeLines: [selected], primaryLine: selected, sounds: [] };
+          r(ctx2d, sampleTime, scene);
+          const avatar = globalThis.H3PodcastAvatar;
+          if (hasAvatar && avatar?.loadPuppet) {
+            const lines = RS.buildStoryboardLines(cues, layout);
+            const map = RS.videoAvatarMap(options);
+            const time = previewCue ? Math.max(previewCue.start, Math.min(sampleTime, previewCue.end - 0.001)) : sampleTime;
+            const frame = RS.computeStageCast(lines.length ? lines : [sampleLine], map, time, subStyle);
+            const ids = new Set(frame.cast.map(entry => entry.avatarId));
+            Promise.allSettled([...ids].map(async id => {
+              const puppet = await avatar.loadPuppet(id, "/avatar/api", true);
+              if (puppet) puppets.set(id, puppet);
+            })).then(() => {
+              if (!previewCanvas.isConnected || !puppets.size) return;
+              ctx2d.clearRect(0, 0, 640, 220);
+              r(ctx2d, time, frame);
+            });
+          }
         }
       }
       const liveCaptionMonitor = h("div", {className: "sub-live-preview", "aria-label": "Live caption appearance preview"},
@@ -779,7 +803,7 @@
         previewCanvas);
       const richControlsNode = RSUI ? RSUI.renderRichSubtitleControls({
         options,
-        hasSpeakerSeparation: cues.some((c) => Boolean(String(c?.speaker || "").trim())),
+        speakerNames: cues.map(cue => cue.speaker),
         avatarApiBase: "/avatar/api",
         onChange: applyRichSubtitleOptions,
       }) : null;
@@ -798,7 +822,7 @@
               renderInspector();
             }, "", {"aria-pressed": String(Boolean(state.burnSubtitles))})),
           h("span", {className: "small muted"}, state.burnSubtitles
-            ? (subStyle === "classic"
+            ? (useAss
               ? "Burns Classic captions into video pixels via fast FFmpeg libass."
               : `Burns ${styleLabel} rich captions into video pixels via single-pass overlay.`)
             : "Muxes switchable SRT tracks into MP4 without re-encoding captions.")),

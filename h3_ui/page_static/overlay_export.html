@@ -26,22 +26,17 @@
 
     const style = RS.normalizeDialogueStyle(options.style ?? options.subtitle_style, "classic");
     const showAvatar = Boolean(options.show_avatar ?? options.showAvatar);
-    const avatarMode = String(options.avatar_mode ?? options.avatarMode ?? "single");
-    const avatarId = String(options.avatar_id ?? options.avatarId ?? "").trim();
     const defaultSpeaker = String(options.default_speaker ?? options.defaultSpeaker ?? "Narrator").trim() || "Narrator";
-    const singleAvatar = (showAvatar && avatarMode === "single" && avatarId)
-      ? { avatarId, flipX: Boolean(options.avatar_flip_x ?? options.avatarFlipX), name: defaultSpeaker }
-      : null;
-
-    const roster = showAvatar && RS.styleUsesAvatars(style)
-      ? RS.dialogueRoster(lines, speakers, { singleAvatar, defaultSpeaker })
-      : { avatarMap: new Map(), ids: new Set() };
+    const avatarMap = RS.videoAvatarMap(options, speakers);
+    const ids = new Set(lines.map(line =>
+      avatarMap.get("__single__")?.avatarId || avatarMap.get(String(line.speaker || "").trim().toLowerCase())?.avatarId
+    ).filter(Boolean));
 
     const puppets = new Map();
     const Av = window.H3PodcastAvatar;
-    if (showAvatar && Av?.loadPuppet && roster.ids.size) {
+    if (showAvatar && Av?.loadPuppet && ids.size) {
       const useSmall = canvas.width < 1920;
-      await Promise.all([...roster.ids].map(async (id) => {
+      await Promise.all([...ids].map(async (id) => {
         try {
           const puppet = await Av.loadPuppet(id, "/api", useSmall);
           if (puppet) {
@@ -78,7 +73,7 @@
       style,
       showAvatar,
       defaultSpeaker,
-      avatarMap: roster.avatarMap,
+      avatarMap,
       puppets,
       portrait: canvas.height > canvas.width,
       linger: Number(options.linger) || 0,

@@ -13,6 +13,7 @@
 ((globalScope) => {
   const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
   const CONVERSATION_WINDOW_SEC = 18;
+  const SEAT_ORDER = ["left", "right", "center"];
   const DEFAULT_SPEAKER_NAME = "Narrator";
   const DEFAULT_AVATAR_SIZE = 50;
   const DEFAULT_DIALOGUE_OPACITY = 30;
@@ -60,13 +61,14 @@
       default_speaker: String(options.default_speaker || "").trim() || DEFAULT_SPEAKER_NAME,
       show_avatar: Boolean(options.show_avatar),
       avatar_mode: options.avatar_mode || "single",
+      speaker_avatars: options.speaker_avatars || {},
       avatar_id: String(options.avatar_id || "").trim(),
       avatar_flip_x: Boolean(options.avatar_flip_x),
       avatar_size: Number(options.avatar_size ?? DEFAULT_AVATAR_SIZE),
     };
   }
 
-  const AVATAR_FREE_STYLES = new Set(["classic"]);
+  const AVATAR_FREE_STYLES = new Set();
 
   const SUBTITLE_RENDER_SPEC = Object.freeze({
     version: 2,
@@ -560,6 +562,23 @@
     return map;
   }
 
+  function videoAvatarMap(options, speakers = []) {
+    if (!(options.show_avatar ?? options.showAvatar)) return new Map();
+    if ((options.avatar_mode ?? options.avatarMode) === "per_speaker") {
+      const assigned = Object.entries(options.speaker_avatars || {}).map(([name, avatar_id]) => ({
+        name, avatar: { avatar_id },
+      }));
+      return buildSpeakerAvatarMap([...assigned, ...speakers]);
+    }
+    return buildSpeakerAvatarMap(speakers, {
+      singleAvatar: {
+        avatarId: options.avatar_id ?? options.avatarId,
+        flipX: options.avatar_flip_x ?? options.avatarFlipX,
+        name: options.default_speaker ?? options.defaultSpeaker,
+      },
+    });
+  }
+
   function dialogueRoster(lines, speakers, opts = {}) {
     const avatarMap = buildSpeakerAvatarMap(speakers, opts);
     const ids = new Set();
@@ -577,9 +596,9 @@
   const scenesCache = new WeakMap();
   const seatingCache = new WeakMap();
 
-  function speakerSeats(lines, avatarMap, slots) {
+  function speakerSeats(lines, avatarMap) {
     const cached = seatingCache.get(avatarMap);
-    if (cached?.lines === lines && cached.slots === slots) return cached.seats;
+    if (cached?.lines === lines) return cached.seats;
     const partners = new Map();
     let previous = null;
     for (const line of lines) {
@@ -596,19 +615,18 @@
       previous = { id, end: line.end };
     }
     const seats = new Map();
-    const order = slots === 3 ? ["left", "right", "center"] : ["left", "right"];
-    const usage = new Map(order.map((slot) => [slot, 0]));
+    const usage = new Map(SEAT_ORDER.map((slot) => [slot, 0]));
     for (const [id, counts] of partners) {
-      const cost = new Map(order.map((slot) => [slot, 0]));
+      const cost = new Map(SEAT_ORDER.map((slot) => [slot, 0]));
       for (const [partner, weight] of counts) {
         const slot = seats.get(partner);
         if (slot) cost.set(slot, cost.get(slot) + weight);
       }
-      const seat = [...order].sort((a, b) => cost.get(a) - cost.get(b) || usage.get(a) - usage.get(b))[0];
+      const seat = [...SEAT_ORDER].sort((a, b) => cost.get(a) - cost.get(b) || usage.get(a) - usage.get(b))[0];
       seats.set(id, seat);
       usage.set(seat, usage.get(seat) + 1);
     }
-    seatingCache.set(avatarMap, { lines, slots, seats });
+    seatingCache.set(avatarMap, { lines, seats });
     return seats;
   }
 
@@ -669,8 +687,7 @@
 
     let oldestEnd = Infinity;
     const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
-    const maxSlots = ((normStyle === "vn" || normStyle === "ensemble" || normStyle === "bubble") && !portrait) ? 3 : 2;
-    const seats = speakerSeats(lines, avatarMap, maxSlots);
+    const seats = speakerSeats(lines, avatarMap);
     const lastSpokenAt = new Map();
     for (const i of recentSpeech(lines, time, CONVERSATION_WINDOW_SEC)) {
       const ln = lines[i];
@@ -682,8 +699,8 @@
 
     const primaryKey = String(primaryLine?.line.speaker || "").trim().toLowerCase();
     const priority = (key) => (key === primaryKey ? 2 : Number(speakingSet.has(key)));
-    const seatOrder = maxSlots === 3 ? ["left", "right", "center"] : ["left", "right"];
     const occupants = new Map();
+    const slots = ["left", "center", "right"];
     const displacedSpeaking = [];
     for (const key of lastSpokenAt.keys()) {
       const slot = seats.get(avatarMap.get(key).avatarId);
@@ -701,14 +718,16 @@
     if (displacedSpeaking.length) {
       displacedSpeaking.sort((a, b) => priority(b) - priority(a) || lastSpokenAt.get(b) - lastSpokenAt.get(a));
       for (const key of displacedSpeaking) {
-        const targetSlot = seatOrder.find((slot) => !occupants.has(slot))
-          ?? seatOrder
+        const targetSlot = SEAT_ORDER.find((slot) => !occupants.has(slot))
+          ?? SEAT_ORDER
             .filter((slot) => priority(occupants.get(slot)) === 0)
             .sort((a, b) => lastSpokenAt.get(occupants.get(a)) - lastSpokenAt.get(occupants.get(b)))[0];
-        if (targetSlot) occupants.set(targetSlot, key);
+        // Add a position for simultaneous speech when every regular seat is busy.
+        const slot = targetSlot || `extra-${slots.length}`;
+        if (!targetSlot) slots.push(slot);
+        occupants.set(slot, key);
       }
     }
-    const slots = normStyle === "cinema" ? ["right", "left"] : ["left", "center", "right"];
     const cast = slots.filter((slot) => occupants.has(slot)).map((slot) => {
       const key = occupants.get(slot);
       const info = avatarMap.get(key);
@@ -1166,9 +1185,11 @@
       return true;
     }
 
-    function drawCharSlot(ctx, entry, time, activeLines, stepDt, nowPlaying) {
+    function drawCharSlot(ctx, entry, time, activeLines, stepDt, nowPlaying, rect = null) {
       let sw, sh, sx, sy;
-      if (style === "vn") {
+      if (rect) {
+        ({ sw, sh, sx, sy } = rect);
+      } else if (style === "vn") {
         const centerMul = entry.slot === "center" ? 0.84 : 1;
         sw = width * (portrait ? 0.48 : 0.34) * avatarScale * centerMul;
         sh = height * (portrait ? 0.46 : 0.76) * avatarScale * centerMul;
@@ -1542,7 +1563,6 @@
 
       const avatarRects = new Map();
       for (const entry of cast) {
-        if (!entry.highlighted) continue;
         const isCenter = entry.slot === "center";
         const centerMul = isCenter ? 0.84 : 1;
         const sw = width * (portrait ? 0.30 : 0.22) * avatarScale * centerMul;
@@ -2215,7 +2235,36 @@
 
     // ---- Main Draw Entry Point (also covers vn, rpg, cinema) ----
 
-    const draw = function draw(ctx, time, { cast = [], activeLines = [], primaryLine = null, sounds = [] } = {}, options = null) {
+    // Keep native portrait positions where they fit. For larger casts, reserve
+    // a strip below the captions so no two speakers share an avatar position.
+    function draw(ctx, time, scene = {}, options = null) {
+      const cast = scene.cast || [];
+      const nativeLimit = style === "classic" ? 0
+        : ["caption", "kinetic", "lower_third"].includes(style) ? 1
+        : ["vn", "ensemble", "bubble"].includes(style) ? 3 : 2;
+      const maxScale = portrait ? 0.65 : 0.9;
+      if (!showAvatar || !cast.length || (cast.length <= nativeLimit
+          && (cast.length === 1 || avatarScale <= maxScale)
+          && (!cast.some(entry => entry.slot === "center") || nativeLimit === 3))) {
+        return drawContent(ctx, time, scene, options);
+      }
+      const cell = width * 0.94 / cast.length;
+      const sw = Math.min(cell * 0.92, width * (portrait ? 0.34 : 0.21) * avatarScale, height * 0.24);
+      const sh = Math.min(height * 0.32, sw * 1.36);
+      const gap = height * 0.015;
+      ctx.save();
+      ctx.translate(0, -sh - gap);
+      drawContent(ctx, time, {...scene, cast: []}, options);
+      ctx.restore();
+      cast.forEach((entry, index) => {
+        const sx = width * 0.03 + cell * (index + 0.5) - sw / 2;
+        drawCharSlot(ctx, entry, options?.animTime ?? time, scene.activeLines || [],
+          options?.dt ?? fixedDt, options?.playing ?? true, { sx, sy: height - sh - gap, sw, sh });
+      });
+      return true;
+    }
+
+    const drawContent = function drawContent(ctx, time, { cast = [], activeLines = [], primaryLine = null, sounds = [] } = {}, options = null) {
       const effectiveCast = showAvatar ? cast : [];
       const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
       if (style === "classic") {
@@ -2763,6 +2812,8 @@
     const puppets = new Map();
     const loadingPuppets = new Set();
 
+    let avatarMap = new Map();
+    let previousOptions, previousSpeakers;
     function ensureAvatarLoaded(avatarId) {
       const id = String(avatarId || "").trim();
       if (!id || puppets.has(id) || loadingPuppets.has(id)) return;
@@ -2871,7 +2922,7 @@
       time = 0,
       playing = false,
       lines = [],
-      speakers = [],
+      speakers,
       sounds = [],
       options = {},
     } = {}) {
@@ -2890,8 +2941,6 @@
 
       const style = normalizeDialogueStyle(options.style ?? options.subtitle_style, DEFAULT_DIALOGUE_STYLE);
       const showAvatar = Boolean(options.show_avatar ?? options.showAvatar);
-      const avatarMode = String(options.avatar_mode ?? options.avatarMode ?? "single");
-      const avatarId = String(options.avatar_id ?? options.avatarId ?? "").trim();
       const defaultSpeaker = String(options.default_speaker ?? options.defaultSpeaker ?? DEFAULT_SPEAKER_NAME).trim() || DEFAULT_SPEAKER_NAME;
 
       const configChanged = renderer.setConfig({
@@ -2908,12 +2957,12 @@
         height: canvas.height,
       });
 
-      const singleAvatar = (showAvatar && avatarMode === "single" && avatarId)
-        ? { avatarId, flipX: Boolean(options.avatar_flip_x ?? options.avatarFlipX), name: defaultSpeaker }
-        : null;
-      const avatarMap = showAvatar
-        ? buildSpeakerAvatarMap(speakers, { singleAvatar, defaultSpeaker })
-        : new Map();
+      if (options !== previousOptions || speakers !== previousSpeakers) {
+        avatarMap = videoAvatarMap(options, speakers);
+        previousOptions = options;
+        previousSpeakers = speakers;
+        lastDrawSig = "";
+      }
       const portrait = canvas.height > canvas.width;
       const scene = resolveDialogueFrame(lines, avatarMap, time, style, {
         portrait,
@@ -2991,6 +3040,7 @@
     detectCueReaction,
     applyLineReaction,
     buildSpeakerAvatarMap,
+    videoAvatarMap,
     dialogueRoster,
     computeStageCast,
     resolveDialogueFrame,

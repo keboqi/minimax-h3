@@ -1,4 +1,5 @@
 import test from "node:test";
+import rich from "../h3_ui/page_static/rich_subtitles.js";
 import assert from "node:assert/strict";
 import {activeSoundCaptions, createUnifiedSubtitleRenderer, fitMinCanvasSize} from "../h3_ui/soundstage/page/subtitle_renderer.js";
 
@@ -78,6 +79,8 @@ test("only paused hosts own an animation loop and switching away cancels it", as
     assert.equal(queued.size, 0);
     stage.sync({...args, playing: false});
     stage.sync({...args, style: "classic"});
+    assert.equal(queued.size, 1);
+    stage.sync({...args, subtitles: false});
     assert.equal(queued.size, 0);
   } finally {
     stage.destroy();
@@ -148,10 +151,10 @@ test("buildSpeakerAvatarMap includes only enabled speakers with an avatar_id", (
   assert.equal(map.has("hidden"), false);
 });
 
-test("classic style returns no avatars on stage", () => {
+test("classic style includes assigned avatars", () => {
   const map = buildSpeakerAvatarMap(SPEAKERS);
   const res = computeStageCast(LINES, map, 1.0, "classic");
-  assert.equal(res.cast.length, 0);
+  assert.equal(res.cast.length, 1);
 });
 
 test("visual novel keeps conversing characters in stable left/right slots and dims listener", () => {
@@ -184,18 +187,18 @@ test("narrator line dims on-stage characters without removing them mid-conversat
   assert.equal(res.cast.every((c) => !c.speaking && !c.highlighted), true);
 });
 
-test("3-character conversation uses 3 slots in vn landscape and caps at 2 in portrait/cinema", () => {
+test("3-character conversation keeps its seats in portrait and cinema", () => {
   const map = buildSpeakerAvatarMap(SPEAKERS);
   const vnLand = computeStageCast(LINES, map, 10.0, "vn", { portrait: false });
   assert.equal(vnLand.cast.length, 3);
   assert.deepEqual(vnLand.cast.map((c) => c.slot), ["left", "center", "right"]);
 
   const vnPort = computeStageCast(LINES, map, 10.0, "vn", { portrait: true });
-  assert.equal(vnPort.cast.length, 2);
+  assert.equal(vnPort.cast.length, 3);
 
   const cinema = computeStageCast(LINES, map, 10.0, "cinema");
-  assert.equal(cinema.cast.length, 2);
-  assert.deepEqual(cinema.cast.map((c) => c.slot), ["right", "left"]);
+  assert.equal(cinema.cast.length, 3);
+  assert.deepEqual(cinema.cast.map((c) => c.slot), ["left", "center", "right"]);
 });
 
 test("sampleSpeakerLip reads 30Hz tracks and falls back to synthetic speech", () => {
@@ -219,11 +222,12 @@ test("simultaneously speaking characters steal an idle seat instead of evicting 
     { slot: 1, name: "Rue", avatar: { avatar_id: "av-rue", enabled: true } },
     { slot: 2, name: "Finch", avatar: { avatar_id: "av-finch", enabled: true } },
   ];
-  // Vale (left) and Rue (right) converse first, so Finch also hashes/assigns to left.
+  speakers.push({ slot: 3, name: "Ash", avatar: { avatar_id: "av-ash", enabled: true } });
   // Then Finch and Vale speak simultaneously while Rue is silent.
   const lines = [
     { speaker: "Vale", start: 0, end: 2, text: "Welcome." },
     { speaker: "Rue", start: 2.2, end: 4, text: "Indeed." },
+    { speaker: "Ash", start: 4.1, end: 4.8, text: "Yes." },
     { speaker: "Finch", start: 5, end: 7, text: "Objection!" },
     { speaker: "Vale", start: 5.5, end: 7.5, text: "Going twice!" },
   ];
@@ -233,7 +237,7 @@ test("simultaneously speaking characters steal an idle seat instead of evicting 
     const names = new Set(cast.map((c) => c.name));
     assert.equal(names.has("Vale"), true);
     assert.equal(names.has("Finch"), true);
-    assert.equal(cast.every((c) => c.speaking), true);
+    assert.deepEqual(new Set(cast.filter(c => c.speaking).map(c => c.name)), new Set(["Vale", "Finch"]));
   }
 });
 
@@ -333,7 +337,7 @@ test("all 5 new subtitle styles normalize, respect avatar mode, and render clean
   assert.equal(styleUsesAvatars("lower_third"), true);
   assert.equal(styleUsesAvatars("kinetic"), true);
   assert.equal(styleUsesAvatars("caption"), true);
-  assert.equal(styleUsesAvatars("classic"), false);
+  assert.equal(styleUsesAvatars("classic"), true);
 
   const lines = [
     { speaker: "Duke", start: 1, end: 3, text: "I bid one pearl.", cues: "stress" },
@@ -496,4 +500,58 @@ test("fitMinCanvasSize preserves aspect ratio for landscape, portrait, and large
   assert.deepEqual(fitMinCanvasSize(45, 80, 120), { w: 120, h: 213 });
   assert.deepEqual(fitMinCanvasSize(320, 180, 120), { w: 320, h: 180 });
   assert.deepEqual(fitMinCanvasSize(0, 0, 68), { w: 68, h: 68 });
+});
+
+test("all subtitle styles draw each simultaneous host once in landscape and portrait", t => {
+  const previous = { document: globalThis.document, avatar: globalThis.H3PodcastAvatar };
+  t.after(() => {
+    globalThis.document = previous.document;
+    globalThis.H3PodcastAvatar = previous.avatar;
+  });
+  globalThis.document = { createElement: () => ({}) };
+  globalThis.H3PodcastAvatar = {
+    HostRigState: class { step() {} },
+    PuppetCanvasRenderer: class {
+      constructor(canvas) { this.canvas = canvas; }
+      setPuppet(puppet) { this.puppet = puppet; this.canvas.id = puppet.id; }
+      render() {}
+    },
+  };
+  for (const count of [2, 3, 4]) {
+    const lines = Array.from({length: count}, (_, i) => ({speaker: "S" + i, start: 0, end: 2, text: "Hello"}));
+    const speakers = lines.map(({speaker}, i) => ({name: speaker, avatar: {avatar_id: "host" + i}}));
+    const assignments = Object.fromEntries(speakers.map(s => [s.name, s.avatar.avatar_id]));
+    const opts = {show_avatar: true, avatar_mode: "per_speaker", speaker_avatars: assignments};
+    for (const [resolve, create, map] of [
+      [computeStageCast, createUnifiedSubtitleRenderer, buildSpeakerAvatarMap(speakers)],
+      [rich.computeStageCast, rich.createUnifiedSubtitleRenderer, rich.videoAvatarMap(opts)],
+    ]) {
+      for (const style of DIALOGUE_STYLES) {
+        for (const [width, height, size] of [
+          [1280, 720, 50], [720, 1280, 50], [1280, 720, 160], [720, 1280, 160],
+        ]) {
+          const scene = resolve(lines, map, 1, style, {portrait: height > width});
+          const label = [style, width, count, size].join("/");
+          assert.equal(scene.cast.length, count, label);
+          const rects = [];
+          const ctx = new Proxy({
+            measureText: text => ({width: text.length * 8}),
+            drawImage: (img, x, y, w, h) => rects.push({id: img.id, x, y, w, h}),
+            createLinearGradient: () => ({addColorStop() {}}),
+          }, {get: (obj, key) => obj[key] ?? (() => {})});
+          const draw = create({
+            video: {...opts, subtitle_style: style, avatar_size: size},
+            getPuppet: id => ({id}), width, height,
+          });
+          draw(ctx, 1, scene);
+          assert.deepEqual(rects.map(r => r.id).sort(), Object.values(assignments), label);
+          let edge = 0;
+          for (const {x, y, w, h} of rects.sort((a, b) => a.x - b.x)) {
+            assert.ok(x >= edge && y >= 0 && x + w <= width && y + h <= height, label);
+            edge = x + w;
+          }
+        }
+      }
+    }
+  }
 });

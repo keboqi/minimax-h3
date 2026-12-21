@@ -18,7 +18,7 @@ from pathlib import Path
 import subprocess
 from threading import Thread
 from typing import Any, Callable
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
@@ -66,17 +66,15 @@ def _serve_overlay_assets(avatar_store=None):
                 target = _VIRTUAL_HOSTS_DIR / "avatar.js"
                 return self._send(200, target.read_bytes(), _ASSET_MIME[".js"])
             if avatar_store is not None and path.startswith("/api/avatars/"):
-                parts = [p for p in path.removeprefix("/api/avatars/").split("/") if p]
+                parts = path.removeprefix("/api/avatars/").split("/", 2)
                 try:
-                    if len(parts) == 2 and parts[1] == "manifest":
-                        data = avatar_store.manifest(parts[0])
+                    if len(parts) == 2 and parts[1] == "model.json":
+                        data = avatar_store.read_model_json(parts[0])
                         return self._send(200, json.dumps(data).encode("utf-8"), _ASSET_MIME[".json"])
-                    if len(parts) >= 3 and parts[1] == "asset":
-                        rel = "/".join(parts[2:])
-                        asset_path = avatar_store.asset_path(parts[0], rel)
-                        if asset_path and asset_path.is_file():
-                            mime = _ASSET_MIME.get(asset_path.suffix.lower(), "application/octet-stream")
-                            return self._send(200, asset_path.read_bytes(), mime)
+                    if len(parts) == 3 and parts[1] == "tex":
+                        small = parse_qs(parsed.query).get("size") == ["small"]
+                        data, mime = avatar_store.read_texture_bytes(parts[0], parts[2], small=small)
+                        return self._send(200, data, mime)
                 except Exception:
                     pass
             return self._send(404, b"Not found", "text/plain; charset=utf-8")
@@ -137,6 +135,7 @@ def run_ffmpeg_with_rich_overlay(
     timeout: float = 3600,
     cwd: str | None = None,
     avatar_store=None,
+    runtime=None,
     status: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess:
     """Execute an FFmpeg command whose stdin receives a transparent PNG overlay stream.
@@ -148,12 +147,9 @@ def run_ffmpeg_with_rich_overlay(
     total_frames = max(1, int(round(max(0.05, float(duration or 0.05)) * fps_val)))
 
     if avatar_store is None and options.has_active_avatar:
-        try:
-            from h3_app.virtual_hosts.store import VirtualHostStore
+        from h3_app.virtual_hosts.store import VirtualHostStore
 
-            avatar_store = VirtualHostStore()
-        except Exception:
-            avatar_store = None
+        avatar_store = VirtualHostStore.for_runtime(runtime)
 
     proc = subprocess.Popen(
         cmd,
