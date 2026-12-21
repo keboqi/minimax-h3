@@ -539,7 +539,7 @@ def test_routes_expose_decision_config_and_forward_auto_regenerate(tmp_path: Pat
 
     cfg = client.get("/avatar/api/avatars/create/config").json()
     assert cfg["decision_available"] is True
-    assert cfg["default_auto_regenerate"] is True
+    assert cfg["default_auto_regenerate"] is False
 
     resp = client.post(
         "/avatar/api/avatars/create/build",
@@ -548,6 +548,48 @@ def test_routes_expose_decision_config_and_forward_auto_regenerate(tmp_path: Pat
     assert resp.status_code == 200
     assert seen_build_kwargs[0]["auto_regenerate"] is False
     assert "1 layer flagged for regeneration" in resp.json()["run"]["result"]["status"]
+
+
+def test_is_better_audit_keeps_cpu_slice_fixes_when_source_issue_caps_overall():
+    base = {
+        "score": 56,
+        "scores": {"cutout": 52, "brows": 58, "gaze": 44, "mouth": 55},
+        "source_issues": [{"source_key": "partmap", "area": "gaze", "score": 44}],
+        "slice_issues": [
+            {"source_key": "partmap", "area": "cutout", "score": 52},
+            {"source_key": "partmap", "area": "brows", "score": 58},
+            {"source_key": "mux_surprised_round", "area": "mouth", "score": 55},
+        ],
+        "flagged_layers": [{"source_key": "partmap"}, {"source_key": "mux_surprised_round"}],
+    }
+    improved = {
+        "score": 56,  # still capped at 44 + 12 by gaze source_issue
+        "scores": {"cutout": 88, "brows": 90, "gaze": 44, "mouth": 86},
+        "source_issues": [{"source_key": "partmap", "area": "gaze", "score": 44}],
+        "slice_issues": [],
+        "flagged_layers": [{"source_key": "partmap"}],
+    }
+    assert vh_decision._is_better_audit(improved, base) is True
+
+
+def test_chroma_key_removes_enclosed_shaded_green_hair_pockets():
+    # Dark brown hair block enclosing a shaded dark-green pocket near the twin-tail/neck boundary
+    rgb = np.full((240, 200, 3), (0, 177, 64), dtype=np.uint8)
+    rgb[40:220, 40:160] = (62, 46, 38)  # hair silhouette
+    rgb[110:145, 52:60] = (32, 86, 40)  # shaded enclosed green pocket (g=86, green_dom=46)
+    _, alpha_bal = slicer._chroma_key_rgba(rgb, mode="balanced")
+    assert int(alpha_bal[125, 56]) == 0
+    # Hair around the pocket must remain opaque
+    assert int(alpha_bal[125, 45]) == 255
+    assert int(alpha_bal[125, 100]) == 255
+
+
+def test_slicer_tuning_eye_mask_pad_clamps_and_describes():
+    t = slicer.SlicerTuning().with_patch({"eye_mask_pad": 2})
+    assert t.eye_mask_pad == 2
+    assert slicer.SlicerTuning().with_patch({"eye_mask_pad": 99}).eye_mask_pad == 6
+    msgs = vh_decision._describe_tuning_patch({"eye_mask_pad": 2})
+    assert any("eye opening mask" in m.lower() for m in msgs)
 
 
 def test_false_positive_partmap_and_subtle_smile_flags_suppressed(tmp_path: Path, monkeypatch):

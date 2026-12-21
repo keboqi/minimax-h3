@@ -1884,7 +1884,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const editModel = pipeline === "nextgen"
         ? "nano_banana"
         : (pipeline === "fast_sheet" ? sheetModel : ($("vh-create-edit-model")?.value || "gpt_image"));
-      const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : true;
+      const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : false;
       try {
         const buildBody = {
           draft_id: draftId,
@@ -1927,7 +1927,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       }
       const name = ($("vh-create-name")?.value || "AI Host").trim();
       const sheetModel = $("vh-create-sheet-model")?.value || "gpt_image_sunburst";
-      const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : true;
+      const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : false;
       const form = new FormData();
       form.append("prompt", prompt);
       form.append("name", name);

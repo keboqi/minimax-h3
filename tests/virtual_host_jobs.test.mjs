@@ -414,7 +414,7 @@ test("one-click generate runs base portrait and auto-rig build in one click with
     pipeline: "compact",
     expression_preset: "full",
     edit_model: "gpt_image",
-    auto_regenerate: true,
+    auto_regenerate: false,
   });
   assert.equal(modal.hidden, true);
 

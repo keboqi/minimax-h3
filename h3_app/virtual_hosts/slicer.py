@@ -26,6 +26,7 @@ class SlicerTuning:
     lid_feather: float = 0.25                # 0.08..0.45 feather width of closed-eyelid ellipse
     clip_lids_below_brows: bool = False      # Mask closed-eyelid alpha cleanly below brows
     iris_erase_dilate: int = 0               # Extra dilation (0..7) when erasing iris onto open sclera
+    eye_mask_pad: int = 0                    # Extra dilation (0..6) on open sclera/iris mask to avoid iris clipping
     mouth_wing_cleanup: str = "standard"     # "standard" | "aggressive" | "off"
     mouth_color_match: bool = False          # Match mouth-patch skin ring RGB to base portrait
     mouth_box_pad: int = 12                  # 6..24 padding around union mouth bounding box
@@ -53,6 +54,8 @@ class SlicerTuning:
             updates["clip_lids_below_brows"] = bool(patch["clip_lids_below_brows"])
         if "iris_erase_dilate" in patch:
             updates["iris_erase_dilate"] = int(np.clip(int(patch["iris_erase_dilate"]), 0, 7))
+        if "eye_mask_pad" in patch:
+            updates["eye_mask_pad"] = int(np.clip(int(patch["eye_mask_pad"]), 0, 6))
         if "mouth_wing_cleanup" in patch and str(patch["mouth_wing_cleanup"]) in ("standard", "aggressive", "off"):
             updates["mouth_wing_cleanup"] = str(patch["mouth_wing_cleanup"])
         if "mouth_color_match" in patch:
@@ -224,24 +227,27 @@ def _chroma_key_rgba(rgb: np.ndarray, *, mode: str = "balanced") -> tuple[np.nda
             except Exception:
                 bg_mask = bg_mask | enclosed_core
 
-        # Also key narrow shaded/anti-aliased chroma-green slits trapped behind thin stray hair strands
-        # near the exterior silhouette border, capped by component area so green clothing stays intact.
+        # Also key narrow shaded/anti-aliased chroma-green slits & enclosed hair-strand pockets
+        # (e.g. between twin-tails, ears, and neck), capped by component area so green clothing stays intact.
         if clean_mode == "tight_green":
-            slit_gdom, slit_g = 42.0, 85.0
+            slit_gdom, slit_g, slit_r_mul, slit_b_mul, border_reach = 42.0, 85.0, 1.45, 1.35, 45
+            max_slit_frac = 0.015
         elif clean_mode == "aggressive_despill":
-            slit_gdom, slit_g = 22.0, 65.0
+            slit_gdom, slit_g, slit_r_mul, slit_b_mul, border_reach = 18.0, 45.0, 1.25, 1.20, 59
+            max_slit_frac = 0.025
         else:
-            slit_gdom, slit_g = 28.0, 75.0
-        near_border = _dilate_mask(bg_mask, size=45) & (~bg_mask)
+            slit_gdom, slit_g, slit_r_mul, slit_b_mul, border_reach = 26.0, 58.0, 1.38, 1.30, 45
+            max_slit_frac = 0.018
+        near_border = _dilate_mask(bg_mask, size=border_reach) & (~bg_mask)
         slit_cand = (
             near_border
             & (green_dom >= slit_gdom)
             & (g >= slit_g)
-            & (g > r * 1.45)
-            & (g > b * 1.35)
+            & (g > r * slit_r_mul)
+            & (g > b * slit_b_mul)
         )
         if np.any(slit_cand):
-            max_slit_px = max(1, int(h * w * 0.015))
+            max_slit_px = max(1, int(h * w * max_slit_frac))
             try:
                 from scipy import ndimage
 
@@ -807,9 +813,9 @@ def _clean_outside_mouth_wings(
     outside_x = (xx < nx0) | (xx >= nx0 + nw)
     if mode == "aggressive":
         lip_guard = _fill_holes(_dilate_mask(changed_mouth, size=1))
-        diff_lim = max(28.0, noise + 20.0)
-        leftover = _dilate_mask(base_mouth_stroke, size=3) & outside_x & (diff_base <= diff_lim) & (~lip_guard)
-        erase = _dilate_mask(leftover, size=9) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
+        diff_lim = max(42.0, noise + 30.0)
+        leftover = _dilate_mask(base_mouth_stroke, size=5) & outside_x & (diff_base <= diff_lim) & (~lip_guard)
+        erase = _dilate_mask(leftover, size=11) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
     else:
         lip_guard = _fill_holes(_dilate_mask(changed_mouth, size=3))
         leftover = base_mouth_stroke & outside_x & (diff_base <= max(20.0, noise + 14.0)) & (~lip_guard)
@@ -1596,6 +1602,8 @@ def slice_and_pack_bcpuppet(
         )
         # Open eye sclera + lashes + iris (keep base_rgb exact at neutral gaze; fill catchlights inside iris)
         scl_opening_bool = _fill_holes((scl_m | ir_m) & (~eye_lashes_pool)) & eye_gate
+        if cfg.eye_mask_pad > 0 and np.any(scl_opening_bool):
+            scl_opening_bool = _dilate_mask(scl_opening_bool, size=(cfg.eye_mask_pad * 2 + 1)) & eye_gate & (~eye_lashes_pool)
         scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
         eye_base_rgb = base_rgb.copy()
         if np.any(ir_m):

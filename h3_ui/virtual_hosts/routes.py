@@ -418,7 +418,7 @@ def install_avatar_routes(
             "available": gpu_ok or any(m["available"] for m in base_models) or any_edit_ok or any_sheet_ok,
             "gpu_available": gpu_ok,
             "decision_available": creator.vh_decision.available(),
-            "default_auto_regenerate": True,
+            "default_auto_regenerate": False,
             "has_library": _library() is not None,
             "engine": "Ideogram 4.6 Dev",
             "base_system_prompt": creator.BASE_RIG_SYSTEM_PROMPT,
@@ -655,7 +655,7 @@ def install_avatar_routes(
         style: str = Form(creator.DEFAULT_AVATAR_STYLE),
         custom_style: str = Form(""),
         sheet_model: str = Form(creator.DEFAULT_FAST_SHEET_MODEL),
-        auto_regenerate: bool = Form(True),
+        auto_regenerate: bool = Form(False),
         seed: int = Form(-1),
         steps: int = Form(12),
         project_id: str = Form(""),
@@ -790,7 +790,7 @@ def install_avatar_routes(
         name = str(body.get("name") or "AI Host").strip()
         expression_preset = str(body.get("expression_preset") or "full").strip().lower()
         snapback = bool(body.get("snapback", True))
-        auto_regenerate = bool(body.get("auto_regenerate", True))
+        auto_regenerate = bool(body.get("auto_regenerate", False))
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
         steps = int(body.get("steps") if body.get("steps") is not None else 12)
         pid = str(body.get("project_id") or "").strip()

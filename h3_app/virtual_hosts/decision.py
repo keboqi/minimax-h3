@@ -979,6 +979,8 @@ def audit_sliced_puppet(
                 slicer_patch["iris_erase_dilate"] = 3
                 slice_issues.append(_issue_entry("gaze", gz_d, "partmap", ["eye_L", "eye_R", "iris_L", "iris_R"], gz_s, gz_p))
             elif gz_d == "eye_mask_broken":
+                slicer_patch["align_partmap"] = True
+                slicer_patch["eye_mask_pad"] = 2
                 if gz_p >= SOURCE_DEFECT_PROB_THRESHOLD or (gz_s is not None and gz_s < AREA_FLAG_SCORE):
                     source_issues.append(_issue_entry("gaze", gz_d, "partmap", ["eye_L", "eye_R"], gz_s, gz_p))
 
@@ -1189,6 +1191,8 @@ def _describe_tuning_patch(patch: Mapping[str, Any]) -> list[str]:
         msgs.append("Expanded closed-eyelid cover to prevent open-eye ghosting" if val > 1.0 else "Tightened closed-eyelid window to prevent brow/nose bleed")
     if patch.get("iris_erase_dilate"):
         msgs.append("Dilated sclera iris fill to remove colored gaze rings")
+    if patch.get("eye_mask_pad"):
+        msgs.append("Expanded eye opening mask to prevent iris clipping")
     if patch.get("mouth_wing_cleanup") == "aggressive":
         msgs.append("Enabled aggressive cleanup of leftover closed-mouth wings")
     elif patch.get("mouth_wing_cleanup") == "off":
@@ -1215,10 +1219,19 @@ def _is_better_audit(cand: Mapping[str, Any], base: Mapping[str, Any]) -> bool:
     b_src = len(base.get("source_issues") or [])
     c_flag = len(cand.get("flagged_layers") or [])
     b_flag = len(base.get("flagged_layers") or [])
+    c_slice = len(cand.get("slice_issues") or [])
+    b_slice = len(base.get("slice_issues") or [])
     if c_score > b_score:
         return True
-    if c_score >= b_score - 2 and (c_src < b_src or c_flag < b_flag):
+    if c_score >= b_score - 2 and (c_src < b_src or c_flag < b_flag or c_slice < b_slice):
         return True
+    # When an unrelated source_issue caps overall score identically on both runs,
+    # still keep CPU slice fixes that meaningfully improve average area scores.
+    if c_score >= b_score - 1 and c_src <= b_src and c_flag <= b_flag:
+        c_vals = [int(v) for v in (cand.get("scores") or {}).values() if isinstance(v, (int, float))]
+        b_vals = [int(v) for v in (base.get("scores") or {}).values() if isinstance(v, (int, float))]
+        if c_vals and b_vals and (sum(c_vals) / len(c_vals)) >= (sum(b_vals) / len(b_vals)) + 2.5:
+            return True
     return False
 
 
