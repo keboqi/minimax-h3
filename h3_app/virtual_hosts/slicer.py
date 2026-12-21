@@ -803,26 +803,61 @@ def _clean_outside_mouth_wings(
     noise: float,
     mode: str = "standard",
 ) -> np.ndarray:
-    """Erase untouched closed-mouth wings sticking horizontally outside a narrower speaking mouth."""
+    """Erase untouched or faintly smudged closed-mouth wings sticking horizontally outside a narrower speaking mouth."""
     if mode == "off" or not (np.any(base_mouth_stroke) and np.any(changed_mouth)):
         return m_rgb
-    nbox = _bbox_of(changed_mouth, pad=0)
-    if not nbox:
+
+    # Estimate clean cheek skin color around the mouth on m_rgb so we can separate the actual drawn
+    # speaking mouth from erased/smudged horizontal closed-mouth wings.
+    stroke_band = _dilate_mask(base_mouth_stroke, size=5)
+    skin_ref = skin_mask & mouth_gate & (~_dilate_mask(base_mouth_stroke, size=7)) & (~changed_mouth)
+    if int(np.count_nonzero(skin_ref)) < 24:
+        skin_ref = skin_mask & (~stroke_band)
+    if not np.any(skin_ref):
         return m_rgb
-    nx0, _ny0, nw, _nh = nbox
-    outside_x = (xx < nx0) | (xx >= nx0 + nw)
-    if mode == "aggressive":
-        lip_guard = _fill_holes(_dilate_mask(changed_mouth, size=1))
-        diff_lim = max(42.0, noise + 30.0)
-        leftover = _dilate_mask(base_mouth_stroke, size=5) & outside_x & (diff_base <= diff_lim) & (~lip_guard)
-        erase = _dilate_mask(leftover, size=11) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
+
+    skin_col = np.median(m_rgb[skin_ref], axis=0).astype(np.float32)
+    skin_luma = float(0.299 * skin_col[0] + 0.587 * skin_col[1] + 0.114 * skin_col[2])
+    m_f = m_rgb.astype(np.float32)
+    dist_skin = np.abs(m_f - skin_col[None, None, :]).mean(axis=2)
+    luma_drop = skin_luma - (0.299 * m_f[..., 0] + 0.587 * m_f[..., 1] + 0.114 * m_f[..., 2])
+    drawn = mouth_gate & ((dist_skin > 18.0) | (luma_drop > 14.0))
+
+    # The speaking mouth body extends above/below the thin closed-mouth line, whereas leftover
+    # closed-mouth wings ('-o-') sit strictly on stroke_band.
+    vert_body = _components_touching_seed(
+        drawn & (~stroke_band),
+        _dilate_mask(base_mouth_stroke, size=15),
+        bridge_size=7,
+    )
+    vbox = _bbox_of(vert_body, pad=0)
+    if vbox:
+        vx0, _vy0, vw, _vh = vbox
+        lip_pad = max(2, min(5, int(round(vw * 0.08))))
+        outside_x = (xx < vx0 - lip_pad) | (xx >= vx0 + vw + lip_pad)
+        lip_guard = _fill_holes(_dilate_mask(vert_body, size=1 if mode == "aggressive" else 3)) & (~outside_x)
+        wing_band = _dilate_mask(base_mouth_stroke, size=7 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & mouth_gate
+        diff_lim = max(42.0, noise + 30.0) if mode == "aggressive" else max(22.0, noise + 14.0)
+        # Catch both untouched dark wings (low diff_base) and partially faded grey smudges (dist_skin/luma_drop > skin).
+        wing_smudge = (dist_skin > (5.0 if mode == "aggressive" else 7.0)) | (luma_drop > (4.0 if mode == "aggressive" else 5.5))
+        leftover = wing_band & ((diff_base <= diff_lim) | wing_smudge)
+        erase = _dilate_mask(leftover, size=9 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
     else:
-        lip_guard = _fill_holes(_dilate_mask(changed_mouth, size=3))
-        leftover = base_mouth_stroke & outside_x & (diff_base <= max(20.0, noise + 14.0)) & (~lip_guard)
-        erase = _dilate_mask(leftover, size=5) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
+        nbox = _bbox_of(changed_mouth, pad=0)
+        if not nbox:
+            return m_rgb
+        nx0, _ny0, nw, _nh = nbox
+        outside_x = (xx < nx0) | (xx >= nx0 + nw)
+        lip_guard = _fill_holes(_dilate_mask(changed_mouth, size=1 if mode == "aggressive" else 3))
+        diff_lim = max(42.0, noise + 30.0) if mode == "aggressive" else max(20.0, noise + 14.0)
+        leftover = _dilate_mask(base_mouth_stroke, size=5 if mode == "aggressive" else 1) & outside_x & (diff_base <= diff_lim) & (~lip_guard)
+        erase = _dilate_mask(leftover, size=11 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
+
     if not np.any(erase):
         return m_rgb
-    clean_skin = skin_mask & (~base_mouth_stroke) & (~changed_mouth) & (~erase)
+    clean_skin = skin_mask & (~stroke_band) & (~drawn) & (~erase)
+    if not np.any(clean_skin):
+        clean_skin = skin_mask & (~base_mouth_stroke) & (~erase)
     return _inpaint_skin_region(m_rgb, erase, clean_skin)
 
 

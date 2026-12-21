@@ -592,6 +592,43 @@ def test_slicer_tuning_eye_mask_pad_clamps_and_describes():
     assert any("eye opening mask" in m.lower() for m in msgs)
 
 
+def test_clean_outside_mouth_wings_erases_both_dark_and_smudged_wings_beside_o():
+    h, w = 120, 140
+    skin = np.array([248, 214, 192], dtype=np.uint8)
+    base = np.full((h, w, 3), skin, dtype=np.uint8)
+    # Wide closed mouth horizontal line from x=40..100 at y=58..61
+    base[58:61, 40:100] = (90, 42, 46)
+    base_stroke = np.zeros((h, w), dtype=bool)
+    base_stroke[58:61, 40:100] = True
+
+    # Round 'o' mouth in the center (x=60..80, y=49..71), PLUS:
+    # - left wing: faintly smudged grey ghost of closed mouth (high diff_base vs base!)
+    # - right wing: untouched dark closed-mouth tip (low diff_base vs base!)
+    m_rgb = np.full((h, w, 3), skin, dtype=np.uint8)
+    m_rgb[58:61, 42:55] = (205, 178, 162)  # faint smudge on left wing
+    m_rgb[58:61, 85:98] = (90, 42, 46)     # untouched dark wing on right
+    yy, xx = np.ogrid[:h, :w]
+    o_mask = ((xx - 70) / 10.0) ** 2 + ((yy - 60) / 11.0) ** 2 <= 1.0
+    m_rgb[o_mask] = (145, 52, 62)
+
+    diff_base = np.abs(m_rgb.astype(np.float32) - base.astype(np.float32)).mean(axis=2)
+    mouth_gate = np.ones((h, w), dtype=bool)
+    skin_mask = np.ones((h, w), dtype=bool)
+    # Note: changed_mouth spans x=40..100 because erasing/smudging the left wing changed pixels!
+    changed_mouth = diff_base > 16.0
+
+    cleaned = slicer._clean_outside_mouth_wings(
+        m_rgb, diff_base, changed_mouth, base_stroke, mouth_gate, skin_mask,
+        np.broadcast_to(np.arange(w)[None, :], (h, w)), noise=0.0, mode="standard",
+    )
+    # Both left faint smudge and right dark wing must be restored to clean peach skin
+    assert float(np.abs(cleaned[59, 48].astype(np.float32) - skin).mean()) < 8.0
+    assert float(np.abs(cleaned[59, 92].astype(np.float32) - skin).mean()) < 8.0
+    # Center 'o' mouth must stay intact
+    assert float(np.abs(cleaned[60, 70].astype(np.float32) - np.array([145, 52, 62])).mean()) < 5.0
+
+
+
 def test_false_positive_partmap_and_subtle_smile_flags_suppressed(tmp_path: Path, monkeypatch):
     _base, _pm, _bald, paths = _write_compact_fixture(tmp_path)
     puppet_bytes, _thumb = slicer.slice_and_pack_bcpuppet(
