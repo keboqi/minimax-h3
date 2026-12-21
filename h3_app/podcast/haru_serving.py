@@ -2518,13 +2518,21 @@ def render_dual_stem_scene(
             use_ref_a, use_ref_b = ref_a_b64, ref_b_b64
         else:
             if clean_ref_a_b64 is None:
-                clean_ref_a_b64 = base64.b64encode(
-                    pcm.encode_wav(chain_reference_samples(preset_a_path, None), SAMPLE_RATE_NATIVE)
-                ).decode("ascii")
+                clean_ref_a_b64 = (
+                    base64.b64encode(
+                        pcm.encode_wav(chain_reference_samples(preset_a_path, None), SAMPLE_RATE_NATIVE)
+                    ).decode("ascii")
+                    if preset_a_path is not None
+                    else ""
+                )
             if clean_ref_b_b64 is None:
-                clean_ref_b_b64 = base64.b64encode(
-                    pcm.encode_wav(chain_reference_samples(preset_b_path, None), SAMPLE_RATE_NATIVE)
-                ).decode("ascii")
+                clean_ref_b_b64 = (
+                    base64.b64encode(
+                        pcm.encode_wav(chain_reference_samples(preset_b_path, None), SAMPLE_RATE_NATIVE)
+                    ).decode("ascii")
+                    if preset_b_path is not None
+                    else ""
+                )
             use_ref_a, use_ref_b = clean_ref_a_b64, clean_ref_b_b64
 
         card_a, card_b, lang_code = compile_scene_cards(
@@ -2538,6 +2546,10 @@ def render_dual_stem_scene(
             backchannel_level_a=attempt_bc_a,
             backchannel_level_b=attempt_bc_b,
         )
+        if str(host_a_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+            card_a["gemini_voice"] = str(host_a_cfg.get("preset_id") or "")
+        if str(host_b_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+            card_b["gemini_voice"] = str(host_b_cfg.get("preset_id") or "")
         if preset_a_transcript:
             card_a["reference_transcript"] = preset_a_transcript
         if preset_b_transcript:
@@ -2625,18 +2637,30 @@ def render_dual_stem_scene(
                 director_tweak=attempt_tweak,
                 language_override=language_override,
             )
-            cont_ref_a = base64.b64encode(
-                pcm.encode_wav(
-                    chain_reference_samples(preset_a_path, raw_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                    SAMPLE_RATE_NATIVE,
-                )
-            ).decode("ascii")
-            cont_ref_b = base64.b64encode(
-                pcm.encode_wav(
-                    chain_reference_samples(preset_b_path, raw_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                    SAMPLE_RATE_NATIVE,
-                )
-            ).decode("ascii")
+            cont_ref_a = (
+                base64.b64encode(
+                    pcm.encode_wav(
+                        chain_reference_samples(preset_a_path, raw_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                        SAMPLE_RATE_NATIVE,
+                    )
+                ).decode("ascii")
+                if preset_a_path is not None
+                else ""
+            )
+            cont_ref_b = (
+                base64.b64encode(
+                    pcm.encode_wav(
+                        chain_reference_samples(preset_b_path, raw_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                        SAMPLE_RATE_NATIVE,
+                    )
+                ).decode("ascii")
+                if preset_b_path is not None
+                else ""
+            )
+            if str(host_a_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+                cont_a["gemini_voice"] = str(host_a_cfg.get("preset_id") or "")
+            if str(host_b_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+                cont_b["gemini_voice"] = str(host_b_cfg.get("preset_id") or "")
 
             reason_lbl = "recovering pause" if stalled_mid else "continuing"
             report_cb(
@@ -2702,18 +2726,30 @@ def render_dual_stem_scene(
                     director_tweak=attempt_tweak,
                     language_override=language_override,
                 )
-                wrap_ref_a = base64.b64encode(
-                    pcm.encode_wav(
-                        chain_reference_samples(preset_a_path, rew_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                        SAMPLE_RATE_NATIVE,
-                    )
-                ).decode("ascii")
-                wrap_ref_b = base64.b64encode(
-                    pcm.encode_wav(
-                        chain_reference_samples(preset_b_path, rew_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                        SAMPLE_RATE_NATIVE,
-                    )
-                ).decode("ascii")
+                wrap_ref_a = (
+                    base64.b64encode(
+                        pcm.encode_wav(
+                            chain_reference_samples(preset_a_path, rew_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                            SAMPLE_RATE_NATIVE,
+                        )
+                    ).decode("ascii")
+                    if preset_a_path is not None
+                    else ""
+                )
+                wrap_ref_b = (
+                    base64.b64encode(
+                        pcm.encode_wav(
+                            chain_reference_samples(preset_b_path, rew_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                            SAMPLE_RATE_NATIVE,
+                        )
+                    ).decode("ascii")
+                    if preset_b_path is not None
+                    else ""
+                )
+                if str(host_a_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+                    wrap_a["gemini_voice"] = str(host_a_cfg.get("preset_id") or "")
+                if str(host_b_cfg.get("preset_id") or "").lower().startswith("gemini:"):
+                    wrap_b["gemini_voice"] = str(host_b_cfg.get("preset_id") or "")
                 report_cb(f"{prefix} · landing clean wrap-up (-{rewound_s:.1f}s rewind)…")
                 wrap_tx: dict[str, str] = {"host_a": "", "host_b": ""}
                 wrap_meta: dict[str, Any] = {}

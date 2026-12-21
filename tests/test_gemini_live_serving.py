@@ -280,3 +280,83 @@ def test_virtual_host_live_config_prepare_and_vision_on_cpu_only(
         and m.get("realtimeInput", {}).get("mediaChunks", [{}])[0].get("data") == "CCCC"
         for m in fake_ws.sent
     )
+
+
+def test_podcast_render_scene_on_cpu_only_with_gemini_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end chapter render on CPU-only Workshop with gemini_live (no local WAV presets)."""
+    monkeypatch.setenv("GEMINI_FREE_API_KEY", "test-free-key")
+    rt = _make_runtime(tmp_path)
+    proj_dir = tmp_path / "pod_proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    proj = podcast_schema.normalize_project({"title": "Gemini Live Test"})
+    proj["serving"]["backend"] = "gemini_live"
+    proj["serving"]["model_path"] = "gemini-live-1"
+    proj["speakers"]["host_a"]["preset_id"] = "gemini:Puck"
+    proj["speakers"]["host_b"]["preset_id"] = "gemini:Kore"
+    proj["scenes"] = [
+        podcast_schema.normalize_scene(
+            {
+                "id": "sc_01",
+                "title": "Cold Open",
+                "target_duration_s": 20,
+                "display_script": [
+                    {"speaker": "host_a", "cue": "Open", "text": "Welcome to the show!"},
+                    {"speaker": "host_b", "cue": "React", "text": "Great to be here!"},
+                ],
+            },
+            0,
+        )
+    ]
+
+    # Return voiced audio frames so render completes without dead-air abort, then mark turn done.
+    pcm_chunk = base64.b64encode((np.ones(FRAME_SAMPLES, dtype="<i2") * 3000).tobytes()).decode("ascii")
+    sockets: list[FakeGeminiWS] = []
+
+    def _connect(url: str, **kwargs: Any) -> FakeGeminiWS:
+        incoming = [{"setupComplete": {}}]
+        for _ in range(160):
+            incoming.append({
+                "serverContent": {
+                    "modelTurn": {
+                        "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm_chunk}}]
+                    },
+                    "outputTranscription": {"text": "Hello! "},
+                }
+            })
+        ws = FakeGeminiWS(url, incoming=incoming, **kwargs)
+        sockets.append(ws)
+        return ws
+
+    with (
+        patch("h3_app.podcast.haru_serving.is_cpu_only", return_value=True),
+        patch("h3_app.podcast.gemini_live_serving.websocket.create_connection", side_effect=_connect),
+        patch.object(gemini_live_serving.GeminiLiveDuplexPair, "open", wraps=gemini_live_serving.GeminiLiveDuplexPair.open) as _spy,
+    ):
+        # Speed up step pacing in test
+        orig_open = gemini_live_serving.GeminiLiveDuplexPair.open
+
+        def _fast_open(*args: Any, **kwargs: Any):
+            kwargs["step_pace_s"] = 0.0
+            return orig_open(*args, **kwargs)
+
+        with patch.object(gemini_live_serving.GeminiLiveDuplexPair, "open", side_effect=_fast_open):
+            res = haru_serving.render_dual_stem_scene(
+                proj,
+                proj_dir,
+                0,
+                rt,
+                free_gpu=lambda: None,
+                auto_qc=False,
+                target_duration_s=20,
+            )
+
+    assert res["scene_id"] == "sc_01"
+    assert Path(res["host_a_wav"]).is_file()
+    assert Path(res["host_b_wav"]).is_file()
+    assert len(sockets) >= 2
+    assert sockets[0].sent[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"
+    assert sockets[1].sent[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
