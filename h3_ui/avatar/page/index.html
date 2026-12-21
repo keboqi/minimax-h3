@@ -964,6 +964,14 @@
                 <button type="button" class="btn quiet" id="btn-vh-copy-prompt">Copy Prompt</button>
                 <button type="button" class="btn vh-layers-trigger" id="btn-vh-next-step2">Step 2: Rig &amp; Pack &rarr;</button>
               </div>
+              <div class="row tight wrap" id="vh-fast-sheet-bar" style="padding:8px 10px;border:1px solid var(--border,rgba(255,255,255,.12));border-radius:8px;align-items:center">
+                <span class="small strong" title="Generates all 6 rig panels (base, partmap, bald, blink+open, smile+wide, surprised+round) on a single sheet in 1 API call—much faster and cheaper for small-view virtual hosts.">Fast 6-in-1 (1 Call)</span>
+                <select id="vh-create-sheet-model" class="field tight" style="flex:1;min-width:210px" aria-label="Fast 6-in-1 contact sheet model">
+                  <option value="gpt_image_sunburst" selected>GPT Image 2.5 Sunburst · Medium (2×3 · 1088×1920)</option>
+                  <option value="nano_banana_2k">Nano Banana 3 · 2K (3×2 · 2048×2048)</option>
+                </select>
+                <button type="button" class="btn primary compact" id="btn-vh-create-fast-sheet" title="Generate all 6 rig panels on a single image, split &amp; pack .bcpuppet in 1 API call.">Fast Generate (1 Call)</button>
+              </div>
             </div>
 
             <div id="vh-create-panel-import" class="stack" style="gap:12px" hidden>
@@ -1006,10 +1014,14 @@
               <span class="small muted">Choose your layer generation engine and expression pack. Raw source edits are retained for selective repair.</span>
             </div>
 
-            <!-- Rigging Pipeline Selector (3 pipelines: Multiplexed, Next-Gen WebGL2, Classic Safe Base) -->
+            <!-- Rigging Pipeline Selector (4 pipelines: Fast 6-in-1 Sheet, Multiplexed, Next-Gen WebGL2, Classic Safe Base) -->
             <div class="stack" style="gap:6px">
               <span class="track-label">Generation &amp; Rig Pipeline</span>
               <div class="vh-expr-cards" id="vh-pipeline-cards" role="radiogroup" aria-label="Generation pipeline">
+                <button type="button" class="vh-choice-card" data-pipeline="fast_sheet" aria-checked="false" role="radio">
+                  <strong>Fast 6-in-1</strong>
+                  <span>1 call · Sunburst / NB3 2K</span>
+                </button>
                 <button type="button" class="vh-choice-card is-selected" data-pipeline="compact" aria-checked="true" role="radio">
                   <strong>Multiplexed</strong>
                   <span>5 edits · SIFT + Blush</span>
@@ -1024,6 +1036,7 @@
                 </button>
               </div>
               <select id="vh-create-pipeline" class="field tight" aria-label="Generation pipeline" hidden>
+                <option value="fast_sheet">Fast 6-in-1 Sheet (.bcpuppet · 1 call)</option>
                 <option value="compact" selected>Fast Multiplexed (.bcpuppet · 5 edits)</option>
                 <option value="nextgen">Next-Gen WebGL2 Rig (NB3 · 5 passes / 25 × 2K layers)</option>
                 <option value="classic">Classic Safe Base (.bcpuppet · 7–12 edits)</option>
@@ -1043,6 +1056,13 @@
                   <option value="nano_banana">Nano Banana 3 (Gemini API)</option>
                   <option value="ideogram46">Ideogram 4.6 Dev (GPU · Snapback)</option>
                   <option value="mai_image">MAI-Image (API)</option>
+                </select>
+              </label>
+              <label class="stack" style="gap:4px" id="vh-step2-sheet-model-wrap" hidden>
+                <span class="small muted">6-in-1 sheet model (1 API call)</span>
+                <select id="vh-step2-sheet-model" class="field tight">
+                  <option value="gpt_image_sunburst" selected>GPT Image 2.5 Sunburst · Medium (2×3 · 1088×1920)</option>
+                  <option value="nano_banana_2k">Nano Banana 3 · 2K (3×2 · 2048×2048)</option>
                 </select>
               </label>
             </div>

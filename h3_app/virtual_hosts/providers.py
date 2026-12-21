@@ -36,6 +36,7 @@ from h3_app.gpt_image import (
 )
 from h3_app.hosted_image import GEMINI_NANO_BANANA_3, HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, hosted_image_endpoint
 from h3_models import QWEN_IMAGE21_MODEL_CHOICES, QWEN_IMAGE21_TEXT_ENCODER_CHOICES
+from .sheet import DEFAULT_FAST_SHEET_MODEL, FAST_SHEET_MODELS, normalize_fast_sheet_model
 
 BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
     "gpt_image": {
@@ -126,6 +127,19 @@ def image_model_available(model_key: str, *, gpu_available: bool) -> bool:
         return bool(gpt_image_credentials().available)
     if model_key in (NANO_BANANA, MAI_IMAGE):
         return hosted_image_endpoint(model_key) is not None
+    return False
+
+
+def fast_sheet_model_available(sheet_model: str) -> bool:
+    """Return True if a Fast 6-in-1 contact-sheet model has configured API credentials."""
+    spec = FAST_SHEET_MODELS.get(sheet_model)
+    if not spec:
+        return False
+    provider = spec.get("provider")
+    if provider == "gpt_image":
+        return bool(gpt_image_credentials().available)
+    if provider == NANO_BANANA:
+        return hosted_image_endpoint(NANO_BANANA) is not None
     return False
 
 
@@ -426,6 +440,51 @@ def _run_ideogram_edit(
     finally:
         for f in staged_files:
             f.unlink(missing_ok=True)
+
+
+def _run_fast_sheet_model(
+    *,
+    sheet_model: str = DEFAULT_FAST_SHEET_MODEL,
+    prompt: str,
+    reference_images: tuple[str, ...] = (),
+    runtime: RuntimeConfig,
+    progress: Callable[[str], None],
+) -> Path:
+    """Generate a single 6-panel contact sheet with GPT Image 2.5 Sunburst or Nano Banana 3 2K."""
+    model_key = normalize_fast_sheet_model(sheet_model)
+    spec = FAST_SHEET_MODELS[model_key]
+    label = spec["label"]
+    refs = tuple(str(p) for p in reference_images if p)
+
+    if spec["provider"] == "gpt_image":
+        creds = gpt_image_credentials()
+        req = GptImageRequest(
+            prompt=prompt,
+            models=(spec["model"],),
+            endpoints=creds.default_endpoints,
+            quality=spec.get("quality", "medium"),
+            width=int(spec["width"]),
+            height=int(spec["height"]),
+            batch_count=1,
+            reference_images=refs,
+        )
+        gen = generate_gpt_image(req, runtime)
+        return _consume_image_generator(gen, progress, label)
+
+    if spec["provider"] == NANO_BANANA:
+        gen = generate_hosted_image(
+            NANO_BANANA,
+            spec["model"],
+            spec.get("resolution", "2K"),
+            1,
+            prompt,
+            list(refs),
+            runtime,
+            aspect_ratio=spec.get("aspect_ratio", "1:1"),
+        )
+        return _consume_image_generator(gen, progress, label)
+
+    raise H3Error(f"Unsupported fast-sheet model '{sheet_model}'.")
 
 
 def _run_layer_edit(

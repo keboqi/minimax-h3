@@ -36,7 +36,7 @@ class LayerPlan:
             "mouth_paths": {k: directory / f"{v}.png" for k, v in self.mouths.items()},
             "expression_paths": {k: directory / f"{v}.png" for k, v in self.expressions.items()},
         }
-        if self.pipeline == "compact":
+        if self.pipeline in ("compact", "fast_sheet"):
             inputs.update(
                 mux_expressions=set(self.expressions),
                 procedural_expressions=PROCEDURAL_EXPRESSIONS if self.expressions else (),
@@ -50,7 +50,7 @@ def layer_plan(pipeline: str, preset: str = "standard", *, saved_dir: Path | Non
     def exists(key: str) -> bool:
         return saved_dir is None or (saved_dir / f"{key}.png").is_file()
 
-    if pipeline == "compact" and exists("mux_lids_open"):
+    if pipeline in ("compact", "fast_sheet") and exists("mux_lids_open"):
         mouths = {"open": "mux_lids_open"}
         expressions = {}
         for mouth, expr in (("wide", "smile"), ("round", "surprised")):
@@ -59,7 +59,7 @@ def layer_plan(pipeline: str, preset: str = "standard", *, saved_dir: Path | Non
                 mouths[mouth] = expressions[expr] = mux
             elif exists(f"mouth_{mouth}"):
                 mouths[mouth] = f"mouth_{mouth}"
-        return LayerPlan("compact", "mux_lids_open", mouths, expressions)
+        return LayerPlan(pipeline, "mux_lids_open", mouths, expressions)
 
     exprs = EXPRESSION_PRESETS.get(preset, EXPRESSION_PRESETS["standard"]) if saved_dir is None else EXPRESSION_PROMPTS
     return LayerPlan(

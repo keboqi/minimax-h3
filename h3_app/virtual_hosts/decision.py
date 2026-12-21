@@ -326,10 +326,11 @@ def _source_key_for_issue(
         return "bald"
     if area in ("brows", "gaze"):
         return "partmap"
+    is_mux = pipeline in ("compact", "fast_sheet")
     if area == "blink":
-        return "mux_lids_open" if pipeline == "compact" else "lids"
+        return "mux_lids_open" if is_mux else "lids"
     if area == "mouth":
-        if pipeline == "compact":
+        if is_mux:
             if viseme in ("open", "half"):
                 return "mux_lids_open"
             if viseme == "wide":
@@ -339,7 +340,7 @@ def _source_key_for_issue(
             return "mux_lids_open"
         return f"mouth_{viseme}" if viseme in ("half", "open", "round", "wide") else "mouth_open"
     if area == "expression":
-        if pipeline == "compact" and has_mux_expr:
+        if is_mux and has_mux_expr:
             if expr_id == "smile":
                 return "mux_smile_wide"
             if expr_id == "surprised":
@@ -1232,7 +1233,7 @@ def _compose_retry_note(
         txt = str(item.get("suggested_note") or "").strip()
         if txt and txt not in notes:
             notes.append(txt)
-    if pipeline == "compact" and source_key.startswith("mux_"):
+    if pipeline in ("compact", "fast_sheet") and source_key.startswith("mux_"):
         areas = {str(i.get("area") or "").split(":", 1)[0] for i in issues}
         if source_key == "mux_lids_open":
             if "blink" in areas and "mouth" not in areas:

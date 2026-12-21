@@ -228,7 +228,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const hit = list.find((m) => m.id === modelId);
       if (hit) return hit.requires_gpu ? canGpu : Boolean(hit.available);
     }
-    if (modelId === "gpt_image" || modelId === "nano_banana" || modelId === "mai_image") return true;
+    if (
+      modelId === "gpt_image" || modelId === "nano_banana" || modelId === "mai_image"
+      || modelId === "gpt_image_sunburst" || modelId === "nano_banana_2k"
+    ) return true;
     return canGpu;
   };
 
@@ -371,7 +374,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if (item) {
         const isNextGen = item.rig_type === "mesh_webgl2";
         $("vh-detail-source").textContent = item.source === "custom"
-          ? (isNextGen ? "Next-Gen WebGL2" : (item.pipeline === "compact" ? "Multiplexed .bcpuppet" : "Custom .bcpuppet"))
+          ? (isNextGen ? "Next-Gen WebGL2" : (item.pipeline === "fast_sheet" ? "Fast 6-in-1 .bcpuppet" : (item.pipeline === "compact" ? "Multiplexed .bcpuppet" : "Custom .bcpuppet")))
           : "BaoCut MIT Preset";
         $("vh-detail-source").className = `pill ${item.source === "custom" ? "good" : "quiet-pill"}`;
       }
@@ -541,6 +544,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   };
 
   const PIPELINE_DESC = {
+    fast_sheet: "1 call · Generates all 6 rig panels (base, partmap, bald, blink+open, smile+wide, surprised+round) on a single sheet with GPT Image 2.5 Sunburst or Nano Banana 3 2K.",
     compact: "5 edits · Spatially multiplexed Blink+Open & Expr+Mouth passes, procedural blush & brow-angle expressions, and SIFT/RANSAC alignment.",
     nextgen: "5 NB3 multi-layer passes · Native-RGBA Bézier ArtMesh (~25 parts), Hardware Stencil masking, MultiPendulum physics & parametric expressions (requires Gemini API key).",
     classic: "7–12 edits · Original per-part edit pipeline kept as the safe baseline for legacy compatibility.",
@@ -563,7 +567,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       $("vh-pipeline-desc").textContent = cfgMatch?.description || PIPELINE_DESC[pipe] || "";
     }
     const isNextGen = pipe === "nextgen";
-    if ($("vh-expr-section")) $("vh-expr-section").hidden = isNextGen;
+    const isFastSheet = pipe === "fast_sheet";
+    if ($("vh-expr-section")) $("vh-expr-section").hidden = isNextGen || isFastSheet;
+    if ($("vh-edit-model-wrap")) $("vh-edit-model-wrap").hidden = isFastSheet;
+    if ($("vh-step2-sheet-model-wrap")) $("vh-step2-sheet-model-wrap").hidden = !isFastSheet;
     if ($("vh-edit-model-label")) {
       $("vh-edit-model-label").textContent = isNextGen
         ? "Multi-layer engine · Uses Nano Banana 3 (Gemini API)"
@@ -576,9 +583,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if (stepsEl) {
       const labels = isNextGen
         ? ["1. P1 Body/Rear", "2. P2+P3 Face/Hair", "3. P4+P5 Eyes/Mouth", "4. Pack WebGL2 Rig"]
-        : (pipe === "compact"
-          ? ["1. Seg + Bald", "2. Mux Blink+Open", "3. Mux Expr+Mouth", "4. SIFT & Pack"]
-          : ["1. Seg + Bald", "2. Blink + Mouths", "3. Expressions", "4. Pack .bcpuppet"]);
+        : (isFastSheet
+          ? ["1. 6-in-1 Sheet", "2. Split & Align", "3. Slice Cuts", "4. Pack .bcpuppet"]
+          : (pipe === "compact"
+            ? ["1. Seg + Bald", "2. Mux Blink+Open", "3. Mux Expr+Mouth", "4. SIFT & Pack"]
+            : ["1. Seg + Bald", "2. Blink + Mouths", "3. Expressions", "4. Pack .bcpuppet"]));
       stepsEl.querySelectorAll("[data-pipe-stage]").forEach((el, idx) => {
         if (labels[idx]) el.textContent = labels[idx];
       });
@@ -638,12 +647,26 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const canGpu = Boolean(isGpu?.());
     const baseModelId = $("vh-create-model")?.value || "gpt_image";
     const pipeline = $("vh-create-pipeline")?.value || "compact";
-    const editModelId = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "gpt_image");
+    const sheetModelId = $("vh-create-sheet-model")?.value || "gpt_image_sunburst";
+    const step2SheetModelId = $("vh-step2-sheet-model")?.value || sheetModelId;
+    const editModelId = pipeline === "nextgen"
+      ? "nano_banana"
+      : (pipeline === "fast_sheet" ? step2SheetModelId : ($("vh-create-edit-model")?.value || "gpt_image"));
     const canBase = isModelUsable(baseModelId, "base_models");
-    const canEdit = isModelUsable(editModelId, "edit_models");
+    const canSheet = isModelUsable(sheetModelId, "fast_sheet_models");
+    const canEdit = pipeline === "fast_sheet"
+      ? isModelUsable(step2SheetModelId, "fast_sheet_models")
+      : isModelUsable(editModelId, "edit_models");
     const isBusy = Boolean(busy);
-    if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu || (canBase && canEdit);
+    if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu || (canBase && canEdit) || canSheet;
     setCreatorStep(creatorStep);
+    const fastSheetBtn = $("btn-vh-create-fast-sheet");
+    if (fastSheetBtn) {
+      fastSheetBtn.disabled = !canSheet || isBusy;
+      fastSheetBtn.textContent = busy === "fast-sheet"
+        ? "Generating 6-in-1 Sheet…"
+        : "Fast Generate (1 Call)";
+    }
     const oneClickBtn = $("btn-vh-create-oneclick");
     if (oneClickBtn) {
       oneClickBtn.disabled = !canBase || !canEdit || isBusy;
@@ -664,19 +687,22 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if (buildBtn) {
       buildBtn.disabled = !canEdit || isBusy || !draft;
       buildBtn.textContent = (busy === "build" || busy === "oneclick-build")
-        ? (pipeline === "nextgen" ? "Splitting Multi-Layer WebGL2 Rig…" : "Auto-Generating Layers & Packing…")
+        ? (pipeline === "nextgen" ? "Splitting Multi-Layer WebGL2 Rig…" : (pipeline === "fast_sheet" ? "Generating & Splitting 6-in-1 Sheet…" : "Auto-Generating Layers & Packing…"))
         : (failedBuildModel === `${pipeline}:${editModelId}`
           ? "2. Retry Build"
           : (pipeline === "nextgen"
             ? "2. Build Next-Gen WebGL2 Rig (.bcpuppet)"
-            : (pipeline === "compact"
-              ? "2. Build Multiplexed .bcpuppet (5 Edits)"
-              : "2. Auto-Generate Layers & Pack .bcpuppet")));
+            : (pipeline === "fast_sheet"
+              ? "2. Build Fast 6-in-1 .bcpuppet (1 Call)"
+              : (pipeline === "compact"
+                ? "2. Build Multiplexed .bcpuppet (5 Edits)"
+                : "2. Auto-Generate Layers & Pack .bcpuppet"))));
       buildBtn.title = failedBuildModel === `${pipeline}:${editModelId}`
         ? "Reuse matching saved layers and regenerate failed or missing ones." : "";
     }
     for (const id of [
-      "vh-create-model", "vh-create-edit-model", "vh-create-pipeline", "vh-create-style", "vh-create-custom-style",
+      "vh-create-model", "vh-create-edit-model", "vh-create-sheet-model", "vh-step2-sheet-model",
+      "vh-create-pipeline", "vh-create-style", "vh-create-custom-style",
       "vh-create-expr", "vh-create-prompt", "vh-create-ref", "vh-create-upload-base", "vh-create-name", "vh-create-auto-regen",
       "btn-vh-copy-prompt", "btn-vh-copy-prompt-import", "btn-vh-create-media-refresh",
     ]) {
@@ -938,6 +964,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
           }
         }
       }
+      if (Array.isArray(cfg?.fast_sheet_models)) {
+        for (const selId of ["vh-create-sheet-model", "vh-step2-sheet-model"]) {
+          if ($(selId)) {
+            $(selId).replaceChildren(...cfg.fast_sheet_models.map((m) =>
+              h("option", { value: m.id, selected: m.id === cfg.default_fast_sheet_model, text: m.label }),
+            ));
+          }
+        }
+      }
       if (Array.isArray(cfg?.styles) && $("vh-create-style")) {
         const curStyle = (pendingPrefillStyle && cfg.styles.some((s) => s.id === pendingPrefillStyle))
           ? pendingPrefillStyle
@@ -954,7 +989,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if (cfg?.default_expression_preset && $("vh-create-expr")) {
         $("vh-create-expr").value = cfg.default_expression_preset;
       }
-      syncPipelineCards();
+      syncPipelineUi();
       syncExprCards();
       syncCreatorButtons();
       if (layersData) {
@@ -1769,6 +1804,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     $("vh-create-style")?.addEventListener("change", () => syncCreatorButtons());
     $("vh-create-model")?.addEventListener("change", () => syncCreatorButtons());
     $("vh-create-edit-model")?.addEventListener("change", () => syncCreatorButtons());
+    $("vh-create-sheet-model")?.addEventListener("change", (e) => {
+      if ($("vh-step2-sheet-model")) $("vh-step2-sheet-model").value = e.target.value;
+      syncCreatorButtons();
+    });
+    $("vh-step2-sheet-model")?.addEventListener("change", (e) => {
+      if ($("vh-create-sheet-model")) $("vh-create-sheet-model").value = e.target.value;
+      syncCreatorButtons();
+    });
     $("vh-create-source-seg")?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-src]");
       if (!btn || busy) return;
@@ -1837,17 +1880,22 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const name = ($("vh-create-name")?.value || "AI Host").trim();
       const pipeline = $("vh-create-pipeline")?.value || "compact";
       const expr = $("vh-create-expr")?.value || "full";
-      const editModel = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "gpt_image");
+      const sheetModel = $("vh-step2-sheet-model")?.value || $("vh-create-sheet-model")?.value || "gpt_image_sunburst";
+      const editModel = pipeline === "nextgen"
+        ? "nano_banana"
+        : (pipeline === "fast_sheet" ? sheetModel : ($("vh-create-edit-model")?.value || "gpt_image"));
       const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : true;
       try {
-        const started = await req("POST", "/avatars/create/build", {
+        const buildBody = {
           draft_id: draftId,
           name,
           pipeline,
           expression_preset: expr,
           edit_model: editModel,
           auto_regenerate: autoRegenerate,
-        });
+        };
+        if (pipeline === "fast_sheet") buildBody.sheet_model = sheetModel;
+        const started = await req("POST", "/avatars/create/build", buildBody);
         const done = await waitForVhRun(started.run.id, (r) => {
           const st = r?.progress?.stage || r?.status || "Building layers…";
           const pct = typeof r?.progress?.percent === "number" ? r.progress.percent : null;
@@ -1868,6 +1916,52 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         throw err;
       }
     };
+
+    $("btn-vh-create-fast-sheet")?.addEventListener("click", safely(async () => {
+      if (busy) return;
+      const prompt = ($("vh-create-prompt")?.value || "").trim();
+      const refFile = activeRefFile();
+      if (!prompt && !refFile) {
+        toast?.("Enter a character description or choose a reference image first.", true);
+        return;
+      }
+      const name = ($("vh-create-name")?.value || "AI Host").trim();
+      const sheetModel = $("vh-create-sheet-model")?.value || "gpt_image_sunburst";
+      const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : true;
+      const form = new FormData();
+      form.append("prompt", prompt);
+      form.append("name", name);
+      form.append("style", $("vh-create-style")?.value || DEFAULT_STYLE);
+      form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
+      form.append("sheet_model", sheetModel);
+      form.append("auto_regenerate", String(autoRegenerate));
+      if (refFile) form.append("reference_image", refFile);
+      busy = "fast-sheet";
+      syncCreatorButtons("Generating 6-in-1 sheet (1 call)…");
+      try {
+        const started = await req("POST", "/avatars/create/fast-sheet", form, { form: true });
+        const done = await waitForVhRun(started.run.id, (r) => {
+          const st = r?.progress?.stage || r?.status || "Generating 6-in-1 sheet…";
+          const pct = typeof r?.progress?.percent === "number" ? r.progress.percent : null;
+          if ($("vh-create-status")) $("vh-create-status").textContent = pct !== null ? `${st} (${pct}%)` : st;
+          updateRigPipeline(pct, st);
+        });
+        updateRigPipeline(100, "Packed");
+        const res = done?.result || {};
+        hosts.setCatalog(res.avatars);
+        await selectHost(res.avatar?.id || hosts.getCatalog()[0]?.id || "", { forceReload: true, showAutoFixesOnce: true });
+        if ($("vh-create-status")) $("vh-create-status").textContent = "Packed ✓";
+        failedBuildModel = "";
+        toast?.(res.status || `Created Fast 6-in-1 host '${name}'!`);
+        closeModal();
+      } catch (err) {
+        if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
+        throw err;
+      } finally {
+        busy = "";
+        syncCreatorButtons();
+      }
+    }));
 
     $("btn-vh-create-oneclick")?.addEventListener("click", safely(async () => {
       if (busy) return;

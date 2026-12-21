@@ -236,6 +236,15 @@ EXPRESSION_PRESETS: dict[str, tuple[str, ...]] = {
 PROCEDURAL_EXPRESSIONS: tuple[str, ...] = ("shy", "angry", "sad")
 
 BUILD_PIPELINES: dict[str, dict[str, Any]] = {
+    "fast_sheet": {
+        "id": "fast_sheet",
+        "label": "Fast 6-in-1 Sheet (.bcpuppet · 1 call)",
+        "short_label": "Fast 6-in-1 (1 call)",
+        "description": "Generates all 6 rig panels (base, partmap, bald, blink+open, smile+wide, surprised+round) on a single sheet using GPT Image 2.5 Sunburst or Nano Banana 3 2K—fastest & lowest cost.",
+        "rig_type": "baocut_v1",
+        "requires_nano_banana": False,
+        "is_fast_sheet": True,
+    },
     "compact": {
         "id": "compact",
         "label": "Fast Multiplexed (.bcpuppet · 5 edits)",

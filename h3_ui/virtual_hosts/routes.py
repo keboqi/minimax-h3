@@ -382,15 +382,40 @@ def install_avatar_routes(
         )
         nb3_ok = creator.image_model_available("nano_banana", gpu_available=gpu_ok)
         any_edit_ok = any(m["available"] for m in edit_models)
+        fast_sheet_models = [
+            {
+                "id": mid,
+                "label": spec["label"],
+                "short_label": spec["short_label"],
+                "provider": spec["provider"],
+                "width": spec["width"],
+                "height": spec["height"],
+                "cols": spec["cols"],
+                "rows": spec["rows"],
+                "requires_gpu": False,
+                "supports_i2i": True,
+                "available": creator.fast_sheet_model_available(mid),
+            }
+            for mid, spec in creator.FAST_SHEET_MODELS.items()
+        ]
+        default_fast_sheet = (
+            creator.DEFAULT_FAST_SHEET_MODEL
+            if creator.fast_sheet_model_available(creator.DEFAULT_FAST_SHEET_MODEL)
+            else next((m["id"] for m in fast_sheet_models if m["available"]), creator.DEFAULT_FAST_SHEET_MODEL)
+        )
+        any_sheet_ok = any(m["available"] for m in fast_sheet_models)
         pipelines = [
             {
                 **spec,
-                "available": nb3_ok if spec.get("requires_nano_banana") else any_edit_ok,
+                "available": (
+                    nb3_ok if spec.get("requires_nano_banana")
+                    else (any_sheet_ok if spec.get("is_fast_sheet") else any_edit_ok)
+                ),
             }
             for spec in creator.BUILD_PIPELINES.values()
         ]
         return {
-            "available": gpu_ok or any(m["available"] for m in base_models) or any_edit_ok,
+            "available": gpu_ok or any(m["available"] for m in base_models) or any_edit_ok or any_sheet_ok,
             "gpu_available": gpu_ok,
             "decision_available": creator.vh_decision.available(),
             "default_auto_regenerate": True,
@@ -401,6 +426,8 @@ def install_avatar_routes(
             "default_base_model": default_base,
             "edit_models": edit_models,
             "default_edit_model": default_edit,
+            "fast_sheet_models": fast_sheet_models,
+            "default_fast_sheet_model": default_fast_sheet,
             "pipelines": pipelines,
             "default_pipeline": "compact",
             "default_expression_preset": "full",
@@ -619,17 +646,136 @@ def install_avatar_routes(
             raise
         return {"run": public_run(run, pid or "avatar_creator")}
 
+    @app.post(f"{api}/avatars/create/fast-sheet", include_in_schema=False)
+    @guarded
+    async def create_avatar_fast_sheet_route(
+        request: Request,
+        prompt: str = Form(""),
+        name: str = Form("AI Host"),
+        style: str = Form(creator.DEFAULT_AVATAR_STYLE),
+        custom_style: str = Form(""),
+        sheet_model: str = Form(creator.DEFAULT_FAST_SHEET_MODEL),
+        auto_regenerate: bool = Form(True),
+        seed: int = Form(-1),
+        steps: int = Form(12),
+        project_id: str = Form(""),
+        role: str = Form(""),
+        reference_image: UploadFile | None = File(None),
+    ):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        model_key = creator.normalize_fast_sheet_model(sheet_model)
+        spec = creator.FAST_SHEET_MODELS[model_key]
+        if not creator.fast_sheet_model_available(model_key):
+            raise H3Error(f"{spec['label']} is not configured. Check your API credentials in System / .env.")
+        owner = owner_of(request)
+        session = session_of(request)
+        pid = str(project_id or "").strip()
+        target_role = str(role or "").strip()
+        proj = load_project(pid) if (pid and load_project is not None) else None
+
+        ref_tmp_path: Path | None = None
+        if reference_image is not None and reference_image.filename:
+            raw_ref = await reference_image.read(20 * 1024 * 1024 + 1)
+            if len(raw_ref) > 20 * 1024 * 1024:
+                raise H3Error("Reference image exceeds the 20 MB limit.")
+            if raw_ref:
+                suffix = Path(reference_image.filename).suffix.lower() or ".png"
+                tmp_file = tempfile.NamedTemporaryFile(prefix="h3_av_sheet_ref_", suffix=suffix, delete=False)
+                tmp_file.write(raw_ref)
+                tmp_file.close()
+                ref_tmp_path = Path(tmp_file.name)
+
+        rt = services.runtime()
+        av_store = avatar_store()
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            try:
+                def _report(msg: str) -> None:
+                    pct = 25 if msg.startswith("[1/") else (65 if msg.startswith("[2/") else 85)
+                    if set_run_progress:
+                        set_run_progress(active_run.id, stage=msg, percent=pct)
+
+                yield f"Generating Fast 6-in-1 virtual host with {spec['short_label']}…"
+                entry = creator.generate_fast_sheet_avatar(
+                    avatar_store=av_store,
+                    user_prompt=prompt,
+                    name=name,
+                    style=style,
+                    custom_style=custom_style,
+                    sheet_model=model_key,
+                    reference_image_path=ref_tmp_path,
+                    auto_regenerate=bool(auto_regenerate),
+                    seed=seed,
+                    steps=steps,
+                    services=None,
+                    runtime=rt,
+                    project=proj,
+                    report=_report,
+                )
+                dec = entry.get("decision") if isinstance(entry.get("decision"), dict) else None
+                flagged = list((dec or {}).get("flagged_layers") or [])
+                if dec and flagged:
+                    status_msg = (
+                        f"Created Fast 6-in-1 host '{entry['name']}' (Smart QC {dec.get('score', '?')}/100) — "
+                        f"{len(flagged)} layer{'s' if len(flagged) != 1 else ''} flagged in Layer Workbench."
+                    )
+                elif dec:
+                    status_msg = f"Created Fast 6-in-1 host '{entry['name']}' (Smart QC {dec.get('score', '?')}/100 · {dec.get('label', 'OK')})!"
+                else:
+                    status_msg = f"Created Fast 6-in-1 host '{entry['name']}' in 1 call!"
+                res_payload: dict[str, Any] = {
+                    "avatar": entry,
+                    "avatars": av_store.list_presets(),
+                    "status": status_msg,
+                }
+                if pid and target_role and assign is not None:
+                    res_payload.update(assign(owner, pid, target_role, entry["id"]))
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage="Virtual host ready", percent=100)
+                active_run.result = res_payload
+                yield res_payload["status"]
+            finally:
+                if ref_tmp_path is not None:
+                    ref_tmp_path.unlink(missing_ok=True)
+
+        try:
+            run = launch_job(
+                owner=owner,
+                session=session,
+                project_id=pid or "avatar_creator",
+                kind="avatar_fast_sheet",
+                family=spec["family"],
+                values=[],
+                status=f"Generating Fast 6-in-1 sheet with {spec['short_label']}…",
+                work_gen=_work,
+                conflict_key=f"sheet:{secrets.token_hex(6)}",
+            )
+        except Exception:
+            if ref_tmp_path is not None:
+                ref_tmp_path.unlink(missing_ok=True)
+            raise
+        return {"run": public_run(run, pid or "avatar_creator")}
+
     @app.post(f"{api}/avatars/create/build", include_in_schema=False)
     @guarded
     def create_avatar_build_route(request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
         pipeline = creator.normalize_pipeline(body.get("pipeline"))
+        sheet_model = creator.normalize_fast_sheet_model(body.get("sheet_model"))
         if pipeline == "nextgen":
             edit_key = "nano_banana"
             if not creator.image_model_available("nano_banana", gpu_available=_gpu_image_services() is not None):
                 raise H3Error("Next-Gen WebGL2 rig requires Nano Banana 3 (configure GEMINI_API_KEY in System).")
             edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
+            gen_services = None
+        elif pipeline == "fast_sheet":
+            s_spec = creator.FAST_SHEET_MODELS[sheet_model]
+            if not creator.fast_sheet_model_available(sheet_model):
+                raise H3Error(f"{s_spec['label']} is not configured. Check your API credentials in System / .env.")
+            edit_key = s_spec["provider"]
+            edit_spec = {"label": s_spec["short_label"], "family": s_spec["family"], "requires_gpu": False}
             gen_services = None
         else:
             raw_edit_model = str(body.get("edit_model") or creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
@@ -673,6 +819,7 @@ def install_avatar_routes(
                 expression_preset=expression_preset,
                 edit_model=edit_key,
                 pipeline=pipeline,
+                sheet_model=sheet_model,
                 snapback=snapback,
                 auto_regenerate=auto_regenerate,
                 seed=seed,

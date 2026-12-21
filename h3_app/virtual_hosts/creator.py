@@ -38,9 +38,16 @@ from .prompts import (
     build_base_portrait_prompt, resolve_avatar_style,
 )
 from .providers import (
-    BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, DEFAULT_PARTMAP_MODEL, EDIT_IMAGE_MODELS,
-    _run_base_image_model, _run_layer_edit, image_model_available as image_model_available,
+    BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, DEFAULT_FAST_SHEET_MODEL,
+    DEFAULT_PARTMAP_MODEL, EDIT_IMAGE_MODELS, FAST_SHEET_MODELS,
+    _run_base_image_model, _run_fast_sheet_model, _run_layer_edit,
+    fast_sheet_model_available as fast_sheet_model_available,
+    image_model_available as image_model_available,
     layer_edit_concurrency, private_image_runtime,
+)
+from .sheet import (
+    SHEET_PANEL_KEYS, align_sheet_panels, build_fast_sheet_prompt,
+    normalize_fast_sheet_model as normalize_fast_sheet_model, split_contact_sheet,
 )
 from .slicer import LayerQualityError, _chroma_key_rgba, slice_and_pack_bcpuppet, validate_partmap
 
@@ -339,7 +346,11 @@ def normalize_pipeline(raw: str | None) -> str:
 
 def pipeline_step_count(pipeline: str, expression_preset: str = "standard") -> int:
     pipe = normalize_pipeline(pipeline)
-    return 5 if pipe == "nextgen" else len(layer_plan(pipe, expression_preset).keys)
+    if pipe == "nextgen":
+        return 5
+    if pipe == "fast_sheet":
+        return 2
+    return len(layer_plan(pipe, expression_preset).keys)
 
 
 def _pack_rendered_layers(
@@ -423,6 +434,151 @@ def _save_nextgen_sources(
     return sdir
 
 
+def _generate_and_split_sheet(
+    *,
+    ddir: Path,
+    sheet_model: str,
+    prompt: str,
+    reference_images: tuple[str, ...],
+    reference_base: Image.Image | None,
+    runtime: RuntimeConfig,
+    report: Callable[[str], None],
+) -> tuple[int, int]:
+    """Run one 6-in-1 sheet generation call, split into 6 aligned PNG layers, and return (width, height)."""
+    model_key = normalize_fast_sheet_model(sheet_model)
+    spec = FAST_SHEET_MODELS[model_key]
+    report(f"[1/2] Generating 6-in-1 contact sheet with {spec['short_label']}…")
+    with private_image_runtime(runtime) as private:
+        sheet_out = _run_fast_sheet_model(
+            sheet_model=model_key,
+            prompt=prompt,
+            reference_images=reference_images,
+            runtime=private,
+            progress=lambda _m: None,
+        )
+        sheet_dst = ddir / "sheet.png"
+        shutil.copyfile(sheet_out, sheet_dst)
+
+    report("[2/2] Splitting & aligning 6 rig panels…")
+    with Image.open(sheet_dst) as sheet_im:
+        raw_panels = split_contact_sheet(sheet_im, cols=int(spec["cols"]), rows=int(spec["rows"]))
+    aligned = align_sheet_panels(raw_panels, reference_base=reference_base)
+    for key in SHEET_PANEL_KEYS:
+        aligned[key].save(ddir / f"{key}.png", "PNG")
+    bw, bh = aligned["base"].size
+    if not (ddir / "base_preview.png").is_file():
+        base_arr = np.asarray(aligned["base"].convert("RGB"), dtype=np.uint8)
+        prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
+        Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(ddir / "base_preview.png", "PNG")
+    return bw, bh
+
+
+def generate_fast_sheet_avatar(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    user_prompt: str,
+    name: str = "AI Host",
+    style: str = DEFAULT_AVATAR_STYLE,
+    custom_style: str = "",
+    sheet_model: str = DEFAULT_FAST_SHEET_MODEL,
+    reference_image_path: Path | None = None,
+    auto_regenerate: bool = True,
+    seed: int = -1,
+    steps: int = 12,
+    services: Any = None,
+    runtime: RuntimeConfig,
+    project: dict[str, Any] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Generate a complete rigged virtual host in a single 6-in-1 contact-sheet API call."""
+    style_key, _st = resolve_avatar_style(style, custom_style=custom_style)
+    model_key = normalize_fast_sheet_model(sheet_model)
+    spec = FAST_SHEET_MODELS[model_key]
+    display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
+
+    draft_id = f"avd_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    ddir = _draft_dir(avatar_store.root, draft_id)
+    ddir.mkdir(parents=True, exist_ok=True)
+
+    refs: tuple[str, ...] = ()
+    raw_ref: Path | None = None
+    if reference_image_path is not None and Path(reference_image_path).is_file():
+        ref_ext = Path(reference_image_path).suffix.lower()
+        if ref_ext not in (".png", ".webp", ".jpg", ".jpeg"):
+            ref_ext = ".png"
+        ref_copy = ddir / f"ref{ref_ext}"
+        shutil.copy2(reference_image_path, ref_copy)
+        refs = (str(ref_copy),)
+        raw_ref = ref_copy
+
+    sheet_prompt = build_fast_sheet_prompt(
+        user_prompt,
+        style=style_key,
+        custom_style=custom_style,
+        sheet_model=model_key,
+        has_reference=bool(refs),
+        from_base_draft=False,
+    )
+
+    with path_lock(ddir):
+        cw, ch = _generate_and_split_sheet(
+            ddir=ddir,
+            sheet_model=model_key,
+            prompt=sheet_prompt,
+            reference_images=refs,
+            reference_base=None,
+            runtime=runtime,
+            report=report,
+        )
+        base_png = ddir / "base.png"
+        plan = layer_plan("fast_sheet", "full")
+        fallback_edit_model = spec["provider"] if spec["provider"] in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+        eff_steps = max(6, min(30, int(steps or 12)))
+        render = partial(
+            _render_layers, base=base_png, output=ddir, width=cw, height=ch, edit_model=fallback_edit_model,
+            snapback=True, steps=eff_steps, services=services, runtime=runtime, report=report,
+        )
+        report("Slicing 6-in-1 sheet & packing .bcpuppet archive…")
+        puppet_bytes, thumb_webp, decision_report = _pack_rendered_layers(
+            plan, ddir, name=display_name, style=style_key, seed=seed, render=render,
+            auto_regenerate=bool(auto_regenerate), report=report,
+        )
+        entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+        podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
+        _save_avatar_sources(
+            avatar_store=avatar_store, avatar_id=entry["id"], style=style_key, width=cw, height=ch,
+            snapback=True, steps=eff_steps, base_path=base_png, plan=plan, expression_preset="full",
+        )
+        raw_prompt = str(user_prompt or "").strip()
+        if raw_prompt or raw_ref is not None:
+            entry = avatar_store.set_creation_source(
+                entry["id"],
+                prompt=raw_prompt if raw_prompt else None,
+                ref_image_path=raw_ref,
+            )
+        meta = {
+            "draft_id": draft_id,
+            "style": style_key,
+            "base_model": model_key,
+            "pipeline": "fast_sheet",
+            "sheet_model": model_key,
+            "width": cw,
+            "height": ch,
+            "user_prompt": user_prompt,
+            "full_prompt": sheet_prompt,
+            "has_reference": bool(refs),
+            "built_avatar_id": entry["id"],
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        atomic_write_json(ddir / "draft.json", meta)
+
+    entry["has_sources"] = True
+    if isinstance(decision_report, dict):
+        entry["decision"] = decision_report
+    avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
+    return entry
+
+
 def build_puppet_from_draft(
     *,
     avatar_store: podcast_avatars.PodcastAvatarStore,
@@ -431,6 +587,7 @@ def build_puppet_from_draft(
     expression_preset: str = "standard",
     edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
     pipeline: str = DEFAULT_BUILD_PIPELINE,
+    sheet_model: str = DEFAULT_FAST_SHEET_MODEL,
     snapback: bool = True,
     auto_regenerate: bool = True,
     seed: int = -1,
@@ -455,7 +612,7 @@ def build_puppet_from_draft(
     edit_spec = EDIT_IMAGE_MODELS[edit_key]
     display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
 
-    if pipe != "nextgen" and project is not None and edit_spec.get("requires_gpu", True):
+    if pipe not in ("nextgen", "fast_sheet") and project is not None and edit_spec.get("requires_gpu", True):
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
     with path_lock(ddir):
@@ -481,6 +638,44 @@ def build_puppet_from_draft(
             save_sources = partial(
                 _save_nextgen_sources, avatar_store=avatar_store, style=style,
                 width=canvas_size[0], height=canvas_size[1], base_path=source_base, sheets=sheets,
+            )
+        elif pipe == "fast_sheet":
+            s_model = normalize_fast_sheet_model(sheet_model)
+            s_spec = FAST_SHEET_MODELS[s_model]
+            sheet_prompt = build_fast_sheet_prompt(
+                str(meta.get("user_prompt") or ""),
+                style=style,
+                sheet_model=s_model,
+                has_reference=True,
+                from_base_draft=True,
+            )
+            with Image.open(base_png) as ref_im:
+                ref_base_rgb = ref_im.convert("RGB")
+            cw, ch = _generate_and_split_sheet(
+                ddir=ddir,
+                sheet_model=s_model,
+                prompt=sheet_prompt,
+                reference_images=(str(base_png),),
+                reference_base=ref_base_rgb,
+                runtime=runtime,
+                report=report,
+            )
+            plan = layer_plan("fast_sheet", "full")
+            eff_steps = max(6, min(30, int(steps or 12)))
+            fallback_edit = s_spec["provider"] if s_spec["provider"] in EDIT_IMAGE_MODELS else edit_key
+            render = partial(
+                _render_layers, base=base_png, output=ddir, width=cw, height=ch, edit_model=fallback_edit,
+                snapback=bool(snapback), steps=eff_steps, services=services, runtime=runtime, report=report,
+            )
+            report("Slicing 6-in-1 sheet & packing .bcpuppet archive…")
+            puppet_bytes, thumb_webp, decision_report = _pack_rendered_layers(
+                plan, ddir, name=display_name, style=style, seed=seed, render=render,
+                auto_regenerate=bool(auto_regenerate), report=report,
+            )
+            save_sources = partial(
+                _save_avatar_sources, avatar_store=avatar_store, style=style, width=cw, height=ch,
+                snapback=bool(snapback), steps=eff_steps, base_path=base_png, plan=plan,
+                expression_preset="full",
             )
         else:
             plan = layer_plan(pipe, expression_preset)
@@ -627,9 +822,12 @@ def _save_avatar_sources(
         src = base_path.parent / f"{key}.png"
         if src.is_file():
             shutil.copy2(src, sdir / src.name)
+    sheet_src = base_path.parent / "sheet.png"
+    if sheet_src.is_file():
+        shutil.copy2(sheet_src, sdir / "sheet.png")
     saved_exprs = [
         expr for expr, key in plan.expressions.items()
-        if plan.pipeline == "compact" or (base_path.parent / f"{key}.png").is_file()
+        if plan.pipeline in ("compact", "fast_sheet") or (base_path.parent / f"{key}.png").is_file()
     ]
     meta = {
         "pipeline": plan.pipeline,
@@ -653,7 +851,7 @@ def _cut_source_key(layer_id: str, role: str, tex_path: str, expr_id: str = "", 
     tp = str(tex_path or "").lower()
     if pipeline == "nextgen":
         return lid
-    if pipeline == "compact":
+    if pipeline in ("compact", "fast_sheet"):
         if expr_id == "smile":
             return "mux_smile_wide"
         if expr_id == "surprised":
@@ -905,8 +1103,8 @@ def list_avatar_source_layers(
             })
     else:
         specs = _editable_layer_specs()
-        if pipeline == "compact":
-            show_keys = layer_plan("compact", str(meta.get("expression_preset") or "standard")).keys
+        if pipeline in ("compact", "fast_sheet"):
+            show_keys = layer_plan(pipeline, str(meta.get("expression_preset") or "standard")).keys
             # Also show any extra manually generated classic keys if present on disk.
             for k, spec in specs.items():
                 if k not in show_keys and (sdir / spec["filename"]).is_file():
@@ -1022,7 +1220,7 @@ def rebundle_avatar_from_sources(
             return updated
 
         plan = layer_plan(pipeline, saved_dir=sdir)
-        compact = plan.pipeline == "compact"
+        compact = plan.pipeline in ("compact", "fast_sheet")
         for key in ("partmap", "bald", plan.lids):
             if not (sdir / f"{key}.png").is_file():
                 kind = "source" if compact else "core source"
