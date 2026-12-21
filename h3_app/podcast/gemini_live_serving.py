@@ -23,6 +23,8 @@ import json
 import math
 import os
 import re
+import select
+import struct
 import threading
 import time
 from typing import Any, Callable
@@ -334,7 +336,9 @@ class GeminiLiveStream:
         self._label = label
 
         self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
+        self._tx_cond = threading.Condition()
+        self._tx_queue: deque[str] = deque()
+        self._has_real_sock = getattr(ws, "sock", None) is not None and hasattr(ws, "recv_data_frame")
         self._closed = False
         self._error: str | None = None
 
@@ -346,7 +350,7 @@ class GeminiLiveStream:
         self._barge_in_pending = False
         self._requires_reconnection = False
 
-        self._reader = threading.Thread(target=self._reader_loop, name=f"gemini-live-rx-{label}", daemon=True)
+        self._reader = threading.Thread(target=self._io_loop, name=f"gemini-live-io-{label}", daemon=True)
         self._reader.start()
 
     @classmethod
@@ -443,35 +447,124 @@ class GeminiLiveStream:
 
     def _send_json(self, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload)
-        with self._send_lock:
+        if not self._has_real_sock:
+            with self._tx_cond:
+                if self._closed or self._ws is None:
+                    raise H3Error(f"Gemini Live stream ({self._label}) is closed.")
+                self._ws.send(raw)
+            return
+        with self._tx_cond:
             if self._closed or self._ws is None:
                 raise H3Error(f"Gemini Live stream ({self._label}) is closed.")
-            self._ws.send(raw)
+            self._tx_queue.append(raw)
+            self._tx_cond.notify()
 
-    def _reader_loop(self) -> None:
+    @staticmethod
+    def _decode_close_frame(data: bytes) -> tuple[int, str]:
+        if len(data) >= 2:
+            code = int(struct.unpack("!H", data[:2])[0])
+            reason = data[2:].decode("utf-8", errors="replace").strip()
+            return code, reason
+        return 0, ""
+
+    def _drain_tx(self, ws: Any) -> bool:
+        """Send all queued outgoing frames on the single I/O thread so SSL sockets are never accessed concurrently."""
+        while True:
+            with self._tx_cond:
+                if not self._tx_queue:
+                    return True
+                raw = self._tx_queue.popleft()
+            try:
+                ws.send(raw)
+            except Exception as exc:
+                with self._lock:
+                    if not self._closed and not self._error:
+                        self._error = f"Gemini Live send error: {exc}"
+                return False
+
+    def _io_loop(self) -> None:
+        """Single-threaded I/O loop owning both sends and receives on the underlying SSL WebSocket."""
+        ws = self._ws
+        if ws is None:
+            return
+        has_real_sock = getattr(ws, "sock", None) is not None and hasattr(ws, "recv_data_frame")
+        if has_real_sock:
+            try:
+                ws.settimeout(0.05)
+            except Exception:
+                pass
         while not self._closed:
             ws = self._ws
             if ws is None:
                 break
-            try:
-                raw = ws.recv()
-            except websocket.WebSocketTimeoutException:
-                continue
-            except websocket.WebSocketConnectionClosedException as exc:
-                with self._lock:
-                    if not self._closed and not self._error:
-                        code = getattr(exc, "status_code", None)
-                        msg = str(exc).strip() or "connection closed"
-                        self._error = (
-                            f"Gemini Live disconnected ({code or 'closed'}): {msg}. "
-                            "Check free-tier TPM/RPD or concurrent session quota if this happened mid-call."
-                        )
+            if not self._drain_tx(ws):
                 break
-            except Exception as exc:
-                with self._lock:
-                    if not self._closed and not self._error:
-                        self._error = f"Gemini Live read error: {exc}"
-                break
+
+            if has_real_sock:
+                sock = getattr(ws, "sock", None)
+                if sock is None:
+                    break
+                # Wait briefly for incoming data, or wake immediately if tx_queue has frames.
+                has_pending = getattr(sock, "pending", lambda: 0)() > 0
+                if not has_pending:
+                    try:
+                        readable, _, _ = select.select([sock], [], [], 0.015)
+                    except Exception:
+                        readable = []
+                    if not readable:
+                        continue
+                try:
+                    op, frame = ws.recv_data_frame(control_frame=True)
+                except websocket.WebSocketTimeoutException:
+                    continue
+                except websocket.WebSocketConnectionClosedException as exc:
+                    with self._lock:
+                        if not self._closed and not self._error:
+                            msg = str(exc).strip() or "connection closed"
+                            self._error = f"Gemini Live disconnected: {msg}"
+                    break
+                except Exception as exc:
+                    with self._lock:
+                        if not self._closed and not self._error:
+                            self._error = f"Gemini Live read error: {exc}"
+                    break
+
+                if op == websocket.ABNF.OPCODE_PING:
+                    try:
+                        ws.pong(frame.data)
+                    except Exception:
+                        pass
+                    continue
+                if op == websocket.ABNF.OPCODE_PONG:
+                    continue
+                if op == websocket.ABNF.OPCODE_CLOSE:
+                    code, reason = self._decode_close_frame(frame.data or b"")
+                    with self._lock:
+                        if not self._closed and not self._error:
+                            detail = f"code {code}" + (f": {reason}" if reason else "")
+                            hint = (
+                                " (Free-tier TPM/RPD or concurrent session limit reached)"
+                                if code == 1011 or "quota" in reason.lower() or "exhausted" in reason.lower()
+                                else ""
+                            )
+                            self._error = f"Gemini Live closed by server ({detail}){hint}"
+                    break
+                raw: Any = frame.data
+            else:
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                except websocket.WebSocketConnectionClosedException as exc:
+                    with self._lock:
+                        if not self._closed and not self._error:
+                            self._error = f"Gemini Live disconnected: {str(exc).strip() or 'connection closed'}"
+                    break
+                except Exception as exc:
+                    with self._lock:
+                        if not self._closed and not self._error:
+                            self._error = f"Gemini Live read error: {exc}"
+                    break
 
             if not raw:
                 continue
@@ -711,6 +804,11 @@ class GeminiLiveStream:
             self._closed = True
             self._audio_chunks.clear()
             self._buffered_samples = 0
+        with self._tx_cond:
+            self._tx_queue.clear()
+            self._tx_cond.notify_all()
+        if self._reader.is_alive() and threading.current_thread() is not self._reader:
+            self._reader.join(timeout=1.0)
         ws = self._ws
         self._ws = None
         if ws is not None:
@@ -748,6 +846,10 @@ class GeminiLiveDuplexPair:
         self._closed = False
         self._last_step_t = 0.0
         self._last_speaker = ""
+        self._trail_a = 0
+        self._trail_b = 0
+        self._idle_ticks_a = 0
+        self._idle_ticks_b = 0
 
     @classmethod
     def open(
@@ -892,19 +994,50 @@ class GeminiLiveDuplexPair:
         self._last_step_t = time.monotonic()
 
         # Cross-feed audio: Host A hears feed_a (Host B's output), Host B hears feed_b (Host A's output).
-        # On turn-based bidi (`gemini-live-1`), mute incoming feed while a host is actively speaking
-        # to avoid accidental VAD self-interruption loops.
+        # On turn-based bidi (`gemini-live-1`):
+        #   - Mute incoming feed while a host is actively speaking (prevents VAD self-interruption loops).
+        #   - Stream partner speech + a 12-tick (~1.6 s) silence tail so VAD cleanly detects turn end,
+        #     then pause pure-silence uploads (with periodic keepalive) to stay comfortably within 65k TPM.
         a_busy = self._stream_a.is_in_reply()
         b_busy = self._stream_b.is_in_reply()
         zero = np.zeros(FRAME_SAMPLES, dtype=np.float32)
 
-        in_a = zero if (self._protocol == "bidi" and a_busy) else feed_a
-        in_b = zero if (self._protocol == "bidi" and b_busy) else feed_b
+        if self._protocol == "interactions":
+            self._stream_a.send_audio_24k(feed_a)
+            self._stream_b.send_audio_24k(feed_b)
+        else:
+            in_a = zero if a_busy else feed_a
+            in_b = zero if b_busy else feed_b
+            voiced_a = rms(in_a) >= 0.008
+            voiced_b = rms(in_b) >= 0.008
 
-        # On interactions (duplex-1), always stream continuous PCM to avoid 60s idle timeout.
-        # On bidi (live-1), send audio chunks continuously so VAD detects partner speech and turn ends.
-        self._stream_a.send_audio_24k(in_a)
-        self._stream_b.send_audio_24k(in_b)
+            if voiced_a:
+                self._trail_a = 12
+                self._idle_ticks_a = 0
+                self._stream_a.send_audio_24k(in_a)
+            elif self._trail_a > 0:
+                self._trail_a -= 1
+                self._idle_ticks_a = 0
+                self._stream_a.send_audio_24k(zero)
+            else:
+                self._idle_ticks_a += 1
+                if self._idle_ticks_a >= 100:  # ~13 s keepalive (well under 120 s timeout)
+                    self._idle_ticks_a = 0
+                    self._stream_a.send_audio_24k(zero)
+
+            if voiced_b:
+                self._trail_b = 12
+                self._idle_ticks_b = 0
+                self._stream_b.send_audio_24k(in_b)
+            elif self._trail_b > 0:
+                self._trail_b -= 1
+                self._idle_ticks_b = 0
+                self._stream_b.send_audio_24k(zero)
+            else:
+                self._idle_ticks_b += 1
+                if self._idle_ticks_b >= 100:
+                    self._idle_ticks_b = 0
+                    self._stream_b.send_audio_24k(zero)
 
         tick_a = self._stream_a.pop_tick(FRAME_SAMPLES)
         tick_b = self._stream_b.pop_tick(FRAME_SAMPLES)
