@@ -432,9 +432,7 @@ def dub_subtitles(
     smaller under the translation. Aligned words light up as they are spoken. None with no lines."""
     from h3_app.rich_subtitles import RichSubtitleOptions, resolve_speaker_label
 
-    opts = options if isinstance(options, RichSubtitleOptions) else RichSubtitleOptions.from_dict(
-        options, default_style="classic", default_show_speaker=False, default_show_avatar=False,
-    )
+    opts = options if isinstance(options, RichSubtitleOptions) else RichSubtitleOptions.from_dict(options)
 
     def rows(field: str, *, include_speaker: bool = True) -> list[Line]:
         shown = []

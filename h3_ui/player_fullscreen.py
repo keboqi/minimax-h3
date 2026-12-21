@@ -3,7 +3,10 @@
 from pathlib import Path
 
 FULLSCREEN_SCRIPT = Path(__file__).parent / "soundstage" / "page" / "fullscreen.js"
-BIND_FULLSCREEN_JS = FULLSCREEN_SCRIPT.read_text(encoding="utf-8").removeprefix("export ")
+FULLSCREEN_MODULE_JS = FULLSCREEN_SCRIPT.read_text(encoding="utf-8")
+BIND_FULLSCREEN_JS = FULLSCREEN_MODULE_JS.replace(
+    "export function bindFullscreen(", "function bindFullscreen(", 1,
+)
 FULLSCREEN_BUTTON = '<button type="button" data-fullscreen hidden>Fullscreen</button>'
 
 PLAYER_FULLSCREEN_CSS = """

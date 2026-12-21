@@ -1417,7 +1417,7 @@ test("Subtitle Studio supports Hy-MT2 1.8B local translator, cue editing, and bu
   assert.equal(page.translationOptions().translator, "hymt");
 
   // Switching delivery to Burned-in updates burnSubtitles state.
-  const burnBtn = findAll(inspector, (n) => n.tag === "button" && n.children.includes("Burned-in (ASS)"))[0];
+  const burnBtn = findAll(inspector, (n) => n.tag === "button" && n.children.includes("Burned-in video"))[0];
   assert.ok(burnBtn);
   burnBtn.onclick();
   assert.equal(page.state.burnSubtitles, true);
@@ -1790,6 +1790,7 @@ test("refined UI renders collision-free timeline, prompt syntax chips, timing me
     return out;
   };
   const h = (tag, props = {}, ...children) => ({
+    getContext: () => ({}),
     tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}, add() {}, remove() {}},
     textTracks: {addEventListener() {}},
     addEventListener() {},
@@ -1810,7 +1811,15 @@ test("refined UI renders collision-free timeline, prompt syntax chips, timing me
     inspector: h("aside", {id: "inspector"}),
     toast: h("div", {id: "toast"}),
   };
+  let preview;
   const context = pageContext({
+    H3RichSubtitles: {
+      ...require("../h3_ui/page_static/rich_subtitles.js"),
+      createRichSubtitleOverlay: undefined,
+      createUnifiedSubtitleRenderer: () => (_ctx, time, scene) => {
+        preview = { time, line: scene.primaryLine.line };
+      },
+    },
     H3PageCommon: {
       $: (id) => nodes[id] || h("div", {id}), h,
       visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
@@ -1901,7 +1910,9 @@ test("refined UI renders collision-free timeline, prompt syntax chips, timing me
   page.renderInspector();
   assert.equal(findAll(nodes.inspector, (n) => n.className === "sub-live-preview").length, 1);
   findAll(nodes.inspector, (n) => n.className === "sub-word-chip")[2].onclick();
-  assert.equal(findAll(nodes.inspector, (n) => n.className === "sub-live-past")[0].textContent.trim(), "Jump");
+  assert.equal(preview.line.text, "Jump now");
+  assert.equal(preview.line.words[0].text, "Jump");
+  assert.equal(preview.time, 3.05);
 
   // 4. Settings visual disk storage meter
   page.state.panel = "settings";
@@ -2131,4 +2142,41 @@ test("playFullVideo seeks past overlap before play, reuses preloaded standby on 
   });
   const joinedVideo = find(nodes["full-video"], (n) => n?.tag === "video" && n.src === "/preview.mp4");
   assert.ok(joinedVideo, "seamless preview video should appear even when playlist viewport was open");
+});
+
+test("subtitle preview reuses lines and ignores late responses from another take", async () => {
+  const pending = [];
+  let frame;
+  const context = pageContext({
+    AbortController,
+    H3PageCommon: {
+      createToast: () => ({}),
+      createClient: () => ({ request: () => new Promise(resolve => pending.push(resolve)) }),
+    },
+    H3RichSubtitles: {
+      ...require("../h3_ui/page_static/rich_subtitles.js"),
+      createRichSubtitleOverlay: () => ({ sync(value) { frame = value; } }),
+    },
+    document: { addEventListener() {} },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, bindPreviewOverlay, syncPreviewOverlayNow};\n})();"), context);
+  const { state, bindPreviewOverlay, syncPreviewOverlayNow } = context.page;
+  state.showTranslation = false;
+  state.board = { id: "b1", subtitle_language: "Japanese", subtitle_options: { layout: "translated" } };
+  state.boot = { subtitle_languages: ["Japanese"] };
+  const video = { isConnected: true, paused: true, addEventListener() {} };
+  for (const id of ["a", "b", "b"]) bindPreviewOverlay(video, { id, subtitles: id });
+  assert.equal(pending.length, 2);
+  pending[1]({ cues: [{ start: 0, end: 1, text: "Hello", translation: "こんにちは" }] });
+  await new Promise(setImmediate);
+  const original = frame.lines;
+  assert.equal(original[0].text, "Hello");
+  pending[0]({ cues: [] });
+  await new Promise(setImmediate);
+  syncPreviewOverlayNow();
+  assert.equal(frame.lines, original);
+  state.showTranslation = true;
+  syncPreviewOverlayNow();
+  assert.equal(frame.lines[0].text, "こんにちは");
 });

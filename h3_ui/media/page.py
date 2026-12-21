@@ -117,11 +117,11 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         from h3_ui.soundstage.result_view import SOUNDSTAGE_SUBTITLES_JS
         from h3_ui.soundstage.stage_video import STAGE_VIDEO_JS
         from h3_ui.dubbing.player import PLAYER_JS
-        from h3_ui.player_fullscreen import BIND_FULLSCREEN_JS
+        from h3_ui.player_fullscreen import FULLSCREEN_MODULE_JS
 
         body = (
             f"export const followSubtitles = {SOUNDSTAGE_SUBTITLES_JS.strip()};\n"
-            f"export {BIND_FULLSCREEN_JS.strip()}\n"
+            f"{FULLSCREEN_MODULE_JS.strip()}\n"
             f"export function bindPlayer(element) {{\n{PLAYER_JS}\n}}\n"
             f"export function bindStage(element) {{\n{STAGE_VIDEO_JS}\n}}\n"
         )

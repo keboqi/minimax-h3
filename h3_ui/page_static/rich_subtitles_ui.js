@@ -53,43 +53,13 @@
     compact = false,
   } = {}) {
     const RS = globalScope.H3RichSubtitles;
-    const styleOptions = RS?.DIALOGUE_STYLE_OPTIONS || [
-      { id: "classic", label: "Classic" },
-      { id: "vn", label: "Visual Novel" },
-      { id: "rpg", label: "RPG Box" },
-      { id: "cinema", label: "Cinematic" },
-      { id: "ensemble", label: "Ensemble Lanes" },
-      { id: "bubble", label: "Speech Bubble" },
-      { id: "kinetic", label: "Kinetic Pop" },
-      { id: "lower_third", label: "Lower-Third" },
-      { id: "caption", label: "Broadcast CC" },
-    ];
-    const style = RS ? RS.normalizeDialogueStyle(options.style, "classic") : (options.style || "classic");
-    const size = Number.isFinite(Number(options.size)) ? Number(options.size) : 100;
-    const opacity = Number.isFinite(Number(options.opacity))
-      ? Number(options.opacity)
-      : (style === "classic" ? 66 : 30);
-    const karaoke = options.karaoke !== false;
-    const showSpeaker = Boolean(options.show_speaker);
-    const defaultSpeaker = String(options.default_speaker || "Narrator").trim() || "Narrator";
-    const showAvatar = Boolean(options.show_avatar);
-    const avatarMode = options.avatar_mode || (hasSpeakerSeparation ? "single" : "single");
-    const avatarId = String(options.avatar_id || "").trim();
-    const avatarSize = Number.isFinite(Number(options.avatar_size)) ? Number(options.avatar_size) : 50;
-    const supportsAvatars = RS ? RS.styleUsesAvatars(style) : style !== "classic";
-
-    const current = {
-      style,
-      size,
-      opacity,
-      karaoke,
-      show_speaker: showSpeaker,
-      default_speaker: defaultSpeaker,
-      show_avatar: showAvatar,
-      avatar_mode: avatarMode,
-      avatar_id: avatarId,
-      avatar_size: avatarSize,
-    };
+    if (!RS) return null;
+    const current = RS.videoSubtitleOptions(options);
+    const {
+      style, size, opacity, karaoke, show_speaker: showSpeaker, default_speaker: defaultSpeaker,
+      show_avatar: showAvatar, avatar_id: avatarId, avatar_size: avatarSize,
+    } = current;
+    const supportsAvatars = RS.styleUsesAvatars(style);
     const emit = (patch) => onChange({ ...current, ...patch });
 
     const sizeReadout = el("span", { class: "mono small muted" }, `${size}%`);
@@ -100,13 +70,13 @@
       "aria-label": "Subtitle style",
       onchange: (e) => {
         const nextStyle = e.target.value;
-        // Gently adapt default opacity when switching between Classic and rich styles if still at default.
         const nextPatch = { style: nextStyle };
-        if (nextStyle === "classic" && opacity === 30) nextPatch.opacity = 66;
-        else if (nextStyle !== "classic" && style === "classic" && opacity === 66) nextPatch.opacity = 30;
+        if (opacity === RS.defaultSubtitleOpacity(style)) {
+          nextPatch.opacity = RS.defaultSubtitleOpacity(nextStyle);
+        }
         emit(nextPatch);
       },
-    }, styleOptions.map((opt) => el("option", { value: opt.id, selected: opt.id === style }, opt.label)));
+    }, RS.DIALOGUE_STYLE_OPTIONS.map((opt) => el("option", { value: opt.id, selected: opt.id === style }, opt.label)));
 
     const avatarSelectWrap = el("div", {
       class: "h3-rs-avatar-picker",

@@ -56,15 +56,11 @@ const bind = (root) => {
 
   // Unified rich subtitle canvas overlay (when `/page-common/rich_subtitles.js` is loaded).
   let richCues = [];
-  const cuesScript = root.querySelector("script[data-subtitle-cues]");
-  if (cuesScript) {
-    try { richCues = JSON.parse(cuesScript.textContent || "[]"); } catch (_) { richCues = []; }
+  const cuesData = root.querySelector("[data-subtitle-cues]");
+  if (cuesData) {
+    try { richCues = JSON.parse(cuesData.textContent || "[]"); } catch (_) { richCues = []; }
   }
-  let richOptions = {
-    style: "classic", size: 100, opacity: 66, karaoke: true,
-    show_speaker: false, default_speaker: "Narrator",
-    show_avatar: false, avatar_mode: "single", avatar_id: "", avatar_size: 50,
-  };
+  let richOptions = window.H3RichSubtitles?.videoSubtitleOptions() || {};
   let richLinesMode = null;
   let richLines = [];
   const richOverlay = (window.H3RichSubtitles && screenEl)
@@ -384,11 +380,11 @@ def player_html(player: Player, *, key: str, url=file_url, viewer: bool = False)
             for cue in player.lines
         ],
         ensure_ascii=False,
-    ).replace("</", "<\\/")
+    )
     revision = hashlib.sha256(cues.encode()).hexdigest()[:16]
     return (
         f'<div class="h3-dub-player" data-dub-fullscreen data-revision="{revision}" data-duration="{player.duration:.3f}" data-subtitles="translation">'
-        f'<script type="application/json" data-subtitle-cues>{cues_json}</script>'
+        f'<div hidden data-subtitle-cues>{escape(cues_json, quote=False)}</div>'
         f'{"" if viewer else _take_warning(player.lines)}'
         f'<div class="h3-dub-player-screen">{screen}<div class="h3-dub-player-caption" aria-hidden="true">'
         '<span data-caption-translation></span><span data-caption-source></span></div></div>'

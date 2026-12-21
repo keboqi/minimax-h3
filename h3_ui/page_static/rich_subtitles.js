@@ -30,18 +30,6 @@
     "#fda4af", // coral
   ]);
 
-  const DIALOGUE_STYLES = Object.freeze([
-    "classic",
-    "vn",
-    "rpg",
-    "cinema",
-    "ensemble",
-    "bubble",
-    "kinetic",
-    "lower_third",
-    "caption",
-  ]);
-
   const DIALOGUE_STYLE_OPTIONS = Object.freeze([
     { id: "classic", label: "Classic" },
     { id: "vn", label: "Visual Novel" },
@@ -53,6 +41,30 @@
     { id: "lower_third", label: "Lower-Third" },
     { id: "caption", label: "Broadcast CC" },
   ]);
+
+  const DIALOGUE_STYLES = Object.freeze(DIALOGUE_STYLE_OPTIONS.map(({ id }) => id));
+
+  function defaultSubtitleOpacity(style) {
+    return style === "classic" ? DEFAULT_CLASSIC_OPACITY : DEFAULT_DIALOGUE_OPACITY;
+  }
+
+  function videoSubtitleOptions(options = {}) {
+    const style = normalizeDialogueStyle(options.style, DEFAULT_DIALOGUE_STYLE);
+    return {
+      style,
+      size: Number(options.size ?? 100),
+      opacity: Number(options.opacity ?? (options.backdrop == null
+        ? defaultSubtitleOpacity(style) : options.backdrop ? DEFAULT_CLASSIC_OPACITY : 0)),
+      karaoke: options.karaoke !== false,
+      show_speaker: Boolean(options.show_speaker),
+      default_speaker: String(options.default_speaker || "").trim() || DEFAULT_SPEAKER_NAME,
+      show_avatar: Boolean(options.show_avatar),
+      avatar_mode: options.avatar_mode || "single",
+      avatar_id: String(options.avatar_id || "").trim(),
+      avatar_flip_x: Boolean(options.avatar_flip_x),
+      avatar_size: Number(options.avatar_size ?? DEFAULT_AVATAR_SIZE),
+    };
+  }
 
   const AVATAR_FREE_STYLES = new Set(["classic"]);
 
@@ -807,7 +819,7 @@
     let avatarScale = (Number.isFinite(Number(video?.avatar_size)) ? Number(video.avatar_size) : DEFAULT_AVATAR_SIZE) / 100;
     let boxScale = Math.max(0.75, Math.min(1.35, 0.5 + 0.5 * avatarScale));
     const initialOpacityRaw = video?.dialogue_opacity ?? video?.opacity;
-    const fallbackOpacity = style === "classic" ? DEFAULT_CLASSIC_OPACITY : DEFAULT_DIALOGUE_OPACITY;
+    const fallbackOpacity = defaultSubtitleOpacity(style);
     let boxAlpha = Math.max(0, Math.min(1, (Number.isFinite(Number(initialOpacityRaw)) ? Number(initialOpacityRaw) : fallbackOpacity) / 100));
     let karaoke = video?.karaoke !== false;
     let showSpeaker = video?.show_speaker !== undefined ? Boolean(video.show_speaker) : true;
@@ -862,7 +874,7 @@
       }
       if (dialogueOpacity !== undefined) {
         const raw = Number(dialogueOpacity);
-        const defOp = style === "classic" ? DEFAULT_CLASSIC_OPACITY : DEFAULT_DIALOGUE_OPACITY;
+        const defOp = defaultSubtitleOpacity(style);
         const nextAlpha = Math.max(0, Math.min(1, (Number.isFinite(raw) ? raw : defOp) / 100));
         if (nextAlpha !== boxAlpha) { boxAlpha = nextAlpha; changed = true; }
       }
@@ -2886,7 +2898,7 @@
         subtitleStyle: style,
         subtitleSize: options.size ?? options.subtitle_size ?? 100,
         avatarSize: options.avatar_size ?? options.avatarSize ?? DEFAULT_AVATAR_SIZE,
-        dialogueOpacity: options.opacity ?? options.dialogue_opacity ?? (style === "classic" ? DEFAULT_CLASSIC_OPACITY : DEFAULT_DIALOGUE_OPACITY),
+        dialogueOpacity: options.opacity ?? options.dialogue_opacity ?? defaultSubtitleOpacity(style),
         karaoke: options.karaoke !== false,
         showSpeaker: Boolean(options.show_speaker ?? options.showSpeaker),
         defaultSpeaker,
@@ -2954,6 +2966,8 @@
   const api = Object.freeze({
     DIALOGUE_STYLES,
     DIALOGUE_STYLE_OPTIONS,
+    defaultSubtitleOpacity,
+    videoSubtitleOptions,
     AVATAR_FREE_STYLES,
     DEFAULT_DIALOGUE_STYLE,
     DEFAULT_SPEAKER_NAME,

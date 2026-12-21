@@ -114,6 +114,9 @@ class ShareTests(unittest.TestCase):
         self.assertNotIn('Talk <script>', page)
         self.assertEqual(page.count("</script>"), 1)
         self.assertNotIn("</script>", PLAYER_JS)
+        self.assertNotIn("export function", PLAYER_JS)
+        self.assertNotIn("<script src=", page)
+        self.assertIn("function createRichSubtitleOverlay(", page)
         self.assertIn("Dubbed into French", page)
         for track in ("video", "dub", "original", "music"):
             self.assertIn(f"{share_path(token)}/{track}", page)

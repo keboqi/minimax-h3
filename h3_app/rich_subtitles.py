@@ -60,7 +60,7 @@ def clamp_int(value: Any, *, default: int, low: int, high: int, error_message: s
         return default
     try:
         parsed = int(round(float(value)))
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise H3Error(error_message) from exc
     return max(low, min(high, parsed))
 
@@ -84,9 +84,7 @@ class RichSubtitleOptions:
     @property
     def uses_canvas_overlay(self) -> bool:
         """True when burn-in requires the Canvas overlay renderer rather than plain FFmpeg libass."""
-        if self.style != "classic":
-            return True
-        return False
+        return self.style != "classic"
 
     @property
     def has_active_avatar(self) -> bool:
@@ -110,22 +108,11 @@ class RichSubtitleOptions:
         default_show_avatar: bool = False,
     ) -> "RichSubtitleOptions":
         if raw is None:
-            style = normalize_subtitle_style(default_style)
-            opacity = (
-                default_opacity
-                if default_opacity is not None
-                else (DEFAULT_CLASSIC_OPACITY if style == "classic" else DEFAULT_DIALOGUE_OPACITY)
-            )
-            return cls(
-                style=style,
-                opacity=opacity,
-                show_speaker=default_show_speaker,
-                show_avatar=default_show_avatar,
-            )
+            raw = {}
         if not isinstance(raw, dict):
             raise H3Error("Invalid subtitle options.")
 
-        raw_style = raw.get("style", raw.get("subtitle_style", default_style))
+        raw_style = raw.get("style", raw.get("subtitle_style"))
         if raw_style is not None and str(raw_style).strip():
             style_key = str(raw_style).strip().lower()
             if style_key not in SUBTITLE_STYLE_IDS:

@@ -2459,12 +2459,7 @@ def export_subtitled_video(
 
     if mode not in SUBTITLE_MODES:
         raise H3Error(f"Unknown subtitles choice: {mode}.")
-    opts = RichSubtitleOptions.from_dict(
-        subtitle_options,
-        default_style="classic",
-        default_show_speaker=False,
-        default_show_avatar=False,
-    )
+    opts = RichSubtitleOptions.from_dict(subtitle_options)
     root = (runtime.outputs_dir / "dubbing").resolve()
     dub, captions = Path(video).resolve(), Path(subtitles).resolve()
     if (dub.parent != root or captions.parent != root or dub.suffix != ".mp4"

@@ -35,9 +35,6 @@
     manualTakeFit: "resize",
     includeOutdated: true, showSubtitles: true, burnSubtitles: false,
     showTranslation: true, exportTranslation: stored.get("h3-storyboard-translate-subtitles") === "true",
-    subtitleLayout: "bilingual", subtitleSize: 100, subtitleKaraoke: true, subtitleBackdrop: true,
-    subtitleStyle: "classic", subtitleOpacity: 66, subtitleShowSpeaker: false,
-    subtitleShowAvatar: false, subtitleAvatarId: "", subtitleAvatarSize: 50,
     hymtContext: stored.get("h3-storyboard-hymt-context") === "true",
     subtitleCues: null, subtitleCuesKey: null, subtitleCuesLoading: false,
     autoBurnSubtitles: false, autoTranslateSubtitles: false,
@@ -192,21 +189,6 @@
       }
     }
     state.board = data;
-    if (data.subtitle_options && typeof data.subtitle_options === "object") {
-      const o = data.subtitle_options;
-      if (o.layout) state.subtitleLayout = o.layout;
-      if (o.style) state.subtitleStyle = o.style;
-      if (Number.isFinite(Number(o.size))) state.subtitleSize = Number(o.size);
-      if (Number.isFinite(Number(o.opacity))) {
-        state.subtitleOpacity = Number(o.opacity);
-        state.subtitleBackdrop = state.subtitleOpacity > 0;
-      }
-      if (typeof o.karaoke === "boolean") state.subtitleKaraoke = o.karaoke;
-      if (typeof o.show_speaker === "boolean") state.subtitleShowSpeaker = o.show_speaker;
-      if (typeof o.show_avatar === "boolean") state.subtitleShowAvatar = o.show_avatar;
-      if (typeof o.avatar_id === "string") state.subtitleAvatarId = o.avatar_id;
-      if (Number.isFinite(Number(o.avatar_size))) state.subtitleAvatarSize = Number(o.avatar_size);
-    }
     const row = state.boot.boards.find((item) => item.id === data.id);
     if (row && data.generated !== undefined && row.generated !== data.generated) row.generated = data.generated;
     const sceneRemoved = !data.scenes.some((item) => item.id === state.sceneId);
@@ -452,33 +434,31 @@
     take.id === item.in_use && !take.missing && take.subtitles)).filter(Boolean);
   const bulkTranslationKey = (boardId, language) => JSON.stringify([boardId, language]);
 
-  const getRichSubtitleOptions = () => ({
-    layout: state.subtitleLayout || "bilingual",
-    style: state.subtitleStyle || "classic",
-    size: Number(state.subtitleSize || 100),
-    opacity: Number.isFinite(Number(state.subtitleOpacity)) ? Number(state.subtitleOpacity) : (state.subtitleBackdrop === false ? 0 : 66),
-    backdrop: (Number.isFinite(Number(state.subtitleOpacity)) ? Number(state.subtitleOpacity) : 66) > 0,
-    karaoke: state.subtitleKaraoke !== false,
-    show_speaker: Boolean(state.subtitleShowSpeaker),
-    default_speaker: "Narrator",
-    show_avatar: Boolean(state.subtitleShowAvatar),
-    avatar_mode: "single",
-    avatar_id: state.subtitleAvatarId || "",
-    avatar_size: Number(state.subtitleAvatarSize || 50),
-  });
+  const defaultSubtitleOptions = {
+    layout: "bilingual",
+    ...(globalThis.H3RichSubtitles?.videoSubtitleOptions() || { style: "classic", size: 100, opacity: 66, karaoke: true }),
+  };
+
+  const getRichSubtitleOptions = () => state.board?.subtitle_options || defaultSubtitleOptions;
 
   const previewOverlay = globalThis.H3RichSubtitles?.createRichSubtitleOverlay
     ? globalThis.H3RichSubtitles.createRichSubtitleOverlay({ avatarApiBase: "/avatar/api", linger: 0 })
     : null;
   const previewCueCache = new Map();
-  let previewOverlayBound = { video: null, raf: 0, controller: null, lines: [] };
+  let previewOverlayBound = { video: null, raf: 0, controller: null, cues: [] };
 
   const syncPreviewOverlayNow = () => {
-    const vid = previewOverlayBound.video;
+    const bound = previewOverlayBound;
+    const vid = bound.video;
     if (!previewOverlay || !vid || !vid.isConnected) return;
     const opts = getRichSubtitleOptions();
     const layout = state.showTranslation ? (opts.layout || "bilingual") : "original";
-    const lines = globalThis.H3RichSubtitles.buildStoryboardLines(previewOverlayBound.lines, layout);
+    if (bound.layout !== layout || bound.source !== bound.cues) {
+      bound.lines = globalThis.H3RichSubtitles.buildStoryboardLines(bound.cues, layout);
+      bound.source = bound.cues;
+      bound.layout = layout;
+    }
+    const { lines } = bound;
     previewOverlay.sync({
       container: vid.parentElement,
       visible: Boolean(state.showSubtitles && lines.length),
@@ -490,24 +470,11 @@
   };
 
   const applyRichSubtitleOptions = (next) => {
-    if (!next || typeof next !== "object") return;
-    if (next.layout !== undefined) state.subtitleLayout = next.layout;
-    if (next.style !== undefined) state.subtitleStyle = next.style;
-    if (next.size !== undefined) state.subtitleSize = Number(next.size) || 100;
-    if (next.opacity !== undefined) {
-      state.subtitleOpacity = Number(next.opacity);
-      state.subtitleBackdrop = state.subtitleOpacity > 0;
-    }
-    if (next.karaoke !== undefined) state.subtitleKaraoke = Boolean(next.karaoke);
-    if (next.show_speaker !== undefined) state.subtitleShowSpeaker = Boolean(next.show_speaker);
-    if (next.show_avatar !== undefined) state.subtitleShowAvatar = Boolean(next.show_avatar);
-    if (next.avatar_id !== undefined) state.subtitleAvatarId = String(next.avatar_id || "");
-    if (next.avatar_size !== undefined) state.subtitleAvatarSize = Number(next.avatar_size) || 50;
-    const savedOpts = getRichSubtitleOptions();
-    if (state.board) {
-      state.board.subtitle_options = savedOpts;
-      queueSave("PUT", boardUrl("/subtitle-settings"), "subtitle_options", savedOpts);
-    }
+    if (!state.board) return;
+    const options = { ...getRichSubtitleOptions(), ...next };
+    options.backdrop = options.opacity > 0;
+    state.board.subtitle_options = options;
+    queueSave("PUT", boardUrl("/subtitle-settings"), "subtitle_options", options);
     syncPreviewOverlayNow();
     if (state.panel === "subtitles") renderInspector();
   };
@@ -517,7 +484,7 @@
     if (previewOverlayBound.video !== video) {
       previewOverlayBound.controller?.abort();
       if (previewOverlayBound.raf) cancelAnimationFrame(previewOverlayBound.raf);
-      previewOverlayBound = { video, raf: 0, controller: null, lines: [] };
+      previewOverlayBound = { video, raf: 0, controller: null, cues: [] };
       if (!video) {
         previewOverlay.sync({ visible: false });
         return;
@@ -531,35 +498,46 @@
         syncPreviewOverlayNow();
         previewOverlayBound.raf = requestAnimationFrame(tick);
       };
-      video.addEventListener("play", () => { syncPreviewOverlayNow(); tick(); }, { signal });
+      video.addEventListener("play", () => { if (!previewOverlayBound.raf) tick(); }, { signal });
       for (const ev of ["pause", "ended", "seeked", "timeupdate", "loadedmetadata"]) {
         video.addEventListener(ev, syncPreviewOverlayNow, { signal });
       }
     }
     if (!video || !take || take.missing || !take.subtitles) {
-      previewOverlayBound.lines = [];
+      previewOverlayBound.key = null;
+      previewOverlayBound.cues = [];
       previewOverlay.sync({ visible: false });
       return;
     }
     const lang = state.showTranslation ? subtitleLanguage() : "";
     const key = `${state.board?.id}:${take.id}:${take.subtitles}:${lang}:${savedTranslation(take, lang) || ""}`;
-    if (previewCueCache.has(key)) {
-      previewOverlayBound.lines = previewCueCache.get(key);
+    const bound = previewOverlayBound;
+    if (bound.key === key) {
       syncPreviewOverlayNow();
       return;
     }
+    bound.key = key;
+    if (previewCueCache.has(key)) {
+      bound.cues = previewCueCache.get(key);
+      syncPreviewOverlayNow();
+      return;
+    }
+    bound.cues = [];
+    previewOverlay.sync({ visible: false });
     const qs = lang ? `?translation=${encodeURIComponent(lang)}` : "";
     request("GET", boardUrl(`/takes/${take.id}/subtitles.json${qs}`))
       .then((data) => {
         const cues = Array.isArray(data?.cues) ? data.cues : [];
         previewCueCache.set(key, cues);
         if (previewCueCache.size > 32) previewCueCache.delete(previewCueCache.keys().next().value);
-        if (previewOverlayBound.video === video) {
-          previewOverlayBound.lines = cues;
+        if (previewOverlayBound === bound && bound.key === key) {
+          bound.cues = cues;
           syncPreviewOverlayNow();
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (bound.key === key) bound.key = null;
+      });
   };
 
   const updatePreviewSubtitles = (video, take) => {
@@ -3652,21 +3630,6 @@
     state.reviewTimer = null;
     state.run = null;
     state.board = data;
-    if (data.subtitle_options && typeof data.subtitle_options === "object") {
-      const o = data.subtitle_options;
-      if (o.layout) state.subtitleLayout = o.layout;
-      if (o.style) state.subtitleStyle = o.style;
-      if (Number.isFinite(Number(o.size))) state.subtitleSize = Number(o.size);
-      if (Number.isFinite(Number(o.opacity))) {
-        state.subtitleOpacity = Number(o.opacity);
-        state.subtitleBackdrop = state.subtitleOpacity > 0;
-      }
-      if (typeof o.karaoke === "boolean") state.subtitleKaraoke = o.karaoke;
-      if (typeof o.show_speaker === "boolean") state.subtitleShowSpeaker = o.show_speaker;
-      if (typeof o.show_avatar === "boolean") state.subtitleShowAvatar = o.show_avatar;
-      if (typeof o.avatar_id === "string") state.subtitleAvatarId = o.avatar_id;
-      if (Number.isFinite(Number(o.avatar_size))) state.subtitleAvatarSize = Number(o.avatar_size);
-    }
     state.previewKey = null;
     state.stripKey = null;
     state.topbarKey = null;
@@ -3772,7 +3735,7 @@
     openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
     projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
     renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
-    syncSubtitleVisibility, applyRichSubtitleOptions, startAuto, stopAuto, resumeAuto, loadStorage,
+    syncSubtitleVisibility, getRichSubtitleOptions, applyRichSubtitleOptions, startAuto, stopAuto, resumeAuto, loadStorage,
     startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation, matchResolution,
     pendingTranslations, translationKey, bulkTranslations, bulkTranslationKey,
   });

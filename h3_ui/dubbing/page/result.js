@@ -89,25 +89,13 @@ function showExportChoice(app) {
 }
 
 function getDubSubtitleOptions(app) {
-  return {
-    style: "classic",
-    size: 100,
-    opacity: 66,
-    karaoke: true,
-    show_speaker: false,
-    default_speaker: "Narrator",
-    show_avatar: false,
-    avatar_mode: "single",
-    avatar_id: "",
-    avatar_size: 50,
-    ...(app.subtitleOptions || {}),
-  };
+  return window.H3RichSubtitles?.videoSubtitleOptions(app.subtitleOptions || {}) || {};
 }
 
 function mountDubSubtitleControls(app) {
   const host = document.getElementById("dub-rich-subtitle-controls");
   const UI = window.H3RichSubtitleUI;
-  if (!host || !UI) return;
+  if (!host || !UI || !window.H3RichSubtitles) return;
   const root = playerRoot();
   const hasSpeakers = root?.__h3HasMultiSpeakers ? root.__h3HasMultiSpeakers() : false;
   const opts = getDubSubtitleOptions(app);

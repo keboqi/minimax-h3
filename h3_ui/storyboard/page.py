@@ -1307,9 +1307,9 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         captions = handlers.service.board_captions(board, translation_language=translation)
         if ext == "ass":
             width, height = sb.canvas(board["profile"])
-            opts = subtitles.SubtitleExportOptions(
-                layout=layout, size=max(50, min(180, int(size))), karaoke=bool(karaoke), backdrop=bool(backdrop),
-            )
+            opts = subtitles.SubtitleExportOptions.from_request({
+                "layout": layout, "size": size, "karaoke": karaoke, "backdrop": backdrop,
+            })
             text = subtitles.render_ass(captions, width=width, height=height, options=opts)
             media_type = "text/plain; charset=utf-8"
         else:

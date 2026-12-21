@@ -2,6 +2,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import RS from "../h3_ui/page_static/rich_subtitles.js";
 
+test("video subtitle options preserve explicit settings and infer legacy opacity", () => {
+  assert.equal(RS.videoSubtitleOptions().opacity, 66);
+  assert.equal(RS.videoSubtitleOptions({ style: "vn" }).opacity, 30);
+  assert.equal(RS.videoSubtitleOptions({ backdrop: false }).opacity, 0);
+  const settings = RS.videoSubtitleOptions({
+    style: " RPG ", opacity: 0, backdrop: true, karaoke: false,
+    default_speaker: " Host ", avatar_flip_x: true,
+  });
+  assert.equal(settings.style, "rpg");
+  assert.equal(settings.opacity, 0);
+  assert.equal(settings.karaoke, false);
+  assert.equal(settings.default_speaker, "Host");
+  assert.equal(settings.avatar_flip_x, true);
+  assert.deepEqual(RS.videoSubtitleOptions(settings), settings);
+});
+
 function mockCanvasContext() {
   const texts = [];
   const rects = [];

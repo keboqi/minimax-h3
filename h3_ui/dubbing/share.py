@@ -14,7 +14,7 @@ from fastapi.responses import HTMLResponse
 from h3_app.dubbing import shares
 from h3_app.dubbing.results import TRACKS
 
-from ..page_routes import file_response
+from ..page_routes import COMMON_STATIC, file_response
 
 from ..player_fullscreen import PLAYER_FULLSCREEN_CSS
 from .player import PLAYER_JS, player_html
@@ -26,7 +26,7 @@ _HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Robots-Tag": "noindex, nofollow",
 }
-_POLICY = ("default-src 'none'; media-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
+_POLICY = ("default-src 'none'; media-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
            "base-uri 'none'; form-action 'none'")
 
 PAGE_CSS = """
@@ -136,6 +136,7 @@ def share_path(token: str) -> str:
 
 def page_html(share: shares.Share, token: str) -> str:
     """One self-contained page; its media comes only from this link's own track routes."""
+    renderer = (COMMON_STATIC / "rich_subtitles.js").read_text(encoding="utf-8")
     player = share.player
     urls = {getattr(player, track): f"{share_path(token)}/{track}" for track in TRACKS if getattr(player, track)}
     title = escape(share.title or "Dubbed video")
@@ -146,8 +147,7 @@ def page_html(share: shares.Share, token: str) -> str:
             "<meta name=\"robots\" content=\"noindex, nofollow\"><meta name=\"referrer\" content=\"no-referrer\">"
             f"<title>{title}</title><style>{PAGE_CSS}{PLAYER_FULLSCREEN_CSS}</style></head><body>"
             f"<main><header><h1>{title}</h1>{language}</header>{body}</main>"
-            "<script src=\"/page-common/rich_subtitles.js\"></script>"
-            f"<script>{{ const element = document.body;{PLAYER_JS}}}</script></body></html>")
+            f"<script>{renderer}\n{{ const element = document.body;{PLAYER_JS}}}</script></body></html>")
 
 
 def install_share_routes(app: FastAPI, *, runtime) -> None:

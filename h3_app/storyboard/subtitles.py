@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 import hashlib
 from html import escape
 import json
@@ -72,36 +72,10 @@ class SubtitleExportOptions:
     avatar_size: int = DEFAULT_AVATAR_SIZE
 
     def rich_options(self) -> RichSubtitleOptions:
-        return RichSubtitleOptions(
-            style=self.style,
-            size=self.size,
-            opacity=self.opacity,
-            karaoke=self.karaoke,
-            show_speaker=self.show_speaker,
-            default_speaker=self.default_speaker,
-            show_avatar=self.show_avatar,
-            avatar_mode=self.avatar_mode,
-            avatar_id=self.avatar_id,
-            avatar_flip_x=self.avatar_flip_x,
-            avatar_size=self.avatar_size,
-        )
+        return RichSubtitleOptions(**{f.name: getattr(self, f.name) for f in fields(RichSubtitleOptions)})
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "layout": self.layout,
-            "size": self.size,
-            "karaoke": self.karaoke,
-            "backdrop": self.opacity > 0,
-            "style": self.style,
-            "opacity": self.opacity,
-            "show_speaker": self.show_speaker,
-            "default_speaker": self.default_speaker,
-            "show_avatar": self.show_avatar,
-            "avatar_mode": self.avatar_mode,
-            "avatar_id": self.avatar_id,
-            "avatar_flip_x": self.avatar_flip_x,
-            "avatar_size": self.avatar_size,
-        }
+        return {**asdict(self), "backdrop": self.opacity > 0}
 
     @classmethod
     def from_request(cls, options) -> "SubtitleExportOptions":
@@ -112,27 +86,8 @@ class SubtitleExportOptions:
         layout = str(options.get("layout", "bilingual") or "bilingual")
         if layout not in SUBTITLE_LAYOUTS:
             raise H3Error("Choose a valid subtitle layout (original, bilingual, or translated).")
-        rich = RichSubtitleOptions.from_dict(
-            options,
-            default_style=DEFAULT_VIDEO_SUBTITLE_STYLE,
-            default_show_speaker=False,
-            default_show_avatar=False,
-        )
-        return cls(
-            layout=layout,
-            size=rich.size,
-            karaoke=rich.karaoke,
-            backdrop=rich.opacity > 0,
-            style=rich.style,
-            opacity=rich.opacity,
-            show_speaker=rich.show_speaker,
-            default_speaker=rich.default_speaker,
-            show_avatar=rich.show_avatar,
-            avatar_mode=rich.avatar_mode,
-            avatar_id=rich.avatar_id,
-            avatar_flip_x=rich.avatar_flip_x,
-            avatar_size=rich.avatar_size,
-        )
+        rich = RichSubtitleOptions.from_dict(options)
+        return cls(layout=layout, backdrop=rich.opacity > 0, **rich.to_dict())
 
 
 @dataclass(frozen=True)

@@ -82,6 +82,16 @@ def test_resolve_speaker_label_defaults_to_narrator_when_on():
     assert resolve_speaker_label("", show_speaker=True, default_speaker="Host") == "Host"
 
 
+def test_storyboard_preserves_rich_options_and_legacy_backdrop():
+    options = sb_subtitles.SubtitleExportOptions.from_request({
+        "layout": "original", "style": "vn", "backdrop": False,
+        "default_speaker": "Host", "avatar_flip_x": True, "avatar_id": "host_1",
+    })
+    assert options.opacity == 0
+    assert options.to_dict() == {**options.rich_options().to_dict(), "layout": "original", "backdrop": False}
+    assert sb_subtitles.SubtitleExportOptions.from_request(options.to_dict()) == options
+
+
 def test_storyboard_subtitle_options_and_speaker_parsing():
     opts = sb_subtitles.SubtitleExportOptions.from_request({
         "layout": "bilingual",

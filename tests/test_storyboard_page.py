@@ -1522,6 +1522,13 @@ class StoryboardPageTests(unittest.TestCase):
         self.assertIn("Hello, ", ass_full.text)
         self.assertIn("こんにちは、港！", ass_full.text)
 
+        ass_no_box = self.client.get(
+            f"{API}/boards/{board_id}/subtitles.ass", params={"backdrop": "false"},
+        )
+        self.assertEqual(ass_no_box.status_code, 200)
+        self.assertIn(",1,2,1,2,", ass_no_box.text)
+        self.assertNotIn(",1,2,1,2,", ass_full.text)
+
         # Reset reverts take back to prompt-estimated captions.
         del_res = self.client.delete(f"{API}/boards/{board_id}/takes/{take_id}/subtitles")
         self.assertEqual(del_res.status_code, 200, del_res.text)
