@@ -625,7 +625,7 @@ class MediaFinishingMixin:
                         f"Running {family} locally on GPU (Flash 2B {precision.upper()}) · creativity {creativity_level}"
                     )
                     output_token = uuid.uuid4().hex
-                    runtime = self.services.runtime()
+                    runtime = self._runtime()
                     out_map = local_kandinsky.upscale_images(
                         [("gallery", source)],
                         scale=float(scale_by),
@@ -992,7 +992,7 @@ class MediaFinishingMixin:
 
                         release_local_gpu_workers()
                     progress(0.2, desc=f"Upscaling inputs locally with {model_choice}")
-                    runtime = self.services.runtime()
+                    runtime = self._runtime()
                     resolved_sources = [
                         (
                             slot_key,

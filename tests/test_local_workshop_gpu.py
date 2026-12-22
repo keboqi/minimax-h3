@@ -190,6 +190,68 @@ class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
         self.assertEqual(lines[1]["id"], 7)
         self.assertTrue(lines[1]["ok"])
 
+    def test_media_kandinsky_flash_local_gpu_uses_runtime_config(self) -> None:
+        import json
+        from types import SimpleNamespace
+        from PIL import Image
+        from h3_app.catalog import KANDINSKY_IMAGESR_2X
+        from h3_ui.media_controller import MediaController, MediaServices
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "still.png"
+            out = root / "still_2x.png"
+            Image.new("RGB", (64, 48)).save(src)
+            Image.new("RGB", (128, 96)).save(out)
+
+            rt = SimpleNamespace(output_dir=root, input_dir=root, attention_backend="sdpa")
+            noop = lambda *_a, **_kw: None
+            services = MediaServices(
+                _runtime_config=lambda: rt,
+                catalog_inventory=noop,
+                load_model_config=noop,
+                ensure_ltx25_upscale_models=noop,
+                ensure_seedvr2_upscale_models=noop,
+                ensure_cq_image_enhance_models=noop,
+                ensure_model_keys=noop,
+                ensure_h3_regenerate_models=noop,
+                build_seedvr2_image_upscale_graph=noop,
+                build_cq_image_enhance_graph=noop,
+                build_upscale_graph=noop,
+                object_info=noop,
+                submit_prompt=noop,
+                poll_comfy_progress=noop,
+                stream_comfy_progress=noop,
+                wait_for_history=noop,
+                resolve_output=noop,
+                resolve_seedvr2_input_upscale_outputs=noop,
+                unload_comfy_models=noop,
+                stage_file=noop,
+                input_image_upscale_dimensions=noop,
+                upscale_target_dimensions=noop,
+                postprocess_video=noop,
+                probe_video_metadata=noop,
+                write_snapshot=Mock(),
+            )
+            controller = MediaController(services)
+            controller.managed_gallery_image_path = Mock(return_value=src)
+            controller.gallery_media_progress_result = Mock(side_effect=lambda msg: ("progress", msg))
+            controller.gallery_media_processed_result = Mock(return_value=("done",))
+
+            payload = json.dumps({"creativity": 4, "model": "Flash 2B INT8 ConvRot"})
+            with patch("h3_gpu.is_cpu_only", return_value=True), \
+                    patch("h3_gpu.supports_local_gpu", return_value=True), \
+                    patch.object(kandinsky_imagesr, "upscale_images", return_value={"gallery": out}) as up_mock:
+                events = list(controller.postprocess_selected_gallery_media(
+                    "Image", str(src), KANDINSKY_IMAGESR_2X, -1, "unused", "unused", payload, False, "unused", None,
+                ))
+
+            self.assertEqual(events[-1], ("done",))
+            up_mock.assert_called_once()
+            self.assertIs(up_mock.call_args.kwargs["runtime"], rt)
+            self.assertEqual(up_mock.call_args.kwargs["precision"], "int8")
+            self.assertEqual(up_mock.call_args.kwargs["scale"], 2.0)
+
 
 class WorkshopHeaderPresentationTests(unittest.TestCase):
     def test_backend_status_html_renders_compact_pill_not_warning(self) -> None:
