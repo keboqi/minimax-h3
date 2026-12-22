@@ -54,6 +54,8 @@
         avatar_size: Number(options.avatar_size ?? options.avatarSize ?? 50),
         dialogue_opacity: Number(options.opacity ?? options.dialogue_opacity ?? (style === "classic" ? 66 : 30)),
         karaoke: options.karaoke !== false,
+        secondary_size: Number(options.secondary_size ?? options.secondarySize ?? 78),
+        secondary_karaoke: options.secondary_karaoke !== false && options.secondaryKaraoke !== false,
         show_speaker: Boolean(options.show_speaker ?? options.showSpeaker),
         default_speaker: defaultSpeaker,
         hide_narrator_label: Boolean(options.hide_narrator_label),

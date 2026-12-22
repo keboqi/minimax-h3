@@ -661,6 +661,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     avatarSize = DEFAULT_AVATAR_SIZE,
     avatarHold = DEFAULT_AVATAR_HOLD,
     dialogueOpacity = DEFAULT_DIALOGUE_OPACITY,
+    secondarySize = 78,
     time,
     playing,
     lines,
@@ -689,6 +690,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
       subtitleSize,
       avatarSize,
       dialogueOpacity,
+      secondarySize,
       width: w,
       height: ch,
     });
@@ -703,7 +705,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     const hasAnimatedArrow = normStyle === "vn" && playing && linesToShow.length === 1;
     const hasSfxClock = normStyle === "caption" && Array.isArray(sounds) && sounds.length > 0;
     const sfxSig = hasSfxClock ? Math.floor(time * 4) : 0;
-    const sceneSig = `${normStyle}|${renderer.configRev()}|${sfxSig}|${linesToShow.map((x) => x.index).join(",")}|${readyCast.map((c) => `${c.key}:${c.slot}:${c.speaking ? 1 : 0}:${c.highlighted ? 1 : 0}`).join(",")}`;
+    const sceneSig = `${normStyle}|${renderer.configRev()}|${sfxSig}|${linesToShow.map((x) => `${x.index}:${x.line.text}:${x.line.secondary?.text || ""}`).join(",")}|${readyCast.map((c) => `${c.key}:${c.slot}:${c.speaking ? 1 : 0}:${c.highlighted ? 1 : 0}`).join(",")}`;
     const wordDirty = time >= nextWordChange || time < lastDrawTime;
     const now = performance.now();
     const elapsedMs = lastPerf ? (now - lastPerf) : 33;

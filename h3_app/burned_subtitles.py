@@ -157,7 +157,9 @@ def ass_subtitles(lines: list[Line], *, width: int = 1280, height: int = 720, si
                   row: Row = SOUNDSTAGE, below: list[Line] | None = None, below_row: Row = DUB_SOURCE,
                   linger: float = LINGER_SECONDS, font: str | None = None,
                   karaoke: bool = True, backdrop: bool = True,
-                  box_opacity: float | None = None) -> str:
+                  box_opacity: float | None = None,
+                  secondary_scale: float | None = None,
+                  secondary_karaoke: bool | None = None) -> str:
     """An ASS script showing ``lines`` over a ``width``×``height`` video at ``size`` percent.
 
     ``below`` lines (a dub's original words) show in ``below_row``'s smaller, softer style at
@@ -183,9 +185,13 @@ def ass_subtitles(lines: list[Line], *, width: int = 1280, height: int = 720, si
     raised = 0
     events = []
     if below:
-        under = min(font_size(size, width, below_row.share), round(points * 0.85))
+        if secondary_scale is not None:
+            under = max(11, round(points * max(0.5, min(1.2, float(secondary_scale)))))
+        else:
+            under = min(font_size(size, width, below_row.share), round(points * 0.85))
         style("Below", under, below_row.colour, 0)
-        events += _events(below, "Below", linger, karaoke=karaoke)
+        below_karaoke = karaoke if secondary_karaoke is None else bool(secondary_karaoke)
+        events += _events(below, "Below", linger, karaoke=below_karaoke)
         # One row of the smaller text and its box, then a small gap: a wrapped row underneath
         # pushes the line up further, as libass keeps boxes from overlapping.
         raised = round(under * 1.3) + (2 * PADDING + 4 if use_backdrop else 8)

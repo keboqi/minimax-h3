@@ -510,21 +510,65 @@ def load_mix(deps, result_name):
 
 
 def burned_subtitles(audio, size, orientation="landscape", resolution="720p", *,
-                     box_opacity: float | None = None) -> str | None:
+                     box_opacity: float | None = None,
+                     project_data: dict | None = None,
+                     video_cfg: dict | None = None) -> str | None:
     """The mix's lines as an ASS script at ``size`` percent, as the page's video preview shows them,
     each aligned word lighting up as it is spoken; None when the mix has no timed lines."""
     from h3_app.soundstage.visuals import video_size_for
 
-    entries, words, _tones, _sounds = timeline_data((read_snapshot(Path(audio)) or {}).get("settings") or {})
+    width, height = video_size_for(orientation, resolution)
+    mix_settings = (read_snapshot(Path(audio)) or {}).get("settings") or {}
+    if project_data is not None:
+        from .page_common import timeline_payload
+        from .page_subtitles import build_soundstage_rich_lines
+
+        tl = timeline_payload(mix_settings)
+        cfg = video_cfg or {}
+        rich_lines = build_soundstage_rich_lines(tl.get("lines") or [], project_data, cfg, portrait=height > width)
+        if not rich_lines:
+            return None
+
+        def _to_pieces(text: str, words_obj):
+            if not words_obj:
+                return None
+            if isinstance(words_obj, dict) and isinstance(words_obj.get("items"), list):
+                return (
+                    str(words_obj.get("lead") or ""),
+                    [(str(w["text"]), float(w["start"]), float(w["end"])) for w in words_obj["items"]],
+                )
+            return word_pieces(text, words_obj)
+
+        lines = [
+            Line(item.get("speaker"), item["text"], float(item["start"]), float(item["end"]),
+                 _to_pieces(item["text"], item.get("words")))
+            for item in rich_lines
+        ]
+        below_items = [item["secondary"] for item in rich_lines if isinstance(item.get("secondary"), dict) and item["secondary"].get("text")]
+        below = (
+            [
+                Line(None, sec["text"], float(sec["start"]), float(sec["end"]),
+                     _to_pieces(sec["text"], sec.get("words")))
+                for sec in below_items
+            ]
+            if below_items else None
+        )
+        sec_size = int(cfg.get("subtitle_secondary_size") or 78)
+        return ass_subtitles(
+            lines, width=width, height=height, size=size, below=below,
+            box_opacity=box_opacity, secondary_scale=sec_size / 100.0,
+        )
+
+    entries, words, _tones, _sounds = timeline_data(mix_settings)
     lines = [Line(speaker, text, start, end, word_pieces(text, line_words))
              for (speaker, text, start, end), line_words in zip(entries, words)]
-    width, height = video_size_for(orientation, resolution)
     return ass_subtitles(lines, width=width, height=height, size=size, box_opacity=box_opacity) if lines else None
 
 
 def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None = None, progress=None,
                   status=None, soundtrack=None, music=None, resolution: str = "720p", orientation: str = "landscape",
-                  duration: float = 0.0, stopped=None, box_opacity: float | None = None):
+                  duration: float = 0.0, stopped=None, box_opacity: float | None = None,
+                  project_data: dict | None = None, video_cfg: dict | None = None):
     """Render the video from the mix's stills / HyperFrames, beside the mix, and record it so it shows in Media.
 
     ``subtitles`` is the burned-in subtitles' size in percent, or 0 for none. ``scene`` provides
@@ -569,7 +613,13 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
     script = (
         None
         if dialogue_rendered_on_stage
-        else (burned_subtitles(audio, subtitles, resolved_orientation, resolved_res, box_opacity=box_opacity) if subtitles else None)
+        else (
+            burned_subtitles(
+                audio, subtitles, resolved_orientation, resolved_res,
+                box_opacity=box_opacity, project_data=project_data, video_cfg=video_cfg,
+            )
+            if subtitles else None
+        )
     )
     size = video_size_for(resolved_orientation, resolved_res)
     options = {}

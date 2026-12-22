@@ -444,6 +444,110 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         owner = owner_of(request)
         return {"message": batches.stop(owner, session_of(request)), "batch": batches.payload(owner)}
 
+    @app.post(f"{API}/subtitles/refine", include_in_schema=False)
+    @guarded
+    def refine_dub_subtitles(request: Request, body: dict = Body(default={})):
+        import json as _json
+        from h3_app.dubbing.results import load_player, player_folder, save_player
+        from h3_app.subtitle_refiner import project_word_timings, refine_subtitles
+
+        session_id = str(body.get("session") or "")
+        session = load(session_id)
+        result = load_result(session.data.get("last_output")) if session.data.get("last_output") else None
+        target_media = (result.video or result.audio) if result is not None else None
+        if result is None or not target_media:
+            raise H3Error("Generate a dub first.")
+        player = load_player(target_media)
+        if player is None or not player.lines:
+            raise H3Error("This dub has no player subtitle lines to refine.")
+        folder = player_folder(target_media)
+        backup_path = folder / "player.pre_refine.json"
+
+        if body.get("revert"):
+            if not backup_path.is_file():
+                raise H3Error("No pre-refinement subtitle backup is available.")
+            prev_lines = _json.loads(backup_path.read_text(encoding="utf-8"))
+            player.lines = prev_lines
+            save_player(folder, player)
+            backup_path.unlink(missing_ok=True)
+            return {"ok": True, "reverted": True, "session": payload(session, request)}
+
+        backup_path.write_text(_json.dumps(player.lines, ensure_ascii=False), encoding="utf-8")
+        # Map dubbing player lines ({source, translation, start, end, shown_start, shown_end, ...}) to refiner schema.
+        refiner_input = [
+            {
+                "speaker": str(ln.get("speaker") or ""),
+                "text": str(ln.get("source") or ""),
+                "translation": str(ln.get("translation") or ""),
+                "start": float(ln.get("start") or 0.0),
+                "end": float(ln.get("end") or 0.0),
+                "shown_start": float(ln.get("shown_start", ln.get("start") or 0.0)),
+                "shown_end": float(ln.get("shown_end", ln.get("end") or 0.0)),
+                "words": ln.get("source_words") or [],
+                "_orig_cue": ln,
+            }
+            for ln in player.lines
+        ]
+        res = refine_subtitles(
+            refiner_input,
+            target=str(body.get("target") or "translation"),
+            preset=str(body.get("preset") or "natural"),
+            instruction=str(body.get("instruction") or ""),
+            target_language=str(player.target_language or ""),
+        )
+        updated_lines = []
+        for ref_cue in res.lines:
+            orig_cue = ref_cue.get("_orig_cue") or {}
+            updated = dict(orig_cue)
+            new_src = str(ref_cue.get("text") or orig_cue.get("source") or "")
+            new_trans = str(ref_cue.get("translation") or orig_cue.get("translation") or "")
+            new_start = float(ref_cue.get("start", orig_cue.get("start", 0.0)))
+            new_end = float(ref_cue.get("end", orig_cue.get("end", new_start)))
+            orig_start = float(orig_cue.get("start", 0.0))
+            orig_end = float(orig_cue.get("end", orig_start))
+            orig_shown_start = float(orig_cue.get("shown_start", orig_start))
+            orig_shown_end = float(orig_cue.get("shown_end", orig_end))
+
+            updated["source"] = new_src
+            updated["translation"] = new_trans
+            updated["start"] = round(new_start, 3)
+            updated["end"] = round(new_end, 3)
+
+            # Map shown_start/shown_end proportionally if a cue was split.
+            if orig_end > orig_start and (abs(new_start - orig_start) > 1e-3 or abs(new_end - orig_end) > 1e-3):
+                r0 = max(0.0, min(1.0, (new_start - orig_start) / (orig_end - orig_start)))
+                r1 = max(r0, min(1.0, (new_end - orig_start) / (orig_end - orig_start)))
+                shown_dur = max(0.0, orig_shown_end - orig_shown_start)
+                s_start = round(orig_shown_start + r0 * shown_dur, 3)
+                s_end = round(orig_shown_start + r1 * shown_dur, 3)
+            else:
+                s_start, s_end = orig_shown_start, orig_shown_end
+            updated["shown_start"] = s_start
+            updated["shown_end"] = s_end
+
+            # Seamlessly preserve word-level timings on both source and translation tracks.
+            if ref_cue.get("words"):
+                updated["source_words"] = ref_cue["words"]
+            elif orig_cue.get("source_words"):
+                updated["source_words"] = project_word_timings(new_src, orig_cue["source_words"], new_start, new_end)
+            if orig_cue.get("translation_words"):
+                updated["translation_words"] = project_word_timings(new_trans, orig_cue["translation_words"], s_start, s_end)
+            updated_lines.append(updated)
+        player.lines = updated_lines
+        save_player(folder, player)
+        return {
+            "ok": True,
+            "can_revert": True,
+            "refine_result": {
+                "model": res.model,
+                "target": res.target,
+                "preset": res.preset,
+                "changed_count": res.changed_count,
+                "split_count": res.split_count,
+            },
+            "session": payload(session, request),
+        }
+
     @app.post(f"{API}/export", include_in_schema=False)
     @guarded
     def export(request: Request, body: dict = Body(...)):

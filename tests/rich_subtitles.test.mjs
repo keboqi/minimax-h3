@@ -186,3 +186,41 @@ test("buildDubLines and buildStoryboardLines normalize bilingual and dual-timing
   assert.equal(sbTranslated[0].text, "你好");
   assert.equal(sbTranslated[0].secondary, undefined);
 });
+
+test("bilingual_order swaps primary/secondary rows in buildDubLines, buildStoryboardLines, and buildTranslatedLines", () => {
+  const dubCues = [
+    { speaker: "Speaker 1", start: 0, end: 2, shown_start: 0, shown_end: 2, source: "Hello", translation: "你好" },
+  ];
+  const origFirst = RS.buildDubLines(dubCues, "both", { bilingual_order: "original_first" });
+  assert.equal(origFirst[0].text, "Hello");
+  assert.equal(origFirst[0].secondary.text, "你好");
+
+  const sbCues = [
+    { speaker: "Elena", text: "Hello", translation: "你好", start: 0, end: 2, cues: "[soft]" },
+  ];
+  const transFirst = RS.buildStoryboardLines(sbCues, "bilingual", { bilingual_order: "translation_first" });
+  assert.equal(transFirst[0].text, "你好");
+  assert.equal(transFirst[0].secondary.text, "Hello");
+  assert.equal(transFirst[0].cues, "[soft]");
+});
+
+test("autoSplitLongLines pages long bilingual sentences and slices aligned word timings", () => {
+  const longText = "We walked down the quiet avenue as the streetlights flickered on, and everyone stopped to watch the rain fall across the empty square.";
+  const longTrans = "我们沿着安静的大道走着，路灯闪烁亮起，所有人都停下来看着雨水落满空旷的广场。";
+  const words = longText.split(/\s+/).map((w, i) => ({ text: w, start: i * 0.25, end: (i + 1) * 0.25 }));
+  const built = RS.buildTranslatedLines(
+    [{ speaker: "Narrator", text: longText, translation: longTrans, start: 0, end: words.length * 0.25, words }],
+    { display: "bilingual", order: "original_first", autoSplit: true, style: "classic" },
+  );
+  assert.ok(built.length >= 2, "long sentence should auto-split into >= 2 pages");
+  assert.equal(built[0].start, 0);
+  assert.equal(built[built.length - 1].end, words.length * 0.25);
+  assert.ok(built.every((page) => Boolean(page.secondary?.text)), "each page keeps synchronized secondary translation");
+  assert.ok(built.every((page) => Array.isArray(page.words) && page.words.length > 0), "each page preserves sliced words");
+
+  const unsplit = RS.buildTranslatedLines(
+    [{ speaker: "Narrator", text: longText, translation: longTrans, start: 0, end: words.length * 0.25, words }],
+    { display: "bilingual", order: "original_first", autoSplit: false, style: "classic" },
+  );
+  assert.equal(unsplit.length, 1);
+});

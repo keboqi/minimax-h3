@@ -86,10 +86,14 @@ function showExportChoice(app) {
   for (const button of document.querySelectorAll("[data-export-subtitles]")) {
     button.setAttribute("aria-pressed", String(button.dataset.exportSubtitles === choice));
   }
+  mountDubSubtitleControls(app);
 }
 
 function getDubSubtitleOptions(app) {
-  return window.H3RichSubtitles?.videoSubtitleOptions(app.subtitleOptions || {}) || {};
+  return window.H3RichSubtitles?.videoSubtitleOptions({
+    bilingual_order: "translation_first",
+    ...(app.subtitleOptions || {}),
+  }) || {};
 }
 
 function mountDubSubtitleControls(app) {
@@ -98,18 +102,91 @@ function mountDubSubtitleControls(app) {
   if (!host || !UI || !window.H3RichSubtitles) return;
   const root = playerRoot();
   const opts = getDubSubtitleOptions(app);
+  const same = Boolean(app.session?.same);
+  const choice = exportChoice(app);
   const node = UI.renderRichSubtitleControls({
     options: opts,
     speakerNames: root?.__h3SubtitleSpeakers?.() || [],
     avatarApiBase: "/avatar/api",
     compact: true,
+    translation: {
+      enabled: true,
+      display: choice === "both" ? "bilingual" : choice === "source" ? "original" : "translated",
+      showDisplayMode: false,
+      showOrder: true,
+      showSecondarySize: true,
+      showSecondaryKaraoke: true,
+      labels: {
+        original: same ? "Original" : (app.session?.spoken || "Original"),
+        translated: same ? "New text" : (app.session?.target_language || "Translation"),
+      },
+    },
     onChange: (next) => {
       app.subtitleOptions = next;
       playerRoot()?.__h3SetSubtitleOptions?.(next);
       mountDubSubtitleControls(app);
     },
   });
-  host.replaceChildren(node);
+  const kit = window.H3SubtitleKit;
+  const nodes = [node];
+  if (kit?.renderRefinerPanel) {
+    nodes.push(kit.renderRefinerPanel({
+      hasTranslations: true,
+      wordAligned: Boolean(app.session?.result?.settings?.word_timing),
+      canRevert: Boolean(app.dubSubtitleCanRevert),
+      busy: Boolean(app.dubSubtitleRefining),
+      statusText: app.dubSubtitleRefineStatus || "",
+      onRefine: async ({target, preset, instruction}) => {
+        app.dubSubtitleRefining = true;
+        app.dubSubtitleRefineStatus = "Refining subtitles with LLM…";
+        mountDubSubtitleControls(app);
+        try {
+          const res = await api.post("subtitles/refine", {
+            session: app.session.id,
+            target,
+            preset,
+            instruction,
+          });
+          app.dubSubtitleCanRevert = Boolean(res?.can_revert);
+          const rr = res?.refine_result || {};
+          app.dubSubtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed).`;
+          if (res?.session) {
+            app.session = res.session;
+            mounted.key = null;
+          }
+          toast("Subtitles refined.");
+        } catch (err) {
+          app.dubSubtitleRefineStatus = err?.message || "Refinement failed.";
+        } finally {
+          app.dubSubtitleRefining = false;
+          mountDubSubtitleControls(app);
+        }
+      },
+      onRevert: async () => {
+        app.dubSubtitleRefining = true;
+        mountDubSubtitleControls(app);
+        try {
+          const res = await api.post("subtitles/refine", {
+            session: app.session.id,
+            revert: true,
+          });
+          app.dubSubtitleCanRevert = false;
+          app.dubSubtitleRefineStatus = "Reverted to pre-refinement subtitles.";
+          if (res?.session) {
+            app.session = res.session;
+            mounted.key = null;
+          }
+          toast("Subtitles reverted.");
+        } catch (err) {
+          app.dubSubtitleRefineStatus = err?.message || "Revert failed.";
+        } finally {
+          app.dubSubtitleRefining = false;
+          mountDubSubtitleControls(app);
+        }
+      },
+    }));
+  }
+  host.replaceChildren(...nodes);
 }
 
 function exportCard(app, result) {

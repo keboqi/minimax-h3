@@ -1265,6 +1265,60 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         board = handlers.service.edit_take_subtitles(owner, storyboard_id, take_id, cues, language=language)
         return payload(owner, storyboard_id, board=board)
 
+    @app.post(f"{api}/boards/{{storyboard_id}}/takes/{{take_id}}/subtitles/refine", include_in_schema=False)
+    @guarded
+    def refine_take_subtitles(storyboard_id: str, take_id: str, request: Request, body: dict = Body(default={})):
+        from h3_app.subtitle_refiner import refine_subtitles
+
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "refining subtitles")
+        board = handlers.service.load(owner, storyboard_id)
+        take = next(
+            (t for scene in board.get("scenes", ()) for t in scene.get("takes", ()) if t.get("id") == take_id),
+            None,
+        )
+        if take is None:
+            raise H3Error("That take was not found.")
+        language = str(body.get("language") or "").strip() or None
+        if language is not None and language not in subtitles.TARGET_LANGUAGES:
+            raise H3Error("Choose a valid subtitle translation language.")
+        lines = subtitles.take_lines(take)
+        translated = subtitles.cached_translation(take, language, lines) if language else None
+        if translated is not None:
+            lines = subtitles.with_translation(lines, translated)
+        res = refine_subtitles(
+            lines,
+            target=str(body.get("target") or ("translation" if translated else "original")),
+            preset=str(body.get("preset") or "natural"),
+            instruction=str(body.get("instruction") or ""),
+            target_language=language or "",
+            backend=str(body.get("backend") or "llm"),
+            model=str(body.get("model") or ""),
+            gemini_api_key=str(body.get("gemini_api_key") or ""),
+        )
+        cues_payload = [
+            {
+                "start": float(ln["start"]),
+                "end": float(ln["end"]),
+                "speaker": str(ln.get("speaker") or ""),
+                "text": str(ln.get("text") or ""),
+                "translation": str(ln.get("translation") or ""),
+                "words": ln.get("words") if isinstance(ln.get("words"), list) else [],
+            }
+            for ln in res.lines
+        ]
+        updated = handlers.service.edit_take_subtitles(owner, storyboard_id, take_id, cues_payload, language=language)
+        return {
+            **payload(owner, storyboard_id, board=updated),
+            "refine_result": {
+                "model": res.model,
+                "target": res.target,
+                "preset": res.preset,
+                "changed_count": res.changed_count,
+                "split_count": res.split_count,
+            },
+        }
+
     @app.delete(f"{api}/boards/{{storyboard_id}}/takes/{{take_id}}/subtitles", include_in_schema=False)
     @guarded
     def reset_take_subtitles(storyboard_id: str, take_id: str, request: Request):

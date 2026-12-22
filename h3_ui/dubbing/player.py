@@ -60,8 +60,8 @@ const bind = (root) => {
   if (cuesData) {
     try { richCues = JSON.parse(cuesData.textContent || "[]"); } catch (_) { richCues = []; }
   }
-  let richOptions = window.H3RichSubtitles?.videoSubtitleOptions() || {};
-  let richLinesMode = null;
+  let richOptions = window.H3RichSubtitles?.videoSubtitleOptions({ bilingual_order: "translation_first" }) || {};
+  let richLinesSig = null;
   let richLines = [];
   const richOverlay = (window.H3RichSubtitles && screenEl)
     ? window.H3RichSubtitles.createRichSubtitleOverlay({ container: screenEl, avatarApiBase: "/avatar/api", linger: 0 })
@@ -143,9 +143,14 @@ const bind = (root) => {
       light(cue, ".h3-dub-cue-source", shown(cue, "source"), isActive, time);
     }
     if (richOverlay && window.H3RichSubtitles) {
-      if (richLinesMode !== mode) {
-        richLinesMode = mode;
-        richLines = window.H3RichSubtitles.buildDubLines(richCues, mode);
+      const portrait = (screenEl?.clientHeight || 0) > (screenEl?.clientWidth || 0);
+      const nextSig = `${mode}|${richOptions.bilingual_order || "translation_first"}|${richOptions.auto_split !== false}|${richOptions.style || "classic"}|${portrait}`;
+      if (richLinesSig !== nextSig) {
+        richLinesSig = nextSig;
+        richLines = window.H3RichSubtitles.buildDubLines(richCues, mode, {
+          ...richOptions,
+          portrait,
+        });
       }
       richOverlay.sync({
         container: screenEl,

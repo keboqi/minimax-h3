@@ -10,6 +10,7 @@ import {
   resolveDialogueFrame,
   styleUsesAvatars,
 } from "./dialogue_stage.js";
+import {buildTranslatedLines} from "./subtitle_renderer.js";
 import {createDialogueExportRenderer, nextSubtitleWordChange} from "./dialogue_export.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
@@ -1075,11 +1076,21 @@ export async function renderMP4(options) {
 
     picture.configure(config);
     sound.configure(aac);
+    const exportLines = buildTranslatedLines(options.result.lines || [], {
+      display: video.subtitle_translation_display || "bilingual",
+      order: video.subtitle_bilingual_order || "original_first",
+      autoSplit: video.subtitle_auto_split !== false,
+      portrait: height > width,
+      style: dialogueStyle,
+    });
     renderer = createStageExportRenderer({
       shots: video.stills.shots,
       sounds: options.result.sounds || [],
-      lines: options.result.lines || [],
-      dialogue: video,
+      lines: exportLines,
+      dialogue: {
+        ...video,
+        secondary_size: video.subtitle_secondary_size ?? 78,
+      },
       avatarMap,
       tracks,
       puppets,

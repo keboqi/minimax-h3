@@ -28,6 +28,14 @@ _INTERNAL_NON_DRAFT_KEYS = frozenset({
     "_performance_draft_rev",
     "applied_music",
     "video_effect_proposal",
+    "subtitle_translations",
+    "subtitle_overrides",
+    "subtitle_refined_lines",
+    "video_subtitle_translation_language",
+    "video_subtitle_translation_display",
+    "video_subtitle_bilingual_order",
+    "video_subtitle_secondary_size",
+    "video_subtitle_auto_split",
 })
 
 # Holders and waiters keep the same lock alive across a rename or deletion.

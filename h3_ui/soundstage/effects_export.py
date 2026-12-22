@@ -47,6 +47,7 @@ _ASSET_MIME = {
 }
 
 PAGE = Path(__file__).with_name("page").resolve()
+PAGE_STATIC_DIR = Path(__file__).resolve().parent.parent / "page_static"
 VIRTUAL_HOSTS_DIR = Path(__file__).resolve().parent.parent / "virtual_hosts"
 ORIGIN = "https://soundstage-export.invalid"
 BATCH_FRAMES = 240
@@ -69,6 +70,10 @@ def _renderer_revision():
         if path.is_file() and path.resolve().is_relative_to(PAGE):
             digest.update(path.relative_to(PAGE).as_posix().encode() + b"\0")
             digest.update(sha256(path.read_bytes()).digest())
+    rich_js = PAGE_STATIC_DIR / "rich_subtitles.js"
+    if rich_js.is_file():
+        digest.update(b"page_static/rich_subtitles.js\0")
+        digest.update(sha256(rich_js.read_bytes()).digest())
     return digest.hexdigest()
 
 
@@ -867,6 +872,9 @@ class _ExportHTTPServer:
                 elif path == "/avatar.js":
                     av_js = (VIRTUAL_HOSTS_DIR / "avatar.js").resolve()
                     self._send_file(av_js, "application/javascript; charset=utf-8")
+                elif path == "/rich_subtitles.js":
+                    rs_js = (PAGE_STATIC_DIR / "rich_subtitles.js").resolve()
+                    self._send_file(rs_js, "application/javascript; charset=utf-8")
                 elif path == "/api/avatar-tracks":
                     self._send_bytes(200, a["avatar_tracks_body"], "application/json; charset=utf-8")
                 elif path.startswith("/api/avatars/") and a["avatar_store"] is not None:

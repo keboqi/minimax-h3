@@ -232,8 +232,105 @@
     return chosen;
   };
 
+  const REFINER_PRESETS = [
+    ["natural", "Natural dialogue"],
+    ["concise", "Concise for screen"],
+    ["punctuation", "Fix punctuation"],
+    ["split_long", "Split long lines"],
+  ];
+
+  const renderRefinerPanel = ({
+    hasTranslations = false,
+    canRevert = false,
+    busy = false,
+    wordAligned = null,
+    statusText = "",
+    defaultTarget = "",
+    allowOriginal = true,
+    onRefine = () => {},
+    onRevert = () => {},
+  } = {}) => {
+    const initialTarget = defaultTarget || (hasTranslations ? "translation" : "original");
+    let target = initialTarget;
+    let preset = "natural";
+    let instruction = "";
+
+    const targetOpts = [];
+    if (hasTranslations) targetOpts.push(["translation", "Translations"]);
+    if (allowOriginal) targetOpts.push(["original", "Original captions"]);
+    if (hasTranslations && allowOriginal) targetOpts.push(["bilingual", "Both (bilingual)"]);
+
+    const targetSelect = el("select", {
+      class: "field",
+      "aria-label": "Subtitle refine target",
+      disabled: busy || !targetOpts.length,
+      onchange: (e) => { target = e.target.value; },
+    }, targetOpts.map(([id, label]) => el("option", {value: id, selected: id === target}, label)));
+
+    const presetWrap = el("div", {class: "row", style: "display:flex;flex-wrap:wrap;gap:4px"});
+    const presetButtons = REFINER_PRESETS.map(([id, label]) => {
+      const btn = el("button", {
+        type: "button",
+        class: "btn sm",
+        "data-preset": id,
+        "aria-pressed": String(id === preset),
+        disabled: busy,
+        onclick: () => {
+          preset = id;
+          for (const b of presetButtons) b.setAttribute("aria-pressed", String(b.getAttribute("data-preset") === preset));
+        },
+      }, label);
+      return btn;
+    });
+    presetWrap.append(...presetButtons);
+
+    const instrInput = el("input", {
+      type: "text",
+      class: "field",
+      placeholder: "Optional instruction (e.g. keep names in English, shorter lines)",
+      "aria-label": "Optional LLM refine instruction",
+      disabled: busy,
+      oninput: (e) => { instruction = e.target.value; },
+    });
+
+    const refineBtn = el("button", {
+      type: "button",
+      class: "btn primary sm",
+      disabled: busy || !targetOpts.length,
+      onclick: () => onRefine({target, preset, instruction: instruction.trim()}),
+    }, busy ? "Refining…" : "Refine with LLM");
+
+    const revertBtn = canRevert ? el("button", {
+      type: "button",
+      class: "btn sm",
+      disabled: busy,
+      onclick: () => onRevert(),
+    }, "Revert") : null;
+
+    const alignBadge = wordAligned === true
+      ? el("span", {class: "small muted"}, "Word-aligned · seamless split")
+      : wordAligned === false
+        ? el("span", {class: "small muted"}, "Run word align first for exact split timing")
+        : el("span", {class: "small muted"}, "Run anytime");
+
+    return el("div", {class: "h3-sub-refiner stack tight"},
+      el("div", {class: "row between gap-sm"},
+        el("strong", {class: "small"}, "LLM Subtitle Refiner (optional)"),
+        alignBadge),
+      targetOpts.length > 1
+        ? el("label", {class: "stack tight"},
+          el("span", {class: "small muted"}, "Refine"),
+          targetSelect)
+        : null,
+      presetWrap,
+      instrInput,
+      el("div", {class: "row gap-sm"}, refineBtn, revertBtn),
+      statusText ? el("p", {class: "small muted"}, statusText) : null);
+  };
+
   window.H3SubtitleKit = {
     DEFAULT_LAYOUTS,
+    REFINER_PRESETS,
     loadPrefs,
     savePref,
     resolveTranslator,
@@ -242,6 +339,7 @@
     translatorBadgeLabel,
     renderTranslatorPicker,
     renderLayoutPicker,
+    renderRefinerPanel,
     populateLanguageSelect,
   };
 })();

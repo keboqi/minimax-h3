@@ -82,6 +82,9 @@ VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_mod
                 "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
                 "video_subtitle_size": int, "video_subtitle_style": str,
                 "video_avatar_size": int, "video_avatar_hold": int, "video_dialogue_opacity": int,
+                "video_subtitle_translation_language": str, "video_subtitle_translation_display": str,
+                "video_subtitle_bilingual_order": str, "video_subtitle_secondary_size": int,
+                "video_subtitle_auto_split": bool,
                 "video_effects": bool,
                 "video_effects_override_reduced_motion": bool, "video_export_resolution": str,
                 "video_story_profile": str, "video_planned_policy": str,
@@ -91,14 +94,22 @@ _PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
 from h3_app.rich_subtitles import (
     AVATAR_HOLD_RANGE,
     AVATAR_SIZES,
+    BILINGUAL_ORDERS,
     DEFAULT_AVATAR_HOLD,
     DEFAULT_AVATAR_SIZE,
+    DEFAULT_BILINGUAL_ORDER,
     DEFAULT_DIALOGUE_OPACITY,
+    DEFAULT_SECONDARY_SIZE,
     DEFAULT_SOUNDSTAGE_SUBTITLE_STYLE as DEFAULT_SUBTITLE_STYLE,
+    DEFAULT_TRANSLATION_DISPLAY,
     DIALOGUE_OPACITIES,
+    SECONDARY_SIZES,
     SUBTITLE_SIZES,
     SUBTITLE_STYLES,
     SUBTITLE_STYLE_IDS,
+    TRANSLATION_DISPLAY_MODES,
+    normalize_bilingual_order,
+    normalize_translation_display,
 )
 
 LIMITS = (1, 64)
@@ -108,6 +119,7 @@ VIDEO_RANGES = {
     "video_avatar_size": AVATAR_SIZES,
     "video_avatar_hold": AVATAR_HOLD_RANGE,
     "video_dialogue_opacity": DIALOGUE_OPACITIES,
+    "video_subtitle_secondary_size": SECONDARY_SIZES,
 }
 PLAN, DRAW, SAVE, PREVIEW, DEPTH, NORMAL = "plan", "draw", "save", "preview", "depth", "normal"
 VideoRun = PageRun
@@ -172,6 +184,18 @@ def video_settings(data: dict, engines: list) -> dict:
             "avatar_size": int(DEFAULT_AVATAR_SIZE if avatar_size is None else avatar_size),
             "avatar_hold": data.get("video_avatar_hold", DEFAULT_AVATAR_HOLD),
             "dialogue_opacity": int(DEFAULT_DIALOGUE_OPACITY if dialogue_opacity is None else dialogue_opacity),
+            "subtitle_translation_language": str(data.get("video_subtitle_translation_language") or "").strip(),
+            "subtitle_translation_display": normalize_translation_display(
+                data.get("video_subtitle_translation_display"), default=DEFAULT_TRANSLATION_DISPLAY,
+            ),
+            "subtitle_bilingual_order": normalize_bilingual_order(
+                data.get("video_subtitle_bilingual_order"), default=DEFAULT_BILINGUAL_ORDER,
+            ),
+            "subtitle_secondary_size": int(
+                DEFAULT_SECONDARY_SIZE if data.get("video_subtitle_secondary_size") is None
+                else data.get("video_subtitle_secondary_size")
+            ),
+            "subtitle_auto_split": data.get("video_subtitle_auto_split") is not False,
             "story_profile": normalize_story_profile(data.get("video_story_profile")),
             "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy")),
             "enhance_video_prompt": data.get("video_enhance_prompt") is not False}
@@ -581,9 +605,14 @@ def dialogue_export_config(
     ):
         return None
     resolved_timeline = timeline if timeline is not None else (timeline_payload(mix_settings) if mix_settings else {})
-    lines = list(resolved_timeline.get("lines") or [])
+    raw_lines = list(resolved_timeline.get("lines") or [])
+    from .page_subtitles import attach_translations, build_soundstage_rich_lines
+
+    portrait = settings.get("orientation") == "portrait"
+    lines = build_soundstage_rich_lines(raw_lines, data, settings, portrait=portrait)
     avatar_size = settings.get("avatar_size")
     dialogue_opacity = settings.get("dialogue_opacity")
+    sec_size = settings.get("subtitle_secondary_size")
     config: dict = {
         "subtitles": subtitles_on,
         "subtitle_style": style,
@@ -591,9 +620,16 @@ def dialogue_export_config(
         "avatar_size": int(DEFAULT_AVATAR_SIZE if avatar_size is None else avatar_size),
         "avatar_hold": settings.get("avatar_hold", DEFAULT_AVATAR_HOLD),
         "dialogue_opacity": int(DEFAULT_DIALOGUE_OPACITY if dialogue_opacity is None else dialogue_opacity),
+        "secondary_size": int(DEFAULT_SECONDARY_SIZE if sec_size is None else sec_size),
+        "translation_display": str(settings.get("subtitle_translation_display") or DEFAULT_TRANSLATION_DISPLAY),
+        "bilingual_order": str(settings.get("subtitle_bilingual_order") or DEFAULT_BILINGUAL_ORDER),
+        "auto_split": settings.get("subtitle_auto_split") is not False,
+        "translation_language": str(settings.get("subtitle_translation_language") or ""),
         "speakers": speakers,
         "lines": lines,
     }
+    if always_include:
+        config["raw_lines"] = attach_translations(raw_lines, data)
     if include_tracks and result is not None and any(s["avatar"]["avatar_id"] and s["avatar"]["enabled"] for s in speakers):
         try:
             from h3_app.soundstage.results import lossless_master_for
@@ -1023,6 +1059,11 @@ def boot_payload(engines: list) -> dict:
             "default_avatar_size": DEFAULT_AVATAR_SIZE,
             "default_avatar_hold": DEFAULT_AVATAR_HOLD,
             "default_dialogue_opacity": DEFAULT_DIALOGUE_OPACITY,
+            "secondary_sizes": list(SECONDARY_SIZES),
+            "default_secondary_size": DEFAULT_SECONDARY_SIZE,
+            "translation_display_modes": list(TRANSLATION_DISPLAY_MODES),
+            "bilingual_orders": list(BILINGUAL_ORDERS),
+            **(__import__("h3_ui.soundstage.page_subtitles", fromlist=["subtitle_boot_payload"]).subtitle_boot_payload()),
             "shot_modes": [{"id": mode, "label": SHOT_MODE_LABELS[mode]} for mode in SHOT_MODES],
             "story_profiles": list(STORY_PROFILES.values()),
             "planned_video_policies": list(PLANNED_VIDEO_POLICIES.values()),
@@ -1270,7 +1311,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                                   "video_normal_model": list(SOUNDSTAGE_NORMAL_MODEL_LABELS),
                                   "video_orientation": list(visuals.ORIENTATIONS),
                                   "video_export_resolution": list(EXPORT_RESOLUTIONS),
-                                  "video_subtitle_style": list(SUBTITLE_STYLE_IDS)})
+                                  "video_subtitle_style": list(SUBTITLE_STYLE_IDS),
+                                  "video_subtitle_translation_display": list(TRANSLATION_DISPLAY_MODES),
+                                  "video_subtitle_bilingual_order": list(BILINGUAL_ORDERS)})
         data, result = project(name)
         fields = set(body)
         if patch and not (fields & _FULL_VIDEO_PATCH_FIELDS):
@@ -1808,6 +1851,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                     duration=float((mix_settings or {}).get("duration") or 0),
                     stopped=lambda: run.stop_requested,
                     box_opacity=settings["dialogue_opacity"] / 100.0,
+                    project_data=data,
+                    video_cfg=settings,
                     **options,
                 )
                 print(

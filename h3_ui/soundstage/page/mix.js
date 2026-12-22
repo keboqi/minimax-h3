@@ -801,7 +801,250 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               value: String(opVal),
               oninput: (event) => setDialogueOpacity(event.target.value),
             }),
-            h("span", {id: "dialogue-box-opacity-value", class: "num small muted"}, `${opVal}%`)));
+            h("span", {id: "dialogue-box-opacity-value", class: "num small muted"}, `${opVal}%`)),
+          h("label", {class: "check small", title: "Automatically split long sentences into timed pages so subtitles never clip"},
+            h("input", {
+              id: "subtitle-auto-split",
+              type: "checkbox",
+              disabled: !video.subtitles,
+              checked: video.subtitle_auto_split !== false,
+              onchange: (event) => {
+                video.subtitle_auto_split = event.target.checked;
+                refreshVideoFile();
+                saveVideo({video_subtitle_auto_split: video.subtitle_auto_split});
+                sync();
+              },
+            }),
+            "Auto-split"));
+      })(),
+      (() => {
+        const transInfo = state.project.subtitle_translations || {};
+        const hasTrans = Boolean(transInfo.has_active);
+        const displayMode = video.subtitle_translation_display || "bilingual";
+        const bilingualOrder = video.subtitle_bilingual_order || "original_first";
+        const secSize = video.subtitle_secondary_size ?? 78;
+        const bootVideo = state.boot.video || {};
+        const languages = Array.isArray(bootVideo.subtitle_languages) ? bootVideo.subtitle_languages : [];
+        const translators = Array.isArray(bootVideo.subtitle_translators) ? bootVideo.subtitle_translators : [];
+        const models = Array.isArray(bootVideo.subtitle_translation_models) ? bootVideo.subtitle_translation_models : [];
+        const SubtitleKit = window.H3SubtitleKit;
+
+        const controls = [];
+        if (hasTrans) {
+          controls.push(
+            h("div", {
+              class: "seg subtitle-translation-display",
+              id: "subtitle-translation-display",
+              role: "group",
+              "aria-label": "Subtitle translation display",
+            },
+              [["original", "Original"], ["bilingual", "Bilingual"], ["translated", transInfo.active_language || "Translated"]].map(([id, label]) =>
+                h("button", {
+                  type: "button",
+                  disabled: !video.subtitles,
+                  "aria-pressed": String(displayMode === id),
+                  onclick: () => {
+                    video.subtitle_translation_display = id;
+                    refreshVideoFile();
+                    saveVideo({video_subtitle_translation_display: id});
+                    renderMix();
+                    sync();
+                  },
+                }, label))),
+          );
+          if (displayMode === "bilingual") {
+            controls.push(
+              h("select", {
+                id: "subtitle-bilingual-order",
+                class: "subtitle-style-select",
+                "aria-label": "Bilingual top row",
+                disabled: !video.subtitles,
+                value: bilingualOrder,
+                onchange: (e) => {
+                  video.subtitle_bilingual_order = e.target.value;
+                  refreshVideoFile();
+                  saveVideo({video_subtitle_bilingual_order: video.subtitle_bilingual_order});
+                  sync();
+                },
+              },
+                h("option", {value: "original_first", selected: bilingualOrder === "original_first"}, "Original top"),
+                h("option", {value: "translation_first", selected: bilingualOrder === "translation_first"}, "Translation top")),
+              h("label", {class: "dialogue-slider", title: "Secondary subtitle row size (% of primary)"},
+                h("span", {class: "muted small"}, "2nd"),
+                h("input", {
+                  id: "subtitle-secondary-size",
+                  type: "range",
+                  min: "60",
+                  max: "110",
+                  step: "5",
+                  disabled: !video.subtitles,
+                  value: String(secSize),
+                  oninput: (e) => {
+                    video.subtitle_secondary_size = Number(e.target.value);
+                    const out = $("subtitle-secondary-size-value");
+                    if (out) out.textContent = `${video.subtitle_secondary_size}%`;
+                    refreshVideoFile();
+                    saveVideo({video_subtitle_secondary_size: video.subtitle_secondary_size}, {later: true});
+                    sync();
+                  },
+                }),
+                h("span", {id: "subtitle-secondary-size-value", class: "num small muted"}, `${secSize}%`)),
+            );
+          }
+        }
+
+        if (SubtitleKit && languages.length) {
+          const prefs = SubtitleKit.loadPrefs();
+          let chosenLang = transInfo.active_language || prefs.language || languages[0] || "English";
+          let chosenTrans = SubtitleKit.resolveTranslator({translators, gpu: Boolean(state.boot.gpu), saved: prefs.translator});
+          let chosenModel = SubtitleKit.resolveModel({models, saved: prefs.model});
+          let includeCtx = Boolean(prefs.includeContext);
+
+          const langSelect = h("select", {
+            class: "field",
+            "aria-label": "Subtitle translation language",
+            onchange: (e) => {
+              chosenLang = e.target.value;
+              SubtitleKit.savePref("language", chosenLang);
+            },
+          });
+          SubtitleKit.populateLanguageSelect(langSelect, languages, chosenLang);
+
+          const statusEl = h("p", {class: "small muted", style: "margin:0"}, state.subtitleTransStatus || "");
+          const translateBtn = h("button", {
+            type: "button",
+            class: "btn primary sm",
+            disabled: Boolean(state.subtitleTransBusy),
+            onclick: async () => {
+              state.subtitleTransBusy = true;
+              state.subtitleTransStatus = `Translating subtitles to ${chosenLang}…`;
+              statusEl.textContent = state.subtitleTransStatus;
+              translateBtn.disabled = true;
+              try {
+                const body = SubtitleKit.buildTranslationOptions({
+                  language: chosenLang,
+                  translator: chosenTrans,
+                  model: chosenModel,
+                  includeContext: includeCtx,
+                });
+                const updated = await api(
+                  `project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
+                  {method: "POST", body: JSON.stringify(body)},
+                );
+                state.subtitleTransStatus = `Translated to ${chosenLang}.`;
+                if (updated) {
+                  state.project = updated;
+                  renderMix();
+                  sync();
+                }
+              } catch (err) {
+                state.subtitleTransStatus = err?.message || "Translation failed.";
+                statusEl.textContent = state.subtitleTransStatus;
+              } finally {
+                state.subtitleTransBusy = false;
+                translateBtn.disabled = false;
+              }
+            },
+          }, state.subtitleTransBusy ? "Translating…" : (hasTrans ? "Re-translate" : "Translate subtitles"));
+
+          const pickerHost = h("div");
+          const mountPicker = () => {
+            pickerHost.replaceChildren(SubtitleKit.renderTranslatorPicker({
+              gpu: Boolean(state.boot.gpu),
+              translators,
+              models,
+              globalLlmSummary: bootVideo.global_llm_summary || "",
+              translator: chosenTrans,
+              model: chosenModel,
+              includeContext: includeCtx,
+              onChange: (next) => {
+                chosenTrans = next.translator;
+                chosenModel = next.model;
+                includeCtx = next.includeContext;
+                mountPicker();
+              },
+            }));
+          };
+          mountPicker();
+
+          const refinerNode = SubtitleKit.renderRefinerPanel({
+            hasTranslations: hasTrans,
+            wordAligned: Boolean(state.project?.result?.word_timing),
+            canRevert: Boolean(transInfo.can_revert),
+            busy: Boolean(state.subtitleTransBusy),
+            statusText: state.subtitleRefineStatus || "",
+            onRefine: async ({target, preset, instruction}) => {
+              state.subtitleTransBusy = true;
+              state.subtitleRefineStatus = "Refining subtitles with LLM…";
+              renderMix();
+              try {
+                const updated = await api(
+                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  {
+                    method: "POST",
+                    body: JSON.stringify({
+                      language: transInfo.active_language || chosenLang,
+                      target,
+                      preset,
+                      instruction,
+                    }),
+                  },
+                );
+                const rr = updated?.refine_result || {};
+                state.subtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed).`;
+                if (updated) {
+                  state.project = updated;
+                  sync();
+                }
+              } catch (err) {
+                state.subtitleRefineStatus = err?.message || "Refinement failed.";
+              } finally {
+                state.subtitleTransBusy = false;
+                renderMix();
+              }
+            },
+            onRevert: async () => {
+              state.subtitleTransBusy = true;
+              renderMix();
+              try {
+                const updated = await api(
+                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  {method: "POST", body: JSON.stringify({language: transInfo.active_language || "", revert: true})},
+                );
+                state.subtitleRefineStatus = "Reverted to pre-refinement subtitles.";
+                if (updated) {
+                  state.project = updated;
+                  sync();
+                }
+              } catch (err) {
+                state.subtitleRefineStatus = err?.message || "Revert failed.";
+              } finally {
+                state.subtitleTransBusy = false;
+                renderMix();
+              }
+            },
+          });
+
+          const dlBase = `api/subtitles?name=${encodeURIComponent(state.project.name)}&layout=${encodeURIComponent(displayMode)}`;
+          controls.push(
+            h("details", {class: "menu subtitle-translate-menu", id: "subtitle-translate-menu"},
+              h("summary", {class: "btn btn-small", title: "Translate or refine subtitles with LLM"},
+                hasTrans ? `🌐 ${transInfo.active_language}` : "🌐 Translate"),
+              h("div", {class: "menu-items subtitle-translate-popover", style: "min-width:290px;padding:12px;display:flex;flex-direction:column;gap:10px"},
+                h("label", {class: "stack tight"},
+                  h("span", {class: "small muted"}, "Target language"),
+                  langSelect),
+                pickerHost,
+                h("div", {class: "row gap-sm"},
+                  translateBtn,
+                  h("a", {class: "btn sm", href: `${dlBase}&format=srt`, download: ""}, "SRT"),
+                  h("a", {class: "btn sm", href: `${dlBase}&format=vtt`, download: ""}, "VTT")),
+                statusEl,
+                h("hr", {style: "border:none;border-top:1px solid var(--line);margin:2px 0"}),
+                refinerNode)),
+          );
+        }
+        return controls.length ? h("div", {class: "row gap-sm subtitle-translation-bar", style: "display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap"}, ...controls) : null;
       })(),
       visualSource() === "stills" ? h("label", {class: "check", title: motionPaused
         ? "Your system requests reduced motion. Turn this on to play effects for this project."

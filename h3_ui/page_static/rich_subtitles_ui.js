@@ -51,6 +51,7 @@
     avatarApiBase = "/avatar/api",
     onChange = () => {},
     compact = false,
+    translation = null,
   } = {}) {
     const RS = globalScope.H3RichSubtitles;
     if (!RS) return null;
@@ -58,6 +59,9 @@
     const {
       style, size, opacity, karaoke, show_speaker: showSpeaker, default_speaker: defaultSpeaker,
       show_avatar: showAvatar, avatar_id: avatarId, avatar_size: avatarSize,
+      translation_display: translationDisplay, bilingual_order: bilingualOrder,
+      secondary_size: secondarySize, secondary_karaoke: secondaryKaraoke,
+      auto_split: autoSplit,
     } = current;
     const names = new Map();
     for (const speaker of [...Object.keys(current.speaker_avatars), ...speakerNames]) {
@@ -71,6 +75,86 @@
     const sizeReadout = el("span", { class: "mono small muted" }, `${size}%`);
     const opacityReadout = el("span", { class: "mono small muted" }, `${opacity}%`);
     const avSizeReadout = el("span", { class: "mono small muted" }, `${avatarSize}%`);
+    const secSizeReadout = el("span", { class: "mono small muted" }, `${secondarySize}%`);
+
+    const transCfg = translation && typeof translation === "object" ? translation : null;
+    const activeDisplay = transCfg?.display
+      ? RS.normalizeTranslationDisplay(transCfg.display, translationDisplay)
+      : translationDisplay;
+    const isBilingual = activeDisplay === "bilingual";
+    const transLabels = {
+      original: transCfg?.labels?.original || "Original",
+      bilingual: transCfg?.labels?.bilingual || "Bilingual",
+      translated: transCfg?.labels?.translated || "Translated",
+    };
+
+    let translationSection = null;
+    if (transCfg && transCfg.enabled !== false) {
+      const displayPicker = transCfg.showDisplayMode !== false
+        ? el("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+          el("span", { class: "small muted" }, transCfg.label || "Translation display"),
+          el("div", {
+            class: transCfg.segClass || "seg",
+            role: "group",
+            "aria-label": transCfg.label || "Translation display",
+            style: { display: "inline-flex", gap: "4px" },
+          },
+            ["original", "bilingual", "translated"].map((modeId) => el("button", {
+              type: "button",
+              "aria-pressed": String(activeDisplay === modeId),
+              onclick: () => emit({ translation_display: modeId, layout: modeId }),
+            }, transLabels[modeId]))))
+        : null;
+
+      const orderSelect = isBilingual && transCfg.showOrder !== false
+        ? el("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+          el("span", { class: "small muted" }, "Top row"),
+          el("select", {
+            "aria-label": "Bilingual top row",
+            onchange: (e) => emit({ bilingual_order: e.target.value }),
+          },
+            el("option", { value: "original_first", selected: bilingualOrder === "original_first" },
+              `${transLabels.original} on top`),
+            el("option", { value: "translation_first", selected: bilingualOrder === "translation_first" },
+              `${transLabels.translated} on top`)))
+        : null;
+
+      const secSizeSlider = isBilingual && transCfg.showSecondarySize !== false
+        ? el("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+          el("span", { class: "small muted", style: { minWidth: "56px" } }, "2nd size"),
+          el("input", {
+            type: "range",
+            min: "60",
+            max: "110",
+            step: "5",
+            value: String(secondarySize),
+            style: { flex: "1" },
+            "aria-label": "Secondary subtitle text size",
+            oninput: (e) => {
+              secSizeReadout.textContent = `${e.target.value}%`;
+              emit({ secondary_size: Number(e.target.value) });
+            },
+          }),
+          secSizeReadout)
+        : null;
+
+      const secKaraokeCheck = isBilingual && transCfg.showSecondaryKaraoke
+        ? el("label", { class: "check-label small", style: { display: "inline-flex", alignItems: "center", gap: "5px" } },
+          el("input", {
+            type: "checkbox",
+            checked: secondaryKaraoke,
+            onchange: (e) => emit({ secondary_karaoke: e.target.checked }),
+          }),
+          "2nd row karaoke")
+        : null;
+
+      if (displayPicker || orderSelect || secSizeSlider || secKaraokeCheck) {
+        translationSection = el("div", {
+          class: "h3-rs-translation-controls",
+          style: { display: "flex", flexDirection: "column", gap: "6px" },
+        }, displayPicker, orderSelect, secSizeSlider, secKaraokeCheck);
+      }
+    }
 
     const styleSelect = el("select", {
       "aria-label": "Subtitle style",
@@ -209,6 +293,17 @@
         el("label", {
           class: "check-label small",
           style: { display: "inline-flex", alignItems: "center", gap: "5px" },
+          title: "Automatically split long sentences into timed pages so text is never clipped",
+        },
+          el("input", {
+            type: "checkbox",
+            checked: autoSplit,
+            onchange: (e) => emit({ auto_split: e.target.checked }),
+          }),
+          "Auto-split long lines"),
+        el("label", {
+          class: "check-label small",
+          style: { display: "inline-flex", alignItems: "center", gap: "5px" },
           title: `Show speaker labels (unnamed lines default to "${defaultSpeaker}")`,
         },
           el("input", {
@@ -228,6 +323,7 @@
             onchange: (e) => emit({ show_avatar: e.target.checked }),
           }),
           "Virtual host avatar") : null),
+      translationSection,
       avatarSelectWrap);
 
     return root;

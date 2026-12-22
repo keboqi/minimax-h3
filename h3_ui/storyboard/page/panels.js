@@ -756,7 +756,11 @@
           start: 0,
           end: 99,
           words: previewWords,
-        }], layout)[0];
+        }], layout, {
+          bilingual_order: options.bilingual_order,
+          auto_split: options.auto_split,
+          style: subStyle,
+        })[0];
         if (ctx2d && sampleLine) {
           const puppets = new Map();
           const r = RS.createUnifiedSubtitleRenderer({
@@ -766,6 +770,8 @@
               subtitle_size: size,
               dialogue_opacity: opacity,
               karaoke: options.karaoke,
+              secondary_size: options.secondary_size,
+              secondary_karaoke: options.secondary_karaoke,
               show_speaker: Boolean(options.show_speaker),
               default_speaker: options.default_speaker,
               show_avatar: Boolean(hasAvatar),
@@ -781,7 +787,11 @@
           r(ctx2d, sampleTime, scene);
           const avatar = globalThis.H3PodcastAvatar;
           if (hasAvatar && avatar?.loadPuppet) {
-            const lines = RS.buildStoryboardLines(cues, layout);
+            const lines = RS.buildStoryboardLines(cues, layout, {
+              bilingual_order: options.bilingual_order,
+              auto_split: options.auto_split,
+              style: subStyle,
+            });
             const map = RS.videoAvatarMap(options);
             const time = previewCue ? Math.max(previewCue.start, Math.min(sampleTime, previewCue.end - 0.001)) : sampleTime;
             const frame = RS.computeStageCast(lines.length ? lines : [sampleLine], map, time, subStyle, {avatarHold: options.avatar_hold});
@@ -806,8 +816,68 @@
         options,
         speakerNames: cues.map(cue => cue.speaker),
         avatarApiBase: "/avatar/api",
+        translation: {
+          enabled: true,
+          display: layout,
+          label: "Caption rows",
+          segClass: "sub-segmented",
+          showDisplayMode: true,
+          showOrder: true,
+          showSecondarySize: true,
+        },
         onChange: applyRichSubtitleOptions,
       }) : null;
+      const refinerNode = (activeTake && cues.length && SubtitleKit?.renderRefinerPanel)
+        ? h("div", {className: "sub-card-box"}, SubtitleKit.renderRefinerPanel({
+          hasTranslations: cues.some((c) => Boolean(String(c?.translation || "").trim())),
+          wordAligned: cues.some((c) => Array.isArray(c?.words) && c.words.length > 0),
+          canRevert: Boolean(state.subtitleRefineBackup && state.subtitleRefineBackup.takeId === activeTake.id),
+          busy: Boolean(busy || state.subtitleRefining),
+          statusText: state.subtitleRefineStatus || "",
+          onRefine: async ({target, preset, instruction}) => {
+            state.subtitleRefining = true;
+            state.subtitleRefineStatus = "Refining subtitles with LLM…";
+            state.subtitleRefineBackup = {
+              takeId: activeTake.id,
+              language,
+              cues: cues.map((c) => ({...c})),
+            };
+            renderInspector();
+            try {
+              const data = await act(() => request("POST", boardUrl(`/takes/${activeTake.id}/subtitles/refine`), {
+                language: language || undefined,
+                target,
+                preset,
+                instruction,
+              }), {quiet: true});
+              if (data) {
+                const rr = data.refine_result || {};
+                state.subtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed${rr.split_count ? `, ${rr.split_count} split` : ""}).`;
+                state.subtitleCuesKey = null;
+                applyBoard(data);
+              }
+            } finally {
+              state.subtitleRefining = false;
+              renderInspector();
+            }
+          },
+          onRevert: async () => {
+            const backup = state.subtitleRefineBackup;
+            if (!backup || backup.takeId !== activeTake.id) return;
+            const data = await act(() => request("PUT", boardUrl(`/takes/${activeTake.id}/subtitles`), {
+              language: backup.language || undefined,
+              cues: backup.cues,
+            }), {quiet: true});
+            if (data) {
+              state.subtitleRefineBackup = null;
+              state.subtitleRefineStatus = "Reverted to pre-refinement subtitles.";
+              state.subtitleCuesKey = null;
+              applyBoard(data);
+              renderInspector();
+            }
+          },
+        }))
+        : null;
       const rightCol = h("div", {className: "sub-studio-col"},
         h("h3", {}, "Live Monitor & Export"),
         liveCaptionMonitor,
@@ -827,19 +897,12 @@
               ? "Burns Classic captions into video pixels via fast FFmpeg libass."
               : `Burns ${styleLabel} rich captions into video pixels via single-pass overlay.`)
             : "Muxes switchable SRT tracks into MP4 without re-encoding captions.")),
-        h("div", {className: "column", style: "gap:5px"},
-          h("span", {className: "small muted"}, "Caption rows"),
-          SubtitleKit.renderLayoutPicker({
-            value: layout,
-            className: "sub-segmented",
-            ariaLabel: "Caption rows",
-            onChange: (layout) => applyRichSubtitleOptions({ layout }),
-          })),
         h("div", {className: "sub-card-box"},
           h("div", {className: "row"},
             h("strong", {className: "small"}, "Rich subtitle style"),
             h("span", {className: "mono small muted"}, `${styleLabel} · ${size}%`)),
           richControlsNode),
+        refinerNode,
         h("div", {className: "sub-card-box"},
           h("label", {className: "check-label small"},
             h("input", {

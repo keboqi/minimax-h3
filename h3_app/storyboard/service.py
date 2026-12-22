@@ -982,7 +982,13 @@ class StoryboardService:
                 if end <= start:
                     end = start + 0.1
                 prior_words = prior.get("words") or []
-                words = prior_words if prior_words and word_pieces(text, prior_words) else []
+                explicit_words = cue.get("words") if isinstance(cue.get("words"), list) else []
+                if explicit_words and word_pieces(text, explicit_words):
+                    words = explicit_words
+                elif prior_words and word_pieces(text, prior_words):
+                    words = prior_words
+                else:
+                    words = []
                 speaker = " ".join(str(cue.get("speaker") if "speaker" in cue else prior.get("speaker") or "").split())
                 entry = {"text": text, "start": round(start, 3), "end": round(end, 3), "words": words}
                 if speaker:
@@ -1889,7 +1895,7 @@ class StoryboardService:
                     process = run_ffmpeg_with_rich_overlay(
                         cmd,
                         runtime=self.runtime(),
-                        lines=subtitles.build_rich_lines(captions, opts),
+                        lines=subtitles.build_rich_lines(captions, opts, portrait=height > width),
                         options=rich_opts,
                         width=width,
                         height=height,

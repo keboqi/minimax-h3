@@ -452,11 +452,18 @@
     const vid = bound.video;
     if (!previewOverlay || !vid || !vid.isConnected) return;
     const opts = getRichSubtitleOptions();
-    const layout = state.showTranslation ? (opts.layout || "bilingual") : "original";
-    if (bound.layout !== layout || bound.source !== bound.cues) {
-      bound.lines = globalThis.H3RichSubtitles.buildStoryboardLines(bound.cues, layout);
+    const layout = state.showTranslation ? (opts.layout || opts.translation_display || "bilingual") : "original";
+    const portrait = (vid.videoHeight || 0) > (vid.videoWidth || 0);
+    const buildSig = `${layout}|${opts.bilingual_order || "original_first"}|${opts.auto_split !== false}|${opts.style || "classic"}|${portrait}`;
+    if (bound.buildSig !== buildSig || bound.source !== bound.cues) {
+      bound.lines = globalThis.H3RichSubtitles.buildStoryboardLines(bound.cues, layout, {
+        bilingual_order: opts.bilingual_order,
+        auto_split: opts.auto_split,
+        style: opts.style,
+        portrait,
+      });
       bound.source = bound.cues;
-      bound.layout = layout;
+      bound.buildSig = buildSig;
     }
     const { lines } = bound;
     previewOverlay.sync({

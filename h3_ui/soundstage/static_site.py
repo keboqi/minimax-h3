@@ -11,7 +11,7 @@ from h3_app.errors import H3Error
 from h3_app.soundstage.hyperframes import video_slot_is_ready
 from h3_app.soundstage.visual_effects import EFFECT_PRESETS
 
-from .effects_export import PAGE, VIRTUAL_HOSTS_DIR, _build_scene_assets
+from .effects_export import PAGE, PAGE_STATIC_DIR, VIRTUAL_HOSTS_DIR, _build_scene_assets
 
 PLAYER = Path(__file__).with_name("static_player")
 MODULES = (
@@ -122,6 +122,7 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
         for module in MODULES:
             archive.write(PAGE / f"{module}.js", f"{module}.js", compress_type=ZIP_DEFLATED)
         archive.write(VIRTUAL_HOSTS_DIR / "avatar.js", "avatar.js", compress_type=ZIP_DEFLATED)
+        archive.write(PAGE_STATIC_DIR / "rich_subtitles.js", "rich_subtitles.js", compress_type=ZIP_DEFLATED)
         public_dialogue = {
             **dialogue,
             "lines": [{k: v for k, v in line.items() if k != "take"} for line in dialogue.get("lines", [])],

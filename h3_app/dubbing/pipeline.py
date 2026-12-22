@@ -2459,7 +2459,7 @@ def export_subtitled_video(
 
     if mode not in SUBTITLE_MODES:
         raise H3Error(f"Unknown subtitles choice: {mode}.")
-    opts = RichSubtitleOptions.from_dict(subtitle_options)
+    opts = RichSubtitleOptions.from_dict(subtitle_options, default_bilingual_order="translation_first")
     root = (runtime.outputs_dir / "dubbing").resolve()
     dub, captions = Path(video).resolve(), Path(subtitles).resolve()
     if (dub.parent != root or captions.parent != root or dub.suffix != ".mp4"
@@ -2508,7 +2508,7 @@ def export_subtitled_video(
             proc = run_ffmpeg_with_rich_overlay(
                 cmd,
                 runtime=runtime,
-                lines=dub_rich_lines(player, mode),
+                lines=dub_rich_lines(player, mode, opts, portrait=size[1] > size[0]),
                 options=opts,
                 width=size[0],
                 height=size[1],

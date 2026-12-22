@@ -4,7 +4,7 @@ import {
   avatarHoldControl, DEFAULT_AVATAR_SIZE, DEFAULT_DIALOGUE_OPACITY, DEFAULT_DIALOGUE_STYLE,
   DIALOGUE_STYLE_OPTIONS, dialogueRoster, resolveDialogueFrame, styleUsesAvatars,
 } from "./dialogue_stage.js";
-import {createUnifiedSubtitleRenderer} from "./subtitle_renderer.js";
+import {buildTranslatedLines, createUnifiedSubtitleRenderer} from "./subtitle_renderer.js";
 import {bindFullscreen} from "./fullscreen.js";
 import {
   CURSOR_LIGHT_TYPES, DEFAULT_CURSOR_LIGHT_STRENGTH, DEFAULT_CURSOR_LIGHT_TYPE,
@@ -255,6 +255,41 @@ function setupSubtitles(scene, portrait, schedule) {
   let subtitleSize = Number(dialogue.subtitle_size) || 100;
   let avatarSize = Number.isFinite(Number(dialogue.avatar_size)) ? Number(dialogue.avatar_size) : DEFAULT_AVATAR_SIZE;
   let dialogueOpacity = Number.isFinite(Number(dialogue.dialogue_opacity)) ? Number(dialogue.dialogue_opacity) : DEFAULT_DIALOGUE_OPACITY;
+  let secondarySize = Number.isFinite(Number(dialogue.secondary_size)) ? Number(dialogue.secondary_size) : 78;
+  let translationDisplay = dialogue.translation_display || "bilingual";
+  const bilingualOrder = dialogue.bilingual_order || "original_first";
+  const autoSplit = dialogue.auto_split !== false;
+  const rawLines = Array.isArray(dialogue.raw_lines) ? dialogue.raw_lines : null;
+  const hasViewerTranslations = Boolean(rawLines && rawLines.some((ln) => Boolean(String(ln?.translation || "").trim())));
+  let activeLinesList = lines;
+  if (hasViewerTranslations) {
+    activeLinesList = buildTranslatedLines(rawLines, {
+      display: translationDisplay,
+      order: bilingualOrder,
+      autoSplit,
+      portrait,
+      style: subtitleStyle,
+    });
+    const transSelect = h("select", {
+      class: "subtitle-style-select",
+      "aria-label": "Subtitle translation display",
+      onchange: (e) => {
+        translationDisplay = e.target.value;
+        activeLinesList = buildTranslatedLines(rawLines, {
+          display: translationDisplay,
+          order: bilingualOrder,
+          autoSplit,
+          portrait,
+          style: subtitleStyle,
+        });
+        schedule();
+      },
+    },
+      h("option", {value: "bilingual", selected: translationDisplay === "bilingual"}, "Bilingual"),
+      h("option", {value: "original", selected: translationDisplay === "original"}, "Original"),
+      h("option", {value: "translated", selected: translationDisplay === "translated"}, dialogue.translation_language || "Translated"));
+    styleSelect.after(transSelect);
+  }
 
   styleSelect.replaceChildren(...DIALOGUE_STYLE_OPTIONS.map((item) =>
     h("option", {value: item.id, selected: item.id === subtitleStyle}, item.label)));
@@ -283,6 +318,7 @@ function setupSubtitles(scene, portrait, schedule) {
       subtitle_size: subtitleSize,
       avatar_size: avatarSize,
       dialogue_opacity: dialogueOpacity,
+      secondary_size: secondarySize,
     },
     tracks: dialogue.avatar_tracks || null,
     puppets,
@@ -354,7 +390,7 @@ function setupSubtitles(scene, portrait, schedule) {
     },
     draw(time, playing) {
       if (!subtitlesOn) return;
-      const cast = resolveDialogueFrame(lines, avatarMap, time, subtitleStyle, {portrait, sounds: scene.sounds, avatarHold});
+      const cast = resolveDialogueFrame(activeLinesList, avatarMap, time, subtitleStyle, {portrait, sounds: scene.sounds, avatarHold});
       for (const entry of cast.cast) loadHost(entry.avatarId);
       ctx.clearRect(0, 0, overlay.width, overlay.height);
       renderer(ctx, time, {...cast, playing});

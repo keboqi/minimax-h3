@@ -86,6 +86,12 @@ from .page_library import install_library_routes
 from .page_music import attach_music_clip, generate_track, mixed_audio, publish_mix
 from .page_store import editing, project_lock
 from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload, video_settings
+from .page_subtitles import (
+    attach_translations,
+    build_soundstage_rich_lines,
+    install_subtitle_routes,
+    subtitle_translations_summary,
+)
 from .result_view import clean_line
 from .page_adapter import generation_values, project_clip, SpeechProgress
 from .page_avatars import install_soundstage_avatar_routes
@@ -407,6 +413,15 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         mix_settings = result_settings(result) if result else None
         metadata = perf_counter()
         snapshot = project_payload(name, data, result, clips, runtime_config, mix_settings=mix_settings)
+        if snapshot.get("result") and isinstance(snapshot["result"].get("lines"), list):
+            raw_lines = snapshot["result"]["lines"]
+            snapshot = {
+                **snapshot,
+                "result": {**snapshot["result"], "lines": attach_translations(raw_lines, data)},
+                "subtitle_translations": subtitle_translations_summary(data, raw_lines),
+            }
+        else:
+            snapshot = {**snapshot, "subtitle_translations": subtitle_translations_summary(data, [])}
         logging.getLogger(__name__).debug(
             "soundstage project fetch_ms=%.2f metadata_ms=%.2f payload_ms=%.2f spoken=%s view=%s",
             (fetched - started) * 1000, (metadata - fetched) * 1000,
@@ -514,6 +529,16 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                                           interrupt=interrupt, admission_lock=admission_lock, music_clips=clips, takes_dir=takes_dir,
                                           blocked=lambda owner, name: "Wait for speech or Auto to finish."
                                           if runs.active(owner, name) else None)
+    install_subtitle_routes(
+        app,
+        api=api,
+        store=store,
+        owner_of=owner_of,
+        project=project,
+        payload=payload,
+        runtime=_resolved_runtime,
+        gpu=gpu,
+    )
 
     # Projects --------------------------------------------------------------
     @app.get(f"{api}/project", include_in_schema=False)
@@ -813,18 +838,26 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         )
 
     @app.get(f"{api}/subtitles", include_in_schema=False)
-    def project_subtitles(name: str, request: Request, format: str = "srt"):
+    def project_subtitles(name: str, request: Request, format: str = "srt", layout: str = "", language: str = ""):
         """Download timed subtitles (.srt or .vtt) for the project's generated mix."""
         with found():
             owner_of(request)
-            _, result = project(name)
+            data, result = project(name)
         if not result:
             raise not_found()
         fmt = str(format or "srt").lower()
         if fmt not in ("srt", "vtt"):
             raise not_found()
         tl = timeline_payload(result_settings(result))
-        lines = tl.get("lines") or []
+        raw_lines = tl.get("lines") or []
+        effective_data = {**data, "video_subtitle_translation_language": language} if language else data
+        effective_cfg = {
+            "subtitle_translation_display": layout or data.get("video_subtitle_translation_display") or "original",
+            "subtitle_bilingual_order": data.get("video_subtitle_bilingual_order") or "original_first",
+            "subtitle_auto_split": data.get("video_subtitle_auto_split") is not False,
+            "subtitle_style": data.get("video_subtitle_style") or "cinema",
+        }
+        lines = build_soundstage_rich_lines(raw_lines, effective_data, effective_cfg)
 
         def _ts(sec: float, sep: str) -> str:
             total_ms = max(0, int(round(float(sec) * 1000)))
@@ -841,6 +874,9 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             speaker = str(line.get("speaker") or "").strip()
             text = str(line.get("text") or "").strip()
             body = f"{speaker}: {text}" if speaker else text
+            sec = line.get("secondary")
+            if isinstance(sec, dict) and str(sec.get("text") or "").strip():
+                body = f"{body}\n{str(sec['text']).strip()}"
             if fmt == "srt":
                 out.append(str(idx))
             out.append(f"{_ts(start, sep)} --> {_ts(end, sep)}")

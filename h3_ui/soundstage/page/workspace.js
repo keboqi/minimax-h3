@@ -940,20 +940,43 @@ export function startWorkspace() {
       : (mix.currentTime || 0);
     const stageEl = PLAYER_SCREENS.includes(state.screen) ? $("video-stage") : null;
     const videoCfg = state.project.video || {};
+    const portrait = (videoCfg.stills?.orientation || videoCfg.orientation) === "portrait";
+    const subStyle = videoCfg.subtitle_style || DEFAULT_DIALOGUE_STYLE;
+    const displayMode = videoCfg.subtitle_translation_display || "bilingual";
+    const bilingualOrder = videoCfg.subtitle_bilingual_order || "original_first";
+    const autoSplit = videoCfg.subtitle_auto_split !== false;
+    const RS = window.H3RichSubtitles;
+    let displayLines = result.lines;
+    if (RS?.buildTranslatedLines && Array.isArray(result.lines)) {
+      const cacheKey = `${displayMode}|${bilingualOrder}|${autoSplit}|${subStyle}|${portrait}|${videoCfg.subtitle_translation_language || ""}`;
+      if (result._richLinesKey !== cacheKey || result._richLinesSrc !== result.lines) {
+        result._richLinesSrc = result.lines;
+        result._richLinesKey = cacheKey;
+        result._richLines = RS.buildTranslatedLines(result.lines, {
+          display: displayMode,
+          order: bilingualOrder,
+          autoSplit,
+          portrait,
+          style: subStyle,
+        });
+      }
+      displayLines = result._richLines;
+    }
     const dialogueActive = dialogueStage.sync({
       stageEl,
-      style: videoCfg.subtitle_style || DEFAULT_DIALOGUE_STYLE,
+      style: subStyle,
       subtitles: Boolean(videoCfg.subtitles),
       subtitleSize: videoCfg.subtitle_size ?? 100,
       avatarSize: videoCfg.avatar_size,
       avatarHold: videoCfg.avatar_hold,
       dialogueOpacity: videoCfg.dialogue_opacity,
+      secondarySize: videoCfg.subtitle_secondary_size ?? 78,
       time,
       playing: !mix.paused,
-      lines: result.lines,
+      lines: displayLines,
       speakers: state.project.speakers || [],
       sounds: result.sounds || [],
-      portrait: (videoCfg.stills?.orientation || videoCfg.orientation) === "portrait",
+      portrait,
       projectName: state.project.name,
       mixVersion: result.version,
     });

@@ -20,6 +20,25 @@
   const DEFAULT_DIALOGUE_OPACITY = 30;
   const DEFAULT_CLASSIC_OPACITY = 66;
   const DEFAULT_DIALOGUE_STYLE = "classic";
+  const DEFAULT_SECONDARY_SIZE = 78;
+  const TRANSLATION_DISPLAY_MODES = Object.freeze(["original", "bilingual", "translated"]);
+  const BILINGUAL_ORDERS = Object.freeze(["original_first", "translation_first"]);
+  const TRANSLATION_DISPLAY_ALIASES = Object.freeze({
+    source: "original",
+    both: "bilingual",
+    translation: "translated",
+  });
+
+  function normalizeTranslationDisplay(value, fallback = "bilingual") {
+    const raw = String(value || "").trim().toLowerCase();
+    const mapped = TRANSLATION_DISPLAY_ALIASES[raw] || raw;
+    return TRANSLATION_DISPLAY_MODES.includes(mapped) ? mapped : fallback;
+  }
+
+  function normalizeBilingualOrder(value, fallback = "original_first") {
+    const raw = String(value || "").trim().toLowerCase();
+    return BILINGUAL_ORDERS.includes(raw) ? raw : fallback;
+  }
 
   const SPEAKER_ACCENT_PALETTE = Object.freeze([
     "#fde047", // warm gold
@@ -52,6 +71,8 @@
 
   function videoSubtitleOptions(options = {}) {
     const style = normalizeDialogueStyle(options.style, DEFAULT_DIALOGUE_STYLE);
+    const rawSecSize = Number(options.secondary_size ?? options.secondarySize ?? DEFAULT_SECONDARY_SIZE);
+    const secondary_size = Number.isFinite(rawSecSize) ? Math.max(60, Math.min(110, Math.round(rawSecSize))) : DEFAULT_SECONDARY_SIZE;
     return {
       style,
       size: Number(options.size ?? 100),
@@ -67,6 +88,11 @@
       avatar_flip_x: Boolean(options.avatar_flip_x),
       avatar_size: Number(options.avatar_size ?? DEFAULT_AVATAR_SIZE),
       avatar_hold: Number(options.avatar_hold ?? DEFAULT_AVATAR_HOLD),
+      translation_display: normalizeTranslationDisplay(options.translation_display ?? options.layout, "bilingual"),
+      bilingual_order: normalizeBilingualOrder(options.bilingual_order ?? options.bilingualOrder, "original_first"),
+      secondary_size,
+      secondary_karaoke: options.secondary_karaoke !== false && options.secondaryKaraoke !== false,
+      auto_split: options.auto_split !== false && options.autoSplit !== false,
     };
   }
 
@@ -847,6 +873,9 @@
     const fallbackOpacity = defaultSubtitleOpacity(style);
     let boxAlpha = Math.max(0, Math.min(1, (Number.isFinite(Number(initialOpacityRaw)) ? Number(initialOpacityRaw) : fallbackOpacity) / 100));
     let karaoke = video?.karaoke !== false;
+    let secondaryKaraoke = video?.secondary_karaoke !== false && video?.secondaryKaraoke !== false;
+    const initialSecSize = Number(video?.secondary_size ?? video?.secondarySize ?? DEFAULT_SECONDARY_SIZE);
+    let secondaryScale = (Number.isFinite(initialSecSize) ? Math.max(60, Math.min(110, initialSecSize)) : DEFAULT_SECONDARY_SIZE) / 100;
     let showSpeaker = video?.show_speaker !== undefined ? Boolean(video.show_speaker) : true;
     let defaultSpeaker = String(video?.default_speaker || DEFAULT_SPEAKER_NAME).trim() || DEFAULT_SPEAKER_NAME;
     let hideNarratorLabel = Boolean(video?.hide_narrator_label);
@@ -868,6 +897,8 @@
       avatarSize,
       dialogueOpacity,
       karaoke: nextKaraoke,
+      secondarySize: nextSecondarySize,
+      secondaryKaraoke: nextSecondaryKaraoke,
       showSpeaker: nextShowSpeaker,
       defaultSpeaker: nextDefaultSpeaker,
       hideNarratorLabel: nextHideNarrator,
@@ -904,6 +935,15 @@
       }
       if (nextKaraoke !== undefined && Boolean(nextKaraoke) !== karaoke) {
         karaoke = Boolean(nextKaraoke);
+        changed = true;
+      }
+      if (nextSecondarySize !== undefined) {
+        const rawSec = Number(nextSecondarySize);
+        const nextScale = (Number.isFinite(rawSec) ? Math.max(60, Math.min(110, rawSec)) : DEFAULT_SECONDARY_SIZE) / 100;
+        if (nextScale !== secondaryScale) { secondaryScale = nextScale; changed = true; }
+      }
+      if (nextSecondaryKaraoke !== undefined && Boolean(nextSecondaryKaraoke) !== secondaryKaraoke) {
+        secondaryKaraoke = Boolean(nextSecondaryKaraoke);
         changed = true;
       }
       if (nextShowSpeaker !== undefined && Boolean(nextShowSpeaker) !== showSpeaker) {
@@ -1058,7 +1098,7 @@
     function wrapSecondaryRows(ctx, line, maxW, primaryFontPx, maxRows = 2) {
       const sec = line?.secondary;
       if (!sec || !String(sec.text || "").trim()) return null;
-      const secFontPx = Math.max(11, Math.round(primaryFontPx * 0.78));
+      const secFontPx = Math.max(11, Math.round(primaryFontPx * secondaryScale));
       const secFont = `400 ${secFontPx}px ${fontFamily}`;
       ctx.font = secFont;
       const rows = wrapTimedLines(ctx, sec, maxW, secFont, maxRows);
@@ -1423,6 +1463,7 @@
               alignCenter: !multi,
               boxWidth: bw - padX * 2,
               outlineText,
+              allowKaraoke: secondaryKaraoke,
             });
             cursorY += block.secondary.rowH;
           }
@@ -1560,6 +1601,7 @@
               alignCenter,
               boxWidth: laneW - padX * 2,
               outlineText,
+              allowKaraoke: secondaryKaraoke,
             });
             cursorY += secondary.rowH;
           }
@@ -1751,6 +1793,7 @@
               alignCenter,
               boxWidth: bw - padX * 2,
               outlineText,
+              allowKaraoke: secondaryKaraoke,
             });
             cursorY += secondary.rowH;
           }
@@ -1786,7 +1829,7 @@
         const accent = speakerAccentColor(speakerLabel || line.speaker);
 
         // Optional bilingual secondary strip directly under kinetic words.
-        const secondary = wrapSecondaryRows(ctx, line, width * 0.86, Math.round(baseFontPx * 0.72), 2);
+        const secondary = wrapSecondaryRows(ctx, line, width * 0.86, Math.round(baseFontPx * 0.92), 2);
         if (secondary) {
           const sPadX = Math.round(secondary.fontPx * 0.7);
           const sPadY = Math.round(secondary.fontPx * 0.26);
@@ -1815,6 +1858,7 @@
               alignCenter: true,
               boxWidth: sbw - sPadX * 2,
               outlineText: boxAlpha <= 0.35,
+              allowKaraoke: secondaryKaraoke,
             });
             sy += secondary.rowH;
           }
@@ -2075,7 +2119,7 @@
           cursorY += 3;
           ctx.font = secondary.font;
           for (const row of secondary.rows) {
-            drawWordRow(ctx, row, innerX, cursorY, secondary.fontPx, palette.secondary, time, { outlineText });
+            drawWordRow(ctx, row, innerX, cursorY, secondary.fontPx, palette.secondary, time, { outlineText, allowKaraoke: secondaryKaraoke });
             cursorY += secondary.rowH;
           }
         }
@@ -2195,6 +2239,7 @@
                 alignCenter: !multi,
                 boxWidth: bw - padX * 2,
                 outlineText: ccAlpha < 0.35,
+                allowKaraoke: secondaryKaraoke,
               });
               cursorY += block.secondary.rowH;
             }
@@ -2579,6 +2624,7 @@
                 alignRight: cinemaRight,
                 boxWidth: textMaxW,
                 outlineText,
+                allowKaraoke: secondaryKaraoke,
               });
               cursorY += secondary.rowH;
             }
@@ -2642,6 +2688,7 @@
                   alignRight: right,
                   boxWidth: lineMaxW,
                   outlineText,
+                  allowKaraoke: secondaryKaraoke,
                 });
                 cursorY += secondary.rowH;
               }
@@ -2667,12 +2714,247 @@
 
   // ---- Reusable Live Video Overlay Controller ----
 
+  // ---- Long-sentence timed auto-splitting (cue paging) ----
+
+  const WIDE_CHAR_RE = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe30-\ufe6f\uff00-\uffef]/;
+  const SENTENCE_BREAK_RE = /[。！？.!?]/;
+  const CLAUSE_BREAK_RE = /[，；,;—–:]/;
+
+  function visualTextUnits(text) {
+    let units = 0;
+    for (const ch of String(text || "")) {
+      units += WIDE_CHAR_RE.test(ch) ? 2 : 1;
+    }
+    return units;
+  }
+
+  function splitBudget({ portrait = false, style = DEFAULT_DIALOGUE_STYLE } = {}) {
+    const norm = normalizeDialogueStyle(style);
+    if (norm === "caption" || norm === "lower_third") return portrait ? 42 : 68;
+    if (norm === "bubble" || norm === "ensemble") return portrait ? 44 : 74;
+    return portrait ? 48 : 84;
+  }
+
+  function bestSplitIndex(text, targetIdx, minIdx, maxIdx) {
+    const n = text.length;
+    const lo = Math.max(1, Math.min(minIdx, n - 1));
+    const hi = Math.max(lo, Math.min(maxIdx, n - 1));
+    let bestSent = -1;
+    let bestSentDist = n + 1;
+    for (let i = lo; i <= hi; i++) {
+      if (SENTENCE_BREAK_RE.test(text[i - 1])) {
+        const d = Math.abs(i - targetIdx);
+        if (d < bestSentDist) { bestSent = i; bestSentDist = d; }
+      }
+    }
+    if (bestSent !== -1) return bestSent;
+
+    let bestClause = -1;
+    let bestClauseDist = n + 1;
+    for (let i = lo; i <= hi; i++) {
+      if (CLAUSE_BREAK_RE.test(text[i - 1])) {
+        const d = Math.abs(i - targetIdx);
+        if (d < bestClauseDist) { bestClause = i; bestClauseDist = d; }
+      }
+    }
+    if (bestClause !== -1) return bestClause;
+
+    let bestSpace = -1;
+    let bestSpaceDist = n + 1;
+    for (let i = lo; i <= hi; i++) {
+      if (/\s/.test(text[i - 1]) || (i < n && /\s/.test(text[i]))) {
+        const d = Math.abs(i - targetIdx);
+        if (d < bestSpaceDist) { bestSpace = i; bestSpaceDist = d; }
+      }
+    }
+    if (bestSpace !== -1) return bestSpace;
+
+    return Math.max(lo, Math.min(hi, targetIdx));
+  }
+
+  function splitTextBalanced(text, pageCount) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean || pageCount <= 1) return clean ? [clean] : [];
+    const pages = [];
+    let remaining = clean;
+    for (let left = pageCount; left > 1; left--) {
+      if (!remaining) break;
+      const remUnits = visualTextUnits(remaining);
+      const targetUnits = remUnits / left;
+      let acc = 0;
+      let targetIdx = Math.max(1, Math.floor(remaining.length / left));
+      for (let i = 0; i < remaining.length; i++) {
+        acc += WIDE_CHAR_RE.test(remaining[i]) ? 2 : 1;
+        if (acc >= targetUnits) { targetIdx = i + 1; break; }
+      }
+      const margin = Math.max(4, Math.floor((remaining.length * 0.28) / left) + 4);
+      const splitAt = bestSplitIndex(
+        remaining,
+        targetIdx,
+        Math.max(1, targetIdx - margin),
+        Math.min(remaining.length - 1, targetIdx + margin),
+      );
+      const head = remaining.slice(0, splitAt).trim();
+      const tail = remaining.slice(splitAt).trim();
+      if (!head || !tail) {
+        pages.push(remaining);
+        remaining = "";
+        break;
+      }
+      pages.push(head);
+      remaining = tail;
+    }
+    if (remaining) pages.push(remaining);
+    return pages;
+  }
+
+  function sliceWordsForPages(pages, words, start, end) {
+    const dur = Math.max(0, end - start);
+    const units = pages.map((p) => Math.max(1, visualTextUnits(p)));
+    const totalUnits = units.reduce((a, b) => a + b, 0) || 1;
+    const isDict = words && !Array.isArray(words) && Array.isArray(words.items);
+    const wordItems = isDict ? words.items : (Array.isArray(words) && words.length ? words : null);
+    const alnumCount = (s) => (String(s || "").match(/[\p{L}\p{N}]/gu) || []).length;
+
+    if (wordItems && wordItems.length) {
+      const pageCounts = pages.map(alnumCount);
+      if (pageCounts.reduce((a, b) => a + b, 0) > 0) {
+        const spans = [];
+        const slicedWords = [];
+        let cursor = 0;
+        const totalItems = wordItems.length;
+        for (let idx = 0; idx < pageCounts.length; idx++) {
+          const targetChars = pageCounts[idx];
+          let chunkItems = [];
+          if (idx === pageCounts.length - 1) {
+            chunkItems = wordItems.slice(cursor);
+            cursor = totalItems;
+          } else {
+            let acc = 0;
+            while (cursor < totalItems && (acc < targetChars || !chunkItems.length)) {
+              const item = wordItems[cursor++];
+              chunkItems.push(item);
+              acc += alnumCount(item?.text);
+              if (acc >= targetChars) break;
+            }
+          }
+          if (chunkItems.length) {
+            const cStart = Number(chunkItems[0]?.start ?? start);
+            const cEnd = Number(chunkItems[chunkItems.length - 1]?.end ?? end);
+            spans.push([Math.max(start, cStart), Math.min(end, Math.max(cStart, cEnd))]);
+            slicedWords.push(isDict ? { lead: idx === 0 ? (words.lead || "") : "", items: chunkItems } : chunkItems);
+          } else {
+            const prevEnd = spans.length ? spans[spans.length - 1][1] : start;
+            spans.push([prevEnd, Math.min(end, prevEnd + (dur * units[idx]) / totalUnits)]);
+            slicedWords.push(null);
+          }
+        }
+        if (spans.length) {
+          spans[0][0] = start;
+          for (let i = 1; i < spans.length; i++) {
+            const mid = Math.max(spans[i - 1][1], spans[i][0]);
+            spans[i - 1][1] = mid;
+            spans[i][0] = mid;
+            if (spans[i][1] < mid) spans[i][1] = mid;
+          }
+          spans[spans.length - 1][1] = end;
+        }
+        return { spans, slicedWords };
+      }
+    }
+
+    const spans = [];
+    let t = start;
+    let cum = 0;
+    for (let idx = 0; idx < units.length; idx++) {
+      cum += units[idx];
+      const nxt = idx === units.length - 1 ? end : start + (dur * cum) / totalUnits;
+      spans.push([t, Math.max(t, nxt)]);
+      t = nxt;
+    }
+    return { spans, slicedWords: pages.map(() => null) };
+  }
+
+  function autoSplitLongLines(lines, {
+    enabled = true,
+    portrait = false,
+    style = DEFAULT_DIALOGUE_STYLE,
+    maxUnits = null,
+  } = {}) {
+    if (!enabled || !Array.isArray(lines) || !lines.length) return Array.isArray(lines) ? lines : [];
+    const budget = Number.isFinite(Number(maxUnits)) && Number(maxUnits) > 0
+      ? Number(maxUnits)
+      : splitBudget({ portrait, style });
+    const out = [];
+    for (const line of lines) {
+      const text = String(line?.text || "").trim();
+      const start = Number(line?.start) || 0;
+      const end = Number(line?.end) || 0;
+      const sec = line?.secondary && typeof line.secondary === "object" ? line.secondary : null;
+      const secText = sec ? String(sec.text || "").trim() : "";
+
+      const pUnits = visualTextUnits(text);
+      const sUnits = secText ? visualTextUnits(secText) * 0.85 : 0;
+      const peak = Math.max(pUnits, sUnits);
+      if (peak <= budget || end <= start) {
+        out.push(line);
+        continue;
+      }
+
+      const pageCount = Math.max(2, Math.ceil(peak / budget));
+      const pPages = text ? splitTextBalanced(text, pageCount) : Array(pageCount).fill("");
+      if (pPages.length <= 1 && !secText) {
+        out.push(line);
+        continue;
+      }
+      const actualPages = pPages.length;
+      const { spans: pSpans, slicedWords: pWords } = sliceWordsForPages(pPages, line.words, start, end);
+
+      let sPages = [];
+      let sSpans = [];
+      let sWords = [];
+      if (sec && secText) {
+        const sStart = Number(sec.start ?? start);
+        const sEnd = Number(sec.end ?? end);
+        sPages = splitTextBalanced(secText, actualPages);
+        while (sPages.length < actualPages) sPages.push("");
+        const res = sliceWordsForPages(sPages, sec.words, sStart, sEnd);
+        sSpans = res.spans;
+        sWords = res.slicedWords;
+      }
+
+      for (let idx = 0; idx < actualPages; idx++) {
+        const [pStart, pEnd] = pSpans[idx];
+        const entry = {
+          ...line,
+          text: pPages[idx],
+          start: pStart,
+          end: pEnd,
+          words: pWords[idx],
+        };
+        if (sec && secText) {
+          const st = sPages[idx] || "";
+          if (st) {
+            const [ss, se] = sSpans[idx];
+            entry.secondary = { ...sec, text: st, start: ss, end: se, words: sWords[idx] };
+          } else {
+            delete entry.secondary;
+          }
+        }
+        out.push(entry);
+      }
+    }
+    return out;
+  }
+
   /**
    * Build unified subtitle lines for a Dubbing player cue list at the selected mode
-   * ("translation" | "source" | "both"), respecting independent dub vs original timestamps.
+   * ("translation" | "source" | "both"), respecting bilingual order, auto-split, and timestamps.
    */
-  function buildDubLines(cues, mode = "translation") {
+  function buildDubLines(cues, mode = "translation", options = {}) {
     if (!Array.isArray(cues) || !cues.length || mode === "off") return [];
+    const order = normalizeBilingualOrder(options?.bilingual_order ?? options?.bilingualOrder, "translation_first");
+    const autoSplit = options?.auto_split !== false && options?.autoSplit !== false;
     const out = [];
     for (const cue of cues) {
       const spk = String(cue.speaker || "").trim();
@@ -2682,7 +2964,7 @@
       const sEnd = Number(cue.end) || 0;
       const transText = String(cue.translation || "").trim();
       const srcText = String(cue.source || "").trim();
-      if (mode === "source") {
+      if (mode === "source" || mode === "original") {
         if (!srcText || sEnd <= sStart) continue;
         out.push({
           speaker: spk,
@@ -2691,7 +2973,7 @@
           end: sEnd,
           words: cue.source_words || null,
         });
-      } else if (mode === "translation") {
+      } else if (mode === "translation" || mode === "translated") {
         if (!transText || tEnd <= tStart) continue;
         out.push({
           speaker: spk,
@@ -2701,36 +2983,65 @@
           words: cue.translation_words || null,
         });
       } else {
-        // "both": primary is translation, secondary is original source; active over union of spans.
+        // "both" / "bilingual": primary & secondary according to bilingual_order.
         const start = Math.min(transText ? tStart : sStart, srcText ? sStart : tStart);
         const end = Math.max(transText ? tEnd : sEnd, srcText ? sEnd : tEnd);
         if ((!transText && !srcText) || end <= start) continue;
-        out.push({
-          speaker: spk,
-          text: transText || srcText,
-          start,
-          end,
-          words: transText ? (cue.translation_words || null) : (cue.source_words || null),
-          secondary: (transText && srcText) ? {
+        const origFirst = order === "original_first" && Boolean(srcText);
+        if (origFirst) {
+          out.push({
+            speaker: spk,
             text: srcText,
-            start: sStart,
-            end: sEnd,
+            start,
+            end,
             words: cue.source_words || null,
-          } : null,
-        });
+            secondary: transText ? {
+              text: transText,
+              start: tStart,
+              end: tEnd,
+              words: cue.translation_words || null,
+            } : null,
+          });
+        } else {
+          out.push({
+            speaker: spk,
+            text: transText || srcText,
+            start,
+            end,
+            words: transText ? (cue.translation_words || null) : (cue.source_words || null),
+            secondary: (transText && srcText) ? {
+              text: srcText,
+              start: sStart,
+              end: sEnd,
+              words: cue.source_words || null,
+            } : null,
+          });
+        }
       }
     }
-    return out;
+    return autoSplitLongLines(out, {
+      enabled: autoSplit,
+      portrait: Boolean(options?.portrait),
+      style: options?.style ?? options?.subtitle_style ?? DEFAULT_DIALOGUE_STYLE,
+    });
   }
 
   /**
-   * Build unified subtitle lines for a Storyboard cue list at the selected layout
-   * ("original" | "bilingual" | "translated").
+   * Build unified subtitle lines for Storyboard or Soundstage cues at the selected display mode
+   * ("original" | "bilingual" | "translated"), respecting bilingual_order & auto_split.
    */
-  function buildStoryboardLines(cues, layout = "bilingual") {
+  function buildTranslatedLines(cues, {
+    display = "bilingual",
+    order = "original_first",
+    autoSplit = true,
+    portrait = false,
+    style = DEFAULT_DIALOGUE_STYLE,
+  } = {}) {
     if (!Array.isArray(cues) || !cues.length) return [];
-    const out = [];
+    const normDisplay = normalizeTranslationDisplay(display, "bilingual");
+    const normOrder = normalizeBilingualOrder(order, "original_first");
     const hasTranslations = cues.some((c) => Boolean(String(c?.translation || "").trim()));
+    const out = [];
     for (const cue of cues) {
       const start = Number(cue.start) || 0;
       const end = Number(cue.end) || 0;
@@ -2738,21 +3049,58 @@
       const spk = String(cue.speaker || "").trim();
       const orig = String(cue.text || "").trim();
       const trans = String(cue.translation || "").trim();
-      if (layout === "translated" && hasTranslations && trans) {
-        out.push({ speaker: spk, text: trans, start, end, words: null });
+      const extra = {};
+      if (cue.cues) extra.cues = cue.cues;
+      if (cue.take !== undefined) extra.take = cue.take;
+
+      if (normDisplay === "translated" && hasTranslations && trans) {
+        out.push({ ...extra, speaker: spk, text: trans, start, end, words: null });
+      } else if (normDisplay === "bilingual" && trans && orig) {
+        if (normOrder === "translation_first") {
+          out.push({
+            ...extra,
+            speaker: spk,
+            text: trans,
+            start,
+            end,
+            words: null,
+            secondary: { text: orig, start, end, words: cue.words || null },
+          });
+        } else {
+          out.push({
+            ...extra,
+            speaker: spk,
+            text: orig,
+            start,
+            end,
+            words: cue.words || null,
+            secondary: { text: trans, start, end, words: null },
+          });
+        }
       } else {
         if (!orig) continue;
         out.push({
+          ...extra,
           speaker: spk,
           text: orig,
           start,
           end,
           words: cue.words || null,
-          secondary: (layout === "bilingual" && trans) ? { text: trans, start, end, words: null } : null,
+          secondary: null,
         });
       }
     }
-    return out;
+    return autoSplitLongLines(out, { enabled: autoSplit, portrait, style });
+  }
+
+  function buildStoryboardLines(cues, layout = "bilingual", options = {}) {
+    return buildTranslatedLines(cues, {
+      display: layout,
+      order: options?.bilingual_order ?? options?.bilingualOrder ?? "original_first",
+      autoSplit: options?.auto_split !== false && options?.autoSplit !== false,
+      portrait: Boolean(options?.portrait),
+      style: options?.style ?? options?.subtitle_style ?? DEFAULT_DIALOGUE_STYLE,
+    });
   }
 
   /**
@@ -2917,6 +3265,8 @@
         avatarSize: options.avatar_size ?? options.avatarSize ?? DEFAULT_AVATAR_SIZE,
         dialogueOpacity: options.opacity ?? options.dialogue_opacity ?? defaultSubtitleOpacity(style),
         karaoke: options.karaoke !== false,
+        secondarySize: options.secondary_size ?? options.secondarySize ?? DEFAULT_SECONDARY_SIZE,
+        secondaryKaraoke: options.secondary_karaoke !== false && options.secondaryKaraoke !== false,
         showSpeaker: Boolean(options.show_speaker ?? options.showSpeaker),
         defaultSpeaker,
         hideNarratorLabel: Boolean(options.hide_narrator_label),
@@ -2993,6 +3343,11 @@
     DEFAULT_AVATAR_SIZE,
     DEFAULT_DIALOGUE_OPACITY,
     DEFAULT_CLASSIC_OPACITY,
+    DEFAULT_SECONDARY_SIZE,
+    TRANSLATION_DISPLAY_MODES,
+    BILINGUAL_ORDERS,
+    normalizeTranslationDisplay,
+    normalizeBilingualOrder,
     SUBTITLE_RENDER_SPEC,
     normalizeDialogueStyle,
     styleUsesAvatars,
@@ -3007,6 +3362,9 @@
     lineWordTokens,
     splitWrappablePieces,
     nextSubtitleWordChange,
+    visualTextUnits,
+    splitTextBalanced,
+    autoSplitLongLines,
     detectCueReaction,
     applyLineReaction,
     buildSpeakerAvatarMap,
@@ -3017,6 +3375,7 @@
     sampleSpeakerLip,
     fitMinCanvasSize,
     createUnifiedSubtitleRenderer,
+    buildTranslatedLines,
     buildDubLines,
     buildStoryboardLines,
     createRichSubtitleOverlay,
