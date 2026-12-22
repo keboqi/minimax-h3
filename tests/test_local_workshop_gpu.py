@@ -175,6 +175,21 @@ class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
                     with self.assertRaises(H3Error):
                         kandinsky_imagesr._worker_for(rt, precision="int8", free_gpu=None)
 
+    def test_worker_protocol_echoes_request_id(self) -> None:
+        import io
+        import json
+
+        fake_stdin = io.StringIO(json.dumps({"id": 7, "op": "unload"}) + "\n")
+        fake_stdout = io.StringIO()
+        fake_stderr = io.StringIO()
+        with patch("sys.stdin", fake_stdin), patch("sys.stdout", fake_stdout), patch("sys.stderr", fake_stderr):
+            kandinsky_imagesr_worker.serve("models")
+        lines = [json.loads(line) for line in fake_stdout.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0]["ready"])
+        self.assertEqual(lines[1]["id"], 7)
+        self.assertTrue(lines[1]["ok"])
+
 
 class WorkshopHeaderPresentationTests(unittest.TestCase):
     def test_backend_status_html_renders_compact_pill_not_warning(self) -> None:

@@ -778,12 +778,13 @@ class Worker:
         model_dim = int(dit_sd["visual_embeddings.in_layer.bias"].shape[0])
         dit = KandinskyImageSRFlashModel(layout, model_dim=model_dim)
         dit_sd = prepare_quant(dit, dit_sd)
-        dit.load_state_dict(dit_sd, strict=True)
+        dit.load_state_dict(dit_sd, strict=True, assign=True)
         dit.eval()
-        # Move modules to CUDA preserving int8 weights and float32 scales/norms.
-        for name, param in dit.named_parameters():
+        # Move modules to CUDA: cast all floating-point parameters to active dtype (bf16/fp16)
+        # while preserving int8 weights and float32 weight_scale buffers.
+        for _name, param in dit.named_parameters():
             if param.dtype.is_floating_point:
-                param.data = param.data.to(device="cuda", dtype=dtype if param.dtype != torch.float32 or name.endswith("weight") else torch.float32)
+                param.data = param.data.to(device="cuda", dtype=dtype)
             else:
                 param.data = param.data.to(device="cuda")
         for _name, buf in dit.named_buffers():
@@ -825,11 +826,11 @@ class Worker:
 
         with torch.inference_mode():
             latent = self.vae.encode_tiled(enc_in)
-            x = latent * FLUX_SCALE_FACTOR
+            x = (latent * FLUX_SCALE_FACTOR).to(dtype=dtype)
             t_tensor = torch.tensor([sigma * 1000.0], device="cuda", dtype=torch.float32)
             vel = self.dit(x, t_tensor)
-            denoised = x - sigma * vel
-            decoded = self.vae.decode_tiled(denoised / FLUX_SCALE_FACTOR)
+            denoised = (x - sigma * vel).to(dtype=dtype)
+            decoded = self.vae.decode_tiled((denoised / FLUX_SCALE_FACTOR).to(dtype=dtype))
             out_t = ((decoded.float() + 1.0) * 0.5).clamp(0.0, 1.0)[:, :, :target_h, :target_w]
             colored = _wavelet_color_transfer(out_t, ref_t)
             out_np = (colored[0].permute(1, 2, 0).mul(255.0).round().clamp(0, 255).byte().cpu().numpy())
@@ -899,13 +900,15 @@ def serve(models_dir: str) -> None:
         line = raw.strip()
         if not line:
             continue
+        req = json.loads(line)
+        req_id = req.get("id")
         try:
-            reply = worker.handle(json.loads(line))
+            reply = worker.handle(req)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            send({"ok": False, "error": str(exc), "loaded": worker.loaded})
+            send({"id": req_id, "ok": False, "error": str(exc), "loaded": worker.loaded})
         else:
-            send(reply)
+            send({"id": req_id, **reply})
 
 
 def main(argv: list[str]) -> int:

@@ -199,33 +199,34 @@ def upscale_images(
         })
         expected[slot_key] = out_path
 
+    out: dict[str, Path] = {}
+    total = len(payload_items)
     with _SLOT.lock:
         worker, resolved_prec = _worker_for(
             runtime, precision=precision, free_gpu=free_gpu, hf_token=hf_token, report=report
         )
-        if report is not None:
-            report(
-                f"Upscaling {len(payload_items)} image(s) with Kandinsky ImageSR 2.0 Flash "
-                f"({resolved_prec.upper()} · {scale:g}×)…"
+        for idx, item in enumerate(payload_items, 1):
+            if report is not None:
+                report(
+                    f"Upscaling {idx}/{total} ({item['key']}) with Kandinsky ImageSR 2.0 Flash "
+                    f"({resolved_prec.upper()} · {scale:g}×)…"
+                )
+            reply = _SLOT.request(
+                worker,
+                {
+                    "op": "upscale",
+                    "precision": resolved_prec,
+                    "scale": float(item["scale"]),
+                    "creativity": float(item["creativity"]),
+                    "source": item["source"],
+                    "output": item["output"],
+                },
+                runtime.generation_timeout,
             )
-        reply = _SLOT.request(
-            worker,
-            {
-                "op": "upscale",
-                "precision": resolved_prec,
-                "scale": float(scale),
-                "creativity": float(creativity),
-                "items": payload_items,
-            },
-            runtime.generation_timeout,
-        )
+            path = Path((reply or {}).get("output") or item["output"])
+            if path.is_file():
+                out[str(item["key"])] = path
     persist_caches()
-    out: dict[str, Path] = {}
-    for item in (reply or {}).get("results") or []:
-        key = str(item.get("key") or "")
-        path = Path(item["output"])
-        if key and path.is_file():
-            out[key] = path
     missing = [k for k in expected if k not in out]
     if missing:
         raise H3Error(f"Kandinsky ImageSR 2.0 Flash did not produce output for: {', '.join(missing)}")

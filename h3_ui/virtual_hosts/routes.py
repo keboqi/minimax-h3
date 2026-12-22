@@ -1129,16 +1129,25 @@ def install_avatar_routes(
 
         def _work(active_run: PageRun) -> Iterator[str]:
             def _report(msg: str) -> None:
+                import re
+
                 pct = 20
                 low = msg.lower()
-                if "preparing" in low or "unloading" in low:
-                    pct = 30
+                if "downloading" in low:
+                    pct = 15
+                elif "preparing" in low or "unloading" in low:
+                    pct = 25
                 elif "upscaling" in low:
-                    pct = 55
+                    match = re.search(r"\b(\d+)/(\d+)\b", msg)
+                    if match:
+                        cur, tot = int(match.group(1)), max(1, int(match.group(2)))
+                        pct = min(78, 30 + int(round(((cur - 0.5) / tot) * 48)))
+                    else:
+                        pct = 55
                 elif "aligning" in low:
-                    pct = 80
+                    pct = 82
                 elif "re-slicing" in low or "rebundling" in low:
-                    pct = 90
+                    pct = 92
                 if set_run_progress:
                     set_run_progress(active_run.id, stage=msg, percent=pct)
 

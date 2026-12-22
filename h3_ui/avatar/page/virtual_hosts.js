@@ -1402,8 +1402,16 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         });
         const done = await waitForVhRun(started.run.id, (r) => {
           const st = r?.progress?.stage || r?.status || `Upscaling with ${model}…`;
-          const pct = typeof r?.progress?.percent === "number" ? ` (${r.progress.percent}%)` : "";
-          if ($("vh-layers-status")) $("vh-layers-status").textContent = `${st}${pct}`;
+          const pctNum = typeof r?.progress?.percent === "number" ? r.progress.percent : null;
+          const pct = pctNum !== null ? ` (${pctNum}%)` : "";
+          const label = `${st}${pct}`;
+          if ($("vh-layers-status")) $("vh-layers-status").textContent = label;
+          const shortMatch = String(st).match(/\b(\d+\/\d+)\b/);
+          const btnText = shortMatch
+            ? `Upscaling ${shortMatch[1]}${pct}…`
+            : (pctNum !== null ? `Upscaling${pct}…` : "Upscaling…");
+          if ($("btn-vh-layers-upscale")) $("btn-vh-layers-upscale").textContent = btnText;
+          if ($("btn-vh-manage-upscale")) $("btn-vh-manage-upscale").textContent = btnText;
         });
         const res = done?.result || {};
         hosts.setCatalog(res.avatars);
