@@ -1380,12 +1380,23 @@ def _publish_sources(staged: Path, destination: Path, files: list[str]) -> None:
 
 
 DEFAULT_AVATAR_UPSCALE_MODEL = KANDINSKY_IMAGESR_2X
+KANDINSKY_IMAGESR_FLASH_2X_BF16 = "Kandinsky ImageSR Flash 2x BF16"
+KANDINSKY_IMAGESR_FLASH_4X_BF16 = "Kandinsky ImageSR Flash 4x BF16"
 AVATAR_UPSCALE_KANDINSKY_ORDER: tuple[str, ...] = (
     KANDINSKY_IMAGESR_2X,
     KANDINSKY_IMAGESR_FLASH_2X,
+    KANDINSKY_IMAGESR_FLASH_2X_BF16,
     KANDINSKY_IMAGESR_4X,
     KANDINSKY_IMAGESR_FLASH_4X,
+    KANDINSKY_IMAGESR_FLASH_4X_BF16,
 )
+AVATAR_UPSCALE_FLASH_SPECS: dict[str, tuple[str, int, str, str]] = {
+    # id: (comfy_option, scale, precision, comfy_model_label)
+    KANDINSKY_IMAGESR_FLASH_2X: (KANDINSKY_IMAGESR_FLASH_2X, 2, "int8", "Flash 2B INT8 ConvRot"),
+    KANDINSKY_IMAGESR_FLASH_2X_BF16: (KANDINSKY_IMAGESR_FLASH_2X, 2, "bf16", "Flash 2B BF16"),
+    KANDINSKY_IMAGESR_FLASH_4X: (KANDINSKY_IMAGESR_FLASH_4X, 4, "int8", "Flash 2B INT8 ConvRot"),
+    KANDINSKY_IMAGESR_FLASH_4X_BF16: (KANDINSKY_IMAGESR_FLASH_4X, 4, "bf16", "Flash 2B BF16"),
+}
 AVATAR_UPSCALE_MODELS: tuple[str, ...] = (
     *AVATAR_UPSCALE_KANDINSKY_ORDER,
     *SEEDVR2_MODEL_CHOICES,
@@ -1401,19 +1412,25 @@ def avatar_upscale_models(*, gpu_available: bool, local_flash_available: bool = 
     """Return selectable GPU image upscalers for post-generation virtual host upscaling."""
     kandinsky_labels = {
         KANDINSKY_IMAGESR_2X: "Kandinsky ImageSR 2x (4B · Default)",
-        KANDINSKY_IMAGESR_FLASH_2X: "Kandinsky ImageSR Flash 2x (2B · Fast)",
+        KANDINSKY_IMAGESR_FLASH_2X: "Kandinsky ImageSR Flash 2x (2B · INT8 ConvRot)",
+        KANDINSKY_IMAGESR_FLASH_2X_BF16: "Kandinsky ImageSR Flash 2x (2B · BF16)",
         KANDINSKY_IMAGESR_4X: "Kandinsky ImageSR 4x (4B)",
-        KANDINSKY_IMAGESR_FLASH_4X: "Kandinsky ImageSR Flash 4x (2B · Fast)",
+        KANDINSKY_IMAGESR_FLASH_4X: "Kandinsky ImageSR Flash 4x (2B · INT8 ConvRot)",
+        KANDINSKY_IMAGESR_FLASH_4X_BF16: "Kandinsky ImageSR Flash 4x (2B · BF16)",
     }
-    flash_ids = {KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X}
     items: list[dict[str, Any]] = []
     for mid in AVATAR_UPSCALE_KANDINSKY_ORDER:
+        scale = (
+            AVATAR_UPSCALE_FLASH_SPECS[mid][1]
+            if mid in AVATAR_UPSCALE_FLASH_SPECS
+            else int(INPUT_IMAGE_KANDINSKY_SCALES[mid])
+        )
         items.append({
             "id": mid,
             "label": kandinsky_labels.get(mid, mid),
-            "scale": int(INPUT_IMAGE_KANDINSKY_SCALES[mid]),
+            "scale": scale,
             "requires_gpu": True,
-            "available": bool(gpu_available or (local_flash_available and mid in flash_ids)),
+            "available": bool(gpu_available or (local_flash_available and mid in AVATAR_UPSCALE_FLASH_SPECS)),
         })
     for mid in SEEDVR2_MODEL_CHOICES:
         items.append({
@@ -1447,22 +1464,21 @@ def upscale_avatar_sources_and_rebundle(
     from h3_gpu import is_cpu_only, supports_local_gpu
 
     model_choice = normalize_avatar_upscale_model(upscale_model)
+    flash_spec = AVATAR_UPSCALE_FLASH_SPECS.get(model_choice)
     use_local_flash = (services is None or is_cpu_only()) and supports_local_gpu("kandinsky_imagesr_flash")
     if use_local_flash:
-        if model_choice == KANDINSKY_IMAGESR_2X:
-            model_choice = KANDINSKY_IMAGESR_FLASH_2X
-        elif model_choice == KANDINSKY_IMAGESR_4X:
-            model_choice = KANDINSKY_IMAGESR_FLASH_4X
-        elif model_choice not in (KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X):
+        if flash_spec is None:
             raise H3Error(
                 f"{model_choice} requires Studio GPU (ComfyUI). "
-                "Select Kandinsky ImageSR Flash 2x or 4x on local Workshop GPU."
+                "Select Kandinsky ImageSR Flash 2x/4x (INT8 ConvRot or BF16) on local Workshop GPU."
             )
     elif services is None:
         raise H3Error("Local GPU image upscaling services are unavailable in this runtime.")
 
-    is_kandinsky = model_choice in INPUT_IMAGE_KANDINSKY_SCALES
-    scale = int(INPUT_IMAGE_KANDINSKY_SCALES[model_choice]) if is_kandinsky else 2
+    comfy_option = flash_spec[0] if flash_spec is not None else model_choice
+    comfy_model_label = flash_spec[3] if flash_spec is not None else None
+    is_kandinsky = comfy_option in INPUT_IMAGE_KANDINSKY_SCALES
+    scale = flash_spec[1] if flash_spec is not None else (int(INPUT_IMAGE_KANDINSKY_SCALES[comfy_option]) if is_kandinsky else 2)
     creativity_val = max(0, min(8, int(creativity if creativity is not None else KANDINSKY_IMAGESR_DEFAULT_CREATIVITY)))
 
     sdir = avatar_store.sources_dir(avatar_id)
@@ -1492,7 +1508,7 @@ def upscale_avatar_sources_and_rebundle(
             with Image.open(sdir / f"{key}.png") as im:
                 iw, ih = ImageOps.exif_transpose(im).size
             if is_kandinsky:
-                check_kandinsky_imagesr_size(model_choice, iw, ih)
+                check_kandinsky_imagesr_size(comfy_option, iw, ih)
             elif max(iw, ih) * scale > KANDINSKY_IMAGESR_MAX_OUTPUT_SIDE:
                 raise H3Error(
                     f"{model_choice} would produce {iw * scale}×{ih * scale}, over the "
@@ -1514,6 +1530,7 @@ def upscale_avatar_sources_and_rebundle(
                 [(key, sdir / f"{key}.png") for key in rgb_keys],
                 scale=float(scale),
                 creativity=float(creativity_val),
+                precision=flash_spec[2],
                 runtime=runtime,
                 free_gpu=None,
                 report=report,
@@ -1523,7 +1540,7 @@ def upscale_avatar_sources_and_rebundle(
             report(f"Checking {model_choice} nodes…")
             available_nodes = set(services.execution.object_info())
             required_nodes = (
-                required_kandinsky_imagesr_nodes(model_choice)
+                required_kandinsky_imagesr_nodes(comfy_model_label or comfy_option)
                 if is_kandinsky
                 else required_seedvr2_image_upscale_nodes()
             )
@@ -1535,7 +1552,7 @@ def upscale_avatar_sources_and_rebundle(
 
             report(f"Preparing {model_choice} weights…")
             if is_kandinsky:
-                services.models.ensure_model_keys(kandinsky_imagesr_model_keys(model_choice))
+                services.models.ensure_model_keys(kandinsky_imagesr_model_keys(comfy_option, comfy_model_label))
                 models_cfg = None
             else:
                 models_cfg = services.models.load_model_config()
@@ -1552,9 +1569,10 @@ def upscale_avatar_sources_and_rebundle(
             output_token = uuid.uuid4().hex
             if is_kandinsky:
                 graph = build_kandinsky_imagesr_graph(
-                    option=model_choice,
+                    option=comfy_option,
                     source_images=staged_rgb,
                     creativity=creativity_val,
+                    model_choice=comfy_model_label,
                     output_token=output_token,
                 )
             else:

@@ -118,16 +118,25 @@ def _worker_for(
 ) -> tuple[ResidentWorker, str]:
     from h3_app.gpu_runtime import make_vram_room
 
+    resolved_prec = str(precision or "").strip().lower()
+    if resolved_prec not in layout.DIT_VARIANTS:
+        raise H3Error(
+            f"Unsupported Kandinsky ImageSR 2.0 Flash precision: {precision!r}. "
+            f"Choose one of: {', '.join(sorted(layout.DIT_VARIANTS))}."
+        )
+
     logs = log_dir(runtime)
     worker = _SLOT.running()
-    resolved_prec = layout.normalize_precision(precision)
     if worker is None:
         setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
         if report is not None:
             report("Preparing local CUDA environment for Kandinsky ImageSR 2.0 Flash…")
         python = audio_tools.prepare(runtime, setup_log)
         if resolved_prec == "int8" and not _has_comfy_kitchen(python):
-            resolved_prec = "bf16"
+            raise H3Error(
+                "Kandinsky ImageSR 2.0 Flash INT8 ConvRot requires comfy-kitchen in h3/audio-tools-venv. "
+                "Install comfy-kitchen or select Flash 2B BF16."
+            )
         _ensure_weights(runtime, python, setup_log, precision=resolved_prec, hf_token=hf_token, report=report)
         _SLOT.stop()
         make_vram_room(LOAD_HEADROOM_MIB, free_gpu, keep_worker=FAMILY)
@@ -138,7 +147,10 @@ def _worker_for(
         )
     else:
         if resolved_prec == "int8" and not _has_comfy_kitchen(worker.python):
-            resolved_prec = "bf16"
+            raise H3Error(
+                "Kandinsky ImageSR 2.0 Flash INT8 ConvRot requires comfy-kitchen in h3/audio-tools-venv. "
+                "Install comfy-kitchen or select Flash 2B BF16."
+            )
         _ensure_weights(runtime, worker.python, worker.log_path, precision=resolved_prec, hf_token=hf_token, report=report)
     return _SLOT.worker, resolved_prec
 

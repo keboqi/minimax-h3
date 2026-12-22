@@ -611,7 +611,16 @@ class MediaFinishingMixin:
                         from h3_app.gpu_runtime import release_local_gpu_workers
 
                         release_local_gpu_workers()
-                    precision = "bf16" if dit_key == "kandinsky_imagesr_flash_bf16" else "int8"
+                    precision_map = {
+                        "kandinsky_imagesr_flash_int8": "int8",
+                        "kandinsky_imagesr_flash_bf16": "bf16",
+                    }
+                    precision = precision_map.get(dit_key)
+                    if precision is None:
+                        raise H3Error(
+                            f"{kandinsky_model} requires Studio GPU (ComfyUI). "
+                            "Select Flash 2B INT8 ConvRot or Flash 2B BF16 on local Workshop GPU."
+                        )
                     yield self.gallery_media_progress_result(
                         f"Running {family} locally on GPU (Flash 2B {precision.upper()}) · creativity {creativity_level}"
                     )

@@ -418,9 +418,11 @@
         <div class="row tight wrap" id="vh-manage-upscale-row" hidden style="width:100%">
           <select id="vh-manage-upscale-model" class="field tight" style="flex:1;min-width:170px" aria-label="Avatar upscale model">
             <option value="Kandinsky ImageSR 2x" selected>Kandinsky ImageSR 2x (4B · Default)</option>
-            <option value="Kandinsky ImageSR Flash 2x">Kandinsky ImageSR Flash 2x (2B · Fast)</option>
+            <option value="Kandinsky ImageSR Flash 2x">Kandinsky ImageSR Flash 2x (2B · INT8 ConvRot)</option>
+            <option value="Kandinsky ImageSR Flash 2x BF16">Kandinsky ImageSR Flash 2x (2B · BF16)</option>
             <option value="Kandinsky ImageSR 4x">Kandinsky ImageSR 4x (4B)</option>
-            <option value="Kandinsky ImageSR Flash 4x">Kandinsky ImageSR Flash 4x (2B · Fast)</option>
+            <option value="Kandinsky ImageSR Flash 4x">Kandinsky ImageSR Flash 4x (2B · INT8 ConvRot)</option>
+            <option value="Kandinsky ImageSR Flash 4x BF16">Kandinsky ImageSR Flash 4x (2B · BF16)</option>
           </select>
           <button type="button" class="btn compact" id="btn-vh-manage-upscale"
                   title="Upscale all saved source layers (e.g. 6 Fast 6-in-1 panels) on GPU and rebundle .bcpuppet.">Upscale &amp; Rebundle</button>
@@ -1314,9 +1316,11 @@
               <span class="small muted">Upscale model (GPU)</span>
               <select id="vh-layers-upscale-model" class="field tight" aria-label="Layer upscale model">
                 <option value="Kandinsky ImageSR 2x" selected>Kandinsky ImageSR 2x (4B · Default)</option>
-                <option value="Kandinsky ImageSR Flash 2x">Kandinsky ImageSR Flash 2x (2B · Fast)</option>
+                <option value="Kandinsky ImageSR Flash 2x">Kandinsky ImageSR Flash 2x (2B · INT8 ConvRot)</option>
+                <option value="Kandinsky ImageSR Flash 2x BF16">Kandinsky ImageSR Flash 2x (2B · BF16)</option>
                 <option value="Kandinsky ImageSR 4x">Kandinsky ImageSR 4x (4B)</option>
-                <option value="Kandinsky ImageSR Flash 4x">Kandinsky ImageSR Flash 4x (2B · Fast)</option>
+                <option value="Kandinsky ImageSR Flash 4x">Kandinsky ImageSR Flash 4x (2B · INT8 ConvRot)</option>
+                <option value="Kandinsky ImageSR Flash 4x BF16">Kandinsky ImageSR Flash 4x (2B · BF16)</option>
               </select>
             </label>
             <button type="button" class="btn compact" id="btn-vh-layers-upscale">Upscale All Layers &amp; Rebundle</button>

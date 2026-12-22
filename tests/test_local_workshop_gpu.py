@@ -154,6 +154,27 @@ class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
             vae.write_bytes(b"0" * 1_100_000)
             self.assertTrue(kandinsky_imagesr_worker.weights_ready(root))
 
+    def test_explicit_precision_selection_no_silent_fallback(self) -> None:
+        from h3_app.virtual_hosts import creator
+
+        models = creator.avatar_upscale_models(gpu_available=False, local_flash_available=True)
+        by_id = {m["id"]: m for m in models}
+        self.assertFalse(by_id["Kandinsky ImageSR 2x"]["available"])
+        self.assertTrue(by_id["Kandinsky ImageSR Flash 2x"]["available"])
+        self.assertTrue(by_id["Kandinsky ImageSR Flash 2x BF16"]["available"])
+        self.assertTrue(by_id["Kandinsky ImageSR Flash 4x"]["available"])
+        self.assertTrue(by_id["Kandinsky ImageSR Flash 4x BF16"]["available"])
+
+        with patch.dict(os.environ, {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "1"}, clear=False):
+            with self.assertRaises(H3Error):
+                kandinsky_imagesr._worker_for(Mock(), precision="w4a8", free_gpu=None)
+            with TemporaryDirectory() as tmp:
+                rt = Mock(output_dir=Path(tmp), comfy_dir=Path(tmp), script_dir=Path(tmp))
+                with patch.object(kandinsky_imagesr.audio_tools, "prepare", return_value=Path("python")), \
+                        patch.object(kandinsky_imagesr, "_has_comfy_kitchen", return_value=False):
+                    with self.assertRaises(H3Error):
+                        kandinsky_imagesr._worker_for(rt, precision="int8", free_gpu=None)
+
 
 class WorkshopHeaderPresentationTests(unittest.TestCase):
     def test_backend_status_html_renders_compact_pill_not_warning(self) -> None:
