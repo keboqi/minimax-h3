@@ -220,25 +220,30 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
     raw = str(detail or "").strip()
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     first = lines[0] if lines else ""
+    is_local_gpu_workshop = first.startswith("Workshop + Local GPU")
     is_cpu = (
-        first.startswith(("CPU Workshop", "CPU UI preview"))
+        first.startswith(("CPU Workshop", "CPU UI preview", "Workshop + Local GPU"))
         or (is_cpu_only() if cpu_only is None else bool(cpu_only))
     )
 
     if is_cpu:
         return {
             "mode": "workshop",
-            "status_label": "CPU Workshop",
-            "headline": "CPU Workshop · No GPU backend attached",
+            "status_label": "Workshop · Local GPU" if is_local_gpu_workshop else "CPU Workshop",
+            "headline": (
+                first.split(" — ", 1)[0]
+                if is_local_gpu_workshop
+                else "CPU Workshop · No GPU backend attached"
+            ),
             "message": raw or CPU_ONLY_MESSAGE,
             "gpu": None,
             "vram": None,
             "can_open_comfyui": False,
-            "can_unload_vram": False,
+            "can_unload_vram": is_local_gpu_workshop,
             "capabilities": [
                 {"label": "Sparse attention", "value": "—"},
                 {"label": "Dense attention", "value": "—"},
-                {"label": "Memory profile", "value": "CPU only"},
+                {"label": "Memory profile", "value": "Local GPU assist" if is_local_gpu_workshop else "CPU only"},
                 {"label": "FirstBlockCache", "value": "Unavailable"},
                 {"label": "EasyCache", "value": "Unavailable"},
                 {"label": "H3 Accelerator", "value": "Unavailable"},

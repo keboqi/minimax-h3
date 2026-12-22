@@ -69,6 +69,11 @@ def backend_status_html(detail: str) -> str:
             '<div class="h3-system-ready" role="status">'
             f"<strong>Ready</strong><span>{headline}</span></div>"
         )
+    if detail.startswith("Workshop + Local GPU"):
+        return (
+            '<div class="h3-system-status" role="status">'
+            "<strong>Workshop</strong><span>Local GPU</span></div>"
+        )
     if detail.startswith(("CPU Workshop", "CPU UI preview")):
         return (
             '<div class="h3-system-status" role="status">'

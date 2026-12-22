@@ -414,9 +414,11 @@ def install_avatar_routes(
             }
             for spec in creator.BUILD_PIPELINES.values()
         ]
+        local_flash_ok = supports_local_gpu("kandinsky_imagesr_flash")
         return {
             "available": gpu_ok or any(m["available"] for m in base_models) or any_edit_ok or any_sheet_ok,
             "gpu_available": gpu_ok,
+            "upscale_available": bool(gpu_ok or local_flash_ok),
             "decision_available": creator.vh_decision.available(),
             "default_auto_regenerate": False,
             "has_library": _library() is not None,
@@ -428,8 +430,14 @@ def install_avatar_routes(
             "default_edit_model": default_edit,
             "fast_sheet_models": fast_sheet_models,
             "default_fast_sheet_model": default_fast_sheet,
-            "upscale_models": creator.avatar_upscale_models(gpu_available=gpu_ok),
-            "default_upscale_model": creator.DEFAULT_AVATAR_UPSCALE_MODEL,
+            "upscale_models": creator.avatar_upscale_models(
+                gpu_available=gpu_ok, local_flash_available=local_flash_ok,
+            ),
+            "default_upscale_model": (
+                creator.KANDINSKY_IMAGESR_FLASH_2X
+                if (not gpu_ok and local_flash_ok)
+                else creator.DEFAULT_AVATAR_UPSCALE_MODEL
+            ),
             "pipelines": pipelines,
             "default_pipeline": "fast_sheet",
             "default_expression_preset": "full",

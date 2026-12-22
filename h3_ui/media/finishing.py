@@ -611,8 +611,9 @@ class MediaFinishingMixin:
                         from h3_app.gpu_runtime import release_local_gpu_workers
 
                         release_local_gpu_workers()
+                    precision = "bf16" if dit_key == "kandinsky_imagesr_flash_bf16" else "int8"
                     yield self.gallery_media_progress_result(
-                        f"Running {family} locally on GPU (Flash 2B) · creativity {creativity_level}"
+                        f"Running {family} locally on GPU (Flash 2B {precision.upper()}) · creativity {creativity_level}"
                     )
                     output_token = uuid.uuid4().hex
                     runtime = self.services.runtime()
@@ -620,6 +621,7 @@ class MediaFinishingMixin:
                         [("gallery", source)],
                         scale=float(scale_by),
                         creativity=float(creativity_level),
+                        precision=precision,
                         runtime=runtime,
                         free_gpu=None,
                         output_dir=Path(runtime.output_dir) / "h3" / "input_upscale",
@@ -630,7 +632,7 @@ class MediaFinishingMixin:
                         "source": source.name,
                         "source_resolution": f"{source_width}×{source_height}",
                         "target_resolution": f"{target_width}×{target_height}",
-                        "model": "Kandinsky ImageSR 2.0 Flash (2B BF16 · Local GPU)",
+                        "model": f"Kandinsky ImageSR 2.0 Flash (2B {precision.upper()} · Local GPU)",
                         "method": option,
                         "creativity": creativity_level,
                     }

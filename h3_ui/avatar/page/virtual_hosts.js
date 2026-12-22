@@ -409,14 +409,25 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if ($("vh-custom-actions")) $("vh-custom-actions").hidden = !(item && item.source === "custom");
     if ($("btn-vh-upgrade")) $("btn-vh-upgrade").hidden = !item?.can_upgrade;
     if ($("btn-vh-clean")) $("btn-vh-clean").hidden = !item?.has_sources;
+    function upscaleModelAvailable(modelId) {
+      if (isGpu?.()) return true;
+      const list = createConfig?.upscale_models;
+      if (Array.isArray(list) && list.length) {
+        const chosen = modelId || createConfig?.default_upscale_model || "";
+        const entry = list.find((m) => m.id === chosen);
+        return entry ? Boolean(entry.available) : Boolean(createConfig?.upscale_available);
+      }
+      return Boolean(createConfig?.upscale_available);
+    }
+
     const canUpscaleHost = Boolean(item && item.source === "custom" && item.has_sources && item.rig_type !== "mesh_webgl2");
     if ($("vh-manage-upscale-row")) $("vh-manage-upscale-row").hidden = !canUpscaleHost;
     if ($("btn-vh-manage-upscale")) {
-      const gpuOk = Boolean(isGpu?.());
-      $("btn-vh-manage-upscale").disabled = layersBusy || !canUpscaleHost || !gpuOk;
-      $("btn-vh-manage-upscale").title = gpuOk
+      const upOk = upscaleModelAvailable($("vh-manage-upscale-model")?.value);
+      $("btn-vh-manage-upscale").disabled = layersBusy || !canUpscaleHost || !upOk;
+      $("btn-vh-manage-upscale").title = upOk
         ? "Upscale all saved source layers (e.g. 6 Fast 6-in-1 panels) on GPU and rebundle .bcpuppet."
-        : "Avatar upscaling requires Studio GPU.";
+        : "Selected upscaler requires Studio GPU. Choose Kandinsky ImageSR Flash 2x or 4x on local Workshop GPU.";
     }
     if ($("vh-manage-upscale-model")) $("vh-manage-upscale-model").disabled = layersBusy || !canUpscaleHost;
     if (!(item && item.source === "custom")) {
@@ -1027,6 +1038,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
             $(selId).value = defUp;
           }
         }
+        syncLayersUi();
       }
       if (Array.isArray(cfg?.styles) && $("vh-create-style")) {
         const curStyle = (pendingPrefillStyle && cfg.styles.some((s) => s.id === pendingPrefillStyle))
@@ -1261,7 +1273,18 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if ($("vh-layers-note")) $("vh-layers-note").disabled = layersBusy;
       if ($("vh-layers-edit-model")) $("vh-layers-edit-model").disabled = layersBusy;
       const canUpscaleLayers = Boolean(hasSrc && layersData?.pipeline !== "nextgen");
-      const gpuOk = Boolean(isGpu?.());
+      const _upOk = (modelId) => {
+        if (isGpu?.()) return true;
+        const list = createConfig?.upscale_models;
+        if (Array.isArray(list) && list.length) {
+          const chosen = modelId || createConfig?.default_upscale_model || "";
+          const entry = list.find((m) => m.id === chosen);
+          return entry ? Boolean(entry.available) : Boolean(createConfig?.upscale_available);
+        }
+        return Boolean(createConfig?.upscale_available);
+      };
+      const layersUpOk = _upOk($("vh-layers-upscale-model")?.value);
+      const manageUpOk = _upOk($("vh-manage-upscale-model")?.value);
       if ($("vh-layers-upscale-bar")) $("vh-layers-upscale-bar").hidden = !canUpscaleLayers;
       if ($("vh-layers-dims-pill")) {
         const hasDims = Boolean(layersData?.width && layersData?.height);
@@ -1270,17 +1293,20 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       }
       if ($("vh-layers-upscale-model")) $("vh-layers-upscale-model").disabled = layersBusy || !canUpscaleLayers;
       if ($("btn-vh-layers-upscale")) {
-        $("btn-vh-layers-upscale").disabled = layersBusy || !canUpscaleLayers || !gpuOk;
+        $("btn-vh-layers-upscale").disabled = layersBusy || !canUpscaleLayers || !layersUpOk;
         $("btn-vh-layers-upscale").textContent = layersBusy ? "Upscaling…" : "Upscale All Layers & Rebundle";
-        $("btn-vh-layers-upscale").title = gpuOk
+        $("btn-vh-layers-upscale").title = layersUpOk
           ? "Upscale all saved source layers and rebundle .bcpuppet."
-          : "Avatar upscaling requires Studio GPU.";
+          : "Selected upscaler requires Studio GPU. Choose Kandinsky ImageSR Flash 2x or 4x on local Workshop GPU.";
       }
       if ($("btn-vh-manage-upscale")) {
         const curItem = hosts.findAvatar(selectedId);
         const curCanUp = Boolean(curItem && curItem.source === "custom" && curItem.has_sources && curItem.rig_type !== "mesh_webgl2");
-        $("btn-vh-manage-upscale").disabled = layersBusy || !curCanUp || !gpuOk;
+        $("btn-vh-manage-upscale").disabled = layersBusy || !curCanUp || !manageUpOk;
         $("btn-vh-manage-upscale").textContent = layersBusy ? "Upscaling…" : "Upscale & Rebundle";
+        $("btn-vh-manage-upscale").title = manageUpOk
+          ? "Upscale all saved source layers (e.g. 6 Fast 6-in-1 panels) on GPU and rebundle .bcpuppet."
+          : "Selected upscaler requires Studio GPU. Choose Kandinsky ImageSR Flash 2x or 4x on local Workshop GPU.";
       }
       if ($("vh-manage-upscale-model")) $("vh-manage-upscale-model").disabled = layersBusy;
       $("vh-layers-tab-seg")?.querySelectorAll("button[data-tab]").forEach((b) => {
@@ -1852,9 +1878,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     $("btn-vh-layers-rebundle")?.addEventListener("click", safely(() => runRebundle()));
     $("vh-manage-upscale-model")?.addEventListener("change", (e) => {
       if ($("vh-layers-upscale-model")) $("vh-layers-upscale-model").value = e.target.value;
+      syncLayersUi();
     });
     $("vh-layers-upscale-model")?.addEventListener("change", (e) => {
       if ($("vh-manage-upscale-model")) $("vh-manage-upscale-model").value = e.target.value;
+      syncLayersUi();
     });
     $("btn-vh-manage-upscale")?.addEventListener("click", safely(async () => {
       const cur = hosts.findAvatar(selectedId);

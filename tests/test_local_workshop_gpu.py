@@ -155,5 +155,24 @@ class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
             self.assertTrue(kandinsky_imagesr_worker.weights_ready(root))
 
 
+class WorkshopHeaderPresentationTests(unittest.TestCase):
+    def test_backend_status_html_renders_compact_pill_not_warning(self) -> None:
+        from h3_ui.presentation import backend_status_html
+        from h3_ui.system.page import parse_backend_status
+
+        detail = (
+            "Workshop + Local GPU · NVIDIA GeForce RTX 3080 Ti (12288 MiB) — "
+            "VoiceDesign, Stable Audio, Dub/ASR tools and Kandinsky ImageSR Flash are enabled locally."
+        )
+        html = backend_status_html(detail)
+        self.assertNotIn("Backend needs attention", html)
+        self.assertNotIn("h3-system-warning", html)
+        self.assertIn("h3-system-status", html)
+        parsed = parse_backend_status(detail, cpu_only=True)
+        self.assertEqual(parsed["mode"], "workshop")
+        self.assertEqual(parsed["status_label"], "Workshop · Local GPU")
+        self.assertTrue(parsed["can_unload_vram"])
+
+
 if __name__ == "__main__":
     unittest.main()

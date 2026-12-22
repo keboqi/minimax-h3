@@ -71,12 +71,28 @@ def release_for_job(family: str) -> None:
         stop()
 
 
-def _ensure_weights(runtime, python: Path, log: Path, *, hf_token: str | None = None, report=None) -> None:
+def _has_comfy_kitchen(python: Path) -> bool:
+    import subprocess
+
+    try:
+        res = subprocess.run(
+            [str(python), "-c", "import comfy_kitchen"],
+            capture_output=True,
+            timeout=15,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _ensure_weights(
+    runtime, python: Path, log: Path, *, precision: str, hf_token: str | None = None, report=None
+) -> None:
     models = models_dir(runtime)
-    if layout.weights_ready(models):
+    if layout.weights_ready(models, precision):
         return
     if report is not None:
-        report("Downloading Kandinsky ImageSR 2.0 Flash 2B + FLUX.1 VAE weights…")
+        report(f"Downloading Kandinsky ImageSR 2.0 Flash 2B ({precision.upper()}) + FLUX.1 VAE weights…")
     token = hf_token
     if not token:
         from h3_models import resolve_hf_token
@@ -86,7 +102,7 @@ def _ensure_weights(runtime, python: Path, log: Path, *, hf_token: str | None = 
     for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
         env[key] = "0"
     worker_env.run_process(
-        [str(python), str(WORKER), "download", str(models)],
+        [str(python), str(WORKER), "download", str(models), precision],
         log,
         timeout=runtime.generation_timeout,
         env=env,
@@ -97,17 +113,22 @@ def _ensure_weights(runtime, python: Path, log: Path, *, hf_token: str | None = 
     persist_caches()
 
 
-def _worker_for(runtime, *, free_gpu, hf_token: str | None = None, report=None) -> ResidentWorker:
+def _worker_for(
+    runtime, *, precision: str, free_gpu, hf_token: str | None = None, report=None
+) -> tuple[ResidentWorker, str]:
     from h3_app.gpu_runtime import make_vram_room
 
     logs = log_dir(runtime)
     worker = _SLOT.running()
+    resolved_prec = layout.normalize_precision(precision)
     if worker is None:
         setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
         if report is not None:
             report("Preparing local CUDA environment for Kandinsky ImageSR 2.0 Flash…")
         python = audio_tools.prepare(runtime, setup_log)
-        _ensure_weights(runtime, python, setup_log, hf_token=hf_token, report=report)
+        if resolved_prec == "int8" and not _has_comfy_kitchen(python):
+            resolved_prec = "bf16"
+        _ensure_weights(runtime, python, setup_log, precision=resolved_prec, hf_token=hf_token, report=report)
         _SLOT.stop()
         make_vram_room(LOAD_HEADROOM_MIB, free_gpu, keep_worker=FAMILY)
         _SLOT.worker = ResidentWorker(
@@ -115,7 +136,11 @@ def _worker_for(runtime, *, free_gpu, hf_token: str | None = None, report=None) 
             models_dir(runtime),
             logs / f"worker_{time.strftime('%Y%m%d-%H%M%S')}.log",
         )
-    return _SLOT.worker
+    else:
+        if resolved_prec == "int8" and not _has_comfy_kitchen(worker.python):
+            resolved_prec = "bf16"
+        _ensure_weights(runtime, worker.python, worker.log_path, precision=resolved_prec, hf_token=hf_token, report=report)
+    return _SLOT.worker, resolved_prec
 
 
 def upscale_images(
@@ -123,6 +148,7 @@ def upscale_images(
     *,
     scale: float = 2.0,
     creativity: float = 4.0,
+    precision: str = layout.DEFAULT_PRECISION,
     runtime,
     free_gpu: Callable[[], object] | None = None,
     hf_token: str | None = None,
@@ -162,12 +188,23 @@ def upscale_images(
         expected[slot_key] = out_path
 
     with _SLOT.lock:
-        worker = _worker_for(runtime, free_gpu=free_gpu, hf_token=hf_token, report=report)
+        worker, resolved_prec = _worker_for(
+            runtime, precision=precision, free_gpu=free_gpu, hf_token=hf_token, report=report
+        )
         if report is not None:
-            report(f"Upscaling {len(payload_items)} image(s) with Kandinsky ImageSR 2.0 Flash ({scale:g}×)…")
+            report(
+                f"Upscaling {len(payload_items)} image(s) with Kandinsky ImageSR 2.0 Flash "
+                f"({resolved_prec.upper()} · {scale:g}×)…"
+            )
         reply = _SLOT.request(
             worker,
-            {"op": "upscale", "scale": float(scale), "creativity": float(creativity), "items": payload_items},
+            {
+                "op": "upscale",
+                "precision": resolved_prec,
+                "scale": float(scale),
+                "creativity": float(creativity),
+                "items": payload_items,
+            },
             runtime.generation_timeout,
         )
     persist_caches()

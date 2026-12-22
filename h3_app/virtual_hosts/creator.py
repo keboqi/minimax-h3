@@ -1397,7 +1397,7 @@ def normalize_avatar_upscale_model(raw: str | None) -> str:
     return clean if clean in AVATAR_UPSCALE_MODELS else DEFAULT_AVATAR_UPSCALE_MODEL
 
 
-def avatar_upscale_models(*, gpu_available: bool) -> list[dict[str, Any]]:
+def avatar_upscale_models(*, gpu_available: bool, local_flash_available: bool = False) -> list[dict[str, Any]]:
     """Return selectable GPU image upscalers for post-generation virtual host upscaling."""
     kandinsky_labels = {
         KANDINSKY_IMAGESR_2X: "Kandinsky ImageSR 2x (4B · Default)",
@@ -1405,6 +1405,7 @@ def avatar_upscale_models(*, gpu_available: bool) -> list[dict[str, Any]]:
         KANDINSKY_IMAGESR_4X: "Kandinsky ImageSR 4x (4B)",
         KANDINSKY_IMAGESR_FLASH_4X: "Kandinsky ImageSR Flash 4x (2B · Fast)",
     }
+    flash_ids = {KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X}
     items: list[dict[str, Any]] = []
     for mid in AVATAR_UPSCALE_KANDINSKY_ORDER:
         items.append({
@@ -1412,7 +1413,7 @@ def avatar_upscale_models(*, gpu_available: bool) -> list[dict[str, Any]]:
             "label": kandinsky_labels.get(mid, mid),
             "scale": int(INPUT_IMAGE_KANDINSKY_SCALES[mid]),
             "requires_gpu": True,
-            "available": bool(gpu_available),
+            "available": bool(gpu_available or (local_flash_available and mid in flash_ids)),
         })
     for mid in SEEDVR2_MODEL_CHOICES:
         items.append({
