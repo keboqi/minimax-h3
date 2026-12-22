@@ -1038,6 +1038,9 @@ def audit_sliced_puppet(
                 if ep >= SOURCE_DEFECT_PROB_THRESHOLD or (es is not None and es < AREA_FLAG_SCORE):
                     source_issues.append(_issue_entry("expression", ed, esrc, [f"expr_{eid}"], es, ep, detail_tag=eid))
             elif ed == "no_expression_change":
+                # Try lowering the expression diff threshold on CPU before flagging for regeneration.
+                if "expr_diff_thresh" not in slicer_patch:
+                    slicer_patch["expr_diff_thresh"] = 9.0
                 if (es is not None and es < AREA_FLAG_SCORE) or (ep >= 0.78 and (es is None or es < PASS_SCORE)):
                     source_issues.append(_issue_entry("expression", ed, esrc, [f"expr_{eid}"], es, ep, detail_tag=eid))
         if forced_brows:
@@ -1209,6 +1212,8 @@ def _describe_tuning_patch(patch: Mapping[str, Any]) -> list[str]:
         msgs.append("Widened talk-mode expression mouth blanking to prevent double corners")
     if patch.get("expr_erode_iters", 5) > 5:
         msgs.append("Increased expression inward face erosion to remove outer cheek/ear seams")
+    if "expr_diff_thresh" in patch and float(patch["expr_diff_thresh"]) < 14.0:
+        msgs.append(f"Lowered expression sensitivity threshold ({float(patch['expr_diff_thresh']):g}) to capture subtle brow/eye emotion")
     return msgs
 
 
@@ -1373,10 +1378,12 @@ def smart_slice_and_pack(
         patch = cur_audit.get("slicer_patch") or {}
         if not patch:
             return cur_bytes, cur_thumb, cur_audit, cur_tuning
-        # If tight_hair_guard was already applied and hair still bleeds into brows, fall back cleanly to bake_into_face.
+        # Escalate persistent defects when a gentler tuning pass already ran.
         eff_patch = dict(patch)
         if eff_patch.get("brow_mode") == "tight_hair_guard" and cur_tuning.brow_mode == "tight_hair_guard":
             eff_patch["brow_mode"] = "bake_into_face"
+        if eff_patch.get("eye_mask_pad") == 2 and cur_tuning.eye_mask_pad >= 2:
+            eff_patch["eye_mask_pad"] = 4
         cand_tuning = cur_tuning.with_patch(eff_patch)
         if cand_tuning == cur_tuning:
             return cur_bytes, cur_thumb, cur_audit, cur_tuning
@@ -1391,10 +1398,15 @@ def smart_slice_and_pack(
             return cand_bytes, cand_thumb, cand_audit, cand_tuning
         return cur_bytes, cur_thumb, cur_audit, cur_tuning
 
-    # 3. Zero-image-cost CPU auto-adjust pass (max 1 pass)
-    best_bytes, best_thumb, best_audit, best_tuning = _try_cpu_auto_adjust(
-        best_bytes, best_thumb, best_audit, best_tuning,
-    )
+    # 3. Zero-image-cost CPU auto-adjust passes (up to 2 passes so escalations like
+    #    tight_hair_guard -> bake_into_face or eye_mask_pad 2 -> 4 can actually run).
+    for _pass in range(2):
+        prev_tuning = best_tuning
+        best_bytes, best_thumb, best_audit, best_tuning = _try_cpu_auto_adjust(
+            best_bytes, best_thumb, best_audit, best_tuning,
+        )
+        if best_tuning == prev_tuning or best_audit.get("pass"):
+            break
 
     # 4. Optional Single Auto-Regenerate Retry for persistent source-art defects (max 1 retry per layer)
     if auto_regenerate and regenerate_fn is not None and best_audit.get("source_issues"):

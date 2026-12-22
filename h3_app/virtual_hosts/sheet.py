@@ -173,12 +173,14 @@ def build_fast_sheet_prompt(
     )
     p5_desc = (
         f"{slots[4]} — SMILE + WIDE MOUTH: Identical to {slots[0]} EXCEPT change ONLY eyes/brows and mouth: "
-        "(a) warm gentle happy smile with softly raised lower eyelids and relaxed slightly lifted eyebrows; "
+        "(a) clearly readable joyful smile—lower eyelids visibly curve upward in a warm smiling squint with subtle rosy cheek lift "
+        "and noticeably lifted, softly arched happy eyebrows (keep eye centers locked); "
         f"(b) replace the closed mouth completely with {MOUTH_PROMPTS['wide']}."
     )
     p6_desc = (
         f"{slots[5]} — SURPRISED + ROUND MOUTH: Identical to {slots[0]} EXCEPT change ONLY eyes/brows and mouth: "
-        "(a) surprised expression with raised arched eyebrows and slightly wider open eyes; "
+        "(a) unmistakable surprised expression—eyebrows clearly raised high into surprised arches with visibly widened upper eyelids "
+        "showing extra white sclera above the irises (keep eye centers locked); "
         f"(b) completely erase the closed mouth line and replace it with {MOUTH_PROMPTS['round']}."
     )
 

@@ -1588,7 +1588,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         const srcKey = cut.source_key || "";
         const cutFocusId = cut.texture;
         const canRegen = Boolean(hasSrc && srcKey);
-        const imgUrl = layerImgUrl(cut.image_url, cut.rev, true);
+        const useSmallCut = Number(cut.w || 0) > 512 || Number(cut.h || 0) > 512;
+        const imgUrl = layerImgUrl(cut.image_url, cut.rev, useSmallCut);
         let entry = layerCardNodes.get(nodeKey);
         if (!entry) {
           const titleEl = h("span");

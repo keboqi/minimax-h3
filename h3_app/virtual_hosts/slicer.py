@@ -161,11 +161,11 @@ def _chroma_key_rgba(rgb: np.ndarray, *, mode: str = "balanced") -> tuple[np.nda
         cand = cand | ((green_dom > gdom_lim) & (g > g_floor) & (dist < dist_dom_lim))
     border_seed = cand & (dist < seed_lim) if bg_is_green else cand
 
-    # Flood-fill connected background starting from border seed pixels (C-fast via scipy if available).
+    # Flood-fill connected background starting from border seed pixels (OpenCV SIMD fast path + SciPy fallback).
     try:
-        from scipy import ndimage
+        import cv2
 
-        labeled, _ = ndimage.label(cand)
+        _cnt, labeled = cv2.connectedComponents(cand.astype(np.uint8), connectivity=4)
         b_top = labeled[0, :][border_seed[0, :]]
         b_bot = labeled[h - 1, :][border_seed[h - 1, :]]
         b_left = labeled[:, 0][border_seed[:, 0]]
@@ -177,38 +177,60 @@ def _chroma_key_rgba(rgb: np.ndarray, *, mode: str = "balanced") -> tuple[np.nda
                 np.concatenate([labeled[0, :], labeled[h - 1, :], labeled[:, 0], labeled[:, w - 1]])
             )
             border_labels = border_labels[border_labels > 0]
-        bg_mask = np.isin(labeled, border_labels) if len(border_labels) else np.zeros((h, w), dtype=bool)
+        if len(border_labels):
+            lut = np.zeros(_cnt, dtype=bool)
+            lut[border_labels] = True
+            bg_mask = lut[labeled]
+        else:
+            bg_mask = np.zeros((h, w), dtype=bool)
     except Exception:
-        bg_mask = np.zeros((h, w), dtype=bool)
-        q: deque[tuple[int, int]] = deque()
-        for x in range(w):
-            if border_seed[0, x] and not bg_mask[0, x]:
-                bg_mask[0, x] = True
-                q.append((0, x))
-            if border_seed[h - 1, x] and not bg_mask[h - 1, x]:
-                bg_mask[h - 1, x] = True
-                q.append((h - 1, x))
-        for y in range(1, h - 1):
-            if border_seed[y, 0] and not bg_mask[y, 0]:
-                bg_mask[y, 0] = True
-                q.append((y, 0))
-            if border_seed[y, w - 1] and not bg_mask[y, w - 1]:
-                bg_mask[y, w - 1] = True
-                q.append((y, w - 1))
-        while q:
-            cy, cx = q.popleft()
-            if cy > 0 and cand[cy - 1, cx] and not bg_mask[cy - 1, cx]:
-                bg_mask[cy - 1, cx] = True
-                q.append((cy - 1, cx))
-            if cy + 1 < h and cand[cy + 1, cx] and not bg_mask[cy + 1, cx]:
-                bg_mask[cy + 1, cx] = True
-                q.append((cy + 1, cx))
-            if cx > 0 and cand[cy, cx - 1] and not bg_mask[cy, cx - 1]:
-                bg_mask[cy, cx - 1] = True
-                q.append((cy, cx - 1))
-            if cx + 1 < w and cand[cy, cx + 1] and not bg_mask[cy, cx + 1]:
-                bg_mask[cy, cx + 1] = True
-                q.append((cy, cx + 1))
+        try:
+            from scipy import ndimage
+
+            labeled, _ = ndimage.label(cand)
+            b_top = labeled[0, :][border_seed[0, :]]
+            b_bot = labeled[h - 1, :][border_seed[h - 1, :]]
+            b_left = labeled[:, 0][border_seed[:, 0]]
+            b_right = labeled[:, w - 1][border_seed[:, w - 1]]
+            border_labels = np.unique(np.concatenate([b_top, b_bot, b_left, b_right]))
+            border_labels = border_labels[border_labels > 0]
+            if not len(border_labels):
+                border_labels = np.unique(
+                    np.concatenate([labeled[0, :], labeled[h - 1, :], labeled[:, 0], labeled[:, w - 1]])
+                )
+                border_labels = border_labels[border_labels > 0]
+            bg_mask = np.isin(labeled, border_labels) if len(border_labels) else np.zeros((h, w), dtype=bool)
+        except Exception:
+            bg_mask = np.zeros((h, w), dtype=bool)
+            q: deque[tuple[int, int]] = deque()
+            for x in range(w):
+                if border_seed[0, x] and not bg_mask[0, x]:
+                    bg_mask[0, x] = True
+                    q.append((0, x))
+                if border_seed[h - 1, x] and not bg_mask[h - 1, x]:
+                    bg_mask[h - 1, x] = True
+                    q.append((h - 1, x))
+            for y in range(1, h - 1):
+                if border_seed[y, 0] and not bg_mask[y, 0]:
+                    bg_mask[y, 0] = True
+                    q.append((y, 0))
+                if border_seed[y, w - 1] and not bg_mask[y, w - 1]:
+                    bg_mask[y, w - 1] = True
+                    q.append((y, w - 1))
+            while q:
+                cy, cx = q.popleft()
+                if cy > 0 and cand[cy - 1, cx] and not bg_mask[cy - 1, cx]:
+                    bg_mask[cy - 1, cx] = True
+                    q.append((cy - 1, cx))
+                if cy + 1 < h and cand[cy + 1, cx] and not bg_mask[cy + 1, cx]:
+                    bg_mask[cy + 1, cx] = True
+                    q.append((cy + 1, cx))
+                if cx > 0 and cand[cy, cx - 1] and not bg_mask[cy, cx - 1]:
+                    bg_mask[cy, cx - 1] = True
+                    q.append((cy, cx - 1))
+                if cx + 1 < w and cand[cy, cx + 1] and not bg_mask[cy, cx + 1]:
+                    bg_mask[cy, cx + 1] = True
+                    q.append((cy, cx + 1))
 
     # Also key enclosed chroma-key green pockets trapped between hair locks, ears, jawline, and shoulders.
     # Match any `cand` component that contains at least one strong chroma-green core pixel so shaded green
@@ -514,13 +536,20 @@ def _crop_rgba_png(
 
 
 def _feather_mask(mask_bool: np.ndarray, radius: int = 2) -> np.ndarray:
-    """Soften binary mask edges slightly using Pillow box blur."""
+    """Soften binary mask edges using OpenCV SIMD GaussianBlur (with Pillow fallback)."""
     if radius <= 0:
-        return (mask_bool.astype(np.uint8) * 255)
-    from PIL import ImageFilter
+        return mask_bool.astype(np.uint8) * 255
+    mask_u8 = mask_bool.astype(np.uint8) * 255
+    try:
+        import cv2
 
-    im = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
-    return np.asarray(im.filter(ImageFilter.GaussianBlur(radius=radius)), dtype=np.uint8)
+        return cv2.GaussianBlur(
+            mask_u8, (0, 0), sigmaX=float(radius), sigmaY=float(radius), borderType=cv2.BORDER_REPLICATE
+        )
+    except Exception:
+        from PIL import ImageFilter
+
+        return np.asarray(Image.fromarray(mask_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=radius)), dtype=np.uint8)
 
 
 def _dilate_mask(mask_bool: np.ndarray, size: int = 5) -> np.ndarray:
@@ -548,9 +577,19 @@ def _dilate_mask(mask_bool: np.ndarray, size: int = 5) -> np.ndarray:
 
 
 def _largest_component(mask_bool: np.ndarray) -> np.ndarray:
-    """Keep only the largest connected component of a binary mask (filters stray partmap noise)."""
+    """Keep only the largest connected component of a binary mask (OpenCV fast path + SciPy fallback)."""
     if not np.any(mask_bool):
         return mask_bool
+    try:
+        import cv2
+
+        count, labeled, stats, _ = cv2.connectedComponentsWithStats(mask_bool.astype(np.uint8), connectivity=4)
+        if count <= 2:
+            return mask_bool
+        best = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+        return labeled == best
+    except Exception:
+        pass
     try:
         from scipy import ndimage
 
@@ -569,6 +608,17 @@ def _filter_small_components(mask_bool: np.ndarray, min_area: int) -> np.ndarray
     """Drop isolated components smaller than `min_area`, falling back if all would be dropped."""
     if min_area <= 1 or not np.any(mask_bool):
         return mask_bool
+    try:
+        import cv2
+
+        count, labeled, stats, _ = cv2.connectedComponentsWithStats(mask_bool.astype(np.uint8), connectivity=4)
+        if count <= 2:
+            return mask_bool
+        keep = np.zeros(count, dtype=bool)
+        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
+        return keep[labeled] if np.any(keep) else mask_bool
+    except Exception:
+        pass
     try:
         from scipy import ndimage
 
@@ -815,61 +865,76 @@ def _clean_outside_mouth_wings(
     mode: str = "standard",
 ) -> np.ndarray:
     """Erase untouched or faintly smudged closed-mouth wings sticking horizontally outside a narrower speaking mouth."""
-    if mode == "off" or not (np.any(base_mouth_stroke) and np.any(changed_mouth)):
+    if mode == "off" or not (np.any(base_mouth_stroke) and np.any(changed_mouth)) or not np.any(mouth_gate):
         return m_rgb
 
-    # Estimate clean cheek skin color around the mouth on m_rgb so we can separate the actual drawn
-    # speaking mouth from erased/smudged horizontal closed-mouth wings.
-    stroke_band = _dilate_mask(base_mouth_stroke, size=5)
-    skin_ref = skin_mask & mouth_gate & (~_dilate_mask(base_mouth_stroke, size=7)) & (~changed_mouth)
+    # Crop all morphology and float32 color math to the padded mouth_gate ROI (50x faster on 2K+ canvases).
+    h, w = mouth_gate.shape
+    g_box = _bbox_of(mouth_gate | base_mouth_stroke, pad=20)
+    if not g_box:
+        return m_rgb
+    gx, gy, gw, gh = g_box
+    ys, xs = slice(gy, min(h, gy + gh)), slice(gx, min(w, gx + gw))
+    sub_rgb = m_rgb[ys, xs]
+    sub_diff = diff_base[ys, xs]
+    sub_changed = changed_mouth[ys, xs]
+    sub_stroke = base_mouth_stroke[ys, xs]
+    sub_gate = mouth_gate[ys, xs]
+    sub_skin = skin_mask[ys, xs]
+    sub_xx = xx[:, xs]
+
+    stroke_band = _dilate_mask(sub_stroke, size=5)
+    skin_ref = sub_skin & sub_gate & (~_dilate_mask(sub_stroke, size=7)) & (~sub_changed)
     if int(np.count_nonzero(skin_ref)) < 24:
-        skin_ref = skin_mask & (~stroke_band)
+        skin_ref = sub_skin & (~stroke_band)
     if not np.any(skin_ref):
         return m_rgb
 
-    skin_col = np.median(m_rgb[skin_ref], axis=0).astype(np.float32)
+    skin_col = np.median(sub_rgb[skin_ref], axis=0).astype(np.float32)
     skin_luma = float(0.299 * skin_col[0] + 0.587 * skin_col[1] + 0.114 * skin_col[2])
-    m_f = m_rgb.astype(np.float32)
+    m_f = sub_rgb.astype(np.float32)
     dist_skin = np.abs(m_f - skin_col[None, None, :]).mean(axis=2)
     luma_drop = skin_luma - (0.299 * m_f[..., 0] + 0.587 * m_f[..., 1] + 0.114 * m_f[..., 2])
-    drawn = mouth_gate & ((dist_skin > 18.0) | (luma_drop > 14.0))
+    drawn = sub_gate & ((dist_skin > 18.0) | (luma_drop > 14.0))
 
-    # The speaking mouth body extends above/below the thin closed-mouth line, whereas leftover
-    # closed-mouth wings ('-o-') sit strictly on stroke_band.
     vert_body = _components_touching_seed(
         drawn & (~stroke_band),
-        _dilate_mask(base_mouth_stroke, size=15),
+        _dilate_mask(sub_stroke, size=15),
         bridge_size=7,
     )
     vbox = _bbox_of(vert_body, pad=0)
     if vbox:
         vx0, _vy0, vw, _vh = vbox
         lip_pad = max(2, min(5, int(round(vw * 0.08))))
-        outside_x = (xx < vx0 - lip_pad) | (xx >= vx0 + vw + lip_pad)
+        abs_vx0 = gx + vx0
+        outside_x = (sub_xx < abs_vx0 - lip_pad) | (sub_xx >= abs_vx0 + vw + lip_pad)
         lip_guard = _fill_holes(_dilate_mask(vert_body, size=1 if mode == "aggressive" else 3)) & (~outside_x)
-        wing_band = _dilate_mask(base_mouth_stroke, size=7 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & mouth_gate
+        wing_band = _dilate_mask(sub_stroke, size=7 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & sub_gate
         diff_lim = max(42.0, noise + 30.0) if mode == "aggressive" else max(22.0, noise + 14.0)
-        # Catch both untouched dark wings (low diff_base) and partially faded grey smudges (dist_skin/luma_drop > skin).
         wing_smudge = (dist_skin > (5.0 if mode == "aggressive" else 7.0)) | (luma_drop > (4.0 if mode == "aggressive" else 5.5))
-        leftover = wing_band & ((diff_base <= diff_lim) | wing_smudge)
-        erase = _dilate_mask(leftover, size=9 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
+        leftover = wing_band & ((sub_diff <= diff_lim) | wing_smudge)
+        erase = _dilate_mask(leftover, size=9 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & sub_gate if np.any(leftover) else np.zeros_like(sub_gate)
     else:
-        nbox = _bbox_of(changed_mouth, pad=0)
+        nbox = _bbox_of(sub_changed, pad=0)
         if not nbox:
             return m_rgb
         nx0, _ny0, nw, _nh = nbox
-        outside_x = (xx < nx0) | (xx >= nx0 + nw)
-        lip_guard = _fill_holes(_dilate_mask(changed_mouth, size=1 if mode == "aggressive" else 3))
+        abs_nx0 = gx + nx0
+        outside_x = (sub_xx < abs_nx0) | (sub_xx >= abs_nx0 + nw)
+        lip_guard = _fill_holes(_dilate_mask(sub_changed, size=1 if mode == "aggressive" else 3))
         diff_lim = max(42.0, noise + 30.0) if mode == "aggressive" else max(20.0, noise + 14.0)
-        leftover = _dilate_mask(base_mouth_stroke, size=5 if mode == "aggressive" else 1) & outside_x & (diff_base <= diff_lim) & (~lip_guard)
-        erase = _dilate_mask(leftover, size=11 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & mouth_gate if np.any(leftover) else np.zeros_like(mouth_gate)
+        leftover = _dilate_mask(sub_stroke, size=5 if mode == "aggressive" else 1) & outside_x & (sub_diff <= diff_lim) & (~lip_guard)
+        erase = _dilate_mask(leftover, size=11 if mode == "aggressive" else 5) & outside_x & (~lip_guard) & sub_gate if np.any(leftover) else np.zeros_like(sub_gate)
 
     if not np.any(erase):
         return m_rgb
-    clean_skin = skin_mask & (~stroke_band) & (~drawn) & (~erase)
+    clean_skin = sub_skin & (~stroke_band) & (~drawn) & (~erase)
     if not np.any(clean_skin):
-        clean_skin = skin_mask & (~base_mouth_stroke) & (~erase)
-    return _inpaint_skin_region(m_rgb, erase, clean_skin)
+        clean_skin = sub_skin & (~sub_stroke) & (~erase)
+    repaired = _inpaint_skin_region(sub_rgb, erase, clean_skin)
+    out = m_rgb.copy()
+    out[ys, xs] = repaired
+    return out
 
 
 def _color_match_mouth_patch(
@@ -907,6 +972,20 @@ def _components_touching_seed(raw_mask: np.ndarray, seed_mask: np.ndarray, *, br
     if not np.any(raw_mask):
         return raw_mask
     bridged = _dilate_mask(raw_mask, size=bridge_size)
+    try:
+        import cv2
+
+        count, labeled = cv2.connectedComponents(bridged.astype(np.uint8), connectivity=4)
+        if count <= 2:
+            return raw_mask
+        touched = np.unique(labeled[seed_mask & (labeled > 0)])
+        if touched.size:
+            lut = np.zeros(count, dtype=bool)
+            lut[touched] = True
+            return raw_mask & lut[labeled]
+        return raw_mask & _largest_component(bridged)
+    except Exception:
+        pass
     try:
         from scipy import ndimage
 
@@ -1122,7 +1201,7 @@ def _edit_aligner(base: np.ndarray, face: np.ndarray, *, use_sift: bool = True):
     reference = gray[y, x]
 
     sift_ref = None
-    sift_max_side = 1024
+    sift_max_side = 1536
     sift_scale = min(1.0, sift_max_side / float(max(height, width)))
     if use_sift:
         try:
@@ -1568,8 +1647,15 @@ def slice_and_pack_bcpuppet(
     face_rgb = base_rgb.copy()
     moving_brows = np.zeros_like(brows_m)
     moving_brows_cut = np.zeros_like(brows_m)
+    # Default pixel constants are calibrated for <=1024px-wide canvases (544x640, 1024x1536);
+    # only scale them up for 2K+ upscaled hosts (e.g. 2176x2560) so existing <=1K rigs stay untouched.
+    res_scale = max(1.0, cw / 1024.0)
+    def _px(n: int, *, odd: bool = False) -> int:
+        val = max(1, int(round(n * res_scale)))
+        return (val | 1) if odd else val
+
     brow_split = _find_face_midline(sclera_m, iris_m, face_core_m, fallback_x=head_cx, face_w=hw)
-    hair_fringe_sz = 7 if cfg.brow_mode == "tight_hair_guard" else 3
+    hair_fringe_sz = _px(7, odd=True) if cfg.brow_mode == "tight_hair_guard" else _px(3, odd=True)
     hair_fringe_m = _dilate_mask(hair_all_m, size=hair_fringe_sz)
     if cfg.brow_mode != "bake_into_face":
         for half in (xx < brow_split, xx >= brow_split):
@@ -1776,22 +1862,31 @@ def slice_and_pack_bcpuppet(
             depth=0.0,
             extra={"role": f"lid_{side}"},
         )
-        # Open eye sclera + lashes + iris (keep base_rgb exact at neutral gaze; fill catchlights inside iris)
-        scl_opening_bool = _fill_holes((scl_m | ir_m) & (~eye_lashes_pool)) & eye_gate
+        # Open eye sclera + lashes + iris (keep base_rgb exact at neutral gaze; fill catchlights inside iris).
+        # Always preserve ir_m inside scl_opening_bool so dark iris edges never get clipped by lashes.
+        scl_opening_bool = _fill_holes((scl_m & (~eye_lashes_pool)) | ir_m) & eye_gate
         if cfg.eye_mask_pad > 0 and np.any(scl_opening_bool):
-            scl_opening_bool = _dilate_mask(scl_opening_bool, size=(cfg.eye_mask_pad * 2 + 1)) & eye_gate & (~eye_lashes_pool)
+            pad_px = _px(cfg.eye_mask_pad)
+            scl_opening_bool = (
+                (_dilate_mask(scl_opening_bool, size=(pad_px * 2 + 1)) & eye_gate & (~eye_lashes_pool))
+                | ir_m
+            )
+        if res_scale >= 1.6 and np.any(scl_opening_bool):
+            # Smooth 2x/4x nearest-neighbor partmap stair-steps on upscaled hosts.
+            smooth_r = max(1, min(3, int(round(res_scale * 0.75))))
+            scl_opening_bool = (_feather_mask(scl_opening_bool, radius=smooth_r) > 127) | ir_m
         scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
         eye_base_rgb = base_rgb.copy()
         if np.any(ir_m):
-            erase_ir = (
-                (_dilate_mask(ir_m, size=(cfg.iris_erase_dilate * 2 + 1)) & scl_opening_bool)
-                if cfg.iris_erase_dilate > 0
-                else (ir_m & scl_opening_bool)
-            )
+            if cfg.iris_erase_dilate > 0:
+                erase_px = _px(cfg.iris_erase_dilate)
+                erase_ir = _dilate_mask(ir_m, size=(erase_px * 2 + 1)) & scl_opening_bool
+            else:
+                erase_ir = ir_m & scl_opening_bool
             eye_base_rgb[erase_ir] = scl_color
-        eye_a = np.minimum(_feather_mask(_dilate_mask(pm_eye_m, 5), 2), fg_alpha)
+        eye_a = np.minimum(_feather_mask(_dilate_mask(pm_eye_m, _px(5, odd=True)), _px(2)), fg_alpha)
         mask_tex = f"textures/eye_{side}_mask.png"
-        scl_opening = _feather_mask(scl_opening_bool, 1)
+        scl_opening = _feather_mask(scl_opening_bool, max(1, min(2, int(round(res_scale * 0.5)))))
         opening = scl_opening > 127
         eye_areas.append(int(np.count_nonzero(opening)))
         if not np.any(opening & lids_changed_all):
@@ -1808,9 +1903,10 @@ def slice_and_pack_bcpuppet(
             extra={"role": f"eye_{side}", "mask": mask_tex, "pivot": piv},
         )
         # Iris layer
-        ir_box = _bbox_of(ir_m, pad=2)
+        ir_box = _bbox_of(ir_m, pad=_px(2))
         if ir_box:
-            ir_a = _feather_mask(ir_m, 1)
+            ir_smooth = (_feather_mask(ir_m, radius=max(1, min(2, int(round(res_scale * 0.5))))) > 127) if res_scale >= 1.6 else ir_m
+            ir_a = _feather_mask(ir_smooth, max(1, min(2, int(round(res_scale * 0.5)))))
             # Measure the opening, excluding texture padding and blink-edit spill.
             aperture = _bbox_of(opening & eye_gate, pad=0) or ir_box
             iris_bounds = _bbox_of(ir_m, pad=0) or ir_box
@@ -1981,7 +2077,7 @@ def slice_and_pack_bcpuppet(
     if drifting:
         warnings.append(f"Mouth edits also changed much of the face ({', '.join(drifting)}). Check for visible seams.")
 
-    m_box_base = _bbox_of(m_union_m, pad=cfg.mouth_box_pad)
+    m_box_base = _bbox_of(m_union_m, pad=_px(cfg.mouth_box_pad))
     if m_box_base:
         mx, my, mw, mh = m_box_base
         m_alpha_full = _ellipse_alpha_mask((ch, cw), m_box_base, feather=0.30)
@@ -2038,7 +2134,10 @@ def slice_and_pack_bcpuppet(
     main_expr_face = _largest_component(expression_face)
     if np.any(main_expr_face):
         expression_face = main_expr_face | (moving_brows & _dilate_mask(main_expr_face, size=max(11, (cw // 48) | 1)))
-    eroded_face = _erode_mask(expression_face | (front_hair_m & (yy < int(head_cy))), iterations=cfg.expr_erode_iters)
+    eroded_face = _erode_mask(
+        expression_face | (front_hair_m & (yy < int(head_cy))),
+        iterations=_px(cfg.expr_erode_iters),
+    )
     expr_face_gate = ((eroded_face | brow_cut_mask) if int(eroded_face.sum()) >= 200 else expression_face) & (~hair_all_m) & (~ears_guard)
     expr_face_gate = expr_face_gate & (expression_face | brow_cut_mask)
 
@@ -2088,7 +2187,7 @@ def slice_and_pack_bcpuppet(
             blank_mask = np.zeros((ch, cw), dtype=bool)
             blank_mask[my : my + mh, mx : mx + mw] = True
             blank_mask = blank_mask | (changed & expr_mouth_zone)
-            blank_a = _feather_mask(_dilate_mask(blank_mask, size=cfg.expr_mouth_blank_dilate), radius=3)
+            blank_a = _feather_mask(_dilate_mask(blank_mask, size=_px(cfg.expr_mouth_blank_dilate, odd=True)), radius=_px(3))
             talk_a = np.round(talk_a.astype(np.float32) * (1.0 - blank_a.astype(np.float32) / 255.0)).astype(np.uint8)
         tex_talk = f"textures/expr_{eid}_talk.png"
         _queue_texture(tex_talk, er_rgb, talk_a, ebox)
