@@ -2030,11 +2030,17 @@ def slice_and_pack_bcpuppet(
         brow_a = np.where(moving_brows, fg_alpha, np.minimum(_feather_mask(_dilate_mask(brow_cut_mask, 3), radius=1), fg_alpha))
         _add_layer("brows", "textures/brows.png", base_rgb, brow_a,
                    br_box, group="head", extra={"split_x": brow_split})
-    # Exclude ears from expression patches and preserve upper-forehead/brow pixels meeting bangs.
+    # Exclude ears from expression patches, preserve upper-forehead/brow pixels meeting bangs, and
+    # keep only the main connected face component so disconnected hairpins/ornaments painted yellow
+    # in the partmap can never leak into expression overlays.
     ears_guard = _dilate_mask(parts["ears"], size=5)
-    expression_face = (face_core_m & (~parts["ears"])) | moving_brows
+    expression_face = (face_core_m & (~parts["ears"]) & (~hair_all_m)) | moving_brows
+    main_expr_face = _largest_component(expression_face)
+    if np.any(main_expr_face):
+        expression_face = main_expr_face | (moving_brows & _dilate_mask(main_expr_face, size=max(11, (cw // 48) | 1)))
     eroded_face = _erode_mask(expression_face | (front_hair_m & (yy < int(head_cy))), iterations=cfg.expr_erode_iters)
     expr_face_gate = ((eroded_face | brow_cut_mask) if int(eroded_face.sum()) >= 200 else expression_face) & (~hair_all_m) & (~ears_guard)
+    expr_face_gate = expr_face_gate & (expression_face | brow_cut_mask)
 
     expressions_meta: list[dict[str, Any]] = []
     mux_expr_set = set(mux_expressions or ())
