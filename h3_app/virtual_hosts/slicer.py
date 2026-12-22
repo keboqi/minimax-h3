@@ -1847,15 +1847,26 @@ def slice_and_pack_bcpuppet(
         if vname in mouth_paths and Path(mouth_paths[vname]).is_file():
             loaded_mouths[vname] = _get_aligned_edit(Path(mouth_paths[vname]))
 
-    # Locate the mouth strictly inside the lower-center face (excluding ears, eyes, and red-hair
-    # anti-aliasing along the temple/ear boundary which can otherwise classify as dark-red `mouth`).
+    # Locate the mouth strictly inside the lower-center face (excluding ears, eyes + eyelid blink
+    # margins, and red-hair anti-aliasing along the temple/ear boundary which can otherwise classify
+    # as dark-red `mouth`). On chibi proportions, big eyes sit below `hy + hh * 0.45`, so also clamp
+    # below the detected iris/sclera bottom so eyelid changes can never hijack the mouth seed.
+    eye_bottom_floor = int(hy + hh * 0.45)
+    eye_core = (sclera_m | iris_m) & face_core_m
+    if np.any(eye_core):
+        eye_ys = np.nonzero(eye_core)[0]
+        # 95th percentile ignores stray single-pixel sclera specks on the chin.
+        iris_floor = int(np.percentile(eye_ys, 95))
+        if iris_floor < int(hy + hh * 0.85):
+            eye_bottom_floor = max(eye_bottom_floor, iris_floor)
+    eye_excl = _dilate_mask(eyes_all_m, size=max(11, (cw // 48) | 1))
     lower_center_face = (
         face_core_m
         & (~parts["ears"])
-        & (~eyes_all_m)
+        & (~eye_excl)
         & (~_dilate_mask(hair_all_m, size=5))
         & (np.abs(xx - head_cx) <= hw * 0.28)
-        & (yy > int(hy + hh * 0.45))
+        & (yy > eye_bottom_floor)
         & (yy < int(hy + hh * 0.97))
     )
     m_seed_m = _largest_component(mouth_m & lower_center_face)
