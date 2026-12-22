@@ -231,15 +231,18 @@ button.step:hover { background: var(--surface); }
 .stage-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px 10px; padding: 8px 10px; border-radius: 10px; background: var(--raised); border: 1px solid var(--line); font-size: 12px; }
 .stage-more-menu .menu-items, .shot-batch-menu .menu-items { right: 0; left: auto; min-width: 196px; }
 .subtitle-translate-menu .menu-items {
-  left: 0;
-  right: auto;
-  width: min(330px, calc(100vw - 32px));
+  left: auto;
+  right: 0;
+  top: auto;
+  bottom: calc(100% + 8px);
+  width: min(340px, calc(100vw - 32px));
   min-width: 0;
-  max-height: min(74vh, 520px);
+  max-height: min(72vh, 520px);
   overflow-y: auto;
-  z-index: 40;
+  z-index: 60;
   padding: 12px;
   gap: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
 }
 .subtitle-translate-menu .menu-items .h3-sub-tabs,
 .gen-subtitle-panel .h3-refiner-target,

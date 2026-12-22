@@ -110,7 +110,7 @@
         speakerColor: "#fde68a",
         narratorColor: "#f1f5f9",
         textColor: "#ffffff",
-        secondaryColor: "#d7e3de",
+        secondaryColor: "#e8f2ee",
       }),
       vn: Object.freeze({
         leftFrac: 0.04,
@@ -219,7 +219,7 @@
         activeBg: "rgba(251, 191, 36, 0.22)",
         unspoken: "#f5ebd8",
         narrator: "#e7d7bf",
-        secondary: "#d9ccb4",
+        secondary: "#ede2cc",
       };
     }
     if (norm === "cinema" || norm === "lower_third") {
@@ -229,7 +229,7 @@
         unspoken: "rgba(241, 245, 249, 0.72)",
         unspokenUntimed: "#f8fafc",
         narrator: "rgba(241, 245, 249, 0.90)",
-        secondary: "#d7e3de",
+        secondary: "#e8f2ee",
       };
     }
     if (norm === "bubble") {
@@ -238,7 +238,7 @@
         activeBg: "rgba(250, 204, 21, 0.24)",
         unspoken: "#f8fafc",
         narrator: "#e2e8f0",
-        secondary: "#cbd5e1",
+        secondary: "#e6eef5",
       };
     }
     if (norm === "kinetic") {
@@ -247,7 +247,7 @@
         activeBg: "rgba(250, 204, 21, 0.28)",
         unspoken: "#ffffff",
         narrator: "#e2e8f0",
-        secondary: "#e2e8f0",
+        secondary: "#edf2f7",
       };
     }
     if (norm === "caption") {
@@ -256,7 +256,7 @@
         activeBg: "rgba(253, 224, 71, 0.2)",
         unspoken: "#ffffff",
         narrator: "#cbd5e1",
-        secondary: "#cbd5e1",
+        secondary: "#e6eef5",
       };
     }
     return {
@@ -1047,7 +1047,7 @@
       for (const piece of pieces) {
         if (rows.length >= maxRows) break;
         if (!cur.length && piece.isSpace) continue;
-        const pw = ctx.measureText(piece.text).width;
+        const pw = piece.width ?? ctx.measureText(piece.text).width;
         if (cur.length && curW + pw > maxW) {
           pushRow();
           if (rows.length >= maxRows) break;
@@ -1083,6 +1083,23 @@
       return rows;
     }
 
+    function wrapPiecesBalanced(ctx, pieces, maxW, maxRows = 6) {
+      const rows = wrapPieces(ctx, pieces, maxW, maxRows);
+      if (rows.length === 2 && maxRows >= 2) {
+        const w0 = rows[0].reduce((s, p) => s + (p.width ?? ctx.measureText(p.text).width), 0);
+        const w1 = rows[1].reduce((s, p) => s + (p.width ?? ctx.measureText(p.text).width), 0);
+        const nonSpace0 = rows[0].filter((p) => !p.isSpace).length;
+        const nonSpace1 = rows[1].filter((p) => !p.isSpace).length;
+        // Re-balance when row 2 is a short orphan (1-2 tiny tokens / < 26% of row 1 width).
+        if (nonSpace0 >= 4 && (nonSpace1 <= 2 || w1 < w0 * 0.26)) {
+          const targetW = Math.min(maxW, Math.max(w0 * 0.54, (w0 + w1) * 0.56));
+          const balanced = wrapPieces(ctx, pieces, targetW, maxRows);
+          if (balanced.length === 2) return balanced;
+        }
+      }
+      return rows;
+    }
+
     function wrapTimedLines(ctx, line, maxW, fontKey, maxRows = 6, prefixPieces = null) {
       const prefixKey = prefixPieces ? prefixPieces.map((p) => p.text).join("") : "";
       const cacheKey = `${maxW}|${fontKey}|${maxRows}|${prefixKey}|${line?.text || ""}`;
@@ -1090,7 +1107,7 @@
       if (cached && cached.cacheKey === cacheKey) return cached.rows;
       const bodyPieces = lineWordTokens(line).flatMap(splitWrappablePieces);
       const pieces = prefixPieces ? [...prefixPieces, ...bodyPieces] : bodyPieces;
-      const rows = wrapPieces(ctx, pieces, maxW, maxRows);
+      const rows = wrapPiecesBalanced(ctx, pieces, maxW, maxRows);
       if (line && typeof line === "object") wrappedCache.set(line, { cacheKey, rows });
       return rows;
     }
@@ -1098,19 +1115,19 @@
     function wrapSecondaryRows(ctx, line, maxW, primaryFontPx, maxRows = 2) {
       const sec = line?.secondary;
       if (!sec || !String(sec.text || "").trim()) return null;
-      const secFontPx = Math.max(11, Math.round(primaryFontPx * secondaryScale));
-      const secFont = `400 ${secFontPx}px ${fontFamily}`;
+      const secFontPx = Math.max(12, Math.round(primaryFontPx * secondaryScale));
+      const secFont = `500 ${secFontPx}px ${fontFamily}`;
       ctx.font = secFont;
       const rows = wrapTimedLines(ctx, sec, maxW, secFont, maxRows);
       if (!rows.length) return null;
-      return { fontPx: secFontPx, font: secFont, rowH: secFontPx * 1.32, rows };
+      return { fontPx: secFontPx, font: secFont, rowH: secFontPx * 1.36, rows };
     }
 
     function applyTextShadow(ctx, fontPx, strong = false) {
-      ctx.shadowColor = strong || boxAlpha < 0.25 ? "rgba(0, 0, 0, 0.96)" : "rgba(0, 0, 0, 0.88)";
-      ctx.shadowBlur = Math.max(3, Math.round(fontPx * (strong || boxAlpha < 0.25 ? 0.24 : 0.16)));
+      ctx.shadowColor = strong || boxAlpha < 0.45 ? "rgba(0, 0, 0, 0.96)" : "rgba(0, 0, 0, 0.90)";
+      ctx.shadowBlur = Math.max(4, Math.round(fontPx * (strong || boxAlpha < 0.45 ? 0.26 : 0.18)));
       ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = Math.max(1, Math.round(fontPx * 0.05));
+      ctx.shadowOffsetY = Math.max(1, Math.round(fontPx * 0.06));
     }
 
     function clearTextShadow(ctx) {
@@ -1374,9 +1391,11 @@
           fontPx = Math.max(12, Math.round(baseFontPx * factor));
           bodyFont = `${fontStylePrefix}500 ${fontPx}px ${fontFamily}`;
           speakerFont = `700 ${fontPx}px ${fontFamily}`;
+          ctx.font = speakerFont;
+          const spkW = speakerLabel ? ctx.measureText(`${speakerLabel}: `).width + Math.round(fontPx * 0.22) : 0;
           ctx.font = bodyFont;
           const prefixPieces = speakerLabel
-            ? [{ text: `${speakerLabel}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: spec.speakerColor }]
+            ? [{ text: `${speakerLabel}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: spec.speakerColor, width: spkW }]
             : null;
           rows = wrapTimedLines(ctx, primary, innerMaxW, bodyFont, 6, prefixPieces);
           if (rows.length <= 3) break;
@@ -1391,9 +1410,11 @@
           const narrator = lineIsNarratorStyle(line);
           const speakerLabel = resolveDisplaySpeaker(line);
           const bodyFont = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
+          ctx.font = speakerFont;
+          const spkW = speakerLabel ? ctx.measureText(`${speakerLabel}: `).width + Math.round(fontPx * 0.22) : 0;
           ctx.font = bodyFont;
           const prefixPieces = speakerLabel
-            ? [{ text: `${speakerLabel}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: speakerAccentColor(speakerLabel) }]
+            ? [{ text: `${speakerLabel}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: speakerAccentColor(speakerLabel), width: spkW }]
             : null;
           const rows = wrapTimedLines(ctx, line, innerMaxW, bodyFont, 4, prefixPieces);
           const secondary = wrapSecondaryRows(ctx, line, innerMaxW, fontPx, 2);
@@ -1844,11 +1865,10 @@
           const sbh = secondary.rows.length * secondary.rowH + sPadY * 2 - (secondary.rowH - secondary.fontPx) * 0.3;
           const sbx = (width - sbw) * 0.5;
           const sby = bottomAnchor - sbh;
-          if (boxAlpha > 0.001) {
-            ctx.fillStyle = `rgba(6, 10, 18, ${Math.max(0.45, boxAlpha * 0.85).toFixed(3)})`;
-            drawRoundedRect(ctx, sbx, sby, sbw, sbh, 8);
-            ctx.fill();
-          }
+          const secBgAlpha = Math.max(0.56, Math.min(0.88, boxAlpha + 0.28));
+          ctx.fillStyle = `rgba(6, 10, 18, ${secBgAlpha.toFixed(3)})`;
+          drawRoundedRect(ctx, sbx, sby, sbw, sbh, 8);
+          ctx.fill();
           ctx.textAlign = "left";
           ctx.textBaseline = "top";
           ctx.font = secondary.font;
@@ -1857,12 +1877,12 @@
             drawWordRow(ctx, row, sbx + sPadX, sy, secondary.fontPx, palette.secondary, time, {
               alignCenter: true,
               boxWidth: sbw - sPadX * 2,
-              outlineText: boxAlpha <= 0.35,
+              outlineText: boxAlpha <= 0.48,
               allowKaraoke: secondaryKaraoke,
             });
             sy += secondary.rowH;
           }
-          bottomAnchor = sby - 6;
+          bottomAnchor = sby - 10;
         }
 
         const tokens = lineWordTokens(line).flatMap(splitWrappablePieces).filter((p) => !p.isSpace);
@@ -1968,9 +1988,9 @@
           ctx.textAlign = "left";
           ctx.textBaseline = "middle";
           ctx.fillText(label, pX + pillPx * 1.25, pY + pH * 0.52);
-          bottomAnchor = pY - 10;
+          bottomAnchor = pY - 14;
         } else {
-          bottomAnchor = rowY - 12;
+          bottomAnchor = rowY - 14;
         }
       }
       // The final word and name-pill positions determine the room above the text.
@@ -1996,7 +2016,7 @@
       const marginX = width * spec.marginXFrac;
       const bottomY = height * (1 - spec.bottomMarginFrac);
       const radius = Math.max(6, Math.round(width * 0.0075));
-      const outlineText = boxAlpha <= 0.35;
+      const outlineText = boxAlpha <= 0.48;
       const multi = visibleLines.length > 1;
       const fontPx = Math.max(12, Math.round(baseFontPx * (multi ? 0.88 : 1)));
       const rowH = fontPx * 1.36;
@@ -2007,6 +2027,7 @@
       const slotWidth = multi && !portrait ? (available - width * 0.025) / 2 : width * (portrait ? 0.88 : 0.68);
       const drawn = new Set();
       const cards = [];
+      const usedSides = new Set();
 
       ctx.save();
       ctx.textAlign = "left";
@@ -2016,7 +2037,14 @@
         const narrator = lineIsNarratorStyle(line);
         const speakerLabel = resolveDisplaySpeaker(line);
         const castEntry = castEntryForLine(cast, line);
-        const side = castEntry?.slot || (idx === 1 ? "right" : "left");
+        let side = castEntry?.slot || (idx === 1 ? "right" : "left");
+        if (multi && !portrait) {
+          if (side === "center") side = usedSides.has("left") ? "right" : "left";
+          if (usedSides.has(side) && usedSides.size < 2) {
+            side = side === "right" ? "left" : "right";
+          }
+        }
+        usedSides.add(side);
         const badge = castEntry && !drawn.has(castEntry.key);
         const reserve = badge ? medallion + fontPx * 0.65 : 0;
         const cardMaxW = slotWidth - reserve;
@@ -2384,8 +2412,8 @@
           bh = height * Math.max(rpgSpec.heightMinFrac, Math.min(rpgSpec.heightMaxFrac, baseFrac));
           maxBh = height * rpgSpec.heightMaxFrac;
           bottomMargin = height * rpgSpec.bottomMarginFrac;
-          padL = leftInset ? leftInset + width * 0.03 - bx : baseFontPx * 1.35;
-          padR = rightInset ? rightInset + width * 0.03 - bx : baseFontPx * 1.35;
+          padL = leftInset ? leftInset + width * 0.045 - bx : baseFontPx * 1.35;
+          padR = rightInset ? rightInset + width * 0.045 - bx : baseFontPx * 1.35;
         } else {
           bx = 0;
           bw = width;
@@ -2393,8 +2421,8 @@
           bh = height * Math.max(cinemaSpec.heightMinFrac, Math.min(cinemaSpec.heightMaxFrac, baseFrac));
           maxBh = height * cinemaSpec.heightMaxFrac;
           bottomMargin = 0;
-          padL = leftInset ? leftInset + width * 0.03 - bx : width * (noChars ? 0.08 : 0.04);
-          padR = rightInset ? rightInset + width * 0.03 - bx : width * (noChars ? 0.08 : 0.04);
+          padL = leftInset ? leftInset + width * 0.045 - bx : width * (noChars ? 0.08 : 0.045);
+          padR = rightInset ? rightInset + width * 0.045 - bx : width * (noChars ? 0.08 : 0.045);
         }
 
         const textX = bx + padL;
@@ -2402,7 +2430,7 @@
         const cinemaCentered = style === "cinema" && noChars && single;
         const cinemaRight = style === "cinema" && single && primarySlot === "right";
         const innerPadY = baseFontPx * (style === "cinema" ? 0.48 : style === "vn" ? 0.58 : 0.66);
-        const outlineText = boxAlpha <= 0.35;
+        const outlineText = boxAlpha <= 0.48;
 
         let singleLayout = null;
         let multiLayout = null;
@@ -2442,36 +2470,32 @@
           singleLayout = { showInsideHeader, bodyDefaultColor, fontStylePrefix, fontPx, rows, secondary, headerH, rowH };
         } else {
           const multiCount = linesToShow.length;
-          const multiFontPx = Math.max(12, Math.round(baseFontPx * (multiCount > 2 ? 0.78 : 0.90)));
-          const rowH = multiFontPx * (multiCount > 2 ? 1.28 : 1.36);
-          const topPad = innerPadY * (multiCount > 2 ? 0.55 : 0.72);
-          const bottomPad = innerPadY * 0.48;
+          const multiFontPx = Math.max(12, Math.round(baseFontPx * (multiCount > 2 ? 0.76 : 0.88)));
+          const eyebrowPx = Math.max(10, Math.round(multiFontPx * 0.74));
+          const rowH = multiFontPx * (multiCount > 2 ? 1.26 : 1.34);
+          const topPad = innerPadY * (multiCount > 2 ? 0.48 : 0.64);
+          const bottomPad = innerPadY * 0.44;
+          const blockGap = Math.max(4, Math.round(multiFontPx * 0.28));
           const items = [];
           let totalH = 0;
           for (const { line } of linesToShow) {
             const narrator = lineIsNarratorStyle(line);
             const spkLabel = resolveDisplaySpeaker(line);
             const right = !narrator && castEntryForLine(effectiveCast, line)?.slot === "right";
-            let label = "";
-            let pw = 0;
-            let lineMaxW = textMaxW;
-            if (spkLabel) {
-              label = right ? spkLabel : `${spkLabel}:`;
-              ctx.font = `700 ${multiFontPx}px ${fontFamily}`;
-              pw = Math.min(textMaxW * 0.4, ctx.measureText(label).width) + multiFontPx * 0.48;
-              lineMaxW = Math.max(60, textMaxW - pw);
-            }
+            const label = spkLabel ? String(spkLabel).toUpperCase() : "";
+            const headerH = label ? Math.round(eyebrowPx * 1.26) : 0;
             const fontDecl = `${narrator ? "italic " : ""}500 ${multiFontPx}px ${fontFamily}`;
             ctx.font = fontDecl;
-            const maxRowsPerSpeaker = multiCount > 2 ? 2 : 4;
-            const rows = wrapTimedLines(ctx, line, lineMaxW, fontDecl, maxRowsPerSpeaker);
-            const secondary = wrapSecondaryRows(ctx, line, lineMaxW, multiFontPx, 2);
-            totalH += rows.length * rowH + (secondary ? (2 + secondary.rows.length * secondary.rowH) : 0);
-            items.push({ line, narrator, spkLabel, right, label, pw, lineMaxW, fontDecl, rows, secondary });
+            const maxRowsPerSpeaker = multiCount > 2 ? 2 : 3;
+            const rows = wrapTimedLines(ctx, line, textMaxW, fontDecl, maxRowsPerSpeaker);
+            const secondary = wrapSecondaryRows(ctx, line, textMaxW, multiFontPx, 2);
+            totalH += headerH + rows.length * rowH + (secondary ? (3 + secondary.rows.length * secondary.rowH) : 0) + blockGap;
+            items.push({ line, narrator, spkLabel, right, label, headerH, eyebrowPx, fontDecl, rows, secondary });
           }
+          if (items.length) totalH -= blockGap;
           const neededBh = topPad + bottomPad + totalH;
           if (neededBh > bh) bh = Math.min(maxBh, neededBh);
-          multiLayout = { multiFontPx, rowH, topPad, bottomPad, items };
+          multiLayout = { multiFontPx, rowH, topPad, bottomPad, blockGap, items };
         }
 
         by = height - bh - bottomMargin;
@@ -2659,59 +2683,56 @@
             ctx.fillText("▾", bx + bw - baseFontPx * 0.7, by + bh - baseFontPx * 0.35 + bob);
           }
         } else if (multiLayout) {
-          const { multiFontPx, rowH, topPad, bottomPad, items } = multiLayout;
+          const { multiFontPx, rowH, topPad, bottomPad, blockGap, items } = multiLayout;
           let cursorY = by + topPad;
           const maxBottom = by + bh - bottomPad;
-          for (const item of items) {
+          for (let ii = 0; ii < items.length; ii++) {
+            const item = items[ii];
             if (cursorY + multiFontPx > maxBottom) break;
-            const { line, narrator, spkLabel, right, label, pw, lineMaxW, fontDecl, rows, secondary } = item;
+            const { line, narrator, spkLabel, right, label, headerH, eyebrowPx, fontDecl, rows, secondary } = item;
             if (label) {
-              ctx.font = `700 ${multiFontPx}px ${fontFamily}`;
-              applyTextShadow(ctx, multiFontPx, outlineText);
+              ctx.font = `700 ${eyebrowPx}px ${fontFamily}`;
+              applyTextShadow(ctx, eyebrowPx, outlineText);
               if (outlineText && typeof ctx.strokeText === "function") {
-                ctx.lineWidth = Math.max(1.8, multiFontPx * 0.1);
-                ctx.strokeStyle = "rgba(0, 0, 0, 0.86)";
+                ctx.lineWidth = Math.max(1.6, eyebrowPx * 0.11);
+                ctx.strokeStyle = "rgba(0, 0, 0, 0.88)";
                 ctx.lineJoin = "round";
                 ctx.textAlign = right ? "right" : "left";
-                ctx.strokeText(label, right ? textX + textMaxW : textX, cursorY, textMaxW * 0.4);
+                ctx.strokeText(label, right ? textX + textMaxW : textX, cursorY, textMaxW);
               }
               ctx.fillStyle = speakerAccentColor(spkLabel || line.speaker);
               ctx.textAlign = right ? "right" : "left";
-              ctx.fillText(label, right ? textX + textMaxW : textX, cursorY, textMaxW * 0.4);
+              ctx.fillText(label, right ? textX + textMaxW : textX, cursorY, textMaxW);
               ctx.textAlign = "left";
+              cursorY += headerH;
             }
             ctx.font = fontDecl;
             const color = narrator ? palette.narrator : palette.unspoken;
             for (let r = 0; r < rows.length; r++) {
               if (cursorY + multiFontPx > maxBottom) break;
               const row = rows[r];
-              if (right) {
-                drawWordRow(ctx, row, textX, cursorY, multiFontPx, color, time, {
-                  alignRight: true,
-                  boxWidth: r === 0 ? lineMaxW : textMaxW,
-                  outlineText,
-                });
-              } else {
-                drawWordRow(ctx, row, r === 0 ? textX + pw : textX, cursorY, multiFontPx, color, time, {
-                  outlineText,
-                });
-              }
+              drawWordRow(ctx, row, textX, cursorY, multiFontPx, color, time, {
+                alignRight: right,
+                boxWidth: textMaxW,
+                outlineText,
+              });
               cursorY += rowH;
             }
             if (secondary) {
-              cursorY += 2;
+              cursorY += 3;
               ctx.font = secondary.font;
               for (const row of secondary.rows) {
                 if (cursorY + secondary.fontPx > maxBottom) break;
-                drawWordRow(ctx, row, right ? textX : textX + pw, cursorY, secondary.fontPx, palette.secondary, time, {
+                drawWordRow(ctx, row, textX, cursorY, secondary.fontPx, palette.secondary, time, {
                   alignRight: right,
-                  boxWidth: lineMaxW,
+                  boxWidth: textMaxW,
                   outlineText,
                   allowKaraoke: secondaryKaraoke,
                 });
                 cursorY += secondary.rowH;
               }
             }
+            if (ii < items.length - 1) cursorY += blockGap;
           }
         }
         ctx.restore();

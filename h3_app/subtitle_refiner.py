@@ -107,14 +107,16 @@ def _build_prompt(
 
     if target == "bilingual":
         rules.append(
-            "CRITICAL: Keep every original spoken word in \"text\" strictly VERBATIM (do NOT rephrase, drop, or rewrite spoken words, because they are aligned to the audio)."
+            "CRITICAL: Keep every original spoken word in \"text\" strictly VERBATIM (do NOT rephrase, drop, or rewrite spoken words, because they are aligned to the audio), while removing any stray spaces before punctuation (e.g. 'word ,' -> 'word,')."
         )
-        if preset == "split_long" or "split" in instruction.lower() or True:
-            rules.append(
-                "For long lines (roughly over 75 Latin chars or 32 CJK chars), insert ' || ' at natural sentence/clause boundaries in \"text\" and the exact same number of matching ' || ' splits in \"translation\" (keep short lines unsplit)."
-            )
         rules.append(
-            "Polish \"translation\" so it is natural, concise, and aligned 1:1 with each split of \"text\". "
+            "For long lines (roughly over 75 Latin chars or 32 CJK chars), insert ' || ' at natural sentence or clause boundaries in \"text\" and the EXACT same number of matching ' || ' splits in \"translation\" (keep short lines unsplit)."
+        )
+        rules.append(
+            "STRICT 1:1 CLAUSE ALIGNMENT: Each split part k of \"translation\" MUST translate ONLY split part k of \"text\" — never leak a clause across a ' || ' boundary. Never split mid-phrase (e.g. 'for the || operator') or leave 1-2 word / 1-3 CJK-char orphans."
+        )
+        rules.append(
+            "Polish \"translation\" so it is natural, concise, and preserves technical/product names consistently. "
             "Return a JSON array of objects, each with keys {\"text\": \"...\", \"translation\": \"...\"} "
             "matching the exact input count."
         )
@@ -359,8 +361,46 @@ def project_word_timings(
     return _format_words_like(refined_text, projected, as_dict=is_dict)
 
 
+_STRAY_PUNCT_SPACE_RE = re.compile(r"\s+([,.;:!?])(?=\s|$)")
+_CLAUSE_BREAK_RE = re.compile(r"(?<=[。！？；，.!?;,])\s*")
+
+
+def _clean_punctuation_spaces(text: str) -> str:
+    cleaned = " ".join(str(text or "").split())
+    return _STRAY_PUNCT_SPACE_RE.sub(r"\1", cleaned)
+
+
+def _split_clause_balanced(text: str, page_count: int) -> list[str]:
+    """Split text into `page_count` parts preferring natural sentence/clause punctuation."""
+    cleaned = _clean_punctuation_spaces(text)
+    if page_count <= 1 or not cleaned:
+        return [cleaned] if cleaned else []
+    clauses = [c.strip() for c in _CLAUSE_BREAK_RE.split(cleaned) if c.strip()]
+    if len(clauses) >= page_count:
+        total_len = sum(len(c) for c in clauses)
+        target = total_len / page_count
+        parts: list[str] = []
+        buf: list[str] = []
+        buf_len = 0
+        for idx, clause in enumerate(clauses):
+            remaining_clauses = len(clauses) - idx
+            remaining_slots = page_count - len(parts)
+            if buf and (remaining_clauses == remaining_slots or (buf_len >= target * 0.72 and remaining_slots > 1)):
+                parts.append(" ".join(buf) if any(ord(ch) < 128 for ch in buf[0][:2]) else "".join(buf))
+                buf = [clause]
+                buf_len = len(clause)
+            else:
+                buf.append(clause)
+                buf_len += len(clause)
+        if buf:
+            parts.append(" ".join(buf) if any(ord(ch) < 128 for ch in buf[0][:2]) else "".join(buf))
+        if len(parts) == page_count:
+            return parts
+    return split_text_balanced(cleaned, page_count)
+
+
 def _split_parts(text: str) -> list[str]:
-    parts = [" ".join(part.split()) for part in str(text or "").split("||")]
+    parts = [_clean_punctuation_spaces(part) for part in str(text or "").split("||")]
     return [p for p in parts if p]
 
 
@@ -442,18 +482,18 @@ def refine_subtitles(
             new_text_raw = str(out_val.get("text") if isinstance(out_val, dict) else out_val or orig_text).strip()
             new_trans_raw = orig_trans
 
-        text_parts = _split_parts(new_text_raw) if can_split else [" ".join(new_text_raw.replace("||", " ").split())]
+        text_parts = _split_parts(new_text_raw) if can_split else [_clean_punctuation_spaces(new_text_raw.replace("||", " "))]
         trans_parts = _split_parts(new_trans_raw) if (can_split and new_trans_raw) else (
-            [" ".join(new_trans_raw.replace("||", " ").split())] if new_trans_raw else []
+            [_clean_punctuation_spaces(new_trans_raw.replace("||", " "))] if new_trans_raw else []
         )
 
         page_count = max(len(text_parts), len(trans_parts) if trans_parts else 1) if can_split else 1
         if page_count > 1 and "start" in item and "end" in item and float(item["end"]) > float(item["start"]):
             split_count += 1
             if len(text_parts) < page_count:
-                text_parts = split_text_balanced(" ".join(text_parts), page_count)
+                text_parts = _split_clause_balanced(" ".join(text_parts), page_count)
             if trans_parts and len(trans_parts) < page_count:
-                trans_parts = split_text_balanced(" ".join(trans_parts), page_count)
+                trans_parts = _split_clause_balanced(" ".join(trans_parts), page_count)
             actual = len(text_parts)
             start, end = float(item["start"]), float(item["end"])
             # Seamlessly project acoustic word alignment onto the joined refined text BEFORE slicing across split pages.

@@ -516,6 +516,16 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
                 empty_ref_tr = sum(1 for ln in rlines if not str(ln.get("translation") or "").strip())
                 if empty_ref_tr:
                     warnings.append(f"subtitle_refined_lines ({active_lang}) has {empty_ref_tr} line(s) missing translation.")
+                misaligned = 0
+                for ln in rlines:
+                    en_len = len(str(ln.get("text") or "").strip())
+                    tr_len = len(str(ln.get("translation") or "").strip())
+                    if en_len >= 85 and tr_len > 0 and tr_len <= 10:
+                        misaligned += 1
+                    elif tr_len >= 42 and en_len > 0 and en_len <= 22:
+                        misaligned += 1
+                if misaligned:
+                    warnings.append(f"subtitle_refined_lines ({active_lang}) has {misaligned} likely misaligned EN<->translation split(s).")
 
     return errors, warnings
 
