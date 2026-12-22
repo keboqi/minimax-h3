@@ -494,6 +494,7 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             preset=str(body.get("preset") or "natural"),
             instruction=str(body.get("instruction") or ""),
             target_language=str(player.target_language or ""),
+            allow_split=body.get("allow_split") if "allow_split" in body else None,
         )
         updated_lines = []
         for ref_cue in res.lines:

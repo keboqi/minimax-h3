@@ -847,7 +847,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                     video.subtitle_translation_display = id;
                     refreshVideoFile();
                     saveVideo({video_subtitle_translation_display: id});
-                    renderMix();
+                    renderPlayer();
                     sync();
                   },
                 }, label))),
@@ -934,7 +934,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                 state.subtitleTransStatus = `Translated to ${chosenLang}.`;
                 if (updated) {
                   state.project = updated;
-                  renderMix();
+                  renderPlayer();
                   sync();
                 }
               } catch (err) {
@@ -973,10 +973,13 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
             canRevert: Boolean(transInfo.can_revert),
             busy: Boolean(state.subtitleTransBusy),
             statusText: state.subtitleRefineStatus || "",
-            onRefine: async ({target, preset, instruction}) => {
+            showHeader: false,
+            onRefine: async ({target, preset, instruction, allow_split}) => {
               state.subtitleTransBusy = true;
+              state.subtitlePopoverOpen = true;
+              state.subtitlePopoverTab = "refine";
               state.subtitleRefineStatus = "Refining subtitles with LLM…";
-              renderMix();
+              renderPlayer();
               try {
                 const updated = await api(
                   `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
@@ -987,11 +990,12 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                       target,
                       preset,
                       instruction,
+                      allow_split,
                     }),
                   },
                 );
                 const rr = updated?.refine_result || {};
-                state.subtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed).`;
+                state.subtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed${rr.split_count ? `, ${rr.split_count} split` : ""}).`;
                 if (updated) {
                   state.project = updated;
                   sync();
@@ -1000,12 +1004,14 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                 state.subtitleRefineStatus = err?.message || "Refinement failed.";
               } finally {
                 state.subtitleTransBusy = false;
-                renderMix();
+                renderPlayer();
               }
             },
             onRevert: async () => {
               state.subtitleTransBusy = true;
-              renderMix();
+              state.subtitlePopoverOpen = true;
+              state.subtitlePopoverTab = "refine";
+              renderPlayer();
               try {
                 const updated = await api(
                   `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
@@ -1020,29 +1026,52 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                 state.subtitleRefineStatus = err?.message || "Revert failed.";
               } finally {
                 state.subtitleTransBusy = false;
-                renderMix();
+                renderPlayer();
               }
             },
           });
 
-          const dlBase = `api/subtitles?name=${encodeURIComponent(state.project.name)}&layout=${encodeURIComponent(displayMode)}`;
-          controls.push(
-            h("details", {class: "menu subtitle-translate-menu", id: "subtitle-translate-menu"},
-              h("summary", {class: "btn btn-small", title: "Translate or refine subtitles with LLM"},
-                hasTrans ? `🌐 ${transInfo.active_language}` : "🌐 Translate"),
-              h("div", {class: "menu-items subtitle-translate-popover"},
-                h("label", {class: "stack tight"},
-                  h("span", {class: "small muted"}, "Target language"),
-                  langSelect),
-                pickerHost,
-                h("div", {class: "row gap-sm"},
-                  translateBtn,
-                  h("a", {class: "btn btn-small", href: `${dlBase}&format=srt`, download: ""}, "SRT"),
-                  h("a", {class: "btn btn-small", href: `${dlBase}&format=vtt`, download: ""}, "VTT")),
-                statusEl,
-                h("hr", {style: "border:none;border-top:1px solid var(--line);margin:2px 0"}),
-                refinerNode)),
-          );
+          const activeTab = state.subtitlePopoverTab === "refine" ? "refine" : "translate";
+          const translateTabBody = h("div", {class: "stack tight", hidden: activeTab !== "translate"},
+            h("label", {class: "stack tight"},
+              h("span", {class: "small muted"}, "Target language"),
+              langSelect),
+            pickerHost,
+            h("div", {class: "row gap-sm h3-refiner-actions"}, translateBtn),
+            statusEl);
+          const refineTabBody = h("div", {class: "stack tight", hidden: activeTab !== "refine"}, refinerNode);
+
+          const tabBtn = (id, label) => h("button", {
+            type: "button",
+            class: "h3-sub-tab",
+            "aria-pressed": String(activeTab === id),
+            onclick: () => {
+              state.subtitlePopoverTab = id;
+              translateTabBody.hidden = id !== "translate";
+              refineTabBody.hidden = id !== "refine";
+              for (const b of tabBar.querySelectorAll("button")) {
+                b.setAttribute("aria-pressed", String(b.dataset.tab === id));
+              }
+            },
+            "data-tab": id,
+          }, label);
+          const tabBar = h("div", {class: "seg h3-sub-tabs", role: "tablist", "aria-label": "Subtitle tools"},
+            tabBtn("translate", hasTrans ? `Translate · ${transInfo.active_language}` : "Translate"),
+            tabBtn("refine", "LLM Refine"));
+
+          const menuEl = h("details", {
+            class: "menu subtitle-translate-menu",
+            id: "subtitle-translate-menu",
+            open: Boolean(state.subtitlePopoverOpen),
+            ontoggle: (e) => { state.subtitlePopoverOpen = Boolean(e.target.open); },
+          },
+            h("summary", {class: "btn btn-small", title: "Translate or refine subtitles with LLM"},
+              hasTrans ? `🌐 ${transInfo.active_language}` : "🌐 Translate"),
+            h("div", {class: "menu-items subtitle-translate-popover"},
+              tabBar,
+              translateTabBody,
+              refineTabBody));
+          controls.push(menuEl);
         }
         return controls.length ? h("div", {class: "row gap-sm subtitle-translation-bar", style: "display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap"}, ...controls) : null;
       })(),

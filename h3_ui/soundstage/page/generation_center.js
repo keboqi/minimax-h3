@@ -704,7 +704,7 @@ export function createGenerationCenter({
             canRevert: sub.canRevert,
             busy: Boolean(state.subtitleTransBusy),
             statusText: state.subtitleRefineStatus || "",
-            onRefine: async ({target, preset, instruction}) => {
+            onRefine: async ({target, preset, instruction, allow_split}) => {
               state.subtitleTransBusy = true;
               state.subtitleRefineStatus = "Refining subtitles with LLM…";
               render();
@@ -718,6 +718,7 @@ export function createGenerationCenter({
                       target,
                       preset,
                       instruction,
+                      allow_split,
                     }),
                   },
                 );

@@ -234,7 +234,7 @@
 
   const REFINER_PRESETS = [
     ["natural", "Natural dialogue"],
-    ["concise", "Concise for screen"],
+    ["concise", "Concise"],
     ["punctuation", "Fix punctuation"],
     ["split_long", "Split long lines"],
   ];
@@ -247,27 +247,51 @@
     statusText = "",
     defaultTarget = "",
     allowOriginal = true,
+    showHeader = true,
     onRefine = () => {},
     onRevert = () => {},
   } = {}) => {
     const initialTarget = defaultTarget || (hasTranslations ? "translation" : "original");
     let target = initialTarget;
     let preset = "natural";
+    let alsoSplit = false;
     let instruction = "";
 
     const targetOpts = [];
     if (hasTranslations) targetOpts.push(["translation", "Translations"]);
-    if (allowOriginal) targetOpts.push(["original", "Original captions"]);
-    if (hasTranslations && allowOriginal) targetOpts.push(["bilingual", "Both (bilingual)"]);
+    if (allowOriginal) targetOpts.push(["original", "Original"]);
+    if (hasTranslations && allowOriginal) targetOpts.push(["bilingual", "Both"]);
 
-    const targetSelect = el("select", {
-      class: "field",
-      "aria-label": "Subtitle refine target",
-      disabled: busy || !targetOpts.length,
-      onchange: (e) => { target = e.target.value; },
-    }, targetOpts.map(([id, label]) => el("option", {value: id, selected: id === target}, label)));
+    let targetBar = null;
+    if (targetOpts.length > 1) {
+      const targetBtns = targetOpts.map(([id, label]) => {
+        const btn = el("button", {
+          type: "button",
+          "data-target": id,
+          "aria-pressed": String(id === target),
+          disabled: busy,
+          onclick: () => {
+            target = id;
+            for (const b of targetBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-target") === target));
+          },
+        }, label);
+        return btn;
+      });
+      targetBar = el("div", {class: "seg h3-refiner-target", role: "group", "aria-label": "Subtitle refine target"}, ...targetBtns);
+    }
 
-    const presetWrap = el("div", {class: "row", style: "display:flex;flex-wrap:wrap;gap:4px"});
+    const splitToggleInput = el("input", {
+      type: "checkbox",
+      checked: alsoSplit,
+      disabled: busy,
+      onchange: (e) => { alsoSplit = e.target.checked; },
+    });
+    const splitToggleRow = el("label", {
+      class: "check-row small h3-refiner-split-opt",
+      title: "Also split overly long sentences into word-aligned sub-cues during this pass",
+    }, splitToggleInput, el("span", {}, "Also split long lines"));
+
+    const presetWrap = el("div", {class: "h3-refiner-presets", role: "group", "aria-label": "Refine style"});
     const presetButtons = REFINER_PRESETS.map(([id, label]) => {
       const btn = el("button", {
         type: "button",
@@ -278,6 +302,11 @@
         onclick: () => {
           preset = id;
           for (const b of presetButtons) b.setAttribute("aria-pressed", String(b.getAttribute("data-preset") === preset));
+          if (preset === "split_long") {
+            splitToggleRow.hidden = true;
+          } else {
+            splitToggleRow.hidden = false;
+          }
         },
       }, label);
       return btn;
@@ -287,7 +316,7 @@
     const instrInput = el("input", {
       type: "text",
       class: "field",
-      placeholder: "Optional instruction (e.g. keep names in English, shorter lines)",
+      placeholder: "Optional note (e.g. keep names in English)",
       "aria-label": "Optional LLM refine instruction",
       disabled: busy,
       oninput: (e) => { instruction = e.target.value; },
@@ -295,9 +324,14 @@
 
     const refineBtn = el("button", {
       type: "button",
-      class: "btn primary sm",
+      class: "btn primary sm h3-refiner-go",
       disabled: busy || !targetOpts.length,
-      onclick: () => onRefine({target, preset, instruction: instruction.trim()}),
+      onclick: () => onRefine({
+        target,
+        preset,
+        instruction: instruction.trim(),
+        allow_split: preset === "split_long" ? true : alsoSplit,
+      }),
     }, busy ? "Refining…" : "Refine with LLM");
 
     const revertBtn = canRevert ? el("button", {
@@ -308,24 +342,21 @@
     }, "Revert") : null;
 
     const alignBadge = wordAligned === true
-      ? el("span", {class: "small muted"}, "Word-aligned · seamless split")
+      ? el("span", {class: "h3-align-pill is-ready", title: "Word-level timestamps active: splits & edits stay aligned"}, "✓ Word-aligned")
       : wordAligned === false
-        ? el("span", {class: "small muted"}, "Run word align first for exact split timing")
-        : el("span", {class: "small muted"}, "Run anytime");
+        ? el("span", {class: "h3-align-pill is-warn", title: "Run word align first for exact split & karaoke timing"}, "No word align")
+        : null;
 
     return el("div", {class: "h3-sub-refiner stack tight"},
-      el("div", {class: "row between gap-sm"},
-        el("strong", {class: "small"}, "LLM Subtitle Refiner (optional)"),
-        alignBadge),
-      targetOpts.length > 1
-        ? el("label", {class: "stack tight"},
-          el("span", {class: "small muted"}, "Refine"),
-          targetSelect)
-        : null,
+      showHeader ? el("div", {class: "row between gap-sm h3-refiner-head"},
+        el("strong", {class: "small"}, "LLM Refiner"),
+        alignBadge) : alignBadge,
+      targetBar,
       presetWrap,
+      splitToggleRow,
       instrInput,
-      el("div", {class: "row gap-sm"}, refineBtn, revertBtn),
-      statusText ? el("p", {class: "small muted"}, statusText) : null);
+      el("div", {class: "row gap-sm h3-refiner-actions"}, refineBtn, revertBtn),
+      statusText ? el("p", {class: "small muted h3-sub-status"}, statusText) : null);
   };
 
   window.H3SubtitleKit = {

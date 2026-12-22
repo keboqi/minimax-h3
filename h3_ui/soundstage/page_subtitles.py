@@ -354,6 +354,7 @@ def install_subtitle_routes(
             preset=str(body.get("preset") or "natural"),
             instruction=str(body.get("instruction") or ""),
             target_language=language,
+            allow_split=body.get("allow_split") if "allow_split" in body else None,
             backend=str(body.get("backend") or "llm"),
             model=str(body.get("model") or ""),
             gemini_api_key=str(body.get("gemini_api_key") or ""),

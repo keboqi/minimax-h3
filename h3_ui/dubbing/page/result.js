@@ -136,7 +136,7 @@ function mountDubSubtitleControls(app) {
       canRevert: Boolean(app.dubSubtitleCanRevert),
       busy: Boolean(app.dubSubtitleRefining),
       statusText: app.dubSubtitleRefineStatus || "",
-      onRefine: async ({target, preset, instruction}) => {
+      onRefine: async ({target, preset, instruction, allow_split}) => {
         app.dubSubtitleRefining = true;
         app.dubSubtitleRefineStatus = "Refining subtitles with LLM…";
         mountDubSubtitleControls(app);
@@ -146,6 +146,7 @@ function mountDubSubtitleControls(app) {
             target,
             preset,
             instruction,
+            allow_split,
           });
           app.dubSubtitleCanRevert = Boolean(res?.can_revert);
           const rr = res?.refine_result || {};

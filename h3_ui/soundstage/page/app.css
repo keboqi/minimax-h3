@@ -233,13 +233,33 @@ button.step:hover { background: var(--surface); }
 .subtitle-translate-menu .menu-items {
   left: 0;
   right: auto;
-  width: min(340px, calc(100vw - 32px));
+  width: min(330px, calc(100vw - 32px));
   min-width: 0;
-  max-height: min(72vh, 540px);
+  max-height: min(74vh, 520px);
   overflow-y: auto;
   z-index: 40;
   padding: 12px;
   gap: 10px;
+}
+.subtitle-translate-menu .menu-items .h3-sub-tabs,
+.gen-subtitle-panel .h3-refiner-target,
+.subtitle-translate-menu .menu-items .h3-refiner-target {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+}
+.subtitle-translate-menu .menu-items .h3-sub-tabs button,
+.subtitle-translate-menu .menu-items .h3-refiner-target button,
+.gen-subtitle-panel .h3-refiner-target button {
+  border: 0;
+  background: transparent;
+  min-height: 28px;
+  font-weight: 600;
 }
 .subtitle-translate-menu .menu-items button,
 .gen-subtitle-panel button {
@@ -264,30 +284,77 @@ button.step:hover { background: var(--surface); }
   background: var(--accent);
   color: var(--accent-ink);
   border-color: var(--accent);
+  font-weight: 600;
 }
-.subtitle-translate-menu .menu-items .seg,
-.gen-subtitle-panel .seg {
-  display: flex;
-  flex-wrap: wrap;
+.subtitle-translate-menu .menu-items .seg:not(.h3-sub-tabs):not(.h3-refiner-target),
+.gen-subtitle-panel .seg:not(.h3-refiner-target) {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   gap: 4px;
+}
+.h3-refiner-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.h3-refiner-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.h3-refiner-actions .primary {
+  flex: 1;
+  min-height: 32px;
+}
+.h3-align-pill {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.h3-align-pill.is-ready {
+  background: color-mix(in srgb, #22c55e 16%, transparent);
+  color: #86efac;
+  border: 1px solid color-mix(in srgb, #22c55e 35%, transparent);
+}
+.h3-align-pill.is-warn {
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  color: #fcd34d;
+  border: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
+}
+.h3-refiner-split-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.h3-sub-status {
+  margin: 0;
+  line-height: 1.35;
 }
 .subtitle-translate-menu .menu-items .field,
 .gen-subtitle-panel .field {
   width: 100%;
-  min-height: 30px;
-  padding: 4px 8px;
+  min-height: 32px;
+  padding: 5px 9px;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--raised);
   color: var(--text);
-  font-size: 12px;
+  font-size: 12.5px;
   box-sizing: border-box;
 }
 .subtitle-translate-menu .menu-items .stack.tight,
 .gen-subtitle-panel .stack.tight {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .subtitle-translate-menu .menu-items .row.between,
 .gen-subtitle-panel .row.between {
@@ -298,13 +365,13 @@ button.step:hover { background: var(--surface); }
 }
 .gen-subtitle-panel {
   margin-top: 8px;
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--surface);
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 14px;
 }
 .menu-items a.menu-link-item { display: flex; align-items: center; width: 100%; min-height: 36px; padding: 6px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font-size: 13.5px; font-weight: 500; text-align: left; text-decoration: none; }
 .menu-items a.menu-link-item:hover { background: var(--raised); }

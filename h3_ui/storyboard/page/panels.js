@@ -834,7 +834,7 @@
           canRevert: Boolean(state.subtitleRefineBackup && state.subtitleRefineBackup.takeId === activeTake.id),
           busy: Boolean(busy || state.subtitleRefining),
           statusText: state.subtitleRefineStatus || "",
-          onRefine: async ({target, preset, instruction}) => {
+          onRefine: async ({target, preset, instruction, allow_split}) => {
             state.subtitleRefining = true;
             state.subtitleRefineStatus = "Refining subtitles with LLM…";
             state.subtitleRefineBackup = {
@@ -849,6 +849,7 @@
                 target,
                 preset,
                 instruction,
+                allow_split,
               }), {quiet: true});
               if (data) {
                 const rr = data.refine_result || {};
