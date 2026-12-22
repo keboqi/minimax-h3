@@ -413,6 +413,20 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
                     errors.append(f"Shot {sid} video window is invalid: start={v_start} >= end={v_end}.")
                 if spoken_audio is not None and shot_dur is not None and v_end is not None and v_end > shot_dur + 0.25:
                     warnings.append(f"Shot {sid} video window end ({v_end:.2f}s) exceeds spoken shot duration ({shot_dur:.2f}s).")
+                if not str(vid.get("description") or "").strip():
+                    warnings.append(
+                        f"Shot {sid} enabled video slot is missing a bespoke `description` generation prompt "
+                        "(required so the slot can always be regenerated with MiniMax H3)."
+                    )
+                if str(vid.get("state") or "").strip().lower() == "ready":
+                    mf = str(vid.get("media_file") or "").strip()
+                    origin = str(vid.get("origin") or "project").strip().lower()
+                    if not mf:
+                        errors.append(f"Shot {sid} video slot is state='ready' but has no media_file.")
+                    else:
+                        v_path = (runtime.output_dir / mf) if origin == "media" else (stills_folder / "videos" / Path(mf).name)
+                        if not v_path.is_file() or v_path.stat().st_size == 0:
+                            errors.append(f"Shot {sid} ready video file is missing or empty on disk: {v_path}")
             if mode in ("motion", "hybrid"):
                 hf = row.get("hyperframe") or {}
                 if hf.get("custom") or hf.get("revision"):
@@ -774,7 +788,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             y0 = float(rc.get("y") or 0)
             y1 = y0 + float(rc.get("h") or 0)
             warn = " [BELOW-SAFE-ZONE!]" if (rc.get("preset") != "full" and (y0 < 9.5 or y1 > 65.0)) else ""
-            vid_str = f" | video={vid.get('state')} {rc.get('preset')} y={y0:.0f}..{y1:.0f}% win={wn.get('start')}..{wn.get('end')}s{warn}"
+            mf = str(vid.get("media_file") or "").strip()
+            mf_str = f" file={mf}" if mf else ""
+            pr_str = "" if str(vid.get("description") or "").strip() else " [NO-PROMPT]"
+            vid_str = f" | video={vid.get('state')} {rc.get('preset')} y={y0:.0f}..{y1:.0f}% win={wn.get('start')}..{wn.get('end')}s{mf_str}{pr_str}{warn}"
         hf = row.get("hyperframe") if mode in ("motion", "hybrid") else None
         hf_str = f" | hf=rev{hf.get('revision') or 0}" if isinstance(hf, dict) else ""
         print(f"  #{i + 1:02d} {sid:8s} {mode:6s} {dur_str}  {reg_str:16s}{hf_str}{vid_str}")

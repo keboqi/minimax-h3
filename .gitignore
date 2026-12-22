@@ -22,3 +22,9 @@ gradio_outputs/
 
 # Private workspace database, saved prompts and retained source media
 h3-workspace/
+
+# Local stock video binaries & archives (keep catalog.json and prompt docs tracked)
+.agents/skills/soundstage-workshop/assets/stock-videos/**/*.mp4
+assets/stock-videos/*.zip
+assets/stock-videos/**/*.mp4
+
