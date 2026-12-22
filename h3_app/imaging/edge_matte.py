@@ -120,9 +120,17 @@ def build_soft_alpha(rgb, hard_mask, band_radius: int = 1, gf_r: int = 2, gf_eps
     if not band.any():
         return hard_mask.astype(np.float32), band
     raw = hard_mask.astype(np.float32)
-    q = color_guided_filter(rgb, raw, r=gf_r, eps=gf_eps, cv2=cv2)
-    q_sharp = np.clip((q - 0.15) / 0.70, 0.0, 1.0)
-    alpha = np.where(ero, 1.0, np.where(dil, q_sharp, 0.0)).astype(np.float32)
+    ys, xs = np.nonzero(dil)
+    h, w = hard_mask.shape
+    pad = gf_r + 2
+    y0, y1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + 1 + pad)
+    x0, x1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + 1 + pad)
+    q_sub = color_guided_filter(rgb[y0:y1, x0:x1], raw[y0:y1, x0:x1], r=gf_r, eps=gf_eps, cv2=cv2)
+    q_sharp = np.clip((q_sub - 0.15) / 0.70, 0.0, 1.0)
+    alpha = hard_mask.astype(np.float32)
+    alpha[y0:y1, x0:x1] = np.where(
+        ero[y0:y1, x0:x1], 1.0, np.where(dil[y0:y1, x0:x1], q_sharp, 0.0)
+    ).astype(np.float32)
     return alpha, band
 
 
@@ -151,8 +159,10 @@ def unmix_foreground(rgb, alpha, band_mask, radius: int = 4, bg_color=None, cv2=
     F_est = np.empty_like(rgb_f)
     for c in range(3):
         F_est[..., c] = box_filter(rgb_f[..., c] * w_fg, radius, cv2) / np.maximum(den_fg, 1e-4)
-    F_near = nearest_value_fill(rgb_f, fg_sure)
-    F_est = np.where((den_fg > 0.05)[..., None], F_est, F_near)
+    need_near = semi & (den_fg <= 0.05)
+    if need_near.any():
+        F_near = nearest_value_fill(rgb_f, fg_sure)
+        F_est = np.where((den_fg > 0.05)[..., None], F_est, F_near)
 
     if bg_color is not None:
         bg_vec = np.asarray(bg_color, dtype=np.float32).reshape(1, 1, 3)

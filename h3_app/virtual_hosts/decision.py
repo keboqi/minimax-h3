@@ -1289,6 +1289,8 @@ def smart_slice_and_pack(
 ) -> tuple[bytes, bytes, dict[str, Any] | None]:
     """Run smart Decision-2-guided slicing with CPU auto-adjust, optional 1x auto-regenerate, and flagging."""
 
+    prep_cache: dict[str, Any] = {}
+
     def _do_slice(tuning: SlicerTuning) -> tuple[bytes, bytes]:
         kwargs: dict[str, Any] = {
             "name": name,
@@ -1306,6 +1308,8 @@ def smart_slice_and_pack(
         }
         if slice_fn is slice_and_pack_bcpuppet or tuning != SlicerTuning():
             kwargs["tuning"] = tuning
+        if slice_fn is slice_and_pack_bcpuppet:
+            kwargs["_prep_cache"] = prep_cache
         return slice_fn(**kwargs)
 
     if not available(api_key):
@@ -1331,6 +1335,7 @@ def smart_slice_and_pack(
                 retried_layers.append("partmap")
                 try:
                     regenerate_fn("partmap", str(pm_audit.get("suggested_note") or ""))
+                    prep_cache.clear()
                     pm_retry = audit_partmap(base_path, partmap_path, api_key=api_key)
                 except Exception:
                     pm_retry = None
@@ -1421,6 +1426,7 @@ def smart_slice_and_pack(
                     retried_layers.append(skey)
                     try:
                         regenerate_fn(skey, note)
+                        prep_cache.clear()
                         actually_retried.append(skey)
                     except Exception:
                         if skey in backups:

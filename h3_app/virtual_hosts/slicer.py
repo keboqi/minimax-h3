@@ -930,6 +930,24 @@ def _inpaint_skin_region(rgb: np.ndarray, hole_mask: np.ndarray, skin_mask: np.n
         return rgb
     from h3_app.imaging import edge_matte
 
+    h, w = hole_mask.shape
+    ys, xs = np.nonzero(hole_mask)
+    pad = 32
+    y0, y1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + 1 + pad)
+    x0, x1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + 1 + pad)
+    sub_seed = seed_mask[y0:y1, x0:x1]
+    if np.any(sub_seed):
+        sub_rgb = rgb[y0:y1, x0:x1]
+        sub_fill = _dilate_mask(hole_mask[y0:y1, x0:x1], size=5)
+        filled = edge_matte.inpaint_narrow_band(
+            sub_rgb, sub_fill, valid_seed_mask=sub_seed, inpaint_radius=7
+        )
+        blend = _feather_mask(sub_fill, radius=3).astype(np.float32) / 255.0
+        blended = sub_rgb.astype(np.float32) * (1.0 - blend[:, :, None]) + filled.astype(np.float32) * blend[:, :, None]
+        out = rgb.copy()
+        out[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
+        return out
+
     fill_mask = _dilate_mask(hole_mask, size=5)
     filled = edge_matte.inpaint_narrow_band(
         rgb, fill_mask, valid_seed_mask=seed_mask, inpaint_radius=7
@@ -1327,12 +1345,20 @@ def slice_and_pack_bcpuppet(
     pipeline: str = "classic",
     tuning: SlicerTuning | None = None,
     quality_extra: Mapping[str, Any] | None = None,
+    _prep_cache: dict[str, Any] | None = None,
 ) -> tuple[bytes, bytes]:
     """Slice pixel-aligned base + partmap + edits into a valid `.bcpuppet` ZIP + `.webp` thumbnail."""
     cfg = tuning if isinstance(tuning, SlicerTuning) else SlicerTuning()
-    with Image.open(base_path) as base_im:
-        cw, ch = base_im.size
-        raw_portrait = np.asarray(base_im.convert("RGB"), dtype=np.uint8)
+    cache = _prep_cache if isinstance(_prep_cache, dict) else None
+    if cache is not None and "raw_portrait" in cache:
+        raw_portrait = cache["raw_portrait"]
+        ch, cw = raw_portrait.shape[:2]
+    else:
+        with Image.open(base_path) as base_im:
+            cw, ch = base_im.size
+            raw_portrait = np.asarray(base_im.convert("RGB"), dtype=np.uint8)
+        if cache is not None:
+            cache["raw_portrait"] = raw_portrait
     warnings: list[str] = []
     stretched: list[str] = []
 
@@ -1349,21 +1375,34 @@ def slice_and_pack_bcpuppet(
     from concurrent.futures import ThreadPoolExecutor
     import os
 
-    part_rgb = _load_aligned(partmap_path, categorical=True)
-    bald_rgb = _load_aligned(bald_path)
+    if cache is not None and "part_rgb" in cache and "bald_rgb_raw" in cache:
+        part_rgb = cache["part_rgb"]
+        bald_rgb_raw = cache["bald_rgb_raw"]
+    else:
+        part_rgb = _load_aligned(partmap_path, categorical=True)
+        bald_rgb_raw = _load_aligned(bald_path)
+        if cache is not None:
+            cache["part_rgb"] = part_rgb
+            cache["bald_rgb_raw"] = bald_rgb_raw
 
     worker_count = max(2, min(8, os.cpu_count() or 4))
     pool = ThreadPoolExecutor(max_workers=worker_count)
+    chroma_cache_key = f"chroma:{cfg.chroma_mode}"
     try:
-        base_key_fut = pool.submit(_chroma_key_rgba, raw_portrait, mode=cfg.chroma_mode)
-        bald_key_fut = pool.submit(_chroma_key_rgba, bald_rgb, mode=cfg.chroma_mode)
-        base_rgb, fg_alpha = base_key_fut.result()
+        if cache is not None and chroma_cache_key in cache:
+            base_rgb, fg_alpha, bald_rgb, bald_alpha = cache[chroma_cache_key]
+        else:
+            base_key_fut = pool.submit(_chroma_key_rgba, raw_portrait, mode=cfg.chroma_mode)
+            bald_key_fut = pool.submit(_chroma_key_rgba, bald_rgb_raw, mode=cfg.chroma_mode)
+            base_rgb, fg_alpha = base_key_fut.result()
+            bald_rgb, bald_alpha = bald_key_fut.result()
+            if cache is not None:
+                cache[chroma_cache_key] = (base_rgb, fg_alpha, bald_rgb, bald_alpha)
         fg_mask = fg_alpha > 20
         if np.count_nonzero(fg_mask) < max(64, cw * ch * 0.001):
             raise H3Error("No usable foreground remains after background removal. Choose a clearer base portrait.")
         if _has_green_fringe(base_rgb, fg_mask):
             warnings.append("Possible green outline. Check the base portrait against a dark background.")
-        bald_rgb, bald_alpha = bald_key_fut.result()
     except BaseException:
         pool.shutdown(wait=False)
         raise
@@ -1608,8 +1647,7 @@ def slice_and_pack_bcpuppet(
     #    black outline pixels on hair/ears/chin NEVER blow up eye_L/eye_R boxes!)
     # Provider edits still contain the green screen. Match against the raw
     # portrait before despill, which changes even stationary silhouette edges.
-    align_edit = _edit_aligner(raw_portrait, face_core_m | brows_m)
-    aligned_edit_cache: dict[Path, np.ndarray] = {}
+    aligned_edit_cache: dict[Path, np.ndarray] = cache.setdefault("aligned_edits", {}) if cache is not None else {}
     diff_edit_cache: dict[int, np.ndarray] = {}
 
     # Pre-load and align all distinct edit images in parallel (GIL-free OpenCV/PIL work).
@@ -1619,18 +1657,25 @@ def slice_and_pack_bcpuppet(
         if candidate is None:
             continue
         resolved = Path(candidate).resolve()
-        if resolved not in seen_edit_paths and resolved.is_file():
+        if resolved not in seen_edit_paths and resolved not in aligned_edit_cache and resolved.is_file():
             seen_edit_paths.add(resolved)
             unique_edit_paths.append(resolved)
-    if len(unique_edit_paths) > 1:
+    align_edit = _edit_aligner(raw_portrait, face_core_m | brows_m) if unique_edit_paths else None
+    if len(unique_edit_paths) > 1 and align_edit is not None:
         futs = {p: pool.submit(lambda path=p: align_edit(_load_aligned(path))) for p in unique_edit_paths}
         for p, fut in futs.items():
             aligned_edit_cache[p] = fut.result()
+    elif len(unique_edit_paths) == 1 and align_edit is not None:
+        p = unique_edit_paths[0]
+        aligned_edit_cache[p] = align_edit(_load_aligned(p))
 
     def _get_aligned_edit(path: Path) -> np.ndarray:
+        nonlocal align_edit
         key = Path(path).resolve()
         cached = aligned_edit_cache.get(key)
         if cached is None:
+            if align_edit is None:
+                align_edit = _edit_aligner(raw_portrait, face_core_m | brows_m)
             cached = align_edit(_load_aligned(key))
             aligned_edit_cache[key] = cached
         return cached
