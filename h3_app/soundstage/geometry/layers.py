@@ -134,6 +134,8 @@ def layers_input_signature(
     depth_sig = _file_content_sig(root / DEPTH_FOLDER / str(depth_file)) if depth_file else ""
     mask_dir = root / MASK_FOLDER
     region_rows = []
+    legacy_region_rows = []
+    has_enriched_depth = False
     for region in regions or ():
         if not isinstance(region, dict):
             continue
@@ -143,16 +145,25 @@ def layers_input_signature(
         m_hash = _file_content_sig(mask_dir / mask_name) if mask_name else ""
         depth_m = region.get("depth_m")
         depth_val = round(float(depth_m), 2) if isinstance(depth_m, (int, float)) else None
-        region_rows.append([rid, role, mask_name, m_hash, depth_val])
+        if depth_val is not None:
+            has_enriched_depth = True
+        # Mask bytes + depth PNG bytes already uniquely determine region depth_m, so
+        # regions_mask_sig stays invariant whether or not depth_m enrichment ran (e.g. playback view).
+        region_rows.append([rid, role, mask_name, m_hash])
+        legacy_region_rows.append([rid, role, mask_name, m_hash, depth_val])
     region_rows.sort()
-    regions_sig = _hash_payload(region_rows)
-    input_sig = revision([LAYERS_VERSION, ALGO_VERSION, still_sig, str(depth_file), depth_sig, regions_sig])[:16]
+    legacy_region_rows.sort()
+    regions_mask_sig = _hash_payload(region_rows)
+    regions_sig = _hash_payload(legacy_region_rows)
+    input_sig = revision([LAYERS_VERSION, ALGO_VERSION, still_sig, str(depth_file), depth_sig, regions_mask_sig])[:16]
     return {
         "input_sig": input_sig,
         "still_sig": still_sig,
         "depth_file": str(depth_file),
         "depth_sig": depth_sig,
         "regions_sig": regions_sig,
+        "regions_mask_sig": regions_mask_sig,
+        "regions_has_depth": has_enriched_depth,
         "regions_count": len(region_rows),
         "algo_version": ALGO_VERSION,
     }
@@ -222,9 +233,26 @@ def inspect_layers(
         reason = "still_changed"
     elif meta.get("depth_file") != sigs["depth_file"] or meta.get("depth_sig") != sigs["depth_sig"]:
         reason = "depth_changed"
-    elif meta.get("regions_sig") != sigs["regions_sig"]:
-        prev_count = int(meta.get("regions_count") or 0)
-        reason = "segments_added" if (prev_count == 0 and sigs["regions_count"] > 0) else "segments_changed"
+    else:
+        meta_mask_sig = meta.get("regions_mask_sig")
+        if meta_mask_sig is not None:
+            regions_match = meta_mask_sig == sigs["regions_mask_sig"]
+        elif meta.get("regions_sig") == sigs["regions_sig"]:
+            regions_match = True
+        elif (
+            not sigs["regions_has_depth"]
+            and sigs["regions_count"] > 0
+            and int(meta.get("regions_count") or 0) == sigs["regions_count"]
+        ):
+            # Legacy manifest hashed depth_m (from include_enrichment=True), while fast playback view
+            # skips depth_m enrichment. Since still_sig, depth_sig, and regions_count all match,
+            # do not falsely flag unchanged layers as outdated.
+            regions_match = True
+        else:
+            regions_match = False
+        if not regions_match:
+            prev_count = int(meta.get("regions_count") or 0)
+            reason = "segments_added" if (prev_count == 0 and sigs["regions_count"] > 0) else "segments_changed"
 
     status = str(meta.get("status") or "")
     if status == "single_layer" or int(meta.get("count") or 0) == 1:

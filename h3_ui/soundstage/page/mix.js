@@ -928,7 +928,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                   includeContext: includeCtx,
                 });
                 const updated = await api(
-                  `project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
+                  `/project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
                   {method: "POST", body: JSON.stringify(body)},
                 );
                 state.subtitleTransStatus = `Translated to ${chosenLang}.`;
@@ -979,7 +979,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               renderMix();
               try {
                 const updated = await api(
-                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
                   {
                     method: "POST",
                     body: JSON.stringify({
@@ -1008,7 +1008,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               renderMix();
               try {
                 const updated = await api(
-                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
                   {method: "POST", body: JSON.stringify({language: transInfo.active_language || "", revert: true})},
                 );
                 state.subtitleRefineStatus = "Reverted to pre-refinement subtitles.";

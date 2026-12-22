@@ -99,7 +99,9 @@ export function computeGenerationOverview(project, boot, runs = {}) {
     return "missing";
   };
   const layersReady = mapped.filter(s => ["ready", "single_layer"].includes(layerStatusOf(s))).length;
-  const layersOutdated = mapped.filter(s => layerStatusOf(s) === "outdated").length;
+  const outdatedShots = mapped.filter(s => layerStatusOf(s) === "outdated");
+  const layersOutdated = outdatedShots.length;
+  const layersOutdatedReasons = [...new Set(outdatedShots.map(s => s.depth_layers_outdated_reason).filter(Boolean))];
   const layersMissing = mapped.filter(s => layerStatusOf(s) === "missing").length;
   const depthModel = video.depth_model || boot?.video?.default_depth_model || "moge3-vitg";
   const depthModelLabel = boot?.video?.depth_models?.find((m) => m.id === depthModel)?.label || depthModel;
@@ -250,6 +252,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       depthReady,
       layersReady,
       layersOutdated,
+      layersOutdatedReasons,
       layersMissing,
       layersTotal: mapped.length,
       normalReady,
@@ -680,7 +683,7 @@ export function createGenerationCenter({
                       includeContext: includeCtx,
                     });
                     const updated = await api(
-                      `project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
+                      `/project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
                       {method: "POST", body: JSON.stringify(body)},
                     );
                     state.subtitleTransStatus = `Translated to ${chosenLang}.`;
@@ -707,7 +710,7 @@ export function createGenerationCenter({
               render();
               try {
                 const updated = await api(
-                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
                   {
                     method: "POST",
                     body: JSON.stringify({
@@ -733,7 +736,7 @@ export function createGenerationCenter({
               render();
               try {
                 const updated = await api(
-                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
                   {method: "POST", body: JSON.stringify({language: sub.activeLanguage || "", revert: true})},
                 );
                 state.subtitleRefineStatus = "Reverted to pre-refinement subtitles.";
@@ -843,7 +846,7 @@ export function createGenerationCenter({
                   : "idle",
           detail: info.vfx.layersTotal
             ? `Clean layered RGBA + smooth depth packs (zero POM zippers, works on CPU & GPU): ${info.vfx.layersReady} ready`
-              + `${info.vfx.layersOutdated ? ` · ${info.vfx.layersOutdated} outdated` : ""}`
+              + `${info.vfx.layersOutdated ? ` · ${info.vfx.layersOutdated} outdated${info.vfx.layersOutdatedReasons?.length ? ` (${info.vfx.layersOutdatedReasons.join(", ")})` : ""}` : ""}`
               + `${info.vfx.layersMissing ? ` · ${info.vfx.layersMissing} missing` : ""}.`
             : "Builds 2–3 cliff-free premultiplied RGBA layers from Depth Pro 2 + SAM 3.1 (zero GPU required). Estimate depth maps first.",
           actions: [
