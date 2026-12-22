@@ -2600,6 +2600,12 @@ export function startWorkspace() {
     $: (...args) => $(...args),
     h,
     clock,
+    api,
+    onSubtitleUpdate: (updated) => {
+      state.project = updated;
+      renderMix();
+      sync();
+    },
     isRunning,
     castRunning,
     videoRunning,

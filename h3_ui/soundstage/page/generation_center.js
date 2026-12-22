@@ -40,6 +40,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       cast: {voicesReady: 0, voicesTotal: 0, soundsReady: 0, soundsTotal: 0, missingVoices: 0, missingSounds: 0, ready: false},
       music: {enabled: false, ready: false, pending: false},
       speech: {ready: false, duration: 0, lines: 0, takes: 0, flagged: 0, timedWords: 0, engine: "drama3", engineLabel: "Drama 3"},
+      subtitles: {ready: false, hasActive: false, activeLanguage: "", canRevert: false, display: "bilingual", order: "original_first", autoSplit: true, wordAligned: false},
       visuals: {available: false, planned: 0, drawn: 0, needsDraw: 0, motion: 0, hybrid: 0, engine: "", engineLabel: "", isApiEngine: false, preset: "", ready: false},
       vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false,
         layersReady: 0, layersOutdated: 0, layersMissing: 0, layersTotal: 0},
@@ -221,6 +222,16 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       engine: engineId,
       engineLabel,
     },
+    subtitles: {
+      ready: speechReady && resultLines.length > 0,
+      hasActive: Boolean(project.subtitle_translations?.has_active),
+      activeLanguage: String(project.subtitle_translations?.active_language || ""),
+      canRevert: Boolean(project.subtitle_translations?.can_revert),
+      display: String(video.subtitle_translation_display || "bilingual"),
+      order: String(video.subtitle_bilingual_order || "original_first"),
+      autoSplit: video.subtitle_auto_split !== false,
+      wordAligned: Boolean(result?.word_timing || (resultLines.length > 0 && timedWords >= resultLines.length)),
+    },
     visuals: {
       available: videoAvailable,
       planned: rows.length,
@@ -276,6 +287,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
 
 export function createGenerationCenter({
   state, $, h, clock,
+  api = null, onSubtitleUpdate = null,
   isRunning, castRunning, videoRunning,
   rewrite, setScriptPrepared = null, make, generateBackgroundMusic, speak, repairWords,
   planShots, drawImages, generateDepth, generateNormal, generateLayers, generateVideos, saveVideoToMedia,
@@ -564,6 +576,181 @@ export function createGenerationCenter({
           h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => (openSpeechSettings ? openSpeechSettings() : show("mix")))}, "TTS settings"),
         ],
       }),
+      (() => {
+        const sub = info.subtitles;
+        const SubtitleKit = window.H3SubtitleKit;
+        const bootVideo = state.boot?.video || {};
+        const languages = Array.isArray(bootVideo.subtitle_languages) ? bootVideo.subtitle_languages : [];
+        const translators = Array.isArray(bootVideo.subtitle_translators) ? bootVideo.subtitle_translators : [];
+        const models = Array.isArray(bootVideo.subtitle_translation_models) ? bootVideo.subtitle_translation_models : [];
+        const panelOpen = Boolean(state.genSubtitlesOpen);
+
+        const row = stageRow({
+          num: "3B",
+          title: "Subtitles, Translation & LLM Refiner",
+          statusLabel: !sub.ready
+            ? "Waiting for speech"
+            : sub.hasActive
+              ? `Translated (${sub.activeLanguage})`
+              : sub.wordAligned ? "Word-aligned" : "Needs word align",
+          stateClass: !sub.ready ? "idle" : sub.hasActive ? "ready" : (sub.wordAligned ? "ready" : "needs"),
+          detail: !sub.ready
+            ? "Speak the project first to translate subtitles or refine phrasing with an LLM."
+            : `${sub.hasActive ? `Active: ${sub.activeLanguage} (${sub.display}) · ` : "No translation yet · "}Word alignment: ${info.speech.timedWords}/${info.speech.lines} · Auto-split: ${sub.autoSplit ? "On" : "Off"}.`,
+          actions: [
+            sub.ready && !sub.wordAligned ? h("button", {
+              type: "button", class: "btn btn-small",
+              disabled: audioBusy || !hasGpu,
+              title: hasGpu ? "Run word-level alignment first for seamless split & karaoke" : NO_GPU,
+              onclick: runAndKeep(() => repairWords()),
+            }, "Time words") : null,
+            sub.ready && api && SubtitleKit && languages.length ? h("button", {
+              type: "button",
+              class: `btn btn-small${sub.hasActive ? "" : " btn-primary"}`,
+              "aria-expanded": String(panelOpen),
+              onclick: () => {
+                state.genSubtitlesOpen = !state.genSubtitlesOpen;
+                render();
+              },
+            }, panelOpen ? "Hide Translate & Refine" : (sub.hasActive ? "Translate / Refine" : "Translate & Refine")) : null,
+            sub.ready ? h("button", {
+              type: "button", class: "btn btn-small",
+              onclick: closeAnd(() => show("mix")),
+            }, "Subtitle controls") : null,
+          ],
+        });
+
+        if (panelOpen && sub.ready && api && SubtitleKit && languages.length) {
+          const prefs = SubtitleKit.loadPrefs();
+          let chosenLang = sub.activeLanguage || prefs.language || languages[0] || "English";
+          let chosenTrans = SubtitleKit.resolveTranslator({translators, gpu: Boolean(state.boot?.gpu), saved: prefs.translator});
+          let chosenModel = SubtitleKit.resolveModel({models, saved: prefs.model});
+          let includeCtx = Boolean(prefs.includeContext);
+
+          const langSelect = h("select", {
+            class: "field",
+            "aria-label": "Subtitle translation language",
+            onchange: (e) => {
+              chosenLang = e.target.value;
+              SubtitleKit.savePref("language", chosenLang);
+            },
+          });
+          SubtitleKit.populateLanguageSelect(langSelect, languages, chosenLang);
+
+          const pickerHost = h("div");
+          const mountPicker = () => {
+            pickerHost.replaceChildren(SubtitleKit.renderTranslatorPicker({
+              gpu: Boolean(state.boot?.gpu),
+              translators,
+              models,
+              globalLlmSummary: bootVideo.global_llm_summary || "",
+              translator: chosenTrans,
+              model: chosenModel,
+              includeContext: includeCtx,
+              onChange: (next) => {
+                chosenTrans = next.translator;
+                chosenModel = next.model;
+                includeCtx = next.includeContext;
+                mountPicker();
+              },
+            }));
+          };
+          mountPicker();
+
+          const translateCol = h("div", {class: "stack tight"},
+            h("strong", {class: "small"}, "Subtitle Translation"),
+            h("label", {class: "stack tight"},
+              h("span", {class: "small muted"}, "Target language"),
+              langSelect),
+            pickerHost,
+            h("div", {class: "row gap-sm"},
+              h("button", {
+                type: "button",
+                class: "btn primary sm",
+                disabled: Boolean(state.subtitleTransBusy),
+                onclick: async () => {
+                  state.subtitleTransBusy = true;
+                  state.subtitleTransStatus = `Translating subtitles to ${chosenLang}…`;
+                  render();
+                  try {
+                    const body = SubtitleKit.buildTranslationOptions({
+                      language: chosenLang,
+                      translator: chosenTrans,
+                      model: chosenModel,
+                      includeContext: includeCtx,
+                    });
+                    const updated = await api(
+                      `project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
+                      {method: "POST", body: JSON.stringify(body)},
+                    );
+                    state.subtitleTransStatus = `Translated to ${chosenLang}.`;
+                    if (updated) onSubtitleUpdate?.(updated);
+                  } catch (err) {
+                    state.subtitleTransStatus = err?.message || "Translation failed.";
+                  } finally {
+                    state.subtitleTransBusy = false;
+                    render();
+                  }
+                },
+              }, state.subtitleTransBusy ? "Translating…" : (sub.hasActive ? "Re-translate" : "Translate subtitles"))),
+            state.subtitleTransStatus ? h("p", {class: "small muted", style: "margin:0"}, state.subtitleTransStatus) : null);
+
+          const refineCol = SubtitleKit.renderRefinerPanel({
+            hasTranslations: sub.hasActive,
+            wordAligned: sub.wordAligned,
+            canRevert: sub.canRevert,
+            busy: Boolean(state.subtitleTransBusy),
+            statusText: state.subtitleRefineStatus || "",
+            onRefine: async ({target, preset, instruction}) => {
+              state.subtitleTransBusy = true;
+              state.subtitleRefineStatus = "Refining subtitles with LLM…";
+              render();
+              try {
+                const updated = await api(
+                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  {
+                    method: "POST",
+                    body: JSON.stringify({
+                      language: sub.activeLanguage || chosenLang,
+                      target,
+                      preset,
+                      instruction,
+                    }),
+                  },
+                );
+                const rr = updated?.refine_result || {};
+                state.subtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed${rr.split_count ? `, ${rr.split_count} split` : ""}).`;
+                if (updated) onSubtitleUpdate?.(updated);
+              } catch (err) {
+                state.subtitleRefineStatus = err?.message || "Refinement failed.";
+              } finally {
+                state.subtitleTransBusy = false;
+                render();
+              }
+            },
+            onRevert: async () => {
+              state.subtitleTransBusy = true;
+              render();
+              try {
+                const updated = await api(
+                  `project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  {method: "POST", body: JSON.stringify({language: sub.activeLanguage || "", revert: true})},
+                );
+                state.subtitleRefineStatus = "Reverted to pre-refinement subtitles.";
+                if (updated) onSubtitleUpdate?.(updated);
+              } catch (err) {
+                state.subtitleRefineStatus = err?.message || "Revert failed.";
+              } finally {
+                state.subtitleTransBusy = false;
+                render();
+              }
+            },
+          });
+
+          row.append(h("div", {class: "gen-subtitle-panel"}, translateCol, refineCol));
+        }
+        return row;
+      })(),
     ];
 
     if (info.visuals.available) {
