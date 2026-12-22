@@ -660,79 +660,68 @@ export function createGenerationCenter({
           };
           mountPicker();
 
-          const translateCol = h("div", {class: "stack tight"},
-            h("strong", {class: "small"}, "Subtitle Translation"),
-            h("label", {class: "stack tight"},
-              h("span", {class: "small muted"}, "Target language"),
-              langSelect),
-            pickerHost,
-            h("div", {class: "row gap-sm"},
-              h("button", {
-                type: "button",
-                class: "btn primary sm",
-                disabled: Boolean(state.subtitleTransBusy),
-                onclick: async () => {
-                  state.subtitleTransBusy = true;
-                  state.subtitleTransStatus = `Translating subtitles to ${chosenLang}…`;
-                  render();
-                  try {
-                    const body = SubtitleKit.buildTranslationOptions({
-                      language: chosenLang,
-                      translator: chosenTrans,
-                      model: chosenModel,
-                      includeContext: includeCtx,
-                    });
-                    const updated = await api(
-                      `/project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
-                      {method: "POST", body: JSON.stringify(body)},
-                    );
-                    state.subtitleTransStatus = `Translated to ${chosenLang}.`;
-                    if (updated) onSubtitleUpdate?.(updated);
-                  } catch (err) {
-                    state.subtitleTransStatus = err?.message || "Translation failed.";
-                  } finally {
-                    state.subtitleTransBusy = false;
-                    render();
-                  }
-                },
-              }, state.subtitleTransBusy ? "Translating…" : (sub.hasActive ? "Re-translate" : "Translate subtitles"))),
-            state.subtitleTransStatus ? h("p", {class: "small muted", style: "margin:0"}, state.subtitleTransStatus) : null);
-
-          const refineCol = SubtitleKit.renderRefinerPanel({
-            hasTranslations: sub.hasActive,
-            wordAligned: sub.wordAligned,
-            canRevert: sub.canRevert,
-            busy: Boolean(state.subtitleTransBusy),
-            statusText: state.subtitleRefineStatus || "",
-            onRefine: async ({target, preset, instruction, allow_split}) => {
+          let withRefine = state.subtitleWithRefine !== false;
+          let refineNote = state.subtitleRefineNote || "";
+          const noteInput = h("input", {
+            type: "text",
+            class: "field",
+            value: refineNote,
+            placeholder: "Optional note (e.g. keep names in English)",
+            "aria-label": "Optional translation & refine note",
+            hidden: !withRefine,
+            disabled: Boolean(state.subtitleTransBusy),
+            oninput: (e) => {
+              refineNote = e.target.value;
+              state.subtitleRefineNote = refineNote;
+            },
+          });
+          const goBtn = h("button", {
+            type: "button",
+            class: "btn primary sm",
+            disabled: Boolean(state.subtitleTransBusy),
+            onclick: async () => {
               state.subtitleTransBusy = true;
-              state.subtitleRefineStatus = "Refining subtitles with LLM…";
+              state.subtitleTransStatus = withRefine
+                ? `Translating, splitting & polishing (${chosenLang})…`
+                : `Translating subtitles to ${chosenLang}…`;
               render();
               try {
+                const body = {
+                  ...SubtitleKit.buildTranslationOptions({
+                    language: chosenLang,
+                    translator: chosenTrans,
+                    model: chosenModel,
+                    includeContext: includeCtx,
+                  }),
+                  refine: withRefine,
+                  allow_split: withRefine,
+                  instruction: withRefine ? refineNote.trim() : "",
+                };
                 const updated = await api(
-                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
-                  {
-                    method: "POST",
-                    body: JSON.stringify({
-                      language: sub.activeLanguage || chosenLang,
-                      target,
-                      preset,
-                      instruction,
-                      allow_split,
-                    }),
-                  },
+                  `/project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
+                  {method: "POST", body: JSON.stringify(body)},
                 );
-                const rr = updated?.refine_result || {};
-                state.subtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed${rr.split_count ? `, ${rr.split_count} split` : ""}).`;
+                const rr = updated?.refine_result;
+                state.subtitleTransStatus = rr
+                  ? `Done · ${chosenLang} (${rr.split_count ? `${rr.split_count} split, ` : ""}${rr.changed_count ?? 0} polished).`
+                  : `Translated to ${chosenLang}.`;
                 if (updated) onSubtitleUpdate?.(updated);
               } catch (err) {
-                state.subtitleRefineStatus = err?.message || "Refinement failed.";
+                state.subtitleTransStatus = err?.message || "Translation failed.";
               } finally {
                 state.subtitleTransBusy = false;
                 render();
               }
             },
-            onRevert: async () => {
+          }, state.subtitleTransBusy
+            ? (withRefine ? "Translating & refining…" : "Translating…")
+            : (withRefine ? "Translate & Refine" : "Translate subtitles"));
+
+          const revertBtn = sub.canRevert ? h("button", {
+            type: "button",
+            class: "btn sm",
+            disabled: Boolean(state.subtitleTransBusy),
+            onclick: async () => {
               state.subtitleTransBusy = true;
               render();
               try {
@@ -740,18 +729,47 @@ export function createGenerationCenter({
                   `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
                   {method: "POST", body: JSON.stringify({language: sub.activeLanguage || "", revert: true})},
                 );
-                state.subtitleRefineStatus = "Reverted to pre-refinement subtitles.";
+                state.subtitleTransStatus = "Reverted to unrefined translation.";
                 if (updated) onSubtitleUpdate?.(updated);
               } catch (err) {
-                state.subtitleRefineStatus = err?.message || "Revert failed.";
+                state.subtitleTransStatus = err?.message || "Revert failed.";
               } finally {
                 state.subtitleTransBusy = false;
                 render();
               }
             },
-          });
+          }, "Revert") : null;
 
-          row.append(h("div", {class: "gen-subtitle-panel"}, translateCol, refineCol));
+          const alignPill = sub.wordAligned
+            ? h("span", {class: "h3-align-pill is-ready"}, "✓ Word-aligned")
+            : h("span", {class: "h3-align-pill is-warn"}, "Run Time words first");
+
+          const oneGoCol = h("div", {class: "stack tight"},
+            h("div", {class: "row between gap-sm"},
+              h("strong", {class: "small"}, "One-go Translate, Split & Polish"),
+              alignPill),
+            h("label", {class: "stack tight"},
+              h("span", {class: "small muted"}, "Target language"),
+              langSelect),
+            pickerHost,
+            h("label", {class: "check-row small h3-refiner-split-opt"},
+              h("input", {
+                type: "checkbox",
+                checked: withRefine,
+                disabled: Boolean(state.subtitleTransBusy),
+                onchange: (e) => {
+                  withRefine = e.target.checked;
+                  state.subtitleWithRefine = withRefine;
+                  noteInput.hidden = !withRefine;
+                  goBtn.textContent = withRefine ? "Translate & Refine" : "Translate subtitles";
+                },
+              }),
+              h("span", {}, "Split long lines & polish with LLM (keeps spoken words verbatim)")),
+            noteInput,
+            h("div", {class: "row gap-sm h3-refiner-actions"}, goBtn, revertBtn),
+            state.subtitleTransStatus ? h("p", {class: "small muted h3-sub-status"}, state.subtitleTransStatus) : null);
+
+          row.append(h("div", {class: "gen-subtitle-panel"}, oneGoCol));
         }
         return row;
       })(),

@@ -247,6 +247,28 @@ def install_subtitle_routes(
         )
         digest = _base_digest(lines)
         texts = [str(ln.get("translation") or "") for ln in res.lines]
+        do_refine = bool(body.get("refine", False))
+        refined_lines = None
+        refine_summary = None
+        if do_refine:
+            enriched = [{**ln, "translation": t} for ln, t in zip(lines, texts, strict=True)]
+            ref = refine_subtitles(
+                enriched,
+                target="bilingual",
+                preset=str(body.get("preset") or "natural"),
+                instruction=str(body.get("instruction") or ""),
+                target_language=language,
+                allow_split=bool(body.get("allow_split", True)),
+                backend="gemini" if res.translator == "gemini" else "llm",
+                model=res.model if res.translator == "gemini" else "",
+                gemini_api_key=str(body.get("gemini_api_key") or ""),
+            )
+            refined_lines = ref.lines
+            refine_summary = {
+                "model": ref.model,
+                "changed_count": ref.changed_count,
+                "split_count": ref.split_count,
+            }
         with editing(store, name, bump="render") as data:
             cache = dict(data.get("subtitle_translations") or {})
             cache[language] = {
@@ -254,13 +276,26 @@ def install_subtitle_routes(
                 "translator": res.translator,
                 "model": res.model,
                 "texts": texts,
-                "refined": False,
+                "refined": bool(do_refine),
             }
             data["subtitle_translations"] = cache
             data["video_subtitle_translation_language"] = language
             if not data.get("video_subtitle_translation_display"):
                 data["video_subtitle_translation_display"] = DEFAULT_TRANSLATION_DISPLAY
-        return payload(owner, name)
+            if refined_lines is not None:
+                data["subtitle_refined_lines"] = {
+                    "source": digest,
+                    "language": language,
+                    "lines": refined_lines,
+                }
+            else:
+                # Clear stale refined lines when re-translating without refine.
+                if isinstance(data.get("subtitle_refined_lines"), dict) and data["subtitle_refined_lines"].get("language") == language:
+                    data.pop("subtitle_refined_lines", None)
+        out = payload(owner, name)
+        if refine_summary is not None:
+            out = {**out, "refine_result": refine_summary}
+        return out
 
     @app.put(f"{api}/project/subtitles/translations", include_in_schema=False)
     @guarded

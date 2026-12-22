@@ -107,6 +107,14 @@ def _build_prompt(
 
     if target == "bilingual":
         rules.append(
+            "CRITICAL: Keep every original spoken word in \"text\" strictly VERBATIM (do NOT rephrase, drop, or rewrite spoken words, because they are aligned to the audio)."
+        )
+        if preset == "split_long" or "split" in instruction.lower() or True:
+            rules.append(
+                "For long lines (roughly over 75 Latin chars or 32 CJK chars), insert ' || ' at natural sentence/clause boundaries in \"text\" and the exact same number of matching ' || ' splits in \"translation\" (keep short lines unsplit)."
+            )
+        rules.append(
+            "Polish \"translation\" so it is natural, concise, and aligned 1:1 with each split of \"text\". "
             "Return a JSON array of objects, each with keys {\"text\": \"...\", \"translation\": \"...\"} "
             "matching the exact input count."
         )

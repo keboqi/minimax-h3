@@ -910,42 +910,96 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           });
           SubtitleKit.populateLanguageSelect(langSelect, languages, chosenLang);
 
-          const statusEl = h("p", {class: "small muted", style: "margin:0"}, state.subtitleTransStatus || "");
+          const wordAligned = Boolean(state.project?.result?.word_timing);
+          let withRefine = state.subtitleWithRefine !== false;
+          let refineNote = state.subtitleRefineNote || "";
+
+          const statusEl = h("p", {class: "small muted h3-sub-status"}, state.subtitleTransStatus || "");
+          const noteInput = h("input", {
+            type: "text",
+            class: "field",
+            value: refineNote,
+            placeholder: "Optional note (e.g. keep names in English)",
+            "aria-label": "Optional translation & refine note",
+            hidden: !withRefine,
+            disabled: Boolean(state.subtitleTransBusy),
+            oninput: (e) => {
+              refineNote = e.target.value;
+              state.subtitleRefineNote = refineNote;
+            },
+          });
           const translateBtn = h("button", {
             type: "button",
             class: "btn primary sm",
             disabled: Boolean(state.subtitleTransBusy),
             onclick: async () => {
               state.subtitleTransBusy = true;
-              state.subtitleTransStatus = `Translating subtitles to ${chosenLang}…`;
-              statusEl.textContent = state.subtitleTransStatus;
-              translateBtn.disabled = true;
+              state.subtitlePopoverOpen = true;
+              state.subtitleTransStatus = withRefine
+                ? `Translating, splitting & polishing (${chosenLang})…`
+                : `Translating subtitles to ${chosenLang}…`;
+              renderPlayer();
               try {
-                const body = SubtitleKit.buildTranslationOptions({
-                  language: chosenLang,
-                  translator: chosenTrans,
-                  model: chosenModel,
-                  includeContext: includeCtx,
-                });
+                const body = {
+                  ...SubtitleKit.buildTranslationOptions({
+                    language: chosenLang,
+                    translator: chosenTrans,
+                    model: chosenModel,
+                    includeContext: includeCtx,
+                  }),
+                  refine: withRefine,
+                  allow_split: withRefine,
+                  instruction: withRefine ? refineNote.trim() : "",
+                };
                 const updated = await api(
                   `/project/subtitles/translate?name=${encodeURIComponent(state.project.name)}`,
                   {method: "POST", body: JSON.stringify(body)},
                 );
-                state.subtitleTransStatus = `Translated to ${chosenLang}.`;
+                const rr = updated?.refine_result;
+                state.subtitleTransStatus = rr
+                  ? `Done · ${chosenLang} (${rr.split_count ? `${rr.split_count} split, ` : ""}${rr.changed_count ?? 0} polished).`
+                  : `Translated to ${chosenLang}.`;
                 if (updated) {
                   state.project = updated;
-                  renderPlayer();
                   sync();
                 }
               } catch (err) {
                 state.subtitleTransStatus = err?.message || "Translation failed.";
-                statusEl.textContent = state.subtitleTransStatus;
               } finally {
                 state.subtitleTransBusy = false;
-                translateBtn.disabled = false;
+                renderPlayer();
               }
             },
-          }, state.subtitleTransBusy ? "Translating…" : (hasTrans ? "Re-translate" : "Translate subtitles"));
+          }, state.subtitleTransBusy
+            ? (withRefine ? "Translating & refining…" : "Translating…")
+            : (withRefine ? "Translate & Refine" : "Translate subtitles"));
+
+          const revertBtn = transInfo.can_revert ? h("button", {
+            type: "button",
+            class: "btn sm",
+            disabled: Boolean(state.subtitleTransBusy),
+            onclick: async () => {
+              state.subtitleTransBusy = true;
+              state.subtitlePopoverOpen = true;
+              renderPlayer();
+              try {
+                const updated = await api(
+                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
+                  {method: "POST", body: JSON.stringify({language: transInfo.active_language || "", revert: true})},
+                );
+                state.subtitleTransStatus = "Reverted to unrefined translation.";
+                if (updated) {
+                  state.project = updated;
+                  sync();
+                }
+              } catch (err) {
+                state.subtitleTransStatus = err?.message || "Revert failed.";
+              } finally {
+                state.subtitleTransBusy = false;
+                renderPlayer();
+              }
+            },
+          }, "Revert") : null;
 
           const pickerHost = h("div");
           const mountPicker = () => {
@@ -967,97 +1021,9 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           };
           mountPicker();
 
-          const refinerNode = SubtitleKit.renderRefinerPanel({
-            hasTranslations: hasTrans,
-            wordAligned: Boolean(state.project?.result?.word_timing),
-            canRevert: Boolean(transInfo.can_revert),
-            busy: Boolean(state.subtitleTransBusy),
-            statusText: state.subtitleRefineStatus || "",
-            showHeader: false,
-            onRefine: async ({target, preset, instruction, allow_split}) => {
-              state.subtitleTransBusy = true;
-              state.subtitlePopoverOpen = true;
-              state.subtitlePopoverTab = "refine";
-              state.subtitleRefineStatus = "Refining subtitles with LLM…";
-              renderPlayer();
-              try {
-                const updated = await api(
-                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
-                  {
-                    method: "POST",
-                    body: JSON.stringify({
-                      language: transInfo.active_language || chosenLang,
-                      target,
-                      preset,
-                      instruction,
-                      allow_split,
-                    }),
-                  },
-                );
-                const rr = updated?.refine_result || {};
-                state.subtitleRefineStatus = `Refined (${rr.changed_count ?? 0} changed${rr.split_count ? `, ${rr.split_count} split` : ""}).`;
-                if (updated) {
-                  state.project = updated;
-                  sync();
-                }
-              } catch (err) {
-                state.subtitleRefineStatus = err?.message || "Refinement failed.";
-              } finally {
-                state.subtitleTransBusy = false;
-                renderPlayer();
-              }
-            },
-            onRevert: async () => {
-              state.subtitleTransBusy = true;
-              state.subtitlePopoverOpen = true;
-              state.subtitlePopoverTab = "refine";
-              renderPlayer();
-              try {
-                const updated = await api(
-                  `/project/subtitles/refine?name=${encodeURIComponent(state.project.name)}`,
-                  {method: "POST", body: JSON.stringify({language: transInfo.active_language || "", revert: true})},
-                );
-                state.subtitleRefineStatus = "Reverted to pre-refinement subtitles.";
-                if (updated) {
-                  state.project = updated;
-                  sync();
-                }
-              } catch (err) {
-                state.subtitleRefineStatus = err?.message || "Revert failed.";
-              } finally {
-                state.subtitleTransBusy = false;
-                renderPlayer();
-              }
-            },
-          });
-
-          const activeTab = state.subtitlePopoverTab === "refine" ? "refine" : "translate";
-          const translateTabBody = h("div", {class: "stack tight", hidden: activeTab !== "translate"},
-            h("label", {class: "stack tight"},
-              h("span", {class: "small muted"}, "Target language"),
-              langSelect),
-            pickerHost,
-            h("div", {class: "row gap-sm h3-refiner-actions"}, translateBtn),
-            statusEl);
-          const refineTabBody = h("div", {class: "stack tight", hidden: activeTab !== "refine"}, refinerNode);
-
-          const tabBtn = (id, label) => h("button", {
-            type: "button",
-            class: "h3-sub-tab",
-            "aria-pressed": String(activeTab === id),
-            onclick: () => {
-              state.subtitlePopoverTab = id;
-              translateTabBody.hidden = id !== "translate";
-              refineTabBody.hidden = id !== "refine";
-              for (const b of tabBar.querySelectorAll("button")) {
-                b.setAttribute("aria-pressed", String(b.dataset.tab === id));
-              }
-            },
-            "data-tab": id,
-          }, label);
-          const tabBar = h("div", {class: "seg h3-sub-tabs", role: "tablist", "aria-label": "Subtitle tools"},
-            tabBtn("translate", hasTrans ? `Translate · ${transInfo.active_language}` : "Translate"),
-            tabBtn("refine", "LLM Refine"));
+          const alignPill = wordAligned
+            ? h("span", {class: "h3-align-pill is-ready", title: "Word-level timestamps active: splits stay exact"}, "✓ Word-aligned")
+            : h("span", {class: "h3-align-pill is-warn", title: "Run Time words first for exact split & karaoke timing"}, "Run Time words first");
 
           const menuEl = h("details", {
             class: "menu subtitle-translate-menu",
@@ -1065,12 +1031,35 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
             open: Boolean(state.subtitlePopoverOpen),
             ontoggle: (e) => { state.subtitlePopoverOpen = Boolean(e.target.open); },
           },
-            h("summary", {class: "btn btn-small", title: "Translate or refine subtitles with LLM"},
+            h("summary", {class: "btn btn-small", title: "Translate, split & polish subtitles"},
               hasTrans ? `🌐 ${transInfo.active_language}` : "🌐 Translate"),
             h("div", {class: "menu-items subtitle-translate-popover"},
-              tabBar,
-              translateTabBody,
-              refineTabBody));
+              h("div", {class: "row between gap-sm"},
+                h("strong", {class: "small"}, "Subtitle Translation"),
+                alignPill),
+              h("label", {class: "stack tight"},
+                h("span", {class: "small muted"}, "Target language"),
+                langSelect),
+              pickerHost,
+              h("label", {
+                class: "check-row small h3-refiner-split-opt",
+                title: "In one pass: keep spoken original words verbatim, split long sentences on word timestamps, and polish translations for screen",
+              },
+                h("input", {
+                  type: "checkbox",
+                  checked: withRefine,
+                  disabled: Boolean(state.subtitleTransBusy),
+                  onchange: (e) => {
+                    withRefine = e.target.checked;
+                    state.subtitleWithRefine = withRefine;
+                    noteInput.hidden = !withRefine;
+                    translateBtn.textContent = withRefine ? "Translate & Refine" : "Translate subtitles";
+                  },
+                }),
+                h("span", {}, "Split long lines & polish with LLM")),
+              noteInput,
+              h("div", {class: "row gap-sm h3-refiner-actions"}, translateBtn, revertBtn),
+              statusEl));
           controls.push(menuEl);
         }
         return controls.length ? h("div", {class: "row gap-sm subtitle-translation-bar", style: "display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap"}, ...controls) : null;
