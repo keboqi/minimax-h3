@@ -96,3 +96,24 @@ When verifying locally on `http://127.0.0.1:<port>/soundstage/`:
    - All async HyperFrame/video readiness (`syncStageHyperframe(..., {exact: true})`) and `<svg><foreignObject>` rasterization (`vw`/`vh` → `px`) complete **before** `paintStage()` so the WebGPU swap-chain texture never expires before `VideoFrame` capture.
    - Still-to-still dissolves are skipped across `motion` shots.
    - RPG Box / Visual Novel / Cinematic exports include word-boundary wrapping and live-matching per-word karaoke highlighting (`#8ee6cf` spoken + `rgba(142, 230, 207, 0.26)` active-word pill).
+
+---
+
+## 6. Subtitle Translation & Bilingual Refinement
+
+Soundstage supports unified subtitle translation, display modes, word-aligned splitting, and LLM or manual refinement without regenerating speech audio (`h3_ui/soundstage/page_subtitles.py`, `h3_app/subtitle_refiner.py`):
+
+- **Project data keys**:
+  - Display settings: `video_subtitle_translation_language` (e.g. `"Chinese"`), `video_subtitle_translation_display` (`"original"` | `"translated"` | `"bilingual"`), `video_subtitle_bilingual_order` (`"original_first"` | `"translation_first"`), `video_subtitle_auto_split` (`bool`).
+  - Cached translations: `data["subtitle_translations"][language] = {"source": digest, "translator": ..., "model": ..., "texts": [...], "refined": True|False, "previous_texts": [...]}` where `len(texts) == len(base_lines)` and `digest = source_digest([{"text": str(ln.get("text") or "")} for ln in base_lines])`.
+  - Refined/split lines (takes precedence when `source == digest` and `language` matches): `data["subtitle_refined_lines"] = {"source": digest, "language": language, "lines": [...], "previous_lines": [...]}`. Each line preserves `speaker`, `take`, `start`, `end`, `text`, `translation`, and projected `words` timings (split via `_slice_words_for_pages` / `h3_app.subtitle_refiner`).
+  - Original-only edits (unsplit): `data["subtitle_overrides"] = {"source": digest, "texts": [...], "previous_texts": [...]}`.
+- **API routes**:
+  - `POST /soundstage/api/project/subtitles/translate`: translates `timeline_payload(result_settings(audio))["lines"]` and optionally runs one-go bilingual refinement (`refine=True`, `preset`, `allow_split=True`).
+  - `PUT /soundstage/api/project/subtitles/translations`: saves manual per-line translations (`texts` matching `len(base_lines)`) or deletes a cached language (`delete=True`).
+  - `POST /soundstage/api/project/subtitles/refine`: runs `refine_subtitles` (`target="bilingual"|"translation"|"original"`, `preset="natural"|"concise"|"punctuation"|"split_long"`, `allow_split=True|False`) or reverts (`revert=True`) using `previous_lines` / `previous_texts`.
+- **Quality invariants**:
+  1. Always compute `digest` from `timeline_payload(result_settings(audio))["lines"]`; stale digests are silently ignored at playback.
+  2. When splitting long lines (~> 10–12s or > 90 Latin / 36 CJK chars), split at natural sentence or clause boundaries and guarantee **exact 1:1 clause alignment** between `text` and `translation` on every split segment.
+  3. Keep original spoken words in `text` verbatim (only fix stray spaces before punctuation like `word ,` / `word .` / `word :` left by Drama 3 tags) so word-level karaoke timings stay locked to speech.
+  4. Preserve `previous_lines` / `previous_texts` when updating so the UI Revert button works cleanly.

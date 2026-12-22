@@ -481,6 +481,42 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
             except Exception as exc:
                 errors.append(f"Shot {sid} WebGPU effect stack invalid: {exc}")
 
+    # 5. Subtitle translation & bilingual refinement checks (when spoken audio exists)
+    if spoken_audio is not None:
+        from h3_app.storyboard.subtitles import source_digest
+        from h3_ui.soundstage.page_common import timeline_payload
+
+        base_lines = (timeline_payload(result_settings(spoken_audio)) or {}).get("lines") or []
+        base_digest = source_digest([{"text": str(ln.get("text") or "")} for ln in base_lines]) if base_lines else ""
+        active_lang = str(data.get("video_subtitle_translation_language") or "").strip()
+        trans_cache = data.get("subtitle_translations") if isinstance(data.get("subtitle_translations"), dict) else {}
+        if active_lang and active_lang in trans_cache:
+            trec = trans_cache[active_lang]
+            if isinstance(trec, dict):
+                if trec.get("source") and base_digest and trec["source"] != base_digest:
+                    warnings.append(f"Subtitle translation for '{active_lang}' has a stale source digest (audio mix changed).")
+                ttexts = trec.get("texts") or []
+                if base_lines and len(ttexts) != len(base_lines):
+                    errors.append(f"Subtitle translation for '{active_lang}' has {len(ttexts)} entries, expected {len(base_lines)}.")
+                empty_tr = sum(1 for t in ttexts if not str(t or "").strip())
+                if empty_tr:
+                    warnings.append(f"Subtitle translation for '{active_lang}' has {empty_tr} blank line(s).")
+        refined_rec = data.get("subtitle_refined_lines") if isinstance(data.get("subtitle_refined_lines"), dict) else None
+        if refined_rec and isinstance(refined_rec.get("lines"), list) and refined_rec["lines"]:
+            if refined_rec.get("source") and base_digest and refined_rec["source"] != base_digest:
+                warnings.append("subtitle_refined_lines has a stale source digest (will be ignored at playback).")
+            rlines = refined_rec["lines"]
+            stray_punct = sum(1 for ln in rlines if re.search(r"\s+[,.;:!?](?:\s|$)", str(ln.get("text") or "")))
+            if stray_punct:
+                warnings.append(f"subtitle_refined_lines has {stray_punct} line(s) with stray spaces before punctuation.")
+            long_lines = sum(1 for ln in rlines if (float(ln.get("end") or 0) - float(ln.get("start") or 0)) > 14.0)
+            if long_lines:
+                warnings.append(f"subtitle_refined_lines has {long_lines} unsplit line(s) longer than 14s.")
+            if active_lang and refined_rec.get("language") == active_lang:
+                empty_ref_tr = sum(1 for ln in rlines if not str(ln.get("translation") or "").strip())
+                if empty_ref_tr:
+                    warnings.append(f"subtitle_refined_lines ({active_lang}) has {empty_ref_tr} line(s) missing translation.")
+
     return errors, warnings
 
 
@@ -705,6 +741,12 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         f"avatar_size={50 if data.get('video_avatar_size') is None else data.get('video_avatar_size')} "
         f"box_opacity={30 if data.get('video_dialogue_opacity') is None else data.get('video_dialogue_opacity')}"
     )
+    sub_lang = str(data.get("video_subtitle_translation_language") or "").strip()
+    sub_disp = str(data.get("video_subtitle_translation_display") or "original").strip()
+    ref_rec = data.get("subtitle_refined_lines") if isinstance(data.get("subtitle_refined_lines"), dict) else None
+    if sub_lang or ref_rec:
+        ref_cnt = len(ref_rec.get("lines") or []) if ref_rec else 0
+        print(f"  Translation: lang={sub_lang or 'none'} display={sub_disp} refined_lines={ref_cnt}")
     print(f"  Bound custom avatars: {_bound_avatar_ids(data)}")
     print(f"  Inventory: {len(items)} drawn stills | {sum(1 for it in items if it.get('applied'))} with WebGPU stacks")
     print("\nShots:")
