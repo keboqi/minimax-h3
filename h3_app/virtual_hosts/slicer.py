@@ -584,9 +584,20 @@ def _filter_small_components(mask_bool: np.ndarray, min_area: int) -> np.ndarray
 
 
 def _fill_holes(mask_bool: np.ndarray) -> np.ndarray:
-    """Fill enclosed interior holes of a binary mask."""
+    """Fill enclosed interior holes of a binary mask (OpenCV floodFill fast path + SciPy fallback)."""
     if not np.any(mask_bool):
         return mask_bool
+    try:
+        import cv2
+
+        h, w = mask_bool.shape
+        padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
+        padded[1:-1, 1:-1] = mask_bool.astype(np.uint8)
+        ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
+        cv2.floodFill(padded, ff_mask, (0, 0), 2, flags=4)
+        return padded[1:-1, 1:-1] != 2
+    except Exception:
+        pass
     try:
         from scipy import ndimage
 
@@ -1093,14 +1104,24 @@ def _edit_aligner(base: np.ndarray, face: np.ndarray, *, use_sift: bool = True):
     reference = gray[y, x]
 
     sift_ref = None
+    sift_max_side = 1024
+    sift_scale = min(1.0, sift_max_side / float(max(height, width)))
     if use_sift:
         try:
             import cv2
 
+            if sift_scale < 1.0:
+                sw = max(16, int(round(width * sift_scale)))
+                sh = max(16, int(round(height * sift_scale)))
+                ref_u8 = cv2.resize(gray_u8, (sw, sh), interpolation=cv2.INTER_AREA)
+                ref_mask = cv2.resize(stationary_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
+            else:
+                ref_u8 = gray_u8
+                ref_mask = stationary_mask
             sift = cv2.SIFT_create(nfeatures=3000)
-            rkp, rdes = sift.detectAndCompute(gray_u8, stationary_mask)
+            rkp, rdes = sift.detectAndCompute(ref_u8, ref_mask)
             if rdes is not None and len(rkp) >= 12:
-                sift_ref = (cv2, sift, rkp, rdes)
+                sift_ref = (cv2, rkp, rdes, ref_mask)
         except Exception:
             sift_ref = None
 
@@ -1135,14 +1156,22 @@ def _edit_aligner(base: np.ndarray, face: np.ndarray, *, use_sift: bool = True):
 
         # Run SIFT + RANSAC similarity registration for zoom, rotation, or larger shifts.
         if sift_ref is not None:
-            cv2, sift, rkp, rdes = sift_ref
-            kp, des = sift.detectAndCompute(sample_u8, stationary_mask)
+            cv2, rkp, rdes, ref_mask = sift_ref
+            if sift_scale < 1.0:
+                sw = max(16, int(round(width * sift_scale)))
+                sh = max(16, int(round(height * sift_scale)))
+                det_u8 = cv2.resize(sample_u8, (sw, sh), interpolation=cv2.INTER_AREA)
+            else:
+                det_u8 = sample_u8
+            # Create per-call SIFT instance so parallel edit alignments are thread-safe.
+            kp, des = cv2.SIFT_create(nfeatures=3000).detectAndCompute(det_u8, ref_mask)
             if des is not None and len(kp) >= 12:
                 pairs = cv2.BFMatcher().knnMatch(des, rdes, k=2)
                 good = [m for pair in pairs if len(pair) == 2 for m, n in (pair,) if m.distance < 0.75 * n.distance]
                 if len(good) >= 10:
-                    src_pts = np.float32([kp[m.queryIdx].pt for m in good])
-                    dst_pts = np.float32([rkp[m.trainIdx].pt for m in good])
+                    inv_scale = 1.0 / sift_scale
+                    src_pts = np.float32([kp[m.queryIdx].pt for m in good]) * inv_scale
+                    dst_pts = np.float32([rkp[m.trainIdx].pt for m in good]) * inv_scale
                     matrix, inliers = cv2.estimateAffinePartial2D(
                         src_pts,
                         dst_pts,
@@ -1317,16 +1346,27 @@ def slice_and_pack_bcpuppet(
                 rgb = rgb.resize((cw, ch), Image.Resampling.NEAREST if categorical else Image.Resampling.LANCZOS)
             return np.asarray(rgb, dtype=np.uint8)
 
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+
     part_rgb = _load_aligned(partmap_path, categorical=True)
     bald_rgb = _load_aligned(bald_path)
 
-    base_rgb, fg_alpha = _chroma_key_rgba(raw_portrait, mode=cfg.chroma_mode)
-    fg_mask = fg_alpha > 20
-    if np.count_nonzero(fg_mask) < max(64, cw * ch * 0.001):
-        raise H3Error("No usable foreground remains after background removal. Choose a clearer base portrait.")
-    if _has_green_fringe(base_rgb, fg_mask):
-        warnings.append("Possible green outline. Check the base portrait against a dark background.")
-    bald_rgb, bald_alpha = _chroma_key_rgba(bald_rgb, mode=cfg.chroma_mode)
+    worker_count = max(2, min(8, os.cpu_count() or 4))
+    pool = ThreadPoolExecutor(max_workers=worker_count)
+    try:
+        base_key_fut = pool.submit(_chroma_key_rgba, raw_portrait, mode=cfg.chroma_mode)
+        bald_key_fut = pool.submit(_chroma_key_rgba, bald_rgb, mode=cfg.chroma_mode)
+        base_rgb, fg_alpha = base_key_fut.result()
+        fg_mask = fg_alpha > 20
+        if np.count_nonzero(fg_mask) < max(64, cw * ch * 0.001):
+            raise H3Error("No usable foreground remains after background removal. Choose a clearer base portrait.")
+        if _has_green_fringe(base_rgb, fg_mask):
+            warnings.append("Possible green outline. Check the base portrait against a dark background.")
+        bald_rgb, bald_alpha = bald_key_fut.result()
+    except BaseException:
+        pool.shutdown(wait=False)
+        raise
 
     partmap_align_info: dict[str, Any] | None = None
     if cfg.align_partmap:
@@ -1418,7 +1458,25 @@ def slice_and_pack_bcpuppet(
     chest_cy = chest_box[1] + chest_box[3] * 0.45
 
     textures: dict[str, bytes] = {}
+    texture_futures: dict[str, Any] = {}
     layers: list[dict[str, Any]] = []
+
+    def _queue_texture(
+        tex_name: str,
+        rgb_src: np.ndarray,
+        alpha_src: np.ndarray,
+        bbox: tuple[int, int, int, int],
+    ) -> None:
+        x, y, w, h = bbox
+        # Copy cropped slice so later in-place mutations on parent buffers cannot race.
+        crop_rgb = np.ascontiguousarray(rgb_src[y : y + h, x : x + w])
+        crop_a = np.ascontiguousarray(alpha_src[y : y + h, x : x + w])
+        texture_futures[tex_name] = pool.submit(_crop_rgba_png, crop_rgb, crop_a, (0, 0, w, h))
+
+    def _resolve_texture(tex_name: str) -> bytes:
+        if tex_name not in textures:
+            textures[tex_name] = texture_futures.pop(tex_name).result()
+        return textures[tex_name]
 
     def _add_layer(
         lid: str,
@@ -1431,7 +1489,7 @@ def slice_and_pack_bcpuppet(
         depth: float = 0.0,
         extra: dict[str, Any] | None = None,
     ) -> None:
-        textures[tex_name] = _crop_rgba_png(rgb_src, alpha_src, bbox)
+        _queue_texture(tex_name, rgb_src, alpha_src, bbox)
         entry: dict[str, Any] = {
             "id": lid,
             "texture": tex_name,
@@ -1553,6 +1611,21 @@ def slice_and_pack_bcpuppet(
     align_edit = _edit_aligner(raw_portrait, face_core_m | brows_m)
     aligned_edit_cache: dict[Path, np.ndarray] = {}
     diff_edit_cache: dict[int, np.ndarray] = {}
+
+    # Pre-load and align all distinct edit images in parallel (GIL-free OpenCV/PIL work).
+    unique_edit_paths: list[Path] = []
+    seen_edit_paths: set[Path] = set()
+    for candidate in (lids_path, *(mouth_paths or {}).values(), *(expression_paths or {}).values()):
+        if candidate is None:
+            continue
+        resolved = Path(candidate).resolve()
+        if resolved not in seen_edit_paths and resolved.is_file():
+            seen_edit_paths.add(resolved)
+            unique_edit_paths.append(resolved)
+    if len(unique_edit_paths) > 1:
+        futs = {p: pool.submit(lambda path=p: align_edit(_load_aligned(path))) for p in unique_edit_paths}
+        for p, fut in futs.items():
+            aligned_edit_cache[p] = fut.result()
 
     def _get_aligned_edit(path: Path) -> np.ndarray:
         key = Path(path).resolve()
@@ -1678,7 +1751,7 @@ def slice_and_pack_bcpuppet(
         eye_areas.append(int(np.count_nonzero(opening)))
         if not np.any(opening & lids_changed_all):
             warnings.append(f"Eye {side} shows no blink change inside its mask. Inspect lids and partmap.")
-        textures[mask_tex] = _crop_rgba_png(np.full_like(base_rgb, 255), scl_opening, e_box)
+        _queue_texture(mask_tex, np.full_like(base_rgb, 255), scl_opening, e_box)
         _add_layer(
             f"eye_{side}",
             f"textures/eye_{side}.png",
@@ -1870,10 +1943,10 @@ def slice_and_pack_bcpuppet(
                 excl = changed_by_viseme.get(vname, m_union_m) | base_mouth_stroke
                 src_rgb = _color_match_mouth_patch(src_rgb, base_rgb, m_box_base, excl, face_skin_m & face_core_m)
             fname = f"textures/mouth_{vname}.png"
-            textures[fname] = _crop_rgba_png(src_rgb, m_alpha_full, m_box_base)
+            _queue_texture(fname, src_rgb, m_alpha_full, m_box_base)
             frame_files.append(fname)
             viseme_names.append(vname)
-        if len(frame_files) > 2 and len({textures[f] for f in frame_files[1:]}) == 1:
+        if len(frame_files) > 2 and len({_resolve_texture(f) for f in frame_files[1:]}) == 1:
             warnings.append("All speaking poses are identical. Regenerate individual mouth layers for more natural speech.")
         if frame_files:
             layers.append({
@@ -1938,7 +2011,7 @@ def slice_and_pack_bcpuppet(
         ebox = _bbox_of(changed, pad=8) or face_box
         patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
         tex_main = f"textures/expr_{eid}.png"
-        textures[tex_main] = _crop_rgba_png(er_rgb, patch_a, ebox)
+        _queue_texture(tex_main, er_rgb, patch_a, ebox)
         # Talk variant blanks out BOTH the neutral mouth box AND any wider expression mouth corners
         # (per BaoCut puppet-format-spec.md §2.3: when an expression draws a wider mouth than neutral,
         # the entire expression mouth must be blanked in `talk` so speaking visemes never collide with smile corners).
@@ -1956,7 +2029,7 @@ def slice_and_pack_bcpuppet(
             blank_a = _feather_mask(_dilate_mask(blank_mask, size=cfg.expr_mouth_blank_dilate), radius=3)
             talk_a = np.round(talk_a.astype(np.float32) * (1.0 - blank_a.astype(np.float32) / 255.0)).astype(np.uint8)
         tex_talk = f"textures/expr_{eid}_talk.png"
-        textures[tex_talk] = _crop_rgba_png(er_rgb, talk_a, ebox)
+        _queue_texture(tex_talk, er_rgb, talk_a, ebox)
         expr_entry: dict[str, Any] = {
             "id": f"expr_{eid}",
             "texture": tex_main,
@@ -2038,6 +2111,12 @@ def slice_and_pack_bcpuppet(
         "expressions": expressions_meta,
         "layers": layers,
     }
+
+    try:
+        for tname in list(texture_futures):
+            _resolve_texture(tname)
+    finally:
+        pool.shutdown(wait=True)
 
     zbuf = io.BytesIO()
     with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf:
