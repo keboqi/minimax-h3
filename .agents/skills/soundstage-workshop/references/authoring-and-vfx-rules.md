@@ -59,6 +59,15 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
    - Wrap seek timestamps with `% duration` when `video.loop` is true so shots longer than a generated MiniMax H3 clip keep playing smoothly.
    - For `exact: true` export seeking, always await `video.readyState >= 2` (`loadeddata`/`canplay`) before setting `video.currentTime`.
 5. **Validation**: Always run `h3_app.soundstage.hyperframes.validate_hyperframe_html(html)` — require `ok == True` and `warnings == []`.
+6. **Speech-synced keyframes (timelines, milestones, steps, charts, callouts)**:
+   - Never leave a stock `easeOutCubic(t / (dur * 0.78))` curve on a shot where the narrator names specific years, eras, milestones, or bullet points at known spoken timestamps — it will fire 5–10s ahead of speech during intro clauses.
+   - Read exact word-level timestamps from the live project (`GET /soundstage/api/project?name=...` → `result.lines[].words.items`) or audio sidecar, convert to shot-local time (`local_t = word_start - shot.start`), and author **piecewise keyframed segments directly inside `window.__hfRenderFrame(t, dur, api)`** (keeping upcoming nodes dimmed during intro lines and sweeping rails/highlights across the exact spoken phrases).
+   - **Never** append a second `<script>` that monkey-patches `tl.seek` or `window.renderHyperframe` to remap time: live preview uses `postMessage({ type: "hf:seek", time })`, which calls `applyTime()` directly and **bypasses `tl.seek`**, causing live playback and offline export to diverge. Keeping keyframes inside `window.__hfRenderFrame` ensures identical timing in live preview, scrubbing, and export, and keeps optional `<video class="hf-video">` sync on real `localTime`.
+7. **Saving & activating custom revisions (critical)**:
+   - `resolve_hyperframe_html()` ignores saved revisions on disk and renders the stock template whenever `shot["hyperframe"]["custom"]` is `False` (writing `bundle_rev` alone does NOT activate a custom HTML bundle!).
+   - When a local Workshop is running, prefer `POST /soundstage/api/project/video/hyperframe/save?name=<PROJECT>` with `{"shot_id": ..., "html": ...}` — it saves the immutable revision bundle, sets `custom: True`, `revision`, and `content_hash`, and persists the plan atomically to the exact workspace the server is serving.
+   - If editing offline via Python, call `save_hyperframe_bundle(...)`, set `shot["hyperframe"].update({"custom": True, "revision": bundle["revision"], "content_hash": bundle["content_hash"]})`, and publish via `save_project_plan(...)`.
+   - Always verify by fetching the shot's live `hyperframe_url` (`GET /soundstage/api/video/hyperframe?...`) and confirming `custom: True`, the bumped `v=<rev>-<hash>` query param, and the expected custom script marker in the served HTML.
 
 ---
 
