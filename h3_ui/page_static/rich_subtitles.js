@@ -92,7 +92,7 @@
       bilingual_order: normalizeBilingualOrder(options.bilingual_order ?? options.bilingualOrder, "original_first"),
       secondary_size,
       secondary_karaoke: options.secondary_karaoke !== false && options.secondaryKaraoke !== false,
-      auto_split: options.auto_split !== false && options.autoSplit !== false,
+      auto_split: Boolean(options.auto_split ?? options.autoSplit ?? false),
     };
   }
 
@@ -1378,10 +1378,10 @@
           const prefixPieces = speakerLabel
             ? [{ text: `${speakerLabel}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: spec.speakerColor }]
             : null;
-          rows = wrapTimedLines(ctx, primary, innerMaxW, bodyFont, 4, prefixPieces);
+          rows = wrapTimedLines(ctx, primary, innerMaxW, bodyFont, 6, prefixPieces);
           if (rows.length <= 3) break;
         }
-        const secondary = wrapSecondaryRows(ctx, primary, innerMaxW, fontPx, 2);
+        const secondary = wrapSecondaryRows(ctx, primary, innerMaxW, fontPx, 4);
         if (!rows.length && !secondary) return false;
         blocks.push({ rows, secondary, narrator, bodyFont, speakerFont });
       } else {
@@ -1395,8 +1395,8 @@
           const prefixPieces = speakerLabel
             ? [{ text: `${speakerLabel}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: speakerAccentColor(speakerLabel) }]
             : null;
-          const rows = wrapTimedLines(ctx, line, innerMaxW, bodyFont, 2, prefixPieces);
-          const secondary = wrapSecondaryRows(ctx, line, innerMaxW, fontPx, 1);
+          const rows = wrapTimedLines(ctx, line, innerMaxW, bodyFont, 4, prefixPieces);
+          const secondary = wrapSecondaryRows(ctx, line, innerMaxW, fontPx, 2);
           if (rows.length || secondary) blocks.push({ rows, secondary, narrator, bodyFont, speakerFont });
         }
         if (!blocks.length) return false;
@@ -1514,8 +1514,8 @@
         const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
         ctx.font = fontDecl;
         const innerW = Math.max(60, laneW - padX * 2);
-        const rows = wrapTimedLines(ctx, line, innerW, fontDecl, count === 3 ? 3 : 4);
-        const secondary = wrapSecondaryRows(ctx, line, innerW, fontPx, count === 3 ? 1 : 2);
+        const rows = wrapTimedLines(ctx, line, innerW, fontDecl, count === 3 ? 4 : 6);
+        const secondary = wrapSecondaryRows(ctx, line, innerW, fontPx, count === 3 ? 2 : 4);
         const headerH = speakerLabel ? headerPx * 1.45 : 0;
         const secH = secondary ? (4 + secondary.rows.length * secondary.rowH) : 0;
         const cardH = padY * 2 + headerH + Math.max(1, rows.length) * rowH + secH;
@@ -1681,8 +1681,8 @@
         const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
         ctx.font = fontDecl;
         const innerMaxW = Math.max(1, maxBubbleW - padX * 2);
-        const rows = wrapTimedLines(ctx, line, innerMaxW, fontDecl, 4);
-        const secondary = wrapSecondaryRows(ctx, line, innerMaxW, fontPx, 2);
+        const rows = wrapTimedLines(ctx, line, innerMaxW, fontDecl, 6);
+        const secondary = wrapSecondaryRows(ctx, line, innerMaxW, fontPx, 4);
         if (!rows.length && !secondary) continue;
 
         let contentW = 0;
@@ -1829,7 +1829,7 @@
         const accent = speakerAccentColor(speakerLabel || line.speaker);
 
         // Optional bilingual secondary strip directly under kinetic words.
-        const secondary = wrapSecondaryRows(ctx, line, width * 0.86, Math.round(baseFontPx * 0.92), 2);
+        const secondary = wrapSecondaryRows(ctx, line, width * 0.86, Math.round(baseFontPx * 0.92), 4);
         if (secondary) {
           const sPadX = Math.round(secondary.fontPx * 0.7);
           const sPadY = Math.round(secondary.fontPx * 0.26);
@@ -2026,8 +2026,8 @@
         const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
         ctx.font = fontDecl;
         const innerW = Math.max(80, cardMaxW - padX * 2 - 6);
-        const rows = wrapTimedLines(ctx, line, innerW, fontDecl, multi ? 2 : 3);
-        const secondary = wrapSecondaryRows(ctx, line, innerW, fontPx, multi ? 1 : 2);
+        const rows = wrapTimedLines(ctx, line, innerW, fontDecl, multi ? 4 : 6);
+        const secondary = wrapSecondaryRows(ctx, line, innerW, fontPx, multi ? 2 : 4);
         if (!rows.length && !secondary) return;
 
         let contentW = 0;
@@ -2139,62 +2139,81 @@
 
       const baseFontPx = Math.round(Math.min(width * 0.042, Math.max(12, width * 0.020 * scale)));
       const multi = visibleLines.length > 1;
-      const fontPx = Math.max(12, Math.round(baseFontPx * (visibleLines.length >= 3 ? 0.82 : multi ? 0.90 : 1)));
-      const padX = Math.round(fontPx * 0.85);
-      const padY = Math.round(fontPx * 0.42);
+      let fontPx = Math.max(12, Math.round(baseFontPx * (visibleLines.length >= 3 ? 0.82 : multi ? 0.90 : 1)));
       const gap = width * 0.01;
       const baseW = width * (portrait ? 0.24 : 0.16);
       const fit = Math.min(avatarScale, (width * 0.34 / Math.max(1, cast.length) - gap) / baseW);
       const sw = baseW * fit, sh = height * (portrait ? 0.24 : 0.34) * fit;
       const reserve = cast.length * (sw + gap);
       const maxW = Math.min(width * spec.maxWidthFrac, width * 0.96 - reserve);
-      const innerMaxW = Math.max(80, maxW - padX * 2);
-      const rowH = fontPx * 1.38;
       const ccAlpha = boxAlpha > 0.001 ? Math.max(spec.minOpaqueAlpha, boxAlpha) : 0;
 
-      const blocks = [];
-      let totalH = 0;
-      let contentW = 0;
-      const speakerFont = `700 ${fontPx}px ${fontFamily}`;
-
-      for (const { line } of visibleLines) {
-        const narrator = lineIsNarratorStyle(line);
-        const speakerLabel = resolveDisplaySpeaker(line);
-        const bodyFont = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
-        ctx.font = bodyFont;
-        const prefixPieces = speakerLabel
-          ? [{
-              text: `● ${String(speakerLabel).toUpperCase()}: `,
-              start: null,
-              end: null,
-              isSpace: false,
-              isSpeaker: true,
-              speakerColor: speakerAccentColor(speakerLabel),
-            }]
-          : null;
-        const rows = wrapTimedLines(ctx, line, innerMaxW, bodyFont, 2, prefixPieces);
-        const secondary = wrapSecondaryRows(ctx, line, innerMaxW, fontPx, 1);
-        if (rows.length || secondary) {
-          blocks.push({ rows, secondary, narrator, bodyFont });
+      // Auto-shrink slightly when a long bilingual caption needs more than 4 rows.
+      const buildBlocks = (px) => {
+        const pX = Math.round(px * 0.85);
+        const iMaxW = Math.max(80, maxW - pX * 2);
+        const rH = px * 1.38;
+        const outBlocks = [];
+        let tH = 0;
+        let cW = 0;
+        let rowCount = 0;
+        for (const { line } of visibleLines) {
+          const narrator = lineIsNarratorStyle(line);
+          const speakerLabel = resolveDisplaySpeaker(line);
+          const bodyFont = `${narrator ? "italic " : ""}500 ${px}px ${fontFamily}`;
           ctx.font = bodyFont;
-          for (const row of rows) {
-            totalH += rowH;
-            let rw = 0;
-            for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
-            if (rw > contentW) contentW = rw;
-          }
-          if (secondary) {
-            ctx.font = secondary.font;
-            totalH += 3;
-            for (const row of secondary.rows) {
-              totalH += secondary.rowH;
+          const prefixPieces = speakerLabel
+            ? [{
+                text: `● ${String(speakerLabel).toUpperCase()}: `,
+                start: null,
+                end: null,
+                isSpace: false,
+                isSpeaker: true,
+                speakerColor: speakerAccentColor(speakerLabel),
+              }]
+            : null;
+          const rows = wrapTimedLines(ctx, line, iMaxW, bodyFont, multi ? 4 : 6, prefixPieces);
+          const secondary = wrapSecondaryRows(ctx, line, iMaxW, px, multi ? 2 : 4);
+          if (rows.length || secondary) {
+            outBlocks.push({ rows, secondary, narrator, bodyFont });
+            rowCount += rows.length + (secondary ? secondary.rows.length : 0);
+            ctx.font = bodyFont;
+            for (const row of rows) {
+              tH += rH;
               let rw = 0;
               for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
-              if (rw > contentW) contentW = rw;
+              if (rw > cW) cW = rw;
+            }
+            if (secondary) {
+              ctx.font = secondary.font;
+              tH += 3;
+              for (const row of secondary.rows) {
+                tH += secondary.rowH;
+                let rw = 0;
+                for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
+                if (rw > cW) cW = rw;
+              }
             }
           }
         }
+        return { blocks: outBlocks, totalH: tH, contentW: cW, padX: pX, rowH: rH, rowCount };
+      };
+
+      let built = buildBlocks(fontPx);
+      if (!multi && built.rowCount > 4) {
+        for (const factor of [0.88, 0.78]) {
+          fontPx = Math.max(12, Math.round(baseFontPx * factor));
+          built = buildBlocks(fontPx);
+          if (built.rowCount <= 4) break;
+        }
       }
+      const padX = built.padX;
+      const padY = Math.round(fontPx * 0.42);
+      const rowH = built.rowH;
+      const blocks = built.blocks;
+      let totalH = built.totalH;
+      let contentW = built.contentW;
+      const speakerFont = `700 ${fontPx}px ${fontFamily}`;
 
       ctx.save();
       ctx.textAlign = "left";
@@ -2403,14 +2422,14 @@
           let secondary = null;
           let headerH = 0;
           let rowH = fontPx * 1.38;
-          for (const factor of [1, 0.90, 0.80, 0.72]) {
+          for (const factor of [1, 0.90, 0.80, 0.72, 0.64]) {
             fontPx = Math.max(12, Math.round(baseFontPx * factor));
             headerH = showInsideHeader ? fontPx * (style === "cinema" ? 0.98 : 1.24) : 0;
             rowH = fontPx * 1.38;
             const fontDecl = `${fontStylePrefix}500 ${fontPx}px ${fontFamily}`;
             ctx.font = fontDecl;
-            rows = wrapTimedLines(ctx, primary, textMaxW, fontDecl, 6);
-            secondary = wrapSecondaryRows(ctx, primary, textMaxW, fontPx, 2);
+            rows = wrapTimedLines(ctx, primary, textMaxW, fontDecl, 8);
+            secondary = wrapSecondaryRows(ctx, primary, textMaxW, fontPx, 4);
             const secH = secondary ? (4 + secondary.rows.length * secondary.rowH) : 0;
             if (headerH + rows.length * rowH + secH <= availHBase + 2) break;
           }
@@ -2444,9 +2463,9 @@
             }
             const fontDecl = `${narrator ? "italic " : ""}500 ${multiFontPx}px ${fontFamily}`;
             ctx.font = fontDecl;
-            const maxRowsPerSpeaker = multiCount > 2 ? 1 : 2;
+            const maxRowsPerSpeaker = multiCount > 2 ? 2 : 4;
             const rows = wrapTimedLines(ctx, line, lineMaxW, fontDecl, maxRowsPerSpeaker);
-            const secondary = wrapSecondaryRows(ctx, line, lineMaxW, multiFontPx, 1);
+            const secondary = wrapSecondaryRows(ctx, line, lineMaxW, multiFontPx, 2);
             totalH += rows.length * rowH + (secondary ? (2 + secondary.rows.length * secondary.rowH) : 0);
             items.push({ line, narrator, spkLabel, right, label, pw, lineMaxW, fontDecl, rows, secondary });
           }
@@ -2954,7 +2973,7 @@
   function buildDubLines(cues, mode = "translation", options = {}) {
     if (!Array.isArray(cues) || !cues.length || mode === "off") return [];
     const order = normalizeBilingualOrder(options?.bilingual_order ?? options?.bilingualOrder, "translation_first");
-    const autoSplit = options?.auto_split !== false && options?.autoSplit !== false;
+    const autoSplit = Boolean(options?.auto_split ?? options?.autoSplit ?? false);
     const out = [];
     for (const cue of cues) {
       const spk = String(cue.speaker || "").trim();
@@ -3033,7 +3052,7 @@
   function buildTranslatedLines(cues, {
     display = "bilingual",
     order = "original_first",
-    autoSplit = true,
+    autoSplit = false,
     portrait = false,
     style = DEFAULT_DIALOGUE_STYLE,
   } = {}) {
@@ -3097,7 +3116,7 @@
     return buildTranslatedLines(cues, {
       display: layout,
       order: options?.bilingual_order ?? options?.bilingualOrder ?? "original_first",
-      autoSplit: options?.auto_split !== false && options?.autoSplit !== false,
+      autoSplit: Boolean(options?.auto_split ?? options?.autoSplit ?? false),
       portrait: Boolean(options?.portrait),
       style: options?.style ?? options?.subtitle_style ?? DEFAULT_DIALOGUE_STYLE,
     });

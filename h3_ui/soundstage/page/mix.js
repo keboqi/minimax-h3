@@ -807,7 +807,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               id: "subtitle-auto-split",
               type: "checkbox",
               disabled: !video.subtitles,
-              checked: video.subtitle_auto_split !== false,
+              checked: video.subtitle_auto_split === true,
               onchange: (event) => {
                 video.subtitle_auto_split = event.target.checked;
                 refreshVideoFile();

@@ -454,7 +454,7 @@
     const opts = getRichSubtitleOptions();
     const layout = state.showTranslation ? (opts.layout || opts.translation_display || "bilingual") : "original";
     const portrait = (vid.videoHeight || 0) > (vid.videoWidth || 0);
-    const buildSig = `${layout}|${opts.bilingual_order || "original_first"}|${opts.auto_split !== false}|${opts.style || "classic"}|${portrait}`;
+    const buildSig = `${layout}|${opts.bilingual_order || "original_first"}|${Boolean(opts.auto_split)}|${opts.style || "classic"}|${portrait}`;
     if (bound.buildSig !== buildSig || bound.source !== bound.cues) {
       bound.lines = globalThis.H3RichSubtitles.buildStoryboardLines(bound.cues, layout, {
         bilingual_order: opts.bilingual_order,

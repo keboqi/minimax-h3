@@ -195,7 +195,7 @@ def video_settings(data: dict, engines: list) -> dict:
                 DEFAULT_SECONDARY_SIZE if data.get("video_subtitle_secondary_size") is None
                 else data.get("video_subtitle_secondary_size")
             ),
-            "subtitle_auto_split": data.get("video_subtitle_auto_split") is not False,
+            "subtitle_auto_split": data.get("video_subtitle_auto_split") is True,
             "story_profile": normalize_story_profile(data.get("video_story_profile")),
             "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy")),
             "enhance_video_prompt": data.get("video_enhance_prompt") is not False}
@@ -623,7 +623,7 @@ def dialogue_export_config(
         "secondary_size": int(DEFAULT_SECONDARY_SIZE if sec_size is None else sec_size),
         "translation_display": str(settings.get("subtitle_translation_display") or DEFAULT_TRANSLATION_DISPLAY),
         "bilingual_order": str(settings.get("subtitle_bilingual_order") or DEFAULT_BILINGUAL_ORDER),
-        "auto_split": settings.get("subtitle_auto_split") is not False,
+        "auto_split": settings.get("subtitle_auto_split") is True,
         "translation_language": str(settings.get("subtitle_translation_language") or ""),
         "speakers": speakers,
         "lines": lines,

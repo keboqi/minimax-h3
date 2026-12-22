@@ -144,7 +144,7 @@ const bind = (root) => {
     }
     if (richOverlay && window.H3RichSubtitles) {
       const portrait = (screenEl?.clientHeight || 0) > (screenEl?.clientWidth || 0);
-      const nextSig = `${mode}|${richOptions.bilingual_order || "translation_first"}|${richOptions.auto_split !== false}|${richOptions.style || "classic"}|${portrait}`;
+      const nextSig = `${mode}|${richOptions.bilingual_order || "translation_first"}|${Boolean(richOptions.auto_split)}|${richOptions.style || "classic"}|${portrait}`;
       if (richLinesSig !== nextSig) {
         richLinesSig = nextSig;
         richLines = window.H3RichSubtitles.buildDubLines(richCues, mode, {

@@ -40,7 +40,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       cast: {voicesReady: 0, voicesTotal: 0, soundsReady: 0, soundsTotal: 0, missingVoices: 0, missingSounds: 0, ready: false},
       music: {enabled: false, ready: false, pending: false},
       speech: {ready: false, duration: 0, lines: 0, takes: 0, flagged: 0, timedWords: 0, engine: "drama3", engineLabel: "Drama 3"},
-      subtitles: {ready: false, hasActive: false, activeLanguage: "", canRevert: false, display: "bilingual", order: "original_first", autoSplit: true, wordAligned: false},
+      subtitles: {ready: false, hasActive: false, activeLanguage: "", canRevert: false, display: "bilingual", order: "original_first", autoSplit: false, wordAligned: false},
       visuals: {available: false, planned: 0, drawn: 0, needsDraw: 0, motion: 0, hybrid: 0, engine: "", engineLabel: "", isApiEngine: false, preset: "", ready: false},
       vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false,
         layersReady: 0, layersOutdated: 0, layersMissing: 0, layersTotal: 0},
@@ -231,7 +231,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       canRevert: Boolean(project.subtitle_translations?.can_revert),
       display: String(video.subtitle_translation_display || "bilingual"),
       order: String(video.subtitle_bilingual_order || "original_first"),
-      autoSplit: video.subtitle_auto_split !== false,
+      autoSplit: video.subtitle_auto_split === true,
       wordAligned: Boolean(result?.word_timing || (resultLines.length > 0 && timedWords >= resultLines.length)),
     },
     visuals: {

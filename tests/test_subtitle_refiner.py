@@ -45,12 +45,12 @@ def test_rich_subtitle_translation_display_options_and_aliases():
     })
     assert opts2.translation_display == "original"
     assert opts2.secondary_size == 110
-    assert opts2.auto_split is True
+    assert opts2.auto_split is False
 
     defaults = RichSubtitleOptions.from_dict(None)
     assert defaults.secondary_size == DEFAULT_SECONDARY_SIZE == 78
     assert defaults.bilingual_order == "original_first"
-    assert defaults.auto_split is True
+    assert defaults.auto_split is False
 
 
 def test_auto_split_long_lines_splits_bilingual_and_preserves_word_timings():

@@ -127,7 +127,7 @@ def build_soundstage_rich_lines(
         settings.get("subtitle_bilingual_order", data.get("video_subtitle_bilingual_order")),
         default=DEFAULT_BILINGUAL_ORDER,
     )
-    auto_split = settings.get("subtitle_auto_split", data.get("video_subtitle_auto_split")) is not False
+    auto_split = settings.get("subtitle_auto_split", data.get("video_subtitle_auto_split")) is True
     style = str(settings.get("subtitle_style") or "cinema").strip().lower()
     has_trans = any(str(ln.get("translation") or "").strip() for ln in enriched)
 

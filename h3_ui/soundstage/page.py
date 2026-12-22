@@ -854,7 +854,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         effective_cfg = {
             "subtitle_translation_display": layout or data.get("video_subtitle_translation_display") or "original",
             "subtitle_bilingual_order": data.get("video_subtitle_bilingual_order") or "original_first",
-            "subtitle_auto_split": data.get("video_subtitle_auto_split") is not False,
+            "subtitle_auto_split": data.get("video_subtitle_auto_split") is True,
             "subtitle_style": data.get("video_subtitle_style") or "cinema",
         }
         lines = build_soundstage_rich_lines(raw_lines, effective_data, effective_cfg)

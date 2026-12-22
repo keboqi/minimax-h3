@@ -115,7 +115,7 @@ class RichSubtitleOptions:
     bilingual_order: str = DEFAULT_BILINGUAL_ORDER
     secondary_size: int = DEFAULT_SECONDARY_SIZE
     secondary_karaoke: bool = True
-    auto_split: bool = True
+    auto_split: bool = False
 
     @property
     def uses_canvas_overlay(self) -> bool:
@@ -234,7 +234,7 @@ class RichSubtitleOptions:
             error_message="Secondary subtitle size must be a percentage.",
         )
         secondary_karaoke = bool(raw.get("secondary_karaoke", True))
-        auto_split = bool(raw.get("auto_split", True))
+        auto_split = bool(raw.get("auto_split", False))
         return cls(
             style=style,
             size=size,

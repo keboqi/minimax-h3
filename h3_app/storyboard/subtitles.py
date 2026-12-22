@@ -81,7 +81,7 @@ class SubtitleExportOptions:
     bilingual_order: str = DEFAULT_BILINGUAL_ORDER
     secondary_size: int = DEFAULT_SECONDARY_SIZE
     secondary_karaoke: bool = True
-    auto_split: bool = True
+    auto_split: bool = False
 
     def rich_options(self) -> RichSubtitleOptions:
         return RichSubtitleOptions(**{f.name: getattr(self, f.name) for f in fields(RichSubtitleOptions)})

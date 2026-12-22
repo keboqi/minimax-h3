@@ -944,7 +944,7 @@ export function startWorkspace() {
     const subStyle = videoCfg.subtitle_style || DEFAULT_DIALOGUE_STYLE;
     const displayMode = videoCfg.subtitle_translation_display || "bilingual";
     const bilingualOrder = videoCfg.subtitle_bilingual_order || "original_first";
-    const autoSplit = videoCfg.subtitle_auto_split !== false;
+    const autoSplit = videoCfg.subtitle_auto_split === true;
     const RS = window.H3RichSubtitles;
     let displayLines = result.lines;
     if (RS?.buildTranslatedLines && Array.isArray(result.lines)) {

@@ -1079,7 +1079,7 @@ export async function renderMP4(options) {
     const exportLines = buildTranslatedLines(options.result.lines || [], {
       display: video.subtitle_translation_display || "bilingual",
       order: video.subtitle_bilingual_order || "original_first",
-      autoSplit: video.subtitle_auto_split !== false,
+      autoSplit: video.subtitle_auto_split === true,
       portrait: height > width,
       style: dialogueStyle,
     });

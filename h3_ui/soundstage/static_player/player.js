@@ -258,7 +258,7 @@ function setupSubtitles(scene, portrait, schedule) {
   let secondarySize = Number.isFinite(Number(dialogue.secondary_size)) ? Number(dialogue.secondary_size) : 78;
   let translationDisplay = dialogue.translation_display || "bilingual";
   const bilingualOrder = dialogue.bilingual_order || "original_first";
-  const autoSplit = dialogue.auto_split !== false;
+  const autoSplit = dialogue.auto_split === true;
   const rawLines = Array.isArray(dialogue.raw_lines) ? dialogue.raw_lines : null;
   const hasViewerTranslations = Boolean(rawLines && rawLines.some((ln) => Boolean(String(ln?.translation || "").trim())));
   let activeLinesList = lines;
