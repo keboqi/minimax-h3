@@ -77,7 +77,8 @@ export const app = {
 };
 
 function defaults(boot) {
-  const local = (key, cloud) => (boot.gpu ? key : cloud);
+  const hasLocalTools = Boolean(boot.gpu || boot.local_tools);
+  const local = (key, cloud) => (hasLocalTools ? key : cloud);
   return {
     source_language: "Auto-detect", target_language: "English", style: boot.default_style, notes: "",
     pipeline: local(boot.pipelines[0].key, boot.pipelines.find((p) => p.cloud)?.key),
@@ -214,9 +215,14 @@ function renderTop() {
   if (deleteBtn) deleteBtn.hidden = !current;
   document.title = `Dubbing${current ? ` · ${current}` : ""}`;
   const mode = document.getElementById("mode");
-  mode.dataset.mode = app.boot.gpu ? "studio" : "workshop";
-  mode.innerHTML = `<span class="dot ${app.boot.gpu ? "ready" : "prepare"}"></span>${app.boot.gpu ? "GPU ready" : "Workshop · Prepare only"}`;
-  document.getElementById("banner").hidden = app.boot.gpu;
+  const hasLocalTools = Boolean(app.boot.gpu || app.boot.local_tools);
+  mode.dataset.mode = app.boot.gpu ? "studio" : hasLocalTools ? "local-gpu" : "workshop";
+  mode.innerHTML = `<span class="dot ${hasLocalTools ? "ready" : "prepare"}"></span>${app.boot.gpu ? "GPU ready" : hasLocalTools ? "Local GPU · ASR & tools" : "Workshop · Prepare only"}`;
+  const banner = document.getElementById("banner");
+  banner.hidden = app.boot.gpu;
+  if (!app.boot.gpu && hasLocalTools) {
+    banner.textContent = "Local GPU active: Qwen3-ASR, Cohere Transcribe 2.0, speaker diarization, vocal separation, Hy-MT2 translation, and word alignment run locally. Voice dubbing & lip sync require full GPU Studio.";
+  }
   document.getElementById("auto-dub").disabled = !app.boot.gpu || !!app.runs.auto?.active;
 }
 

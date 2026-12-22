@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # MiniMax H3 fixed-default launcher.
 #
-#   bash run_h3.sh [--prepare GROUPS | --no-prepare] [--workshop]
+#   bash run_h3.sh [--prepare GROUPS | --no-prepare] [--workshop | --local-studio]
 #
 # Optional background model preparation can download default models alongside
 # setup, ComfyUI and Gradio when requested with --prepare or H3_PREPARE_MODELS.
@@ -12,6 +12,8 @@ set -Eeuo pipefail
 # H3_PREPARE_MODELS sets the same list. Default is none (download on first use).
 # --workshop (or H3_APP=workshop) starts the Prism Workshop instead: media and
 # storyboards on the same folders, without ComfyUI, models or a GPU.
+# --local-studio (or H3_APP=local-studio) starts Prism Studio locally with
+# capability-gated local GPU support and no ComfyUI requirement.
 
 usage() {
   sed -n '6,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -19,8 +21,8 @@ usage() {
 
 validate_launcher_options() {
   case "${APP,,}" in
-    studio|workshop) APP="${APP,,}" ;;
-    *) printf '[h3-run error] Unknown app: %s (use studio or workshop)\n' "$APP" >&2; exit 2 ;;
+    studio|workshop|local-studio|local_studio) APP="${APP,,}" ;;
+    *) printf '[h3-run error] Unknown app: %s (use studio, local-studio, or workshop)\n' "$APP" >&2; exit 2 ;;
   esac
   # Reject a typo now rather than in the background after setup.
   for group in ${PREPARE_MODELS//,/ }; do
@@ -41,6 +43,7 @@ while (( $# )); do
     --prepare=*) PREPARE_MODELS="${1#*=}"; PREPARE_CLI_SET=1; shift ;;
     --no-prepare) PREPARE_MODELS="none"; PREPARE_CLI_SET=1; shift ;;
     --workshop) APP="workshop"; APP_CLI_SET=1; shift ;;
+    --local-studio) APP="local-studio"; APP_CLI_SET=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf '[h3-run error] Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -516,6 +519,17 @@ PY
   exec "$PYTHON_BIN" -u -m h3_workshop
 }
 
+run_local_studio() {
+  free_port "$GRADIO_SERVER_PORT"
+  export COMFY_DIR GRADIO_OUTPUT_DIR GRADIO_SERVER_NAME GRADIO_SERVER_PORT ENABLE_CLOUDFLARE_TUNNEL GRADIO_SHARE
+  export H3_LOCAL_STUDIO="1"
+  export H3_LOCAL_GPU="${H3_LOCAL_GPU:-auto}"
+  export H3_COMFY_ENABLED="${H3_COMFY_ENABLED:-0}"
+  log "Starting Prism Studio (Local Studio mode · capability-gated local GPU, ComfyUI=${H3_COMFY_ENABLED})"
+  cd "$SCRIPT_DIR"
+  exec "$PYTHON_BIN" -u "$SCRIPT_DIR/gradio_app.py" --local
+}
+
 command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "python3 is required"
 [[ -f "$SCRIPT_DIR/setup_h3.py" ]] || die "Missing setup_h3.py"
 ensure_repo_integrity
@@ -533,6 +547,7 @@ log "Runtime Python: $PYTHON_BIN"
 ensure_ffmpeg
 ensure_tailscale
 [[ "$APP" == "workshop" ]] && run_workshop
+[[ "$APP" == "local-studio" || "$APP" == "local_studio" ]] && run_local_studio
 ensure_python_headers
 report_sglang_sleep
 

@@ -38,6 +38,7 @@ _MANAGER = SingleBundleWorker(
         fingerprint=fingerprint,
         install_commands=install_commands,
         weights_ready=layout.weights_ready,
+        local_gpu_capability="unlimited_svg",
     )
 )
 

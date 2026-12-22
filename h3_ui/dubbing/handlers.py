@@ -37,6 +37,7 @@ from h3_app.dubbing.results import load_result, player_folder
 from h3_app.errors import H3Error
 from h3_app.generation.services import GenerationServices
 from h3_app.jobs import JobCancelled, record_failure
+from h3_gpu import supports_local_assist
 
 from . import presenters
 from .share import share_path
@@ -176,16 +177,33 @@ class DubbingHandlers:
 
         return resolve_hf_token()
 
-    def _gpu(self, run):
+    def _has_local_dub_tools(self) -> bool:
+        return bool(self.services.gpu or supports_local_assist("dub_tools"))
+
+    def _pipeline_capability(self, transcription: str) -> str | None:
+        if transcription == pipeline.PIPELINE_LOCAL:
+            return "dub_tools"
+        if transcription == pipeline.PIPELINE_COHERE:
+            return "cohere_transcribe"
+        if transcription == pipeline.PIPELINE_MOSS:
+            return "moss_asr"
+        if transcription == pipeline.PIPELINE_NEMOTRON:
+            return "nemotron_asr"
+        return None
+
+    def _gpu(self, run, *, capability: str | None = None):
         """Shared keyword arguments for pipeline steps."""
-        if not self.services.gpu:
+        allowed = bool(self.services.gpu) or (
+            capability is not None and supports_local_assist(capability)
+        )
+        if not allowed:
             raise H3Error("Open this project in Studio to transcribe, translate or generate audio.")
         return run(runtime=self._runtime(), free_gpu=self.services.free_gpu, hf_token=self._hf_token())
 
-    def _cloud(self, run, *, without_gpu: bool):
+    def _cloud(self, run, *, without_gpu: bool, capability: str | None = None):
         """A step Workshop may run too when ``without_gpu``: it then only reaches ffmpeg and Gemini."""
-        if self.services.gpu or not without_gpu:
-            return self._gpu(run)
+        if self.services.gpu or (capability is not None and supports_local_assist(capability)) or not without_gpu:
+            return self._gpu(run, capability=capability)
         return run(runtime=self._runtime(), free_gpu=None, hf_token=None)
 
     def _failed(self, exc: BaseException) -> str:
@@ -235,7 +253,7 @@ class DubbingHandlers:
             separate=bool(separate), separator_model=str(separator_model or ""), reuse=bool(reuse),
             transcription=str(transcription or pipeline.PIPELINE_LOCAL), translate=bool(translate),
             translator=str(translator or pipeline.TRANSLATOR_HYMT),
-            target_language=str(target_language or "").strip(), cloud_only=not self.services.gpu,
+            target_language=str(target_language or "").strip(), cloud_only=not self._has_local_dub_tools(),
             drama3_tags=bool(drama3_tags), diarize_speakers=bool(diarize_speakers),
             diarization_backend=str(diarization_backend or "nemotron"),
             separate_overlaps=bool(separate_overlaps), match_voices=bool(match_voices))
@@ -907,7 +925,7 @@ class DubbingHandlers:
                 str(chosen), transcription, str(target_language or "").strip(), source_language, bool(translate),
                 translator, bool(separate), separator_model, bool(aligner), float(merge_gap), gemini_model,
                 str(api_key or ""), True, str(notes or ""), bool(reuse), bool(refine_timestamps),
-                bool(translation_context), str(manual_reply or ""), not self.services.gpu, str(style or ""),
+                bool(translation_context), str(manual_reply or ""), not self._has_local_dub_tools(), str(style or ""),
                 bool(rewrite), shorten_lines=bool(shorten_lines), readings=bool(readings), moss_backend=moss_backend,
                 moss_model=moss_model, drama3_tags=bool(drama3_tags),
                 cohere_transcript_mode=str(cohere_transcript_mode or "verbatim"),
@@ -921,8 +939,10 @@ class DubbingHandlers:
                 min_speakers=max(0, int(min_speakers or 0)),
                 max_speakers=max(0, int(max_speakers or 0)),
                 gemini_transcribe_tier=str(gemini_transcribe_tier or "free"))
+            pipe_cap = self._pipeline_capability(transcription)
             for update in self._cloud(lambda **kw: pipeline.analyze(request, **kw),
-                                      without_gpu=transcription in pipeline.CLOUD_PIPELINES):
+                                      without_gpu=transcription in pipeline.CLOUD_PIPELINES,
+                                      capability=pipe_cap or ("dub_tools" if self._has_local_dub_tools() else None)):
                 if isinstance(update, pipeline.Analysis):
                     session = update.session
                     message = update.message
@@ -967,7 +987,8 @@ class DubbingHandlers:
                                               style=str(style or ""), rewrite=bool(rewrite),
                                               shorten_lines=bool(shorten_lines), readings=bool(readings))
             for update in self._cloud(lambda **kw: pipeline.retranslate(session_id, indices, request, **kw),
-                                      without_gpu=translator == pipeline.TRANSLATOR_GEMINI):
+                                      without_gpu=translator == pipeline.TRANSLATOR_GEMINI,
+                                      capability="dub_tools" if translator != pipeline.TRANSLATOR_GEMINI else None):
                 if isinstance(update, pipeline.Analysis):
                     yield (presenters.board_value(update.session, board),
                            segment_tools.to_rows(update.session.segments), update.message)
@@ -1069,8 +1090,10 @@ class DubbingHandlers:
                 raise H3Error("Upload a video or audio file, or pick one from Media.")
             request = pipeline.AnalyzeRequest(
                 str(chosen), pipeline.PIPELINE_MANUAL, str(target_language or "").strip(), separate=bool(separate),
-                separator_model=separator_model, reuse=bool(reuse), cloud_only=not self.services.gpu)
-            for update in self._cloud(lambda **kw: pipeline.prepare_speech(request, **kw), without_gpu=True):
+                separator_model=separator_model, reuse=bool(reuse), cloud_only=not self._has_local_dub_tools())
+            for update in self._cloud(lambda **kw: pipeline.prepare_speech(request, **kw),
+                                      without_gpu=True,
+                                      capability="dub_tools" if self._has_local_dub_tools() else None):
                 if isinstance(update, Path):
                     # Sessions are private: copy into a pruned workspace staging folder for download.
                     prepared_root = sessions.sessions_dir(self._runtime()).parent / "dubbing-prepared"
@@ -1233,7 +1256,7 @@ class DubbingHandlers:
     def align_words(self, session_id):
         """Refresh the latest dub's player after generating or repairing word alignment."""
         try:
-            for update in self._gpu(lambda **kw: pipeline.align_dub_words(session_id, **kw)):
+            for update in self._gpu(lambda **kw: pipeline.align_dub_words(session_id, **kw), capability="dub_tools"):
                 if isinstance(update, pipeline.WordAlignment):
                     yield panel_update(dub_html(update.player, scope="dub")), update.message
                 else:

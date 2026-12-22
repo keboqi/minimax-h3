@@ -58,7 +58,7 @@ from h3_app.generation.requests import AceMusicFlashRequest
 from h3_app.project_transfer import clear_local_project_history_takes
 from h3_app.take_cleanup import register_project_busy_check
 from h3_app.prompt_writers.soundstage import SOUNDSTAGE_PROMPT_FAILED, DRAMA3_SCRIPT_ADVANCED
-from h3_gpu import is_cpu_only, local_gpu_summary, supports_local_gpu
+from h3_gpu import has_full_studio, is_cpu_only, local_gpu_summary, runtime_capabilities, supports_local_gpu
 
 from ..job_bindings import owned_generation
 from ..page_progress import ProgressRuns
@@ -305,9 +305,9 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     admission_lock = RLock()
 
     def has_gpu() -> bool:
-        return bool(gpu and not is_cpu_only())
+        return bool(gpu and not is_cpu_only() and has_full_studio())
 
-    if is_cpu_only():
+    if is_cpu_only() or not has_full_studio():
         gpu = False
     raw_interrupt = interrupt
     if raw_interrupt is not None:
@@ -443,6 +443,10 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         music_models = _music_models()
         return {"gpu": has_gpu(),
                 "local_gpu": local_gpu_summary(),
+                "voice_design_gpu": has_gpu() or supports_local_gpu("voice_design"),
+                "stable_audio_gpu": has_gpu() or supports_local_gpu("stable_audio"),
+                "align_gpu": has_gpu() or supports_local_gpu("dub_tools"),
+                "runtime_capabilities": runtime_capabilities(),
                 "background_music": any(m["available"] for m in music_models),
                 "music_models": music_models,
                 "tts_engines": [{"id": ENGINE_DRAMA3, "label": "Drama 3"},

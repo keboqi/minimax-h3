@@ -196,29 +196,41 @@
     const pCount = app.projects?.projects.length;
 
     // Header pill & ComfyUI actions
+    const isStudioLike = b.mode === "studio" || b.mode === "local_studio";
+    const isWorkshopGpu = b.mode === "workshop" && Boolean(b.can_unload_vram);
     const pill = $("header-status");
-    pill.className = b.mode === "studio" ? "pill status-pill" : b.mode === "workshop" ? "pill status-pill warn" : "pill status-pill muted-pill";
+    pill.className = isStudioLike || isWorkshopGpu ? "pill status-pill" : b.mode === "workshop" ? "pill status-pill warn" : "pill status-pill muted-pill";
     if (b.mode === "attention") pill.className = "pill status-pill fail";
-    $("header-status-text").textContent = b.mode === "studio" && b.gpu ? `${b.status_label} · ${b.gpu}` : (b.status_label || "System");
+    $("header-status-text").textContent = isStudioLike && b.gpu ? `${b.status_label} · ${b.gpu}` : (b.status_label || "System");
 
     $("open-comfy-link").hidden = !b.can_open_comfyui;
     $("open-comfy-disabled").hidden = Boolean(b.can_open_comfyui);
 
     // Tile 1: Runtime (rail summary + compact badge)
     const rVal = $("tile-runtime-val");
-    rVal.textContent = b.mode === "studio" ? "Connected" : b.mode === "workshop" ? "CPU Workshop" : b.mode ? "Unavailable" : "—";
-    rVal.className = b.mode === "studio" ? "ink" : b.mode === "workshop" ? "warn" : b.mode ? "fail" : "";
+    rVal.textContent = b.mode === "studio"
+      ? "Connected"
+      : b.mode === "local_studio"
+        ? "Local Studio"
+        : isWorkshopGpu
+          ? "Workshop · Local GPU"
+          : b.mode === "workshop" ? "CPU Workshop" : b.mode ? "Unavailable" : "—";
+    rVal.className = isStudioLike || isWorkshopGpu ? "ink" : b.mode === "workshop" ? "warn" : b.mode ? "fail" : "";
     $("tile-runtime-sub").textContent = b.mode === "studio"
       ? (b.gpu || "GPU worker ready")
-      : b.mode === "workshop"
-        ? "No GPU backend"
-        : b.mode ? "Backend check failed" : "";
+      : b.mode === "local_studio"
+        ? (b.gpu ? `${b.gpu} · No ComfyUI` : "Local GPU workers · No ComfyUI")
+        : isWorkshopGpu
+          ? (b.headline || "Local GPU assist enabled")
+          : b.mode === "workshop"
+            ? "No GPU backend"
+            : b.mode ? "Backend check failed" : "";
 
     const gpuBadge = $("rail-runtime-badge");
     if (gpuBadge) {
       let shortGpu = "";
-      if (b.mode === "studio") {
-        const g = String(b.gpu || "");
+      if (isStudioLike || isWorkshopGpu) {
+        const g = String(b.gpu || b.headline || "");
         const match = g.match(/\b(B200|B100|H200|H100|L40S|L4|A100|RTX\s*\d+)\b/i);
         shortGpu = match ? match[1].toUpperCase().replace(/\s+/g, "") : "GPU";
       } else if (b.mode === "workshop") {
@@ -231,22 +243,22 @@
     // Tile 2: VRAM (inline topbar meter)
     const vram = b.vram;
     const vramWrap = $("vram-meter-wrap");
-    if (b.mode === "studio" && vram && vram.used_gib !== null) {
+    if (isStudioLike && vram && vram.used_gib !== null) {
       if (vramWrap) vramWrap.hidden = false;
       $("tile-vram-val").textContent = `${vram.used_gib.toFixed(1)} / ${vram.total_gib.toFixed(1)} GiB used`;
       $("tile-vram-track").hidden = false;
       $("tile-vram-bar").style.width = `${Math.min(100, Math.max(0, vram.used_pct || 0))}%`;
       $("tile-vram-sub").textContent = `${vram.free_gib.toFixed(1)} GiB free`;
-    } else if (b.mode === "studio" && vram) {
+    } else if (isStudioLike && vram) {
       if (vramWrap) vramWrap.hidden = false;
       $("tile-vram-val").textContent = `${vram.total_gib.toFixed(1)} GiB total`;
       $("tile-vram-track").hidden = true;
       $("tile-vram-sub").textContent = "Usage unavailable";
     } else {
-      if (vramWrap) vramWrap.hidden = b.mode === "workshop";
-      $("tile-vram-val").textContent = b.mode === "workshop" ? "Disabled" : "—";
+      if (vramWrap) vramWrap.hidden = b.mode === "workshop" && !isWorkshopGpu;
+      $("tile-vram-val").textContent = isWorkshopGpu ? "Local GPU" : b.mode === "workshop" ? "Disabled" : "—";
       $("tile-vram-track").hidden = true;
-      $("tile-vram-sub").textContent = b.mode === "workshop" ? "CPU mode active" : b.mode ? "VRAM stats unavailable" : "";
+      $("tile-vram-sub").textContent = isWorkshopGpu ? "On-demand VRAM" : b.mode === "workshop" ? "CPU mode active" : b.mode ? "VRAM stats unavailable" : "";
     }
 
     // Tile 3: Drama 3 serving (rail summary)

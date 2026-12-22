@@ -1607,7 +1607,7 @@
 
   const renderTranslateControls = () => {
     if (!boot || !SubtitleKit) return;
-    const gpu = !boot.workshop;
+    const gpu = !boot.workshop || Boolean(boot.local_gpu?.enabled || boot.capabilities?.features?.dub_tools);
     const langs = boot.translation_languages || [];
     const translators = boot.translation_translators || [];
     const models = boot.translation_models || [];

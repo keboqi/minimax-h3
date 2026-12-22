@@ -31,7 +31,16 @@ from h3_app.podcast import sfx_policy
 from h3_app.podcast import speakers as podcast_speakers
 from h3_app.take_cleanup import register_project_busy_check
 from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
-from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, haru_context_options, is_cpu_only, local_gpu_summary, supports_local_gpu
+from h3_gpu import (
+    CPU_ONLY_MESSAGE,
+    gpu_profile,
+    haru_context_options,
+    has_full_studio,
+    is_cpu_only,
+    local_gpu_summary,
+    runtime_capabilities,
+    supports_local_gpu,
+)
 
 from ..page_fields import global_llm_summary
 from ..page_routes import (
@@ -338,8 +347,12 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         vram = haru_serving.vram_lifecycle_status()
         gpu_total_gib = vram.get("total_gib")
         return {
-            "gpu": not is_cpu_only(),
+            "gpu": not is_cpu_only() and has_full_studio(),
             "local_gpu": local_gpu_summary(),
+            "voice_design_gpu": (not is_cpu_only() and has_full_studio()) or supports_local_gpu("voice_design"),
+            "align_gpu": (not is_cpu_only() and has_full_studio()) or supports_local_gpu("dub_tools"),
+            "sfx_gpu": (not is_cpu_only() and has_full_studio()) or supports_local_gpu("stable_audio"),
+            "capabilities": runtime_capabilities(),
             "gpu_profile": gpu_profile(),
             "haru_max_context_tokens": haru_serving.current_gpu_max_context_tokens(gpu_total_gib=gpu_total_gib),
             "haru_context_options": haru_context_options(gpu_total_gib=gpu_total_gib, include_locked=True),

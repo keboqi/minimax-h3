@@ -15,7 +15,7 @@ from h3_app.catalog import IMAGE_EXTENSIONS
 from h3_app.errors import H3Error
 from h3_app.virtual_hosts import creator
 from h3_app.virtual_hosts import store as hosts
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, supports_local_gpu
+from h3_gpu import CPU_ONLY_MESSAGE, comfy_enabled, is_cpu_only, supports_local_gpu, unavailable_backend_message
 
 from ..page_fields import library_items, library_source
 from ..page_routes import (
@@ -39,7 +39,7 @@ def install_avatar_routes(
     """Register BaoCut `.bcpuppet` catalog, AI creator (Ideogram 4.6 Dev), upload, and layer editing routes."""
 
     def _gpu_image_services() -> Any | None:
-        if is_cpu_only():
+        if not comfy_enabled():
             return None
         gen_fn = getattr(services, "generation_services", None) if services is not None else None
         return gen_fn() if callable(gen_fn) else gen_fn
@@ -48,10 +48,10 @@ def install_avatar_routes(
         spec = models_map.get(model_key)
         if spec and not spec.get("requires_gpu", True):
             return None
-        if is_cpu_only():
+        if not comfy_enabled():
             label = spec["label"] if spec else model_key
             raise H3Error(
-                f"{label} requires Studio GPU. Switch to a cloud API model (GPT Image / Nano Banana / MAI-Image) or run on GPU. {CPU_ONLY_MESSAGE}"
+                f"{label} requires Studio GPU (ComfyUI). Switch to a cloud API model (GPT Image / Nano Banana / MAI-Image) or attach ComfyUI. {unavailable_backend_message()}"
             )
         gen = _gpu_image_services()
         if gen is None:
@@ -185,7 +185,7 @@ def install_avatar_routes(
         can_gen = supports_local_gpu("voice_design")
         engines = [
             {"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign"},
-            *([] if is_cpu_only() else [{"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"}]),
+            *([] if not comfy_enabled() else [{"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"}]),
         ]
         return {
             "voices": voices,
@@ -286,7 +286,7 @@ def install_avatar_routes(
         description = str(body.get("description") or "").strip() or suggested_desc
         preview_text = str(body.get("preview_text") or "").strip() or suggested_preview
         engine = str(body.get("engine") or shared_vd.ENGINE_QWEN).strip() or shared_vd.ENGINE_QWEN
-        if is_cpu_only() or engine not in (shared_vd.ENGINE_BREEZE, shared_vd.ENGINE_QWEN):
+        if not comfy_enabled() or engine not in (shared_vd.ENGINE_BREEZE, shared_vd.ENGINE_QWEN):
             engine = shared_vd.ENGINE_QWEN
         language = str(body.get("language") or "Auto").strip() or "Auto"
         save_name = str(body.get("save_name") or host.get("name") or host["id"]).strip()[:60]
@@ -1108,7 +1108,7 @@ def install_avatar_routes(
         if not supports_local_gpu("kandinsky_imagesr_flash"):
             raise H3Error(f"Avatar upscaling requires Studio GPU. {CPU_ONLY_MESSAGE}")
         gen_services = _gpu_image_services()
-        if gen_services is None and not (is_cpu_only() and supports_local_gpu("kandinsky_imagesr_flash")):
+        if gen_services is None and not (not comfy_enabled() and supports_local_gpu("kandinsky_imagesr_flash")):
             raise H3Error("Local GPU image upscaling services are unavailable in this runtime.")
         owner = owner_of(request)
         session = session_of(request)

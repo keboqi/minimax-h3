@@ -13,7 +13,12 @@ from h3_app import gpu_runtime
 from h3_app.errors import H3Error
 from h3_app.workers import env as worker_env
 from h3_app.workers.resident import RequestFailed, ResidentWorker as BaseResidentWorker, WorkerSlot
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, supports_local_gpu
+from h3_gpu import (
+    CPU_ONLY_MESSAGE,
+    has_full_studio,
+    supports_local_gpu,
+    unavailable_backend_message,
+)
 
 
 @dataclass(frozen=True)
@@ -135,10 +140,10 @@ class SingleBundleWorker:
         hf_token: str | None = None,
         report: Callable[[str], None] | None = None,
     ) -> dict:
-        if is_cpu_only() and not (
+        if not has_full_studio() and not (
             self.spec.local_gpu_capability and supports_local_gpu(self.spec.local_gpu_capability)
         ):
-            raise H3Error(CPU_ONLY_MESSAGE)
+            raise H3Error(unavailable_backend_message())
         gpu_runtime.register_local_gpu_worker(self.spec.family, self.stop)
         from h3_app.jobs import JOBS
 

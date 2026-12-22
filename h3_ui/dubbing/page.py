@@ -33,6 +33,7 @@ from h3_app.dubbing import (
     shares,
 )
 from h3_app.errors import H3Error
+from h3_gpu import runtime_capabilities, supports_local_assist
 
 from ..job_bindings import owned_generation
 from ..page_fields import global_llm_summary
@@ -278,16 +279,37 @@ def install_dubbing_page(
     @guarded
     def boot(request: Request):
         owner = owner_of(request)
+        caps = runtime_capabilities()
+        local_tools = bool(gpu or supports_local_assist("dub_tools"))
+        local_cohere = bool(gpu or supports_local_assist("cohere_transcribe"))
+        local_diar = bool(gpu or supports_local_assist("diarization"))
+        local_moss = bool(gpu or supports_local_assist("moss_asr"))
+        local_nemotron = bool((gpu or supports_local_assist("nemotron_asr")) and nemotron.supported())
+
+        def pipeline_enabled(key: str) -> bool:
+            if key in pipeline.CLOUD_PIPELINES:
+                return True
+            if key == pipeline.PIPELINE_LOCAL:
+                return local_tools
+            if key == pipeline.PIPELINE_COHERE:
+                return local_cohere
+            if key == pipeline.PIPELINE_MOSS:
+                return local_moss
+            if key == pipeline.PIPELINE_NEMOTRON:
+                return local_nemotron
+            return bool(gpu)
+
         return {
             "gpu": gpu, "same": pipeline.SAME_LANGUAGE, "lip_sync": lip_sync_available,
+            "local_tools": local_tools, "diarization": local_diar, "cohere": local_cohere, "align": local_tools,
+            "capabilities": caps,
             "reload_volume": getattr(request.app.state, "dubbing_volume_reload", False),
             "source_languages": list(pipeline.SOURCE_LANGUAGES), "target_languages": list(pipeline.TARGET_LANGUAGES),
             "styles": list(pipeline.TRANSLATION_STYLES), "default_style": pipeline.DEFAULT_STYLE,
             "rewrite_styles": list(pipeline.REWRITE_STYLES), "default_rewrite_style": pipeline.DEFAULT_REWRITE_STYLE,
             "pipelines": [{"key": key, "label": label, "desc": desc, "cloud": key in pipeline.CLOUD_PIPELINES}
                           for key, label, desc in TRANSCRIPTIONS
-                          if (gpu or key in pipeline.CLOUD_PIPELINES)
-                          and (key != pipeline.PIPELINE_NEMOTRON or nemotron.supported())],
+                          if pipeline_enabled(key)],
             "moss_pipeline": pipeline.PIPELINE_MOSS,
             "cohere_pipeline": pipeline.PIPELINE_COHERE,
             "diarization_pipelines": [pipeline.PIPELINE_LOCAL, pipeline.PIPELINE_COHERE],

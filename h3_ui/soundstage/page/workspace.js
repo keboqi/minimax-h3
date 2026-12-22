@@ -160,9 +160,14 @@ export function startWorkspace() {
         project.name + (project.generated ? "" : " · Draft"))));
     renderProjectSelection();
     const gpu = $("gpu");
-    gpu.dataset.ready = String(state.boot.gpu);
-    gpu.textContent = state.boot.gpu ? "GPU ready" : "Prepare only";
-    gpu.title = state.boot.gpu ? "" : "No GPU here: write, cast and manage voices, then speak the project in Studio.";
+    const hasLocalCast = Boolean(state.boot.voice_design_gpu || state.boot.stable_audio_gpu);
+    gpu.dataset.ready = String(Boolean(state.boot.gpu || hasLocalCast));
+    gpu.textContent = state.boot.gpu ? "GPU ready" : hasLocalCast ? "Local GPU · Cast & SFX" : "Prepare only";
+    gpu.title = state.boot.gpu
+      ? ""
+      : hasLocalCast
+        ? "Local GPU active for VoiceDesign, Stable Audio SFX and word alignment. Speech rendering needs full Studio GPU."
+        : "No GPU here: write, cast and manage voices, then speak the project in Studio.";
     const engineChip = $("engine-chip");
     if (engineChip) {
       const engId = state.project?.settings?.tts_engine || "drama3";
@@ -434,7 +439,7 @@ export function startWorkspace() {
       h("span", {class: "muted small"}, "Times this mix's words from its saved takes, without speaking or remixing. "
         + "Lines already timed are kept; missing ones are tried again."),
       h("button", {type: "button", class: "btn btn-small", style: {alignSelf: "flex-start"},
-                   "data-gpu": true, disabled: isRunning() || !state.boot.gpu, onclick: repairWords},
+                   "data-gpu": true, disabled: isRunning() || !(state.boot.gpu || state.boot.align_gpu), onclick: repairWords},
         aligning ? "Aligning…" : timed ? "Repair word timing" : "Time every word"));
   }
 

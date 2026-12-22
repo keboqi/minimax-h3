@@ -396,10 +396,11 @@
       const supported = state.boot.subtitle_languages || ["English"];
       return supported.includes(language) ? language : supported[0];
     };
+    const subtitleGpu = () => Boolean(state.boot?.gpu || state.boot?.subtitles_gpu);
     const subtitleTranslator = () => SubtitleKit
       ? SubtitleKit.resolveTranslator({
         translators: state.boot?.subtitle_translators || [],
-        gpu: Boolean(state.boot?.gpu),
+        gpu: subtitleGpu(),
         saved: state.subtitleTranslator || "",
       })
       : (state.subtitleTranslator || "llm");
@@ -527,7 +528,7 @@
       const leftCol = h("div", {className: "sub-studio-col"},
         h("h3", {}, "Scenes & Batch"),
         h("div", {className: "sub-card-box"},
-          state.boot.gpu
+          subtitleGpu()
             ? (busy && state.run?.kind === "subtitles"
               ? button("Interrupt transcription", interrupt, "btn danger sm")
               : button(alignBtnLabel, () => startSubtitles(forceAlign), forceAlign ? "btn sm" : "btn sm quiet", {
@@ -572,7 +573,7 @@
                 : null));
         }),
         SubtitleKit.renderTranslatorPicker({
-          gpu: Boolean(state.boot?.gpu),
+          gpu: subtitleGpu(),
           translators: state.boot?.subtitle_translators || [],
           models: state.boot?.subtitle_models || [],
           globalLlmSummary: state.boot?.global_llm?.summary || "",
@@ -613,7 +614,7 @@
           h("h3", {}, `Scene ${String(activeScene.number).padStart(2, "0")} · ${activeScene.title}`),
           h("span", {className: `sub-pill ${activeSource.cls}`}, activeSource.label),
           h("div", {className: "grow"}),
-          state.boot.gpu
+          subtitleGpu()
             ? button(
               activeTake?.subtitle_analyzed ? "Re-transcribe" : "Transcribe",
               () => startSubtitles(true, {sceneId: activeScene.id, takeId: activeTake.id}),

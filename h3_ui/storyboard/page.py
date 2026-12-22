@@ -30,7 +30,7 @@ from h3_app.jobs import JOBS
 from h3_app.project_transfer import build_clear_takes_outcome
 from h3_app.provenance import read_snapshot
 from h3_app.take_cleanup import register_project_busy_check
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, local_gpu_summary, supports_local_gpu
+from h3_gpu import CPU_ONLY_MESSAGE, has_full_studio, is_cpu_only, local_gpu_summary, runtime_capabilities, supports_local_gpu
 from h3_app.storyboard import clip, subtitles
 from h3_app.storyboard.model import MAX_TAKES_PER_RUN, OVERLAP_FRAMES
 
@@ -281,9 +281,10 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     def boot(request: Request):
         owner = owner_of(request)
         return {
-            "gpu": gpu and not is_cpu_only(),
+            "gpu": gpu and not is_cpu_only() and has_full_studio(),
             "local_gpu": local_gpu_summary(),
-            "subtitles_gpu": (gpu and not is_cpu_only()) or supports_local_gpu("dub_tools"),
+            "subtitles_gpu": (gpu and not is_cpu_only() and has_full_studio()) or supports_local_gpu("dub_tools"),
+            "capabilities": runtime_capabilities(),
             "boards": [{"id": row["id"], "name": row["name"], "generated": bool(row["generated"])}
                        for row in handlers.service.list(owner)],
             "seconds": [sb.SCENE_SECONDS[0], sb.SCENE_SECONDS[-1]],

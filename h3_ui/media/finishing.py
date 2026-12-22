@@ -592,10 +592,10 @@ class MediaFinishingMixin:
                 f"Preparing `{source.name}` for {family}"
             )
             if kandinsky_img:
-                from h3_gpu import is_cpu_only, supports_local_gpu
+                from h3_gpu import comfy_enabled, supports_local_gpu
                 from h3_models import KANDINSKY_IMAGESR_FLASH_DIT_KEYS
 
-                if is_cpu_only() and supports_local_gpu("kandinsky_imagesr_flash"):
+                if not comfy_enabled() and supports_local_gpu("kandinsky_imagesr_flash"):
                     dit_key = KANDINSKY_IMAGESR_MODEL_CHOICES[kandinsky_model]
                     if dit_key not in KANDINSKY_IMAGESR_FLASH_DIT_KEYS:
                         raise H3Error(
@@ -974,9 +974,9 @@ class MediaFinishingMixin:
         results = dict(unchanged_results)
         try:
             if kandinsky and kandinsky_staged:
-                from h3_gpu import is_cpu_only, supports_local_gpu
+                from h3_gpu import comfy_enabled, supports_local_gpu
 
-                if is_cpu_only() and supports_local_gpu("kandinsky_imagesr_flash"):
+                if not comfy_enabled() and supports_local_gpu("kandinsky_imagesr_flash"):
                     from h3_app.catalog import KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X
 
                     if model_choice not in (KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X):

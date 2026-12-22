@@ -371,7 +371,8 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     const tone = tones.get(key) ?? String(slot % 8);
     const chosen = state.castSource?.[`voice:${slot}`] ?? (speaker.source === "clip" && !speaker.description ? "upload" : speaker.source === "saved" ? "saved" : "describe");
     const working = slotWorking("voice", slot);
-    const busy = castRunning() || !state.boot.gpu;
+    const canVoice = Boolean(state.boot.gpu || state.boot.voice_design_gpu);
+    const busy = castRunning() || !canVoice;
     const qwen = state.project.cast_settings.voice_engine === state.boot.qwen_engine;
     const save = (body) => saveSlot("voice", slot, body);
     const renameSync = h("input", {type: "checkbox", checked: true});
@@ -529,7 +530,8 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     if (!sound) return {primary: [], secondary: []};
     const chosen = state.castSource?.[`sound:${slot}`] ?? (sound.source === "saved" ? "saved" : sound.source === "clip" && !sound.description ? "upload" : "describe");
     const working = slotWorking("sound", slot);
-    const busy = castRunning() || !state.boot.gpu;
+    const canSound = Boolean(state.boot.gpu || state.boot.stable_audio_gpu);
+    const busy = castRunning() || !canSound;
     const save = (body) => saveSlot("sound", slot, body);
     const kind = sound.loop === true ? "Looped in the script" : sound.loop === false ? "Plays once in the script" : "Not in script";
     const primary = [
@@ -642,11 +644,14 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         ? "Every speaker has a voice. Speak the project in Speech tracks."
         : "Rewrite the script to fill the cast, or add speakers and give them voices.";
     }
+    const canMakeVoices = Boolean(state.boot.gpu || state.boot.voice_design_gpu);
+    const canMakeSounds = Boolean(state.boot.gpu || state.boot.stable_audio_gpu);
+    const canMake = (!voices.length || canMakeVoices) && (!sounds.length || canMakeSounds);
     const make = $("make-missing");
     make.hidden = running || !total;
-    make.disabled = !state.boot.gpu;
-    make.title = state.boot.gpu ? "" : NO_GPU;
-    if (!state.boot.gpu && total && !running) {
+    make.disabled = !canMake;
+    make.title = canMake ? "" : NO_GPU;
+    if (!canMake && total && !running) {
       make.hidden = true;
       detail.textContent += " · Make them when you open the project in Studio.";
     }

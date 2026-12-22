@@ -54,7 +54,13 @@ from h3_app.project_transfer import (
     rename_local_project,
     resolve_project_thumbnail,
 )
-from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only, local_gpu_summary
+from h3_gpu import (
+    CPU_ONLY_MESSAGE,
+    is_a100,
+    is_cpu_only,
+    local_gpu_summary,
+    runtime_capabilities,
+)
 from h3_app.project_transfer import tailscale
 from h3_app.project_transfer.remote import (
     TransferCancelToken,
@@ -220,6 +226,50 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
     raw = str(detail or "").strip()
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     first = lines[0] if lines else ""
+    is_local_studio_mode = first.startswith("Local Studio")
+    if is_local_studio_mode:
+        headline = first.split(" — ", 1)[0]
+        parts = [part.strip() for part in headline.split(" · ") if part.strip()]
+        gpu = None
+        for part in parts[1:]:
+            if "GiB VRAM" in part or part.lower().startswith("no local cuda gpu"):
+                continue
+            gpu = _clean_gpu_name(part)
+            break
+        vram: dict[str, Any] | None = None
+        free_match = _VRAM_FREE_RE.search(headline)
+        if free_match:
+            free_gib = float(free_match.group(1))
+            total_gib = float(free_match.group(2))
+            used_gib = max(0.0, round(total_gib - free_gib, 1))
+            vram = {
+                "free_gib": free_gib,
+                "total_gib": total_gib,
+                "used_gib": used_gib,
+                "used_pct": round((used_gib / total_gib) * 100.0, 1) if total_gib > 0 else 0.0,
+            }
+        else:
+            total_match = _VRAM_TOTAL_RE.search(headline)
+            if total_match:
+                total_gib = float(total_match.group(1))
+                vram = {"free_gib": None, "total_gib": total_gib, "used_gib": None, "used_pct": None}
+        return {
+            "mode": "local_studio",
+            "status_label": "Local Studio",
+            "headline": headline,
+            "message": raw,
+            "gpu": gpu,
+            "vram": vram,
+            "can_open_comfyui": False,
+            "can_unload_vram": gpu is not None,
+            "capabilities": [
+                {"label": "ComfyUI", "value": "Not attached"},
+                {"label": "Memory profile", "value": "Local GPU workers" if gpu else "CPU only"},
+            ],
+            "profiles": [],
+            "raw": raw,
+        }
+
     is_local_gpu_workshop = first.startswith("Workshop + Local GPU")
     is_cpu = (
         first.startswith(("CPU Workshop", "CPU UI preview", "Workshop + Local GPU"))
@@ -1216,6 +1266,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "jobs": pages.jobs_snapshot(owner),
                 "cpu_only": is_cpu_only(),
                 "local_gpu": local_gpu_summary(),
+                "capabilities": runtime_capabilities(),
                 **session(owner),
             }
 

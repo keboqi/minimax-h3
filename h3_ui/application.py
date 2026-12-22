@@ -68,7 +68,17 @@ from h3_app.comfy import ComfyClient
 from h3_app.jobs import gpu_maintenance, JOBS, CURRENT_JOB
 from h3_app.provenance import RUN_CONTEXT, write_snapshot, render_snapshot
 from h3_app.errors import H3Error
-from h3_gpu import CPU_ONLY_MESSAGE, has_local_gpu, is_cpu_only, local_gpu_summary
+from h3_gpu import (
+    CPU_ONLY_MESSAGE,
+    comfy_enabled,
+    has_full_studio,
+    has_local_gpu,
+    is_cpu_only,
+    is_local_studio,
+    local_gpu_summary,
+    runtime_capabilities,
+    unavailable_backend_message,
+)
 from h3_app.catalog import (
     AUDIO_EXTENSIONS,
     AUTO_RESOLUTION_MEGAPIXEL_PRESETS,
@@ -297,8 +307,8 @@ def ensure_lightvae(video_encoder: str, decoder: str) -> bool:
 
 
 def _require_gpu() -> None:
-    if is_cpu_only():
-        raise H3Error(CPU_ONLY_MESSAGE)
+    if not comfy_enabled():
+        raise H3Error(unavailable_backend_message())
 
 
 def api_get(path: str, **kwargs: Any) -> requests.Response:
@@ -692,13 +702,14 @@ llm_runtime.services = llm_runtime.RuntimeServices(
 @gpu_maintenance("unload")
 def unload_all_models() -> tuple[str, str]:
     """Unload every resident ComfyUI model and refresh the backend summary."""
-    if is_cpu_only():
+    if not comfy_enabled():
         if has_local_gpu():
             from h3_app.gpu_runtime import release_local_gpu_workers
 
             release_local_gpu_workers()
-            return ("Local Workshop GPU workers unloaded and VRAM released.", backend_status())
-        return (CPU_ONLY_MESSAGE, backend_status())
+            label = "Local Studio" if is_local_studio() else "Local Workshop"
+            return (f"{label} GPU workers unloaded and VRAM released.", backend_status())
+        return (unavailable_backend_message(), backend_status())
     local_was_loaded = unload_prompt_rewriter()
     basalt_stopped = False
     try:
@@ -735,6 +746,28 @@ def _catalog_inventory(mode, limit):
 
 
 def backend_status() -> str:
+    if is_local_studio() and not comfy_enabled():
+        if has_local_gpu():
+            from h3_app.gpu_runtime import gpu_memory
+
+            info = local_gpu_summary()
+            mem = gpu_memory()
+            if mem is not None:
+                vram_text = f" · {mem[0] / 1024:.1f}/{mem[1] / 1024:.1f} GiB VRAM free"
+            elif info["vram_mib"]:
+                vram_text = f" · {int(info['vram_mib']) / 1024:.1f} GiB VRAM"
+            else:
+                vram_text = ""
+            gpu_label = str(info["gpu_name"] or "Local CUDA GPU")
+            enabled_names = ", ".join(info["capabilities"]) or "cloud APIs"
+            return (
+                f"Local Studio · {gpu_label}{vram_text} — Local GPU workers enabled ({enabled_names}); "
+                "ComfyUI is not attached (start with --comfy or H3_COMFY_ENABLED=1 to enable ComfyUI engines)."
+            )
+        return (
+            "Local Studio · No local CUDA GPU detected (ComfyUI is not attached). "
+            "Cloud APIs, prompt writers, Media library and project editing remain available."
+        )
     if is_cpu_only():
         if has_local_gpu():
             info = local_gpu_summary()
@@ -1206,9 +1239,12 @@ def build_ui(
         if path.parent.name != LAYER_STAGING
     ]
     dubbing_actions = dubbing_handlers
-    if is_cpu_only():
+    if not has_full_studio():
         dubbing_actions = DubbingHandlers(replace(
-            dubbing_handlers.services, gpu=False, free_gpu=None, generation_services=None,
+            dubbing_handlers.services,
+            gpu=has_full_studio(),
+            free_gpu=None if not comfy_enabled() else dubbing_handlers.services.free_gpu,
+            generation_services=None if not comfy_enabled() else dubbing_handlers.services.generation_services,
         ))
     return compose_ui(
         BootstrapCatalog.from_mapping(globals(), COMFY_DIR=active_runtime.comfy_dir),
@@ -1283,10 +1319,39 @@ def main() -> None:
         apply_standalone_dotenv(SCRIPT_DIR)
     parser = argparse.ArgumentParser()
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Start Local Studio with capability-gated local GPU support (without requiring ComfyUI).",
+    )
+    parser.add_argument(
+        "--comfy",
+        action="store_true",
+        help="Attach a local ComfyUI backend when running with --local.",
+    )
     args = parser.parse_args()
     if args.selftest:
         selftest()
         return
+    if args.local:
+        os.environ["H3_LOCAL_STUDIO"] = "1"
+        os.environ.setdefault("H3_LOCAL_GPU", "auto")
+        if args.comfy:
+            os.environ["H3_COMFY_ENABLED"] = "1"
+        else:
+            os.environ.setdefault("H3_COMFY_ENABLED", "0")
+        caps = runtime_capabilities()
+        gpu_desc = (
+            f"{caps['gpu_name']} ({caps['vram_mib']} MiB)"
+            if caps["gpu_name"]
+            else ("enabled" if caps["local_gpu"] else "none detected")
+        )
+        enabled_features = [k for k, v in caps["features"].items() if v]
+        print(
+            f"[h3-ui] Local Studio mode · GPU: {gpu_desc} · ComfyUI: {'attached' if caps['comfy'] else 'off'} · "
+            f"Enabled: {', '.join(enabled_features) or 'cloud/prep only'}",
+            flush=True,
+        )
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1305,10 +1370,11 @@ def main() -> None:
         },
         flush=True,
     )
-    from h3_ui.snapshot_preload import run_before_serving
+    if comfy_enabled():
+        from h3_ui.snapshot_preload import run_before_serving
 
-    # Modal's preloaded endpoints load models here, before the workspace opens.
-    run_before_serving()
+        # Modal's preloaded endpoints load models here, before the workspace opens.
+        run_before_serving()
     demo = build_ui().queue(default_concurrency_limit=1, max_size=8)
     app = build_server(demo, allowed_paths)
     host = os.getenv("GRADIO_SERVER_NAME", "0.0.0.0")

@@ -190,7 +190,7 @@ function wordsCard(app, result) {
         <p class="muted small">${missing ? `${plural(missing, "line")} ${missing === 1 ? "shows" : "show"} plain subtitles. ` : ""}Repair aligns the latest dub
           again without new voices: timed lines are reused, missing ones retried.</p>`
         : '<p class="muted small">This dub has plain subtitles. Generate or repair word alignment without voicing again.</p>'}
-      ${app.boot.gpu ? `
+      ${(app.boot.gpu || app.boot.align) ? `
         <div class="run-status" data-run="words" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
         <div class="row"><button type="button" class="btn btn-small" data-action="align" data-busy="words">${result.word_timing ? "Repair word timing" : "Generate word timing"}</button>
           <button type="button" class="btn btn-small" data-stop="words" data-action="interrupt" data-kind="words" disabled>Interrupt</button></div>`

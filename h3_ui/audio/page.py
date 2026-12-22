@@ -47,7 +47,7 @@ from h3_app.drama3.serving.config import (
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_app import voice_design as qwen_voice_design
-from h3_gpu import is_a100, is_cpu_only, local_gpu_summary
+from h3_gpu import is_a100, is_cpu_only, local_gpu_summary, runtime_capabilities
 from h3_models import BREEZE_TTS2_COMFY_MODELS
 
 from ..page_fields import change_writer, global_llm_summary, plain, resolve_page_writer, writer_defaults, writer_rows
@@ -420,6 +420,7 @@ class AudioPageState(OwnerPageState):
         return {
             "workshop": is_cpu_only(),
             "local_gpu": local_gpu_summary(),
+            "capabilities": runtime_capabilities(),
             "modes": MODES,
             "state": public_state,
             "writer": writer_rows(state["writer"]),

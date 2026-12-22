@@ -74,7 +74,7 @@ function sourceTabs(app) {
               ${filtered.map((item) => `<option value="${esc(item.path)}" ${app.source?.path === item.path ? "selected" : ""}>${esc(item.label)}${item.size ? ` (${size(item.size)})` : ""}</option>`).join("")}
             </select>
           </label>
-          ${app.boot.gpu && window.H3AudioKit?.openMediaClipModal ? '<button type="button" class="btn" data-action="browse-media-modal">Browse…</button>' : ""}
+          ${(app.boot.gpu || app.boot.local_tools) && window.H3AudioKit?.openMediaClipModal ? '<button type="button" class="btn" data-action="browse-media-modal">Browse…</button>' : ""}
           <button type="button" class="btn" data-action="refresh-media">Refresh</button>
         </div>
         <p class="muted small">Online videos: download them first in <strong>Media → Download from a URL</strong>; they
@@ -131,7 +131,7 @@ function rewriter(app) {
   const cards = [
     [gemini(app), "Gemini", "Recommended", "Best at retelling for an audience."],
     ["hand", "By hand", "Recommended", "Copy the prompt into any chat model in Review lines. No key."],
-    ...(app.boot.gpu ? [[app.boot.translators[0].key, "Hy-MT2", "Experimental",
+    ...((app.boot.gpu || app.boot.local_tools) ? [[app.boot.translators[0].key, "Hy-MT2", "Experimental",
       "On this server. A translation model; it may change little."]] : []),
   ];
   const current = app.settings.rewrite_by_hand ? "hand" : app.settings.translator;
@@ -255,7 +255,7 @@ function transcription(app) {
             <option value="${esc(m.key)}" ${m.key === (s.cohere_transcript_mode || "verbatim") ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select>
           <span class="muted small">14 languages (or Auto-detect) with OmniVAD turn splitting, 10 ms word timing, and Desert Ant Align.</span>
         </label>` : ""}
-      ${(app.boot.gpu && (app.boot.diarization_pipelines || []).includes(pipe)) ? `
+      ${((app.boot.gpu || app.boot.diarization) && (app.boot.diarization_pipelines || []).includes(pipe)) ? `
         <div class="sub stack-10">
           <label class="check">
             <input type="checkbox" data-setting="diarize_speakers" data-redraw ${s.diarize_speakers !== false ? "checked" : ""}>
@@ -357,7 +357,7 @@ function transcription(app) {
       ${same ? "" : `
         <div class="row row-wrap align-center">
           <label class="field inline">Translator
-            <select data-setting="translator" data-redraw>${app.boot.translators.filter((t) => app.boot.gpu || t.key === gemini(app)).map((t) => `
+            <select data-setting="translator" data-redraw>${app.boot.translators.filter((t) => app.boot.gpu || app.boot.local_tools || t.key === gemini(app)).map((t) => `
               <option value="${esc(t.key)}" ${t.key === translator ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>
           </label>
           <label class="check"><input type="checkbox" data-setting="translate" ${app.settings.translate ? "checked" : ""}>
@@ -383,8 +383,8 @@ function transcription(app) {
 function options(app) {
   const s = app.settings;
   const pipe = selectedPipeline(app);
-  const local = app.boot.gpu && pipe === app.boot.pipelines[0].key;
-  const cohere = app.boot.gpu && pipe === app.boot.cohere_pipeline;
+  const local = (app.boot.gpu || app.boot.local_tools) && pipe === app.boot.pipelines[0].key;
+  const cohere = (app.boot.gpu || app.boot.cohere) && pipe === app.boot.cohere_pipeline;
   const cohereVad = s.cohere_vad !== false;
   const diarTag = (s.diarization_backend || "nemotron") === "pyannote" ? "Pyannote" : "Nemotron 3 Diar";
   const summary = [s.separate ? `Separate vocals · ${s.separator_model.split(" (")[0]}` : "No vocal separation",

@@ -12,6 +12,7 @@ from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL
 from h3_app.dubbing import pipeline, projects, session as sessions, shares
 from h3_app.dubbing.results import TRACKS, load_player, load_result
 from h3_app.errors import H3Error
+from h3_gpu import supports_local_assist
 from h3_app.jobs import JobCancelled, cancel_scope
 from h3_app.take_cleanup import register_project_busy_check
 
@@ -321,7 +322,7 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
     @app.post(f"{API}/align", include_in_schema=False)
     @guarded
     def align(request: Request, body: dict = Body(...)):
-        if not gpu:
+        if not (gpu or supports_local_assist("dub_tools")):
             raise H3Error(STUDIO_ONLY.format("align words"))
         session_id = str(body.get("session") or "")
         load(session_id)

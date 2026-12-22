@@ -69,6 +69,12 @@ def backend_status_html(detail: str) -> str:
             '<div class="h3-system-ready" role="status">'
             f"<strong>Ready</strong><span>{headline}</span></div>"
         )
+    if detail.startswith("Local Studio"):
+        headline = escape(detail.split(" — ", 1)[0])
+        return (
+            '<div class="h3-system-ready" role="status">'
+            f"<strong>Local Studio</strong><span>{headline.removeprefix('Local Studio · ').removeprefix('Local Studio')}</span></div>"
+        )
     if detail.startswith("Workshop + Local GPU"):
         return (
             '<div class="h3-system-status" role="status">'

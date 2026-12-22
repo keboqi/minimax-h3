@@ -105,6 +105,8 @@
 
   const projectUrl = (path) => `${path}?id=${encodeURIComponent(state.project.project_id)}`;
   const hasGpu = () => Boolean(state.boot?.gpu);
+  const hasLocalVoiceGpu = () => hasGpu() || Boolean(state.boot?.voice_design_gpu || state.boot?.local_gpu?.enabled);
+  const hasLocalAlignGpu = () => hasGpu() || Boolean(state.boot?.align_gpu || state.boot?.sfx_gpu || state.boot?.local_gpu?.enabled);
 
   function syncAudioSrc(el, url, key) {
     if (!el) return;
@@ -1798,7 +1800,7 @@
   function renderStep2Speakers() {
     if (!state.project) return;
     renderLanguageWarnings();
-    const gpuAvail = hasGpu();
+    const gpuAvail = hasLocalVoiceGpu();
     const spkBanner = $("workshop-banner-speakers");
     if (spkBanner) {
       if (!gpuAvail) {
@@ -2504,7 +2506,7 @@
 
   function renderStep4Align() {
     if (!state.project) return;
-    const gpuAvail = hasGpu();
+    const gpuAvail = hasLocalAlignGpu();
     const jobBusy = isJobActive();
     const alignBanner = $("workshop-banner-align");
     if (alignBanner) {

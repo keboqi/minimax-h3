@@ -271,6 +271,113 @@ class WorkshopHeaderPresentationTests(unittest.TestCase):
         self.assertEqual(parsed["status_label"], "Workshop · Local GPU")
         self.assertTrue(parsed["can_unload_vram"])
 
+    def test_local_studio_header_and_system_status_parsing(self) -> None:
+        from h3_ui.presentation import backend_status_html
+        from h3_ui.system.page import parse_backend_status
+
+        detail = (
+            "Local Studio · NVIDIA GeForce RTX 3080 Ti · 10.4/12.0 GiB VRAM free — "
+            "Local GPU workers enabled (cohere_transcribe, diarization, dub_tools); "
+            "ComfyUI is not attached."
+        )
+        html = backend_status_html(detail)
+        self.assertIn("h3-system-ready", html)
+        self.assertIn("Local Studio", html)
+        parsed = parse_backend_status(detail, cpu_only=False)
+        self.assertEqual(parsed["mode"], "local_studio")
+        self.assertEqual(parsed["status_label"], "Local Studio")
+        self.assertIn("3080", str(parsed["gpu"]))
+        self.assertFalse(parsed["can_open_comfyui"])
+        self.assertTrue(parsed["can_unload_vram"])
+        self.assertEqual(parsed["vram"]["free_gib"], 10.4)
+        self.assertEqual(parsed["vram"]["total_gib"], 12.0)
+
+
+class LocalStudioCapabilitiesTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        h3_gpu.reset_local_gpu_cache()
+
+    def test_local_studio_12gb_windows_no_comfy_capabilities(self) -> None:
+        env = {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "auto", "H3_COMFY_ENABLED": "0"}
+        with patch.object(h3_gpu, "detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)):
+            caps = h3_gpu.runtime_capabilities(env, platform="win32")
+        self.assertEqual(caps["mode"], "local_studio")
+        self.assertFalse(caps["comfy"])
+        self.assertTrue(caps["local_gpu"])
+        feats = caps["features"]
+        for cap in ("diarization", "dub_tools", "voice_design", "cohere_transcribe",
+                    "kandinsky_imagesr_flash", "stable_audio", "unlimited_svg"):
+            self.assertTrue(feats[cap], f"expected {cap} enabled on 12 GB Local Studio")
+        for heavy in ("video_gen", "image_local", "music_gen", "lip_sync", "breeze_tts2",
+                      "moss_asr", "nemotron_asr", "podcast_local", "basalt_local"):
+            self.assertFalse(feats[heavy], f"expected {heavy} disabled without ComfyUI / Linux")
+
+    def test_local_studio_scales_up_with_24gb_and_comfy(self) -> None:
+        env = {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "auto", "H3_COMFY_ENABLED": "1"}
+        with patch.object(h3_gpu, "detect_local_gpu", return_value=("NVIDIA GeForce RTX 4090", 24576)):
+            win_caps = h3_gpu.runtime_capabilities(env, platform="win32")
+            linux_caps = h3_gpu.runtime_capabilities(env, platform="linux")
+        self.assertTrue(win_caps["comfy"])
+        self.assertTrue(win_caps["features"]["breeze_tts2"])
+        self.assertTrue(win_caps["features"]["image_local"])
+        self.assertTrue(win_caps["features"]["video_gen"])
+        self.assertTrue(win_caps["features"]["lip_sync"])
+        self.assertFalse(win_caps["features"]["podcast_local"])
+        self.assertTrue(linux_caps["features"]["podcast_local"])
+        self.assertTrue(linux_caps["features"]["moss_asr"])
+        self.assertTrue(linux_caps["features"]["nemotron_asr"])
+
+    def test_dubbing_boot_exposes_local_asr_and_tools_on_local_gpu(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from h3_app.dubbing import pipeline as dub_pipeline
+        from h3_app.jobs import JOBS
+        from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+        from h3_ui.dubbing.handlers import DubbingHandlers, DubbingServices
+        from h3_ui.dubbing.page import install_dubbing_page
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkspaceStore(root / "h3-workspace")
+            prev_store = JOBS.store
+            JOBS.store = store
+            try:
+                rt = Mock(
+                    output_dir=root,
+                    outputs_dir=root,
+                    input_dir=root,
+                    comfy_dir=root,
+                    script_dir=root,
+                )
+                handlers = DubbingHandlers(DubbingServices(
+                    runtime_config=lambda: rt,
+                    free_gpu=None,
+                    list_media=lambda _mode: [],
+                    gpu=False,
+                    generation_services=None,
+                ))
+                app = FastAPI()
+                install_owner_cookie(app, store)
+                install_dubbing_page(app, handlers, gpu=False)
+                client = TestClient(app)
+
+                with patch.dict(os.environ, {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "auto", "H3_COMFY_ENABLED": "0"}, clear=False), \
+                        patch.object(h3_gpu, "detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)):
+                    resp = client.get("/dubbing/api/boot")
+                self.assertEqual(resp.status_code, 200)
+                data = resp.json()
+                self.assertFalse(data["gpu"])
+                self.assertTrue(data["local_tools"])
+                self.assertTrue(data["diarization"])
+                self.assertTrue(data["cohere"])
+                self.assertTrue(data["align"])
+                pipe_keys = {p["key"] for p in data["pipelines"]}
+                self.assertIn(dub_pipeline.PIPELINE_LOCAL, pipe_keys)
+                self.assertIn(dub_pipeline.PIPELINE_COHERE, pipe_keys)
+                self.assertNotIn(dub_pipeline.PIPELINE_MOSS, pipe_keys)
+            finally:
+                JOBS.store = prev_store
+
 
 if __name__ == "__main__":
     unittest.main()

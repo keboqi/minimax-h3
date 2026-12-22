@@ -1461,11 +1461,11 @@ def upscale_avatar_sources_and_rebundle(
     if entry is None:
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
 
-    from h3_gpu import is_cpu_only, supports_local_gpu
+    from h3_gpu import comfy_enabled, supports_local_gpu
 
     model_choice = normalize_avatar_upscale_model(upscale_model)
     flash_spec = AVATAR_UPSCALE_FLASH_SPECS.get(model_choice)
-    use_local_flash = (services is None or is_cpu_only()) and supports_local_gpu("kandinsky_imagesr_flash")
+    use_local_flash = (services is None or not comfy_enabled()) and supports_local_gpu("kandinsky_imagesr_flash")
     if use_local_flash:
         if flash_spec is None:
             raise H3Error(
