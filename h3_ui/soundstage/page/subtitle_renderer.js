@@ -18,7 +18,9 @@ export const splitWrappablePieces = RS.splitWrappablePieces;
 export const nextSubtitleWordChange = RS.nextSubtitleWordChange;
 export const fitMinCanvasSize = RS.fitMinCanvasSize;
 export function createUnifiedSubtitleRenderer(opts = {}) {
-  const video = opts?.video ? { hide_narrator_label: true, ...opts.video } : { hide_narrator_label: true };
+  const video = opts?.video
+    ? { subtitle_style: "cinema", hide_narrator_label: true, ...opts.video }
+    : { subtitle_style: "cinema", hide_narrator_label: true };
   return RS.createUnifiedSubtitleRenderer({ ...opts, video });
 }
 export const buildTranslatedLines = RS.buildTranslatedLines;

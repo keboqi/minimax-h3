@@ -670,9 +670,27 @@
       return { cast: [], activeLines: [], primaryLine: null };
     }
     const selection = activeSpeech(lines, time);
-    const activeLines = [];
+    const rawActive = [];
     for (const index of selection.lit) {
-      if (lines[index].end > time) activeLines.push({ index, line: lines[index] });
+      if (lines[index].end > time) rawActive.push({ index, line: lines[index] });
+    }
+    // Deduplicate consecutive split cues of the same speaker during the 50ms lookahead
+    // window (or tiny rounding overlap) so a single speaker never triggers a 2-line flicker.
+    const activeLines = [];
+    const bySpeaker = new Map();
+    for (const entry of rawActive) {
+      const spk = String(entry.line?.speaker || "").trim().toLowerCase();
+      const isStarted = (Number(entry.line?.start) || 0) <= time;
+      if (spk && bySpeaker.has(spk)) {
+        const prevIdx = bySpeaker.get(spk);
+        const prevStarted = (Number(activeLines[prevIdx].line?.start) || 0) <= time;
+        if (isStarted || !prevStarted) {
+          activeLines[prevIdx] = entry;
+        }
+      } else {
+        if (spk) bySpeaker.set(spk, activeLines.length);
+        activeLines.push(entry);
+      }
     }
     const activeIdx = selection.active;
     const held = linger > 0 && !activeLines.length && activeIdx >= 0 && lines[activeIdx].end + linger > time;
@@ -2744,6 +2762,22 @@
       return true;
     }
 
+    draw.bandFor = (scene) => {
+      if (scene?.cast?.length) return null;
+      if (style === "classic") {
+        const bandH = Math.ceil(height * 0.36);
+        const top = Math.max(0, height - bandH);
+        return { y: top, h: height - top };
+      }
+      if (style === "cinema" || style === "ensemble" || style === "bubble" || style === "lower_third" || style === "kinetic" || style === "caption") return null;
+      const bh = style === "vn"
+        ? height * SUBTITLE_RENDER_SPEC.styles.vn.heightMaxFrac
+        : height * SUBTITLE_RENDER_SPEC.styles.rpg.heightMaxFrac;
+      const margin = style === "vn" ? height * 0.03 : height * 0.04;
+      const tabExtra = style === "vn" ? Math.ceil(width * 0.055 * scale) + 12 : 8;
+      const top = Math.max(0, Math.floor(height - bh - margin - tabExtra));
+      return { y: top, h: height - top };
+    };
     draw.setConfig = setConfig;
     draw.setTracks = setTracks;
     draw.resetRigs = resetRigs;

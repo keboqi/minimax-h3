@@ -224,3 +224,33 @@ test("autoSplitLongLines pages long bilingual sentences and slices aligned word 
   );
   assert.equal(unsplit.length, 1);
 });
+
+test("consecutive split lines of the same speaker transition cleanly without 50ms two-line flicker", () => {
+  const splitLines = [
+    { speaker: "Boris", text: "First half of the sentence.", start: 0.0, end: 1.5 },
+    { speaker: "Boris", text: "Second half of the sentence.", start: 1.5, end: 3.0 },
+  ];
+  const emptyMap = new Map();
+  for (const t of [1.45, 1.46, 1.49, 1.499]) {
+    const frame = RS.computeStageCast(splitLines, emptyMap, t, "cinema");
+    assert.deepEqual(frame.activeLines.map((e) => e.index), [0], `at t=${t} only first split cue should be active`);
+  }
+  const atBoundary = RS.computeStageCast(splitLines, emptyMap, 1.5, "cinema");
+  assert.deepEqual(atBoundary.activeLines.map((e) => e.index), [1], "at exact boundary t=1.5 second split cue takes over cleanly");
+
+  // Even a tiny 2ms rounding overlap for the same speaker must not trigger multi-line overlap layout
+  const overlappingSameSpeaker = [
+    { speaker: "Boris", text: "Part one.", start: 0.0, end: 1.502 },
+    { speaker: "Boris", text: "Part two.", start: 1.500, end: 3.0 },
+  ];
+  const selOverlap = RS.computeStageCast(overlappingSameSpeaker, emptyMap, 1.501, "cinema");
+  assert.deepEqual(selOverlap.activeLines.map((e) => e.index), [1]);
+
+  // Genuine simultaneous overlap between two different speakers still keeps both active
+  const twoSpeakers = [
+    { speaker: "Boris", text: "I think—", start: 0.0, end: 2.0 },
+    { speaker: "Elena", text: "Wait!", start: 1.0, end: 2.5 },
+  ];
+  const selBoth = RS.computeStageCast(twoSpeakers, emptyMap, 1.2, "cinema");
+  assert.deepEqual(selBoth.activeLines.map((e) => e.index), [0, 1]);
+});

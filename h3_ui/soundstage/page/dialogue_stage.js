@@ -317,9 +317,28 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
       time >= cached.from && time < cached.holdEnd && cached.avatarHold === avatarHold && time - avatarHold <= cached.oldestEnd) {
     return cached.scene;
   }
-  const activeLines = [];
+  const rawActive = [];
   for (const index of selection.lit) {
-    if (lines[index].end > time) activeLines.push({index, line: lines[index]});
+    if (lines[index].end > time) rawActive.push({index, line: lines[index]});
+  }
+  // Deduplicate consecutive split cues of the same speaker during the 50ms lookahead
+  // window (or tiny rounding overlap) so a single speaker never triggers a 2-line flicker.
+  const activeLines = [];
+  const bySpeaker = new Map();
+  for (const entry of rawActive) {
+    const spk = String(entry.line?.speaker || "").trim().toLowerCase();
+    const isStarted = (Number(entry.line?.start) || 0) <= time;
+    if (spk && bySpeaker.has(spk)) {
+      const prevIdx = bySpeaker.get(spk);
+      const prevStarted = (Number(activeLines[prevIdx].line?.start) || 0) <= time;
+      // Prefer the line that has actually started at `time` (or the later one if both started).
+      if (isStarted || !prevStarted) {
+        activeLines[prevIdx] = entry;
+      }
+    } else {
+      if (spk) bySpeaker.set(spk, activeLines.length);
+      activeLines.push(entry);
+    }
   }
   // During gaps the timeline stays lit, but the dialogue box only holds for 0.6s.
   const index = selection.active;
