@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image
@@ -39,6 +40,7 @@ FAST_SHEET_MODELS: dict[str, dict[str, Any]] = {
         "family": "gpt_image",
         "provider": "gpt_image",
         "model": "gpt-image-2.5-sunburst",
+        "models": ("gpt-image-2.5-sunburst", "gpt-image-2.5-flare"),
         "quality": "medium",
         "width": 1088,
         "height": 1920,
@@ -282,25 +284,32 @@ def split_contact_sheet(
     return panels
 
 
+def _sheet_face_exclusion_mask(h: int, w: int) -> np.ndarray:
+    """Conservative central face oval exclusion mask so SIFT locks onto hair/shoulders/collar."""
+    yy, xx = np.ogrid[:h, :w]
+    return (
+        ((xx - w * 0.5) / max(1.0, w * 0.24)) ** 2
+        + ((yy - h * 0.38) / max(1.0, h * 0.16)) ** 2
+    ) <= 1.0
+
+
 def _align_panel_to_base(
     panel_rgb: np.ndarray,
     base_rgb: np.ndarray,
     base_fg_mask: np.ndarray,
+    *,
+    aligner: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> np.ndarray:
     """Align a sheet edit panel onto `base_rgb` using SIFT/translation outside the face center."""
+    del base_fg_mask
     h, w = base_rgb.shape[:2]
     if panel_rgb.shape[:2] != (h, w):
         panel_rgb = np.asarray(
             Image.fromarray(panel_rgb, mode="RGB").resize((w, h), Image.Resampling.LANCZOS),
             dtype=np.uint8,
         )
-    # Use a conservative central face oval exclusion mask so SIFT locks onto hair/shoulders/collar.
-    yy, xx = np.ogrid[:h, :w]
-    face_excl = (
-        ((xx - w * 0.5) / max(1.0, w * 0.24)) ** 2
-        + ((yy - h * 0.38) / max(1.0, h * 0.16)) ** 2
-    ) <= 1.0
-    aligner = _edit_aligner(base_rgb, face_excl, use_sift=True)
+    if aligner is None:
+        aligner = _edit_aligner(base_rgb, _sheet_face_exclusion_mask(h, w), use_sift=True)
     return aligner(panel_rgb)
 
 
@@ -331,13 +340,23 @@ def align_sheet_panels(
         "base": base_im,
         "partmap": Image.fromarray(pm_aligned, mode="RGB"),
     }
-    for key in ("bald", "mux_lids_open", "mux_smile_wide", "mux_surprised_round"):
+    edit_keys = ("bald", "mux_lids_open", "mux_smile_wide", "mux_surprised_round")
+    for key in edit_keys:
         if key not in panels:
             raise H3Error(f"Contact sheet is missing panel '{key}'.")
+
+    # Precompute SIFT keypoints/descriptors on base_rgb once and align the 4 edit panels in parallel.
+    shared_aligner = _edit_aligner(base_rgb, _sheet_face_exclusion_mask(bh, bw), use_sift=True)
+
+    def _align_one(key: str) -> tuple[str, Image.Image]:
         p_im = panels[key].convert("RGB")
         if p_im.size != (bw, bh):
             p_im = p_im.resize((bw, bh), Image.Resampling.LANCZOS)
         p_rgb = np.asarray(p_im, dtype=np.uint8)
-        aligned = _align_panel_to_base(p_rgb, base_rgb, base_fg)
-        out[key] = Image.fromarray(aligned, mode="RGB")
+        aligned = _align_panel_to_base(p_rgb, base_rgb, base_fg, aligner=shared_aligner)
+        return key, Image.fromarray(aligned, mode="RGB")
+
+    with ThreadPoolExecutor(max_workers=len(edit_keys)) as pool:
+        for key, aligned_im in pool.map(_align_one, edit_keys):
+            out[key] = aligned_im
     return out

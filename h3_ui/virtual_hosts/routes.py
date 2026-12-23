@@ -182,17 +182,23 @@ def install_avatar_routes(
             {k: v for k, v in pv.items() if k != "audio_path"}
             for pv in _soundstage_project_voices(rt)
         ]
-        can_gen = supports_local_gpu("voice_design")
+        local_vd_ok = supports_local_gpu("voice_design")
+        modal_vd_ok = bool(shared_vd.modal_tts_url())
+        can_gen = bool(local_vd_ok or modal_vd_ok)
         engines = [
-            {"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign"},
+            *([] if not local_vd_ok else [{"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign (Local GPU)"}]),
             *([] if not comfy_enabled() else [{"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"}]),
+            *([] if not modal_vd_ok else [{"id": shared_vd.ENGINE_MODAL, "label": "Modal VoiceDesign (Cloud)"}]),
         ]
+        if not engines:
+            engines = [{"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign"}]
+        default_engine = engines[0]["id"]
         return {
             "voices": voices,
             "project_voices": project_voices,
             "groups": voice_library.list_voice_groups(rt),
             "engines": engines,
-            "default_engine": shared_vd.ENGINE_QWEN,
+            "default_engine": default_engine,
             "can_generate": can_gen,
         }
 
@@ -267,8 +273,13 @@ def install_avatar_routes(
     def generate_avatar_voice_route(avatar_id: str, request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        if not supports_local_gpu("voice_design"):
-            raise H3Error(f"Voice generation requires GPU. {CPU_ONLY_MESSAGE}")
+        from h3_app.audio import library as voice_library
+        from h3_app.audio import voice_design as shared_vd
+
+        local_vd_ok = supports_local_gpu("voice_design")
+        modal_vd_ok = bool(shared_vd.modal_tts_url())
+        if not (local_vd_ok or modal_vd_ok):
+            raise H3Error(f"Voice generation requires GPU or MODAL_TTS_URL. {CPU_ONLY_MESSAGE}")
         owner = owner_of(request)
         session = session_of(request)
         store = avatar_store()
@@ -279,15 +290,20 @@ def install_avatar_routes(
         if rt is None:
             raise H3Error("Runtime configuration is unavailable.")
 
-        from h3_app.audio import library as voice_library
-        from h3_app.audio import voice_design as shared_vd
-
         suggested_desc, suggested_preview = _default_voice_suggestion(host)
         description = str(body.get("description") or "").strip() or suggested_desc
         preview_text = str(body.get("preview_text") or "").strip() or suggested_preview
-        engine = str(body.get("engine") or shared_vd.ENGINE_QWEN).strip() or shared_vd.ENGINE_QWEN
-        if not comfy_enabled() or engine not in (shared_vd.ENGINE_BREEZE, shared_vd.ENGINE_QWEN):
+        requested_engine = str(body.get("engine") or "").strip()
+        if requested_engine == shared_vd.ENGINE_MODAL and modal_vd_ok:
+            engine = shared_vd.ENGINE_MODAL
+        elif requested_engine == shared_vd.ENGINE_BREEZE and comfy_enabled():
+            engine = shared_vd.ENGINE_BREEZE
+        elif requested_engine == shared_vd.ENGINE_QWEN and local_vd_ok:
             engine = shared_vd.ENGINE_QWEN
+        elif local_vd_ok:
+            engine = shared_vd.ENGINE_QWEN
+        else:
+            engine = shared_vd.ENGINE_MODAL
         language = str(body.get("language") or "Auto").strip() or "Auto"
         save_name = str(body.get("save_name") or host.get("name") or host["id"]).strip()[:60]
         group = str(body.get("group") or "Virtual Hosts").strip()[:40] or "Virtual Hosts"
@@ -666,6 +682,7 @@ def install_avatar_routes(
         custom_style: str = Form(""),
         sheet_model: str = Form(creator.DEFAULT_FAST_SHEET_MODEL),
         auto_regenerate: bool = Form(False),
+        auto_upscale: bool = Form(False),
         seed: int = Form(-1),
         steps: int = Form(12),
         project_id: str = Form(""),
@@ -707,6 +724,12 @@ def install_avatar_routes(
                         set_run_progress(active_run.id, stage=msg, percent=pct)
 
                 yield f"Generating Fast 6-in-1 virtual host with {spec['short_label']}…"
+                gpu_services = _gpu_image_services() if auto_upscale else None
+                up_model = (
+                    creator.KANDINSKY_IMAGESR_FLASH_2X
+                    if (gpu_services is None and supports_local_gpu("kandinsky_imagesr_flash"))
+                    else creator.DEFAULT_AVATAR_UPSCALE_MODEL
+                )
                 entry = creator.generate_fast_sheet_avatar(
                     avatar_store=av_store,
                     user_prompt=prompt,
@@ -716,9 +739,11 @@ def install_avatar_routes(
                     sheet_model=model_key,
                     reference_image_path=ref_tmp_path,
                     auto_regenerate=bool(auto_regenerate),
+                    auto_upscale=bool(auto_upscale),
+                    upscale_model=up_model,
                     seed=seed,
                     steps=steps,
-                    services=None,
+                    services=gpu_services,
                     runtime=rt,
                     project=proj,
                     report=_report,

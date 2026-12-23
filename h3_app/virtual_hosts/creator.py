@@ -72,7 +72,14 @@ from .sheet import (
     SHEET_PANEL_KEYS, align_sheet_panels, build_fast_sheet_prompt,
     normalize_fast_sheet_model as normalize_fast_sheet_model, split_contact_sheet,
 )
-from .slicer import LayerQualityError, _chroma_key_rgba, slice_and_pack_bcpuppet, validate_partmap
+from .slicer import (
+    LayerQualityError,
+    SlicerTuning,
+    _chroma_key_rgba,
+    patch_bcpuppet_quality,
+    slice_and_pack_bcpuppet,
+    validate_partmap,
+)
 
 
 def _draft_dir(avatar_root: Path, draft_id: str) -> Path:
@@ -506,6 +513,8 @@ def generate_fast_sheet_avatar(
     sheet_model: str = DEFAULT_FAST_SHEET_MODEL,
     reference_image_path: Path | None = None,
     auto_regenerate: bool = False,
+    auto_upscale: bool = False,
+    upscale_model: str = "",
     seed: int = -1,
     steps: int = 12,
     services: Any = None,
@@ -599,6 +608,26 @@ def generate_fast_sheet_avatar(
     if isinstance(decision_report, dict):
         entry["decision"] = decision_report
     avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
+    if auto_upscale:
+        from h3_gpu import comfy_enabled, supports_local_gpu
+
+        local_flash = (services is None or not comfy_enabled()) and supports_local_gpu("kandinsky_imagesr_flash")
+        if services is not None or local_flash:
+            chosen_up = upscale_model or (KANDINSKY_IMAGESR_FLASH_2X if local_flash else DEFAULT_AVATAR_UPSCALE_MODEL)
+            report(f"Auto 2× upscaling Fast 6-in-1 panels with {chosen_up}…")
+            entry, up_info = upscale_avatar_sources_and_rebundle(
+                avatar_store=avatar_store,
+                avatar_id=entry["id"],
+                upscale_model=chosen_up,
+                services=services,
+                runtime=runtime,
+                project=project,
+                report=report,
+            )
+            entry["has_sources"] = True
+            entry["upscale"] = up_info
+            if isinstance(decision_report, dict):
+                entry["decision"] = decision_report
     return entry
 
 
@@ -1198,6 +1227,9 @@ def rebundle_avatar_from_sources(
     avatar_store: podcast_avatars.PodcastAvatarStore,
     avatar_id: str,
     upgrade: bool = False,
+    skip_decision: bool = False,
+    reuse_tuning: dict[str, Any] | None = None,
+    preserve_decision: dict[str, Any] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Re-slice all saved source layers in `<avatar_id>.sources/` and repack `.bcpuppet` in-place (pure Python, no GPU)."""
@@ -1261,10 +1293,18 @@ def rebundle_avatar_from_sources(
 
         label = "multiplexed layers" if compact else "layers"
         report(f"Re-slicing {label} & repacking .bcpuppet archive…")
-        puppet_bytes, thumb_webp, _dec = vh_decision.smart_slice_and_pack(
-            name=display_name, style=style, auto_regenerate=False,
-            slice_fn=slice_and_pack_bcpuppet, report=report, **plan.slice_inputs(sdir),
-        )
+        if skip_decision:
+            tuning = SlicerTuning().with_patch(reuse_tuning)
+            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+                name=display_name, style=style, tuning=tuning, **plan.slice_inputs(sdir),
+            )
+            if isinstance(preserve_decision, dict):
+                puppet_bytes = patch_bcpuppet_quality(puppet_bytes, decision_report=preserve_decision)
+        else:
+            puppet_bytes, thumb_webp, _dec = vh_decision.smart_slice_and_pack(
+                name=display_name, style=style, auto_regenerate=False,
+                slice_fn=slice_and_pack_bcpuppet, report=report, **plan.slice_inputs(sdir),
+            )
         updated = avatar_store.update_custom_bcpuppet(
             avatar_id,
             puppet_bytes,
@@ -1645,10 +1685,22 @@ def upscale_avatar_sources_and_rebundle(
                 pass
         shutil.rmtree(avatar_store.root / ".small" / entry["id"] / "sources", ignore_errors=True)
 
+        existing_decision: dict[str, Any] | None = None
+        try:
+            existing_model = avatar_store.read_model_json(entry["id"])
+            raw_dec = (existing_model.get("quality") or {}).get("decision")
+            if isinstance(raw_dec, dict):
+                existing_decision = raw_dec
+        except Exception:
+            existing_decision = None
+
         report("Re-slicing upscaled layers & rebundling .bcpuppet…")
         updated = rebundle_avatar_from_sources(
             avatar_store=avatar_store,
             avatar_id=entry["id"],
+            skip_decision=existing_decision is not None,
+            reuse_tuning=(existing_decision.get("tuning") if existing_decision else None),
+            preserve_decision=existing_decision,
             report=report,
         )
 

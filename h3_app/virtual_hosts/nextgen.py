@@ -8,7 +8,9 @@ import contextvars
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable
 import zipfile
@@ -31,6 +33,16 @@ NB3_ASPECTS: dict[str, float] = {
     "2:3": 2.0 / 3.0,
     "3:4": 3.0 / 4.0,
     "9:16": 9.0 / 16.0,
+}
+
+# Tight zoom-in sub-passes (`p4_eyes`, `p5_expr_mouth`) are downscaled when placed back
+# on the 1024x1536 canvas, so 1K preserves full final sharpness with lower NB3 latency/cost.
+NEXTGEN_PASS_IMAGE_SIZES: dict[str, str] = {
+    "p1_body": "2K",
+    "p2_face": "2K",
+    "p3_hair": "2K",
+    "p4_eyes": "1K",
+    "p5_expr_mouth": "1K",
 }
 
 # 5-pass progressive zoom-in prompts for bust/half-body virtual hosts (no prohibited keywords).
@@ -750,9 +762,7 @@ def pack_nextgen_bcpuppet(
     chest_cx = chest_box[0] + chest_box[2] * 0.5
     chest_cy = chest_box[1] + chest_box[3] * 0.45
 
-    textures: dict[str, bytes] = {}
-    layers: list[dict[str, Any]] = []
-    z_index = 0
+    part_jobs: list[tuple[str, str, str, tuple[int, int], str | None, int, int, int, int, np.ndarray]] = []
     for pid, (role, group, (mcols, mrows), clip_by) in _PART_RIG_SPEC.items():
         cached = _sheet(pid, sheets_all)
         if cached is None:
@@ -764,9 +774,15 @@ def pack_nextgen_bcpuppet(
             continue
         bx, by, bw, bh = box
         crop_arr = arr[by : by + bh, bx : bx + bw]
+        part_jobs.append((pid, role, group, (mcols, mrows), clip_by, bx, by, bw, bh, crop_arr))
+
+    def _encode_part(
+        job: tuple[str, str, str, tuple[int, int], str | None, int, int, int, int, np.ndarray],
+    ) -> tuple[str, bytes, dict[str, Any]]:
+        pid, role, group, (mcols, mrows), clip_by, bx, by, bw, bh, crop_arr = job
         is_shadow = pid == "neck_shadow"
-        crop_arr = clean_part_rgba(crop_arr, unmix=not is_shadow, bleed_thresh=0.02 if is_shadow else 0.05)
-        crop = Image.fromarray(crop_arr, mode="RGBA")
+        cleaned = clean_part_rgba(crop_arr, unmix=not is_shadow, bleed_thresh=0.02 if is_shadow else 0.05)
+        crop = Image.fromarray(cleaned, mode="RGBA")
         tbuf = io.BytesIO()
         if texture_format == "webp":
             crop.save(tbuf, format="WEBP", quality=94, alpha_quality=100, method=4)
@@ -774,7 +790,6 @@ def pack_nextgen_bcpuppet(
         else:
             crop.save(tbuf, format="PNG")
             tex_name = f"textures/{pid}.png"
-        textures[tex_name] = tbuf.getvalue()
 
         # Assign anatomical pivot per part role.
         if pid.startswith("eye_R_"):
@@ -803,15 +818,28 @@ def pack_nextgen_bcpuppet(
             "h": bh,
             "group": group,
             "role": role,
-            "z_index": z_index,
+            "z_index": 0,
             "pivot": pivot,
             "mesh": [mcols, mrows],
             "depth": 0.0,
         }
         if clip_by:
             entry["clip_by"] = clip_by
-        layers.append(entry)
-        z_index += 1
+        return tex_name, tbuf.getvalue(), entry
+
+    textures: dict[str, bytes] = {}
+    layers: list[dict[str, Any]] = []
+    if part_jobs:
+        workers = min(len(part_jobs), min(12, max(2, os.cpu_count() or 4)))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                encoded = list(pool.map(_encode_part, part_jobs))
+        else:
+            encoded = [_encode_part(job) for job in part_jobs]
+        for z_index, (tex_name, tex_bytes, entry) in enumerate(encoded):
+            entry["z_index"] = z_index
+            textures[tex_name] = tex_bytes
+            layers.append(entry)
 
     if not layers:
         raise H3Error("Next-Gen packer produced zero non-empty layers.")
@@ -934,6 +962,7 @@ def run_nextgen_split(
     qa_info: dict[str, Any] = {"passes": {}}
 
     use_decision = vh_decision.available(api_key)
+    state_lock = threading.Lock()
     auto_fixes: list[str] = []
     retried_passes: list[str] = []
     pass_scores: dict[str, int] = {}
@@ -957,17 +986,24 @@ def run_nextgen_split(
         if best_audit.get("slot_remap"):
             remap = best_audit["slot_remap"]
             best_layers = [best_layers[i] for i in remap]
-            auto_fixes.append(f"Auto-remapped swapped layers in NB3 {pass_tag} (zero extra API cost)")
+            with state_lock:
+                auto_fixes.append(f"Auto-remapped swapped layers in NB3 {pass_tag} (zero extra API cost)")
             re_audit = vh_decision.audit_nextgen_pass(pass_tag, pass_img, best_layers, api_key=api_key)
             if re_audit is not None:
                 best_audit = re_audit
 
-        if not best_audit.get("pass") and auto_regenerate and pass_tag not in retried_passes:
+        should_retry = False
+        if not best_audit.get("pass") and auto_regenerate:
+            with state_lock:
+                if pass_tag not in retried_passes:
+                    retried_passes.append(pass_tag)
+                    should_retry = True
+
+        if should_retry:
             n_lay, base_prompt = NEXTGEN_PASS_PROMPTS[pass_tag]
             note = str(best_audit.get("suggested_note") or "").strip()
             retry_prompt = f"{base_prompt}\n\nIMPORTANT CORRECTION: {note}" if note else base_prompt
             report(f"Smart QC: NB3 {pass_tag} scored {best_audit['score']}/100 — auto-regenerating once…")
-            retried_passes.append(pass_tag)
             try:
                 cand_layers = call_nb3_interactions_layers(
                     pass_img,
@@ -976,39 +1012,44 @@ def run_nextgen_split(
                     n_layers=n_lay,
                     aspect_ratio=aspect_ratio,
                     cache_dir=cache_dir,
+                    image_size=NEXTGEN_PASS_IMAGE_SIZES.get(pass_tag, "2K"),
                     report=report,
                 )
                 cand_audit = vh_decision.audit_nextgen_pass(pass_tag, pass_img, cand_layers, api_key=api_key)
                 if cand_audit is not None and cand_audit.get("slot_remap"):
                     cand_layers = [cand_layers[i] for i in cand_audit["slot_remap"]]
-                    auto_fixes.append(f"Auto-remapped swapped layers in retried NB3 {pass_tag}")
+                    with state_lock:
+                        auto_fixes.append(f"Auto-remapped swapped layers in retried NB3 {pass_tag}")
                     re_cand = vh_decision.audit_nextgen_pass(pass_tag, pass_img, cand_layers, api_key=api_key)
                     if re_cand is not None:
                         cand_audit = re_cand
                 if cand_audit is not None and int(cand_audit.get("score") or 0) > int(best_audit.get("score") or 0):
-                    auto_fixes.append(f"Auto-regenerated NB3 {pass_tag} ({best_audit['score']} -> {cand_audit['score']})")
+                    with state_lock:
+                        auto_fixes.append(f"Auto-regenerated NB3 {pass_tag} ({best_audit['score']} -> {cand_audit['score']})")
                     best_layers = cand_layers
                     best_audit = cand_audit
                 else:
-                    auto_fixes.append(f"Retried NB3 {pass_tag} once but kept original (higher score)")
+                    with state_lock:
+                        auto_fixes.append(f"Retried NB3 {pass_tag} once but kept original (higher score)")
             except Exception:
                 pass
 
-        if isinstance(best_audit.get("score"), int):
-            pass_scores[pass_tag] = int(best_audit["score"])
-        if not best_audit.get("pass"):
-            reason = str(best_audit.get("reason") or f"NB3 {pass_tag} failed visual QC.")
-            flagged_layers.append({
-                "source_key": pass_tag,
-                "cut_ids": list(_PASS_PART_IDS.get(pass_tag, ())),
-                "areas": [pass_tag],
-                "defects": [str(best_audit.get("defect") or "broken_pass")],
-                "score": best_audit.get("score"),
-                "severity": "source",
-                "reason": reason,
-                "suggested_note": str(best_audit.get("suggested_note") or ""),
-            })
-            warnings.append(f"Flagged for regenerate ({pass_tag}): {reason}")
+        with state_lock:
+            if isinstance(best_audit.get("score"), int):
+                pass_scores[pass_tag] = int(best_audit["score"])
+            if not best_audit.get("pass"):
+                reason = str(best_audit.get("reason") or f"NB3 {pass_tag} failed visual QC.")
+                flagged_layers.append({
+                    "source_key": pass_tag,
+                    "cut_ids": list(_PASS_PART_IDS.get(pass_tag, ())),
+                    "areas": [pass_tag],
+                    "defects": [str(best_audit.get("defect") or "broken_pass")],
+                    "score": best_audit.get("score"),
+                    "severity": "source",
+                    "reason": reason,
+                    "suggested_note": str(best_audit.get("suggested_note") or ""),
+                })
+                warnings.append(f"Flagged for regenerate ({pass_tag}): {reason}")
         return best_layers
 
     # Pass 1: Whole portrait -> background, back_hair, body_inner, head_whole, headwear
@@ -1021,7 +1062,14 @@ def run_nextgen_split(
     report("[1/5] Nano Banana 3: Splitting body, rear hair & head…")
     n1, p1_prompt = NEXTGEN_PASS_PROMPTS["p1_body"]
     p1_raw = call_nb3_interactions_layers(
-        padded, pass_tag="p1_body", prompt=p1_prompt, n_layers=n1, aspect_ratio=aspect, cache_dir=cache_dir, report=report,
+        padded,
+        pass_tag="p1_body",
+        prompt=p1_prompt,
+        n_layers=n1,
+        aspect_ratio=aspect,
+        cache_dir=cache_dir,
+        image_size=NEXTGEN_PASS_IMAGE_SIZES.get("p1_body", "2K"),
+        report=report,
     )
     p1_raw = _audit_and_maybe_fix_pass(padded, "p1_body", p1_raw, aspect_ratio=aspect)
     p1_reg, p1_rep = register_pass_layers(p1_raw, padded, use_layer0=False)
@@ -1053,23 +1101,51 @@ def run_nextgen_split(
             fa = pool.submit(
                 contextvars.copy_context().run,
                 call_nb3_interactions_layers,
-                img_a, pass_tag=tag_a, prompt=prompt_a, n_layers=na, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
+                img_a,
+                pass_tag=tag_a,
+                prompt=prompt_a,
+                n_layers=na,
+                aspect_ratio="1:1",
+                cache_dir=cache_dir,
+                image_size=NEXTGEN_PASS_IMAGE_SIZES.get(tag_a, "2K"),
+                report=report,
             )
             fb = pool.submit(
                 contextvars.copy_context().run,
                 call_nb3_interactions_layers,
-                img_b, pass_tag=tag_b, prompt=prompt_b, n_layers=nb, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
+                img_b,
+                pass_tag=tag_b,
+                prompt=prompt_b,
+                n_layers=nb,
+                aspect_ratio="1:1",
+                cache_dir=cache_dir,
+                image_size=NEXTGEN_PASS_IMAGE_SIZES.get(tag_b, "2K"),
+                report=report,
             )
             return fa.result(), fb.result()
 
-    # Passes 2 & 3 in parallel on the head crop
+    def _audit_and_register_pair(
+        first: tuple[Image.Image, str, list[Image.Image]],
+        second: tuple[Image.Image, str, list[Image.Image]],
+    ) -> tuple[tuple[list[Image.Image], list[dict[str, Any]]], tuple[list[Image.Image], list[dict[str, Any]]]]:
+        def _finish_one(item: tuple[Image.Image, str, list[Image.Image]]) -> tuple[list[Image.Image], list[dict[str, Any]]]:
+            img, tag, raw = item
+            fixed = _audit_and_maybe_fix_pass(img, tag, raw, aspect_ratio="1:1")
+            return register_pass_layers(fixed, img, use_layer0=True)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(contextvars.copy_context().run, _finish_one, first)
+            fb = pool.submit(contextvars.copy_context().run, _finish_one, second)
+            return fa.result(), fb.result()
+
+    # Passes 2 & 3 in parallel on the head crop (+ parallel audit & SIFT registration)
     report("[2/5] Nano Banana 3: Splitting face & front/side hair in parallel…")
     p2_raw, p3_raw = _run_nb3_pair((head_in, "p2_face"), (head_in, "p3_hair"))
-    p2_raw = _audit_and_maybe_fix_pass(head_in, "p2_face", p2_raw, aspect_ratio="1:1")
-    p3_raw = _audit_and_maybe_fix_pass(head_in, "p3_hair", p3_raw, aspect_ratio="1:1")
-    report("[3/5] Registering face/hair layers & checking rear-hair coverage…")
-    p2_reg, p2_rep = register_pass_layers(p2_raw, head_in, use_layer0=True)
-    p3_reg, p3_rep = register_pass_layers(p3_raw, head_in, use_layer0=True)
+    report("[3/5] Auditing, registering face/hair layers & checking rear-hair coverage…")
+    (p2_reg, p2_rep), (p3_reg, p3_rep) = _audit_and_register_pair(
+        (head_in, "p2_face", p2_raw),
+        (head_in, "p3_hair", p3_raw),
+    )
     qa_info["passes"]["p2_face"] = p2_rep
     qa_info["passes"]["p3_hair"] = p3_rep
     p2_full = [_place_on_canvas(lay, head_box, (cw, ch)) for lay in p2_reg]
@@ -1089,30 +1165,7 @@ def run_nextgen_split(
     tail[inner_y0:inner_y1, inner_x0:inner_x1, 3] = 0
     hair_side_r = p3_full[2]
     hair_side_l = p3_full[3]
-    if int(np.count_nonzero(tail[..., 3] > 128)) > 160:
-        tail_mode = "both"
-        if use_decision:
-            picked_tail = vh_decision.classify_nextgen_side_hair_tail(src, tail, api_key=api_key)
-            if picked_tail:
-                tail_mode = picked_tail
-                if tail_mode != "both":
-                    auto_fixes.append(f"Side-hair tail classifier selected '{tail_mode}'")
-        if tail_mode != "discard":
-            mid_x = max(0, min(cw, bx0 + bs // 2))
-            if tail_mode in ("both", "viewer_left_only"):
-                left_ext = tail.copy()
-                if tail_mode == "both":
-                    left_ext[:, mid_x:, 3] = 0
-                ext_r = Image.fromarray(left_ext, mode="RGBA")
-                ext_r.alpha_composite(hair_side_r)
-                hair_side_r = ext_r
-            if tail_mode in ("both", "viewer_right_only"):
-                right_ext = tail.copy()
-                if tail_mode == "both":
-                    right_ext[:, :mid_x, 3] = 0
-                ext_l = Image.fromarray(right_ext, mode="RGBA")
-                ext_l.alpha_composite(hair_side_l)
-                hair_side_l = ext_l
+    has_tail = int(np.count_nonzero(tail[..., 3] > 128)) > 160
 
     # Locate eye crop from P2 layer 3 (`eyes_whole`)
     eyes_arr = np.asarray(p2_full[3], dtype=np.uint8)
@@ -1124,22 +1177,59 @@ def run_nextgen_split(
     eye_pair_w = max(16.0, ex1 - ex0)
     eye_side = max(eye_pair_w, max(16.0, ey1 - ey0)) * 1.42
     eyes_in, eye_box = _crop_square(src, eye_pair_cx, (ey0 + ey1) * 0.5, eye_side, 1536, fill)
+
+    # Run side-hair tail classification and eye crop framing verification concurrently when both apply.
+    tail_mode = "both"
     if use_decision:
-        adj_eye = vh_decision.verify_nextgen_crop_box(src, eye_box, target_label="pair of eyes", api_key=api_key)
+        if has_tail:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_tail = pool.submit(
+                    contextvars.copy_context().run,
+                    vh_decision.classify_nextgen_side_hair_tail, src, tail, api_key=api_key,
+                )
+                f_eye = pool.submit(
+                    contextvars.copy_context().run,
+                    vh_decision.verify_nextgen_crop_box, src, eye_box, target_label="pair of eyes", api_key=api_key,
+                )
+                picked_tail = f_tail.result()
+                adj_eye = f_eye.result()
+        else:
+            picked_tail = None
+            adj_eye = vh_decision.verify_nextgen_crop_box(src, eye_box, target_label="pair of eyes", api_key=api_key)
+        if picked_tail:
+            tail_mode = picked_tail
+            if tail_mode != "both":
+                auto_fixes.append(f"Side-hair tail classifier selected '{tail_mode}'")
         if adj_eye is not None:
             ex_a, ey_a, es_a = adj_eye
             eyes_in, eye_box = _crop_square(src, ex_a + es_a * 0.5, ey_a + es_a * 0.5, es_a, 1536, fill)
             auto_fixes.append("Adjusted Next-Gen eye crop box to keep both eyes comfortably framed")
 
-    # Passes 4 & 5 in parallel: eye sub-layers + blink/open/pout mouth
+    if has_tail and tail_mode != "discard":
+        mid_x = max(0, min(cw, bx0 + bs // 2))
+        if tail_mode in ("both", "viewer_left_only"):
+            left_ext = tail.copy()
+            if tail_mode == "both":
+                left_ext[:, mid_x:, 3] = 0
+            ext_r = Image.fromarray(left_ext, mode="RGBA")
+            ext_r.alpha_composite(hair_side_r)
+            hair_side_r = ext_r
+        if tail_mode in ("both", "viewer_right_only"):
+            right_ext = tail.copy()
+            if tail_mode == "both":
+                right_ext[:, :mid_x, 3] = 0
+            ext_l = Image.fromarray(right_ext, mode="RGBA")
+            ext_l.alpha_composite(hair_side_l)
+            hair_side_l = ext_l
+
+    # Passes 4 & 5 in parallel: eye sub-layers + blink/open/pout mouth (+ parallel audit & registration)
     report("[4/5] Nano Banana 3: Splitting eye sub-layers & blink/mouth kit…")
     p4_raw, p5_raw = _run_nb3_pair((eyes_in, "p4_eyes"), (head_in, "p5_expr_mouth"))
-    p4_raw = _audit_and_maybe_fix_pass(eyes_in, "p4_eyes", p4_raw, aspect_ratio="1:1")
-    p5_raw = _audit_and_maybe_fix_pass(head_in, "p5_expr_mouth", p5_raw, aspect_ratio="1:1")
-
-    report("[5/5] Registering eyes/mouth, splitting sub-parts & packing WebGL2 rig…")
-    p4_reg, p4_rep = register_pass_layers(p4_raw, eyes_in, use_layer0=True)
-    p5_reg, p5_rep = register_pass_layers(p5_raw, head_in, use_layer0=True)
+    report("[5/5] Auditing, registering eyes/mouth, splitting sub-parts & packing WebGL2 rig…")
+    (p4_reg, p4_rep), (p5_reg, p5_rep) = _audit_and_register_pair(
+        (eyes_in, "p4_eyes", p4_raw),
+        (head_in, "p5_expr_mouth", p5_raw),
+    )
     qa_info["passes"]["p4_eyes"] = p4_rep
     qa_info["passes"]["p5_expr_mouth"] = p5_rep
     p4_full = [_place_on_canvas(lay, eye_box, (cw, ch)) for lay in p4_reg]
@@ -1154,26 +1244,31 @@ def run_nextgen_split(
     brow_r, brow_l = split_lr_emptiest(p2_full[2], eye_pair_cx, half_win)
     closed_r, closed_l = split_lr_emptiest(p5_full[1], eye_pair_cx, half_win)
 
-    # Smart CPU tournament for nose vs closed mouth split
+    # Smart CPU tournaments for nose/mouth & open-mouth kit run concurrently when Decision 2 is enabled.
     if use_decision:
         nm_candidates = {m: split_nose_and_mouth(p2_full[4], mode=m) for m in ("auto", "gap", "all_mouth")}
-        picked_nm = vh_decision.pick_nextgen_nose_mouth_split(p2_full[1], nm_candidates, api_key=api_key)
+        mk_candidates = {p: split_open_mouth_kit(p5_full[2], preset=p) for p in ("standard", "warm_shaded", "high_contrast")}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_nm = pool.submit(
+                contextvars.copy_context().run,
+                vh_decision.pick_nextgen_nose_mouth_split, p2_full[1], nm_candidates, api_key=api_key,
+            )
+            f_mk = pool.submit(
+                contextvars.copy_context().run,
+                vh_decision.pick_nextgen_mouth_kit_preset, p5_full[2], mk_candidates, api_key=api_key,
+            )
+            picked_nm = f_nm.result()
+            picked_mk = f_mk.result()
         nm_mode = picked_nm or "auto"
         nose_im, mouth_closed_im = nm_candidates[nm_mode]
         if nm_mode != "auto":
             auto_fixes.append(f"Selected '{nm_mode}' nose/mouth splitter via Decision 2 tournament")
-    else:
-        nose_im, mouth_closed_im = split_nose_and_mouth(p2_full[4])
-
-    # Smart CPU tournament for open mouth kit separation
-    if use_decision:
-        mk_candidates = {p: split_open_mouth_kit(p5_full[2], preset=p) for p in ("standard", "warm_shaded", "high_contrast")}
-        picked_mk = vh_decision.pick_nextgen_mouth_kit_preset(p5_full[2], mk_candidates, api_key=api_key)
         mk_preset = picked_mk or "standard"
         open_mouth_kit = mk_candidates[mk_preset]
         if mk_preset != "standard":
             auto_fixes.append(f"Selected '{mk_preset}' open-mouth kit preset via Decision 2 tournament")
     else:
+        nose_im, mouth_closed_im = split_nose_and_mouth(p2_full[4])
         open_mouth_kit = split_open_mouth_kit(p5_full[2])
 
     if use_decision and pass_scores:

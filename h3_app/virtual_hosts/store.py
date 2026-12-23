@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -736,12 +737,70 @@ class PodcastAvatarStore:
             self._download_file(f"{self.base_url}/{aid}.bcpuppet", pkg, timeout=60.0, refresh=True)
             return _read_puppet_model(pkg)
 
+    def _write_small_texture_from_bytes(
+        self,
+        aid: str,
+        clean: str,
+        raw_bytes: bytes,
+        *,
+        info_crc: int,
+        info_size: int,
+        model_crc: int,
+        canvas: list[int],
+    ) -> tuple[bytes | None, str]:
+        """Resize/encode one texture into `.small/<aid>/` cache, returning `(bytes_or_none, status)`."""
+        revision = f"{clean}:{info_crc}:{info_size}:{model_crc}:{_SMALL_CANVAS}"
+        key = hashlib.sha256(revision.encode()).hexdigest()
+        target = self.root / ".small" / aid / f"{key}.webp"
+
+        def read_cached() -> bytes | None:
+            try:
+                cached = target.read_bytes()
+            except FileNotFoundError:
+                return None
+            if cached[8:12] == b"WEBP" and int.from_bytes(cached[4:8], "little") + 8 == len(cached):
+                return cached
+            return None
+
+        cached = read_cached()
+        if cached:
+            return cached, "reused"
+        with path_lock(target):
+            cached = read_cached()
+            if cached:
+                return cached, "reused"
+            if not isinstance(canvas, list) or len(canvas) != 2 or not all(type(d) is int and d > 0 for d in canvas):
+                return None, "skipped"
+            if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
+                return None, "skipped"
+            data = _small_texture(raw_bytes, canvas)
+            if data is None:
+                return None, "skipped"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+            temp_path = Path(tmp.name)
+            try:
+                with tmp:
+                    tmp.write(data)
+                temp_path.replace(target)
+            finally:
+                temp_path.unlink(missing_ok=True)
+            return data, "generated"
+
     def _cached_small_texture(
-        self, aid: str, zf: zipfile.ZipFile, clean: str, *, stats: dict[str, int] | None = None,
+        self,
+        aid: str,
+        zf: zipfile.ZipFile,
+        clean: str,
+        *,
+        stats: dict[str, int] | None = None,
+        canvas: list[int] | None = None,
+        model_crc: int | None = None,
     ) -> bytes | None:
         # Include the model CRC because a canvas change also changes every cut's scale.
         info = zf.getinfo(clean)
-        revision = f"{clean}:{info.CRC}:{info.file_size}:{zf.getinfo('model.json').CRC}:{_SMALL_CANVAS}"
+        mcrc = zf.getinfo("model.json").CRC if model_crc is None else model_crc
+        revision = f"{clean}:{info.CRC}:{info.file_size}:{mcrc}:{_SMALL_CANVAS}"
         key = hashlib.sha256(revision.encode()).hexdigest()
         target = self.root / ".small" / aid / f"{key}.webp"
 
@@ -759,30 +818,23 @@ class PodcastAvatarStore:
         cached = read_cached()
         if cached:
             return cached
-        with path_lock(target):
-            cached = read_cached()
-            if cached:
-                return cached
-            canvas = json.loads(zf.read("model.json")).get("canvas", [1024, 1536])
-            if not isinstance(canvas, list) or len(canvas) != 2 or not all(type(d) is int and d > 0 for d in canvas):
-                return None
-            if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
-                return None
-            data = _small_texture(zf.read(info), canvas)
-            if data is None:
-                return None
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
-            temp_path = Path(tmp.name)
-            try:
-                with tmp:
-                    tmp.write(data)
-                temp_path.replace(target)
-            finally:
-                temp_path.unlink(missing_ok=True)
-            if stats is not None:
-                stats["generated"] += 1
-            return data
+        eff_canvas = canvas if canvas is not None else json.loads(zf.read("model.json")).get("canvas", [1024, 1536])
+        if not isinstance(eff_canvas, list) or len(eff_canvas) != 2 or not all(type(d) is int and d > 0 for d in eff_canvas):
+            return None
+        if all(d <= limit for d, limit in zip(eff_canvas, _SMALL_CANVAS)):
+            return None
+        data, status = self._write_small_texture_from_bytes(
+            aid,
+            clean,
+            zf.read(info),
+            info_crc=info.CRC,
+            info_size=info.file_size,
+            model_crc=mcrc,
+            canvas=eff_canvas,
+        )
+        if stats is not None and status in ("reused", "generated"):
+            stats[status] += 1
+        return data
 
     def prepare_compact_library(
         self, *, download: bool = False, report: Callable[[str], None] | None = None,
@@ -791,6 +843,7 @@ class PodcastAvatarStore:
         hosts = [host for host in self.list_presets() if download or host["cached"]]
         stats = {"generated": 0, "reused": 0}
         failures = []
+        max_workers = min(8, max(2, os.cpu_count() or 4))
         for index, host in enumerate(hosts, 1):
             aid = host["id"]
             if report:
@@ -806,23 +859,71 @@ class PodcastAvatarStore:
                     if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
                         continue
                     with zipfile.ZipFile(pkg) as zf:
+                        model_crc = zf.getinfo("model.json").CRC
+                        jobs = []
                         for name in sorted(textures):
-                            if self._cached_small_texture(pkg.stem, zf, name, stats=stats) is None:
-                                raise H3Error(f"Cannot resize {name}.")
+                            info = zf.getinfo(name)
+                            jobs.append((name, zf.read(info), info.CRC, info.file_size))
+                    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(jobs)))) as pool:
+                        results = list(
+                            pool.map(
+                                lambda item: self._write_small_texture_from_bytes(
+                                    pkg.stem,
+                                    item[0],
+                                    item[1],
+                                    info_crc=item[2],
+                                    info_size=item[3],
+                                    model_crc=model_crc,
+                                    canvas=canvas,
+                                ),
+                                jobs,
+                            )
+                        )
+                    for (name, _, _, _), (data, status) in zip(jobs, results):
+                        if data is None:
+                            raise H3Error(f"Cannot resize {name}.")
+                        if status in ("reused", "generated"):
+                            stats[status] += 1
             except Exception as exc:
                 failures.append({"id": aid, "name": host["name"], "error": str(exc)})
         return {**stats, "total": len(hosts), "ready": len(hosts) - len(failures), "failures": failures}
 
     def prepare_small_textures(self, avatar_id: str, puppet_bytes: bytes) -> None:
-        """Warm the local cache for a freshly generated package, without changing exports."""
+        """Warm the local cache for a freshly generated package in parallel, without changing exports."""
         aid = normalize_avatar_id(avatar_id)
         if not aid:
             return
         try:
             with zipfile.ZipFile(io.BytesIO(puppet_bytes)) as zf:
+                canvas = json.loads(zf.read("model.json")).get("canvas", [1024, 1536])
+                if not isinstance(canvas, list) or len(canvas) != 2 or not all(type(d) is int and d > 0 for d in canvas):
+                    return
+                if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
+                    return
+                model_crc = zf.getinfo("model.json").CRC
+                jobs = []
                 for name in zf.namelist():
                     if name.startswith("textures/") and name.lower().endswith((".png", ".webp")):
-                        self._cached_small_texture(aid, zf, name)
+                        info = zf.getinfo(name)
+                        jobs.append((name, zf.read(info), info.CRC, info.file_size))
+            if not jobs:
+                return
+            workers = min(len(jobs), min(12, max(2, os.cpu_count() or 4)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(
+                    pool.map(
+                        lambda item: self._write_small_texture_from_bytes(
+                            aid,
+                            item[0],
+                            item[1],
+                            info_crc=item[2],
+                            info_size=item[3],
+                            model_crc=model_crc,
+                            canvas=canvas,
+                        ),
+                        jobs,
+                    )
+                )
         except (OSError, ValueError, KeyError, ImportError, zipfile.BadZipFile):
             return  # A cache failure must not fail an already completed build.
 
@@ -837,12 +938,19 @@ class PodcastAvatarStore:
         with path_lock(pkg):
             revision = self.package_revision(pkg)
             model = _read_puppet_model(pkg, textures=textures, core=core)
+            canvas = model.get("canvas", [1024, 1536])
             remaining = MAX_CUSTOM_PUPPET_BYTES
             with zipfile.ZipFile(pkg) as zf:
+                model_crc = zf.getinfo("model.json").CRC
                 for name in sorted(textures - core if expressions else core):
                     if zf.getinfo(name).file_size > MAX_CUSTOM_PUPPET_BYTES:
                         raise H3Error("Avatar texture too large for preview.")
-                    data = self._cached_small_texture(pkg.stem, zf, name) or zf.read(name)
+                    data = (
+                        self._cached_small_texture(
+                            pkg.stem, zf, name, canvas=canvas, model_crc=model_crc
+                        )
+                        or zf.read(name)
+                    )
                     remaining -= len(data)
                     if remaining < 0:
                         raise H3Error("Avatar preview exceeds the package size limit.")

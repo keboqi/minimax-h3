@@ -458,9 +458,10 @@ def _run_fast_sheet_model(
 
     if spec["provider"] == "gpt_image":
         creds = gpt_image_credentials()
+        models = tuple(spec.get("models") or (spec["model"],))
         req = GptImageRequest(
             prompt=prompt,
-            models=(spec["model"],),
+            models=models,
             endpoints=creds.default_endpoints,
             quality=spec.get("quality", "medium"),
             width=int(spec["width"]),

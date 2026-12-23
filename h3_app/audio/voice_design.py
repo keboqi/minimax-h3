@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import secrets
 from typing import Callable
@@ -11,6 +12,7 @@ import uuid
 from h3_app import voice_design as qwen_vd
 from h3_app.drama3 import voice_design as drama3_vd
 from h3_app.errors import H3Error
+from h3_app.gpt_image import gpt_image_env
 
 from . import pcm
 from .breeze_tags import detect_speech_language, strip_breeze_tags
@@ -19,7 +21,56 @@ from .tts import BreezeLineSpeaker
 ENGINE_BREEZE = "Breeze-TTS-2"
 ENGINE_QWEN = drama3_vd.ENGINE_QWEN
 ENGINE_DRAMA3 = drama3_vd.ENGINE_DRAMA3
-UNIFIED_VOICE_DESIGN_ENGINES: tuple[str, ...] = (ENGINE_BREEZE, ENGINE_QWEN, ENGINE_DRAMA3)
+ENGINE_MODAL = "Modal VoiceDesign"
+UNIFIED_VOICE_DESIGN_ENGINES: tuple[str, ...] = (ENGINE_BREEZE, ENGINE_QWEN, ENGINE_DRAMA3, ENGINE_MODAL)
+
+
+def modal_tts_url() -> str:
+    """Return configured remote MODAL_TTS_URL from env or .env, or empty string if unset."""
+    return str(gpt_image_env("MODAL_TTS_URL") or "").strip().rstrip("/")
+
+
+def modal_tts_timeout() -> float:
+    raw = str(gpt_image_env("MODAL_TTS_TIMEOUT") or "").strip()
+    try:
+        return max(15.0, min(600.0, float(raw))) if raw else 300.0
+    except ValueError:
+        return 300.0
+
+
+def _call_modal_voice_design(
+    base_url: str,
+    description: str,
+    preview_text: str,
+    *,
+    temperature: float = 0.7,
+    timeout: float = 300.0,
+) -> bytes:
+    import requests
+
+    endpoint = f"{base_url.rstrip('/')}/api/design-voice"
+    payload = {
+        "voice_description": description,
+        "text": preview_text,
+        "temperature": float(max(0.1, min(1.5, temperature))),
+        "top_p": 0.95,
+    }
+    resp = requests.post(endpoint, json=payload, timeout=(15.0, float(timeout)))
+    if not resp.ok:
+        raise H3Error(f"Modal VoiceDesign failed (HTTP {resp.status_code}): {resp.text[:300]}")
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if ctype.startswith("audio/") or resp.content[:4] in (b"RIFF", b"fLaC", b"OggS") or resp.content[:3] == b"ID3":
+        if len(resp.content) <= 44:
+            raise H3Error("Modal VoiceDesign returned empty audio.")
+        return resp.content
+    data = resp.json()
+    audio_url = data.get("audio_url") or data.get("url")
+    if not audio_url:
+        raise H3Error(f"Modal VoiceDesign returned JSON without audio_url: {list(data)}")
+    dl = requests.get(audio_url, timeout=(15.0, float(timeout)))
+    if not dl.ok or len(dl.content) <= 44:
+        raise H3Error(f"Modal VoiceDesign audio download failed (HTTP {dl.status_code}).")
+    return dl.content
 
 
 @dataclass(frozen=True)
@@ -55,6 +106,39 @@ def design_voice_candidates(
     if not text or len(text) > 1000:
         raise H3Error("Add 1–1000 characters of preview speech.")
     takes_count = max(1, min(4, int(count or 1)))
+
+    if engine == ENGINE_MODAL or str(engine).lower().startswith("modal"):
+        base_url = modal_tts_url()
+        if not base_url:
+            raise H3Error("MODAL_TTS_URL is not configured in .env or environment.")
+        out_dir = Path(runtime.output_dir) / "drama3_voices"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        timeout_s = modal_tts_timeout()
+        results: list[VoiceDesignCandidate] = []
+        for idx in range(takes_count):
+            report(f"Synthesizing voice candidate {idx + 1}/{takes_count} via Modal VoiceDesign…")
+            seed = secrets.randbelow(2**31 - 10) + 1
+            try:
+                raw_audio = _call_modal_voice_design(
+                    base_url,
+                    desc,
+                    text,
+                    temperature=min(1.0, max(0.4, float(temperature) * 0.8)),
+                    timeout=timeout_s,
+                )
+                ext = ".wav"
+                if raw_audio[:4] == b"fLaC":
+                    ext = ".flac"
+                elif raw_audio[:4] == b"OggS":
+                    ext = ".ogg"
+                elif raw_audio[:3] == b"ID3" or raw_audio[:2] == b"\xff\xfb":
+                    ext = ".mp3"
+                target = out_dir / f"ModalVoiceDesign_{uuid.uuid4().hex}{ext}"
+                target.write_bytes(raw_audio)
+                results.append(VoiceDesignCandidate(target, text, seed, ENGINE_MODAL))
+            except Exception as exc:
+                results.append(VoiceDesignCandidate(None, text, seed, ENGINE_MODAL, str(exc)))
+        return results
 
     if engine == ENGINE_BREEZE or str(engine).lower().startswith("breeze"):
         clean_preview = strip_breeze_tags(text)

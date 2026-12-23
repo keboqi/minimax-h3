@@ -238,7 +238,7 @@ def test_fast_sheet_provider_routes_sunburst_and_nb3_2k(tmp_path: Path, monkeypa
 
     assert captured[0] == {
         "engine": "gpt_image",
-        "models": ("gpt-image-2.5-sunburst",),
+        "models": ("gpt-image-2.5-sunburst", "gpt-image-2.5-flare"),
         "quality": "medium",
         "size": (1088, 1920),
     }

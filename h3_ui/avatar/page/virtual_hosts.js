@@ -1028,6 +1028,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
           }
         }
       }
+      if ($("vh-fast-sheet-upscale-wrap")) {
+        $("vh-fast-sheet-upscale-wrap").hidden = !cfg?.upscale_available;
+      }
       if (Array.isArray(cfg?.upscale_models)) {
         const defUp = cfg.default_upscale_model || "Kandinsky ImageSR 2x";
         for (const selId of ["vh-manage-upscale-model", "vh-layers-upscale-model"]) {
@@ -1986,11 +1989,25 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }));
 
     $("btn-vh-retry")?.addEventListener("click", safely(() => selectHost(selectedId, { forceReload: true })));
-    $("btn-vh-demo")?.addEventListener("click", () => {
+    $("btn-vh-demo")?.addEventListener("click", async () => {
       const pv = ensureStage();
       if (!pv) return;
-      if (pv.playing) pv.stop();
-      else pv.playDemoSpeech(5.5);
+      if (pv.playing) {
+        pv.stop();
+        return;
+      }
+      const cur = hosts.findAvatar(selectedId);
+      const voiceKey = String(cur?.default_voice_key || "").trim();
+      const matched = voiceKey ? voiceCatalog.voices.find((v) => v.key === voiceKey && v.audio_url) : null;
+      if (matched?.audio_url) {
+        try {
+          await pv.playAudioUrl(matched.audio_url);
+          return;
+        } catch {
+          // Fall back cleanly to synthetic demo speech if browser audio playback fails.
+        }
+      }
+      pv.playDemoSpeech(5.5);
     });
     $("btn-vh-smile")?.addEventListener("click", () => ensureStage()?.triggerReaction("smile", 2.0, -4));
     $("btn-vh-surprised")?.addEventListener("click", () => ensureStage()?.triggerReaction("surprised", 1.6, 3));
@@ -2200,6 +2217,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
       form.append("sheet_model", sheetModel);
       form.append("auto_regenerate", String(autoRegenerate));
+      if ($("vh-create-fast-upscale")?.checked && !$("vh-fast-sheet-upscale-wrap")?.hidden) {
+        form.append("auto_upscale", "true");
+      }
       if (refFile) form.append("reference_image", refFile);
       busy = "fast-sheet";
       syncCreatorButtons("Generating 6-in-1 sheet (1 call)…");

@@ -507,6 +507,8 @@ window.H3PodcastAvatar = (() => {
 
       // Speech & listening prosody tracking
       this.prevMouth = 0;
+      this.prevMouthViseme = "closed";
+      this.mouthBlend = 1.0;
       this.speechEnergy = 0;
       this.lastText = "";
       this.recentText = "";
@@ -547,13 +549,14 @@ window.H3PodcastAvatar = (() => {
       const partnerOpen = clamp(Number(partnerInput.mouthOpen || 0), 0, 1);
 
       // Smooth mouthOpen slightly for visual squash-and-stretch while preserving crispness
-      const mAlpha = mRaw > this.params.mouthOpen ? 0.55 : 0.30;
+      const mAlpha = mRaw > this.params.mouthOpen ? 0.62 : 0.34;
       this.params.mouthOpen = lerp(this.params.mouthOpen, mRaw, 1 - Math.pow(1 - mAlpha, dt * 60));
-      this.params.vowel = lerp(this.params.vowel, vRaw, 1 - Math.pow(1 - 0.35, dt * 60));
+      this.params.vowel = lerp(this.params.vowel, vRaw, 1 - Math.pow(1 - 0.42, dt * 60));
 
-      // BaoCut §3 mouth viseme hysteresis (0.12 / 0.50, ±0.04 hysteresis, >= 55 ms dwell)
+      // BaoCut §3 mouth viseme hysteresis (0.12 / 0.50, ±0.04 hysteresis, >= 40 ms dwell, instant closed->open onset)
       this.mouthDwellSec += dt;
-      if (this.mouthDwellSec >= 0.055) {
+      const sharpOnset = this.mouthViseme === "closed" && mRaw > 0.16;
+      if (sharpOnset || this.mouthDwellSec >= 0.040) {
         const m = this.params.mouthOpen;
         const vw = this.params.vowel;
         let nextVis = this.mouthViseme;
@@ -583,9 +586,14 @@ window.H3PodcastAvatar = (() => {
           nextVis = "closed";
         }
         if (nextVis !== this.mouthViseme) {
+          this.prevMouthViseme = this.mouthViseme;
           this.mouthViseme = nextVis;
           this.mouthDwellSec = 0;
+          this.mouthBlend = 0;
         }
+      }
+      if (this.mouthBlend < 1) {
+        this.mouthBlend = clamp(this.mouthBlend + dt / 0.052, 0, 1);
       }
 
       // Speech & listening state
@@ -1310,6 +1318,11 @@ void main() {
               x += this._warpOut[0];
               y += this._warpOut[1];
             }
+            // Subtle lower-jaw drop on wide open vowels so chin tracks speech naturally
+            if (openAmt > 0.12 && v > 0.64) {
+              const jawW = smoothstep(0.64, 0.96, v) * Math.sin(u * Math.PI);
+              y += (openAmt - 0.12) * Math.min(7.5, head.ry * 0.032) * jawW;
+            }
             applyHead(x, y, 0.62, 0.58, 0.06, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "nose") {
@@ -1391,11 +1404,12 @@ void main() {
             applyHead(x, y, 0.84, 0.76, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "mouth_cavity" || role === "mouth_lip_open") {
+            const upperLipY = by + bh * 0.24;
             const scaleX = clamp(0.84 + p.mouthForm * 0.24 - p.mouthFunnel * 0.28 - p.mouthPucker * 0.24, 0.52, 1.28);
             const scaleY = clamp(0.24 + openAmt * 0.92 + p.mouthFunnel * 0.22 - p.mouthPucker * 0.14, 0.18, 1.32);
             const corner = evalBezier1D(u, 1.0, -0.1, -0.1, 1.0);
             x = pivotX + (x - pivotX) * scaleX;
-            y = pivotY + (y - pivotY) * scaleY - p.mouthForm * 3.2 * corner * (1 - v * 0.5);
+            y = upperLipY + (y - upperLipY) * scaleY - p.mouthForm * 3.2 * corner * (1 - v * 0.5);
             applyHead(x, y, 0.84, 0.76, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "mouth_teeth") {
@@ -1414,10 +1428,11 @@ void main() {
             applyHead(x, y, 0.84, 0.76, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "mouth_pout") {
+            const upperLipY = by + bh * 0.28;
             const scaleX = clamp(0.86 - p.mouthPucker * 0.14 + openAmt * 0.16, 0.62, 1.18);
             const scaleY = clamp(0.45 + openAmt * 0.72 + p.mouthFunnel * 0.22, 0.35, 1.3);
             x = pivotX + (x - pivotX) * scaleX;
-            y = pivotY + (y - pivotY) * scaleY;
+            y = upperLipY + (y - upperLipY) * scaleY;
             applyHead(x, y, 0.85, 0.77, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else {
@@ -1469,6 +1484,7 @@ void main() {
       const stencilWritten = this._stencilWritten;
       stencilWritten.clear();
       const bangsPart = this.partMap.get("hair_bangs");
+      let bangsDeformed = false;
       const rigHints = model.rig || {};
       const bangsShadowAlpha = Number(rigHints.bangs_shadow?.alpha ?? 0.14);
       const bangsShadowOffY = Number(rigHints.bangs_shadow?.offset_y ?? 7);
@@ -1495,7 +1511,10 @@ void main() {
         }
         if (alpha <= 0.005) continue;
 
-        deformPart(part);
+        if (!(part === bangsPart && bangsDeformed)) {
+          deformPart(part);
+          if (part === bangsPart) bangsDeformed = true;
+        }
 
         const writeRef = stencilRefFor[part.id];
         if (writeRef) {
@@ -1529,15 +1548,27 @@ void main() {
         });
         gl.disable(gl.STENCIL_TEST);
 
-        // Dynamic anime bangs cast shadow right after face_base (clipped to face stencil)
+        // Dynamic anime bangs cast shadow right after face_base (clipped to face stencil).
+        // Deform bangsPart once and shift via u_offset uniform to avoid redundant CPU deform + GPU upload.
         if (isFace && bangsPart && bangsShadowAlpha > 0.005 && stencilWritten.has("face_base")) {
-          deformPart(bangsPart, axNorm * 4.5, bangsShadowOffY - ayNorm * 3.0);
+          if (!bangsDeformed) {
+            deformPart(bangsPart);
+            bangsDeformed = true;
+          }
+          const sDx = axNorm * 4.5;
+          const sDy = bangsShadowOffY - ayNorm * 3.0;
+          gl.uniform2f(
+            this.locs.u_offset,
+            offsetX + (flipX ? -sDx : sDx) * baseScale,
+            offsetY + sDy * baseScale,
+          );
           gl.enable(gl.STENCIL_TEST);
           gl.stencilMask(0x00);
           gl.stencilFunc(gl.EQUAL, stencilRefFor.face_base, 0xff);
           gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
           drawMesh(bangsPart, { opacity: bangsShadowAlpha, mode: 3 });
           gl.disable(gl.STENCIL_TEST);
+          gl.uniform2f(this.locs.u_offset, offsetX, offsetY);
         }
       }
 
@@ -2008,13 +2039,13 @@ void main() {
         });
       };
 
-      const drawMouthLayer = (layer) => {
+      const resolveMouthFrame = (layer, visemeName) => {
         const visemes = Array.isArray(layer.visemes) ? layer.visemes : ["closed", "half", "open", "round", "wide"];
         const frames = Array.isArray(layer.frames) && layer.frames.length ? layer.frames : [layer.texture];
-        let idx = visemes.indexOf(rigState.mouthViseme);
+        let idx = visemes.indexOf(visemeName);
         if (idx < 0 || idx >= frames.length) {
           // A quality-filtered rig may have only a round or wide speech pose.
-          if (rigState.mouthViseme !== "closed") {
+          if (visemeName !== "closed") {
             for (const candidate of ["open", "half", "round", "wide"]) {
               idx = visemes.indexOf(candidate);
               if (idx >= 0 && idx < frames.length) break;
@@ -2022,21 +2053,45 @@ void main() {
           }
           if (idx < 0 || idx >= frames.length) idx = 0;
         }
-        const img = textures.get(frames[idx]) || textures.get(layer.texture);
+        return textures.get(frames[idx]) || textures.get(layer.texture);
+      };
+
+      const drawMouthLayer = (layer) => {
+        const img = resolveMouthFrame(layer, rigState.mouthViseme);
         if (!img) return;
+        const blend = Number.isFinite(rigState.mouthBlend) ? clamp(rigState.mouthBlend, 0, 1) : 1;
+        const prevImg = (blend < 0.99 && rigState.prevMouthViseme && rigState.prevMouthViseme !== rigState.mouthViseme)
+          ? resolveMouthFrame(layer, rigState.prevMouthViseme)
+          : null;
         const depth = Number(layer.depth || 0);
-        // Clean discrete viseme swap at 1:1 scale (subtle tightening on procedural angry/sad/shy when closed)
+        // Smooth cross-fade between visemes + subtle upper-lip-anchored syllable micro-stretch
         drawHeadTransformed(depth + 0.02, () => {
+          const pivX = Array.isArray(layer.pivot) ? layer.pivot[0] : (layer.x + layer.w * 0.5);
+          const pivY = Array.isArray(layer.pivot) ? layer.pivot[1] : (layer.y + layer.h * 0.34);
           if (rigState.mouthViseme === "closed" && (procAngry > 0.08 || procSad > 0.08 || procShy > 0.08)) {
-            const pivX = Array.isArray(layer.pivot) ? layer.pivot[0] : (layer.x + layer.w * 0.5);
-            const pivY = Array.isArray(layer.pivot) ? layer.pivot[1] : (layer.y + layer.h * 0.5);
             const sx = 1 - 0.10 * procShy - 0.08 * procAngry - 0.09 * procSad;
             const sy = 1 - 0.14 * procAngry;
             ctx.translate(pivX, pivY);
             ctx.scale(sx, sy);
             ctx.translate(-pivX, -pivY);
+          } else if (rigState.mouthViseme !== "closed" && rigState.motion > 0.2) {
+            const anchor = rigState.mouthViseme === "half" ? 0.30 : 0.62;
+            const sy = clamp(1 + (p.mouthOpen - anchor) * 0.12, 0.93, 1.09);
+            if (Math.abs(sy - 1) > 0.004) {
+              ctx.translate(pivX, pivY);
+              ctx.scale(1, sy);
+              ctx.translate(-pivX, -pivY);
+            }
           }
-          ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+          if (prevImg && prevImg !== img) {
+            ctx.drawImage(prevImg, layer.x, layer.y, layer.w, layer.h);
+            ctx.save();
+            ctx.globalAlpha = smoothstep(0, 1, blend);
+            ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+            ctx.restore();
+          } else {
+            ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+          }
         });
       };
 
@@ -2472,7 +2527,9 @@ void main() {
     function _sampleOffline(sec) {
       const tr = stage.offlineTrack;
       if (!tr || !tr.fps) return null;
-      const idx = Math.max(0, Math.floor(sec * tr.fps));
+      const pos = Math.max(0, sec * tr.fps);
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
       // Consume each cue once, including skipped frames, without replaying a seek gap.
       let textA = "", textB = "";
       const start = idx < lastWordFrame || idx - lastWordFrame > tr.fps * 0.25 ? idx : lastWordFrame + 1;
@@ -2481,13 +2538,19 @@ void main() {
         if (pair) { textA += pair.a; textB += pair.b; }
       }
       lastWordFrame = idx;
+      const sampleArr = (arr) => {
+        if (idx >= arr.length) return 0;
+        const v0 = arr[idx];
+        const v1 = idx + 1 < arr.length ? arr[idx + 1] : v0;
+        return lerp(v0, v1, frac);
+      };
       const maArr = tr.host_a?.mouth || [];
       const vaArr = tr.host_a?.vowel || [];
       const mbArr = tr.host_b?.mouth || [];
       const vbArr = tr.host_b?.vowel || [];
       return {
-        a: { mouthOpen: idx < maArr.length ? maArr[idx] : 0, vowel: idx < vaArr.length ? vaArr[idx] : 0, textDelta: textA },
-        b: { mouthOpen: idx < mbArr.length ? mbArr[idx] : 0, vowel: idx < vbArr.length ? vbArr[idx] : 0, textDelta: textB },
+        a: { mouthOpen: sampleArr(maArr), vowel: sampleArr(vaArr), textDelta: textA },
+        b: { mouthOpen: sampleArr(mbArr), vowel: sampleArr(vbArr), textDelta: textB },
       };
     }
 
@@ -2521,6 +2584,9 @@ void main() {
         else hi = mid - 1;
       }
       const f = buf[lo];
+      const fNext = lo + 1 < buf.length ? buf[lo + 1] : f;
+      const span = fNext.t - f.t;
+      const frac = span > 1e-4 ? clamp((targetT - f.t) / span, 0, 1) : 0;
       let textA = "", textB = "";
       for (let i = Math.max(0, lo - 6); i <= lo; i++) {
         textA += buf[i].ta;
@@ -2529,8 +2595,8 @@ void main() {
         buf[i].tb = "";
       }
       return {
-        a: { mouthOpen: f.ma, vowel: f.va, textDelta: textA },
-        b: { mouthOpen: f.mb, vowel: f.vb, textDelta: textB },
+        a: { mouthOpen: lerp(f.ma, fNext.ma, frac), vowel: lerp(f.va, fNext.va, frac), textDelta: textA },
+        b: { mouthOpen: lerp(f.mb, fNext.mb, frac), vowel: lerp(f.vb, fNext.vb, frac), textDelta: textB },
       };
     }
 
@@ -2542,13 +2608,13 @@ void main() {
       const frame = (now) => {
         stage._raf = requestAnimationFrame(frame);
 
-        // Skip rendering if canvases are hidden (saves CPU/GPU on inactive tabs)
-        if (!canvasA.offsetParent && !canvasB.offsetParent) return;
+        // Skip rendering if page or canvases are hidden (saves CPU/GPU on inactive tabs)
+        if ((typeof document !== "undefined" && document.hidden) || (!canvasA.offsetParent && !canvasB.offsetParent)) return;
 
         const info = typeof stage._lastProvider === "function" ? (stage._lastProvider() || {}) : {};
         const isActive = Boolean((info.mode === "live" && info.active) || (info.mode === "offline" && info.playing));
-        // Render at 30 fps during playback (matches 30 Hz lip-sync) and 15 fps while idle to keep playback snappy.
-        const minIntervalMs = isActive ? 32 : 66;
+        // Render at 60 fps during active speech for crisp interpolated lip-sync, 15 fps while idle.
+        const minIntervalMs = isActive ? 15 : 66;
         if (now - lastDrawAt < minIntervalMs) return;
         lastDrawAt = now;
 
@@ -2655,11 +2721,13 @@ void main() {
         preview.ctx = new AudioCtx();
         preview.srcNode = preview.ctx.createMediaElementSource(preview.audioEl);
         preview.analyser = preview.ctx.createAnalyser();
-        preview.analyser.fftSize = 512;
+        preview.analyser.fftSize = 1024;
+        preview.analyser.smoothingTimeConstant = 0.25;
         preview.srcNode.connect(preview.analyser);
         preview.analyser.connect(preview.ctx.destination);
         preview.timeData = new Uint8Array(preview.analyser.fftSize);
         preview.freqData = new Uint8Array(preview.analyser.frequencyBinCount);
+        preview._rmsPeak = 0.18;
       }
       if (preview.ctx.state === "suspended") {
         preview.ctx.resume().catch(() => {});
@@ -2677,7 +2745,12 @@ void main() {
         sumSq += v * v;
       }
       const rms = Math.sqrt(sumSq / preview.timeData.length);
-      const mouthOpen = rms <= 0.01 ? 0 : clamp(Math.pow((rms - 0.01) / 0.19, 0.72), 0, 1);
+      // Adaptive fast-attack / slow-decay loudness ceiling so quiet and loud voices both animate cleanly
+      const peak = Math.max(rms, (preview._rmsPeak || 0.18) * 0.992, 0.11);
+      preview._rmsPeak = Math.min(peak, 0.42);
+      const ceil = Math.max(0.11, preview._rmsPeak * 1.05);
+      const floor = Math.max(0.008, Math.min(0.016, ceil * 0.06));
+      const mouthOpen = rms <= floor ? 0 : clamp(Math.pow((rms - floor) / Math.max(1e-4, ceil - floor), 0.72), 0, 1);
       if (mouthOpen < 0.12) return { mouthOpen, vowel: 0 };
 
       preview.analyser.getByteFrequencyData(preview.freqData);
@@ -2754,6 +2827,9 @@ void main() {
         else hi = mid - 1;
       }
       const f = buf[lo];
+      const fNext = lo + 1 < buf.length ? buf[lo + 1] : f;
+      const span = fNext.t - f.t;
+      const frac = span > 1e-4 ? clamp((targetT - f.t) / span, 0, 1) : 0;
       let textDelta = "";
       for (let i = Math.max(0, lo - 6); i <= lo; i++) {
         if (buf[i].txt) {
@@ -2762,8 +2838,8 @@ void main() {
         }
       }
       return {
-        selfIn: { mouthOpen: f.m, vowel: f.v, textDelta },
-        partnerIn: { mouthOpen: Math.max(f.p, preview.livePartnerOpen), vowel: 0 },
+        selfIn: { mouthOpen: lerp(f.m, fNext.m, frac), vowel: lerp(f.v, fNext.v, frac), textDelta },
+        partnerIn: { mouthOpen: Math.max(lerp(f.p, fNext.p, frac), preview.livePartnerOpen), vowel: 0 },
       };
     }
 
@@ -2829,8 +2905,8 @@ void main() {
       let lastDrawAt = 0;
       const frame = (now) => {
         preview._raf = requestAnimationFrame(frame);
-        if (!canvas.offsetParent) return;
-        const minMs = preview.playing ? 32 : 66;
+        if ((typeof document !== "undefined" && document.hidden) || !canvas.offsetParent) return;
+        const minMs = preview.playing ? 15 : 66;
         if (now - lastDrawAt < minMs) return;
         lastDrawAt = now;
 

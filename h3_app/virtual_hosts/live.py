@@ -16,6 +16,7 @@ import json
 import math
 from pathlib import Path
 import queue
+import re
 import shutil
 import tempfile
 import threading
@@ -750,6 +751,35 @@ class FishRealtimeSingleSession:
             self.host.system_prompt = system_prompt
             self.host.backchannel_level = direction.backchannel_level
 
+    _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?。！？\n])\s*")
+
+    def _synthesize_and_enqueue_segment(self, *, gen: int, segment: str) -> bool:
+        spoken = fish_realtime_serving.sanitize_fish_thinker_reply(segment)
+        if not spoken:
+            return False
+        tts_payload = self.s2pro.payload(
+            text=spoken,
+            reference=self.host.ref_path,
+            transcript=self.host.ref_transcript,
+            max_new_tokens=min(s2pro_serving.S2PRO_MAX_NEW_TOKENS, max(256, int(len(spoken) * 6))),
+            sampling=self.tts_sampling,
+        )
+        wav_bytes = self.s2pro.speech(tts_payload)
+        samples, rate = pcm.decode_wav(wav_bytes, keep_channels=False)
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if int(rate) != SAMPLE_RATE_NATIVE and arr.size > 0:
+            arr = pcm.resample_audio(arr, int(rate), SAMPLE_RATE_NATIVE)
+        if arr.size > 0:
+            arr = pcm.apply_edge_fade(arr, SAMPLE_RATE_NATIVE, seconds=0.008, head=True, tail=True)
+        with self._lock:
+            if self._closed or gen != self._active_gen:
+                return False
+            if arr.size > 0:
+                self._audio_chunks.append(arr)
+                self._buffered_samples += int(arr.size)
+            self._pending_text.append(spoken)
+        return True
+
     def _run_turn_worker(
         self,
         *,
@@ -772,55 +802,97 @@ class FishRealtimeSingleSession:
                 history_snapshot=history_snapshot,
             )
             user_msg = messages[-1]
-            resp = self._http.post(
-                f"{self.thinker_base_url}/v1/chat/completions",
-                json={
-                    "model": self.thinker_model,
-                    "messages": messages,
-                    "stream": False,
-                    "max_tokens": fish_realtime_serving.FISH_DEFAULT_MAX_TOKENS,
-                    "temperature": self.temperature,
-                },
-                timeout=120.0,
-            )
+            req_body = {
+                "model": self.thinker_model,
+                "messages": messages,
+                "stream": True,
+                "max_tokens": fish_realtime_serving.FISH_DEFAULT_MAX_TOKENS,
+                "temperature": self.temperature,
+            }
+            try:
+                resp = self._http.post(
+                    f"{self.thinker_base_url}/v1/chat/completions",
+                    json=req_body,
+                    timeout=120.0,
+                    stream=True,
+                )
+            except TypeError:
+                # Backwards-compatible fallback for minimal test doubles without `stream=` kwarg.
+                req_body["stream"] = False
+                resp = self._http.post(
+                    f"{self.thinker_base_url}/v1/chat/completions",
+                    json=req_body,
+                    timeout=120.0,
+                )
             if not resp.ok:
                 raise H3Error(f"Fish Realtime1-Mini Thinker failed (HTTP {resp.status_code}): {resp.text[:400]}")
-            with self._lock:
-                if self._closed or gen != self._active_gen:
-                    return
-            data = resp.json()
-            choice = (data.get("choices") or [{}])[0]
-            spoken = fish_realtime_serving.sanitize_fish_thinker_reply(
-                str((choice.get("message") or {}).get("content") or "")
-            )
-            if not spoken:
+
+            ctype = str((getattr(resp, "headers", None) or {}).get("content-type") or "").lower()
+            is_sse = "text/event-stream" in ctype and hasattr(resp, "iter_lines")
+            spoken_parts: list[str] = []
+
+            if is_sse:
+                buf = ""
+                try:
+                    for raw_line in resp.iter_lines(decode_unicode=True):
+                        with self._lock:
+                            if self._closed or gen != self._active_gen:
+                                return
+                        if not raw_line:
+                            continue
+                        line = raw_line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload_str = line[5:].strip()
+                        if payload_str == "[DONE]":
+                            break
+                        try:
+                            chunk_obj = json.loads(payload_str)
+                        except ValueError:
+                            continue
+                        choice = (chunk_obj.get("choices") or [{}])[0]
+                        delta = str((choice.get("delta") or {}).get("content") or "")
+                        if not delta:
+                            continue
+                        buf += delta
+                        # Flush completed sentences early so S2-Pro begins speaking before Thinker finishes.
+                        parts = self._SENTENCE_BREAK_RE.split(buf)
+                        if len(parts) > 1:
+                            buf = parts[-1]
+                            completed = " ".join(p.strip() for p in parts[:-1] if p.strip()).strip()
+                            if len(completed) >= 12:
+                                if self._synthesize_and_enqueue_segment(gen=gen, segment=completed):
+                                    spoken_parts.append(completed)
+                            elif completed:
+                                buf = f"{completed} {buf}".strip()
+                finally:
+                    if hasattr(resp, "close"):
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                if buf.strip():
+                    if self._synthesize_and_enqueue_segment(gen=gen, segment=buf.strip()):
+                        spoken_parts.append(buf.strip())
+            else:
+                with self._lock:
+                    if self._closed or gen != self._active_gen:
+                        return
+                data = resp.json()
+                choice = (data.get("choices") or [{}])[0]
+                full_text = str((choice.get("message") or {}).get("content") or "")
+                if self._synthesize_and_enqueue_segment(gen=gen, segment=full_text):
+                    spoken_parts.append(full_text)
+
+            full_spoken = fish_realtime_serving.sanitize_fish_thinker_reply(" ".join(spoken_parts))
+            if not full_spoken:
                 return
-
-            tts_payload = self.s2pro.payload(
-                text=spoken,
-                reference=self.host.ref_path,
-                transcript=self.host.ref_transcript,
-                max_new_tokens=min(s2pro_serving.S2PRO_MAX_NEW_TOKENS, max(256, int(len(spoken) * 6))),
-                sampling=self.tts_sampling,
-            )
-            wav_bytes = self.s2pro.speech(tts_payload)
-            samples, rate = pcm.decode_wav(wav_bytes, keep_channels=False)
-            arr = np.asarray(samples, dtype=np.float32).reshape(-1)
-            if int(rate) != SAMPLE_RATE_NATIVE and arr.size > 0:
-                arr = pcm.resample_audio(arr, int(rate), SAMPLE_RATE_NATIVE)
-            if arr.size > 0:
-                arr = pcm.apply_edge_fade(arr, SAMPLE_RATE_NATIVE, seconds=0.008, head=True, tail=True)
-
             with self._lock:
                 if self._closed or gen != self._active_gen:
                     return
-                self.host.record_turn(user_msg, spoken)
+                self.host.record_turn(user_msg, full_spoken)
                 for _ in range(min(len(cues), len(self.host.pending_cues))):
                     self.host.pending_cues.popleft()
-                if arr.size > 0:
-                    self._audio_chunks.append(arr)
-                    self._buffered_samples += int(arr.size)
-                self._pending_text.append(spoken)
         except Exception as exc:
             with self._lock:
                 if not self._closed and gen == self._active_gen:
