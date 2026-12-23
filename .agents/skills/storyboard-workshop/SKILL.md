@@ -26,39 +26,39 @@ Use this skill to take a Prism Storyboard multi-scene H3 film through the full *
 
 All transfer, media generation, validation, inspection, QA, rendering, and local-review operations are handled by [storyboard_sync.py](./scripts/storyboard_sync.py) (with local image/voice backends in [conditioning_media.py](./scripts/conditioning_media.py)). Always run from the repository root with `PYTHONPATH=.` (in Windows PowerShell 5.1, separate commands with `;`, not `&&`).
 
+> **Unified local storage (default):** Omit `--workspace` (or pass `--workspace local`) to operate directly on the shared local Prism Studio / CPU Workshop storage (`h3/gradio_outputs`, `h3/ComfyUI/output`, `h3/gradio_outputs/.h3-workspace/` — storyboards, soundstage projects, media, outputs, and Virtual Hosts) with **no extra sync**. Pass an explicit `--workspace <TEMP_DIR>` only when you want an isolated scratch copy.
+
 | Command | Purpose |
 | --- | --- |
-| `list [--url <WORKSHOP_URL> \| --workspace <DIR>]` | List storyboards on a remote Workshop/Studio (or inside a local workspace). |
+| `list [--local \| --url <WORKSHOP_URL> \| --workspace <DIR>]` | List storyboards in shared local Studio/Workshop storage (default when `--url` is omitted) or on a remote Workshop/Studio. |
 | `gen-images --spec <REF_SPEC> \| --prompt ... --out ...` | Generate/edit conditioning images in parallel — defaults to **GPT Image 2.5 (`gpt-image-2.5-flare` + `gpt-image-2.5-sunburst`) across BOTH `primary` and `failback` endpoints** (up to 8 parallel slots), with optional `--engine nano_banana` (`gemini-nano-banana-3`) or `--fallback-engine nano_banana`. |
 | `gen-voices --spec <VOICE_SPEC> \| --description ... --text ... --out ...` | Generate master speaker voice cards — tries remote `MODAL_TTS_URL` (`/api/design-voice`) first, and if unset or failing, **automatically falls back to local CUDA GPU `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`** (`h3/audio-tools-venv`) and releases VRAM immediately after completion. |
-| `import-spec --workspace <DIR> --spec <SPEC> [--project <ID>]` | Create a new local storyboard or update an existing one in place via `StoryboardService.sync` (matching scenes by `key` or UI `id` so unchanged scenes keep their takes and `done` state!). Automatically turns on scene-level `silent_acting` (SOLRICKS Silent Acting LoRA, strength `0.5`) for scenes whose spoken `<d>` lines are exclusively off-screen voiceover while characters are on stage (unless explicitly overridden via `"silent_acting"`). Also supports `--from-soundstage "<NAME>"`. |
-| `export-spec --workspace <DIR> --project <ID_OR_NAME> --out <DIR>` | Export a local storyboard into an editable `spec.json` + per-scene `prompts/*.txt` + `cast/` + `media/` folder for clean surgical edits. |
-| `validate --workspace <DIR> --project <ID_OR_NAME>` | **Mandatory pre-push gate**: checks `model.validate_scene`, `own_issues`, cast/media file existence, `<Picture N>`/`<Video N>`/`<Audio N>` slot bounds (including `cast + ref_images` and `flow` L2VA shifts), exact `prompts/prompt.txt` headers & 3/6-field schema, `[Shot N] At MM:SS.mmm,` bounds, `<Audio N>` dual binding, speaker noun phrases, speech timing budget, voiceover closed-lips rules & `silent_acting` toggle, and continuity/flow advisories. |
-| `pull --url <WORKSHOP_URL> --project <ID_OR_NAME> --workspace <DIR>` | Pull a storyboard (resolved by ID or exact name) from persistent Workshop via incremental range transfer. Supports `--takes all\|in_use\|none` (use `in_use` or `none` for fast pulls on heavy rendered boards). |
-| `inspect --workspace <DIR> --project <ID_OR_NAME> [--sheets <DIR>]` | Print profile, canvas, total duration, storage usage, cast, scene modes/states/takes/scores/subtitles/issues; with `--sheets`, render **conditioning contact sheets** (`<Picture N>` labels) and **Start/Mid/End take triptychs** to inspect visual quality and cross-scene boundary continuity. |
-| `review --workspace <DIR> --project <ID_OR_NAME> --action score\|review\|rank\|continuity` | Run CPU-side Gemini QA via `.env` `GEMINI_API_KEY`: Decision rubric scoring (`score`), multimodal video+audio critique & `finetuned_prompt` (`review`, `--apply` saves prompt), multi-take comparative ranking (`rank`, `--apply` switches `in_use`), or sliding-window cross-shot continuity audit (`continuity`). |
-| `render --workspace <DIR> --project <ID_OR_NAME> [--prepare-media]` | Conform pending `Video from Media` scenes and join active takes into a local MP4 (+ soft SRT / WebVTT or `--burn-subtitles` ASS + optional `--translation`) on CPU via FFmpeg. |
-| `serve --workspace <DIR> [--port 7862]` | Start a local CPU Prism Workshop (`H3_CPU_ONLY=1`) directly over `<DIR>`, auto-loading `.env` keys, serving `/storyboard/` for interactive take auditioning, subtitle editing, version branching, and preview playback. |
-| `push --url <WORKSHOP_URL> --project <ID_OR_NAME> --workspace <DIR>` | Runs `validate` first (fail-fast), pushes to persistent Workshop (`conflict=overwrite`, preserving omitted remote takes/versions automatically when partial), and optionally verifies live HTTP 200/206 on board JSON, cast, scene media, takes, and WebVTT (`--verify`). |
+| `import-spec [--workspace <DIR>] --spec <SPEC> [--project <ID>]` | Create a new local storyboard or update an existing one in place via `StoryboardService.sync` (matching scenes by `key` or UI `id` so unchanged scenes keep their takes and `done` state!). Automatically turns on scene-level `silent_acting` (SOLRICKS Silent Acting LoRA, strength `0.5`) for scenes whose spoken `<d>` lines are exclusively off-screen voiceover while characters are on stage (unless explicitly overridden via `"silent_acting"`). Also supports `--from-soundstage "<NAME>"`. |
+| `export-spec [--workspace <DIR>] --project <ID_OR_NAME> --out <DIR>` | Export a local storyboard into an editable `spec.json` + per-scene `prompts/*.txt` + `cast/` + `media/` folder for clean surgical edits. |
+| `validate [--workspace <DIR>] --project <ID_OR_NAME>` | **Mandatory pre-push gate**: checks `model.validate_scene`, `own_issues`, cast/media file existence, `<Picture N>`/`<Video N>`/`<Audio N>` slot bounds (including `cast + ref_images` and `flow` L2VA shifts), exact `prompts/prompt.txt` headers & 3/6-field schema, `[Shot N] At MM:SS.mmm,` bounds, `<Audio N>` dual binding, speaker noun phrases, speech timing budget, voiceover closed-lips rules & `silent_acting` toggle, and continuity/flow advisories. |
+| `pull --url <WORKSHOP_URL> --project <ID_OR_NAME> [--workspace <DIR>]` | Pull a storyboard (resolved by ID or exact name) from persistent Workshop via incremental range transfer. Supports `--takes all\|in_use\|none` (use `in_use` or `none` for fast pulls on heavy rendered boards). |
+| `inspect [--workspace <DIR>] --project <ID_OR_NAME> [--sheets <DIR>]` | Print profile, canvas, total duration, storage usage, cast, scene modes/states/takes/scores/subtitles/issues; with `--sheets`, render **conditioning contact sheets** (`<Picture N>` labels) and **Start/Mid/End take triptychs** to inspect visual quality and cross-scene boundary continuity. |
+| `review [--workspace <DIR>] --project <ID_OR_NAME> --action score\|review\|rank\|continuity` | Run CPU-side Gemini QA via `.env` `GEMINI_API_KEY`: Decision rubric scoring (`score`), multimodal video+audio critique & `finetuned_prompt` (`review`, `--apply` saves prompt), multi-take comparative ranking (`rank`, `--apply` switches `in_use`), or sliding-window cross-shot continuity audit (`continuity`). |
+| `render [--workspace <DIR>] --project <ID_OR_NAME> [--prepare-media]` | Conform pending `Video from Media` scenes and join active takes into a local MP4 (+ soft SRT / WebVTT or `--burn-subtitles` ASS + optional `--translation`) on CPU via FFmpeg. |
+| `serve [--workspace <DIR>] [--port 7862]` | Start a local CPU Prism Workshop (`H3_CPU_ONLY=1`) directly over shared local storage (or `<DIR>`), auto-loading `.env` keys, serving `/storyboard/` for interactive take auditioning, subtitle editing, version branching, and preview playback. |
+| `push --url <WORKSHOP_URL> --project <ID_OR_NAME> [--workspace <DIR>]` | Runs `validate` first (fail-fast), pushes to persistent Workshop (`conflict=overwrite`, preserving omitted remote takes/versions automatically when partial), and optionally verifies live HTTP 200/206 on board JSON, cast, scene media, takes, and WebVTT (`--verify`). |
 
-Examples (PowerShell — keep `--workspace` outside git tracking, e.g. in a scratch or temp folder):
+Examples (PowerShell — omit `--workspace` to operate directly on local Studio/Workshop storage, or pass `--workspace "$env:TEMP\storyboard_ws"` for an isolated scratch copy):
 
 ```powershell
 $env:PYTHONPATH='.'
-$url = "https://<your-workshop>.modal.run"   # or set H3_WORKSHOP_URL in .env (never commit live URLs to git)
-$ws  = "$env:TEMP\storyboard_ws"
 $cli = ".agents/skills/storyboard-workshop/scripts/storyboard_sync.py"
 
-python $cli list --url $url
-python $cli pull --url $url --project "My Film" --workspace $ws --takes in_use
-python $cli inspect --workspace $ws --project "My Film" --sheets "$ws\inspect"
-python $cli review --workspace $ws --project "My Film" --action continuity
-python $cli export-spec --workspace $ws --project "My Film" --out "$ws\edit_bundle"
-# ... edit prompts/media or regenerate conditioning images with gen-images / gen-voices ...
-python $cli import-spec --workspace $ws --spec "$ws\edit_bundle\spec.json" --project "My Film"
-python $cli validate --workspace $ws --project "My Film"
-python $cli serve --workspace $ws --port 7862
-python $cli push --url $url --project "My Film" --workspace $ws --takes in_use --verify
+# Direct local Studio/Workshop operations (no sync needed):
+python $cli list --local
+python $cli inspect --project "My Film" --sheets "$env:TEMP\sb_inspect"
+python $cli validate --project "My Film"
+python $cli serve --port 7862
+
+# Optional remote Persistent Workshop sync:
+$url = "https://<your-workshop>.modal.run"   # or set H3_WORKSHOP_URL in .env
+python $cli pull --url $url --project "My Film" --takes in_use
+python $cli push --url $url --project "My Film" --takes in_use --verify
 ```
 
 ---

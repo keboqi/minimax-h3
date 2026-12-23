@@ -819,6 +819,11 @@ def main() -> None:
 
     previous_cpu_only = os.environ.get("H3_CPU_ONLY")
     previous_local_gpu = os.environ.get("H3_LOCAL_GPU")
+    script_dir = Path(__file__).resolve().parent
+    if not os.getenv("MODAL_ENVIRONMENT"):
+        from h3_runtime import apply_standalone_dotenv
+
+        apply_standalone_dotenv(script_dir)
     os.environ["H3_CPU_ONLY"] = "1"
     os.environ.setdefault("H3_LOCAL_GPU", "auto")
     try:
@@ -832,7 +837,6 @@ def main() -> None:
                 "VoiceDesign, Stable Audio, Dub/ASR tools, Kandinsky ImageSR Flash",
                 flush=True,
             )
-        script_dir = Path(__file__).resolve().parent
         runtime = RuntimeConfig.from_environment(script_dir)
         for folder in (runtime.input_dir, runtime.output_dir, runtime.outputs_dir):
             folder.mkdir(parents=True, exist_ok=True)

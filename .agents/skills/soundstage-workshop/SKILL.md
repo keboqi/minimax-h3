@@ -31,16 +31,18 @@ Run from repository root with `PYTHONPATH=.` (in Windows PowerShell 5.1, separat
 
 ### Project sync, inspection & validation — [workshop_sync.py](./scripts/workshop_sync.py)
 
+> **Unified local storage (default):** Omit `--workspace` (or pass `--workspace local`) to operate directly on the shared local Prism Studio / CPU Workshop storage (`h3/gradio_outputs`, `h3/ComfyUI/output`, `h3/gradio_outputs/.h3-workspace/` — projects, media, outputs, and Virtual Hosts) with **no extra sync**. Pass an explicit `--workspace <TEMP_DIR>` only when you want an isolated scratch copy.
+
 | Command | Purpose |
 | --- | --- |
-| `list --url <URL>` | List projects and custom virtual hosts on a persistent Workshop/Studio. |
-| `characters --workspace <DIR> [--json]` | List reusable Virtual Hosts (`default_voice_key`, style, look, `base.png`) and Voice Library entries. |
-| `pull --url <URL> --project "<NAME>" --workspace <DIR> [--with-avatars]` | Incrementally pull a project (and bound `.bcpuppet` avatars) into a local workspace. |
-| `inspect --workspace <DIR> --project "<NAME>" [--sheets <OUT>]` | Print spoken duration, shot modes, video slots, HyperFrame revisions, SAM3 regions, depth/normals, WebGPU stacks, and avatars; optionally render contact sheets. |
-| `validate --workspace <DIR> --project "<NAME>" [--strict]` | **Mandatory pre-push gate**: validates Drama 3 syntax/lint, voice sex & previews, `@subject` & `compile_plan`, `y=10%..64%` safe band, ready video files & prompts, HyperFrame HTML, canonical mask regex, WebGPU stacks, and subtitles. |
-| `audit-segments --workspace <DIR> --project "<NAME>" [--decision] [--out <DIR>]` | Score and **flag** (never delete) SAM 3.1 masks via Depth Pro 2 geometry checks + optional `gemini-decision-2` scoring. |
-| `serve --workspace <DIR> [--port 7861]` | Start local CPU Workshop (`H3_CPU_ONLY=1`) over `<DIR>`, auto-loading `.env` keys. |
-| `push --url <URL> --project "<NAME>" --workspace <DIR> [--with-avatars] [--verify]` | Runs `validate` first, uploads project + bound avatars (`conflict=overwrite`), and optionally verifies live HTTP responses. |
+| `list [--local \| --url <URL>]` | List projects and custom virtual hosts in shared local storage (default when `--url` is omitted) or on a remote Workshop/Studio. |
+| `characters [--workspace <DIR>] [--json]` | List reusable Virtual Hosts (`default_voice_key`, style, look, `base.png`) and Voice Library entries. |
+| `pull --url <URL> --project "<NAME>" [--workspace <DIR>] [--with-avatars]` | Incrementally pull a project (and bound `.bcpuppet` avatars) from a remote Workshop into local storage. |
+| `inspect [--workspace <DIR>] --project "<NAME>" [--sheets <OUT>]` | Print spoken duration, shot modes, video slots, HyperFrame revisions, SAM3 regions, depth/normals, WebGPU stacks, and avatars; optionally render contact sheets. |
+| `validate [--workspace <DIR>] --project "<NAME>" [--strict]` | **Mandatory pre-push gate**: validates Drama 3 syntax/lint, voice sex & previews, `@subject` & `compile_plan`, `y=10%..64%` safe band, ready video files & prompts, HyperFrame HTML, canonical mask regex, WebGPU stacks, and subtitles. |
+| `audit-segments [--workspace <DIR>] --project "<NAME>" [--decision] [--out <DIR>]` | Score and **flag** (never delete) SAM 3.1 masks via Depth Pro 2 geometry checks + optional `gemini-decision-2` scoring. |
+| `serve [--workspace <DIR>] [--port 7861]` | Start local CPU Workshop (`H3_CPU_ONLY=1`) over shared local storage (or `<DIR>`), auto-loading `.env` keys. |
+| `push --url <URL> --project "<NAME>" [--workspace <DIR>] [--with-avatars] [--verify]` | Runs `validate` first, uploads project + bound avatars (`conflict=overwrite`), and optionally verifies live HTTP responses. |
 
 ### Stock video library (250 clips · 2109s) — [stock_videos.py](./scripts/stock_videos.py)
 
@@ -53,11 +55,11 @@ Run from repository root with `PYTHONPATH=.` (in Windows PowerShell 5.1, separat
 
 ```powershell
 $env:PYTHONPATH='.'
-$ws = "$env:TEMP\soundstage_ws"   # keep workspaces outside git tracking
 python .agents/skills/soundstage-workshop/scripts/stock_videos.py status
-python .agents/skills/soundstage-workshop/scripts/workshop_sync.py characters --workspace $ws
-python .agents/skills/soundstage-workshop/scripts/workshop_sync.py validate --workspace $ws --project "My Project" --strict
-python .agents/skills/soundstage-workshop/scripts/workshop_sync.py serve --workspace $ws --port 7861
+python .agents/skills/soundstage-workshop/scripts/workshop_sync.py list --local
+python .agents/skills/soundstage-workshop/scripts/workshop_sync.py characters
+python .agents/skills/soundstage-workshop/scripts/workshop_sync.py validate --project "My Project" --strict
+python .agents/skills/soundstage-workshop/scripts/workshop_sync.py serve --port 7861
 ```
 
 ---

@@ -182,6 +182,32 @@ GALLERY_METADATA_CACHE_LIMIT = RUNTIME.gallery_metadata_cache_limit
 HTTP = requests.Session()
 
 
+def _refresh_runtime_from_environment() -> RuntimeConfig:
+    """Recompute module-level runtime paths after loading standalone .env entries."""
+    global RUNTIME, COMFY_URL, COMFY_DIR, INPUT_DIR, OUTPUT_DIR, MODELS_CONFIG
+    global SERVER_ATTENTION_BACKEND, SERVER_DENSE_ATTENTION_BACKEND, SERVER_MEMORY_PROFILE
+    global LTX25_WORKFLOW_TEMPLATE_DIR, REQUEST_TIMEOUT, GENERATION_TIMEOUT, POLL_SECONDS
+    global OUTPUTS_DIR, GALLERY_THUMBNAILS_DIR, GALLERY_LIMIT, GALLERY_METADATA_CACHE_LIMIT
+    RUNTIME = RuntimeConfig.from_environment(SCRIPT_DIR)
+    COMFY_URL = RUNTIME.comfy_url
+    COMFY_DIR = RUNTIME.comfy_dir
+    INPUT_DIR = RUNTIME.input_dir
+    OUTPUT_DIR = RUNTIME.output_dir
+    MODELS_CONFIG = RUNTIME.models_config
+    SERVER_ATTENTION_BACKEND = RUNTIME.attention_backend
+    SERVER_DENSE_ATTENTION_BACKEND = RUNTIME.dense_attention_backend
+    SERVER_MEMORY_PROFILE = RUNTIME.memory_profile
+    LTX25_WORKFLOW_TEMPLATE_DIR = RUNTIME.workflow_dir
+    REQUEST_TIMEOUT = RUNTIME.request_timeout
+    GENERATION_TIMEOUT = RUNTIME.generation_timeout
+    POLL_SECONDS = RUNTIME.poll_seconds
+    OUTPUTS_DIR = RUNTIME.outputs_dir
+    GALLERY_THUMBNAILS_DIR = RUNTIME.gallery_thumbnails_dir
+    GALLERY_LIMIT = RUNTIME.gallery_limit
+    GALLERY_METADATA_CACHE_LIMIT = RUNTIME.gallery_metadata_cache_limit
+    return RUNTIME
+
+
 # One controller of each kind. Their records hold late-bound effects, so patching
 # this module's ComfyUI, graph and file functions reaches them.
 MODELS = ModelController(ModelServices(
@@ -1316,7 +1342,8 @@ def main() -> None:
     if not os.getenv("MODAL_ENVIRONMENT"):
         from h3_runtime import apply_standalone_dotenv
 
-        apply_standalone_dotenv(SCRIPT_DIR)
+        if apply_standalone_dotenv(SCRIPT_DIR):
+            _refresh_runtime_from_environment()
     parser = argparse.ArgumentParser()
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument(

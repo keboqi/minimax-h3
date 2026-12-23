@@ -692,6 +692,52 @@ class StoryboardWorkshopSkillTests(unittest.TestCase):
         self.assertEqual(exp_by_key["vo_auto"]["silent_acting_strength"], 0.5)
         self.assertNotIn("silent_acting", exp_by_key["onscreen"])
 
+    def test_unified_local_storage_matches_studio_and_workshop(self) -> None:
+        from h3_app.config import RuntimeConfig
+        from h3_app.virtual_hosts.paths import default_virtual_hosts_root
+        from h3_app.workspace_store import default_store
+
+        ss_skill_scripts = _REPO_ROOT / ".agents" / "skills" / "soundstage-workshop" / "scripts"
+        if str(ss_skill_scripts) not in sys.path:
+            sys.path.insert(0, str(ss_skill_scripts))
+        import workshop_sync as ws_cli
+
+        fake_h3 = self.root / "fake_h3"
+        env = {
+            "COMFY_DIR": str(fake_h3 / "ComfyUI"),
+            "GRADIO_OUTPUT_DIR": str(fake_h3 / "gradio_outputs"),
+            "H3_WORKSPACE_DIR": "",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            studio_rt = RuntimeConfig.from_environment(_REPO_ROOT)
+            studio_store = default_store(studio_rt.outputs_dir)
+            studio_vh = default_virtual_hosts_root(studio_rt)
+
+            for alias in ("", "local", _REPO_ROOT, _REPO_ROOT / "h3"):
+                sb_store, sb_rt, _ = ss._make_runtime(alias)
+                ss_store, ss_rt = ws_cli._make_runtime(alias)
+
+                self.assertEqual(sb_rt.outputs_dir, studio_rt.outputs_dir)
+                self.assertEqual(sb_rt.output_dir, studio_rt.output_dir)
+                self.assertEqual(sb_rt.input_dir, studio_rt.input_dir)
+                self.assertEqual(sb_store.database, studio_store.database)
+                self.assertEqual(default_virtual_hosts_root(sb_rt), studio_vh)
+
+                self.assertEqual(ss_rt.outputs_dir, studio_rt.outputs_dir)
+                self.assertEqual(ss_rt.output_dir, studio_rt.output_dir)
+                self.assertEqual(ss_rt.input_dir, studio_rt.input_dir)
+                self.assertEqual(ss_store.database, studio_store.database)
+                self.assertEqual(default_virtual_hosts_root(ss_rt), studio_vh)
+
+            # Explicit isolated workspace directory remains isolated
+            iso = self.root / "isolated_ws"
+            iso_sb_store, iso_sb_rt, _ = ss._make_runtime(iso)
+            iso_ss_store, iso_ss_rt = ws_cli._make_runtime(iso)
+            self.assertEqual(iso_sb_rt.outputs_dir, (iso / "outputs").resolve())
+            self.assertEqual(iso_sb_store.database, (iso / "state" / "workspace.sqlite3").resolve())
+            self.assertEqual(iso_ss_rt.outputs_dir, (iso / "outputs").resolve())
+            self.assertEqual(iso_ss_store.database, (iso / "state" / "workspace.sqlite3").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,6 +60,23 @@ def _env_or_dotenv(name: str) -> str:
     return gpt_image_env(name)
 
 
+def _is_shared_local_workspace(workspace: Path | str | None) -> bool:
+    if workspace is None:
+        return True
+    raw = str(workspace).strip()
+    if not raw or raw.lower() in {"local", "studio", "workshop", "shared", "default"}:
+        return True
+    resolved = Path(raw).expanduser().resolve()
+    repo_root = _REPO_ROOT.resolve()
+    return resolved == repo_root or resolved == (repo_root / "h3").resolve()
+
+
+def _workspace_label(workspace: Path | str | None, runtime: Any) -> str:
+    if _is_shared_local_workspace(workspace):
+        return f"shared local storage ({runtime.outputs_dir})"
+    return str(Path(workspace).expanduser().resolve())
+
+
 def _make_workspace_dirs(workspace: Path) -> tuple[Path, Path, Path, Path]:
     root = workspace.resolve()
     outputs_dir = root / "outputs"
@@ -71,12 +88,24 @@ def _make_workspace_dirs(workspace: Path) -> tuple[Path, Path, Path, Path]:
     return root, outputs_dir, output_dir, state_dir
 
 
-def _make_runtime(workspace: Path) -> tuple[Any, Any, Any]:
+def _make_runtime(workspace: Path | str | None = None) -> tuple[Any, Any, Any]:
     from h3_app import storyboard as sb
     from h3_app.config import RuntimeConfig
-    from h3_app.workspace_store import WorkspaceStore
+    from h3_app.workspace_store import WorkspaceStore, default_store
 
-    root, outputs_dir, output_dir, state_dir = _make_workspace_dirs(workspace)
+    if _is_shared_local_workspace(workspace):
+        if not os.getenv("MODAL_ENVIRONMENT"):
+            from h3_runtime import apply_standalone_dotenv
+
+            apply_standalone_dotenv(_REPO_ROOT)
+        runtime = RuntimeConfig.from_environment(_REPO_ROOT)
+        for folder in (runtime.input_dir, runtime.output_dir, runtime.outputs_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+        store = default_store(runtime.outputs_dir)
+        service = sb.StoryboardService(store, lambda: runtime)
+        return store, runtime, service
+
+    root, outputs_dir, output_dir, state_dir = _make_workspace_dirs(Path(workspace))
     store = WorkspaceStore(state_dir)
     runtime = replace(
         RuntimeConfig.from_environment(_REPO_ROOT),
@@ -793,14 +822,16 @@ def _validate_storyboard(
 
 def cmd_list(args: argparse.Namespace) -> int:
     _load_dotenv_into_env()
-    if args.workspace and not args.url:
-        store, runtime, _service = _make_runtime(Path(args.workspace))
+    has_remote_url = bool(str(getattr(args, "url", "") or "").strip() or _env_or_dotenv("H3_WORKSHOP_URL"))
+    use_local = bool(getattr(args, "local", False)) or (bool(args.workspace) and not args.url) or not has_remote_url
+    if use_local:
+        store, runtime, _service = _make_runtime(args.workspace)
         from h3_app.project_transfer.catalog import list_local_projects
 
         items = list_local_projects(store, runtime)
         if not args.all_kinds:
             items = [it for it in items if it.get("kind") == "storyboard"]
-        print(f"Local workspace: {Path(args.workspace).resolve()} ({len(items)} item(s))")
+        print(f"Local workspace: {_workspace_label(args.workspace, runtime)} ({len(items)} item(s))")
         for it in items:
             print(f"  [{it.get('kind', '?'):12s}] {it.get('name')} (id={it.get('id')}, {it.get('summary', '')})")
         return 0
@@ -840,11 +871,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
 
     headers = _auth_headers(args.api_key, args.modal_key, args.modal_secret)
     remote_id, remote_name = _resolve_remote_board(url, args.project, headers=headers)
-    store, runtime, _service = _make_runtime(Path(args.workspace))
+    store, runtime, _service = _make_runtime(args.workspace)
 
     print(
         f"Pulling storyboard '{remote_name}' (id={remote_id}, takes={args.takes}, conflict={args.conflict}) "
-        f"from {url} -> {Path(args.workspace).resolve()} ..."
+        f"from {url} -> {_workspace_label(args.workspace, runtime)} ..."
     )
     results = import_remote_projects(
         url,
@@ -1022,7 +1053,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     from h3_app import media_review, storyboard as sb
     from h3_app.storyboard import subtitles
 
-    store, runtime, service = _make_runtime(Path(args.workspace))
+    store, runtime, service = _make_runtime(args.workspace)
     board_id, board_name, board = _resolve_local_board(store, args.project)
     states = sb.scene_states(board)
     w, h = sb.canvas(board["profile"])
@@ -1140,7 +1171,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     board_id, board_name, errors, warnings = _validate_storyboard(
-        Path(args.workspace),
+        args.workspace,
         args.project,
         allow_draft_prompts=args.allow_draft_prompts,
     )
@@ -1272,7 +1303,7 @@ def _slug(text: str, fallback: str) -> str:
 def cmd_export_spec(args: argparse.Namespace) -> int:
     from h3_app import storyboard as sb
 
-    store, runtime, _service = _make_runtime(Path(args.workspace))
+    store, runtime, _service = _make_runtime(args.workspace)
     board_id, board_name, board = _resolve_local_board(store, args.project)
     out_dir = Path(args.out).resolve()
     prompts_dir = out_dir / "prompts"
@@ -1408,7 +1439,7 @@ def cmd_import_spec(args: argparse.Namespace) -> int:
     from h3_app import storyboard as sb
     from h3_app.storyboard.bridge import soundstage_plan
 
-    store, runtime, service = _make_runtime(Path(args.workspace))
+    store, runtime, service = _make_runtime(args.workspace)
 
     if args.from_soundstage:
         ss_name = str(args.from_soundstage).strip()
@@ -1422,7 +1453,7 @@ def cmd_import_spec(args: argparse.Namespace) -> int:
         for member in spec.get("cast") or []:
             if member.get("image") in cast_by_name:
                 member["image"] = cast_by_name[member["image"]]
-        spec_dir = Path(args.workspace).resolve()
+        spec_dir = runtime.outputs_dir if _is_shared_local_workspace(args.workspace) else Path(args.workspace).resolve()
     else:
         if not args.spec:
             raise SystemExit("Provide --spec <SPEC_JSON> or --from-soundstage <SOUNDSTAGE_NAME>.")
@@ -1657,7 +1688,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     _load_dotenv_into_env()
     from h3_app import storyboard as sb, take_review
 
-    store, runtime, service = _make_runtime(Path(args.workspace))
+    store, runtime, service = _make_runtime(args.workspace)
     board_id, board_name, board = _resolve_local_board(store, args.project)
     api_key = str(args.gemini_api_key or _env_or_dotenv("GEMINI_API_KEY") or "").strip()
 
@@ -1790,7 +1821,7 @@ def cmd_render(args: argparse.Namespace) -> int:
     from h3_app import storyboard as sb
     from h3_app.storyboard import subtitles
 
-    store, _runtime, service = _make_runtime(Path(args.workspace))
+    store, _runtime, service = _make_runtime(args.workspace)
     board_id, board_name, board = _resolve_local_board(store, args.project)
 
     if args.prepare_media:
@@ -1868,7 +1899,7 @@ def cmd_push(args: argparse.Namespace) -> int:
     from h3_app.project_transfer.remote import push_remote_projects
 
     url = _require_url(args)
-    ws = Path(args.workspace)
+    ws = args.workspace
     if not args.skip_validate:
         board_id, board_name, errors, warnings = _validate_storyboard(
             ws, args.project, allow_draft_prompts=args.allow_draft_prompts
@@ -2005,21 +2036,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
 
     import h3_workshop
-    from h3_app.config import RuntimeConfig
-    from h3_app.workspace_store import WorkspaceStore
 
-    root, outputs_dir, output_dir, state_dir = _make_workspace_dirs(Path(args.workspace))
-    script_dir = Path(h3_workshop.__file__).resolve().parent
-    runtime = replace(
-        RuntimeConfig.from_environment(script_dir),
-        input_root=root / "input",
-        output_root=output_dir,
-        outputs_dir=outputs_dir,
-    )
-    store = WorkspaceStore(state_dir)
+    store, runtime, _service = _make_runtime(args.workspace)
     ui = h3_workshop.build_ui(None, (runtime, store))
     h3_workshop._start_private_project_transfer(runtime, store)
     server = h3_workshop._server(ui, runtime, host=args.host, port=args.port)
+    print(
+        f"[local-workshop] Storage: {_workspace_label(args.workspace, runtime)}",
+        flush=True,
+    )
     print(
         f"[local-workshop] Storyboard ready at http://{args.host}:{args.port}/storyboard/ "
         f"(full UI at http://{args.host}:{args.port})",
@@ -2045,29 +2070,31 @@ def build_parser() -> argparse.ArgumentParser:
         description="Prism Storyboard ↔ Persistent Workshop two-way sync, validation, QA, render & local review CLI."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+    ws_help = "Local workspace directory (default: shared local Studio/Workshop storage under h3/)."
 
-    p_list = sub.add_parser("list", help="List storyboards on a remote Workshop or in a local workspace.")
+    p_list = sub.add_parser("list", help="List storyboards on a remote Workshop or in local Studio/Workshop storage.")
     _add_remote_args(p_list)
-    p_list.add_argument("--workspace", default="", help="List local workspace instead of remote when --url is omitted.")
+    p_list.add_argument("--workspace", default="", help=ws_help)
+    p_list.add_argument("--local", action="store_true", help="List local storage even if H3_WORKSHOP_URL is set.")
     p_list.add_argument("--all-kinds", action="store_true", help="Include non-storyboard project kinds.")
     p_list.set_defaults(func=cmd_list)
 
     p_pull = sub.add_parser("pull", help="Pull a storyboard from a remote Workshop into a local workspace.")
     _add_remote_args(p_pull)
     p_pull.add_argument("--project", required=True, help="Storyboard ID or exact name.")
-    p_pull.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_pull.add_argument("--workspace", default="", help=ws_help)
     p_pull.add_argument("--takes", default="all", choices=("all", "in_use", "none"), help="Take transfer policy (default: all).")
     p_pull.add_argument("--conflict", default="overwrite", choices=("overwrite", "rename", "skip"))
     p_pull.set_defaults(func=cmd_pull)
 
     p_ins = sub.add_parser("inspect", help="Inspect a local storyboard and optionally render visual contact sheets.")
-    p_ins.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_ins.add_argument("--workspace", default="", help=ws_help)
     p_ins.add_argument("--project", required=True, help="Storyboard ID or name.")
     p_ins.add_argument("--sheets", default="", help="Optional output folder for conditioning & take triptych sheets.")
     p_ins.set_defaults(func=cmd_inspect)
 
     p_val = sub.add_parser("validate", help="Validate a local storyboard against repo schema & MiniMax H3 rules.")
-    p_val.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_val.add_argument("--workspace", default="", help=ws_help)
     p_val.add_argument("--project", required=True, help="Storyboard ID or name.")
     p_val.add_argument("--allow-draft-prompts", action="store_true", help="Skip strict H3 header/section checks on rough drafts.")
     p_val.add_argument("--strict", action="store_true", help="Treat warnings as errors.")
@@ -2119,13 +2146,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_voc.set_defaults(func=cmd_gen_voices)
 
     p_exp = sub.add_parser("export-spec", help="Export a local storyboard into an editable spec.json + prompts/*.txt folder.")
-    p_exp.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_exp.add_argument("--workspace", default="", help=ws_help)
     p_exp.add_argument("--project", required=True, help="Storyboard ID or name.")
     p_exp.add_argument("--out", required=True, help="Output folder for spec.json, prompts/, cast/, media/.")
     p_exp.set_defaults(func=cmd_export_spec)
 
     p_imp = sub.add_parser("import-spec", help="Create or update a local storyboard from spec.json (or a Soundstage project).")
-    p_imp.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_imp.add_argument("--workspace", default="", help=ws_help)
     p_imp.add_argument("--spec", default="", help="Path to spec.json.")
     p_imp.add_argument("--from-soundstage", default="", help="Promote a saved Soundstage project in --workspace instead of --spec.")
     p_imp.add_argument("--usual-seconds", type=int, default=8, help="Default scene length when using --from-soundstage.")
@@ -2136,7 +2163,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.set_defaults(func=cmd_import_spec)
 
     p_rev = sub.add_parser("review", help="Run CPU-side Gemini take scoring, review, comparative ranking, or continuity audit.")
-    p_rev.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_rev.add_argument("--workspace", default="", help=ws_help)
     p_rev.add_argument("--project", required=True, help="Storyboard ID or name.")
     p_rev.add_argument("--action", required=True, choices=("score", "review", "rank", "continuity"))
     p_rev.add_argument("--scene", default="", help="Target scene number (1-based), key, ID, or title (default: all).")
@@ -2148,7 +2175,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.set_defaults(func=cmd_review)
 
     p_ren = sub.add_parser("render", help="Prepare Media scenes and join active takes into a local MP4 on CPU.")
-    p_ren.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_ren.add_argument("--workspace", default="", help=ws_help)
     p_ren.add_argument("--project", required=True, help="Storyboard ID or name.")
     p_ren.add_argument("--out", default="", help="Output MP4 path (default: preview.mp4 or export path with --export).")
     p_ren.add_argument("--export", action="store_true", help="Write to timestamped Storyboard export filename.")
@@ -2169,7 +2196,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_push = sub.add_parser("push", help="Validate and push a local storyboard back to a remote Workshop.")
     _add_remote_args(p_push)
     p_push.add_argument("--project", required=True, help="Local storyboard ID or name.")
-    p_push.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_push.add_argument("--workspace", default="", help=ws_help)
     p_push.add_argument("--takes", default="all", choices=("all", "in_use", "none"), help="Take transfer policy (default: all).")
     p_push.add_argument("--conflict", default="overwrite", choices=("overwrite", "rename", "skip"))
     p_push.add_argument("--verify", action="store_true", help="Run live HTTP verification after pushing.")
@@ -2178,8 +2205,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--strict", action="store_true", help="Treat validation warnings as errors.")
     p_push.set_defaults(func=cmd_push)
 
-    p_srv = sub.add_parser("serve", help="Run a local CPU Prism Workshop over a local workspace.")
-    p_srv.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_srv = sub.add_parser("serve", help="Run a local CPU Prism Workshop over local Studio/Workshop storage (or an explicit --workspace).")
+    p_srv.add_argument("--workspace", default="", help=ws_help)
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=7862)
     p_srv.set_defaults(func=cmd_serve)

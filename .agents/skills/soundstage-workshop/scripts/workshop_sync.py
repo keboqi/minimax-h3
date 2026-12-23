@@ -26,6 +26,23 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 
+def _is_shared_local_workspace(workspace: Path | str | None) -> bool:
+    if workspace is None:
+        return True
+    raw = str(workspace).strip()
+    if not raw or raw.lower() in {"local", "studio", "workshop", "shared", "default"}:
+        return True
+    resolved = Path(raw).expanduser().resolve()
+    repo_root = _REPO_ROOT.resolve()
+    return resolved == repo_root or resolved == (repo_root / "h3").resolve()
+
+
+def _workspace_label(workspace: Path | str | None, runtime: Any) -> str:
+    if _is_shared_local_workspace(workspace):
+        return f"shared local storage ({runtime.outputs_dir})"
+    return str(Path(workspace).expanduser().resolve())
+
+
 def _make_workspace_dirs(workspace: Path) -> tuple[Path, Path, Path, Path]:
     root = workspace.resolve()
     outputs_dir = root / "outputs"
@@ -37,17 +54,29 @@ def _make_workspace_dirs(workspace: Path) -> tuple[Path, Path, Path, Path]:
     return root, outputs_dir, output_dir, state_dir
 
 
-def _make_runtime(workspace: Path) -> tuple[Any, Any]:
-    from h3_app.workspace_store import WorkspaceStore
+def _make_runtime(workspace: Path | str | None = None) -> tuple[Any, Any]:
+    from h3_app.config import RuntimeConfig
+    from h3_app.workspace_store import WorkspaceStore, default_store
 
-    root, outputs_dir, output_dir, state_dir = _make_workspace_dirs(workspace)
+    if _is_shared_local_workspace(workspace):
+        if not os.getenv("MODAL_ENVIRONMENT"):
+            from h3_runtime import apply_standalone_dotenv
+
+            apply_standalone_dotenv(_REPO_ROOT)
+        runtime = RuntimeConfig.from_environment(_REPO_ROOT)
+        for folder in (runtime.input_dir, runtime.output_dir, runtime.outputs_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+        store = default_store(runtime.outputs_dir)
+        return store, runtime
+
+    root, outputs_dir, output_dir, state_dir = _make_workspace_dirs(Path(workspace))
     store = WorkspaceStore(state_dir)
-    runtime = SimpleNamespace(
+    runtime = replace(
+        RuntimeConfig.from_environment(_REPO_ROOT),
+        input_root=root / "input",
+        output_root=output_dir,
         outputs_dir=outputs_dir,
-        output_dir=output_dir,
-        input_dir=root / "input",
-        gallery_thumbnails_dir=outputs_dir / ".thumbnails",
-        prompt_systems={"Sound Stage visuals": _REPO_ROOT / "prompts" / "prompt_soundstage_visuals.txt"},
+        thumbnail_root=outputs_dir / ".thumbnails",
     )
     return store, runtime
 
@@ -74,7 +103,7 @@ def cmd_characters(args: argparse.Namespace) -> int:
     from h3_app.audio import library as voice_library
     from h3_app.virtual_hosts import store as vh_store
 
-    _store, runtime = _make_runtime(Path(args.workspace))
+    _store, runtime = _make_runtime(args.workspace)
     av_store = vh_store.VirtualHostStore.for_runtime(runtime)
     hosts = av_store.list_presets()
     voices = [voice_library.serialize_voice(v) for v in voice_library.list_voices(runtime)]
@@ -99,11 +128,28 @@ def cmd_characters(args: argparse.Namespace) -> int:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
+    url = str(getattr(args, "url", "") or "").strip()
+    use_local = bool(getattr(args, "local", False)) or (not url)
+    if use_local:
+        from h3_app.project_transfer.catalog import list_local_projects
+
+        store, runtime = _make_runtime(getattr(args, "workspace", ""))
+        projects = list_local_projects(store, runtime)
+        print(f"Local Workshop: {_workspace_label(getattr(args, 'workspace', ''), runtime)} ({len(projects)} items)")
+        for item in projects:
+            kind = item.get("kind") or "?"
+            pid = item.get("id") or ""
+            name = item.get("name") or pid
+            summary = item.get("summary") or ""
+            extra = f", {summary}" if summary else ""
+            print(f"  [{kind:12s}] {name} (id={pid}{extra})")
+        return 0
+
     from h3_app.project_transfer.remote import fetch_remote_projects
 
-    data = fetch_remote_projects(args.url, headers=_auth_headers(args.api_key))
+    data = fetch_remote_projects(url, headers=_auth_headers(args.api_key))
     projects = data.get("projects") or []
-    print(f"Remote Workshop: {args.url} ({len(projects)} items)")
+    print(f"Remote Workshop: {url} ({len(projects)} items)")
     for item in projects:
         kind = item.get("kind") or "?"
         pid = item.get("id") or ""
@@ -117,7 +163,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 def cmd_pull(args: argparse.Namespace) -> int:
     from h3_app.project_transfer.remote import fetch_remote_projects, import_remote_projects
 
-    store, runtime = _make_runtime(Path(args.workspace))
+    store, runtime = _make_runtime(args.workspace)
     headers = _auth_headers(args.api_key)
     selections: list[tuple[str, str, str | None]] = [(args.kind, args.project, args.project)]
 
@@ -133,7 +179,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
     else:
         remote_hosts = {}
 
-    print(f"Pulling {args.kind} '{args.project}' from {args.url} -> {Path(args.workspace).resolve()} ...")
+    print(f"Pulling {args.kind} '{args.project}' from {args.url} -> {_workspace_label(args.workspace, runtime)} ...")
     results = import_remote_projects(
         args.url,
         selections,
@@ -545,7 +591,7 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
-    errors, warnings = _validate_soundstage_project(Path(args.workspace), args.project)
+    errors, warnings = _validate_soundstage_project(args.workspace, args.project)
     print(f"Validation for Soundstage project '{args.project}': {len(errors)} error(s), {len(warnings)} warning(s)")
     for w in warnings:
         print(f"  [WARN]  {w}")
@@ -565,7 +611,7 @@ def cmd_push(args: argparse.Namespace) -> int:
     from h3_app.virtual_hosts import store as vh_store
 
     if args.kind == "soundstage" and not args.skip_validate:
-        errors, warnings = _validate_soundstage_project(Path(args.workspace), args.project)
+        errors, warnings = _validate_soundstage_project(args.workspace, args.project)
         for w in warnings:
             print(f"  [WARN]  {w}")
         if errors:
@@ -573,7 +619,7 @@ def cmd_push(args: argparse.Namespace) -> int:
                 print(f"  [ERROR] {e}")
             raise SystemExit(f"Refusing to push invalid Soundstage project '{args.project}' ({len(errors)} errors). Fix errors or pass --skip-validate.")
 
-    store, runtime = _make_runtime(Path(args.workspace))
+    store, runtime = _make_runtime(args.workspace)
     headers = _auth_headers(args.api_key)
     selections: list[tuple[str, str, str | None]] = [(args.kind, args.project, args.project)]
 
@@ -740,7 +786,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     from PIL import Image, ImageDraw
     from h3_app.soundstage import visuals
 
-    ctx = _load_project_inventory(Path(args.workspace), args.project, require_spoken_for_items=True)
+    ctx = _load_project_inventory(args.workspace, args.project, require_spoken_for_items=True)
     data = ctx["data"]
     spoken_audio = ctx["spoken_audio"]
     stills_folder = ctx["stills_folder"]
@@ -846,7 +892,7 @@ def cmd_audit_segments(args: argparse.Namespace) -> int:
             if v and k not in os.environ:
                 os.environ[k] = v
 
-    ctx = _load_project_inventory(Path(args.workspace), args.project)
+    ctx = _load_project_inventory(args.workspace, args.project)
     stills_folder = ctx["stills_folder"]
     if ctx["plan"] is None:
         print(f"Project '{args.project}' has no visual plan yet.")
@@ -964,21 +1010,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
             os.environ[k] = v
 
     import h3_workshop
-    from h3_app.config import RuntimeConfig
-    from h3_app.workspace_store import WorkspaceStore
 
-    root, outputs_dir, output_dir, state_dir = _make_workspace_dirs(Path(args.workspace))
-    script_dir = Path(h3_workshop.__file__).resolve().parent
-    runtime = replace(
-        RuntimeConfig.from_environment(script_dir),
-        input_root=root / "input",
-        output_root=output_dir,
-        outputs_dir=outputs_dir,
-    )
-    store = WorkspaceStore(state_dir)
+    store, runtime = _make_runtime(args.workspace)
     ui = h3_workshop.build_ui(None, (runtime, store))
     h3_workshop._start_private_project_transfer(runtime, store)
     server = h3_workshop._server(ui, runtime, host=args.host, port=args.port)
+    print(
+        f"[local-workshop] Storage: {_workspace_label(args.workspace, runtime)}",
+        flush=True,
+    )
     print(
         f"[local-workshop] Ready at http://{args.host}:{args.port}/soundstage/ "
         f"(full UI at http://{args.host}:{args.port})",
@@ -991,14 +1031,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Prism Soundstage ↔ Persistent Workshop sync & local review CLI.")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    ws_help = "Local workspace directory (default: shared local Studio/Workshop storage under h3/)."
 
-    p_list = sub.add_parser("list", help="List projects & virtual hosts on a remote Workshop.")
-    p_list.add_argument("--url", default=os.getenv("H3_WORKSHOP_URL", ""), required=not os.getenv("H3_WORKSHOP_URL"))
+    p_list = sub.add_parser("list", help="List projects & virtual hosts locally or on a remote Workshop.")
+    p_list.add_argument("--url", default=os.getenv("H3_WORKSHOP_URL", ""), help="Remote Workshop/Studio URL (omit for local storage).")
+    p_list.add_argument("--workspace", default="", help=ws_help)
+    p_list.add_argument("--local", action="store_true", help="List local storage even if H3_WORKSHOP_URL is set.")
     p_list.add_argument("--api-key", default=os.getenv("H3_WORKSHOP_API_KEY", ""))
     p_list.set_defaults(func=cmd_list)
 
     p_chars = sub.add_parser("characters", help="List reusable existing Virtual Hosts (with default voices) and saved voices in a local workspace.")
-    p_chars.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_chars.add_argument("--workspace", default="", help=ws_help)
     p_chars.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_chars.set_defaults(func=cmd_characters)
 
@@ -1006,14 +1049,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--url", default=os.getenv("H3_WORKSHOP_URL", ""), required=not os.getenv("H3_WORKSHOP_URL"))
     p_pull.add_argument("--project", required=True, help="Project name or ID.")
     p_pull.add_argument("--kind", default="soundstage", help="Project kind (default: soundstage).")
-    p_pull.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_pull.add_argument("--workspace", default="", help=ws_help)
     p_pull.add_argument("--conflict", default="overwrite", choices=("overwrite", "rename", "skip"))
     p_pull.add_argument("--with-avatars", action="store_true", help="Also pull bound custom virtual_host avatars.")
     p_pull.add_argument("--api-key", default=os.getenv("H3_WORKSHOP_API_KEY", ""))
     p_pull.set_defaults(func=cmd_pull)
 
     p_val = sub.add_parser("validate", help="Validate a local Soundstage project against repo script/cast/plan/HyperFrame/VFX rules.")
-    p_val.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_val.add_argument("--workspace", default="", help=ws_help)
     p_val.add_argument("--project", required=True, help="Soundstage project name.")
     p_val.add_argument("--strict", action="store_true", help="Treat warnings as errors.")
     p_val.set_defaults(func=cmd_validate)
@@ -1022,7 +1065,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--url", default=os.getenv("H3_WORKSHOP_URL", ""), required=not os.getenv("H3_WORKSHOP_URL"))
     p_push.add_argument("--project", required=True, help="Project name or ID.")
     p_push.add_argument("--kind", default="soundstage", help="Project kind (default: soundstage).")
-    p_push.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_push.add_argument("--workspace", default="", help=ws_help)
     p_push.add_argument("--conflict", default="overwrite", choices=("overwrite", "rename", "skip"))
     p_push.add_argument("--with-avatars", action="store_true", help="Also push bound custom virtual_host avatars.")
     p_push.add_argument("--verify", action="store_true", help="Run live HTTP verification after pushing.")
@@ -1031,13 +1074,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.set_defaults(func=cmd_push)
 
     p_ins = sub.add_parser("inspect", help="Inspect a local Soundstage project and optionally render contact sheets.")
-    p_ins.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_ins.add_argument("--workspace", default="", help=ws_help)
     p_ins.add_argument("--project", required=True, help="Soundstage project name.")
     p_ins.add_argument("--sheets", default="", help="Optional output folder for SAM/depth contact sheets.")
     p_ins.set_defaults(func=cmd_inspect)
 
     p_aud = sub.add_parser("audit-segments", help="Score and flag SAM 3.1 segments using depth geometry + optional gemini-decision-2.")
-    p_aud.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_aud.add_argument("--workspace", default="", help=ws_help)
     p_aud.add_argument("--project", required=True, help="Soundstage project name.")
     p_aud.add_argument("--decision", action="store_true", help="Enable multi-aspect gemini-decision-2 scoring on zoomed 2-panel crops.")
     p_aud.add_argument("--roles", default="", help="Optional comma-separated role filter (e.g. character,object).")
@@ -1045,8 +1088,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--out", default="", help="Optional output folder for flagged_segments.json and zoomed contact sheets.")
     p_aud.set_defaults(func=cmd_audit_segments)
 
-    p_srv = sub.add_parser("serve", help="Run a local CPU Workshop over a local workspace.")
-    p_srv.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_srv = sub.add_parser("serve", help="Run a local CPU Workshop over local Studio/Workshop storage (or an explicit --workspace).")
+    p_srv.add_argument("--workspace", default="", help=ws_help)
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=7861)
     p_srv.set_defaults(func=cmd_serve)
