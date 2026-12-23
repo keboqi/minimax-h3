@@ -80,6 +80,8 @@
       portrait: canvas.height > canvas.width,
       avatarHold: options.avatar_hold,
       linger: Number(options.linger) || 0,
+      karaoke: options.karaoke !== false,
+      secondaryKaraoke: options.secondary_karaoke !== false && options.secondaryKaraoke !== false,
       renderer,
     };
     lastSig = null;
@@ -121,8 +123,18 @@
     nextChange = RS.nextSubtitleWordChange(linesToShow.map((x) => x.line), time, {
       style: state.style,
       sounds: state.sounds,
+      karaoke: state.karaoke,
+      secondaryKaraoke: state.secondaryKaraoke,
     });
     return canvas.toDataURL("image/png").split(",")[1];
+  };
+
+  window.renderOverlayBatch = (times) => {
+    const out = new Array(times.length);
+    for (let i = 0; i < times.length; i++) {
+      out[i] = window.renderOverlayFrame(times[i]);
+    }
+    return out;
   };
 })();
 </script>

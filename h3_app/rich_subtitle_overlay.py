@@ -183,22 +183,28 @@ def run_ffmpeg_with_rich_overlay(
             last_png = blank_png
 
             assert proc.stdin is not None
-            for frame_idx in range(total_frames):
-                if frame_idx % 24 == 0:
-                    check_cancelled()
-                t = frame_idx / fps_val
-                result = page.evaluate("(t) => window.renderOverlayFrame(t)", t)
-                if result == "EMPTY":
-                    frame_bytes = blank_png
-                    last_png = blank_png
-                elif result == "REUSE":
-                    frame_bytes = last_png
-                else:
-                    frame_bytes = base64.b64decode(result)
-                    last_png = frame_bytes
-                try:
-                    proc.stdin.write(frame_bytes)
-                except BrokenPipeError:
+            batch_size = 24
+            broken = False
+            for start_idx in range(0, total_frames, batch_size):
+                check_cancelled()
+                end_idx = min(total_frames, start_idx + batch_size)
+                times = [idx / fps_val for idx in range(start_idx, end_idx)]
+                results = page.evaluate("(times) => window.renderOverlayBatch(times)", times)
+                for result in results:
+                    if result == "EMPTY":
+                        frame_bytes = blank_png
+                        last_png = blank_png
+                    elif result == "REUSE":
+                        frame_bytes = last_png
+                    else:
+                        frame_bytes = base64.b64decode(result)
+                        last_png = frame_bytes
+                    try:
+                        proc.stdin.write(frame_bytes)
+                    except BrokenPipeError:
+                        broken = True
+                        break
+                if broken:
                     break
             try:
                 proc.stdin.close()

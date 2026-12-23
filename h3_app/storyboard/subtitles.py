@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import asdict, dataclass, field, fields
 import hashlib
 from html import escape
@@ -35,7 +37,7 @@ from h3_app.dubbing.segments import TARGET_LANGUAGES, parse_translation_reply
 from h3_app.dubbing.tools_worker import ASR_RATE
 from h3_app.errors import H3Error
 from h3_app.llm import client as llm_client, gemini
-from h3_app.llm.config import PROVIDER_GEMINI, load_llm_settings
+from h3_app.llm.config import PROVIDER_BASALT, PROVIDER_GEMINI, load_llm_settings
 
 from .model import FPS
 
@@ -145,9 +147,36 @@ class Translation:
             raise H3Error("Enter a Gemini API key for subtitle translation.")
         return cls(options["language"], model, key, translator=TRANSLATOR_GEMINI)
 
+    def _is_cloud(self) -> bool:
+        if self.translator == TRANSLATOR_GEMINI:
+            return True
+        if self.translator == TRANSLATOR_LLM:
+            try:
+                return load_llm_settings().provider != PROVIDER_BASALT
+            except Exception:
+                return False
+        return False
+
+    def _run_tasks(self, tasks: list, *, max_workers: int = 3) -> list[list[str]]:
+        if not self._is_cloud() or len(tasks) <= 1:
+            return [fn() for fn in tasks]
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+            futures = [pool.submit(contextvars.copy_context().run, fn) for fn in tasks]
+            return [fut.result() for fut in futures]
+
     def translate(self, texts: list[str], *, runtime=None, free_gpu=None, report=None) -> list[str]:
         if self.translator == TRANSLATOR_HYMT:
             return self._translate_hymt(texts, runtime=runtime, free_gpu=free_gpu, report=report)
+        if len(texts) > TRANSLATION_BATCH and self._is_cloud():
+            chunks = [texts[i : i + TRANSLATION_BATCH] for i in range(0, len(texts), TRANSLATION_BATCH)]
+            tasks = [
+                (lambda c=chunk: self._translate_with_bisect(c, runtime=runtime, free_gpu=free_gpu, report=report))
+                for chunk in chunks
+            ]
+            out: list[str] = []
+            for part in self._run_tasks(tasks, max_workers=3):
+                out.extend(part)
+            return out
         return self._translate_with_bisect(texts, runtime=runtime, free_gpu=free_gpu, report=report)
 
     def _translate_with_bisect(self, texts: list[str], *, runtime=None, free_gpu=None, report=None) -> list[str]:
@@ -161,10 +190,14 @@ class Translation:
                     "Subtitle translation line-count mismatch (%s); bisecting %d lines into %d + %d",
                     exc, len(texts), mid, len(texts) - mid,
                 )
-                return (
-                    self._translate_with_bisect(texts[:mid], runtime=runtime, free_gpu=free_gpu, report=report)
-                    + self._translate_with_bisect(texts[mid:], runtime=runtime, free_gpu=free_gpu, report=report)
+                left, right = self._run_tasks(
+                    [
+                        lambda: self._translate_with_bisect(texts[:mid], runtime=runtime, free_gpu=free_gpu, report=report),
+                        lambda: self._translate_with_bisect(texts[mid:], runtime=runtime, free_gpu=free_gpu, report=report),
+                    ],
+                    max_workers=2,
                 )
+                return left + right
             raise H3Error(f"The subtitle translation could not be read: {exc}") from exc
 
     def _translate_llm_once(self, texts: list[str], *, runtime=None, free_gpu=None, report=None) -> list[str]:

@@ -7,6 +7,8 @@ audio, dubs, or video takes.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import json
@@ -21,7 +23,7 @@ from h3_app.burned_subtitles import word_pieces
 from h3_app.dubbing.tools_worker import normalized_text
 from h3_app.errors import H3Error
 from h3_app.llm import client as llm_client, gemini
-from h3_app.llm.config import PROVIDER_GEMINI, load_llm_settings
+from h3_app.llm.config import PROVIDER_BASALT, PROVIDER_GEMINI, load_llm_settings
 from h3_app.rich_subtitles import _slice_words_for_pages, split_text_balanced
 from h3_app.storyboard.subtitles import DEFAULT_TRANSLATION_MODEL, TRANSLATION_MODELS
 
@@ -234,6 +236,24 @@ def _call_llm_once(
     return arr, target_model
 
 
+def _is_cloud_llm(backend: str) -> bool:
+    if backend == "gemini":
+        return True
+    try:
+        return load_llm_settings().provider != PROVIDER_BASALT
+    except Exception:
+        return False
+
+
+def _run_cloud_tasks(tasks: Sequence[Callable[[], Any]], *, parallel: bool, max_workers: int = 3) -> list[Any]:
+    """Run callables concurrently with context propagation when `parallel` is True, else sequentially."""
+    if not parallel or len(tasks) <= 1:
+        return [fn() for fn in tasks]
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, fn) for fn in tasks]
+        return [fut.result() for fut in futures]
+
+
 def _call_llm_with_bisect(
     batch: list[dict[str, Any]],
     *,
@@ -246,8 +266,14 @@ def _call_llm_with_bisect(
         if len(batch) >= 2:
             mid = len(batch) // 2
             LOG.warning("Subtitle refiner mismatch (%s); bisecting %d lines into %d + %d", exc, len(batch), mid, len(batch) - mid)
-            left, model_l = _call_llm_with_bisect(batch[:mid], context_before=context_before, **kwargs)
-            right, model_r = _call_llm_with_bisect(batch[mid:], context_before=batch[:mid], **kwargs)
+            (left, model_l), (right, model_r) = _run_cloud_tasks(
+                (
+                    lambda: _call_llm_with_bisect(batch[:mid], context_before=context_before, **kwargs),
+                    lambda: _call_llm_with_bisect(batch[mid:], context_before=batch[:mid], **kwargs),
+                ),
+                parallel=_is_cloud_llm(str(kwargs.get("backend") or "llm")),
+                max_workers=2,
+            )
             return left + right, model_r or model_l
         raise H3Error(f"The subtitle refiner returned an invalid response: {exc}") from exc
 
@@ -438,13 +464,11 @@ def refine_subtitles(
     raw_outputs: list[Any] = []
     used_model = model
     total = len(items)
-    for offset in range(0, total, REFINE_BATCH):
+    offsets = list(range(0, total, REFINE_BATCH))
+
+    def _run_batch(offset: int) -> tuple[list[Any], str]:
         batch = items[offset : offset + REFINE_BATCH]
-        if total > REFINE_BATCH:
-            report(f"Refining subtitles {offset + 1}–{min(offset + len(batch), total)} of {total}…")
-        else:
-            report(f"Refining {total} subtitle line(s)…")
-        batch_out, used_model = _call_llm_with_bisect(
+        return _call_llm_with_bisect(
             batch,
             target=norm_target,
             preset=norm_preset,
@@ -458,6 +482,24 @@ def refine_subtitles(
             free_gpu=free_gpu,
             report=report,
         )
+
+    parallel = len(offsets) > 1 and _is_cloud_llm(backend)
+    if parallel:
+        report(f"Refining {total} subtitle lines in {len(offsets)} parallel batches…")
+    tasks = []
+    for offset in offsets:
+        def _task(off: int = offset) -> tuple[list[Any], str]:
+            if not parallel:
+                end_i = min(off + REFINE_BATCH, total)
+                report(
+                    f"Refining subtitles {off + 1}–{end_i} of {total}…"
+                    if total > REFINE_BATCH
+                    else f"Refining {total} subtitle line(s)…"
+                )
+            return _run_batch(off)
+        tasks.append(_task)
+
+    for batch_out, used_model in _run_cloud_tasks(tasks, parallel=parallel, max_workers=3):
         raw_outputs.extend(batch_out)
 
     refined: list[dict[str, Any]] = []

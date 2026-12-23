@@ -159,6 +159,18 @@ def install_avatar_routes(
                 })
         return found
 
+    def _voice_design_engines() -> tuple[list[dict[str, str]], bool]:
+        from h3_app.audio import voice_design as shared_vd
+
+        local_vd_ok = supports_local_gpu("voice_design")
+        modal_vd_ok = bool(shared_vd.modal_tts_url())
+        engines = [
+            *([] if not local_vd_ok else [{"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign (Local GPU)"}]),
+            *([] if not comfy_enabled() else [{"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"}]),
+            *([] if not modal_vd_ok else [{"id": shared_vd.ENGINE_MODAL, "label": "Modal VoiceDesign (Cloud)"}]),
+        ]
+        return engines, bool(local_vd_ok or modal_vd_ok)
+
     @app.get(f"{api}/avatars/voices", include_in_schema=False)
     @guarded
     def list_avatar_voices_route():
@@ -182,23 +194,15 @@ def install_avatar_routes(
             {k: v for k, v in pv.items() if k != "audio_path"}
             for pv in _soundstage_project_voices(rt)
         ]
-        local_vd_ok = supports_local_gpu("voice_design")
-        modal_vd_ok = bool(shared_vd.modal_tts_url())
-        can_gen = bool(local_vd_ok or modal_vd_ok)
-        engines = [
-            *([] if not local_vd_ok else [{"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign (Local GPU)"}]),
-            *([] if not comfy_enabled() else [{"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"}]),
-            *([] if not modal_vd_ok else [{"id": shared_vd.ENGINE_MODAL, "label": "Modal VoiceDesign (Cloud)"}]),
-        ]
+        engines, can_gen = _voice_design_engines()
         if not engines:
             engines = [{"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign"}]
-        default_engine = engines[0]["id"]
         return {
             "voices": voices,
             "project_voices": project_voices,
             "groups": voice_library.list_voice_groups(rt),
             "engines": engines,
-            "default_engine": default_engine,
+            "default_engine": engines[0]["id"],
             "can_generate": can_gen,
         }
 
@@ -276,9 +280,8 @@ def install_avatar_routes(
         from h3_app.audio import library as voice_library
         from h3_app.audio import voice_design as shared_vd
 
-        local_vd_ok = supports_local_gpu("voice_design")
-        modal_vd_ok = bool(shared_vd.modal_tts_url())
-        if not (local_vd_ok or modal_vd_ok):
+        engines, can_gen = _voice_design_engines()
+        if not can_gen:
             raise H3Error(f"Voice generation requires GPU or MODAL_TTS_URL. {CPU_ONLY_MESSAGE}")
         owner = owner_of(request)
         session = session_of(request)
@@ -294,16 +297,8 @@ def install_avatar_routes(
         description = str(body.get("description") or "").strip() or suggested_desc
         preview_text = str(body.get("preview_text") or "").strip() or suggested_preview
         requested_engine = str(body.get("engine") or "").strip()
-        if requested_engine == shared_vd.ENGINE_MODAL and modal_vd_ok:
-            engine = shared_vd.ENGINE_MODAL
-        elif requested_engine == shared_vd.ENGINE_BREEZE and comfy_enabled():
-            engine = shared_vd.ENGINE_BREEZE
-        elif requested_engine == shared_vd.ENGINE_QWEN and local_vd_ok:
-            engine = shared_vd.ENGINE_QWEN
-        elif local_vd_ok:
-            engine = shared_vd.ENGINE_QWEN
-        else:
-            engine = shared_vd.ENGINE_MODAL
+        allowed_ids = [e["id"] for e in engines]
+        engine = requested_engine if requested_engine in allowed_ids else allowed_ids[0]
         language = str(body.get("language") or "Auto").strip() or "Auto"
         save_name = str(body.get("save_name") or host.get("name") or host["id"]).strip()[:60]
         group = str(body.get("group") or "Virtual Hosts").strip()[:40] or "Virtual Hosts"

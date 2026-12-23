@@ -2388,6 +2388,21 @@ void main() {
     }
   }
 
+  function sampleTimedBuffer(buf, targetT) {
+    let lo = 0;
+    let hi = buf.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (buf[mid].t <= targetT) lo = mid;
+      else hi = mid - 1;
+    }
+    const f = buf[lo];
+    const fNext = lo + 1 < buf.length ? buf[lo + 1] : f;
+    const span = fNext.t - f.t;
+    const frac = span > 1e-4 ? clamp((targetT - f.t) / span, 0, 1) : 0;
+    return { lo, f, fNext, frac };
+  }
+
   // ---- Dual-Host Stage Controller (shared by Step 5 Mix & Live Studio) ----
   // Each canvas owns its selection, even when two canvases share a pending download.
   function createHostSelection(renderer, apiBase, small, update) {
@@ -2575,18 +2590,7 @@ void main() {
       } else {
         targetT = buf[buf.length - 1].t;
       }
-      // Binary search for closest sub-frame <= targetT
-      let lo = 0;
-      let hi = buf.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (buf[mid].t <= targetT) lo = mid;
-        else hi = mid - 1;
-      }
-      const f = buf[lo];
-      const fNext = lo + 1 < buf.length ? buf[lo + 1] : f;
-      const span = fNext.t - f.t;
-      const frac = span > 1e-4 ? clamp((targetT - f.t) / span, 0, 1) : 0;
+      const { lo, f, fNext, frac } = sampleTimedBuffer(buf, targetT);
       let textA = "", textB = "";
       for (let i = Math.max(0, lo - 6); i <= lo; i++) {
         textA += buf[i].ta;
@@ -2819,17 +2823,7 @@ void main() {
       const targetT = (Number.isFinite(clockSec) && clockSec > 0 && clockSec <= latestT + 0.35)
         ? clockSec
         : latestT;
-      let lo = 0;
-      let hi = buf.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (buf[mid].t <= targetT) lo = mid;
-        else hi = mid - 1;
-      }
-      const f = buf[lo];
-      const fNext = lo + 1 < buf.length ? buf[lo + 1] : f;
-      const span = fNext.t - f.t;
-      const frac = span > 1e-4 ? clamp((targetT - f.t) / span, 0, 1) : 0;
+      const { lo, f, fNext, frac } = sampleTimedBuffer(buf, targetT);
       let textDelta = "";
       for (let i = Math.max(0, lo - 6); i <= lo; i++) {
         if (buf[i].txt) {

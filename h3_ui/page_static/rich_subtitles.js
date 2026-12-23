@@ -353,6 +353,7 @@
 
   const CLOSING_PUNCT_TOKEN_RE = /^\s*([.,!?;:…，。！？；：、)\]»”’]+)$/;
   const SPACE_BEFORE_PUNCT_RE = /\s+([.,!?;:…，。！？；：、)\]»”’])/g;
+  const normalizedWordsCache = new WeakMap();
 
   /**
    * Normalize either `{ lead, items: [...] }` or a flat `[{ text, start, end }]` array
@@ -363,40 +364,46 @@
     if (Array.isArray(words.items)) return words;
     if (!Array.isArray(words) || !words.length) return null;
     const rawText = String(text || "");
-    const fold = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-    const timed = [];
-    for (const w of words) {
-      const unit = fold(w?.text);
-      const start = Number(w?.start);
-      const end = Number(w?.end);
-      if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
-      if (unit) timed.push({ unit, start, end });
-    }
-    if (!timed.length) return null;
-    const pieces = [];
-    let index = 0;
-    let cursor = 0;
-    for (const item of timed) {
-      let first = -1;
-      let matched = "";
-      while (index < rawText.length && matched.length < item.unit.length) {
-        const ch = rawText[index];
-        const f = fold(ch);
-        if (f && first < 0) first = index;
-        matched += f;
-        index++;
+    const cached = normalizedWordsCache.get(words);
+    if (cached && cached.rawText === rawText) return cached.result;
+    const result = (() => {
+      const fold = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+      const timed = [];
+      for (const w of words) {
+        const unit = fold(w?.text);
+        const start = Number(w?.start);
+        const end = Number(w?.end);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+        if (unit) timed.push({ unit, start, end });
       }
-      if (matched !== item.unit || first < 0) return null;
-      pieces.push({ first, start: item.start, end: item.end });
-      cursor = index;
-    }
-    if (fold(rawText.slice(cursor))) return null;
-    const items = pieces.map((p, idx) => ({
-      text: rawText.slice(p.first, idx + 1 < pieces.length ? pieces[idx + 1].first : rawText.length),
-      start: p.start,
-      end: p.end,
-    }));
-    return { lead: rawText.slice(0, pieces[0].first), items };
+      if (!timed.length) return null;
+      const pieces = [];
+      let index = 0;
+      let cursor = 0;
+      for (const item of timed) {
+        let first = -1;
+        let matched = "";
+        while (index < rawText.length && matched.length < item.unit.length) {
+          const ch = rawText[index];
+          const f = fold(ch);
+          if (f && first < 0) first = index;
+          matched += f;
+          index++;
+        }
+        if (matched !== item.unit || first < 0) return null;
+        pieces.push({ first, start: item.start, end: item.end });
+        cursor = index;
+      }
+      if (fold(rawText.slice(cursor))) return null;
+      const items = pieces.map((p, idx) => ({
+        text: rawText.slice(p.first, idx + 1 < pieces.length ? pieces[idx + 1].first : rawText.length),
+        start: p.start,
+        end: p.end,
+      }));
+      return { lead: rawText.slice(0, pieces[0].first), items };
+    })();
+    normalizedWordsCache.set(words, { rawText, result });
+    return result;
   }
 
   function lineWordTokens(line) {
@@ -461,35 +468,37 @@
     return match ? match[1].toUpperCase() : "";
   }
 
-  function nextSubtitleWordChange(lines, time, { style = "", sounds = null } = {}) {
+  function nextSubtitleWordChange(lines, time, { style = "", sounds = null, karaoke = true, secondaryKaraoke = true } = {}) {
     let next = Infinity;
-    const scanLine = (wl) => {
+    const scanLine = (wl, allowWords) => {
       if (!wl) return;
-      const wordsObj = normalizeWordsObject(wl.text, wl.words);
-      const items = wordsObj?.items;
-      if (Array.isArray(items) && items.length) {
-        for (const word of items) {
-          if (word.start > time) next = Math.min(next, word.start);
-          if (word.end + 0.08 > time) next = Math.min(next, word.end + 0.08);
-        }
-      } else if (style === "kinetic" && Number.isFinite(wl?.start) && Number.isFinite(wl?.end) && wl.end > wl.start) {
-        if (wl.start > time) {
-          next = Math.min(next, wl.start);
-        } else if (time < wl.end) {
-          const tokens = lineWordTokens(wl).flatMap(splitWrappablePieces).filter((p) => !p.isSpace);
-          if (tokens.length > 1) {
-            const dur = wl.end - wl.start;
-            const prog = Math.max(0, (time - wl.start) / dur);
-            const nextIdx = Math.floor(prog * tokens.length) + 1;
-            if (nextIdx < tokens.length) {
-              next = Math.min(next, wl.start + (nextIdx / tokens.length) * dur);
+      if (allowWords || style === "kinetic") {
+        const wordsObj = normalizeWordsObject(wl.text, wl.words);
+        const items = wordsObj?.items;
+        if (Array.isArray(items) && items.length) {
+          for (const word of items) {
+            if (word.start > time) next = Math.min(next, word.start);
+            if (word.end + 0.08 > time) next = Math.min(next, word.end + 0.08);
+          }
+        } else if (style === "kinetic" && Number.isFinite(wl?.start) && Number.isFinite(wl?.end) && wl.end > wl.start) {
+          if (wl.start > time) {
+            next = Math.min(next, wl.start);
+          } else if (time < wl.end) {
+            const tokens = lineWordTokens(wl).flatMap(splitWrappablePieces).filter((p) => !p.isSpace);
+            if (tokens.length > 1) {
+              const dur = wl.end - wl.start;
+              const prog = Math.max(0, (time - wl.start) / dur);
+              const nextIdx = Math.floor(prog * tokens.length) + 1;
+              if (nextIdx < tokens.length) {
+                next = Math.min(next, wl.start + (nextIdx / tokens.length) * dur);
+              }
             }
           }
         }
       }
-      if (wl.secondary) scanLine(wl.secondary);
+      if (wl.secondary) scanLine(wl.secondary, allowWords && secondaryKaraoke);
     };
-    for (const wl of lines || []) scanLine(wl);
+    for (const wl of lines || []) scanLine(wl, karaoke !== false);
     if (style === "caption" && Array.isArray(sounds)) {
       for (const s of sounds) {
         const start = Number(s?.start);
@@ -1174,25 +1183,40 @@
           ? startX + Math.max(0, boxWidth - rowW)
           : startX;
       const useKaraoke = karaoke && allowKaraoke;
+      const canOutline = outlineText && typeof ctx.strokeText === "function";
+      let shadowActive = false;
+      let activeFont = null;
+      if (canOutline) {
+        ctx.lineWidth = Math.max(1.8, fontPx * 0.1);
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.86)";
+        ctx.lineJoin = "round";
+      }
       for (const piece of row) {
         const pw = piece.width ?? ctx.measureText(piece.text).width;
         const isSpk = Boolean(piece.isSpeaker);
         const spoken = useKaraoke && !isSpk && Number.isFinite(piece.start) && piece.start <= time;
         const current = spoken && Number.isFinite(piece.end) && time < piece.end + 0.08;
         if (current && !piece.isSpace) {
-          clearTextShadow(ctx);
+          if (shadowActive) {
+            clearTextShadow(ctx);
+            shadowActive = false;
+          }
           ctx.fillStyle = palette.activeBg;
           drawRoundedRect(ctx, x - 2, y - fontPx * 0.06, pw + 4, fontPx * 1.18, 4);
           ctx.fill();
         }
         if (speakerFont && bodyFont) {
-          ctx.font = isSpk ? speakerFont : bodyFont;
+          const wantFont = isSpk ? speakerFont : bodyFont;
+          if (activeFont !== wantFont) {
+            ctx.font = wantFont;
+            activeFont = wantFont;
+          }
         }
-        applyTextShadow(ctx, fontPx, outlineText);
-        if (outlineText && typeof ctx.strokeText === "function") {
-          ctx.lineWidth = Math.max(1.8, fontPx * 0.1);
-          ctx.strokeStyle = "rgba(0, 0, 0, 0.86)";
-          ctx.lineJoin = "round";
+        if (!shadowActive) {
+          applyTextShadow(ctx, fontPx, outlineText);
+          shadowActive = true;
+        }
+        if (canOutline) {
           ctx.strokeText(piece.text, x, y);
         }
         ctx.fillStyle = isSpk
@@ -3281,7 +3305,7 @@
     function idleLoop(now) {
       rafId = 0;
       if (!canvas?.isConnected || canvas.hidden || currentState?.playing) return;
-      if (now - lastPerf >= 66) {
+      if (!(typeof document !== "undefined" && document.hidden) && now - lastPerf >= 66) {
         const dt = Math.min(0.1, (now - lastPerf) / 1000);
         lastPerf = now;
         idleClock += dt;
@@ -3374,13 +3398,18 @@
       const wordDirty = time >= nextWordChange || time < lastDrawTime;
       const now = performance.now();
       const elapsedMs = lastPerf ? (now - lastPerf) : 33;
-      const animTick = (hasAnimatedCast || hasAnimatedArrow) && (!playing || elapsedMs >= 32);
+      const animTick = (hasAnimatedCast || hasAnimatedArrow) && (!playing || elapsedMs >= 15);
 
       currentState = { time, playing, scene };
       if (configChanged || sceneSig !== lastDrawSig || wordDirty || animTick) {
         lastDrawSig = sceneSig;
         lastDrawTime = time;
-        nextWordChange = nextSubtitleWordChange(linesToShow.map((x) => x.line), time, { style, sounds });
+        nextWordChange = nextSubtitleWordChange(linesToShow.map((x) => x.line), time, {
+          style,
+          sounds,
+          karaoke: options.karaoke !== false,
+          secondaryKaraoke: options.secondary_karaoke !== false && options.secondaryKaraoke !== false,
+        });
         renderNow(currentState);
       }
 

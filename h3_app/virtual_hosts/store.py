@@ -836,6 +836,35 @@ class PodcastAvatarStore:
             stats[status] += 1
         return data
 
+    def _warm_small_textures_from_zip(
+        self,
+        aid: str,
+        zf: zipfile.ZipFile,
+        names: Sequence[str],
+        canvas: list[int],
+        *,
+        max_workers: int = 8,
+    ) -> list[tuple[str, bytes | None, str]]:
+        """Read texture entries from `zf` on the caller thread, then resize/cache them in parallel."""
+        model_crc = zf.getinfo("model.json").CRC
+        jobs = []
+        for name in names:
+            info = zf.getinfo(name)
+            jobs.append((name, zf.read(info), info.CRC, info.file_size))
+        if not jobs:
+            return []
+        workers = min(len(jobs), min(max_workers, max(2, os.cpu_count() or 4)))
+
+        def _work(item: tuple[str, bytes, int, int]) -> tuple[str, bytes | None, str]:
+            name, raw, crc, size = item
+            data, status = self._write_small_texture_from_bytes(
+                aid, name, raw, info_crc=crc, info_size=size, model_crc=model_crc, canvas=canvas,
+            )
+            return name, data, status
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_work, jobs))
+
     def prepare_compact_library(
         self, *, download: bool = False, report: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
@@ -843,7 +872,6 @@ class PodcastAvatarStore:
         hosts = [host for host in self.list_presets() if download or host["cached"]]
         stats = {"generated": 0, "reused": 0}
         failures = []
-        max_workers = min(8, max(2, os.cpu_count() or 4))
         for index, host in enumerate(hosts, 1):
             aid = host["id"]
             if report:
@@ -859,27 +887,8 @@ class PodcastAvatarStore:
                     if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
                         continue
                     with zipfile.ZipFile(pkg) as zf:
-                        model_crc = zf.getinfo("model.json").CRC
-                        jobs = []
-                        for name in sorted(textures):
-                            info = zf.getinfo(name)
-                            jobs.append((name, zf.read(info), info.CRC, info.file_size))
-                    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(jobs)))) as pool:
-                        results = list(
-                            pool.map(
-                                lambda item: self._write_small_texture_from_bytes(
-                                    pkg.stem,
-                                    item[0],
-                                    item[1],
-                                    info_crc=item[2],
-                                    info_size=item[3],
-                                    model_crc=model_crc,
-                                    canvas=canvas,
-                                ),
-                                jobs,
-                            )
-                        )
-                    for (name, _, _, _), (data, status) in zip(jobs, results):
+                        results = self._warm_small_textures_from_zip(pkg.stem, zf, sorted(textures), canvas, max_workers=8)
+                    for name, data, status in results:
                         if data is None:
                             raise H3Error(f"Cannot resize {name}.")
                         if status in ("reused", "generated"):
@@ -900,30 +909,11 @@ class PodcastAvatarStore:
                     return
                 if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
                     return
-                model_crc = zf.getinfo("model.json").CRC
-                jobs = []
-                for name in zf.namelist():
-                    if name.startswith("textures/") and name.lower().endswith((".png", ".webp")):
-                        info = zf.getinfo(name)
-                        jobs.append((name, zf.read(info), info.CRC, info.file_size))
-            if not jobs:
-                return
-            workers = min(len(jobs), min(12, max(2, os.cpu_count() or 4)))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(
-                    pool.map(
-                        lambda item: self._write_small_texture_from_bytes(
-                            aid,
-                            item[0],
-                            item[1],
-                            info_crc=item[2],
-                            info_size=item[3],
-                            model_crc=model_crc,
-                            canvas=canvas,
-                        ),
-                        jobs,
-                    )
-                )
+                names = [
+                    name for name in zf.namelist()
+                    if name.startswith("textures/") and name.lower().endswith((".png", ".webp"))
+                ]
+                self._warm_small_textures_from_zip(aid, zf, names, canvas, max_workers=12)
         except (OSError, ValueError, KeyError, ImportError, zipfile.BadZipFile):
             return  # A cache failure must not fail an already completed build.
 

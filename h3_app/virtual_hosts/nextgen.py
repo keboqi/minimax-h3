@@ -1093,36 +1093,28 @@ def run_nextgen_split(
             head_in, head_box = _crop_square(src, ax + asd * 0.5, ay + asd * 0.5, asd, 1536, fill)
             auto_fixes.append("Adjusted Next-Gen head crop box to prevent feature clipping")
 
-    def _run_nb3_pair(first: tuple[Image.Image, str], second: tuple[Image.Image, str]) -> tuple[list[Image.Image], list[Image.Image]]:
-        (img_a, tag_a), (img_b, tag_b) = first, second
-        na, prompt_a = NEXTGEN_PASS_PROMPTS[tag_a]
-        nb, prompt_b = NEXTGEN_PASS_PROMPTS[tag_b]
+    def _run_pair(fn_a: Callable[[], Any], fn_b: Callable[[], Any]) -> tuple[Any, Any]:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fa = pool.submit(
-                contextvars.copy_context().run,
-                call_nb3_interactions_layers,
-                img_a,
-                pass_tag=tag_a,
-                prompt=prompt_a,
-                n_layers=na,
-                aspect_ratio="1:1",
-                cache_dir=cache_dir,
-                image_size=NEXTGEN_PASS_IMAGE_SIZES.get(tag_a, "2K"),
-                report=report,
-            )
-            fb = pool.submit(
-                contextvars.copy_context().run,
-                call_nb3_interactions_layers,
-                img_b,
-                pass_tag=tag_b,
-                prompt=prompt_b,
-                n_layers=nb,
-                aspect_ratio="1:1",
-                cache_dir=cache_dir,
-                image_size=NEXTGEN_PASS_IMAGE_SIZES.get(tag_b, "2K"),
-                report=report,
-            )
+            fa = pool.submit(contextvars.copy_context().run, fn_a)
+            fb = pool.submit(contextvars.copy_context().run, fn_b)
             return fa.result(), fb.result()
+
+    def _run_nb3_pair(first: tuple[Image.Image, str], second: tuple[Image.Image, str]) -> tuple[list[Image.Image], list[Image.Image]]:
+        def _call(item: tuple[Image.Image, str]) -> list[Image.Image]:
+            img, tag = item
+            n_lay, prompt_txt = NEXTGEN_PASS_PROMPTS[tag]
+            return call_nb3_interactions_layers(
+                img,
+                pass_tag=tag,
+                prompt=prompt_txt,
+                n_layers=n_lay,
+                aspect_ratio="1:1",
+                cache_dir=cache_dir,
+                image_size=NEXTGEN_PASS_IMAGE_SIZES.get(tag, "2K"),
+                report=report,
+            )
+
+        return _run_pair(lambda: _call(first), lambda: _call(second))
 
     def _audit_and_register_pair(
         first: tuple[Image.Image, str, list[Image.Image]],
@@ -1133,10 +1125,7 @@ def run_nextgen_split(
             fixed = _audit_and_maybe_fix_pass(img, tag, raw, aspect_ratio="1:1")
             return register_pass_layers(fixed, img, use_layer0=True)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fa = pool.submit(contextvars.copy_context().run, _finish_one, first)
-            fb = pool.submit(contextvars.copy_context().run, _finish_one, second)
-            return fa.result(), fb.result()
+        return _run_pair(lambda: _finish_one(first), lambda: _finish_one(second))
 
     # Passes 2 & 3 in parallel on the head crop (+ parallel audit & SIFT registration)
     report("[2/5] Nano Banana 3: Splitting face & front/side hair in parallel…")
@@ -1182,17 +1171,10 @@ def run_nextgen_split(
     tail_mode = "both"
     if use_decision:
         if has_tail:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                f_tail = pool.submit(
-                    contextvars.copy_context().run,
-                    vh_decision.classify_nextgen_side_hair_tail, src, tail, api_key=api_key,
-                )
-                f_eye = pool.submit(
-                    contextvars.copy_context().run,
-                    vh_decision.verify_nextgen_crop_box, src, eye_box, target_label="pair of eyes", api_key=api_key,
-                )
-                picked_tail = f_tail.result()
-                adj_eye = f_eye.result()
+            picked_tail, adj_eye = _run_pair(
+                lambda: vh_decision.classify_nextgen_side_hair_tail(src, tail, api_key=api_key),
+                lambda: vh_decision.verify_nextgen_crop_box(src, eye_box, target_label="pair of eyes", api_key=api_key),
+            )
         else:
             picked_tail = None
             adj_eye = vh_decision.verify_nextgen_crop_box(src, eye_box, target_label="pair of eyes", api_key=api_key)
@@ -1248,17 +1230,10 @@ def run_nextgen_split(
     if use_decision:
         nm_candidates = {m: split_nose_and_mouth(p2_full[4], mode=m) for m in ("auto", "gap", "all_mouth")}
         mk_candidates = {p: split_open_mouth_kit(p5_full[2], preset=p) for p in ("standard", "warm_shaded", "high_contrast")}
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_nm = pool.submit(
-                contextvars.copy_context().run,
-                vh_decision.pick_nextgen_nose_mouth_split, p2_full[1], nm_candidates, api_key=api_key,
-            )
-            f_mk = pool.submit(
-                contextvars.copy_context().run,
-                vh_decision.pick_nextgen_mouth_kit_preset, p5_full[2], mk_candidates, api_key=api_key,
-            )
-            picked_nm = f_nm.result()
-            picked_mk = f_mk.result()
+        picked_nm, picked_mk = _run_pair(
+            lambda: vh_decision.pick_nextgen_nose_mouth_split(p2_full[1], nm_candidates, api_key=api_key),
+            lambda: vh_decision.pick_nextgen_mouth_kit_preset(p5_full[2], mk_candidates, api_key=api_key),
+        )
         nm_mode = picked_nm or "auto"
         nose_im, mouth_closed_im = nm_candidates[nm_mode]
         if nm_mode != "auto":
