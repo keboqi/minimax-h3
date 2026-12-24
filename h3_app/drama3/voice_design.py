@@ -127,7 +127,7 @@ def generate_zonos3_references(
     """
     from pathlib import Path
     from h3_app.audio import pcm as audio_pcm
-    from h3_app.audio.serving import zonos3_sampling_params
+    from h3_app.audio.serving import ensure_zonos3_studio_instruction, zonos3_sampling_params
     from h3_app.audio.tts import Zonos3LineSpeaker
     from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3, strip_speech_tags
 
@@ -139,7 +139,7 @@ def generate_zonos3_references(
             clean_preview = strip_speech_tags(adapted_preview) or adapted_preview
             if not clean_preview:
                 raise H3Error("Add preview speech text for ZONOS3-Small voice design.")
-            validated[key] = (" ".join(desc.split()), adapted_preview, clean_preview)
+            validated[key] = (ensure_zonos3_studio_instruction(desc), adapted_preview, clean_preview)
         except H3Error as exc:
             yield DesignResult(key, None, "", str(exc))
     if not validated:

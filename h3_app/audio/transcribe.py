@@ -329,8 +329,9 @@ def transcribe_audio(
 
     with tempfile.TemporaryDirectory(prefix="unified-asr-") as tmp:
         tmp_dir = Path(tmp)
-        mono_16k = pcm.extract_mono_wav(src, tmp_dir / "source_16k.wav", sample_rate=16000)
-        asr_input = mono_16k
+        target_sr, sr_tag = (44100, "44k") if engine == ASR_ZONOS3 else (16000, "16k")
+        mono_wav = pcm.extract_mono_wav(src, tmp_dir / f"source_{sr_tag}.wav", sample_rate=target_sr)
+        asr_input = mono_wav
 
         if stem_separation and stem_separation.lower() != "off":
             if stem_separation == VOICE_ISOLATOR_STEM:
@@ -353,7 +354,7 @@ def transcribe_audio(
             )
             if sep_reply.get("vocals") and Path(sep_reply["vocals"]).is_file():
                 vocals_out = Path(sep_reply["vocals"])
-                asr_input = pcm.extract_mono_wav(vocals_out, tmp_dir / "vocals_16k.wav", sample_rate=16000)
+                asr_input = pcm.extract_mono_wav(vocals_out, tmp_dir / f"vocals_{sr_tag}.wav", sample_rate=target_sr)
             if sep_reply.get("backing") and Path(sep_reply["backing"]).is_file():
                 bg_out = Path(sep_reply["backing"])
 
@@ -474,7 +475,10 @@ def transcribe_audio(
                     translated_text=translated,
                 )
 
-            instructions = custom_inst or (DESCRIPTIVE_ASR_PROMPT if use_tags else "")
+            if use_tags and custom_inst:
+                instructions = f"{DESCRIPTIVE_ASR_PROMPT} {custom_inst}"
+            else:
+                instructions = custom_inst or (DESCRIPTIVE_ASR_PROMPT if use_tags else "")
             report(
                 f"Transcribing with ZONOS3-Small ({server.label}"
                 f"{' · speaker separation' if use_speakers else ''}"
@@ -717,7 +721,7 @@ def analyze_audio_zonos3(
     *,
     system: str = "",
     max_tokens: int = 4096,
-    temperature: float = 0.2,
+    temperature: float = 0.0,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,

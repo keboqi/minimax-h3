@@ -434,13 +434,14 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     assert payload["max_new_tokens"] == budget
     assert payload["seed"] == 1234
     assert payload["instructions"] == "沉稳老练的探险队长男声"
-    assert payload["extra_params"]["temperature"] == 1.0
-    assert payload["extra_params"]["top_p"] == 1.0
-    assert payload["extra_params"]["top_k"] == -1
+    # Official Zyphra ZONOS3-Small AUDIO_DEFAULT (temperature=0.75, top_p=0.69, top_k=80)
+    assert payload["extra_params"]["temperature"] == 0.75
+    assert payload["extra_params"]["top_p"] == 0.69
+    assert payload["extra_params"]["top_k"] == 80
     assert "max_new_tokens" not in payload["extra_params"]
     assert "seed" not in payload["extra_params"]
 
-    # Short voice clone must bind explicitly to [speaker:1] and use 0.85 temperature
+    # Short voice clone binds explicitly to [speaker:1] with official AUDIO_DEFAULT sampling
     ref_wav = _write_test_wav(tmp_path / "short_ref.wav")
     clone_payload = srv.payload(
         text="好，出发。",
@@ -450,7 +451,9 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
         sampling={},
     )
     assert clone_payload["input"] == "[speaker:1] 好，出发。"
-    assert clone_payload["extra_params"]["temperature"] == 0.85
+    assert clone_payload["extra_params"]["temperature"] == 0.75
+    assert clone_payload["extra_params"]["top_p"] == 0.69
+    assert clone_payload["extra_params"]["top_k"] == 80
     assert clone_payload["ref_text"] == "参考声音。"
 
     # Existing [speaker:k] tag is not duplicated
@@ -462,6 +465,91 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
         sampling={},
     )
     assert tagged_payload["input"] == "[speaker:1] 收到。"
+
+
+def test_zonos3_official_sampling_presets_and_studio_instruction():
+    from h3_app.audio.serving import (
+        ZONOS3_STUDIO_INSTRUCTION,
+        ensure_zonos3_studio_instruction,
+        zonos3_sampling_params,
+    )
+
+    # Soundstage presets map onto official Zyphra Studio presets on BOTH vLLM-Omni and zonos3-serve
+    for vllm in (True, False):
+        calm = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=0.7, top_p=1.0, top_k=30, cloned=True, map_preset=True)
+        assert (calm["temperature"], calm["top_p"], calm["top_k"]) == (0.60, 0.60, 80)
+
+        natural = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=1.0, top_p=1.0, top_k=30, cloned=True, map_preset=True)
+        assert (natural["temperature"], natural["top_p"], natural["top_k"]) == (0.75, 0.69, 80)
+
+        expressive_clone = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=2.0, top_p=1.0, top_k=30, cloned=True, map_preset=True)
+        assert (expressive_clone["temperature"], expressive_clone["top_p"], expressive_clone["top_k"]) == (0.95, 0.85, 80)
+
+        expressive_vd = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=2.0, top_p=1.0, top_k=30, cloned=False, map_preset=True)
+        assert (expressive_vd["temperature"], expressive_vd["top_p"], expressive_vd["top_k"]) == (0.85, 0.75, 80)
+
+        # Direct /audio/#tts defaults are honored without silent override to unfiltered 1.0/-1
+        direct = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=False)
+        assert (direct["temperature"], direct["top_p"], direct["top_k"]) == (0.75, 0.69, 80)
+
+    # Voice design appends Zyphra's clean studio acoustic cue when none is specified
+    bare = ensure_zonos3_studio_instruction("Warm middle-aged male narrator, calm cadence")
+    assert ZONOS3_STUDIO_INSTRUCTION in bare
+    # Preserves briefs that already describe studio or intentional acoustic environments
+    already_clean = "Young female voice. Clean dry studio speech, no music or noise."
+    assert ensure_zonos3_studio_instruction(already_clean) == already_clean
+    intentional_env = "Gravelly male detective speaking over a crackly walkie-talkie radio"
+    assert ensure_zonos3_studio_instruction(intentional_env) == intentional_env
+
+
+def test_zonos3_vllm_omni_transcribe_translate_and_caption_match_official_prompts(tmp_path: Path):
+    rt = _fake_runtime(tmp_path)
+    wav = _write_test_wav(tmp_path / "sample.wav", rate=44100)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+
+    sent_bodies: list[dict] = []
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    def fake_post(_url, *, json=None, **_kwargs):
+        sent_bodies.append(json)
+        return _Resp()
+
+    srv._session.post = fake_post  # type: ignore[method-assign]
+
+    # 1. Transcribe with speaker_labels + earlier prompt -> exact trained system instructions, audio-only user turn
+    srv.transcribe(wav, speaker_labels=True, prompt="Previous sentence.")
+    body = sent_bodies[-1]
+    assert body["chat_template_kwargs"] == {"task": "asr"}
+    assert body["messages"][0]["role"] == "system"
+    assert "Label each speaker turn as [speaker:k]." in body["messages"][0]["content"]
+    assert "Earlier in this recording: “Previous sentence.”" in body["messages"][0]["content"]
+    assert len(body["messages"][1]["content"]) == 1  # audio_url only, no trailing user text
+
+    # 2. Transcribe with pauses=True -> forwards pauses in chat_template_kwargs
+    srv.transcribe(wav, pauses=True)
+    body_p = sent_bodies[-1]
+    assert body_p["chat_template_kwargs"] == {"task": "asr", "pauses": True}
+
+    # 3. Translate -> official task="asr" with TRANSLATE_INSTRUCTION in system, audio-only user turn
+    srv.translate(wav, language="Japanese")
+    body_tr = sent_bodies[-1]
+    assert body_tr["chat_template_kwargs"] == {"task": "asr"}
+    assert body_tr["messages"][0] == {"role": "system", "content": "Translate the speech into Japanese."}
+    assert len(body_tr["messages"][1]["content"]) == 1
+
+    # 4. Caption on zonos3-serve omits system message (server rejects system for task != "chat")
+    srv_native = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_REMOTE, url="http://localhost:8098"))
+    srv_native._session.post = fake_post  # type: ignore[method-assign]
+    srv_native.chat_audio(wav, "Describe this clip.", system="ignored for caption", task="caption")
+    body_cap = sent_bodies[-1]
+    assert body_cap["task"] == "caption"
+    assert all(m["role"] != "system" for m in body_cap["messages"])
 
 
 def test_zonos3_resolved_vllm_model_id_defaults_to_nvfp4_repo():

@@ -70,6 +70,24 @@ COEXISTING_FAMILIES = frozenset({
 
 ZONOS3_AUDIO_RATE = 44100
 ZONOS3_FRAME_RATE = 15.0
+# Official Zyphra ZONOS3-Small audio defaults (`zonos3/sampling.py` AUDIO_DEFAULT & Studio `variation.ts`):
+# Steady=(0.60, 0.60, 80), Balanced/Default=(0.75, 0.69, 80), Adventurous=(0.95, 0.85, 80), rep_pen=2.4.
+ZONOS3_DEFAULT_TEMPERATURE = 0.75
+ZONOS3_DEFAULT_TOP_P = 0.69
+ZONOS3_DEFAULT_TOP_K = 80
+ZONOS3_DEFAULT_REPETITION_PENALTY = 2.4
+ZONOS3_STUDIO_INSTRUCTION = "Close-miked delivery at full bandwidth in a professional recording studio."
+# Official Zyphra ZONOS3-Small ASR / translation system instructions (`zonos3/prompt.py`)
+ZONOS3_SPEAKER_LABEL_INSTRUCTION = "Label each speaker turn as [speaker:k]."
+ZONOS3_TRANSLATE_INSTRUCTION = "Translate the speech into {language}."
+ZONOS3_EARLIER_INSTRUCTION = "Earlier in this recording: \u201c{context}\u201d"
+_ENV_ACOUSTIC_RE = re.compile(
+    r"\b(studio|close[- ]?mik\w*|clean|dry|noise|noisy|silent|quiet|room|reverb|echo|hall|"
+    r"phone|telephone|radio|walkie|intercom|megaphon\w*|lo[- ]?fi|vintage|static|hiss|"
+    r"outdoor|street|crowd|cafe|rain|wind|background|ambien\w*|asmr|podcast|broadcast)\b|"
+    r"(录音棚|无噪音|干净|贴麦|近麦|室内|混响|电话|对讲机|背景音|环境音|街头|户外)",
+    re.IGNORECASE,
+)
 ZONOS3_CODEC_HF_REPO = "Zyphra/ZAC-1-hf"
 ZONOS3_COMPLETE_MARKER = ".h3-complete"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -78,14 +96,38 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 ZONOS3_VLLM_IGNORE_PATTERNS = ("gguf/*", "lm/*", "autoencoder/*", "zonos3/*", "assets/*")
 
 
-def zonos3_preset_temperature(raw_temp: float, *, cloned: bool = True) -> float:
-    """Map Calm (<=0.75) / Natural (<=1.15) / Expressive (>1.15) presets onto ZONOS3-Small's sweet spot."""
+def ensure_zonos3_studio_instruction(description: str) -> str:
+    """Append Zyphra's official clean-studio recording instruction when a voice design brief omits acoustics."""
+    cleaned = " ".join(str(description or "").split()).strip()
+    if not cleaned:
+        return ZONOS3_STUDIO_INSTRUCTION
+    if _ENV_ACOUSTIC_RE.search(cleaned):
+        return cleaned
+    sep = " " if cleaned[-1] in ".!?。！？" else ". "
+    return f"{cleaned}{sep}{ZONOS3_STUDIO_INSTRUCTION}"
+
+
+def zonos3_preset_sampling(raw_temp: float, *, cloned: bool = True) -> tuple[float, float, int]:
+    """Map Calm (<=0.75) / Natural (<=1.15) / Expressive (>1.15) onto Zyphra's official Studio presets.
+
+    Matches `Zyphra/ZONOS3-Small` (`zonos3/sampling.py` `AUDIO_DEFAULT` and `studio/src/lib/variation.ts`):
+    - Calm / Steady:       T=0.60, top_p=0.60, top_k=80
+    - Natural / Balanced:  T=0.75, top_p=0.69, top_k=80
+    - Expressive:          T=0.95, top_p=0.85, top_k=80 (cloned) / T=0.85, top_p=0.75, top_k=80 (voice design)
+    """
     val = float(raw_temp)
     if val <= 0.75:
-        return 0.75 if cloned else 0.85
+        return (0.60, 0.60, ZONOS3_DEFAULT_TOP_K)
     if val <= 1.15:
-        return 0.90 if cloned else 1.0
-    return 1.15 if cloned else 1.2
+        return (ZONOS3_DEFAULT_TEMPERATURE, ZONOS3_DEFAULT_TOP_P, ZONOS3_DEFAULT_TOP_K)
+    if cloned:
+        return (0.95, 0.85, ZONOS3_DEFAULT_TOP_K)
+    return (0.85, 0.75, ZONOS3_DEFAULT_TOP_K)
+
+
+def zonos3_preset_temperature(raw_temp: float, *, cloned: bool = True) -> float:
+    """Map Calm (<=0.75) / Natural (<=1.15) / Expressive (>1.15) presets onto Zyphra's official temperatures."""
+    return zonos3_preset_sampling(raw_temp, cloned=cloned)[0]
 
 
 def zonos3_frame_budget(text: str, expected_seconds_fn: Callable[[str], float]) -> int:
@@ -97,7 +139,7 @@ def zonos3_frame_budget(text: str, expected_seconds_fn: Callable[[str], float]) 
 def zonos3_sampling_params(
     *,
     uses_vllm_omni: bool,
-    temperature: float = 1.0,
+    temperature: float = ZONOS3_DEFAULT_TEMPERATURE,
     top_p: float | None = None,
     top_k: int | None = None,
     cloned: bool = True,
@@ -112,34 +154,38 @@ def zonos3_sampling_params(
 ) -> dict[str, Any]:
     """Build normalized ZONOS3-Small sampling parameters for vLLM-Omni or native zonos3-serve.
 
-    On `vLLM-Omni`, keeps unfiltered Gumbel-max (`top_p=1.0, top_k=-1`) by default so the
-    CUDA-graphed fused sampling kernel stays active and multi-sentence speech is never truncated.
+    Uses Zyphra's official `AUDIO_DEFAULT` (`temperature=0.75, top_p=0.69, top_k=80`, plus
+    `repetition_penalty=2.4` on `zonos3-serve`) on both backends so all 10 ZAC-1 codebooks
+    stay filtered and free of noisy tail-token artifacts.
     """
     raw_t = float(temperature)
     if map_preset:
-        resolved_t = zonos3_preset_temperature(raw_t, cloned=cloned)
-    elif uses_vllm_omni and abs(raw_t - 0.75) < 1e-6:
-        resolved_t = 0.85 if cloned else 1.0
+        resolved_t, resolved_p, resolved_k = zonos3_preset_sampling(raw_t, cloned=cloned)
     else:
         resolved_t = max(0.0, min(1.4, raw_t))
+        resolved_p = (
+            max(0.05, min(1.0, float(top_p)))
+            if top_p is not None
+            else ZONOS3_DEFAULT_TOP_P
+        )
+        if top_k is None:
+            resolved_k = ZONOS3_DEFAULT_TOP_K
+        else:
+            k_int = int(top_k)
+            if k_int > 0:
+                resolved_k = k_int
+            elif uses_vllm_omni and k_int == -1:
+                resolved_k = -1
+            else:
+                resolved_k = ZONOS3_DEFAULT_TOP_K
 
-    if uses_vllm_omni:
-        resolved_p = 1.0 if (top_p is None or map_preset or abs(float(top_p) - 0.69) < 1e-6) else float(top_p)
-        resolved_k = -1 if (top_k is None or map_preset or int(top_k) in (0, 80)) else int(top_k)
-        params: dict[str, Any] = {
-            "temperature": resolved_t,
-            "top_p": resolved_p,
-            "top_k": resolved_k,
-        }
-    else:
-        resolved_p = max(0.8, min(1.0, float(top_p))) if top_p is not None else 0.8
-        resolved_k = int(top_k) if (top_k is not None and int(top_k) > 0) else 240
-        params = {
-            "temperature": resolved_t,
-            "top_p": resolved_p,
-            "top_k": resolved_k,
-            "repetition_penalty": 2.4,
-        }
+    params: dict[str, Any] = {
+        "temperature": resolved_t,
+        "top_p": resolved_p,
+        "top_k": resolved_k,
+    }
+    if not uses_vllm_omni:
+        params["repetition_penalty"] = ZONOS3_DEFAULT_REPETITION_PENALTY
         if float(reference_cfg) > 1.0:
             params["reference_cfg"] = float(reference_cfg)
         if float(instruction_cfg) > 1.0:
@@ -1250,15 +1296,14 @@ if marker not in txt:
             instructions = str(sampling.get("instructions") or "").strip()
             if instructions:
                 body["instructions"] = instructions
-            # vLLM-Omni's ZONOS3-Small defaults to unfiltered Gumbel-max sampling
-            # (top_p=1.0, top_k=-1). Slightly lower temperature (0.85) on voice clones
-            # keeps short utterances locked to the reference timbre while keeping
-            # the CUDA-graphed fused Gumbel-max kernel enabled.
-            default_temp = 0.85 if reference is not None else 1.0
+            # Official Zyphra ZONOS3-Small audio defaults (`AUDIO_DEFAULT`):
+            # temperature=0.75, top_p=0.69, top_k=80. vLLM-Omni's Zonos3SmallTTSAdapter
+            # passes these through `extra_params` to `_sample_from_logits` so all 10 ZAC-1
+            # codebooks stay nucleus/top-k filtered instead of sampling noisy tail tokens.
             extra: dict[str, Any] = {
-                "temperature": float(sampling.get("temperature", default_temp)),
-                "top_p": float(sampling.get("top_p", 1.0)),
-                "top_k": int(sampling.get("top_k", -1)),
+                "temperature": float(sampling.get("temperature", ZONOS3_DEFAULT_TEMPERATURE)),
+                "top_p": float(sampling.get("top_p", ZONOS3_DEFAULT_TOP_P)),
+                "top_k": int(sampling.get("top_k", ZONOS3_DEFAULT_TOP_K)),
             }
             if sampling.get("pauses"):
                 extra["pauses"] = True
@@ -1354,22 +1399,28 @@ if marker not in txt:
         path = Path(audio_path)
         if not path.is_file():
             raise H3Error(f"Audio file not found: {path}")
+        if speaker_labels and pauses:
+            pauses = False  # ZONOS3-Small rejects both simultaneously
         if self.uses_vllm_omni:
+            # Match official `zonos3/prompt.py` `asr()`: all instructions (speaker labels,
+            # custom instructions, earlier context) go in the system turn; the user turn
+            # carries only the audio (`<system><asr>[<pauses>] ... <user><audio> ctx`).
             sys_parts: list[str] = []
+            if speaker_labels:
+                sys_parts.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
             if instructions.strip():
                 sys_parts.append(instructions.strip())
-            elif speaker_labels:
-                sys_parts.append("Transcribe every word with [speaker:1], [speaker:2] speaker labels.")
+            if prompt.strip():
+                sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=prompt.strip()))
             return self.chat_audio(
                 path,
-                prompt.strip(),
+                "",
                 system=" ".join(sys_parts),
                 max_tokens=8192,
                 temperature=temperature,
                 task="asr",
+                pauses=pauses,
             )
-        if speaker_labels and pauses:
-            pauses = False  # ZONOS3-Small rejects both simultaneously
         data: dict[str, Any] = {
             "model": self.effective_model_id,
             "temperature": str(float(temperature)),
@@ -1418,12 +1469,15 @@ if marker not in txt:
             raise H3Error(f"Audio file not found: {path}")
         target = str(language or "English").strip() or "English"
         if self.uses_vllm_omni:
+            # Match official `zonos3/prompt.py` `translate()`: `task="asr"` with system
+            # instruction `"Translate the speech into {language}."` and an audio-only user turn.
             return self.chat_audio(
                 path,
-                f"Translate all speech in this audio clip into {target}. Return only the translated text.",
+                "",
+                system=ZONOS3_TRANSLATE_INSTRUCTION.format(language=target),
                 max_tokens=8192,
                 temperature=temperature,
-                task="chat",
+                task="asr",
             )
         data: dict[str, Any] = {
             "model": self.effective_model_id,
@@ -1459,12 +1513,13 @@ if marker not in txt:
         *,
         system: str = "",
         max_tokens: int = 2048,
-        temperature: float = 0.2,
+        temperature: float = 0.0,
         task: str = "chat",
+        pauses: bool = False,
     ) -> str:
         """Call `POST /v1/chat/completions` with audio input for freeform audio QA/analysis, ASR, or structured JSON."""
         messages: list[dict[str, Any]] = []
-        if system.strip():
+        if system.strip() and (self.uses_vllm_omni or task == "chat"):
             messages.append({"role": "system", "content": system.strip()})
         if self.uses_vllm_omni:
             audio_part: dict[str, Any] = {
@@ -1485,11 +1540,16 @@ if marker not in txt:
             "temperature": float(temperature),
             "stream": False,
         }
-        if task and task != "chat":
-            if self.uses_vllm_omni:
-                body["chat_template_kwargs"] = {"task": task}
-            else:
-                body["task"] = task
+        if self.uses_vllm_omni:
+            ct_kwargs: dict[str, Any] = {}
+            if task and task != "chat":
+                ct_kwargs["task"] = task
+            if pauses and task in ("asr", "tts"):
+                ct_kwargs["pauses"] = True
+            if ct_kwargs:
+                body["chat_template_kwargs"] = ct_kwargs
+        elif task and task != "chat":
+            body["task"] = task
 
         self._begin_request()
         try:
@@ -1559,12 +1619,19 @@ atexit.register(stop_zonos3_server)
 __all__ = [
     "COEXISTING_FAMILIES",
     "ZONOS3_AUDIO_RATE",
+    "ZONOS3_DEFAULT_REPETITION_PENALTY",
+    "ZONOS3_DEFAULT_TEMPERATURE",
+    "ZONOS3_DEFAULT_TOP_K",
+    "ZONOS3_DEFAULT_TOP_P",
     "ZONOS3_FRAME_RATE",
+    "ZONOS3_STUDIO_INSTRUCTION",
     "Zonos3Server",
+    "ensure_zonos3_studio_instruction",
     "release_zonos3_for_job",
     "shared_zonos3_server",
     "stop_zonos3_server",
     "zonos3_frame_budget",
+    "zonos3_preset_sampling",
     "zonos3_preset_temperature",
     "zonos3_sampling_params",
 ]

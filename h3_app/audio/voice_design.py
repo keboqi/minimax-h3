@@ -151,14 +151,14 @@ def design_voice_candidates(
         out_dir.mkdir(parents=True, exist_ok=True)
         seeds = [secrets.randbelow(2**31 - 10) + 1 for _ in range(takes_count)]
         lines = [(idx, adapted_preview, None, "") for idx in range(takes_count)]
-        from h3_app.audio.serving import zonos3_sampling_params
+        from h3_app.audio.serving import ensure_zonos3_studio_instruction, zonos3_sampling_params
 
         sampling = zonos3_sampling_params(
             uses_vllm_omni=bool(getattr(speaker.server, "uses_vllm_omni", False)),
             temperature=float(temperature),
             cloned=False,
             map_preset=True,
-            instructions=desc,
+            instructions=ensure_zonos3_studio_instruction(desc),
             language=str(language or ""),
             instruction_cfg=max(1.0, min(5.0, float(guidance_scale))),
         )
