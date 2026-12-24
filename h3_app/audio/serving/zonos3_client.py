@@ -571,9 +571,13 @@ class Zonos3Server:
                 # ever re-downloading duplicate shards into ~/.cache/huggingface/hub/blobs.
                 env["HF_HUB_OFFLINE"] = "1"
                 env["TRANSFORMERS_OFFLINE"] = "1"
+                env["TRITON_CACHE_DIR"] = str(self.cache_dir / "triton")
+                env["TORCHINDUCTOR_CACHE_DIR"] = str(self.cache_dir / "torchinductor")
+                env["VLLM_CACHE_ROOT"] = str(self.cache_dir / "vllm")
                 if self.settings.devices:
                     env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
                 deploy_cfg = self._resolve_vllm_deploy_config(python)
+                stage_init_timeout = max(300, int(os.getenv("H3_ZONOS3_STAGE_INIT_TIMEOUT", "1800") or "1800"))
                 cmd = [
                     str(python),
                     "-m",
@@ -583,6 +587,8 @@ class Zonos3Server:
                     "--served-model-name",
                     ZONOS3_HF_REPO,
                     "--omni",
+                    "--stage-init-timeout",
+                    str(stage_init_timeout),
                     "--host",
                     "127.0.0.1",
                     "--port",
@@ -665,7 +671,8 @@ class Zonos3Server:
 
             threading.Thread(target=_pump_logs, args=(self.process, log_path), daemon=True).start()
 
-            deadline = time.monotonic() + 900.0
+            startup_budget = max(900.0, float(os.getenv("H3_ZONOS3_STAGE_INIT_TIMEOUT", "1800") or "1800") + 120.0)
+            deadline = time.monotonic() + startup_budget
             last_report_at = 0.0
             last_reported_msg = ""
             while time.monotonic() < deadline:
