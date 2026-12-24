@@ -1214,12 +1214,12 @@
     renderModeRail();
     if (isAnalyze) seg($("an-step-seg"), ANALYZE_STEPS, activeMode, (picked) => switchMode(picked));
 
-    $("btn-primary-label").textContent = PRIMARY_LABELS[activeMode] || "Run";
     const primary = $("btn-primary");
     const primaryTarget = $(`primary-${PRIMARY_SLOTS[activeMode] || "tts"}`);
     if (primary.parentElement !== primaryTarget) {
       primaryTarget.append(primary);
     }
+    syncPrimaryButton();
 
     document.querySelectorAll(".mode-panel").forEach((el) => {
       const m = el.getAttribute("data-mode");
@@ -1281,7 +1281,27 @@
     music_duck: "dialogue mix", transcribe: "transcription", align: "word alignment",
     translate: "translation",
   };
+  const PRIMARY_BUSY_LABELS = {
+    tts: "Synthesizing…", voice_design: "Designing…", sfx: "Generating…",
+    music: "Generating…", music_duck: "Mixing…", transcribe: "Transcribing…", align: "Aligning…",
+  };
   const activeAudioRuns = new Map();
+  const pendingPrimaryKinds = new Set();
+  const primaryRunKind = (mode = activeMode) => (
+    mode === "music" && (smEngineOverride === "stable_audio" || !songBoot) ? "sfx" : mode
+  );
+  function syncPrimaryButton() {
+    const primary = $("btn-primary");
+    const labelEl = $("btn-primary-label");
+    if (!primary || !labelEl) return;
+    const kind = primaryRunKind(activeMode);
+    const busy = pendingPrimaryKinds.has(kind) || activeAudioRuns.has(kind);
+    primary.disabled = busy;
+    primary.setAttribute("aria-busy", String(busy));
+    labelEl.textContent = busy
+      ? (PRIMARY_BUSY_LABELS[activeMode] || "Working…")
+      : (PRIMARY_LABELS[activeMode] || "Run");
+  }
   const pollRun = async (kind, runId, onDone) => {
     const endpoint = "/runs/" + kind + "/" + runId;
     const label = runLabels[kind];
@@ -1300,6 +1320,7 @@
     const row = h("div", {class: "status-banner row between wrap gap-sm"}, status, cancel);
     $("audio-runs").append(row);
     activeAudioRuns.set(kind, runId);
+    syncPrimaryButton();
     try {
       let failures = 0;
       while (true) {
@@ -1326,14 +1347,18 @@
     } finally {
       row.remove();
       if (activeAudioRuns.get(kind) === runId) activeAudioRuns.delete(kind);
+      syncPrimaryButton();
     }
   };
 
   const runPrimary = guard(async () => {
     const runMode = activeMode;
-    const kind = runMode === "music" && (smEngineOverride === "stable_audio" || !songBoot) ? "sfx" : runMode;
-    if (activeAudioRuns.has(kind)) return;
-    if (activeMode === "tts") {
+    const kind = primaryRunKind(runMode);
+    if (pendingPrimaryKinds.has(kind) || activeAudioRuns.has(kind)) return;
+    pendingPrimaryKinds.add(kind);
+    syncPrimaryButton();
+    try {
+      if (activeMode === "tts") {
       const eng = boot.state.tts.engine || "zonos3_small";
       const isQwen = eng === "qwen3_tts";
       const isFish = eng === "drama3" || eng === "s2_pro";
@@ -1543,6 +1568,10 @@
         refine_boundaries: $("al-refine").checked,
       });
       await pollRun("align", run.id, (res) => applyAnalysis("align", clip, res));
+    }
+    } finally {
+      pendingPrimaryKinds.delete(kind);
+      syncPrimaryButton();
     }
   });
 

@@ -379,87 +379,7 @@ def transcribe_audio(
             use_tags = bool(zonos3_audio_tags)
             use_speakers = bool(zonos3_speaker_labels)
 
-            if target_lang and (use_speakers or use_tags):
-                report(f"Transcribing & translating to {target_lang} in one call with ZONOS3-Small ({server.label})")
-                tag_clause = (
-                    " Wrap delivery, emotion, breaths, and background sounds in [square brackets] in both source_text and translated_text."
-                    if use_tags
-                    else ""
-                )
-                sys_prompt = (
-                    "You are an expert transcription, speaker diarization, and translation engine. "
-                    f"Transcribe every spoken utterance with speaker separation and translate into {target_lang}.{tag_clause} "
-                    "Return JSON only with keys \"language\" (detected source language) and \"segments\" "
-                    "(array of {\"speaker\": \"speaker1\", \"source_text\": \"...\", \"translated_text\": \"...\"})."
-                )
-                raw_json = server.chat_audio(
-                    asr_input,
-                    custom_inst or f"Transcribe and translate this audio into {target_lang}.",
-                    system=sys_prompt,
-                    max_tokens=max(4096, min(12288, int(1024 + 80 * duration))),
-                    temperature=0.0,
-                )
-                parsed_obj = _parse_zonos3_json_segments(raw_json)
-                if isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("segments"), list):
-                    raw_segs = parsed_obj["segments"]
-                    detected_lang = str(parsed_obj.get("language") or raw_lang or "")
-                    total_chars = sum(max(1, len(str(s.get("source_text") or s.get("translated_text") or ""))) for s in raw_segs if isinstance(s, dict)) or 1
-                    cursor = 0.0
-                    segments: list[dict[str, Any]] = []
-                    regen_lines: list[str] = []
-                    trans_lines: list[str] = []
-                    for idx, row in enumerate(raw_segs):
-                        if not isinstance(row, dict):
-                            continue
-                        spk = str(row.get("speaker") or f"speaker{idx + 1}").strip()
-                        src_txt = " ".join(str(row.get("source_text") or "").split()).strip()
-                        tr_txt = " ".join(str(row.get("translated_text") or "").split()).strip()
-                        weight = max(1, len(src_txt or tr_txt))
-                        seg_dur = duration * (weight / float(total_chars)) if duration > 0 else 0.0
-                        start = round(cursor, 3)
-                        end = round(duration if idx == len(raw_segs) - 1 else min(duration, cursor + seg_dur), 3)
-                        cursor = end
-                        display_txt = tr_txt or src_txt
-                        segments.append({
-                            "start": start,
-                            "end": end,
-                            "speaker": spk,
-                            "text": display_txt,
-                            "source_text": src_txt,
-                            "translated_text": tr_txt,
-                            "plain_text": strip_speech_tags(display_txt),
-                            "tagged_text": display_txt,
-                        })
-                        if display_txt:
-                            regen_lines.append(f"{spk}: {display_txt}")
-                        if tr_txt:
-                            trans_lines.append(f"{spk}: {tr_txt}")
-                    full_text = "\n".join(regen_lines)
-                    return TranscriptionResult(
-                        text=full_text,
-                        language=detected_lang,
-                        segments=segments,
-                        words=[],
-                        engine=ASR_ZONOS3,
-                        vocals_path=vocals_out,
-                        background_path=bg_out,
-                        regenerable_script=full_text,
-                        translated_text="\n".join(trans_lines),
-                    )
-                # Fallback if model returned plain text instead of JSON
-                return TranscriptionResult(
-                    text=raw_json.strip(),
-                    language=raw_lang,
-                    segments=[{"start": 0.0, "end": round(duration, 3), "speaker": "speaker1", "text": raw_json.strip()}],
-                    words=[],
-                    engine=ASR_ZONOS3,
-                    vocals_path=vocals_out,
-                    background_path=bg_out,
-                    regenerable_script=f"speaker1: {raw_json.strip()}",
-                    translated_text=raw_json.strip(),
-                )
-
-            if target_lang:
+            if target_lang and not use_speakers and not use_tags and not custom_inst:
                 report(f"Translating speech to {target_lang} with ZONOS3-Small ({server.label})")
                 translated = server.translate(asr_input, language=target_lang, temperature=0.0)
                 seg = {"start": 0.0, "end": round(duration, 3), "speaker": "speaker1", "text": translated, "translated_text": translated}
@@ -475,15 +395,37 @@ def transcribe_audio(
                     translated_text=translated,
                 )
 
-            if use_tags and custom_inst:
-                instructions = f"{DESCRIPTIVE_ASR_PROMPT} {custom_inst}"
+            # Use ZONOS3-Small's native `task="asr"` path for both transcription and single-call
+            # speaker-separated / tagged translation (matching official `zonos3/prompt.py`
+            # `asr()` + `TRANSLATE_INSTRUCTION`, instead of unstructured `task="chat"` JSON).
+            from h3_app.audio.serving.zonos3_client import ZONOS3_TRANSLATE_INSTRUCTION
+
+            inst_parts: list[str] = []
+            if target_lang:
+                inst_parts.append(ZONOS3_TRANSLATE_INSTRUCTION.format(language=target_lang))
+                if use_tags:
+                    inst_parts.append(
+                        "Wrap descriptions of who is speaking, delivery, emotion, breaths, "
+                        "and background sounds in [square brackets]."
+                    )
+            elif use_tags:
+                inst_parts.append(DESCRIPTIVE_ASR_PROMPT)
+            if custom_inst:
+                inst_parts.append(custom_inst)
+            instructions = " ".join(inst_parts)
+
+            if target_lang:
+                report(
+                    f"Transcribing & translating to {target_lang} with ZONOS3-Small ({server.label}"
+                    f"{' · speaker separation' if use_speakers else ''}"
+                    f"{' · audio tags' if use_tags else ''})"
+                )
             else:
-                instructions = custom_inst or (DESCRIPTIVE_ASR_PROMPT if use_tags else "")
-            report(
-                f"Transcribing with ZONOS3-Small ({server.label}"
-                f"{' · speaker separation' if use_speakers else ''}"
-                f"{' · audio tags' if use_tags else ''})"
-            )
+                report(
+                    f"Transcribing with ZONOS3-Small ({server.label}"
+                    f"{' · speaker separation' if use_speakers else ''}"
+                    f"{' · audio tags' if use_tags else ''})"
+                )
             raw_transcript = server.transcribe(
                 asr_input,
                 speaker_labels=use_speakers and not use_tags,
@@ -492,17 +434,21 @@ def transcribe_audio(
             )
             turns = parse_zonos3_transcript(raw_transcript)
             segments = build_zonos3_segments(turns, duration, include_tags=use_tags or bool(custom_inst))
+            if target_lang:
+                for seg in segments:
+                    seg["translated_text"] = seg.get("text") or ""
             regen_script = format_turns_as_drama3_script(turns, include_tags=True)
             full_text = regen_script if (use_speakers or len(turns) > 1) else raw_transcript
             return TranscriptionResult(
                 text=full_text,
-                language=raw_lang,
+                language=target_lang or raw_lang,
                 segments=segments,
                 words=[],
                 engine=ASR_ZONOS3,
                 vocals_path=vocals_out,
                 background_path=bg_out,
                 regenerable_script=regen_script,
+                translated_text=full_text if target_lang else "",
             )
 
         if engine in CLOUD_ASR_ENGINES:

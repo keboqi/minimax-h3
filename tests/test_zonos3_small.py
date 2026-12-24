@@ -354,6 +354,9 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
             return None
 
         def transcribe(self, _path, *, speaker_labels=False, pauses=False, instructions="", **_k):
+            if "Translate the speech into English." in instructions:
+                assert speaker_labels is False
+                return "[Speaker 1: male] [laughs] Hello"
             assert instructions == DESCRIPTIVE_ASR_PROMPT
             assert speaker_labels is False
             return "[Speaker 1: male] [laughs] Hello there! [Speaker 2: female] [softly] Hi!"
@@ -362,13 +365,6 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
             return f"Translated to {language}"
 
         def chat_audio(self, _path, prompt, *, system="", **_k):
-            if "JSON" in system:
-                return json.dumps({
-                    "language": "Chinese",
-                    "segments": [
-                        {"speaker": "speaker1", "source_text": "[laughs] 你好", "translated_text": "[laughs] Hello"},
-                    ],
-                })
             return f"QA answer for: {prompt}"
 
     monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda _rt: _FakeServer())
@@ -396,7 +392,7 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
         zonos3_translate_to="English",
         free_gpu=lambda: None,
     )
-    assert tr_res.language == "Chinese"
+    assert tr_res.language == "English"
     assert tr_res.segments[0]["translated_text"] == "[laughs] Hello"
     assert "speaker1: [laughs] Hello" in tr_res.regenerable_script
 
