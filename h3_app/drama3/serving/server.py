@@ -289,7 +289,12 @@ def ensure_model(settings: ServerSettings, *, token=None, log=print, ram: bool =
         with ram_directory(target, size, log=log, new=ram):
             log(f"[drama3-serving] Downloading {pin.repo}@{pin.revision[:12]} "
                 f"(~{pin.download_gb:.0f} GB, first use only).")
-            snapshot_download(pin.repo, revision=pin.revision, local_dir=target, token=token)
+            from h3_models import cleanup_local_dir_hf_cache
+
+            try:
+                snapshot_download(pin.repo, revision=pin.revision, local_dir=target, token=token)
+            finally:
+                cleanup_local_dir_hf_cache(target, prune_sibling_prefix=f"{pin.repo.replace('/', '--')}--")
             marker.write_text(pin.revision, encoding="utf-8")
     return target
 

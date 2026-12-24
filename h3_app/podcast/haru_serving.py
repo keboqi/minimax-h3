@@ -177,7 +177,7 @@ def ensure_haru_checkpoint_local(
     into RAM behind a symlink while there is room, off the disk; an unfinished RAM download
     resumes there either way while the rest fits. See ``h3_models.ram_directory``.
     """
-    from h3_models import hub_snapshot_bytes, ram_directory
+    from h3_models import cleanup_local_dir_hf_cache, hub_snapshot_bytes, ram_directory
 
     key = resolve_haru_checkpoint_key(checkpoint_key) or checkpoint_key
     repo_id, folder, download_gb = HARU_CHECKPOINTS[key]
@@ -197,11 +197,15 @@ def ensure_haru_checkpoint_local(
         with ram_directory(target, size, log=log, new=ram):
             target.mkdir(parents=True, exist_ok=True)
             log(f"[haru-serving] Downloading {repo_id} (~{download_gb:.0f} GB, first use only).")
-            snapshot_download(
-                repo_id=repo_id,
-                local_dir=str(target),
-                token=token or None,
-            )
+            try:
+                snapshot_download(
+                    repo_id=repo_id,
+                    local_dir=str(target),
+                    cache_dir=str(target / ".hf_cache"),
+                    token=token or None,
+                )
+            finally:
+                cleanup_local_dir_hf_cache(target)
             marker.write_text(f"{repo_id}\n", encoding="utf-8")
     return target
 
@@ -661,10 +665,17 @@ def _ensure_haru_checkpoint(
             if use_local and persistent is not None:
                 persistent.mkdir(parents=True, exist_ok=True)
                 marker_file = persistent / HARU_COMPLETE_MARKER
+                cache_dir = persistent / ".hf_cache"
                 script = (
-                    "from pathlib import Path; "
+                    "import shutil; from pathlib import Path; "
                     "from huggingface_hub import snapshot_download; "
-                    f"p = snapshot_download(repo_id={repo_id!r}, local_dir={str(persistent)!r}); "
+                    f"cache_dir = Path({str(cache_dir)!r}); "
+                    "try: "
+                    f"p = snapshot_download(repo_id={repo_id!r}, local_dir={str(persistent)!r}, cache_dir=str(cache_dir)); "
+                    "finally: "
+                    "shutil.rmtree(cache_dir, ignore_errors=True); "
+                    f"shutil.rmtree(Path({str(persistent / '.cache')!r}), ignore_errors=True); "
+                    "shutil.rmtree(Path.home() / '.cache' / 'huggingface' / 'xet', ignore_errors=True); "
                     f"Path({str(marker_file)!r}).write_text({repo_id!r} + '\\n', encoding='utf-8'); "
                     f"Path({str(out_marker)!r}).write_text(p, encoding='utf-8'); "
                     "print('Snapshot ready:', p, flush=True)"

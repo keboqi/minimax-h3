@@ -826,6 +826,41 @@ def prune_hf_cache(
     return total_freed
 
 
+def cleanup_local_dir_hf_cache(
+    local_dir: Path | str,
+    *,
+    prune_sibling_prefix: str = "",
+) -> None:
+    """Remove temporary `.hf_cache`, `.cache`, and HF Xet caches after a `local_dir` download,
+    and optionally prune older revision directories matching `prune_sibling_prefix`."""
+    target = Path(local_dir)
+    for sub in (".hf_cache", ".cache"):
+        shutil.rmtree(target / sub, ignore_errors=True)
+    for env_key in ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            shutil.rmtree(Path(raw).expanduser() / "xet", ignore_errors=True)
+    shutil.rmtree(Path.home() / ".cache" / "huggingface" / "xet", ignore_errors=True)
+    if prune_sibling_prefix and target.parent.is_dir():
+        prefix_low = prune_sibling_prefix.lower()
+        for sibling in target.parent.iterdir():
+            if sibling.name == target.name or sibling.name.startswith("."):
+                continue
+            if not sibling.name.lower().startswith(prefix_low):
+                continue
+            if sibling.is_dir() or sibling.is_symlink():
+                try:
+                    if sibling.is_symlink():
+                        resolved = sibling.resolve()
+                        sibling.unlink(missing_ok=True)
+                        if resolved.is_dir() and "/dev/shm/" in resolved.as_posix():
+                            shutil.rmtree(resolved, ignore_errors=True)
+                    else:
+                        shutil.rmtree(sibling, ignore_errors=True)
+                except OSError:
+                    pass
+
+
 def _verify_pinned_model(path: Path, spec: ModelSpec) -> None:
     if spec.revision and spec.expected_sha256:
         with path.open("rb") as stream:

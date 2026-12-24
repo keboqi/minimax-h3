@@ -303,12 +303,17 @@ def ensure_s2pro_model(
                 f"[s2pro-serving] Downloading {S2_PRO_HF_REPO}@{S2_PRO_HF_REVISION[:12]} "
                 f"(~{S2PRO_DOWNLOAD_GB:.1f} GB, first use only)."
             )
-            snapshot_download(
-                S2_PRO_HF_REPO,
-                revision=S2_PRO_HF_REVISION,
-                local_dir=target,
-                token=token or None,
-            )
+            from h3_models import cleanup_local_dir_hf_cache
+
+            try:
+                snapshot_download(
+                    S2_PRO_HF_REPO,
+                    revision=S2_PRO_HF_REVISION,
+                    local_dir=target,
+                    token=token or None,
+                )
+            finally:
+                cleanup_local_dir_hf_cache(target, prune_sibling_prefix=f"{S2_PRO_HF_REPO.replace('/', '--')}--")
             marker.write_text(S2_PRO_HF_REVISION, encoding="utf-8")
     return target
 

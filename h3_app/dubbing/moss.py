@@ -237,8 +237,13 @@ def ensure_model(target: Path, *, model: MossModel = MODELS[DEFAULT_MODEL], toke
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     from huggingface_hub import snapshot_download
 
+    from h3_models import cleanup_local_dir_hf_cache
+
     log(f"[MOSS] Downloading {model.identity} (~{DOWNLOAD_GB:.0f} GB, first use only).")
-    snapshot_download(model.repo, revision=model.revision, local_dir=target, token=token)
+    try:
+        snapshot_download(model.repo, revision=model.revision, local_dir=target, token=token)
+    finally:
+        cleanup_local_dir_hf_cache(target, prune_sibling_prefix=f"{model.repo.replace('/', '--')}--")
     marker.write_text(model.revision, encoding="utf-8")
     persist_caches()
     return target
