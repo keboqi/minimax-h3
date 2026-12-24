@@ -2027,6 +2027,93 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       }, word.text))];
   }
 
+  const selectedTakeKeys = new Set();
+  let selectedLinesProject = null;
+
+  function syncSelectedTakes(result) {
+    if (selectedLinesProject !== state.project?.name) {
+      selectedTakeKeys.clear();
+      selectedLinesProject = state.project?.name || null;
+    }
+    const validKeys = new Set(
+      (result ? lineTakes(result) : []).map((take) => take?.key).filter(Boolean)
+    );
+    for (const key of [...selectedTakeKeys]) {
+      if (!validKeys.has(key)) selectedTakeKeys.delete(key);
+    }
+    return validKeys;
+  }
+
+  function renderLinesBatchBar() {
+    const bar = $("lines-batch-actions");
+    if (!bar) return;
+    const result = state.project?.result;
+    if (!result || !result.lines?.length) {
+      bar.replaceChildren();
+      bar.hidden = true;
+      return;
+    }
+    syncSelectedTakes(result);
+    const takes = lineTakes(result);
+    const flaggedKeys = [...new Set(takes.filter((t) => t?.status === "flagged" && t.key).map((t) => t.key))];
+    const visibleKeys = [...new Set(
+      result.lines
+        .map((_line, index) => takes[index])
+        .filter((t) => t?.key && (state.filter === "all" || t.status === state.filter))
+        .map((t) => t.key)
+    )];
+    const allVisibleSelected = visibleKeys.length > 0 && visibleKeys.every((k) => selectedTakeKeys.has(k));
+    const selCount = selectedTakeKeys.size;
+    const canRegen = Boolean(state.boot.gpu && !isRunning() && selCount > 0);
+    bar.hidden = visibleKeys.length === 0 && flaggedKeys.length === 0 && selCount === 0;
+    bar.replaceChildren(...[
+      flaggedKeys.length > 0 ? h("button", {
+        type: "button",
+        class: "btn btn-small btn-flag-select",
+        title: "Select all flagged takes for batch regeneration",
+        onclick: () => {
+          selectedTakeKeys.clear();
+          for (const key of flaggedKeys) selectedTakeKeys.add(key);
+          renderLines();
+        },
+      }, `Select flagged (${flaggedKeys.length})`) : null,
+      visibleKeys.length > 0 ? h("button", {
+        type: "button",
+        class: "btn btn-small",
+        onclick: () => {
+          if (allVisibleSelected) {
+            for (const key of visibleKeys) selectedTakeKeys.delete(key);
+          } else {
+            for (const key of visibleKeys) selectedTakeKeys.add(key);
+          }
+          renderLines();
+        },
+      }, allVisibleSelected ? "Unselect visible" : `Select visible (${visibleKeys.length})`) : null,
+      selCount > 0 ? h("button", {
+        type: "button",
+        class: "btn btn-small",
+        onclick: () => { selectedTakeKeys.clear(); renderLines(); },
+      }, "Clear") : null,
+      h("span", {class: "spacer"}),
+      h("button", {
+        type: "button",
+        id: "regenerate-selected-lines",
+        class: `btn btn-small${selCount > 0 ? " btn-primary" : ""}`,
+        "data-gpu": true,
+        disabled: !canRegen,
+        title: !state.boot.gpu
+          ? "Open Soundstage in Studio to regenerate lines on the GPU."
+          : selCount > 0
+            ? `Regenerate ${selCount} selected take${selCount === 1 ? "" : "s"} in parallel, then remix`
+            : "Select one or more lines (or click Select flagged) to batch regenerate",
+        onclick: () => {
+          const keys = [...selectedTakeKeys];
+          if (keys.length) speak("regenerate", null, keys);
+        },
+      }, selCount > 0 ? `Regenerate selected (${selCount})` : "Regenerate selected"),
+    ].filter(Boolean));
+  }
+
   function renderFilters() {
     const result = state.project.result;
     const takes = result ? lineTakes(result) : [];
@@ -2049,23 +2136,40 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         eng ? h("span", {class: "overview-badge"}, eng.label) : null,
       ].filter(Boolean));
     }
+    renderLinesBatchBar();
   }
 
   function renderLines() {
     const list = $("lines");
     const result = state.project.result;
     if (!result || !result.lines.length) {
+      renderLinesBatchBar();
       list.replaceChildren(h("li", {class: "lines-empty"}, result
         ? "This mix was made before line timings were recorded. Remix it to get its lines."
         : "Lines appear here once the project is spoken."));
       return;
     }
+    syncSelectedTakes(result);
     const takes = lineTakes(result);
     list.replaceChildren(...result.lines.map((line, index) => {
       const take = takes[index];
       if (state.filter !== "all" && take?.status !== state.filter) return null;
       const timing = line.start != null && line.end != null ? `${clock(line.start)}–${clock(line.end)}` : "";
-      return h("li", {class: "line-item"},
+      const checked = Boolean(take?.key && selectedTakeKeys.has(take.key));
+      return h("li", {class: `line-item${checked ? " is-checked" : ""}`},
+        take?.key ? h("input", {
+          type: "checkbox",
+          class: "line-check",
+          checked,
+          "aria-label": `Select line ${index + 1} for batch regeneration`,
+          title: `Select line ${index + 1} for batch regeneration`,
+          onclick: (event) => event.stopPropagation(),
+          onchange: (event) => {
+            if (event.target.checked) selectedTakeKeys.add(take.key);
+            else selectedTakeKeys.delete(take.key);
+            renderLines();
+          },
+        }) : h("span", {class: "line-check-spacer", "aria-hidden": "true"}),
         h("button", {type: "button", class: "line", "data-line": index, "aria-pressed": String(index === state.picked),
                      title: "Double-click to view on timeline",
                      onclick: () => { pickedSound = null; pick(index, {seek: true, scroll: false}); },
@@ -2093,6 +2197,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
             },
           }, "Finetune →")));
     }).filter(Boolean));
+    renderLinesBatchBar();
   }
 
   function renderInspector() {

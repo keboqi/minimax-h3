@@ -54,6 +54,12 @@ class CastProgress:
         if target == "transcribe":
             transcript, status = items[:2]
             return cls((SlotProgress("voice", slot, transcript=transcript, status=status),))
+        if target == "voices":
+            voices = items[:3 * SOUNDSTAGE_VOICE_SLOTS]
+            slots = [SlotProgress("voice", index, *voices[3 * index:3 * index + 3])
+                     for index in range(SOUNDSTAGE_VOICE_SLOTS)]
+            overall = items[3 * SOUNDSTAGE_VOICE_SLOTS:]
+            return cls(tuple(slots), str(overall[0]) if overall and overall[0] is not SKIP else None)
         voices = items[:3 * SOUNDSTAGE_VOICE_SLOTS]
         sounds = items[3 * SOUNDSTAGE_VOICE_SLOTS + 1:-2]  # audio/status pairs, then sound and overall summaries
         slots = [SlotProgress("voice", index, *voices[3 * index:3 * index + 3])

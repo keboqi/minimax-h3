@@ -61,8 +61,8 @@ CAST_SETTINGS = {"voice_engine": str, "asr_model": str, "skip_existing": bool, "
                  "speaker_group": str}
 CAST_DEFAULTS = {"voice_engine": ENGINE_QWEN, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
                  "skip_existing_sounds": True, "speaker_group": "Global"}
-# What a cast run makes: one voice, one sound, one transcript, or everything missing.
-VOICE, SOUND, TRANSCRIBE, PREPARE = "voice", "sound", "transcribe", "prepare"
+# What a cast run makes: one voice, all voices, one sound, one transcript, or everything missing.
+VOICE, VOICES, SOUND, TRANSCRIBE, PREPARE = "voice", "voices", "sound", "transcribe", "prepare"
 
 
 @dataclass
@@ -722,14 +722,18 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         return file_response(file, request=request, version=file_version(file), accepted_versions=accepted)
 
     # Making voices, sounds and transcripts ---------------------------------
-    def voice_values(data: dict) -> list[Any]:
+    def voice_values(data: dict, *, skip_existing: bool | None = None,
+                     selected_slots: set[int] | None = None) -> list[Any]:
         """``generate_soundstage_voices``' inputs: design settings, parallel, shown slots, skip, then each slot."""
         settings = [_setting(data, "voice_engine"),
                     *(speech_value(data, key) for key in ("temperature", "top_p", "top_k", "max_frames"))]
-        values = [*settings, data.get("parallel") or 16, int(data.get("shown_slots") or 1),
-                  bool(_setting(data, "skip_existing"))]
+        skip = True if selected_slots is not None else (
+            bool(_setting(data, "skip_existing")) if skip_existing is None else bool(skip_existing)
+        )
+        values = [*settings, data.get("parallel") or 16, int(data.get("shown_slots") or 1), skip]
         for slot in range(SOUNDSTAGE_VOICE_SLOTS):
-            values += [data.get(f"voice_{slot}_preset") or UPLOAD_VOICE, clip(data.get(f"voice_{slot}_audio")) is not None,
+            has_clip = (slot not in selected_slots) if selected_slots is not None else (clip(data.get(f"voice_{slot}_audio")) is not None)
+            values += [data.get(f"voice_{slot}_preset") or UPLOAD_VOICE, has_clip,
                        data.get(f"voice_{slot}_description") or "", data.get(f"voice_{slot}_preview_text") or "",
                        data.get(f"voice_{slot}_language") or "Auto"]
         return values
@@ -773,7 +777,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 save_generated(run, name, "voice", item.slot, {f"voice_{item.slot}_transcript": str(item.transcript)})
             if item.status is not SKIP and item.status:
                 run.slots[key] = str(item.status)
-                if target != PREPARE:
+                if target not in (PREPARE, VOICES):
                     run.status = str(item.status)
         if progress.status:
             run.status = progress.status.split("\n\n")[0]
@@ -782,7 +786,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             run.error = progress.error
         run.revision += 1
 
-    def job_for(data: dict, target: str, slot=None):
+    def job_for(data: dict, target: str, slot=None, *, regenerate_all: bool = False, slots=None):
         """The job family, callback and inputs that make ``target``; refuses what can't be made yet."""
         if target == VOICE:
             slot = slot_of("voice", slot)
@@ -792,6 +796,34 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             return slot, "drama3_voice", actions.generate_soundstage_voice, [
                 data.get(f"voice_{slot}_description"), data.get(f"voice_{slot}_preview_text"),
                 data.get(f"voice_{slot}_language") or "Auto", *settings]
+        if target == VOICES:
+            if actions.generate_soundstage_voices is None:
+                raise H3Error("Batch voice generation isn't available here.")
+            shown = max(0, min(int(data.get("shown_slots") or 1), SOUNDSTAGE_VOICE_SLOTS))
+            selected_slots: set[int] | None = None
+            if slots is not None:
+                if not isinstance(slots, (list, tuple, set)):
+                    raise H3Error("Choose one or more speakers first.")
+                selected_slots = {slot_of("voice", item) for item in slots}
+                if not selected_slots:
+                    raise H3Error("Choose one or more speakers first.")
+            skip = False if (regenerate_all or selected_slots is not None) else bool(_setting(data, "skip_existing"))
+            eligible = 0
+            for idx in range(shown):
+                if selected_slots is not None and idx not in selected_slots:
+                    continue
+                preset = data.get(f"voice_{idx}_preset") or UPLOAD_VOICE
+                if preset and preset != UPLOAD_VOICE:
+                    continue
+                if skip and clip(data.get(f"voice_{idx}_audio")) is not None:
+                    continue
+                if (data.get(f"voice_{idx}_description") or "").strip() and (data.get(f"voice_{idx}_preview_text") or "").strip():
+                    eligible += 1
+            if eligible == 0:
+                raise H3Error("No described speakers need a voice. Add a voice description and preview speech first.")
+            return None, "drama3_voice", actions.generate_soundstage_voices, voice_values(
+                data, skip_existing=skip, selected_slots=selected_slots
+            )
         if target == SOUND:
             slot = slot_of("sound", slot, data=data)
             if not (data.get(f"sound_{slot}_description") or "").strip():
@@ -862,7 +894,11 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             raise H3Error(reason)
         target = body.get("target")
         data, _ = store.soundstage_project(name)
-        slot, family, callback, values = job_for(data, target, body.get("slot"))
+        slot, family, callback, values = job_for(
+            data, target, body.get("slot"),
+            regenerate_all=bool(body.get("regenerate_all")),
+            slots=body.get("slots"),
+        )
         session = session_of(request)
         run = CastRun(owner, name, "cast", target=f"{target}:{slot}" if slot is not None else target)
         run.status = "Waiting for the GPU…"

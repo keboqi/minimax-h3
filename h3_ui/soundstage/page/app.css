@@ -824,6 +824,16 @@ button.step:hover { background: var(--surface); }
 .cast-card-select { position: absolute; inset: 0; border: 0; border-radius: 12px; background: transparent; padding: 0; cursor: pointer; z-index: 0; }
 .cast-card-head, .cast-wave, .cast-card .ready, .cast-card .missing, .cast-card .needs-transcript, .cast-card .note { position: relative; z-index: 1; pointer-events: none; }
 .cast-card .inline-play { pointer-events: auto; z-index: 2; width: 32px; height: 32px; }
+.cast-card .cast-card-check { pointer-events: auto; position: relative; z-index: 2; flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.cast-card.is-checked { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
+.batch-select-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.lines-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 14px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--raised) 55%, var(--surface)); }
+.lines-batch-bar[hidden] { display: none; }
+.btn-flag-select { border-color: color-mix(in srgb, var(--flag) 45%, var(--line)); color: var(--flag); background: var(--flag-bg); }
+.btn-flag-select:hover:not(:disabled) { border-color: var(--flag); }
+.line-check { flex: none; width: 15px; height: 15px; margin: 0 2px 0 10px; accent-color: var(--accent); cursor: pointer; }
+.line-check-spacer { flex: none; width: 27px; }
+.line-item.is-checked { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .cast-card:has(.cast-card-select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cast-card-select:focus-visible { outline: none; }
 .slot-detach-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--bed-line); background: var(--bed-soft); font-size: 12.5px; color: var(--text); }

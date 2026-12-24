@@ -4,6 +4,8 @@ import {clearDblClick, createPreviewPlayer, prefersReducedMotion} from "./layout
 export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAddExistingCharacter = null, openAvatarCreator = null, setHostDefaultVoice = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
   const preview = createPreviewPlayer(() => previewAudio);
   let slotTab = "source";
+  const selectedVoiceSlots = new Set();
+  let selectedVoiceProject = null;
   const wireLimit = () => (getCastLayout() === "finetune" ? 6 : 5);
   function toggleInlinePreview(event, url) {
     event.stopPropagation();
@@ -49,7 +51,8 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     const run = state.castRun;
     if (!run?.active) return false;
     if (run.target === `${kind}:${slot}` || (kind === "voice" && run.target === `transcribe:${slot}`)) return true;
-    return run.target === "prepare" && Boolean(slotNote(kind, slot)) && !/^(Voice generated|Sound generated|Skipped)/.test(slotNote(kind, slot));
+    const isBatch = run.target === "prepare" || (kind === "voice" && run.target === "voices");
+    return isBatch && Boolean(slotNote(kind, slot)) && !/^(Voice generated|Sound generated|Skipped)/.test(slotNote(kind, slot));
   }
 
   /** Each speaker's tone and script lines (with 1-based line numbers), by name, from the saved script. */
@@ -156,15 +159,92 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
 
   function renderCastLists() {
     const project = state.project;
+    if (selectedVoiceProject !== project?.name) {
+      selectedVoiceSlots.clear();
+      selectedVoiceProject = project?.name || null;
+    }
     const {tones, lines} = speakerLines();
     const ready = project.speakers.filter((speaker) => speaker.ready).length;
     $("voices-count").textContent = `${ready} of ${project.speakers.length} ready`;
+    const described = project.speakers.filter(
+      (speaker) => speaker.source !== "saved" && speaker.description?.trim() && speaker.preview_text?.trim()
+    );
+    const describedSlotSet = new Set(described.map((speaker) => speaker.slot));
+    for (const slot of [...selectedVoiceSlots]) {
+      if (!describedSlotSet.has(slot)) selectedVoiceSlots.delete(slot);
+    }
+    const missingDescribed = described.filter((speaker) => !speaker.ready);
+    const flaggedDescribed = described.filter((speaker) => (speakerMixStats(speaker.name)?.flagged || 0) > 0);
+    const batchBar = $("voices-batch-actions");
+    if (batchBar) {
+      const batchBtns = [];
+      if (flaggedDescribed.length) {
+        batchBtns.push(h("button", {
+          type: "button", class: "btn btn-small btn-flag-select",
+          title: "Select speakers with flagged speech takes",
+          onclick: () => {
+            selectedVoiceSlots.clear();
+            for (const s of flaggedDescribed) selectedVoiceSlots.add(s.slot);
+            renderCastLists();
+          },
+        }, `Select flagged (${flaggedDescribed.length})`));
+      }
+      if (missingDescribed.length && missingDescribed.length < described.length) {
+        batchBtns.push(h("button", {
+          type: "button", class: "btn btn-small",
+          title: "Select described speakers without a voice clip",
+          onclick: () => {
+            selectedVoiceSlots.clear();
+            for (const s of missingDescribed) selectedVoiceSlots.add(s.slot);
+            renderCastLists();
+          },
+        }, `Select missing (${missingDescribed.length})`));
+      }
+      if (selectedVoiceSlots.size > 0) {
+        batchBtns.push(h("button", {
+          type: "button", class: "btn btn-small",
+          onclick: () => { selectedVoiceSlots.clear(); renderCastLists(); },
+        }, "Clear"));
+      }
+      batchBar.replaceChildren(...batchBtns);
+      batchBar.hidden = batchBtns.length === 0;
+    }
+    const makeAllBtn = $("make-all-voices");
+    if (makeAllBtn) {
+      const canVoice = Boolean(state.boot.gpu || state.boot.voice_design_gpu);
+      const engine = project.cast_settings?.voice_engine || "";
+      const parallelCapable = engine === "Drama 3" || engine === "ZONOS3-Small";
+      const hasPicked = selectedVoiceSlots.size > 0;
+      const regenerateAll = !hasPicked && missingDescribed.length === 0;
+      const count = hasPicked ? selectedVoiceSlots.size : (regenerateAll ? described.length : missingDescribed.length);
+      makeAllBtn.hidden = count === 0;
+      makeAllBtn.disabled = castRunning() || !canVoice;
+      makeAllBtn.className = `btn btn-small${hasPicked ? " btn-primary" : ""}`;
+      const parallelSuffix = parallelCapable && count > 1 ? " in parallel" : "";
+      makeAllBtn.textContent = hasPicked
+        ? `Generate ${count} selected${parallelSuffix}`
+        : regenerateAll
+          ? `Regenerate ${count} voice${count === 1 ? "" : "s"}${parallelSuffix}`
+          : `Generate ${count} missing voice${count === 1 ? "" : "s"}${parallelSuffix}`;
+      makeAllBtn.title = !canVoice
+        ? NO_GPU
+        : parallelCapable && count > 1
+          ? `${engine} generates all ${count} voices concurrently.`
+          : `Generate ${count} described voice${count === 1 ? "" : "s"} with ${engine || "the selected generator"}.`;
+      makeAllBtn.onclick = () => (
+        hasPicked
+          ? make("voices", null, {slots: [...selectedVoiceSlots].sort((a, b) => a - b)})
+          : make("voices", null, {regenerate_all: regenerateAll})
+      );
+    }
     const pick = state.castPick;
     const cards = project.speakers.map((speaker) => {
       const key = speaker.name.toLowerCase();
       const tone = tones.get(key) ?? String(speaker.slot % 8);
       const count = lines.get(key)?.length ?? 0;
       const working = slotWorking("voice", speaker.slot);
+      const canBatch = describedSlotSet.has(speaker.slot);
+      const checked = canBatch && selectedVoiceSlots.has(speaker.slot);
       const source = speaker.source === "saved" ? `Saved voice${speaker.missing ? " (missing)" : ""}`
         : speaker.source === "clip" ? (speaker.transcript ? "Own clip · transcript ready" : "Own clip · needs a transcript")
         : speaker.description ? "Has a description" : "Needs a description";
@@ -180,7 +260,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             h("img", {src: avatarThumb?.(avId), alt: "", loading: "lazy"}))
         : h("span", {class: "cast-avatar", "aria-hidden": "true"}, [...speaker.name.trim()][0] || "?");
       return h("div", {
-        class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}`,
+        class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}${checked ? " is-checked" : ""}`,
         style: {"--tone": toneColor(tone)},
         "data-selected": String(selected),
         "data-speaker-slot": speaker.slot,
@@ -197,7 +277,21 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           focusTimelineSpeaker(speaker.name);
         },
       }),
-      h("span", {class: "cast-card-head"}, avatarBadge,
+      h("span", {class: "cast-card-head"},
+        canBatch ? h("input", {
+          type: "checkbox",
+          class: "cast-card-check",
+          checked,
+          "aria-label": `Select ${speaker.name} for batch voice generation`,
+          title: `Select ${speaker.name} for batch voice generation`,
+          onclick: (ev) => ev.stopPropagation(),
+          onchange: (ev) => {
+            if (ev.target.checked) selectedVoiceSlots.add(speaker.slot);
+            else selectedVoiceSlots.delete(speaker.slot);
+            renderCastLists();
+          },
+        }) : null,
+        avatarBadge,
         h("span", {class: "cast-card-meta"},
           h("strong", {}, speaker.name),
           h("span", {class: "cast-card-lines"}, count ? `${count} line${count > 1 ? "s" : ""}` : "no lines")),
@@ -612,7 +706,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     $("generator-settings").replaceChildren(
       field("Voice generator", h("select", {onchange: save("voice_engine")},
         state.boot.voice_engines.map((engine) => h("option", {selected: engine === settings.voice_engine}, engine)))),
-      h("p", {class: "muted small"}, "Qwen3-TTS VoiceDesign designs from a description; Drama 3 designs on SGLang-Omni or ComfyUI; ZONOS3-Small designs via instructions on zonos3-serve, SGLang-Omni, or Remote API."),
+      h("p", {class: "muted small"}, "Qwen3-TTS VoiceDesign designs sequentially from a description; Drama 3 (SGLang-Omni) and ZONOS3-Small (vLLM-Omni / zonos3-serve / Remote API) design multiple cast voices in parallel."),
       field("Transcript model", h("select", {onchange: save("asr_model")},
         state.boot.asr_models.map((model) => h("option", {selected: model === settings.asr_model}, model)))),
       h("label", {class: "check"}, h("input", {type: "checkbox", checked: settings.skip_existing,

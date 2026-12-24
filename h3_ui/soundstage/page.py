@@ -124,9 +124,9 @@ S2PRO_SAMPLING_PRESETS = {
     "Expressive": (0.95, 0.9, 30),
 }
 ZONOS3_SAMPLING_PRESETS = {
-    "Calm": (0.6, 0.65, 60),
+    "Calm": (0.6, 0.6, 80),
     "Natural": (0.75, 0.69, 80),
-    "Expressive": (0.95, 0.8, 100),
+    "Expressive": (0.85, 0.75, 80),
 }
 RUN_KIND = "speak"
 
@@ -1074,14 +1074,22 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         if not gpu and action != REMIX:
             raise H3Error("Open Soundstage in Studio to speak on the GPU.")
         _, result = project(name)
+        regen_target: Any = body.get("line")
         if action == REGENERATE:
-            if body.get("line") not in take_keys(result_settings(result)):
+            valid = set(take_keys(result_settings(result)))
+            raw_lines = body.get("lines")
+            if isinstance(raw_lines, list) and raw_lines:
+                picked_keys = list(dict.fromkeys(str(k) for k in raw_lines if str(k) in valid))
+                if not picked_keys:
+                    raise H3Error("Choose one or more lines of this mix first.")
+                regen_target = picked_keys
+            elif body.get("line") not in valid:
                 raise H3Error("Choose a line of this mix first.")
         elif action == REMIX and result is None:
             raise H3Error("Speak the project once before remixing it.")
         session = session_of(request)
         runs.start(SpeakRun(owner, name, RUN_KIND, task=REMIX if action == REMIX else "speak"),
-                   lambda run: speak_job(run, owner, session, name, action, body.get("line"), body))
+                   lambda run: speak_job(run, owner, session, name, action, regen_target, body))
         return {"run": run_payload(owner, name)}
 
     def start_auto(owner: str, name: str, session, body: dict | None) -> SpeakRun:

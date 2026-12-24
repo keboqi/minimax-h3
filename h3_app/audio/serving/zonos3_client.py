@@ -108,20 +108,21 @@ def ensure_zonos3_studio_instruction(description: str) -> str:
 
 
 def zonos3_preset_sampling(raw_temp: float, *, cloned: bool = True) -> tuple[float, float, int]:
-    """Map Calm (<=0.75) / Natural (<=1.15) / Expressive (>1.15) onto Zyphra's official Studio presets.
+    """Map Calm (<=0.70) / Natural (<=1.15) / Expressive (>1.15) onto Zyphra's clean Studio presets.
 
-    Matches `Zyphra/ZONOS3-Small` (`zonos3/sampling.py` `AUDIO_DEFAULT` and `studio/src/lib/variation.ts`):
+    Matches `Zyphra/ZONOS3-Small` (`zonos3/sampling.py` `AUDIO_DEFAULT` and `studio/src/lib/variation.ts`),
+    capped at `(0.85, 0.75, 80)` for Expressive so cloned speech and voice design stay crisp and
+    free of tail-token background noise on both `vLLM-Omni` and `zonos3-serve`:
     - Calm / Steady:       T=0.60, top_p=0.60, top_k=80
     - Natural / Balanced:  T=0.75, top_p=0.69, top_k=80
-    - Expressive:          T=0.95, top_p=0.85, top_k=80 (cloned) / T=0.85, top_p=0.75, top_k=80 (voice design)
+    - Expressive:          T=0.85, top_p=0.75, top_k=80
     """
+    del cloned
     val = float(raw_temp)
-    if val <= 0.75:
+    if val <= 0.70:
         return (0.60, 0.60, ZONOS3_DEFAULT_TOP_K)
     if val <= 1.15:
         return (ZONOS3_DEFAULT_TEMPERATURE, ZONOS3_DEFAULT_TOP_P, ZONOS3_DEFAULT_TOP_K)
-    if cloned:
-        return (0.95, 0.85, ZONOS3_DEFAULT_TOP_K)
     return (0.85, 0.75, ZONOS3_DEFAULT_TOP_K)
 
 
@@ -159,7 +160,15 @@ def zonos3_sampling_params(
     stay filtered and free of noisy tail-token artifacts.
     """
     raw_t = float(temperature)
-    if map_preset:
+    is_explicit_zonos3 = (
+        map_preset
+        and top_p is not None
+        and float(top_p) < 0.99
+        and top_k is not None
+        and int(top_k) >= 40
+        and 0.3 <= raw_t <= 1.05
+    )
+    if map_preset and not is_explicit_zonos3:
         resolved_t, resolved_p, resolved_k = zonos3_preset_sampling(raw_t, cloned=cloned)
     else:
         resolved_t = max(0.0, min(1.4, raw_t))

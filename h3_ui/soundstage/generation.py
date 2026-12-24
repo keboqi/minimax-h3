@@ -81,11 +81,16 @@ class GenerationHandlers:
     def regenerate_soundstage_line(self, line, *values, progress=gr.Progress(track_tqdm=False), publish=True,
                                tts_engine="drama3", writer_config=None, zonos3_reference_cfg=1.0,
                                zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=()):
-        """Generate one line's take again (``line`` is its take key from the takes table), then remix."""
-        if not line:
+        """Generate one or more lines' takes again (``line`` is a take key or list of keys), then remix."""
+        if isinstance(line, (list, tuple, set)):
+            keys = tuple(dict.fromkeys(str(item).strip() for item in line if str(item or "").strip()))
+        else:
+            raw = str(line or "").strip()
+            keys = (raw,) if raw else ()
+        if not keys:
             raise gr.Error("Choose a line from the takes table first.")
         yield from self._soundstage_job(
-            values, progress, publish=publish, regenerate=(str(line),),
+            values, progress, publish=publish, regenerate=keys,
             tts_engine=tts_engine, writer_config=writer_config,
             zonos3_reference_cfg=zonos3_reference_cfg, zonos3_instruction_cfg=zonos3_instruction_cfg,
             zonos3_tag_cfg=zonos3_tag_cfg, voice_descriptions=voice_descriptions,

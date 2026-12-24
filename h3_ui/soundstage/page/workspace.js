@@ -469,7 +469,11 @@ export function startWorkspace() {
   }
 
   const repairWords = () => startRun("/words", () => ({}), renderWordRepair);
-  const speak = (action, line) => startRun("/speak", () => ({action, line, writer: writerService()}), renderInspector);
+  const speak = (action, line, lines = null) => startRun(
+    "/speak",
+    () => ({action, line, ...(lines ? {lines} : {}), writer: writerService()}),
+    () => { renderInspector(); renderFilters(); },
+  );
 
   const AUTO_STAGES = {script: "Script", cast: "Voices and sounds", music: "Background music", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating", vfx: "4B VFX", layers: "4C 2.5D Layers"};
   function autoRunning() { return Boolean(state.run?.active && state.run.auto); }
@@ -789,6 +793,11 @@ export function startWorkspace() {
     $("video-interrupt").hidden = !savingVideo;
     const regenerate = $("regenerate");
     if (regenerate) regenerate.disabled = running || !state.boot.gpu || !lineTakes(result)[state.picked];
+    const regenSelected = $("regenerate-selected-lines");
+    if (regenSelected) {
+      const hasCount = /\(\d+\)/.test(regenSelected.textContent || "");
+      regenSelected.disabled = running || !state.boot.gpu || !hasCount;
+    }
     generationCenter.render();
   }
 
@@ -1689,11 +1698,12 @@ export function startWorkspace() {
     }
   }
 
-  async function make(target, slot) {
+  async function make(target, slot, extra = null) {
     if (castRunning()) return;
     try {
       await flushEdits();
-      const data = await api(named("/project/make"), {method: "POST", body: {target, slot}});
+      const body = extra ? {target, slot, ...extra} : {target, slot};
+      const data = await api(named("/project/make"), {method: "POST", body});
       state.castRun = data.cast_run;
       renderCastLists();
       renderSlotEditor(true);

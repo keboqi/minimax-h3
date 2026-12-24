@@ -621,7 +621,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     def chunk_sampling(chunk: Chunk) -> dict:
         if not using_zonos3:
             return sampling
-        from h3_app.audio.serving import zonos3_sampling_params
+        from h3_app.audio.serving import ZONOS3_STUDIO_INSTRUCTION, zonos3_sampling_params
 
         return zonos3_sampling_params(
             uses_vllm_omni=bool(getattr(server, "uses_vllm_omni", False)),
@@ -630,6 +630,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             top_k=int(request.top_k),
             cloned=True,
             map_preset=True,
+            instructions=ZONOS3_STUDIO_INSTRUCTION,
             reference_cfg=zonos3_ref_cfg,
             instruction_cfg=zonos3_inst_cfg,
             tag_cfg=zonos3_tag_cfg,

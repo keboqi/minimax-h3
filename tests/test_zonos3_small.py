@@ -483,10 +483,14 @@ def test_zonos3_official_sampling_presets_and_studio_instruction():
         assert (natural["temperature"], natural["top_p"], natural["top_k"]) == (0.75, 0.69, 80)
 
         expressive_clone = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=2.0, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (expressive_clone["temperature"], expressive_clone["top_p"], expressive_clone["top_k"]) == (0.95, 0.85, 80)
+        assert (expressive_clone["temperature"], expressive_clone["top_p"], expressive_clone["top_k"]) == (0.85, 0.75, 80)
 
         expressive_vd = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=2.0, top_p=1.0, top_k=30, cloned=False, map_preset=True)
         assert (expressive_vd["temperature"], expressive_vd["top_p"], expressive_vd["top_k"]) == (0.85, 0.75, 80)
+
+        # Explicit ZONOS3 preset values (e.g. Natural 0.75/0.69/80) are preserved instead of re-bucketed
+        explicit_nat = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=True)
+        assert (explicit_nat["temperature"], explicit_nat["top_p"], explicit_nat["top_k"]) == (0.75, 0.69, 80)
 
         # Direct /audio/#tts defaults are honored without silent override to unfiltered 1.0/-1
         direct = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=False)
@@ -550,6 +554,42 @@ def test_zonos3_vllm_omni_transcribe_translate_and_caption_match_official_prompt
     body_cap = sent_bodies[-1]
     assert body_cap["task"] == "caption"
     assert all(m["role"] != "system" for m in body_cap["messages"])
+
+
+def test_soundstage_cast_progress_reads_parallel_voices_target():
+    from h3_ui.soundstage.controls import SOUNDSTAGE_VOICE_SLOTS
+    from h3_ui.soundstage.page_adapter import CastProgress
+    from h3_ui.soundstage.voices import BATCH_ENGINES
+    from h3_app.drama3 import voice_design as d3_vd
+
+    assert d3_vd.ENGINE_DRAMA3 in BATCH_ENGINES
+    assert d3_vd.ENGINE_ZONOS3 in BATCH_ENGINES
+
+    update = [None] * (3 * SOUNDSTAGE_VOICE_SLOTS) + ["Designed 2/2 speaker voices on ZONOS3-Small (vLLM-Omni)."]
+    update[0:3] = ["/tmp/v0.wav", "Hello", "Voice generated."]
+    update[3:6] = ["/tmp/v1.wav", "Hi there", "Voice generated."]
+    progress = CastProgress.read("voices", None, update)
+    assert len(progress.slots) == SOUNDSTAGE_VOICE_SLOTS
+    assert progress.slots[0].audio == "/tmp/v0.wav"
+    assert progress.slots[1].transcript == "Hi there"
+    assert "Designed 2/2" in (progress.status or "")
+
+
+def test_soundstage_batch_regenerate_multiple_speech_lines():
+    from h3_ui.soundstage.generation import GenerationHandlers
+
+    seen: dict[str, object] = {}
+
+    class _FakeGen(GenerationHandlers):
+        def _soundstage_job(self, values, progress, **kwargs):
+            seen["values"] = values
+            seen["kwargs"] = kwargs
+            yield ("ok.wav", "Done.")
+
+    gen = _FakeGen()
+    out = list(gen.regenerate_soundstage_line(["key_a", "key_b", "key_a"], "val1"))
+    assert out == [("ok.wav", "Done.")]
+    assert seen["kwargs"]["regenerate"] == ("key_a", "key_b")
 
 
 def test_zonos3_resolved_vllm_model_id_defaults_to_nvfp4_repo():

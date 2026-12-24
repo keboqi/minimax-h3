@@ -297,6 +297,8 @@ try {
           <div class="card-head">
             <h2 id="voices-title">Voices <span class="muted" id="voices-count"></span></h2>
             <span class="spacer"></span>
+            <span class="batch-select-bar" id="voices-batch-actions"></span>
+            <button type="button" class="btn btn-small" id="make-all-voices" data-gpu="true" hidden>Generate voices</button>
             <span class="muted small">Double-click a voice to jump to Stage</span>
           </div>
           <div class="cast-grid" id="cast-grid"></div>
@@ -397,6 +399,7 @@ try {
             <span class="spacer"></span>
             <label class="check"><input type="checkbox" id="follow" checked> Follow playback</label>
           </div>
+          <div class="lines-batch-bar" id="lines-batch-actions" hidden></div>
           <ol class="line-list" id="lines"></ol>
         </section>
       </div>
