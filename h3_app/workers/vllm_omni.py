@@ -1,4 +1,4 @@
-"""Shared vLLM-Omni 0.34+ helpers for Haru (env path, per-stage sleep/wake/resume)."""
+"""Shared vLLM-Omni 0.35+ helpers for Haru & ZONOS3-Small (env path, per-stage sleep/wake/resume)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def shared_vllm_omni_venv(
     primary_env: str = "H3_VLLM_OMNI_VENV",
     fallback_env: str = "",
 ) -> Path:
-    """Resolve the shared vLLM-Omni 0.34 venv path, honoring explicit env overrides first."""
+    """Resolve the shared vLLM-Omni venv path, honoring explicit env overrides first."""
     candidates = ("H3_VLLM_OMNI_VENV", primary_env, fallback_env)
     for name in candidates:
         if not name:

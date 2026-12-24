@@ -85,7 +85,7 @@ VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
-# Shared vLLM-Omni 0.34 serving (Haru): isolated env in the image, compile caches/logs/media on the volume.
+# Shared vLLM-Omni 0.35 serving (Haru + ZONOS3-Small): isolated env in the image, compile caches/logs/media on the volume.
 VLLM_OMNI_VENV = ROOT / "vllm-omni-venv"
 ZONOS3_DATA = DATA / "zonos3-serving"
 HARU_SERVING_DATA = DATA / "haru-serving"

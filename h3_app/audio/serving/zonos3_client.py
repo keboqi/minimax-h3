@@ -36,15 +36,17 @@ from h3_app.errors import H3Error
 from h3_app.gpu_runtime import persist_caches
 from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
+from h3_app.workers import vllm_omni as omni_worker
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 from h3_requirements import (
+    VLLM_OMNI_READY_MARKER,
     ZONOS3_HF_REPO,
     ZONOS3_READY_MARKER,
-    ZONOS3_VLLM_OMNI_READY_MARKER,
+    vllm_omni_fingerprint,
+    vllm_omni_install_commands,
+    vllm_omni_ref,
     zonos3_fingerprint,
     zonos3_install_commands,
-    zonos3_vllm_omni_fingerprint,
-    zonos3_vllm_omni_install_commands,
 )
 
 from .config import (
@@ -131,10 +133,11 @@ class Zonos3Server:
 
     @property
     def vllm_venv_dir(self) -> Path:
-        raw = os.getenv("H3_ZONOS3_VLLM_VENV")
-        if raw:
-            return Path(raw).resolve()
-        return (self.runtime.script_dir / ".venvs" / "zonos3-vllm-omni").resolve()
+        return omni_worker.shared_vllm_omni_venv(
+            self.runtime.script_dir,
+            primary_env="H3_VLLM_OMNI_VENV",
+            fallback_env="H3_ZONOS3_VLLM_VENV",
+        ).resolve()
 
     @property
     def uses_vllm_omni(self) -> bool:
@@ -229,14 +232,15 @@ class Zonos3Server:
         )
 
     def _ensure_vllm_venv(self, progress: Callable[[str], None]) -> Path:
+        ref = vllm_omni_ref()
         return worker_env.prepare_venv(
             self.vllm_venv_dir,
             self.data_dir / "vllm_install.log",
-            name="zonos3_vllm_omni",
-            label="ZONOS3-Small (vLLM-Omni)",
-            fingerprint=zonos3_vllm_omni_fingerprint(),
-            ready_marker=ZONOS3_VLLM_OMNI_READY_MARKER,
-            install_commands=zonos3_vllm_omni_install_commands,
+            name="vllm_omni",
+            label="vLLM-Omni (ZONOS3-Small / Haru)",
+            fingerprint=vllm_omni_fingerprint(ref),
+            ready_marker=VLLM_OMNI_READY_MARKER,
+            install_commands=lambda v, uv: vllm_omni_install_commands(v, uv, omni_ref=ref),
             timeout=2400,
             env={**worker_env.compiler_env(), "VLLM_OMNI_TARGET_DEVICE": "cuda"},
             report=progress,

@@ -16,6 +16,7 @@ from h3_app.audio import voice_design as audio_vd
 from h3_app.audio.serving import (
     BACKEND_REMOTE,
     BACKEND_SGLANG_OMNI,
+    BACKEND_VLLM_OMNI,
     BACKEND_ZONOS3_SERVE,
     PRECISION_NVFP4,
     PRECISION_Q8,
@@ -196,6 +197,35 @@ def test_zonos3_ensure_venv_calls_prepare_venv(tmp_path: Path, monkeypatch):
     assert called["kwargs"]["name"] == "zonos3_serve"
     cmds = called["kwargs"]["install_commands"](srv.venv_dir, ["uv"])
     assert cmds[0][:2] == ["uv", "venv"]
+
+
+def test_zonos3_vllm_omni_reuses_shared_vllm_omni_venv(tmp_path: Path, monkeypatch):
+    import h3_requirements
+
+    monkeypatch.delenv("H3_VLLM_OMNI_VENV", raising=False)
+    monkeypatch.delenv("H3_ZONOS3_VLLM_VENV", raising=False)
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+    assert srv.vllm_venv_dir == (tmp_path / "h3" / "vllm-omni-venv").resolve()
+
+    custom = tmp_path / "shared-omni"
+    monkeypatch.setenv("H3_VLLM_OMNI_VENV", str(custom))
+    assert srv.vllm_venv_dir == custom.resolve()
+
+    called: dict[str, object] = {}
+
+    def fake_prepare(venv, log, **kwargs):
+        called["venv"] = venv
+        called["kwargs"] = kwargs
+        return venv / "bin" / "python"
+
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.worker_env.prepare_venv", fake_prepare)
+    py = srv._ensure_vllm_venv(lambda _m: None)
+    assert py == custom.resolve() / "bin" / "python"
+    assert called["venv"] == custom.resolve()
+    assert called["kwargs"]["name"] == "vllm_omni"
+    assert called["kwargs"]["ready_marker"] == h3_requirements.VLLM_OMNI_READY_MARKER
+    assert called["kwargs"]["fingerprint"] == h3_requirements.vllm_omni_fingerprint()
 
 
 def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, monkeypatch):

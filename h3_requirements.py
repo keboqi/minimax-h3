@@ -159,16 +159,18 @@ FISH_REALTIME_THINKER_HF_REPO = "fishaudio/realtime1-mini-thinker"
 FISH_REALTIME_THINKER_HF_REVISION = "ef956067ef3ec89fc59d9391719b5472854d8a59"
 FISH_REALTIME_ATD_HF_REPO = "fishaudio/realtime1-mini-atd"
 FISH_REALTIME_ATD_HF_REVISION = "86d58f08907d3c9f304eff936109f586516fb2d2"
-# Shared vLLM-Omni serving stack for Haru full-duplex Podcast Studio.
-# vLLM-Omni main after v0.34.0 on vLLM 0.34.0: adds native Haru-122B / Haru-122B-NVFP4
-# + Haru-4B Model Runner V2 support (#11069, #11685) and resolved_gpu_memory_utilization,
-# eliminating the external `haru-speech-vllm` plugin (MRv1-only).
-VLLM_OMNI_VERSION = "0.34.0"
-VLLM_OMNI_REPO = "https://github.com/vllm-project/vllm-omni.git"
-VLLM_OMNI_REF = "f2fd25ed47e3fff321b753a221d4f2cf4ba28965"
+# Shared vLLM-Omni serving stack for Haru full-duplex Podcast Studio and ZONOS3-Small
+# (1-GPU INT8 W8A16 Triton MoE on RTX PRO 6000 / Blackwell / Ampere, or 2-GPU BF16).
+# Uses vLLM 0.35.0 + vLLM-Omni PR #12865 (feat/zonos3-small on top of vllm-omni main),
+# which bundles both native MRv2 Haru (haru.yaml / haru_122b.yaml / haru_122b_nvfp4.yaml)
+# and native ZONOS3-Small (zonos3_small.yaml / zonos3_small_1gpu.yaml) in one venv.
+VLLM_OMNI_VERSION = "0.35.0"
+VLLM_OMNI_REPO = "https://github.com/Ryu1845/vllm-omni.git"
+VLLM_OMNI_REF = "202ca42eb2ed6974eb50b78df77175dafb09ab36"
 # ZONOS3-Small (Apache 2.0):
-# - Native CuTe DSL (sm_90a) server for Hopper (H100 / H200).
-# - vLLM-Omni (1-GPU INT8 W8A16) server for Blackwell (RTX PRO 6000 / B200) & Ampere (A100).
+# - Native CuTe DSL (sm_90a) server for Hopper (H100 / H200) — isolated because Zyphra's
+#   pyproject pins huggingface-hub<1.0 and cuda-bindings<13 (cu128).
+# - Non-Hopper GPUs (RTX PRO 6000 / Blackwell / A100) reuse the shared `vllm-omni` venv above.
 ZONOS3_REPO = "https://github.com/Zyphra/ZONOS3-Small.git"
 ZONOS3_HF_REPO = "Zyphra/ZONOS3-Small"
 ZONOS3_PYTHON = "3.12"
@@ -178,12 +180,6 @@ ZONOS3_SMOKE = (
     "from zonos3.serve import main; "
     "assert torch.version.cuda, 'ZONOS3-Small installed CPU-only Torch'; "
     "assert callable(main)"
-)
-ZONOS3_VLLM_MIN_VERSION = "0.35.0"
-ZONOS3_VLLM_OMNI_READY_MARKER = "h3-zonos3-vllm-omni-ready.txt"
-ZONOS3_VLLM_OMNI_SMOKE = (
-    "import torch, vllm, vllm_omni; "
-    "assert torch.version.cuda, 'ZONOS3-Small vLLM-Omni installed CPU-only Torch'"
 )
 VLLM_OMNI_READY_MARKER = "h3-vllm-omni-ready.txt"
 VLLM_OMNI_PYTHON = "3.12"
@@ -211,7 +207,8 @@ VLLM_OMNI_SMOKE = (
     "f'Haru model registry mismatch: {ModelRegistry.models[\"HaruForConditionalGeneration\"]}'; "
     "assert 'vllm_omni.model_executor.models.haru.duplex.plugin' in str(OMNI_PIPELINES['haru'].duplex_plugin); "
     "deploy = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
-    "missing = [n for n in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml') "
+    "missing = [n for n in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml', "
+    "'zonos3_small.yaml', 'zonos3_small_1gpu.yaml') "
     "if not (deploy / n).is_file()]; "
     "assert not missing, f'Missing native deploy configs in {deploy}: {missing}'; "
     "assert callable(main)"
@@ -1129,44 +1126,6 @@ def zonos3_install_commands(
         [*uv_cmd, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", pkg],
         [python, "-c", ZONOS3_SMOKE],
-    ]
-
-
-def zonos3_vllm_omni_fingerprint() -> str:
-    """Fingerprint for the isolated ZONOS3-Small vLLM-Omni environment (Blackwell / A100 / 1-GPU INT8)."""
-    import hashlib
-
-    pins = "|".join((
-        ZONOS3_PYTHON,
-        ZONOS3_VLLM_MIN_VERSION,
-        VLLM_OMNI_REPO,
-        ZONOS3_HF_REPO,
-        TORCH_INDEX,
-        ZONOS3_VLLM_OMNI_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def zonos3_vllm_omni_install_commands(
-    venv: str | Path,
-    uv: str | list[str] = "uv",
-) -> list[list[str]]:
-    """Install commands for the isolated ZONOS3-Small vLLM-Omni server (vLLM >= 0.35.0 + vllm-omni main)."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    uv_cmd = [uv] if isinstance(uv, str) else list(uv)
-    reqs = (
-        f"vllm>={ZONOS3_VLLM_MIN_VERSION}",
-        f"vllm-omni @ git+{VLLM_OMNI_REPO}",
-        "hf-xet>=1.1",
-        "soundfile>=0.13",
-        "requests>=2.32",
-    )
-    return [
-        [*uv_cmd, "venv", "--python", ZONOS3_PYTHON, "--seed", str(base)],
-        [*uv_cmd, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *reqs],
-        [python, "-c", ZONOS3_VLLM_OMNI_SMOKE],
     ]
 
 # AmphionLive-1.0 full-duplex speech server (optional Podcast Studio backend engine).

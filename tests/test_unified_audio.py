@@ -118,6 +118,7 @@ class Zonos3ServingAndProvisioningTests(unittest.TestCase):
         self.assertNotIn("haru-speech-vllm @", joined)
         self.assertIn("find_spec('haru_vllm') is None", h3_requirements.VLLM_OMNI_SMOKE)
         self.assertIn("haru_122b_nvfp4.yaml", h3_requirements.VLLM_OMNI_SMOKE)
+        self.assertIn("zonos3_small_1gpu.yaml", h3_requirements.VLLM_OMNI_SMOKE)
         compile(h3_requirements.VLLM_OMNI_SMOKE, "<vllm-omni-smoke>", "exec")
 
 
