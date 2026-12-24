@@ -697,7 +697,7 @@ if marker not in txt:
                 python = self._ensure_vllm_venv(_emit)
                 model_dir, codec_dir = ensure_zonos3_vllm_weights_local(
                     self.runtime,
-                    self.settings.model_id,
+                    self.settings.resolved_vllm_model_id,
                     hf_token=hf_token,
                     progress=_emit,
                     ram=True,

@@ -464,6 +464,31 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     assert tagged_payload["input"] == "[speaker:1] 收到。"
 
 
+def test_zonos3_resolved_vllm_model_id_defaults_to_nvfp4_repo():
+    from h3_app.audio.serving.config import (
+        DEFAULT_ZONOS3_MODEL_ID,
+        DEFAULT_ZONOS3_NVFP4_MODEL_ID,
+        PRECISION_BF16,
+    )
+
+    nvfp4_cfg = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4)
+    assert nvfp4_cfg.resolved_vllm_model_id == DEFAULT_ZONOS3_NVFP4_MODEL_ID
+    assert "garyswansrs/ZONOS3-Small-NVFP4" in nvfp4_cfg.active_model_label
+
+    q8_cfg = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_Q8)
+    assert q8_cfg.resolved_vllm_model_id == DEFAULT_ZONOS3_MODEL_ID
+
+    bf16_cfg = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_BF16)
+    assert bf16_cfg.resolved_vllm_model_id == DEFAULT_ZONOS3_MODEL_ID
+
+    custom_cfg = Zonos3ServingSettings(
+        backend=BACKEND_VLLM_OMNI,
+        precision=PRECISION_NVFP4,
+        model_id="/dev/shm/ZONOS3-Small-NVFP4",
+    )
+    assert custom_cfg.resolved_vllm_model_id == "/dev/shm/ZONOS3-Small-NVFP4"
+
+
 def test_zonos3_speech_rejects_empty_or_non_wav(tmp_path: Path):
     from h3_app.drama3.serving.server import SpeechRequestError
 

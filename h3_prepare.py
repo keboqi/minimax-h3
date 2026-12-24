@@ -297,7 +297,7 @@ def prepare_zonos3_checkpoint(runtime) -> None:
     if backend == BACKEND_VLLM_OMNI:
         ensure_zonos3_vllm_weights_local(
             runtime,
-            server.settings.model_id,
+            server.settings.resolved_vllm_model_id,
             hf_token=token,
             progress=log,
             ram=True,

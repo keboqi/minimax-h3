@@ -18,7 +18,7 @@ BACKEND_REMOTE = "remote"
 BACKENDS = (BACKEND_ZONOS3_SERVE, BACKEND_VLLM_OMNI, BACKEND_SGLANG_OMNI, BACKEND_REMOTE)
 BACKEND_CHOICES = (
     ("Native zonos3-serve (CuTe DSL · H100 / H200)", BACKEND_ZONOS3_SERVE),
-    ("vLLM-Omni (1-GPU INT8 · RTX PRO 6000 / Blackwell / A100)", BACKEND_VLLM_OMNI),
+    ("vLLM-Omni (1-GPU NVFP4A16 · RTX PRO 6000 / Blackwell / A100)", BACKEND_VLLM_OMNI),
     ("SGLang-Omni (OpenAI-compatible endpoint)", BACKEND_SGLANG_OMNI),
     ("Remote URL / Zyphra Cloud API", BACKEND_REMOTE),
 )
@@ -28,7 +28,7 @@ PRECISION_Q8 = "q8"
 PRECISION_BF16 = "bf16"
 PRECISIONS = (PRECISION_NVFP4, PRECISION_Q8, PRECISION_BF16)
 PRECISION_CHOICES = (
-    ("NVFP4 (default · ~40 GiB VRAM on H100/H200; 1-GPU INT8 Triton on RTX PRO 6000 / Blackwell)", PRECISION_NVFP4),
+    ("NVFP4 (default · ~38 GB disk / ~40 GiB weights · 1× GPU)", PRECISION_NVFP4),
     ("Q8 / INT8 (~73 GiB VRAM · 1× GPU, near-BF16)", PRECISION_Q8),
     ("BF16 (~140 GiB VRAM · 2× GPU)", PRECISION_BF16),
 )
@@ -36,8 +36,10 @@ PRECISION_CHOICES = (
 SETTINGS_KEY = "zonos3_small.serving"
 DEFAULT_ZONOS3_PORT = 8098
 DEFAULT_ZONOS3_MODEL_ID = "Zyphra/ZONOS3-Small"
+DEFAULT_ZONOS3_NVFP4_MODEL_ID = "garyswansrs/ZONOS3-Small-NVFP4"
 MODEL_CHOICES = (
-    ("Zyphra/ZONOS3-Small (Official · 61B MoE / 3.9B active)", DEFAULT_ZONOS3_MODEL_ID),
+    ("garyswansrs/ZONOS3-Small-NVFP4 (Pre-quantized NVFP4A16 · 38 GB · 1-GPU)", DEFAULT_ZONOS3_NVFP4_MODEL_ID),
+    ("Zyphra/ZONOS3-Small (Official · 122 GB BF16 / Hopper zonos3-serve)", DEFAULT_ZONOS3_MODEL_ID),
 )
 DEFAULT_ZONOS3_MAX_STREAMS = 16
 DEFAULT_ZONOS3_KV_PAGES = 1024
@@ -107,13 +109,28 @@ class Zonos3ServingSettings:
         return f"zonos3-serve ({self.precision})"
 
     @property
+    def resolved_vllm_model_id(self) -> str:
+        """Checkpoint repo/path used by vLLM-Omni (auto-selects pre-quantized NVFP4A16 for nvfp4)."""
+        raw = str(self.model_id or "").strip()
+        if not raw or raw.lower() == DEFAULT_ZONOS3_MODEL_ID.lower():
+            if self.precision == PRECISION_NVFP4:
+                return DEFAULT_ZONOS3_NVFP4_MODEL_ID
+            return DEFAULT_ZONOS3_MODEL_ID
+        return raw
+
+    @property
     def active_model_label(self) -> str:
         repo = self.model_id or DEFAULT_ZONOS3_MODEL_ID
         if self.backend == BACKEND_ZONOS3_SERVE:
             return f"{repo} ({self.precision})"
         if self.backend == BACKEND_VLLM_OMNI:
-            mode = "BF16 2-GPU" if self.precision == PRECISION_BF16 else "INT8 1-GPU"
-            return f"{repo} (vLLM-Omni {mode})"
+            vllm_repo = self.resolved_vllm_model_id
+            mode = (
+                "BF16 2-GPU"
+                if self.precision == PRECISION_BF16
+                else ("NVFP4 1-GPU" if self.precision == PRECISION_NVFP4 else "INT8 1-GPU")
+            )
+            return f"{vllm_repo} (vLLM-Omni {mode})"
         if self.backend == BACKEND_SGLANG_OMNI:
             return f"{repo} (SGLang-Omni BF16)"
         return repo
