@@ -566,16 +566,25 @@ if marker not in txt:
             # (`humming-kernels`, non-monolithic NVFP4A16 weight-only MoE; overridable via
             # H3_ZONOS3_NVFP4_MOE_BACKEND, e.g. `humming`, `b12x`, or `auto`).
             moe_backend = os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "humming").strip() or "humming"
+            attn_backend = os.getenv("H3_ZONOS3_ATTN_BACKEND", "TRITON_ATTN").strip()
             try:
                 raw_yaml = Path(out).read_text(encoding="utf-8")
-                lines = [
-                    line for line in raw_yaml.splitlines()
-                    if not line.strip().startswith("quantization:")
-                    and not (moe_backend == "auto" and line.strip().startswith("moe_backend:"))
-                ]
-                patched_yaml = "\n".join(
-                    line.replace("moe_backend: triton", f"moe_backend: {moe_backend}") for line in lines
-                ) + "\n"
+                lines: list[str] = []
+                for line in raw_yaml.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("quantization:"):
+                        continue
+                    if moe_backend == "auto" and stripped.startswith("moe_backend:"):
+                        continue
+                    if stripped.startswith("moe_backend:"):
+                        lines.append(line.replace("moe_backend: triton", f"moe_backend: {moe_backend}"))
+                        if attn_backend:
+                            indent = line[: len(line) - len(line.lstrip())]
+                            lines.append(f"{indent}attention_config:")
+                            lines.append(f"{indent}  backend: {attn_backend}")
+                        continue
+                    lines.append(line)
+                patched_yaml = "\n".join(lines) + "\n"
                 custom_cfg = self.data_dir / "zonos3_small_prequant_1gpu.yaml"
                 custom_cfg.write_text(patched_yaml, encoding="utf-8")
                 return str(custom_cfg)
@@ -672,6 +681,7 @@ if marker not in txt:
                 env["TRITON_CACHE_DIR"] = str(self.cache_dir / "triton")
                 env["TORCHINDUCTOR_CACHE_DIR"] = str(self.cache_dir / "torchinductor")
                 env["VLLM_CACHE_ROOT"] = str(self.cache_dir / "vllm")
+                env["FLASHINFER_WORKSPACE_BASE"] = str(self.cache_dir / "flashinfer")
                 if self.settings.devices:
                     env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
                 prequant = self._is_prequantized_checkpoint(model_dir)
