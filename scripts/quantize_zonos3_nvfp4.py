@@ -104,7 +104,7 @@ def build_quantization_config() -> dict:
             "group_0": {
                 "input_activations": None,
                 "output_activations": None,
-                "targets": ["FusedMoE"],
+                "targets": ["RoutedExperts"],
                 "weights": {
                     "actorder": None,
                     "block_structure": None,
