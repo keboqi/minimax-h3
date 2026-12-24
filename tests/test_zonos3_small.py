@@ -542,3 +542,161 @@ def test_zonos3_speech_rejects_empty_or_non_wav(tmp_path: Path):
     with pytest.raises(SpeechRequestError) as exc2:
         srv.speech({"response_format": "wav"})
     assert exc2.value.no_audio is True
+
+
+def test_zonos3_vllm_deploy_config_general_portable_patching(tmp_path: Path, monkeypatch):
+    import yaml
+
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4))
+    src_yaml = tmp_path / "zonos3_small_1gpu.yaml"
+    src_yaml.write_text(
+        "stages:\n"
+        "  - stage_id: 0\n"
+        "    quantization: int8_per_channel_weight_only\n"
+        "    moe_backend: triton\n"
+        "    gpu_memory_utilization: 0.92\n"
+        "    enforce_eager: false\n"
+        "    compilation_config:\n"
+        "      cudagraph_mode: FULL_AND_PIECEWISE\n"
+        "  - stage_id: 1\n"
+        "    gpu_memory_utilization: 0.06\n"
+        "platforms:\n"
+        "  cuda:\n"
+        "    cuda_mps: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("H3_ZONOS3_CUDA_MPS", raising=False)
+    monkeypatch.delenv("H3_ZONOS3_NVFP4_MOE_BACKEND", raising=False)
+    monkeypatch.delenv("H3_ZONOS3_GPU_MEM_UTIL", raising=False)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (94000, 97800, ""))
+
+    # 1. Pre-quantized with humming available -> humming + TRITON_ATTN + cuda_mps=false + dynamic VRAM cap
+    monkeypatch.setattr(
+        "h3_app.audio.serving.zonos3_client.subprocess.check_output",
+        lambda *_a, **_k: json.dumps({"cfg": str(src_yaml), "has_humming": True}),
+    )
+    prequant_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True))
+    data = yaml.safe_load(prequant_cfg.read_text(encoding="utf-8"))
+    assert data["platforms"]["cuda"]["cuda_mps"] is False
+    assert "quantization" not in data["stages"][0]
+    assert data["stages"][0]["moe_backend"] == "humming"
+    assert data["stages"][0]["attention_config"]["backend"] == "TRITON_ATTN"
+    assert 0.55 <= data["stages"][0]["gpu_memory_utilization"] <= 0.65
+
+    # 2. Pre-quantized when humming is NOT installed -> auto-falls back to emulation
+    monkeypatch.setattr(
+        "h3_app.audio.serving.zonos3_client.subprocess.check_output",
+        lambda *_a, **_k: json.dumps({"cfg": str(src_yaml), "has_humming": False}),
+    )
+    emul_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True))
+    emul_data = yaml.safe_load(emul_cfg.read_text(encoding="utf-8"))
+    assert emul_data["stages"][0]["moe_backend"] == "emulation"
+
+    # 3. Non-prequantized 1-GPU -> disables cuda_mps and caps gpu_memory_utilization to leave Stage-1 headroom
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (80000, 97800, ""))
+    nomps_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=False))
+    nomps_data = yaml.safe_load(nomps_cfg.read_text(encoding="utf-8"))
+    assert nomps_data["platforms"]["cuda"]["cuda_mps"] is False
+    assert nomps_data["stages"][0]["gpu_memory_utilization"] <= 0.76
+
+    # 4. Eager fallback strips compilation_config
+    eager_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True, enforce_eager=True))
+    eager_data = yaml.safe_load(eager_cfg.read_text(encoding="utf-8"))
+    assert eager_data["stages"][0]["enforce_eager"] is True
+    assert "compilation_config" not in eager_data["stages"][0]
+
+    # 5. Explicit H3_ZONOS3_CUDA_MPS=1 opt-in preserves cuda_mps=true
+    monkeypatch.setenv("H3_ZONOS3_CUDA_MPS", "1")
+    optin_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True))
+    optin_data = yaml.safe_load(optin_cfg.read_text(encoding="utf-8"))
+    assert optin_data["platforms"]["cuda"]["cuda_mps"] is True
+
+
+def test_zonos3_vllm_root_cause_extraction_and_fallback_retry(tmp_path: Path, monkeypatch):
+    import io
+
+    # Root cause extractor skips generic orchestrator wrapper and surfaces child error
+    sample_lines = [
+        "INFO Started private MPS",
+        "RuntimeError: Unexpected error from cudaGetDeviceCount(). Error 805: MPS client failed to connect",
+        "RuntimeError: Engine core initialization failed. See root cause above.",
+        "vllm_omni.engine.stage_engine_startup.LocalReplicaStartupError: LLM stage-0 replica-0 exited before READY",
+        "RuntimeError: Orchestrator initialization failed: LLM stage-0 replica-0 exited before READY",
+    ]
+    root = Zonos3Server._extract_startup_root_cause(sample_lines)
+    assert "Error 805" in root
+    assert "Orchestrator initialization failed" not in root
+
+    # Fallback classifier covers MPS, humming/MoE, OOM, and PTX/CUDAGraph
+    plan_mps = Zonos3Server._vllm_startup_fallback_plan(
+        "Error 805: MPS client failed to connect", prequantized=True, current_moe="humming", current_eager=False, current_gpu_scale=1.0
+    )
+    assert plan_mps is not None and plan_mps[1].get("force_disable_mps") is True
+
+    plan_moe = Zonos3Server._vllm_startup_fallback_plan(
+        "RuntimeError: humming fused_moe kernel failed", prequantized=True, current_moe="humming", current_eager=False, current_gpu_scale=1.0
+    )
+    assert plan_moe is not None and plan_moe[1].get("moe_backend_override") == "emulation"
+
+    plan_oom = Zonos3Server._vllm_startup_fallback_plan(
+        "torch.OutOfMemoryError: CUDA out of memory", prequantized=True, current_moe="humming", current_eager=False, current_gpu_scale=1.0
+    )
+    assert plan_oom is not None and plan_oom[1].get("enforce_eager") is True and plan_oom[1].get("gpu_util_scale", 1.0) < 1.0
+
+    # End-to-end ensure_ready() retries automatically on humming failure and scrubs CUDA_MPS_* env vars
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4))
+    fake_model_dir = tmp_path / "models" / "zonos3_serving" / "nvfp4"
+    fake_codec_dir = tmp_path / "models" / "zonos3_serving" / "zac1_hf"
+    fake_model_dir.mkdir(parents=True)
+    fake_codec_dir.mkdir(parents=True)
+    (fake_model_dir / "config.json").write_text('{"quantization_config": {"quant_method": "compressed-tensors"}}', encoding="utf-8")
+
+    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", "/tmp/stale-mps")
+    monkeypatch.delenv("H3_ZONOS3_CUDA_MPS", raising=False)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
+    monkeypatch.setattr(srv, "_ensure_vllm_venv", lambda _p: tmp_path / "vllm-venv" / "bin" / "python")
+    monkeypatch.setattr(srv, "_ensure_vllm_prequant_backbone_patch", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "h3_app.audio.serving.zonos3_client.ensure_zonos3_vllm_weights_local",
+        lambda *_a, **_k: (fake_model_dir, fake_codec_dir),
+    )
+
+    resolve_calls: list[dict] = []
+
+    def fake_resolve(_py, **kwargs):
+        resolve_calls.append(kwargs)
+        return str(tmp_path / f"cfg_{len(resolve_calls)}.yaml")
+
+    monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", fake_resolve)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (94000, 97800, ""))
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)
+
+    launches: list[dict] = []
+
+    class _FailThenSucceedProc:
+        def __init__(self, idx: int):
+            self.pid = 30000 + idx
+            self.idx = idx
+            self.returncode = 1 if idx == 1 else None
+            self.stdout = io.StringIO("RuntimeError: humming kernel unsupported on this GPU\n" if idx == 1 else "ready\n")
+
+        def poll(self):
+            return self.returncode
+
+    def fake_popen(cmd, **kwargs):
+        idx = len(launches) + 1
+        launches.append({"cmd": cmd, "env": dict(kwargs.get("env") or {})})
+        return _FailThenSucceedProc(idx)
+
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(srv, "healthy", lambda: len(launches) >= 2)
+
+    srv.ensure_ready(lambda: None, evict=False)
+    assert len(launches) == 2
+    assert "CUDA_MPS_PIPE_DIRECTORY" not in launches[0]["env"]
+    assert resolve_calls[0].get("moe_backend_override") is None
+    assert resolve_calls[1].get("moe_backend_override") == "emulation"
+    srv.process = None

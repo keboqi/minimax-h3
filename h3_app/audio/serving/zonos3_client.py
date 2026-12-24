@@ -32,6 +32,7 @@ from typing import Any, Callable
 
 import requests
 from requests.adapters import HTTPAdapter
+import yaml
 
 from h3_app.drama3.serving.server import SpeechRequestError
 from h3_app.errors import H3Error
@@ -620,13 +621,25 @@ if marker not in txt:
             pass
 
     @staticmethod
-    def _recommended_prequant_gpu_util() -> str:
-        """Target a ~58 GiB Stage-0 budget (40.3 GiB NVFP4 weights + ~18 GiB KV cache)
-        across GPU sizes, safely capped below current free VRAM minus Stage-1 headroom."""
+    def _recommended_gpu_util(
+        *,
+        prequantized: bool,
+        base_util: float = 0.92,
+        scale: float = 1.0,
+    ) -> float:
+        """Compute a safe Stage-0 `gpu_memory_utilization` across GPU sizes and hosts.
+
+        - Pre-quantized NVFP4A16 targets ~58 GiB (40.3 GiB weights + ~18 GiB KV cache).
+        - Non-prequantized 1-GPU (online INT8) starts from `base_util` (default 0.92).
+        Both are capped below current free VRAM minus Stage-1 headroom (~7 GiB) so Stage-1
+        (ZAC-1 codec decoder) + CUDA context never OOM on 80–192 GiB GPUs.
+        """
         override = os.getenv("H3_ZONOS3_GPU_MEM_UTIL", "").strip()
         if override:
-            return override
-        target_gib = 58.0
+            try:
+                return round(max(0.30, min(0.95, float(override) * scale)), 2)
+            except ValueError:
+                pass
         stage1_reserve_gib = 7.0
         try:
             mem = gpu_memory()
@@ -635,27 +648,123 @@ if marker not in txt:
         if mem is not None and len(mem) >= 2 and mem[1] > 0:
             free_gib = mem[0] / 1024.0
             total_gib = mem[1] / 1024.0
-            desired = target_gib / total_gib
+            desired = (58.0 / total_gib) if prequantized else float(base_util)
             max_safe = max(0.45, (free_gib - stage1_reserve_gib) / total_gib)
-            util = max(0.35, min(0.88, desired, max_safe))
-            return f"{util:.2f}"
-        return "0.62"
+            cap = 0.88 if prequantized else 0.92
+            util = max(0.35, min(cap, desired, max_safe)) * scale
+            return round(max(0.35, min(cap, util)), 2)
+        fallback = 0.62 if prequantized else float(base_util)
+        return round(max(0.35, min(0.92, fallback * scale)), 2)
 
-    def _resolve_vllm_deploy_config(self, python: Path, *, prequantized: bool = False) -> str | None:
-        devices = [d.strip() for d in str(self.settings.devices or "0").split(",") if d.strip()]
-        preferred = (
-            "zonos3_small.yaml"
-            if (len(devices) >= 2 or self.settings.precision == PRECISION_BF16)
-            else "zonos3_small_1gpu.yaml"
+    @staticmethod
+    def _recommended_prequant_gpu_util() -> str:
+        return f"{Zonos3Server._recommended_gpu_util(prequantized=True):.2f}"
+
+    @staticmethod
+    def _vllm_mps_requested() -> bool:
+        return os.getenv("H3_ZONOS3_CUDA_MPS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+    @staticmethod
+    def _extract_startup_root_cause(lines: list[str] | deque[str]) -> str:
+        """Extract the earliest concrete worker/CUDA error before generic orchestrator wrappers."""
+        ignore_tokens = (
+            "orchestrator initialization failed",
+            "engine core initialization failed",
+            "localreplicastartuperror",
+            "exited before ready",
+            "failed to close private mps server",
+            "past_key_values` is part of",
         )
+        error_tokens = (
+            "runtimeerror:",
+            "valueerror:",
+            "assertionerror:",
+            "modulenotfounderror:",
+            "importerror:",
+            "outofmemoryerror:",
+            "cuda out of memory",
+            "error 805:",
+            "cudaerror",
+            "unsupported toolchain",
+            "ptx",
+            "not enough memory",
+            "no available memory for the cache blocks",
+        )
+        hits: list[str] = []
+        for line in lines:
+            low = line.lower()
+            if any(tok in low for tok in ignore_tokens):
+                continue
+            if any(tok in low for tok in error_tokens):
+                if line not in hits:
+                    hits.append(line)
+                if len(hits) >= 3:
+                    break
+        return "\n".join(hits)
+
+    @staticmethod
+    def _vllm_startup_fallback_plan(
+        log_text: str,
+        *,
+        prequantized: bool,
+        current_moe: str,
+        current_eager: bool,
+        current_gpu_scale: float,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Classify recoverable vLLM-Omni Stage-0 startup crashes into a universal safe-mode retry."""
+        low = log_text.lower()
+        if "error 805" in low or "mps client failed to connect" in low or "nvidia-cuda-mps-control" in low:
+            return ("CUDA MPS is unsupported in this environment; retrying with cuda_mps=false", {"force_disable_mps": True})
+        if prequantized and current_moe != "emulation" and any(
+            tok in low for tok in ("humming", "fused_moe", "marlin", "cutlass", "b12x", "moe_backend")
+        ):
+            return (
+                f"MoE backend '{current_moe}' failed during startup; retrying with portable Triton NVFP4 emulation",
+                {"moe_backend_override": "emulation"},
+            )
+        if any(
+            tok in low
+            for tok in ("outofmemoryerror", "cuda out of memory", "not enough memory", "no available memory for the cache blocks")
+        ) and (not current_eager or current_gpu_scale > 0.89):
+            return (
+                "Stage-0 hit GPU OOM during startup; retrying with enforce_eager=true and reduced VRAM budget",
+                {"enforce_eager": True, "gpu_util_scale": 0.88},
+            )
+        if not current_eager and any(
+            tok in low
+            for tok in ("_vllm_fa2_c", "flash_attn", "unsupported toolchain", "ptx", "cudagraph", "torch.compile", "inductor")
+        ):
+            return (
+                "CUDA kernel/graph compilation failed during startup; retrying with TRITON_ATTN + enforce_eager=true",
+                {"attn_backend_override": "TRITON_ATTN", "enforce_eager": True},
+            )
+        return None
+
+    def _resolve_vllm_deploy_config(
+        self,
+        python: Path,
+        *,
+        prequantized: bool = False,
+        enforce_eager: bool = False,
+        moe_backend_override: str | None = None,
+        attn_backend_override: str | None = None,
+        gpu_util_scale: float = 1.0,
+        force_disable_mps: bool = False,
+    ) -> str | None:
+        devices = [d.strip() for d in str(self.settings.devices or "0").split(",") if d.strip()]
+        is_multi_gpu = len(devices) >= 2 or self.settings.precision == PRECISION_BF16
+        preferred = "zonos3_small.yaml" if is_multi_gpu else "zonos3_small_1gpu.yaml"
         probe = (
-            "import pathlib, vllm_omni; "
+            "import importlib.util, json, pathlib, vllm_omni; "
             f"d = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
             f"p = d / {preferred!r}; "
-            "print(p if p.is_file() else (d / 'zonos3_small_1gpu.yaml' if (d / 'zonos3_small_1gpu.yaml').is_file() else ''))"
+            "cfg = str(p if p.is_file() else (d / 'zonos3_small_1gpu.yaml' if (d / 'zonos3_small_1gpu.yaml').is_file() else '')); "
+            "has_humming = importlib.util.find_spec('humming') is not None; "
+            "print(json.dumps({'cfg': cfg, 'has_humming': has_humming}))"
         )
+        has_humming = True
         try:
-            out = subprocess.check_output(
+            raw_probe = subprocess.check_output(
                 [str(python), "-c", probe],
                 env=worker_env.worker_env(),
                 text=True,
@@ -664,43 +773,108 @@ if marker not in txt:
             ).strip()
         except (OSError, subprocess.SubprocessError):
             return None
+        if not raw_probe:
+            return None
+        if raw_probe.startswith("{"):
+            try:
+                import json as _json
+
+                parsed = _json.loads(raw_probe)
+                out = str(parsed.get("cfg") or "").strip()
+                has_humming = bool(parsed.get("has_humming", True))
+            except Exception:
+                out = raw_probe
+        else:
+            out = raw_probe
         if not out:
             return None
-        if prequantized:
-            # Strip online `quantization: int8_per_channel_weight_only` and use `humming`
-            # (`humming-kernels`, non-monolithic NVFP4A16 weight-only MoE; overridable via
-            # H3_ZONOS3_NVFP4_MOE_BACKEND, e.g. `humming`, `b12x`, or `auto`).
-            moe_backend = os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "humming").strip() or "humming"
-            attn_backend = os.getenv("H3_ZONOS3_ATTN_BACKEND", "TRITON_ATTN").strip()
-            gpu_util = self._recommended_prequant_gpu_util()
-            try:
-                raw_yaml = Path(out).read_text(encoding="utf-8")
-                lines: list[str] = []
-                for line in raw_yaml.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("quantization:"):
-                        continue
-                    if stripped == "gpu_memory_utilization: 0.92":
-                        indent = line[: len(line) - len(line.lstrip())]
-                        lines.append(f"{indent}gpu_memory_utilization: {gpu_util}")
-                        continue
-                    if moe_backend == "auto" and stripped.startswith("moe_backend:"):
-                        continue
-                    if stripped.startswith("moe_backend:"):
-                        lines.append(line.replace("moe_backend: triton", f"moe_backend: {moe_backend}"))
-                        if attn_backend:
-                            indent = line[: len(line) - len(line.lstrip())]
-                            lines.append(f"{indent}attention_config:")
-                            lines.append(f"{indent}  backend: {attn_backend}")
-                        continue
-                    lines.append(line)
-                patched_yaml = "\n".join(lines) + "\n"
-                custom_cfg = self.data_dir / "zonos3_small_prequant_1gpu.yaml"
-                custom_cfg.write_text(patched_yaml, encoding="utf-8")
-                return str(custom_cfg)
-            except OSError:
-                return out
-        return out
+
+        # Private CUDA MPS (`cuda_mps: true` in upstream `zonos3_small_1gpu.yaml`) fails with
+        # `Error 805: MPS client failed to connect` inside container/gVisor runtimes (e.g. Modal,
+        # Docker without `--ipc=host`) where `nvidia-cuda-mps-control` exists on PATH. Disable it
+        # by default unless explicitly opted in via `H3_ZONOS3_CUDA_MPS=1`.
+        enable_mps = self._vllm_mps_requested() and not force_disable_mps
+        env_moe = os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "").strip()
+        default_moe = "humming" if has_humming else "emulation"
+        moe_backend = (moe_backend_override or env_moe or default_moe).strip() or default_moe
+        attn_backend = (
+            attn_backend_override
+            if attn_backend_override is not None
+            else os.getenv("H3_ZONOS3_ATTN_BACKEND", "TRITON_ATTN").strip()
+        )
+
+        try:
+            data = yaml.safe_load(Path(out).read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            return out
+        if not isinstance(data, dict):
+            return out
+
+        modified = False
+        platforms = data.get("platforms")
+        if isinstance(platforms, dict):
+            cuda_plat = platforms.get("cuda")
+            if isinstance(cuda_plat, dict) and cuda_plat.get("cuda_mps") is True and not enable_mps:
+                cuda_plat["cuda_mps"] = False
+                modified = True
+
+        stages = data.get("stages")
+        stage0 = stages[0] if isinstance(stages, list) and stages and isinstance(stages[0], dict) else None
+        if stage0 is not None:
+            if not is_multi_gpu:
+                base_util = float(stage0.get("gpu_memory_utilization") or 0.92)
+                new_util = self._recommended_gpu_util(
+                    prequantized=prequantized,
+                    base_util=base_util,
+                    scale=gpu_util_scale,
+                )
+                if abs(new_util - base_util) >= 0.005:
+                    stage0["gpu_memory_utilization"] = new_util
+                    modified = True
+
+            if prequantized:
+                if "quantization" in stage0:
+                    stage0.pop("quantization", None)
+                    modified = True
+                if moe_backend == "auto":
+                    stage0.pop("moe_backend", None)
+                else:
+                    stage0["moe_backend"] = moe_backend
+                modified = True
+                if attn_backend:
+                    attn_cfg = stage0.get("attention_config")
+                    if not isinstance(attn_cfg, dict):
+                        attn_cfg = {}
+                    attn_cfg["backend"] = attn_backend
+                    stage0["attention_config"] = attn_cfg
+                    modified = True
+            elif attn_backend_override:
+                attn_cfg = stage0.get("attention_config")
+                if not isinstance(attn_cfg, dict):
+                    attn_cfg = {}
+                attn_cfg["backend"] = attn_backend_override
+                stage0["attention_config"] = attn_cfg
+                modified = True
+
+            if enforce_eager:
+                stage0["enforce_eager"] = True
+                stage0.pop("compilation_config", None)
+                modified = True
+
+        if not modified:
+            return out
+
+        suffix = "prequant" if prequantized else Path(out).stem
+        if enforce_eager:
+            suffix += "_eager"
+        if moe_backend_override:
+            suffix += f"_{moe_backend_override}"
+        custom_cfg = self.data_dir / f"zonos3_small_{suffix}_resolved.yaml"
+        try:
+            custom_cfg.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+            return str(custom_cfg)
+        except OSError:
+            return out
 
     def _effective_local_backend(self, progress: Callable[[str], None]) -> str:
         if self.settings.backend == BACKEND_VLLM_OMNI:
@@ -775,9 +949,16 @@ if marker not in txt:
             env["ZONOS3_CACHE"] = str(self.cache_dir)
             env["QUACK_CACHE_DIR"] = str(self.cute_cache_dir)
 
+            vllm_python: Path | None = None
+            vllm_model_dir: Path | None = None
+            vllm_prequant = False
+            vllm_stage_init_timeout = max(300, int(os.getenv("H3_ZONOS3_STAGE_INIT_TIMEOUT", "1800") or "1800"))
+            vllm_overrides: dict[str, Any] = {}
+            max_attempts = 2 if target_backend == BACKEND_VLLM_OMNI else 1
+
             if target_backend == BACKEND_VLLM_OMNI:
-                python = self._ensure_vllm_venv(_emit)
-                model_dir, codec_dir = ensure_zonos3_vllm_weights_local(
+                vllm_python = self._ensure_vllm_venv(_emit)
+                vllm_model_dir, codec_dir = ensure_zonos3_vllm_weights_local(
                     self.runtime,
                     self.settings.resolved_vllm_model_id,
                     hf_token=hf_token,
@@ -795,34 +976,13 @@ if marker not in txt:
                 env["FLASHINFER_WORKSPACE_BASE"] = str(self.cache_dir / "flashinfer")
                 if self.settings.devices:
                     env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
-                prequant = self._is_prequantized_checkpoint(model_dir)
-                if prequant:
-                    self._ensure_vllm_prequant_backbone_patch(python, _emit)
-                deploy_cfg = self._resolve_vllm_deploy_config(python, prequantized=prequant)
-                stage_init_timeout = max(300, int(os.getenv("H3_ZONOS3_STAGE_INIT_TIMEOUT", "1800") or "1800"))
-                cmd = [
-                    str(python),
-                    "-m",
-                    "vllm.entrypoints.cli.main",
-                    "serve",
-                    str(model_dir),
-                    "--served-model-name",
-                    ZONOS3_HF_REPO,
-                    "--omni",
-                    "--stage-init-timeout",
-                    str(stage_init_timeout),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(self.settings.port),
-                ]
-                if deploy_cfg:
-                    cmd.extend(["--deploy-config", deploy_cfg])
+                if not self._vllm_mps_requested():
+                    env.pop("CUDA_MPS_PIPE_DIRECTORY", None)
+                    env.pop("CUDA_MPS_LOG_DIRECTORY", None)
+                vllm_prequant = self._is_prequantized_checkpoint(vllm_model_dir)
+                if vllm_prequant:
+                    self._ensure_vllm_prequant_backbone_patch(vllm_python, _emit)
                 log_path = self.data_dir / "zonos3_vllm_omni.log"
-                _emit(
-                    f"Starting ZONOS3-Small via vLLM-Omni ({Path(deploy_cfg).name if deploy_cfg else 'default'}) "
-                    f"on port {self.settings.port}… ({_vram_disk_summary(self.data_dir)})"
-                )
             else:
                 python = self._ensure_venv(_emit)
                 model_artifact = self.settings.model_id or ZONOS3_HF_REPO
@@ -857,81 +1017,144 @@ if marker not in txt:
                     f"({_vram_disk_summary(self.data_dir)})"
                 )
 
-            self.process = subprocess.Popen(
-                cmd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                start_new_session=True,
-            )
-
-            tail_lines: deque[str] = deque(maxlen=40)
-            last_status: list[str] = [""]
-            stream_lock = threading.Lock()
-
-            def _pump_logs(proc: subprocess.Popen, path: Path) -> None:
-                stream = getattr(proc, "stdout", None)
-                if stream is None:
-                    return
-                try:
-                    with path.open("a", encoding="utf-8", errors="replace") as fp:
-                        for raw_line in stream:
-                            fp.write(raw_line)
-                            fp.flush()
-                            cleaned = _clean_log_line(raw_line)
-                            if cleaned:
-                                print(f"[zonos3] {cleaned}", flush=True)
-                                with stream_lock:
-                                    tail_lines.append(cleaned)
-                                    last_status[0] = cleaned
-                except OSError:
-                    pass
-
-            threading.Thread(target=_pump_logs, args=(self.process, log_path), daemon=True).start()
-
-            startup_budget = max(900.0, float(os.getenv("H3_ZONOS3_STAGE_INIT_TIMEOUT", "1800") or "1800") + 120.0)
-            deadline = time.monotonic() + startup_budget
-            last_report_at = 0.0
-            last_reported_msg = ""
-            while time.monotonic() < deadline:
-                check_cancelled()
-                if self.process.poll() is not None:
-                    with stream_lock:
-                        tail = "\n".join(tail_lines)
-                    if not tail:
-                        try:
-                            tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1600:]
-                        except OSError:
-                            pass
-                    raise H3Error(
-                        f"{self.label} exited with code {self.process.returncode}. "
-                        f"Tail of {log_path}:\n{tail}"
+            startup_budget = max(900.0, float(vllm_stage_init_timeout) + 120.0)
+            for attempt in range(max_attempts):
+                if target_backend == BACKEND_VLLM_OMNI:
+                    assert vllm_python is not None and vllm_model_dir is not None
+                    if vllm_overrides.get("force_disable_mps"):
+                        env.pop("CUDA_MPS_PIPE_DIRECTORY", None)
+                        env.pop("CUDA_MPS_LOG_DIRECTORY", None)
+                    deploy_cfg = self._resolve_vllm_deploy_config(
+                        vllm_python,
+                        prequantized=vllm_prequant,
+                        **vllm_overrides,
                     )
-                if self.healthy():
-                    persist_caches()
-                    _emit(f"ZONOS3-Small ({self.label}) ready · {_vram_disk_summary(self.data_dir)}")
-                    return
-                now = time.monotonic()
-                if now - last_report_at >= 2.5:
-                    with stream_lock:
-                        snippet = last_status[0][:140]
-                    stats = _vram_disk_summary(self.data_dir)
-                    msg = f"Loading ZONOS3-Small ({self.label})"
-                    if stats:
-                        msg += f" · {stats}"
-                    if snippet:
-                        msg += f" · {snippet}"
-                    if msg != last_reported_msg:
-                        progress(msg)
-                        last_reported_msg = msg
-                    last_report_at = now
-                time.sleep(1.0)
-            self.stop()
-            raise H3Error(f"Timed out waiting for ZONOS3-Small ({self.label}) to become healthy at {self.base_url}.")
+                    cmd = [
+                        str(vllm_python),
+                        "-m",
+                        "vllm.entrypoints.cli.main",
+                        "serve",
+                        str(vllm_model_dir),
+                        "--served-model-name",
+                        ZONOS3_HF_REPO,
+                        "--omni",
+                        "--stage-init-timeout",
+                        str(vllm_stage_init_timeout),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(self.settings.port),
+                    ]
+                    if deploy_cfg:
+                        cmd.extend(["--deploy-config", deploy_cfg])
+                    _emit(
+                        f"Starting ZONOS3-Small via vLLM-Omni ({Path(deploy_cfg).name if deploy_cfg else 'default'}) "
+                        f"on port {self.settings.port}… ({_vram_disk_summary(self.data_dir)})"
+                    )
+
+                self.process = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    start_new_session=True,
+                )
+
+                attempt_lines: deque[str] = deque(maxlen=600)
+                tail_lines: deque[str] = deque(maxlen=40)
+                last_status: list[str] = [""]
+                stream_lock = threading.Lock()
+
+                def _pump_logs(proc: subprocess.Popen, path: Path) -> None:
+                    stream = getattr(proc, "stdout", None)
+                    if stream is None:
+                        return
+                    try:
+                        with path.open("a", encoding="utf-8", errors="replace") as fp:
+                            for raw_line in stream:
+                                fp.write(raw_line)
+                                fp.flush()
+                                cleaned = _clean_log_line(raw_line)
+                                if cleaned:
+                                    print(f"[zonos3] {cleaned}", flush=True)
+                                    with stream_lock:
+                                        attempt_lines.append(cleaned)
+                                        tail_lines.append(cleaned)
+                                        last_status[0] = cleaned
+                    except OSError:
+                        pass
+
+                pump_thread = threading.Thread(target=_pump_logs, args=(self.process, log_path), daemon=True)
+                pump_thread.start()
+
+                deadline = time.monotonic() + startup_budget
+                last_report_at = 0.0
+                last_reported_msg = ""
+                retry_needed = False
+                while time.monotonic() < deadline:
+                    check_cancelled()
+                    if self.process.poll() is not None:
+                        pump_thread.join(timeout=1.5)
+                        with stream_lock:
+                            captured = list(attempt_lines)
+                            tail = "\n".join(tail_lines)
+                        if not tail:
+                            try:
+                                tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1600:]
+                            except OSError:
+                                pass
+                        if target_backend == BACKEND_VLLM_OMNI and attempt + 1 < max_attempts:
+                            current_moe = str(
+                                vllm_overrides.get("moe_backend_override")
+                                or os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "humming")
+                            )
+                            plan = self._vllm_startup_fallback_plan(
+                                "\n".join(captured) or tail,
+                                prequantized=vllm_prequant,
+                                current_moe=current_moe,
+                                current_eager=bool(vllm_overrides.get("enforce_eager")),
+                                current_gpu_scale=float(vllm_overrides.get("gpu_util_scale", 1.0)),
+                            )
+                            if plan is not None:
+                                reason, next_overrides = plan
+                                _emit(f"vLLM-Omni startup failed ({reason})…")
+                                vllm_overrides.update(next_overrides)
+                                self.process = None
+                                retry_needed = True
+                                break
+                        root_cause = self._extract_startup_root_cause(captured)
+                        cause_block = f"Root cause:\n{root_cause}\n\n" if root_cause else ""
+                        raise H3Error(
+                            f"{self.label} exited with code {self.process.returncode}.\n"
+                            f"{cause_block}Tail of {log_path}:\n{tail}"
+                        )
+                    if self.healthy():
+                        persist_caches()
+                        _emit(f"ZONOS3-Small ({self.label}) ready · {_vram_disk_summary(self.data_dir)}")
+                        return
+                    now = time.monotonic()
+                    if now - last_report_at >= 2.5:
+                        with stream_lock:
+                            snippet = last_status[0][:140]
+                        stats = _vram_disk_summary(self.data_dir)
+                        msg = f"Loading ZONOS3-Small ({self.label})"
+                        if stats:
+                            msg += f" · {stats}"
+                        if snippet:
+                            msg += f" · {snippet}"
+                        if msg != last_reported_msg:
+                            progress(msg)
+                            last_reported_msg = msg
+                        last_report_at = now
+                    time.sleep(1.0)
+                if retry_needed:
+                    continue
+                self.stop()
+                raise H3Error(f"Timed out waiting for ZONOS3-Small ({self.label}) to become healthy at {self.base_url}.")
 
     def stop(self) -> None:
         with self._lock:
