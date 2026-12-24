@@ -578,15 +578,6 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             raise H3Error("No speech was found in this source.")
         transcript = {"segments": found, "speakers": {speaker: "" for speaker in
                                                       dict.fromkeys(s["speaker"] for s in found)}}
-    elif request.pipeline == PIPELINE_ZONOS3:
-        translating = request.translate and str(request.target_language or "").strip() != SAME_LANGUAGE
-        settings.update(
-            language=_language(request.source_language),
-            target=str(request.target_language or "").strip() if translating else "",
-            drama3_tags=bool(request.drama3_tags),
-        )
-        if str(request.notes or "").strip():
-            settings["notes"] = str(request.notes).strip()
     elif request.pipeline == PIPELINE_NEMOTRON:
         duration = float(session.data.get("duration") or 0.0)
         upload = _ffmpeg(["-i", str(speech), "-ac", "1", "-ar", str(nemotron.UPLOAD_RATE), "-c:a", "pcm_s16le"],
