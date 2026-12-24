@@ -2001,7 +2001,7 @@
         : "—";
       const pathCell = h("td", {class: "mono path"},
         item.path,
-        managed && item.repo ? h("span", {class: "models-repo-sub", text: item.repo}) : null);
+        item.repo ? h("span", {class: "models-repo-sub", text: item.repo}) : null);
 
       return h("tr", {class: checked ? "is-selected" : ""},
         h("td", {class: "models-check-col"},

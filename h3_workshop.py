@@ -205,11 +205,518 @@ def _vidu_s3_spec(task: str, variant: str, description: str) -> SnapshotSpec:
     )
 
 
+def _vidu_s3_text_encoder_path(root: Path) -> Path:
+    from h3_app.vidu_s3 import policy
+
+    return policy.text_encoder_dir(root)
+
+
+def _vidu_s3_text_encoder_ready(root: Path) -> bool:
+    from h3_app.vidu_s3 import policy
+
+    return policy.has_safetensors_bundle(policy.text_encoder_dir(root))
+
+
+def _vidu_s3_text_encoder_download(root: Path) -> None:
+    from huggingface_hub import snapshot_download
+    from h3_requirements import VIDU_S3_TEXT_ENCODER_REPO
+
+    target = _vidu_s3_text_encoder_path(root)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(VIDU_S3_TEXT_ENCODER_REPO, local_dir=str(target), token=os.environ.get("HF_TOKEN") or None)
+
+
+def _vidu_s3_video_vae_path(root: Path) -> Path:
+    from h3_app.vidu_s3 import policy
+
+    return policy.video_vae_path(root).parent
+
+
+def _vidu_s3_video_vae_ready(root: Path) -> bool:
+    from h3_app.vidu_s3 import policy
+
+    vae = policy.video_vae_path(root)
+    return vae.is_file() and vae.stat().st_size > 1_000_000
+
+
+def _vidu_s3_video_vae_download(root: Path) -> None:
+    from huggingface_hub import hf_hub_download
+    from h3_requirements import VIDU_S3_VIDEO_VAE_FILE, VIDU_S3_VIDEO_VAE_REPO
+
+    target = _vidu_s3_video_vae_path(root)
+    target.mkdir(parents=True, exist_ok=True)
+    hf_hub_download(
+        VIDU_S3_VIDEO_VAE_REPO,
+        VIDU_S3_VIDEO_VAE_FILE,
+        local_dir=str(target),
+        token=os.environ.get("HF_TOKEN") or None,
+    )
+
+
+def _vidu_s3_wav2vec_path(root: Path) -> Path:
+    from h3_app.vidu_s3 import policy
+
+    return policy.wav2vec_dir(root)
+
+
+def _vidu_s3_wav2vec_ready(root: Path) -> bool:
+    from h3_app.vidu_s3 import policy
+
+    target = policy.wav2vec_dir(root)
+    return (target / "config.json").is_file() and any(
+        (target / name).is_file() for name in ("pytorch_model.bin", "model.safetensors")
+    )
+
+
+def _vidu_s3_wav2vec_download(root: Path) -> None:
+    from huggingface_hub import snapshot_download
+    from h3_requirements import VIDU_S3_WAV2VEC_REPO
+
+    target = _vidu_s3_wav2vec_path(root)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(VIDU_S3_WAV2VEC_REPO, local_dir=str(target), token=os.environ.get("HF_TOKEN") or None)
+
+
+def _s2pro_settings(root: Path):
+    from h3_app.audio.serving.s2pro import S2ProSettings
+
+    return S2ProSettings(
+        venv=Path(),
+        data_dir=root.parent / "s2pro-serving",
+        model_root=root / "s2pro_serving",
+    )
+
+
+def _s2pro_path(root: Path) -> Path:
+    return _s2pro_settings(root).model_dir
+
+
+def _s2pro_ready(root: Path) -> bool:
+    from h3_requirements import S2_PRO_HF_REVISION
+
+    marker = _s2pro_path(root) / ".h3-complete"
+    return marker.is_file() and marker.read_text(encoding="utf-8").strip() == S2_PRO_HF_REVISION
+
+
+def _s2pro_download(root: Path) -> None:
+    from h3_app.audio.serving.s2pro import ensure_s2pro_model
+
+    ensure_s2pro_model(
+        _s2pro_settings(root),
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _zonos3_slug(repo_id: str) -> str:
+    import re
+
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_id).strip("_") or "zonos3_small"
+
+
+def _zonos3_path(repo_id: str, root: Path) -> Path:
+    return root / "zonos3_serving" / _zonos3_slug(repo_id)
+
+
+def _zonos3_ready(repo_id: str, root: Path) -> bool:
+    return (_zonos3_path(repo_id, root) / ".h3-complete").is_file()
+
+
+def _zonos3_download(repo_id: str, root: Path) -> None:
+    from types import SimpleNamespace
+    from h3_app.audio.serving.zonos3_client import ensure_zonos3_vllm_weights_local
+
+    ensure_zonos3_vllm_weights_local(
+        SimpleNamespace(comfy_dir=root.parent),
+        repo_id,
+        hf_token=os.environ.get("HF_TOKEN"),
+        progress=lambda message: print(f"[workshop] {message}", flush=True),
+        ram=False,
+    )
+
+
+def _zonos3_codec_path(root: Path) -> Path:
+    return root / "zonos3_serving" / "zac1_hf"
+
+
+def _zonos3_codec_ready(root: Path) -> bool:
+    return (_zonos3_codec_path(root) / ".h3-complete").is_file()
+
+
+def _zonos3_codec_download(root: Path) -> None:
+    from huggingface_hub import snapshot_download
+    from h3_app.audio.serving.zonos3_client import (
+        ZONOS3_CODEC_HF_REPO,
+        ZONOS3_COMPLETE_MARKER,
+        _ensure_zac1_teacher_config,
+    )
+
+    target = _zonos3_codec_path(root)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        repo_id=ZONOS3_CODEC_HF_REPO,
+        local_dir=str(target),
+        ignore_patterns=["model.safetensors"],
+        token=os.environ.get("HF_TOKEN") or None,
+    )
+    _ensure_zac1_teacher_config(target)
+    (target / ZONOS3_COMPLETE_MARKER).write_text(f"{ZONOS3_CODEC_HF_REPO}\n", encoding="utf-8")
+
+
+def _amphion_path(folder: str, root: Path) -> Path:
+    return root / "amphionlive_serving" / folder
+
+
+def _amphion_ready(folder: str, root: Path) -> bool:
+    return (_amphion_path(folder, root) / ".h3-complete").is_file()
+
+
+def _amphion_download(checkpoint: str, root: Path) -> None:
+    from h3_app.podcast import amphion_serving
+
+    amphion_serving.ensure_amphion_assets_local(
+        checkpoint,
+        root,
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _amphion_component_download(repo_id: str, folder: str, allow_patterns: list[str] | None, size_gb: float, root: Path) -> None:
+    from h3_app.podcast import amphion_serving
+
+    amphion_serving._download_hf_snapshot(
+        repo_id,
+        _amphion_path(folder, root),
+        allow_patterns=allow_patterns,
+        size_gb=size_gb,
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _amphion_spec(checkpoint: str, description: str) -> SnapshotSpec:
+    from h3_app.podcast import amphion_serving
+
+    repo_id, folder, gb = amphion_serving.AMPHION_CHECKPOINTS[checkpoint]
+    return SnapshotSpec(
+        "Podcast (AmphionLive)",
+        repo_id,
+        f"{description} (~{gb:.0f} GiB VRAM)",
+        partial(_amphion_path, folder),
+        partial(_amphion_ready, folder),
+        partial(_amphion_download, checkpoint),
+    )
+
+
+def _fish_realtime_path(repo_id: str, revision: str, root: Path) -> Path:
+    return root / "fish_realtime_serving" / f"{repo_id.replace('/', '--')}--{revision[:12]}"
+
+
+def _fish_realtime_ready(repo_id: str, revision: str, root: Path) -> bool:
+    marker = _fish_realtime_path(repo_id, revision, root) / ".h3-complete"
+    return marker.is_file() and marker.read_text(encoding="utf-8").strip() == revision
+
+
+def _fish_realtime_download(repo_id: str, revision: str, size_gb: float, root: Path) -> None:
+    from h3_app.podcast import fish_realtime_serving
+
+    fish_realtime_serving._download_hf_repo(
+        repo_id,
+        revision,
+        _fish_realtime_path(repo_id, revision, root),
+        size_gb=size_gb,
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _unlimited_svg_path(root: Path) -> Path:
+    from h3_app import unlimited_svg_worker
+
+    return unlimited_svg_worker.bundle_dir(root)
+
+
+def _unlimited_svg_ready(root: Path) -> bool:
+    from h3_app import unlimited_svg_worker
+
+    return unlimited_svg_worker.weights_ready(root)
+
+
+def _unlimited_svg_download(root: Path) -> None:
+    from h3_app import unlimited_svg_worker
+
+    unlimited_svg_worker.download(str(root))
+
+
+def _cohere_transcribe_path(root: Path) -> Path:
+    from h3_app.dubbing import cohere_transcribe_worker
+
+    return cohere_transcribe_worker.bundle_dir(root)
+
+
+def _cohere_transcribe_ready(root: Path) -> bool:
+    from h3_app.dubbing import cohere_transcribe_worker
+
+    return cohere_transcribe_worker.weights_ready(root)
+
+
+def _cohere_transcribe_download(root: Path) -> None:
+    from h3_app.dubbing import cohere_transcribe_worker
+
+    cohere_transcribe_worker.download(str(root))
+
+
+def _dubbing_moss_path(model_key: str, root: Path) -> Path:
+    from h3_app.dubbing import moss
+
+    return moss.model_dir(root / "dubbing" / "moss", moss.MODELS[model_key])
+
+
+def _dubbing_moss_ready(model_key: str, root: Path) -> bool:
+    return (_dubbing_moss_path(model_key, root) / ".h3-complete").is_file()
+
+
+def _dubbing_moss_download(model_key: str, root: Path) -> None:
+    from h3_app.dubbing import moss
+
+    model = moss.MODELS[model_key]
+    moss.ensure_model(
+        _dubbing_moss_path(model_key, root),
+        model=model,
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _dubbing_nemotron_settings(root: Path):
+    from h3_app.dubbing.nemotron import NemotronSettings
+
+    return NemotronSettings(
+        venv=Path(),
+        data_dir=root.parent / "nemotron-serving",
+        model_root=root / "dubbing" / "nemotron",
+    )
+
+
+def _dubbing_nemotron_path(root: Path) -> Path:
+    return _dubbing_nemotron_settings(root).model_dir
+
+
+def _dubbing_nemotron_ready(root: Path) -> bool:
+    return (_dubbing_nemotron_path(root) / ".h3-complete").is_file()
+
+
+def _dubbing_nemotron_download(root: Path) -> None:
+    from h3_app.dubbing.nemotron import ensure_model
+
+    ensure_model(
+        _dubbing_nemotron_settings(root),
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _dubbing_hf_cache_path(repo_id: str, root: Path) -> Path:
+    return root / "dubbing" / "hf" / "hub" / f"models--{repo_id.replace('/', '--')}"
+
+
+def _dubbing_hf_cache_ready(repo_id: str, root: Path) -> bool:
+    snapshots = _dubbing_hf_cache_path(repo_id, root) / "snapshots"
+    if not snapshots.is_dir():
+        return False
+    try:
+        return any(child.is_dir() and any(child.iterdir()) for child in snapshots.iterdir())
+    except OSError:
+        return False
+
+
+def _dubbing_hf_cache_download(
+    repo_id: str,
+    root: Path,
+    *,
+    revision: str | None = None,
+    files: tuple[str, ...] | None = None,
+) -> None:
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    cache_dir = root / "dubbing" / "hf" / "hub"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    token = os.environ.get("HF_TOKEN") or None
+    if files:
+        for filename in files:
+            hf_hub_download(repo_id, filename, revision=revision, cache_dir=str(cache_dir), token=token)
+    else:
+        kwargs = {"repo_id": repo_id, "cache_dir": str(cache_dir), "token": token}
+        if revision:
+            kwargs["revision"] = revision
+        snapshot_download(**kwargs)
+
+
+def _dubbing_hf_spec(
+    repo_id: str,
+    description: str,
+    *,
+    revision: str | None = None,
+    files: tuple[str, ...] | None = None,
+) -> SnapshotSpec:
+    return SnapshotSpec(
+        "Dubbing",
+        repo_id,
+        description,
+        partial(_dubbing_hf_cache_path, repo_id),
+        partial(_dubbing_hf_cache_ready, repo_id),
+        partial(_dubbing_hf_cache_download, repo_id, revision=revision, files=files),
+    )
+
+
+def _dubbing_separator_path(root: Path) -> Path:
+    return root / "dubbing" / "audio-separator"
+
+
+def _dubbing_separator_ready(root: Path) -> bool:
+    from h3_app.dubbing.tools_worker import SEPARATOR_MODELS
+
+    folder = _dubbing_separator_path(root)
+    return folder.is_dir() and any((folder / fname).is_file() for fname in SEPARATOR_MODELS.values())
+
+
+def _dubbing_separator_download(root: Path) -> None:
+    raise RuntimeError("Audio-Separator checkpoints download automatically on first vocal separation run.")
+
+
+def _dubbing_align_path(root: Path) -> Path:
+    return root / "dubbing" / "align-models"
+
+
+def _dubbing_align_ready(root: Path) -> bool:
+    folder = _dubbing_align_path(root)
+    return folder.is_dir() and any(folder.rglob("*"))
+
+
+def _dubbing_align_download(root: Path) -> None:
+    raise RuntimeError("Desert Ant Labs Align models download automatically on first timestamp refinement run.")
+
+
+def _lip_sync_path(subfolder: str, root: Path) -> Path:
+    return root / "dubbing" / "lip_sync" / subfolder
+
+
+def _musetalk_ready(root: Path) -> bool:
+    models_dir = _lip_sync_path("musetalk_v15", root) / "models"
+    return (
+        (models_dir / "musetalkV15" / "unet.pth").is_file()
+        and (models_dir / "sd-vae-ft-mse" / "config.json").is_file()
+        and (models_dir / "whisper" / "config.json").is_file()
+        and (models_dir / "face-parse-bisent" / "79999_iter.pth").is_file()
+    )
+
+
+def _musetalk_download(root: Path) -> None:
+    from h3_app.dubbing import lip_sync_worker
+
+    lip_sync_worker._ensure_musetalk_weights(
+        lip_sync_worker.models_root(root),
+        lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _latentsync_ready(root: Path) -> bool:
+    base = _lip_sync_path("latentsync_16", root)
+    return (
+        (base / "latentsync_unet.pt").is_file()
+        and (base / "whisper" / "tiny.pt").is_file()
+        and (base / "sd-vae-ft-mse" / "config.json").is_file()
+    )
+
+
+def _latentsync_download(root: Path) -> None:
+    from h3_app.dubbing import lip_sync_worker
+
+    lip_sync_worker._ensure_latentsync_weights(
+        lip_sync_worker.models_root(root),
+        lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _tbdub_ready(root: Path) -> bool:
+    base = _lip_sync_path("tbdub", root)
+    return (
+        (base / "config.json").is_file()
+        and (base / "Wan2.2_VAE.safetensors").is_file()
+        and (
+            (base / "tbdub_student.safetensors").is_file()
+            or (base / "tbdub_teacher.safetensors").is_file()
+        )
+    )
+
+
+def _tbdub_download(mode: str, root: Path) -> None:
+    from h3_app.dubbing import lip_sync_worker
+
+    lip_sync_worker._ensure_tbdub_weights(
+        lip_sync_worker.models_root(root),
+        mode,
+        lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
 def _snapshot_specs() -> dict[str, SnapshotSpec]:
+    from h3_app.audio.serving.config import DEFAULT_ZONOS3_NVFP4_MODEL_ID
+    from h3_app.audio.serving.zonos3_client import ZONOS3_CODEC_HF_REPO
+    from h3_app.dubbing import diarization_worker, moss, nemotron, tools_worker
+    from h3_app.dubbing.cohere_transcribe_worker import MODEL_ID as COHERE_MODEL_ID
+    from h3_app.dubbing.lip_sync_worker import LATENTSYNC_REPO_ID, MUSETALK_REPO_ID, TBDUB_REPO_ID
+    from h3_app.podcast import amphion_serving
+    from h3_requirements import (
+        FISH_REALTIME_ATD_HF_REPO,
+        FISH_REALTIME_ATD_HF_REVISION,
+        FISH_REALTIME_THINKER_HF_REPO,
+        FISH_REALTIME_THINKER_HF_REVISION,
+        S2_PRO_HF_REPO,
+        UNLIMITED_SVG_HF_REPO,
+        VIDU_S3_TEXT_ENCODER_REPO,
+        VIDU_S3_VIDEO_VAE_REPO,
+        VIDU_S3_WAV2VEC_REPO,
+        ZONOS3_HF_REPO,
+    )
+
     return {
         "drama3_sglang_checkpoint": _drama3_spec("fp8", "Drama 3 official FP8 checkpoint for SGLang-Omni"),
         "drama3_sglang_int4": _drama3_spec(
             "int4", "Drama 3 official int4 checkpoint (H3_DRAMA3_SGLANG_CHECKPOINT=int4)",
+        ),
+        "s2pro_sglang_checkpoint": SnapshotSpec(
+            "Fish Audio S2-Pro",
+            S2_PRO_HF_REPO,
+            "Fish Audio S2-Pro 4.5B Dual-AR TTS for SGLang-Omni (~9.1 GB)",
+            _s2pro_path,
+            _s2pro_ready,
+            _s2pro_download,
+        ),
+        "zonos3_small": SnapshotSpec(
+            "ZONOS3-Small",
+            ZONOS3_HF_REPO,
+            "Zyphra ZONOS3-Small BF16/INT8 TTS checkpoint",
+            partial(_zonos3_path, ZONOS3_HF_REPO),
+            partial(_zonos3_ready, ZONOS3_HF_REPO),
+            partial(_zonos3_download, ZONOS3_HF_REPO),
+        ),
+        "zonos3_small_nvfp4": SnapshotSpec(
+            "ZONOS3-Small",
+            DEFAULT_ZONOS3_NVFP4_MODEL_ID,
+            "ZONOS3-Small NVFP4 pre-quantized TTS checkpoint (~42 GB)",
+            partial(_zonos3_path, DEFAULT_ZONOS3_NVFP4_MODEL_ID),
+            partial(_zonos3_ready, DEFAULT_ZONOS3_NVFP4_MODEL_ID),
+            partial(_zonos3_download, DEFAULT_ZONOS3_NVFP4_MODEL_ID),
+        ),
+        "zonos3_zac1_codec": SnapshotSpec(
+            "ZONOS3-Small",
+            ZONOS3_CODEC_HF_REPO,
+            "Zyphra ZAC-1 audio codec for ZONOS3-Small (~2 GB)",
+            _zonos3_codec_path,
+            _zonos3_codec_ready,
+            _zonos3_codec_download,
         ),
         "qwen_voice_design": SnapshotSpec(
             AUDIO_TOOLS_FAMILY, "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "Qwen3-TTS VoiceDesign",
@@ -221,12 +728,211 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
             partial(_audio_tools_path, "stable_audio"), partial(_audio_tools_ready, "stable_audio"),
             partial(_audio_tools_download, "stable_audio"),
         ),
-        "haru_122b_nvfp4": _haru_spec("nvfp4", "Haru-122B-A10B-Preview NVFP4 for Podcast Mode (haru_vllm)"),
-        "haru_4b": _haru_spec("4b", "Haru-4B lightweight checkpoint for Podcast Mode (haru_vllm)"),
+        "haru_122b_nvfp4": _haru_spec("nvfp4", "Haru-122B-A10B-Preview NVFP4 for Podcast Mode (vLLM-Omni)"),
+        "haru_4b": _haru_spec("4b", "Haru-4B lightweight checkpoint for Podcast Mode (vLLM-Omni)"),
+        "haru_122b_bf16": _haru_spec("bf16", "Haru-122B-A10B-Preview BF16 full-precision checkpoint (vLLM-Omni)"),
+        "amphionlive_9b": _amphion_spec("9b", "AmphionLive-1.0 9B Thinker for Podcast Mode"),
+        "amphionlive_4b": _amphion_spec("4b", "AmphionLive-1.0 4B Thinker for Podcast Mode"),
+        "amphionlive_1_7b": _amphion_spec("1.7b", "AmphionLive-1.0 1.7B Thinker for Podcast Mode"),
+        "amphionlive_0_6b": _amphion_spec("0.6b", "AmphionLive-1.0 0.6B lightweight Thinker for Podcast Mode"),
+        "amphionlive_talker": SnapshotSpec(
+            "Podcast (AmphionLive)",
+            amphion_serving.AMPHION_TALKER_REPO,
+            "AmphionLive-1.0 shared Talker vocoder (~5 GB)",
+            partial(_amphion_path, "amphionlive-1.0-talker"),
+            partial(_amphion_ready, "amphionlive-1.0-talker"),
+            partial(
+                _amphion_component_download,
+                amphion_serving.AMPHION_TALKER_REPO,
+                "amphionlive-1.0-talker",
+                None,
+                5.0,
+            ),
+        ),
+        "amphionlive_encoder": SnapshotSpec(
+            "Podcast (AmphionLive)",
+            amphion_serving.AMPHION_ENCODER_REPO,
+            "Nemotron 3.5 0.6B streaming ASR encoder for AmphionLive (~1.2 GB)",
+            partial(_amphion_path, "nemotron-3.5-asr-streaming-0.6b"),
+            partial(_amphion_ready, "nemotron-3.5-asr-streaming-0.6b"),
+            partial(
+                _amphion_component_download,
+                amphion_serving.AMPHION_ENCODER_REPO,
+                "nemotron-3.5-asr-streaming-0.6b",
+                [amphion_serving.AMPHION_ENCODER_FILE],
+                1.2,
+            ),
+        ),
+        "fish_realtime_thinker": SnapshotSpec(
+            "Podcast (Fish Realtime1-Mini)",
+            FISH_REALTIME_THINKER_HF_REPO,
+            "Fish Audio Realtime1-Mini 35B-A3B Thinker (~72 GB)",
+            partial(_fish_realtime_path, FISH_REALTIME_THINKER_HF_REPO, FISH_REALTIME_THINKER_HF_REVISION),
+            partial(_fish_realtime_ready, FISH_REALTIME_THINKER_HF_REPO, FISH_REALTIME_THINKER_HF_REVISION),
+            partial(_fish_realtime_download, FISH_REALTIME_THINKER_HF_REPO, FISH_REALTIME_THINKER_HF_REVISION, 72.0),
+        ),
+        "fish_realtime_atd": SnapshotSpec(
+            "Podcast (Fish Realtime1-Mini)",
+            FISH_REALTIME_ATD_HF_REPO,
+            "Fish Audio Realtime1-Mini 4.86B ATD companion (~9.8 GB)",
+            partial(_fish_realtime_path, FISH_REALTIME_ATD_HF_REPO, FISH_REALTIME_ATD_HF_REVISION),
+            partial(_fish_realtime_ready, FISH_REALTIME_ATD_HF_REPO, FISH_REALTIME_ATD_HF_REVISION),
+            partial(_fish_realtime_download, FISH_REALTIME_ATD_HF_REPO, FISH_REALTIME_ATD_HF_REVISION, 9.8),
+        ),
         "vidu_s3_editing_mini": _vidu_s3_spec("editing", "mini", "Vidu S3-Editing Mini (INT8, default single-GPU)"),
         "vidu_s3_editing_pro": _vidu_s3_spec("editing", "pro", "Vidu S3-Editing Pro (W4A8 MoE, H200/B200/B300)"),
         "vidu_s3_avatar_mini": _vidu_s3_spec("avatar", "mini", "Vidu S3-Avatar Mini (INT8, default single-GPU)"),
         "vidu_s3_avatar_pro": _vidu_s3_spec("avatar", "pro", "Vidu S3-Avatar Pro (W4A8 MoE, H200/B200/B300)"),
+        "vidu_s3_text_encoder": SnapshotSpec(
+            "Vidu S3",
+            VIDU_S3_TEXT_ENCODER_REPO,
+            "T5Gemma 9B-9B PrefixLM text encoder shared by Vidu S3 (gated)",
+            _vidu_s3_text_encoder_path,
+            _vidu_s3_text_encoder_ready,
+            _vidu_s3_text_encoder_download,
+        ),
+        "vidu_s3_video_vae": SnapshotSpec(
+            "Vidu S3",
+            VIDU_S3_VIDEO_VAE_REPO,
+            "Wan2.2 TI2V-5B Video VAE shared by Vidu S3",
+            _vidu_s3_video_vae_path,
+            _vidu_s3_video_vae_ready,
+            _vidu_s3_video_vae_download,
+        ),
+        "vidu_s3_wav2vec": SnapshotSpec(
+            "Vidu S3",
+            VIDU_S3_WAV2VEC_REPO,
+            "Wav2Vec2 Base 960h audio encoder for Vidu S3 Avatar",
+            _vidu_s3_wav2vec_path,
+            _vidu_s3_wav2vec_ready,
+            _vidu_s3_wav2vec_download,
+        ),
+        "unlimited_svg": SnapshotSpec(
+            "Unlimited-SVG",
+            UNLIMITED_SVG_HF_REPO,
+            "Baidu Unlimited-SVG BF16 raster-to-vector model",
+            _unlimited_svg_path,
+            _unlimited_svg_ready,
+            _unlimited_svg_download,
+        ),
+        "dubbing_cohere_transcribe": SnapshotSpec(
+            "Dubbing",
+            COHERE_MODEL_ID,
+            "Cohere Transcribe 2.0 ASR checkpoint (14 languages)",
+            _cohere_transcribe_path,
+            _cohere_transcribe_ready,
+            _cohere_transcribe_download,
+        ),
+        "dubbing_moss_official": SnapshotSpec(
+            "Dubbing",
+            moss.MODELS["official"].repo,
+            "OpenMOSS MOSS-Transcribe-Diarize official checkpoint (~1.9 GB)",
+            partial(_dubbing_moss_path, "official"),
+            partial(_dubbing_moss_ready, "official"),
+            partial(_dubbing_moss_download, "official"),
+        ),
+        "dubbing_moss_ja_nsfw": SnapshotSpec(
+            "Dubbing",
+            moss.MODELS["ja-nsfw"].repo,
+            "MOSS-Transcribe-Diarize Japanese (JA-NSFW) checkpoint (~1.9 GB)",
+            partial(_dubbing_moss_path, "ja-nsfw"),
+            partial(_dubbing_moss_ready, "ja-nsfw"),
+            partial(_dubbing_moss_download, "ja-nsfw"),
+        ),
+        "dubbing_nemotron_transcribe": SnapshotSpec(
+            "Dubbing",
+            nemotron.MODEL_REPO,
+            "NVIDIA Nemotron 3.5 Transcribe 30B-A4B NVFP4 (~20 GB, Blackwell)",
+            _dubbing_nemotron_path,
+            _dubbing_nemotron_ready,
+            _dubbing_nemotron_download,
+        ),
+        "dubbing_qwen3_asr": _dubbing_hf_spec(
+            tools_worker.ASR_ID,
+            "Qwen3-ASR 1.7B speech recognition for Dubbing",
+        ),
+        "dubbing_qwen3_aligner": _dubbing_hf_spec(
+            tools_worker.ALIGNER_ID,
+            "Qwen3-ForcedAligner 0.6B word alignment for Dubbing",
+        ),
+        "dubbing_hymt_translator": _dubbing_hf_spec(
+            tools_worker.TRANSLATOR_ID,
+            "Tencent Hy-MT2 1.8B local translation for Dubbing",
+        ),
+        "dubbing_nemotron_diarization": _dubbing_hf_spec(
+            diarization_worker.NEMOTRON_DIARIZATION_MODEL_ID,
+            "NVIDIA Nemotron 3 Diarization (up to 8 speakers)",
+        ),
+        "dubbing_pyannote_diarization": _dubbing_hf_spec(
+            diarization_worker.DIARIZATION_MODEL_ID,
+            "Pyannote Speaker Diarization Community-1 (gated)",
+        ),
+        "dubbing_wespeaker": _dubbing_hf_spec(
+            diarization_worker.WESPEAKER_MODEL_ID,
+            "WeSpeaker ResNet34-LM speaker voice embeddings",
+        ),
+        "dubbing_voice_isolator": _dubbing_hf_spec(
+            tools_worker.VOICE_ISOLATOR_REPO,
+            "Inworld Voice Isolator speech denoiser",
+        ),
+        "dubbing_sr_corrnet_2spk": _dubbing_hf_spec(
+            tools_worker.OVERLAP_MODELS[2][0],
+            "SR-CorrNet 2-speaker overlap speech separator",
+            revision=tools_worker.OVERLAP_MODELS[2][1],
+            files=("config.yaml", "model.pt"),
+        ),
+        "dubbing_sr_corrnet_3spk": _dubbing_hf_spec(
+            tools_worker.OVERLAP_MODELS[3][0],
+            "SR-CorrNet 2–3 speaker overlap speech separator",
+            revision=tools_worker.OVERLAP_MODELS[3][1],
+            files=("config.yaml", "model.pt"),
+        ),
+        "dubbing_sr_corrnet_5spk": _dubbing_hf_spec(
+            tools_worker.OVERLAP_MODELS[4][0],
+            "SR-CorrNet 2–5 speaker overlap speech separator",
+            revision=tools_worker.OVERLAP_MODELS[4][1],
+            files=("config.yaml", "model.pt"),
+        ),
+        "dubbing_audio_separator": SnapshotSpec(
+            "Dubbing",
+            "python-audio-separator (UVR-MDX-NET / BS-Roformer / Mel-Band-Roformer)",
+            "Vocal / backing separation checkpoints",
+            _dubbing_separator_path,
+            _dubbing_separator_ready,
+            _dubbing_separator_download,
+        ),
+        "dubbing_align": SnapshotSpec(
+            "Dubbing",
+            "@desert-ant-labs/align",
+            "Desert Ant Labs Align acoustic word timestamp models",
+            _dubbing_align_path,
+            _dubbing_align_ready,
+            _dubbing_align_download,
+        ),
+        "dubbing_musetalk_v15": SnapshotSpec(
+            "Dubbing (Lip-Sync)",
+            MUSETALK_REPO_ID,
+            "MuseTalk 1.5 lip-sync weights + SD-VAE + Whisper-tiny + BiSeNet",
+            partial(_lip_sync_path, "musetalk_v15"),
+            _musetalk_ready,
+            _musetalk_download,
+        ),
+        "dubbing_latentsync_16": SnapshotSpec(
+            "Dubbing (Lip-Sync)",
+            LATENTSYNC_REPO_ID,
+            "ByteDance LatentSync 1.6 lip-sync U-Net + Whisper + SD-VAE",
+            partial(_lip_sync_path, "latentsync_16"),
+            _latentsync_ready,
+            _latentsync_download,
+        ),
+        "dubbing_tbdub": SnapshotSpec(
+            "Dubbing (Lip-Sync)",
+            TBDUB_REPO_ID,
+            "TBDub V1.1 lip-sync DiT + Wan2.2 VAE + HuBERT + Face Landmarker",
+            partial(_lip_sync_path, "tbdub"),
+            _tbdub_ready,
+            partial(_tbdub_download, "student"),
+        ),
     }
 
 
@@ -260,23 +966,46 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
     """Group every model and its adapters under the family that uses them."""
     prefixes = {
         "MiniMax H3": (),
+        "Local LLM (Basalt)": ("basalt_",),
         "Qwen Image 2.1": ("qwen_image21_",),
         "LTX 2.5": ("ltx25_",),
         "Music 3": ("music3_",),
         "YuE2": ("yue2_",),
+        "ACE Music V1 Flash": ("ace_music_flash_",),
         "FLUX 3 Image Klein": ("flux3_",),
         "MOSS-Image": ("moss_image_",),
         "Fibo 2.0": ("fibo2_",),
         "Ideogram 4.6 Dev": ("ideogram46_",),
+        "Unlimited-SVG": (),
         "Drama 3": ("drama3_",),
+        "Fish Audio S2-Pro": (),
+        "ZONOS3-Small": (),
         AUDIO_TOOLS_FAMILY: (),
         "Podcast (Haru)": (),
+        "Podcast (AmphionLive)": (),
+        "Podcast (Fish Realtime1-Mini)": (),
         "Vidu S3": (),
+        "Dubbing": (),
+        "Dubbing (Lip-Sync)": (),
         "SeedVR2": ("seedvr2_",),
+        "RelayVSR": ("relayvsr_",),
+        "ReCaVSR": ("recavsr_",),
+        "Kandinsky 6.0 VSR": ("kandinsky_vsr_",),
+        "Kandinsky ImageSR 2.0": ("kandinsky_imagesr_",),
     }
-    groups = {family: [] for family in prefixes}
+    groups: dict[str, list[str]] = {family: [] for family in prefixes}
     additional_families = {
-        "Soundstage": ("soundstage_sam31", *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(), SOUNDSTAGE_DEPTH_FOCAL_KEY),
+        "Soundstage": (
+            "soundstage_sam31",
+            *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(),
+            SOUNDSTAGE_DEPTH_FOCAL_KEY,
+            "soundstage_moge3_vitg",
+        ),
+        "Remake / Face Refine": (
+            "remake_swap_lora",
+            "remake_edit_lora",
+            "face_yolov8m",
+        ),
         "Ming Image": (*MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS),
         "Nemotron Image": NEMOTRON_IMAGE_MODEL_KEYS,
     }
@@ -289,9 +1018,9 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
             (name for name, starts in prefixes.items() if starts and key.startswith(starts)),
             "MiniMax H3",
         )
-        groups[family].append(key)
+        groups.setdefault(family, []).append(key)
     for key, spec in SNAPSHOT_SPECS.items():
-        groups[spec.family].append(key)
+        groups.setdefault(spec.family, []).append(key)
     return {family: tuple(keys) for family, keys in groups.items()}
 
 
@@ -347,13 +1076,29 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         "Drama 3 SGLang-Omni int4 checkpoint": ("drama3_sglang_int4",),
         "Drama 3 ComfyUI (FP8 + codec)": ("drama3_comfy_fp8", "drama3_comfy_codec"),
         "Drama 3 ComfyUI (W4A8 + codec)": ("drama3_comfy_w4a8", "drama3_comfy_codec"),
+        "Fish Audio S2-Pro": ("s2pro_sglang_checkpoint",),
+        "ZONOS3-Small NVFP4 + ZAC-1": ("zonos3_small_nvfp4", "zonos3_zac1_codec"),
+        "ZONOS3-Small BF16 + ZAC-1": ("zonos3_small", "zonos3_zac1_codec"),
         "Qwen VoiceDesign + Stable Audio": ("qwen_voice_design", "stable_audio3_medium"),
         "Podcast Haru-122B NVFP4": ("haru_122b_nvfp4",),
         "Podcast Haru-4B": ("haru_4b",),
+        "Podcast AmphionLive 9B": ("amphionlive_9b", "amphionlive_talker", "amphionlive_encoder"),
+        "Podcast AmphionLive 4B": ("amphionlive_4b", "amphionlive_talker", "amphionlive_encoder"),
+        "Podcast Fish Realtime1-Mini + S2-Pro": ("fish_realtime_thinker", "fish_realtime_atd", "s2pro_sglang_checkpoint"),
         "Vidu S3 Editing Mini (default)": ("vidu_s3_editing_mini",),
         "Vidu S3 Avatar Mini (default)": ("vidu_s3_avatar_mini",),
         "Vidu S3 Editing Pro (H200/B200/B300)": ("vidu_s3_editing_pro",),
         "Vidu S3 Avatar Pro (H200/B200/B300)": ("vidu_s3_avatar_pro",),
+        "Unlimited-SVG": ("unlimited_svg",),
+        "Dubbing (Cohere + MOSS + Nemotron Diarization)": (
+            "dubbing_cohere_transcribe",
+            "dubbing_moss_official",
+            "dubbing_nemotron_diarization",
+            "dubbing_wespeaker",
+        ),
+        "Dubbing Lip-Sync (MuseTalk 1.5)": ("dubbing_musetalk_v15",),
+        "Dubbing Lip-Sync (LatentSync 1.6)": ("dubbing_latentsync_16",),
+        "Dubbing Lip-Sync (TBDub V1.1)": ("dubbing_tbdub",),
     }
 
 

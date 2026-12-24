@@ -928,6 +928,56 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(empty_res["outcome"]["removed_count"], 0)
         self.assertIn("No downloaded models", empty_res["outcome"]["message"])
 
+    def test_unmanaged_models_inventory_includes_and_removes_snapshot_specs(self):
+        import h3_workshop
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        snap_subset = {
+            "s2pro_sglang_checkpoint": h3_workshop.SNAPSHOT_SPECS["s2pro_sglang_checkpoint"],
+            "unlimited_svg": h3_workshop.SNAPSHOT_SPECS["unlimited_svg"],
+        }
+        s2_dir = snap_subset["s2pro_sglang_checkpoint"].path(self.models_root)
+        s2_dir.mkdir(parents=True, exist_ok=True)
+        (s2_dir / "model.safetensors").write_bytes(b"s2pro-weights")
+        (s2_dir / ".h3-complete").write_text("rev", encoding="utf-8")
+
+        services = SystemPageServices(
+            backend_status=lambda: self.backend_text,
+            unload_all_models=self.unloaded,
+            store=self.store,
+            runtime_config=lambda: self.runtime,
+            index=lambda: self.index,
+            model_specs=self.specs,
+            snapshot_specs=snap_subset,
+            models_root=lambda: self.models_root,
+            on_changed=self.changed,
+        )
+        pages = SystemPageState(services)
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_system_page(app, pages=pages)
+        client = TestClient(app)
+
+        inv = self.ok(client.get(f"{API}/models?refresh=1"))
+        self.assertFalse(inv["managed"])
+        by_key = {item["key"]: item for item in inv["items"]}
+        self.assertIn("s2pro_sglang_checkpoint", by_key)
+        self.assertIn("unlimited_svg", by_key)
+        self.assertTrue(by_key["s2pro_sglang_checkpoint"]["present"])
+        self.assertEqual(by_key["s2pro_sglang_checkpoint"]["family"], "Fish Audio S2-Pro")
+        self.assertGreater(by_key["s2pro_sglang_checkpoint"]["size_bytes"], 0)
+        self.assertFalse(by_key["unlimited_svg"]["present"])
+        self.assertIn("Fish Audio S2-Pro", inv["families"])
+        self.assertIn("Unlimited-SVG", inv["families"])
+
+        # Removing a snapshot model deletes its directory and updates inventory.
+        res = self.ok(client.post(f"{API}/models/remove", json={"keys": ["s2pro_sglang_checkpoint"]}))
+        self.assertEqual(res["outcome"]["removed"], ["s2pro_sglang_checkpoint"])
+        self.assertFalse(s2_dir.exists())
+        after = {item["key"]: item for item in res["models"]["items"]}
+        self.assertFalse(after["s2pro_sglang_checkpoint"]["present"])
+
     def test_models_ui_exposes_remove_and_clear_controls(self):
         html = self.client.get("/system/").text
         js = self.client.get("/system/app.js").text

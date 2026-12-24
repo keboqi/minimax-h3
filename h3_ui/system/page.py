@@ -9,8 +9,10 @@ The Gradio view stays built but unseen for published API and contract tests.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from threading import RLock
 import time
@@ -124,6 +126,15 @@ _FAMILY_ORDER = (
     "MiniMax H3",
     "Local LLM (Basalt)",
     "Drama 3",
+    "Fish Audio S2-Pro",
+    "ZONOS3-Small",
+    "Qwen VoiceDesign / Stable Audio",
+    "Podcast (Haru)",
+    "Podcast (AmphionLive)",
+    "Podcast (Fish Realtime1-Mini)",
+    "Vidu S3",
+    "Dubbing",
+    "Dubbing (Lip-Sync)",
     "LTX 2.5",
     "Qwen Image 2.1",
     "FLUX 3",
@@ -133,6 +144,7 @@ _FAMILY_ORDER = (
     "Ming-Image 0.2 Design",
     "Nemotron-Labs-Image 30B",
     "Ideogram 4.6 Dev",
+    "Unlimited-SVG",
     "Music 3",
     "YuE2",
     "ACE Music V1 Flash",
@@ -163,6 +175,94 @@ def model_family(key: str) -> str:
         if key.startswith(prefixes):
             return family
     return "MiniMax H3"
+
+
+def _snapshot_dir_size(path: Path) -> int:
+    """Count regular non-symlink file sizes inside a snapshot model directory."""
+    total = 0
+    for folder, _dirs, files in os.walk(path):
+        for name in files:
+            file_path = os.path.join(folder, name)
+            if not os.path.islink(file_path):
+                try:
+                    total += os.path.getsize(file_path)
+                except OSError:
+                    continue
+    return total
+
+
+def _remove_snapshot_dirs(
+    root: Path,
+    snapshot_specs: Mapping[str, Any],
+    keys: Sequence[str],
+) -> dict[str, Any]:
+    resolved_root = root.resolve()
+    removed: list[str] = []
+    absent: list[str] = []
+    bytes_freed = 0
+    for key in dict.fromkeys(keys):
+        spec = snapshot_specs[key]
+        snap_path = Path(spec.path(root))
+        resolved_snap = snap_path.resolve()
+        if resolved_snap == resolved_root or not resolved_snap.is_relative_to(resolved_root):
+            raise H3Error(f"Snapshot model path escapes models directory: {key}")
+        if not snap_path.exists():
+            absent.append(key)
+            continue
+        size = _snapshot_dir_size(snap_path) if snap_path.is_dir() else 0
+        if snap_path.is_symlink() or snap_path.is_file():
+            snap_path.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(snap_path)
+        removed.append(key)
+        bytes_freed += size
+    return {
+        "removed": removed,
+        "removed_count": len(removed),
+        "absent": absent,
+        "absent_count": len(absent),
+        "bytes_freed": bytes_freed,
+        "message": (
+            f"Removed {len(removed)} model(s) ({bytes_freed / 1024**3:.2f} GiB freed)."
+            if removed
+            else "No downloaded models matched."
+        ),
+    }
+
+
+def _merge_removal_outcomes(
+    file_outcome: dict[str, Any] | None,
+    snap_outcome: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if file_outcome is None and snap_outcome is None:
+        return {
+            "removed": [],
+            "removed_count": 0,
+            "absent": [],
+            "absent_count": 0,
+            "bytes_freed": 0,
+            "message": "No downloaded models matched.",
+        }
+    if snap_outcome is None:
+        return dict(file_outcome or {})
+    if file_outcome is None:
+        return dict(snap_outcome)
+    removed = list(file_outcome.get("removed", ())) + list(snap_outcome.get("removed", ()))
+    absent = list(file_outcome.get("absent", ())) + list(snap_outcome.get("absent", ()))
+    bytes_freed = int(file_outcome.get("bytes_freed", 0)) + int(snap_outcome.get("bytes_freed", 0))
+    return {
+        **file_outcome,
+        "removed": removed,
+        "removed_count": len(removed),
+        "absent": absent,
+        "absent_count": len(absent),
+        "bytes_freed": bytes_freed,
+        "message": (
+            f"Removed {len(removed)} model(s) ({bytes_freed / 1024**3:.2f} GiB freed)."
+            if removed
+            else (file_outcome.get("message") or "No downloaded models matched.")
+        ),
+    }
 
 
 def engine_entries() -> list[dict[str, Any]]:
@@ -475,6 +575,7 @@ class SystemPageServices:
     runtime_config: Callable[[], Any]
     index: Callable[[], Any] | None = None
     model_specs: Mapping[str, Any] = ()  # type: ignore[assignment]
+    snapshot_specs: Mapping[str, Any] = ()  # type: ignore[assignment]
     models_root: Callable[[], Path] = lambda: Path("models")
     on_changed: Callable[[], None] | None = None
     api_get: Callable[..., Any] | None = None
@@ -525,6 +626,7 @@ class SystemPageState:
         store,
         index: Callable[[], Any] | None,
         model_specs: Mapping[str, Any],
+        snapshot_specs: Mapping[str, Any] = (),
         model_manager: Any = None,
         model_groups: Mapping[str, Sequence[str]] | None = None,
         model_presets: Mapping[str, Sequence[str]] | None = None,
@@ -542,6 +644,7 @@ class SystemPageState:
                 runtime_config=runtime_fn,
                 index=index,
                 model_specs=model_specs,
+                snapshot_specs=snapshot_specs,
                 models_root=lambda: catalog.COMFY_DIR / "models",
                 on_changed=on_changed,
                 api_get=getattr(services, "api_get", None),
@@ -868,6 +971,7 @@ class SystemPageState:
                 return payload
 
             root = Path(self.services.models_root())
+            resolved_root = root.resolve()
             items: list[dict[str, Any]] = []
             seen_families: set[str] = set()
             seen_files: set[str] = set()
@@ -897,6 +1001,47 @@ class SystemPageState:
                         "folder": spec.folder,
                         "file": spec.local_name,
                         "path": f"{spec.folder}/{spec.local_name}",
+                        "repo": str(getattr(spec, "repo_id", "") or ""),
+                        "present": present,
+                        "size_bytes": size_bytes if present else 0,
+                    }
+                )
+            for key, spec in dict(self.services.snapshot_specs).items():
+                try:
+                    snap_path = Path(spec.path(root))
+                    resolved_snap = snap_path.resolve()
+                    if resolved_snap == resolved_root or not resolved_snap.is_relative_to(resolved_root):
+                        continue
+                    rel = snap_path.relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                folder = "" if rel.parent.as_posix() == "." else rel.parent.as_posix()
+                file_label = rel.name + "/"
+                rel_path = f"{folder}/{file_label}" if folder else file_label
+                size_bytes = 0
+                present = False
+                try:
+                    if snap_path.is_dir():
+                        size_bytes = _snapshot_dir_size(snap_path)
+                        present = bool(spec.ready(root)) or size_bytes > 0
+                except OSError:
+                    size_bytes = 0
+                    present = False
+                if present:
+                    present_count += 1
+                    if rel_path not in seen_files:
+                        seen_files.add(rel_path)
+                        total_bytes += size_bytes
+                family = str(getattr(spec, "family", "") or model_family(key))
+                seen_families.add(family)
+                items.append(
+                    {
+                        "key": key,
+                        "family": family,
+                        "folder": folder,
+                        "file": file_label,
+                        "path": rel_path,
+                        "repo": str(getattr(spec, "repo_id", "") or ""),
                         "present": present,
                         "size_bytes": size_bytes if present else 0,
                     }
@@ -989,15 +1134,27 @@ class SystemPageState:
                 },
                 "models": models_payload,
             }
-        try:
-            outcome = h3_models.remove_models(
-                root=Path(self.services.models_root()),
-                manifest_path=self._manifest_path(),
-                model_keys=cleaned,
-                model_specs=self.services.model_specs,
-            )
-        except (KeyError, ValueError) as exc:
-            raise H3Error(str(exc)) from exc
+        file_specs = dict(self.services.model_specs)
+        snap_specs = dict(self.services.snapshot_specs)
+        unknown = sorted(set(cleaned) - set(file_specs) - set(snap_specs))
+        if unknown:
+            raise H3Error("Unknown model keys: " + ", ".join(unknown))
+        file_keys = [k for k in cleaned if k in file_specs]
+        snap_keys = [k for k in cleaned if k in snap_specs]
+        root = Path(self.services.models_root())
+        file_outcome: dict[str, Any] | None = None
+        if file_keys:
+            try:
+                file_outcome = h3_models.remove_models(
+                    root=root,
+                    manifest_path=self._manifest_path(),
+                    model_keys=file_keys,
+                    model_specs=file_specs,
+                )
+            except (KeyError, ValueError) as exc:
+                raise H3Error(str(exc)) from exc
+        snap_outcome = _remove_snapshot_dirs(root, snap_specs, snap_keys) if snap_keys else None
+        outcome = _merge_removal_outcomes(file_outcome, snap_outcome)
         with self.lock:
             self._models_cache = None
         if (outcome["removed_count"] > 0 or outcome["bytes_freed"] > 0) and self.services.on_changed is not None:
@@ -1006,26 +1163,38 @@ class SystemPageState:
 
     def clear_models(self, *, family: str | None = None, clear_caches: bool = True) -> dict[str, Any]:
         family_filter = str(family or "").strip()
+        file_specs = dict(self.services.model_specs)
+        snap_specs = dict(self.services.snapshot_specs)
+        root = Path(self.services.models_root())
         if family_filter and family_filter.lower() != "all":
-            keys = [key for key in self.services.model_specs if model_family(key) == family_filter]
-            if not keys:
+            file_keys = [key for key in file_specs if model_family(key) == family_filter]
+            snap_keys = [key for key, spec in snap_specs.items() if str(getattr(spec, "family", "")) == family_filter]
+            if not file_keys and not snap_keys:
                 raise H3Error(f"Unknown model family: {family_filter}")
-            outcome = h3_models.remove_models(
-                root=Path(self.services.models_root()),
-                manifest_path=self._manifest_path(),
-                model_keys=keys,
-                clear_all=False,
-                clear_download_caches=False,
-                model_specs=self.services.model_specs,
+            file_outcome = (
+                h3_models.remove_models(
+                    root=root,
+                    manifest_path=self._manifest_path(),
+                    model_keys=file_keys,
+                    clear_all=False,
+                    clear_download_caches=False,
+                    model_specs=file_specs,
+                )
+                if file_keys
+                else None
             )
+            snap_outcome = _remove_snapshot_dirs(root, snap_specs, snap_keys) if snap_keys else None
+            outcome = _merge_removal_outcomes(file_outcome, snap_outcome)
         else:
-            outcome = h3_models.remove_models(
-                root=Path(self.services.models_root()),
+            file_outcome = h3_models.remove_models(
+                root=root,
                 manifest_path=self._manifest_path(),
                 clear_all=True,
                 clear_download_caches=bool(clear_caches),
-                model_specs=self.services.model_specs,
+                model_specs=file_specs,
             )
+            snap_outcome = _remove_snapshot_dirs(root, snap_specs, list(snap_specs)) if snap_specs else None
+            outcome = _merge_removal_outcomes(file_outcome, snap_outcome)
         with self.lock:
             self._models_cache = None
         if (outcome["removed_count"] > 0 or outcome["bytes_freed"] > 0) and self.services.on_changed is not None:

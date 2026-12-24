@@ -134,14 +134,26 @@ class ModelManagerTests(unittest.TestCase):
         from h3_app.drama3.serving import server
         from h3_app.podcast import haru_serving
 
+        core_snapshots = [
+            "drama3_sglang_checkpoint",
+            "drama3_sglang_int4",
+            "qwen_voice_design",
+            "stable_audio3_medium",
+            "haru_122b_nvfp4",
+            "haru_4b",
+            "vidu_s3_editing_mini",
+            "vidu_s3_editing_pro",
+            "vidu_s3_avatar_mini",
+            "vidu_s3_avatar_pro",
+        ]
         with patch.object(audio_tools_worker, "download") as audio, \
                 patch.object(server, "ensure_model") as drama, \
                 patch.object(haru_serving, "ensure_haru_checkpoint_local") as haru, \
                 patch.object(vidu_s3, "ensure_vidu_s3_models_local") as vidu, \
                 patch.object(manager_module, "sync_models") as files, \
                 patch.dict("os.environ", {"HF_TOKEN": "token"}):
-            result = self.manager.download(list(SNAPSHOT_SPECS))
-        self.assertIn(f"{len(SNAPSHOT_SPECS)}/{len(SNAPSHOT_SPECS)}", result.message)
+            result = self.manager.download(core_snapshots)
+        self.assertIn(f"{len(core_snapshots)}/{len(core_snapshots)}", result.message)
         files.assert_not_called()
         self.assertEqual([call.args for call in audio.call_args_list], [
             ("voice_design", str(self.manager.root)), ("stable_audio", str(self.manager.root)),
@@ -161,7 +173,35 @@ class ModelManagerTests(unittest.TestCase):
             (self.manager.root, "avatar", "pro"),
         ])
         self.assertEqual(vidu.call_args.kwargs["token"], "token")
-        self.assertEqual(self.volume.commit.call_count, len(SNAPSHOT_SPECS) + 2)
+        self.assertEqual(self.volume.commit.call_count, len(core_snapshots) + 2)
+
+    def test_all_snapshot_specs_have_disjoint_paths_under_models_root(self):
+        seen: dict[Path, str] = {}
+        root = self.manager.root.resolve()
+        for key in SNAPSHOT_SPECS:
+            path = self.manager._path(key, resolved_root=root).resolve()
+            self.assertTrue(path.is_relative_to(root), f"{key} escaped models root: {path}")
+            self.assertNotIn(path, seen, f"{key} collides with {seen.get(path)} at {path}")
+            seen[path] = key
+        # Spot-check newly added repo model families are present in catalog_groups.
+        groups = catalog_groups()
+        for expected_family in (
+            "Fish Audio S2-Pro",
+            "ZONOS3-Small",
+            "Podcast (AmphionLive)",
+            "Podcast (Fish Realtime1-Mini)",
+            "Unlimited-SVG",
+            "Dubbing",
+            "Dubbing (Lip-Sync)",
+            "Local LLM (Basalt)",
+            "ACE Music V1 Flash",
+            "RelayVSR",
+            "ReCaVSR",
+            "Kandinsky 6.0 VSR",
+            "Kandinsky ImageSR 2.0",
+        ):
+            self.assertIn(expected_family, groups)
+            self.assertTrue(groups[expected_family], f"Empty catalog group: {expected_family}")
 
     def test_remove_snapshot_deletes_only_its_directory(self):
         voice = self.manager._path("qwen_voice_design")

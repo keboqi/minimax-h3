@@ -70,19 +70,19 @@ ENGINES += (
     EngineCapability("mai_image", "MAI-Image", ("Image",),
                      "MAI-Image 2.7 and 2.7 Flash generation and editing at native 1K and 2K sizes."),
     EngineCapability("remake", "Remake", ("Remake",),
-                     "Edit existing footage with Viggle Remake, running on your MiniMax H3 settings."),
+                     "Edit existing footage with Viggle Remake (MiniMax H3) or Vidu S3 Editing (Mini / Pro)."),
     EngineCapability("storyboard", "Storyboard", ("Storyboard",),
                      "Long videos as scenes: each flows on from the last or cuts to a new shot, "
                      "generated with MiniMax H3 and joined into one video."),
     EngineCapability("drama3", "Soundstage (Drama 3)", ("TTS",),
                      "Audio production with scripts, cast voices, sound effects, music, takes and mixing. "
-                     "Speech powered by Fish Audio Drama 3."),
-    EngineCapability("podcast", "Podcast (Haru 122B)", ("Podcast",),
-                     "Scene-based 4-track podcast workstation (Host A, Host B, SFX, Background Music) built around "
-                     "Haru-122B-A10B-Preview's 7.5 Hz full-duplex engine via SGLang-Omni."),
+                     "Speech powered by Drama 3, Fish Audio S2-Pro, ZONOS3-Small, Qwen3-TTS VoiceDesign, and Stable Audio 3."),
+    EngineCapability("podcast", "Podcast (Haru / AmphionLive / Fish)", ("Podcast",),
+                     "Scene-based 4-track podcast workstation (Host A, Host B, SFX, Background Music) supporting "
+                     "Haru 122B / 4B (vLLM-Omni), AmphionLive-1.0, Fish Realtime1-Mini + S2-Pro, and Gemini Live."),
     EngineCapability("dub", "Dubbing", ("Dub",),
-                     "Translate a video's speech and dub it with each speaker's cloned voice: transcribe, "
-                     "review every line, then dub with Drama 3."),
+                     "Translate and dub video speech with cloned voices: Cohere / MOSS / Nemotron / Qwen3-ASR "
+                     "transcription, diarization, Drama 3 / S2-Pro / ZONOS3-Small speech, and MuseTalk / LatentSync / TBDub lip-sync."),
     EngineCapability("avatar", "Vidu S3 Avatar", ("Avatar",),
                      "Audio-driven talking and acting character video with timed prompts and reference images "
                      "(Powered by Vidu S3, Mini default / Pro option)."),

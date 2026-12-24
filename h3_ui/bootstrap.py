@@ -552,6 +552,7 @@ def build_ui(
                 other_tabs=tuple(tab for tab in app_views.main_tabs if tab is not app_views.jobs_tab),
             )
         from h3_models import MODEL_SPECS
+        from h3_workshop import SNAPSHOT_SPECS
 
         build_readiness_view(
             app_views.system,
@@ -566,6 +567,7 @@ def build_ui(
             store=_JOBS.store,
             index=lambda: gallery_components.search.h3_asset_index,
             model_specs=MODEL_SPECS,
+            snapshot_specs=SNAPSHOT_SPECS,
             model_manager=model_manager,
             model_groups=model_groups,
             model_presets=model_presets,
