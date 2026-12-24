@@ -536,6 +536,28 @@ if marker not in txt:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    @staticmethod
+    def _recommended_prequant_gpu_util() -> str:
+        """Target a ~58 GiB Stage-0 budget (40.3 GiB NVFP4 weights + ~18 GiB KV cache)
+        across GPU sizes, safely capped below current free VRAM minus Stage-1 headroom."""
+        override = os.getenv("H3_ZONOS3_GPU_MEM_UTIL", "").strip()
+        if override:
+            return override
+        target_gib = 58.0
+        stage1_reserve_gib = 7.0
+        try:
+            mem = gpu_memory()
+        except Exception:
+            mem = None
+        if mem is not None and len(mem) >= 2 and mem[1] > 0:
+            free_gib = mem[0] / 1024.0
+            total_gib = mem[1] / 1024.0
+            desired = target_gib / total_gib
+            max_safe = max(0.45, (free_gib - stage1_reserve_gib) / total_gib)
+            util = max(0.35, min(0.88, desired, max_safe))
+            return f"{util:.2f}"
+        return "0.62"
+
     def _resolve_vllm_deploy_config(self, python: Path, *, prequantized: bool = False) -> str | None:
         devices = [d.strip() for d in str(self.settings.devices or "0").split(",") if d.strip()]
         preferred = (
@@ -567,7 +589,7 @@ if marker not in txt:
             # H3_ZONOS3_NVFP4_MOE_BACKEND, e.g. `humming`, `b12x`, or `auto`).
             moe_backend = os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "humming").strip() or "humming"
             attn_backend = os.getenv("H3_ZONOS3_ATTN_BACKEND", "TRITON_ATTN").strip()
-            gpu_util = os.getenv("H3_ZONOS3_GPU_MEM_UTIL", "0.62").strip() or "0.62"
+            gpu_util = self._recommended_prequant_gpu_util()
             try:
                 raw_yaml = Path(out).read_text(encoding="utf-8")
                 lines: list[str] = []
