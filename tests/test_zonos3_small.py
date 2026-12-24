@@ -489,6 +489,38 @@ def test_zonos3_resolved_vllm_model_id_defaults_to_nvfp4_repo():
     assert custom_cfg.resolved_vllm_model_id == "/dev/shm/ZONOS3-Small-NVFP4"
 
 
+def test_zonos3_truncated_json_salvage_and_dubbing_pipeline_option():
+    from h3_app.dubbing import pipeline as dub_pipeline
+    from h3_app.dubbing import voices as dub_voices
+
+    assert dub_voices.PIPELINE_ZONOS3 in dub_voices.PIPELINES
+    assert dub_voices.PIPELINE_ZONOS3 in dub_voices.SPEAKER_PIPELINES
+    key = dub_pipeline._transcript_key(
+        dub_pipeline.AnalyzeRequest(
+            source="clip.mp4",
+            pipeline=dub_voices.PIPELINE_ZONOS3,
+            target_language="Chinese",
+            translate=True,
+            drama3_tags=True,
+        )
+    )
+    assert isinstance(key, str) and len(key) > 8
+
+    truncated = (
+        '```json\n'
+        '{"language": "ja", "segments": ['
+        '{"speaker": "Speaker 1 (Female)", "source_text": "女見たでしょ。", "translated_text": "你看到女人了吧？"},'
+        '{"speaker": "Speaker 2 (Male)", "source_text": "見てないよ。", "translated_text": "我没看。"},'
+        '{"speaker": "'
+    )
+    parsed = audio_transcribe._parse_zonos3_json_segments(truncated)
+    assert parsed is not None
+    assert parsed["language"] == "ja"
+    assert len(parsed["segments"]) == 2
+    assert parsed["segments"][0]["speaker"] == "Speaker 1 (Female)"
+    assert parsed["segments"][1]["translated_text"] == "我没看。"
+
+
 def test_zonos3_speech_rejects_empty_or_non_wav(tmp_path: Path):
     from h3_app.drama3.serving.server import SpeechRequestError
 

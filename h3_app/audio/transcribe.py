@@ -225,6 +225,53 @@ def _attach_segment_words(
     return out
 
 
+def _parse_zonos3_json_segments(raw_json: str) -> dict[str, Any] | None:
+    """Parse ZONOS3-Small JSON transcription output, salvaging complete segments if truncated."""
+    import json as _json
+    import re as _re
+    from h3_app.llm import repair_json, strip_code_fence
+
+    cleaned = strip_code_fence(raw_json)
+    for candidate in (cleaned,):
+        try:
+            obj = _json.loads(candidate)
+            if isinstance(obj, dict) and isinstance(obj.get("segments"), list):
+                return obj
+        except ValueError:
+            pass
+    repaired = repair_json(raw_json)
+    if isinstance(repaired, dict) and isinstance(repaired.get("segments"), list):
+        return repaired
+    # Salvage completed segment objects when output was cut off mid-JSON.
+    lang_match = _re.search(r'"language"\s*:\s*"([^"]*)"', cleaned)
+    detected_lang = lang_match.group(1) if lang_match else ""
+    segs_idx = cleaned.find('"segments"')
+    if segs_idx < 0:
+        return None
+    bracket_idx = cleaned.find("[", segs_idx)
+    if bracket_idx < 0:
+        return None
+    decoder = _json.JSONDecoder()
+    pos = bracket_idx + 1
+    salvaged: list[dict[str, Any]] = []
+    n = len(cleaned)
+    while pos < n:
+        while pos < n and cleaned[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or cleaned[pos] != "{":
+            break
+        try:
+            item, end = decoder.raw_decode(cleaned, pos)
+        except ValueError:
+            break
+        if isinstance(item, dict):
+            salvaged.append(item)
+        pos = end
+    if salvaged:
+        return {"language": detected_lang, "segments": salvaged}
+    return None
+
+
 def transcribe_audio(
     source_path: str | Path,
     runtime,
@@ -350,14 +397,10 @@ def transcribe_audio(
                     asr_input,
                     custom_inst or f"Transcribe and translate this audio into {target_lang}.",
                     system=sys_prompt,
-                    max_tokens=max(1024, min(8192, int(256 + 18 * duration))),
+                    max_tokens=max(4096, min(12288, int(1024 + 80 * duration))),
                     temperature=0.0,
                 )
-                parsed_obj: Any = None
-                try:
-                    parsed_obj = _json.loads(strip_code_fence(raw_json))
-                except ValueError:
-                    parsed_obj = repair_json(raw_json)
+                parsed_obj = _parse_zonos3_json_segments(raw_json)
                 if isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("segments"), list):
                     raw_segs = parsed_obj["segments"]
                     detected_lang = str(parsed_obj.get("language") or raw_lang or "")
@@ -675,7 +718,7 @@ def analyze_audio_zonos3(
     runtime,
     *,
     system: str = "",
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     temperature: float = 0.2,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,

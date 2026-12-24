@@ -121,6 +121,7 @@ from .voices import (
     PIPELINE_MANUAL as PIPELINE_MANUAL,
     PIPELINE_MOSS as PIPELINE_MOSS,
     PIPELINE_NEMOTRON as PIPELINE_NEMOTRON,
+    PIPELINE_ZONOS3 as PIPELINE_ZONOS3,
     PIPELINES as PIPELINES,
     REFERENCE_PAD,
     VOICE_LINE,
@@ -520,6 +521,51 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
         finally:
             upload.unlink(missing_ok=True)
         groups = transcript.pop("groups", [])
+    elif request.pipeline == PIPELINE_ZONOS3:
+        from h3_app.audio import transcribe as audio_transcribe
+        from h3_app.audio.zonos3_script import strip_speech_tags
+
+        translating = bool(request.translate and not same and target_language)
+        res = yield from blocking(
+            f"Transcribing{' and translating' if translating else ''} with ZONOS3-Small",
+            lambda report: audio_transcribe.transcribe_audio(
+                speech,
+                runtime,
+                engine=audio_transcribe.ASR_ZONOS3,
+                language=_language(request.source_language),
+                zonos3_speaker_labels=True,
+                zonos3_audio_tags=bool(request.drama3_tags),
+                zonos3_translate_to=target_language if translating else "",
+                zonos3_instructions=str(request.notes or "").strip(),
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            ),
+        )
+        raw_lines: list[dict[str, Any]] = []
+        for seg in res.segments:
+            src_raw = str(seg.get("source_text") or seg.get("text") or "").strip()
+            tr_raw = str(seg.get("translated_text") or "").strip() if translating else ""
+            if not src_raw and not tr_raw:
+                continue
+            item: dict[str, Any] = {
+                "start": float(seg.get("start", 0.0)),
+                "end": float(seg.get("end", 0.0)),
+                "speaker": str(seg.get("speaker") or "speaker1").strip() or "speaker1",
+                "source": strip_speech_tags(src_raw) or src_raw,
+                "translation": strip_speech_tags(tr_raw) or tr_raw if tr_raw else "",
+            }
+            if request.drama3_tags and (tr_raw or src_raw):
+                item["drama3_text"] = tr_raw or src_raw
+            raw_lines.append(item)
+        normalized_lines = segment_tools.normalize(raw_lines)
+        if not normalized_lines:
+            raise H3Error("No speech was found in this source.")
+        transcript = {
+            "segments": normalized_lines,
+            "speakers": {spk: "" for spk in dict.fromkeys(s["speaker"] for s in normalized_lines)},
+            "language": str(res.language or _language(request.source_language) or ""),
+        }
     elif request.pipeline == PIPELINE_MOSS:
         duration = float(session.data.get("duration") or 0.0)
         found = yield from blocking(
@@ -532,6 +578,15 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             raise H3Error("No speech was found in this source.")
         transcript = {"segments": found, "speakers": {speaker: "" for speaker in
                                                       dict.fromkeys(s["speaker"] for s in found)}}
+    elif request.pipeline == PIPELINE_ZONOS3:
+        translating = request.translate and str(request.target_language or "").strip() != SAME_LANGUAGE
+        settings.update(
+            language=_language(request.source_language),
+            target=str(request.target_language or "").strip() if translating else "",
+            drama3_tags=bool(request.drama3_tags),
+        )
+        if str(request.notes or "").strip():
+            settings["notes"] = str(request.notes).strip()
     elif request.pipeline == PIPELINE_NEMOTRON:
         duration = float(session.data.get("duration") or 0.0)
         upload = _ffmpeg(["-i", str(speech), "-ac", "1", "-ar", str(nemotron.UPLOAD_RATE), "-c:a", "pcm_s16le"],
@@ -706,6 +761,15 @@ def _transcript_key(request: AnalyzeRequest) -> str:
         backend = moss.resolve_backend(request.moss_backend)
         if backend != moss.BACKEND_SGLANG:
             settings["backend"] = backend
+    elif request.pipeline == PIPELINE_ZONOS3:
+        translating = request.translate and str(request.target_language or "").strip() != SAME_LANGUAGE
+        settings.update(
+            language=_language(request.source_language),
+            target=str(request.target_language or "").strip() if translating else "",
+            drama3_tags=bool(request.drama3_tags),
+        )
+        if str(request.notes or "").strip():
+            settings["notes"] = str(request.notes).strip()
     elif request.pipeline == PIPELINE_NEMOTRON:
         settings.update(model=nemotron.MODEL_REPO)
     elif request.pipeline == PIPELINE_COHERE:

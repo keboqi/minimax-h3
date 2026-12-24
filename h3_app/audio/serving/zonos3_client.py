@@ -1059,7 +1059,7 @@ if marker not in txt:
                 path,
                 prompt.strip(),
                 system=" ".join(sys_parts),
-                max_tokens=4096,
+                max_tokens=8192,
                 temperature=temperature,
                 task="asr",
             )
@@ -1116,7 +1116,7 @@ if marker not in txt:
             return self.chat_audio(
                 path,
                 f"Translate all speech in this audio clip into {target}. Return only the translated text.",
-                max_tokens=4096,
+                max_tokens=8192,
                 temperature=temperature,
                 task="chat",
             )
