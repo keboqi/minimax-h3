@@ -250,7 +250,7 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (9, 0))
     monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304))
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304, ""))
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
     monkeypatch.setattr(srv, "healthy", lambda: True)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: persisted.append(True))
@@ -293,7 +293,7 @@ def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: P
         lambda *_a, **_k: (fake_model_dir, fake_codec_dir),
     )
     monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", lambda _py: "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304))
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304, ""))
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
     monkeypatch.setattr(srv, "healthy", lambda: True)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)

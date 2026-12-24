@@ -87,8 +87,8 @@ def _vram_disk_summary(path: Path) -> str:
         mem = gpu_memory()
     except Exception:
         mem = None
-    if mem is not None:
-        free_mib, total_mib = mem
+    if mem is not None and len(mem) >= 2:
+        free_mib, total_mib = mem[0], mem[1]
         used_gib = max(0.0, (total_mib - free_mib) / 1024.0)
         total_gib = total_mib / 1024.0
         parts.append(f"VRAM {used_gib:.1f}/{total_gib:.1f} GiB")
