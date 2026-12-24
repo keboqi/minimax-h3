@@ -309,9 +309,10 @@
 
   const refreshZonos3Fields = () => {
     const backend = $("zonos3-backend").value;
-    const isNative = backend === "zonos3_serve";
-    $("zonos3-native-wrap").hidden = !isNative;
-    $("zonos3-url").required = !isNative;
+    const isLocalManaged = backend === "zonos3_serve" || backend === "vllm_omni";
+    $("zonos3-native-wrap").hidden = !isLocalManaged;
+    $("zonos3-precision").closest("label").hidden = backend !== "zonos3_serve";
+    $("zonos3-url").required = !isLocalManaged;
   };
 
   const renderZonos3Settings = () => {

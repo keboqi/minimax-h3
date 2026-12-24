@@ -218,6 +218,7 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
 
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (9, 0))
     monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
     monkeypatch.setattr(srv, "healthy", lambda: True)
@@ -227,6 +228,53 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
     assert persisted == [True]
     assert "--precision" in launched["cmd"] and "nvfp4" in launched["cmd"]
     assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir)
+    srv.process = None
+
+
+def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: Path, monkeypatch):
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
+    launched = {}
+
+    class _FakeProc:
+        pid = 23456
+        returncode = None
+
+        def poll(self):
+            return None
+
+    def fake_popen(cmd, **kwargs):
+        launched["cmd"] = cmd
+        launched["env"] = kwargs.get("env") or {}
+        return _FakeProc()
+
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (12, 0))
+    monkeypatch.setattr(srv, "_ensure_vllm_venv", lambda _p: tmp_path / "vllm-venv" / "bin" / "python")
+    monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", lambda _py: "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(srv, "healthy", lambda: True)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)
+
+    srv.ensure_ready(lambda: None, evict=False)
+    assert srv.uses_vllm_omni is True
+    assert "vllm.entrypoints.cli.main" in launched["cmd"]
+    assert "--omni" in launched["cmd"]
+    assert "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml" in launched["cmd"]
+
+    ref_wav = _write_test_wav(tmp_path / "ref2.wav")
+    payload = srv.payload(
+        text="[sighs] Hello Blackwell.",
+        reference=ref_wav,
+        transcript="Ref text",
+        max_new_tokens=256,
+        sampling={"instructions": "Warm narrator", "seed": 7, "pauses": True},
+    )
+    assert payload["model"] == "Zyphra/ZONOS3-Small"
+    assert payload["extra_params"]["seed"] == 7
+    assert payload["extra_params"]["pauses"] is True
+    assert payload["ref_audio"].startswith("data:audio/wav;base64,")
     srv.process = None
 
 

@@ -455,6 +455,7 @@
         $("zonos3-backend-seg"),
         [
           ["zonos3-serve", "zonos3_serve"],
+          ["vLLM-Omni", "vllm_omni"],
           ["SGLang-Omni", "sglang_omni"],
           ["Remote / Cloud", "remote"],
         ],
@@ -466,6 +467,7 @@
         }),
       );
       const isNative = z.backend === "zonos3_serve";
+      const isVllm = z.backend === "vllm_omni";
       $("zonos3-precision-wrap").hidden = !isNative;
       $("zonos3-endpoint-note").hidden = isNative;
       $("zonos3-license-badge").hidden = false;
@@ -474,9 +476,9 @@
       $("zonos3-precision").replaceChildren(...precisions.map((p) => h("option", {
         value: p.id, selected: p.id === z.precision, text: p.label,
       })));
-      $("zonos3-endpoint-note").textContent = z.url
-        ? `Endpoint: ${z.url}`
-        : "Set endpoint URL & API key in All serving settings →";
+      $("zonos3-endpoint-note").textContent = isVllm
+        ? (z.url ? `Endpoint: ${z.url}` : "Managed local vLLM-Omni (1-GPU INT8 · Blackwell / A100 / H100)")
+        : (z.url ? `Endpoint: ${z.url}` : "Set endpoint URL & API key in All serving settings →");
     } else if (speechEng === "drama3") {
       const d = boot.drama3_serving;
       titleEl.textContent = "Drama 3 runtime";

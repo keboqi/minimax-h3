@@ -5,17 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import subprocess
 import sys
 
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 
 BACKEND_ZONOS3_SERVE = "zonos3_serve"
+BACKEND_VLLM_OMNI = "vllm_omni"
 BACKEND_SGLANG_OMNI = "sglang_omni"
 BACKEND_REMOTE = "remote"
-BACKENDS = (BACKEND_ZONOS3_SERVE, BACKEND_SGLANG_OMNI, BACKEND_REMOTE)
+BACKENDS = (BACKEND_ZONOS3_SERVE, BACKEND_VLLM_OMNI, BACKEND_SGLANG_OMNI, BACKEND_REMOTE)
 BACKEND_CHOICES = (
-    ("Native zonos3-serve (CuTe DSL · H100 Linux)", BACKEND_ZONOS3_SERVE),
+    ("Native zonos3-serve (CuTe DSL · H100 / H200)", BACKEND_ZONOS3_SERVE),
+    ("vLLM-Omni (1-GPU INT8 · RTX PRO 6000 / Blackwell / A100)", BACKEND_VLLM_OMNI),
     ("SGLang-Omni (OpenAI-compatible endpoint)", BACKEND_SGLANG_OMNI),
     ("Remote URL / Zyphra Cloud API", BACKEND_REMOTE),
 )
@@ -36,6 +39,47 @@ DEFAULT_ZONOS3_MODEL_ID = "zyphra/ZONOS3-Small"
 DEFAULT_ZONOS3_MAX_STREAMS = 16
 DEFAULT_ZONOS3_KV_PAGES = 1024
 
+_COMPUTE_CAP_CACHE: tuple[bool, tuple[int, int] | None] = (False, None)
+
+
+def detect_gpu_compute_cap(*, refresh: bool = False) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` CUDA compute capability for GPU 0 via ``nvidia-smi``, or ``None``."""
+    global _COMPUTE_CAP_CACHE
+    checked, cached = _COMPUTE_CAP_CACHE
+    if checked and not refresh:
+        return cached
+    detected: tuple[int, int] | None = None
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", "0"],
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        ).strip().splitlines()
+        if out:
+            parts = out[0].strip().split(".")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                detected = (int(parts[0]), int(parts[1]))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        detected = None
+    _COMPUTE_CAP_CACHE = (True, detected)
+    return detected
+
+
+def is_hopper_gpu(*, refresh: bool = False) -> bool:
+    """True when GPU 0 is NVIDIA Hopper (``sm_90`` — H100 / H200), required by native ``zonos3-serve``."""
+    return detect_gpu_compute_cap(refresh=refresh) == (9, 0)
+
+
+def recommended_local_backend() -> str:
+    """Return ``zonos3_serve`` on Linux Hopper (H100/H200), ``vllm_omni`` on other Linux GPUs, else ``remote``."""
+    if not sys.platform.startswith("linux"):
+        return BACKEND_REMOTE
+    cap = detect_gpu_compute_cap()
+    if cap == (9, 0):
+        return BACKEND_ZONOS3_SERVE
+    return BACKEND_VLLM_OMNI
+
 
 @dataclass(frozen=True)
 class Zonos3ServingSettings:
@@ -51,6 +95,8 @@ class Zonos3ServingSettings:
 
     @property
     def backend_label(self) -> str:
+        if self.backend == BACKEND_VLLM_OMNI:
+            return "vLLM-Omni"
         if self.backend == BACKEND_SGLANG_OMNI:
             return "SGLang-Omni"
         if self.backend == BACKEND_REMOTE:
@@ -63,6 +109,8 @@ class Zonos3ServingSettings:
             return dict((k, v) for v, k in PRECISION_CHOICES).get(
                 self.precision, f"ZONOS3-Small ({self.precision})"
             )
+        if self.backend == BACKEND_VLLM_OMNI:
+            return "Zyphra/ZONOS3-Small (vLLM-Omni INT8 1-GPU)"
         if self.backend == BACKEND_SGLANG_OMNI:
             return "Zyphra/ZONOS3-Small (SGLang-Omni BF16)"
         return self.model_id or DEFAULT_ZONOS3_MODEL_ID
@@ -82,11 +130,13 @@ def _normalize_backend(raw: str | None) -> str:
     value = str(raw or "").strip().lower()
     if value in {"zonos3", "zonos3_serve", "native", "cute"}:
         return BACKEND_ZONOS3_SERVE
+    if value in {"vllm", "vllm_omni", "vllm-omni"}:
+        return BACKEND_VLLM_OMNI
     if value in {"sglang", "sglang_omni", "sgl_omni", "sgl-omni"}:
         return BACKEND_SGLANG_OMNI
     if value in {"remote", "cloud", "zyphra", "api"}:
         return BACKEND_REMOTE
-    return BACKEND_ZONOS3_SERVE if sys.platform.startswith("linux") else BACKEND_REMOTE
+    return recommended_local_backend()
 
 
 def _normalize_precision(raw: str | None) -> str:
@@ -105,9 +155,7 @@ def default_zonos3_settings() -> Zonos3ServingSettings:
     env = os.environ
     url = str(env.get("H3_ZONOS3_URL") or env.get("ZYPHRA_API_URL") or "").strip()
     api_key = str(env.get("H3_ZONOS3_API_KEY") or env.get("ZYPHRA_API_KEY") or "").strip()
-    default_backend = BACKEND_REMOTE if url else (
-        BACKEND_ZONOS3_SERVE if sys.platform.startswith("linux") else BACKEND_REMOTE
-    )
+    default_backend = BACKEND_REMOTE if url else recommended_local_backend()
     return Zonos3ServingSettings(
         backend=_normalize_backend(env.get("H3_ZONOS3_BACKEND") or default_backend),
         precision=_normalize_precision(env.get("H3_ZONOS3_PRECISION") or PRECISION_NVFP4),
@@ -159,10 +207,6 @@ def validate_zonos3_settings(settings: Zonos3ServingSettings) -> Zonos3ServingSe
     if not (128 <= int(settings.kv_pages) <= 8192):
         raise H3Error("ZONOS3-Small kv_pages must be between 128 and 8192.")
     url = settings.url.strip()
-    if settings.backend in (BACKEND_REMOTE, BACKEND_SGLANG_OMNI) and url and not (
-        url.startswith("http://") or url.startswith("https://")
-    ):
-        raise H3Error("ZONOS3-Small URL must start with http:// or https://.")
     if url and not (url.startswith("http://") or url.startswith("https://")):
         raise H3Error("ZONOS3-Small URL must start with http:// or https://.")
     return Zonos3ServingSettings(
@@ -206,6 +250,7 @@ __all__ = [
     "BACKEND_CHOICES",
     "BACKEND_REMOTE",
     "BACKEND_SGLANG_OMNI",
+    "BACKEND_VLLM_OMNI",
     "BACKEND_ZONOS3_SERVE",
     "DEFAULT_ZONOS3_KV_PAGES",
     "DEFAULT_ZONOS3_MAX_STREAMS",
@@ -219,7 +264,10 @@ __all__ = [
     "SETTINGS_KEY",
     "Zonos3ServingSettings",
     "default_zonos3_settings",
+    "detect_gpu_compute_cap",
+    "is_hopper_gpu",
     "load_zonos3_settings",
+    "recommended_local_backend",
     "save_zonos3_settings",
     "validate_zonos3_settings",
 ]

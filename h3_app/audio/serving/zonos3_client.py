@@ -40,15 +40,20 @@ from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 from h3_requirements import (
     ZONOS3_HF_REPO,
     ZONOS3_READY_MARKER,
+    ZONOS3_VLLM_OMNI_READY_MARKER,
     zonos3_fingerprint,
     zonos3_install_commands,
+    zonos3_vllm_omni_fingerprint,
+    zonos3_vllm_omni_install_commands,
 )
 
 from .config import (
     BACKEND_REMOTE,
     BACKEND_SGLANG_OMNI,
+    BACKEND_VLLM_OMNI,
     BACKEND_ZONOS3_SERVE,
     Zonos3ServingSettings,
+    detect_gpu_compute_cap,
     load_zonos3_settings,
 )
 
@@ -69,6 +74,7 @@ class Zonos3Server:
         self.label = self.settings.backend_label
         self.max_workers = max(1, min(32, int(self.settings.max_streams or 16)))
         self.process: subprocess.Popen | None = None
+        self._active_backend: str = self.settings.backend
         self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._active_lock = threading.Lock()
@@ -122,6 +128,23 @@ class Zonos3Server:
         if raw:
             return Path(raw).resolve()
         return (self.runtime.script_dir / ".venvs" / "zonos3-serve").resolve()
+
+    @property
+    def vllm_venv_dir(self) -> Path:
+        raw = os.getenv("H3_ZONOS3_VLLM_VENV")
+        if raw:
+            return Path(raw).resolve()
+        return (self.runtime.script_dir / ".venvs" / "zonos3-vllm-omni").resolve()
+
+    @property
+    def uses_vllm_omni(self) -> bool:
+        return self._active_backend == BACKEND_VLLM_OMNI
+
+    @property
+    def effective_model_id(self) -> str:
+        if self.uses_vllm_omni:
+            return ZONOS3_HF_REPO
+        return self.settings.model_id
 
     @property
     def base_url(self) -> str:
@@ -205,6 +228,53 @@ class Zonos3Server:
             report=progress,
         )
 
+    def _ensure_vllm_venv(self, progress: Callable[[str], None]) -> Path:
+        return worker_env.prepare_venv(
+            self.vllm_venv_dir,
+            self.data_dir / "vllm_install.log",
+            name="zonos3_vllm_omni",
+            label="ZONOS3-Small (vLLM-Omni)",
+            fingerprint=zonos3_vllm_omni_fingerprint(),
+            ready_marker=ZONOS3_VLLM_OMNI_READY_MARKER,
+            install_commands=zonos3_vllm_omni_install_commands,
+            timeout=2400,
+            env={**worker_env.compiler_env(), "VLLM_OMNI_TARGET_DEVICE": "cuda"},
+            report=progress,
+        )
+
+    def _resolve_vllm_deploy_config(self, python: Path) -> str | None:
+        devices = [d.strip() for d in str(self.settings.devices or "0").split(",") if d.strip()]
+        preferred = "zonos3_small.yaml" if len(devices) >= 2 else "zonos3_small_1gpu.yaml"
+        probe = (
+            "import pathlib, vllm_omni; "
+            f"d = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
+            f"p = d / {preferred!r}; "
+            "print(p if p.is_file() else (d / 'zonos3_small_1gpu.yaml' if (d / 'zonos3_small_1gpu.yaml').is_file() else ''))"
+        )
+        try:
+            out = subprocess.check_output(
+                [str(python), "-c", probe],
+                env=worker_env.worker_env(),
+                text=True,
+                timeout=30,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            return out or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _effective_local_backend(self, progress: Callable[[str], None]) -> str:
+        if self.settings.backend == BACKEND_VLLM_OMNI:
+            return BACKEND_VLLM_OMNI
+        cap = detect_gpu_compute_cap()
+        if cap is not None and cap != (9, 0):
+            progress(
+                f"Detected sm_{cap[0]}{cap[1]} GPU (non-Hopper); "
+                "using vLLM-Omni (1-GPU INT8) instead of Hopper-only zonos3-serve…"
+            )
+            return BACKEND_VLLM_OMNI
+        return BACKEND_ZONOS3_SERVE
+
     def ensure_ready(
         self,
         free_gpu,
@@ -220,7 +290,7 @@ class Zonos3Server:
                 if not self.settings.url:
                     raise H3Error(
                         "Configure a ZONOS3-Small endpoint URL in System settings "
-                        "(or switch backend to Native zonos3-serve on a Linux H100 host)."
+                        "(or switch backend to Native zonos3-serve / vLLM-Omni on a Linux GPU host)."
                     )
                 progress(f"Checking ZONOS3-Small endpoint ({self.base_url})")
                 if not self.healthy():
@@ -231,9 +301,13 @@ class Zonos3Server:
                 raise H3Error(CPU_ONLY_MESSAGE)
             if not sys.platform.startswith("linux"):
                 raise H3Error(
-                    "Local native zonos3-serve requires Linux x86-64 with an NVIDIA Hopper GPU (H100/H200). "
+                    "Local ZONOS3-Small serving requires Linux x86-64 with an 80–96 GB GPU. "
                     "Set a Remote URL / Zyphra Cloud API endpoint in System settings to use ZONOS3-Small here."
                 )
+
+            target_backend = self._effective_local_backend(progress)
+            self._active_backend = target_backend
+            self.label = "vLLM-Omni" if target_backend == BACKEND_VLLM_OMNI else f"zonos3-serve ({self.settings.precision})"
 
             if self.running() and self.healthy():
                 return
@@ -249,7 +323,6 @@ class Zonos3Server:
                 if callable(free_gpu):
                     free_gpu()
 
-            python = self._ensure_venv(progress)
             env = worker_env.worker_env()
             if hf_token:
                 env["HF_TOKEN"] = hf_token
@@ -257,32 +330,56 @@ class Zonos3Server:
             env["ZONOS3_CACHE"] = str(self.cache_dir)
             env["QUACK_CACHE_DIR"] = str(self.cute_cache_dir)
 
-            cmd = [
-                str(python),
-                "-m",
-                "zonos3.serve",
-                "--artifact",
-                ZONOS3_HF_REPO,
-                "--precision",
-                self.settings.precision,
-                "--devices",
-                self.settings.devices or "0",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.settings.port),
-                "--voices-dir",
-                str(self.voices_dir),
-                "--max-streams",
-                str(self.settings.max_streams),
-                "--kv-pages",
-                str(self.settings.kv_pages),
-                "--model-id",
-                self.settings.model_id,
-            ]
-            log_path = self.data_dir / "zonos3_serve.log"
+            if target_backend == BACKEND_VLLM_OMNI:
+                python = self._ensure_vllm_venv(progress)
+                if self.settings.devices:
+                    env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
+                deploy_cfg = self._resolve_vllm_deploy_config(python)
+                cmd = [
+                    str(python),
+                    "-m",
+                    "vllm.entrypoints.cli.main",
+                    "serve",
+                    ZONOS3_HF_REPO,
+                    "--omni",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.settings.port),
+                ]
+                if deploy_cfg:
+                    cmd.extend(["--deploy-config", deploy_cfg])
+                log_path = self.data_dir / "zonos3_vllm_omni.log"
+                progress(f"Starting ZONOS3-Small via vLLM-Omni (1-GPU INT8) on port {self.settings.port}…")
+            else:
+                python = self._ensure_venv(progress)
+                cmd = [
+                    str(python),
+                    "-m",
+                    "zonos3.serve",
+                    "--artifact",
+                    ZONOS3_HF_REPO,
+                    "--precision",
+                    self.settings.precision,
+                    "--devices",
+                    self.settings.devices or "0",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.settings.port),
+                    "--voices-dir",
+                    str(self.voices_dir),
+                    "--max-streams",
+                    str(self.settings.max_streams),
+                    "--kv-pages",
+                    str(self.settings.kv_pages),
+                    "--model-id",
+                    self.settings.model_id,
+                ]
+                log_path = self.data_dir / "zonos3_serve.log"
+                progress(f"Starting ZONOS3-Small ({self.settings.precision}) on port {self.settings.port}…")
+
             log_fp = log_path.open("ab")
-            progress(f"Starting ZONOS3-Small ({self.settings.precision}) on port {self.settings.port}…")
             self.process = subprocess.Popen(
                 cmd,
                 env=env,
@@ -302,16 +399,16 @@ class Zonos3Server:
                     except OSError:
                         pass
                     raise H3Error(
-                        f"zonos3-serve exited with code {self.process.returncode}. "
+                        f"{self.label} exited with code {self.process.returncode}. "
                         f"Tail of {log_path}:\n{tail}"
                     )
                 if self.healthy():
                     persist_caches()
-                    progress(f"ZONOS3-Small ({self.settings.precision}) ready.")
+                    progress(f"ZONOS3-Small ({self.label}) ready.")
                     return
                 time.sleep(1.5)
             self.stop()
-            raise H3Error(f"Timed out waiting for zonos3-serve to become healthy at {self.base_url}.")
+            raise H3Error(f"Timed out waiting for ZONOS3-Small ({self.label}) to become healthy at {self.base_url}.")
 
     def stop(self) -> None:
         with self._lock:
@@ -347,7 +444,7 @@ class Zonos3Server:
         transcript: str = "",
     ) -> str | None:
         """Register a reference voice on `zonos3-serve` so repeated lines reuse cached encodings."""
-        if self.settings.backend == BACKEND_SGLANG_OMNI:
+        if self._active_backend in (BACKEND_SGLANG_OMNI, BACKEND_VLLM_OMNI):
             return None
         path = Path(reference)
         if not path.is_file():
@@ -388,8 +485,37 @@ class Zonos3Server:
         max_new_tokens: int,
         sampling: dict[str, Any],
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "model": self.settings.model_id,
+        if self.uses_vllm_omni:
+            body: dict[str, Any] = {
+                "model": self.effective_model_id,
+                "input": str(text),
+                "response_format": "wav",
+                "stream": False,
+            }
+            instructions = str(sampling.get("instructions") or "").strip()
+            if instructions:
+                body["instructions"] = instructions
+            extra: dict[str, Any] = {
+                "max_new_tokens": int(max_new_tokens),
+                "temperature": float(sampling.get("temperature", 0.75)),
+                "top_p": float(sampling.get("top_p", 0.69)),
+                "top_k": int(sampling.get("top_k", 80)),
+                "repetition_penalty": float(sampling.get("repetition_penalty", 2.4)),
+            }
+            seed = sampling.get("seed")
+            if seed is not None and int(seed) >= 0:
+                extra["seed"] = int(seed)
+            if sampling.get("pauses"):
+                extra["pauses"] = True
+            body["extra_params"] = extra
+            if reference is not None:
+                body["ref_audio"] = self._encode_audio_data_uri(reference)
+                if transcript:
+                    body["ref_text"] = str(transcript)
+            return body
+
+        body = {
+            "model": self.effective_model_id,
             "input": str(text),
             "response_format": "wav",
             "stream": False,
@@ -463,14 +589,28 @@ class Zonos3Server:
         prompt: str = "",
         temperature: float = 0.0,
     ) -> str:
-        """Call `POST /v1/audio/transcriptions` on ZONOS3-Small."""
+        """Transcribe audio via `/v1/audio/transcriptions` (`zonos3-serve`) or `/v1/chat/completions` (`vllm_omni`)."""
         path = Path(audio_path)
         if not path.is_file():
             raise H3Error(f"Audio file not found: {path}")
+        if self.uses_vllm_omni:
+            sys_parts: list[str] = []
+            if instructions.strip():
+                sys_parts.append(instructions.strip())
+            elif speaker_labels:
+                sys_parts.append("Transcribe every word with [speaker:1], [speaker:2] speaker labels.")
+            return self.chat_audio(
+                path,
+                prompt.strip(),
+                system=" ".join(sys_parts),
+                max_tokens=4096,
+                temperature=temperature,
+                task="asr",
+            )
         if speaker_labels and pauses:
             pauses = False  # ZONOS3-Small rejects both simultaneously
         data: dict[str, Any] = {
-            "model": self.settings.model_id,
+            "model": self.effective_model_id,
             "temperature": str(float(temperature)),
         }
         if speaker_labels:
@@ -511,13 +651,22 @@ class Zonos3Server:
         language: str = "English",
         temperature: float = 0.0,
     ) -> str:
-        """Call `POST /v1/audio/translations` (single-call speech translation into 195 languages)."""
+        """Translate speech into any of 195 languages via `/v1/audio/translations` or `/v1/chat/completions`."""
         path = Path(audio_path)
         if not path.is_file():
             raise H3Error(f"Audio file not found: {path}")
+        target = str(language or "English").strip() or "English"
+        if self.uses_vllm_omni:
+            return self.chat_audio(
+                path,
+                f"Translate all speech in this audio clip into {target}. Return only the translated text.",
+                max_tokens=4096,
+                temperature=temperature,
+                task="chat",
+            )
         data: dict[str, Any] = {
-            "model": self.settings.model_id,
-            "language": str(language or "English").strip() or "English",
+            "model": self.effective_model_id,
+            "language": target,
             "temperature": str(float(temperature)),
         }
         self._begin_request()
@@ -552,29 +701,34 @@ class Zonos3Server:
         temperature: float = 0.2,
         task: str = "chat",
     ) -> str:
-        """Call `POST /v1/chat/completions` with `input_audio` for freeform audio QA/analysis or structured JSON."""
-        b64, fmt = self._encode_audio_b64_and_format(audio_path)
+        """Call `POST /v1/chat/completions` with audio input for freeform audio QA/analysis, ASR, or structured JSON."""
         messages: list[dict[str, Any]] = []
         if system.strip():
             messages.append({"role": "system", "content": system.strip()})
-        messages.append(
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_audio", "input_audio": {"format": fmt, "data": b64}},
-                    {"type": "text", "text": str(prompt or "").strip()},
-                ],
+        if self.uses_vllm_omni:
+            audio_part: dict[str, Any] = {
+                "type": "audio_url",
+                "audio_url": {"url": self._encode_audio_data_uri(audio_path)},
             }
-        )
+        else:
+            b64, fmt = self._encode_audio_b64_and_format(audio_path)
+            audio_part = {"type": "input_audio", "input_audio": {"format": fmt, "data": b64}}
+        user_content: list[dict[str, Any]] = [audio_part]
+        if str(prompt or "").strip():
+            user_content.append({"type": "text", "text": str(prompt).strip()})
+        messages.append({"role": "user", "content": user_content})
         body: dict[str, Any] = {
-            "model": self.settings.model_id,
+            "model": self.effective_model_id,
             "messages": messages,
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
             "stream": False,
         }
         if task and task != "chat":
-            body["task"] = task
+            if self.uses_vllm_omni:
+                body["chat_template_kwargs"] = {"task": task}
+            else:
+                body["task"] = task
 
         self._begin_request()
         try:
