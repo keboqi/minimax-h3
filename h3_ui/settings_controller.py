@@ -37,6 +37,7 @@ SETTING_NAMES = tuple(
             "use_int8_vae",
             "use_lynnreal_vae",
             "use_sol_vae",
+            "use_crisp_vae",
             "video_encoder",
             "lightvae_decoder",
             "use_trt_vae",
@@ -595,12 +596,12 @@ class SettingsController:
         )
         decoder_flags = [
             self.components[name]
-            for name in ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder", "use_sol_vae")
+            for name in ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder", "use_sol_vae", "use_crisp_vae")
         ]
 
-        def sync_decoder(official, lynnreal, trt, lightvae, sol):
+        def sync_decoder(official, lynnreal, trt, lightvae, sol, crisp):
             try:
-                return VideoDecoder.from_flags(official, lynnreal, trt, lightvae, sol).value
+                return VideoDecoder.from_flags(official, lynnreal, trt, lightvae, sol, crisp).value
             except ValueError:
                 return gr.skip()
 

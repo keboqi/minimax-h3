@@ -1039,6 +1039,7 @@ def generate(
     accelerator_preset: str = DEFAULT_H3_ACCELERATOR_PRESET,
     silent_acting: bool = DEFAULT_SILENT_ACTING,
     silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH,
+    use_crisp_vae: bool = False,
     progress=gr.Progress(track_tqdm=False),
 ):
     values = dict(locals())

@@ -29,6 +29,7 @@ class ModelSection:
     use_int8_vae: gr.components.Component
     use_lynnreal_vae: gr.components.Component
     use_sol_vae: gr.components.Component
+    use_crisp_vae: gr.components.Component
     video_encoder: gr.components.Component
     lightvae_decoder: gr.components.Component
     use_trt_vae: gr.components.Component
@@ -135,10 +136,11 @@ def build_model_section(
                 defaults["use_trt_vae"],
                 defaults.get("lightvae_decoder", "none"),
                 defaults["use_sol_vae"],
+                defaults["use_crisp_vae"],
             ).value,
             label="Video decoder",
             visible=True,
-            info="Sol INT8 decodes whole clips with more VRAM and may change fine detail. One decoder per run. Image decoding is configured separately. TensorRT prepares a local engine when needed.",
+            info="Sol INT8 decodes whole clips with more VRAM and may change fine detail. CrispVAE INT8 enhances fine detail and loads in BF16. Image decoding is configured separately. TensorRT prepares a local engine when needed.",
         )
         use_int8_vae = gr.Checkbox(
             visible=False,
@@ -147,6 +149,7 @@ def build_model_section(
             info="On for Balanced and Quality presets. Downloads the official Comfy-Org checkpoint on first use for faster H3 video decoding.",
         )
         use_sol_vae = gr.Checkbox(visible=False, value=defaults["use_sol_vae"], label="Sol INT8 video decoder")
+        use_crisp_vae = gr.Checkbox(visible=False, value=defaults["use_crisp_vae"], label="CrispVAE INT8 video decoder")
         use_lynnreal_vae = gr.Checkbox(
             visible=False,
             value=defaults["use_lynnreal_vae"],
@@ -188,5 +191,6 @@ def build_model_section(
         use_int8_vae=use_int8_vae,
         use_lynnreal_vae=use_lynnreal_vae,
         use_sol_vae=use_sol_vae,
+        use_crisp_vae=use_crisp_vae,
         use_trt_vae=use_trt_vae,
     )

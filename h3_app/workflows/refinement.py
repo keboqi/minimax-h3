@@ -58,7 +58,7 @@ def add_refinement_stack(graph, models, config, width, height):
         settings["mode"], cache_mode=settings["cache_mode"], model_filename=model_name,
         use_turbo=bool(lora) or is_builtin_turbo_variant(variant),
         turbo_variant=variant, turbo_lora_filename=lora or "", **flags,
-    ) | {"LightVAELoader", "MiniMaxH3TRTVAELoader", H3_CONDITIONING_CACHE_NODE, H3_SEMANTIC_BRIDGE_NODE}
+    ) | {"MiniMaxH3CrispVAELoader", "LightVAELoader", "MiniMaxH3TRTVAELoader", H3_CONDITIONING_CACHE_NODE, H3_SEMANTIC_BRIDGE_NODE}
     kwargs = {name: settings[name] for name in inspect.signature(add_model_stack).parameters if name in settings}
     kwargs.update(
         turbo_lora_name=lora, turbo_variant=variant,

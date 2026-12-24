@@ -217,6 +217,7 @@ class H3Handlers:
         use_sol_vae: bool = False,
         video_encoder: str = "Original",
         lightvae_decoder: str = "none",
+        use_crisp_vae: bool = False,
     ) -> str:
         values = dict(locals())
         del values["self"]

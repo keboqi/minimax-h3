@@ -86,6 +86,7 @@ def h3_model_keys() -> tuple[str, ...]:
         defaults.output.result_format, defaults.output.image_vae,
         use_trt_vae=defaults.use_trt_vae, use_int8_vae=defaults.use_int8_vae,
         use_lynnreal_vae=defaults.use_lynnreal_vae, use_sol_vae=defaults.use_sol_vae,
+        use_crisp_vae=defaults.use_crisp_vae,
         lightvae_decoder=defaults.lightvae_decoder,
     )
     keys.extend(decoders.decoder_model_keys)

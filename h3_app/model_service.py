@@ -129,6 +129,7 @@ def load_model_config(*, runtime: RuntimeConfig) -> ModelConfig:
         video_vae=data["video_vae"],
         audio_vae=data["audio_vae"],
         video_vae_sol_int8=data.get("video_vae_sol_int8", MODEL_SPECS["video_vae_sol_int8"].local_name),
+        video_vae_crisp_int8=data.get("video_vae_crisp_int8", MODEL_SPECS["video_vae_crisp_int8"].local_name),
         video_vae_int8=data.get("video_vae_int8", MODEL_SPECS["video_vae_int8"].local_name),
         video_vae_lynnreal_int8=data.get(
             "video_vae_lynnreal_int8", MODEL_SPECS["video_vae_lynnreal_int8"].local_name
@@ -557,12 +558,15 @@ def ensure_lightvae(video_encoder: str, decoder: str, *, runtime: RuntimeConfig)
 
 
 def ensure_int8_video_vae(
-    models: ModelConfig, *, runtime: RuntimeConfig, lynnreal: bool = False, sol: bool = False
+    models: ModelConfig, *, runtime: RuntimeConfig, lynnreal: bool = False, sol: bool = False, crisp: bool = False
 ) -> bool:
-    """Download the selected standard, Sol or LynnReal INT8 VAE on first use."""
-    if sol and lynnreal:
+    """Download the selected INT8 video VAE on first use."""
+    if sum((sol, lynnreal, crisp)) > 1:
         raise H3Error("Select only one video decoder.")
-    model_key = "video_vae_sol_int8" if sol else "video_vae_lynnreal_int8" if lynnreal else "video_vae_int8"
+    model_key = (
+        "video_vae_crisp_int8" if crisp else "video_vae_sol_int8" if sol
+        else "video_vae_lynnreal_int8" if lynnreal else "video_vae_int8"
+    )
     filename = getattr(models, model_key)
     if not filename:
         raise H3Error(
@@ -825,7 +829,7 @@ def ensure_h3_regenerate_models(models: ModelConfig, option: str, *, runtime: Ru
         from h3_app.resources import resolve_decoders
         settings = config["settings"]
         resources = resolve_decoders("Video", "", **{name: settings[name] for name in (
-            "use_trt_vae", "use_int8_vae", "use_lynnreal_vae", "use_sol_vae", "video_encoder", "lightvae_decoder")})
+            "use_trt_vae", "use_int8_vae", "use_lynnreal_vae", "use_sol_vae", "use_crisp_vae", "video_encoder", "lightvae_decoder")})
         keys += resources.optional_model_keys
         if settings["semantic_bridge"] and settings["semantic_bridge_alpha"]:
             keys += ("semantic_bridge_v1",)

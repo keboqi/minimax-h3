@@ -250,17 +250,17 @@ def restore_preferences(saved, components):
     # LightVAE field. Do not combine that choice with the new default decoder.
     if "h3.lightvae_decoder" in restored and "h3.lightvae_decoder" not in values:
         if any(restored.get("h3." + name) is True for name in (
-            "use_int8_vae", "use_lynnreal_vae", "use_trt_vae"
+            "use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "use_crisp_vae"
         )):
             restored["h3.lightvae_decoder"] = "none"
     if "h3.use_sol_vae" in restored and "h3.use_sol_vae" not in values:
         if any("h3." + name in values for name in (
-            "use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder"
+            "use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "use_crisp_vae", "lightvae_decoder"
         )):
             restored["h3.use_sol_vae"] = False
     if "h3.use_int8_vae" in restored and "h3.use_int8_vae" not in values:
         if any(restored.get("h3." + name) is True for name in (
-            "use_sol_vae", "use_lynnreal_vae", "use_trt_vae"
+            "use_sol_vae", "use_lynnreal_vae", "use_trt_vae", "use_crisp_vae"
         )) or restored.get("h3.lightvae_decoder") not in (None, "none"):
             restored["h3.use_int8_vae"] = False
     if "workspace.task" in restored and "workspace.engine" in restored:

@@ -198,6 +198,9 @@ def _ensure_decoders(request, services, runtime, models, *, needs_video_encoder,
     if request.output.use_int8_vae:
         progress(0, desc="Preparing INT8 video VAE")
         services.models.ensure_int8_video_vae(models)
+    if request.output.use_crisp_vae:
+        progress(0, desc="Preparing CrispVAE INT8")
+        services.models.ensure_int8_video_vae(models, crisp=True)
     if request.output.use_sol_vae:
         progress(0, desc="Preparing Sol INT8 video decoder")
         services.models.ensure_int8_video_vae(models, sol=True)
@@ -249,7 +252,9 @@ def _ensure_profile_model(request, services, runtime, models, *, started, progre
 
 
 def _ensure_base_vaes(request, services, runtime, models, *, needs_video_encoder, started, progress):
-    # Visual references and continuation clips use the base VAE for encoding.
+    # CrispVAE includes the original encoder. LightVAE still wraps the base VAE.
+    if request.output.use_crisp_vae and request.output.video_encoder == "Original":
+        needs_video_encoder = False
     # The model stack also needs it when using the original or LightVAE decoder.
     if needs_video_encoder or request.output.lightvae_decoder != "none" or not any(
         (
@@ -257,6 +262,7 @@ def _ensure_base_vaes(request, services, runtime, models, *, needs_video_encoder
             request.output.use_trt_vae,
             request.output.use_lynnreal_vae,
             request.output.use_sol_vae,
+            request.output.use_crisp_vae,
         )
     ):
         video_vae_path = (
@@ -365,7 +371,7 @@ def _run_label(request, turbo: _TurboChoice, *, needs_video_encoder, effective_s
     """What the status reports this run uses."""
     decoder_label = VideoDecoder.from_flags(
         request.output.use_int8_vae, request.output.use_lynnreal_vae,
-        request.output.use_trt_vae, request.output.lightvae_decoder, request.output.use_sol_vae,
+        request.output.use_trt_vae, request.output.lightvae_decoder, request.output.use_sol_vae, request.output.use_crisp_vae,
     ).value
     selected_label = turbo.label + f" · {decoder_label} VAE"
     if use_silent_acting:
@@ -673,6 +679,7 @@ def prepare_h3(
     request.output.use_trt_vae = effective.use_trt_vae
     request.output.use_int8_vae = effective.use_int8_vae
     request.output.use_sol_vae = effective.use_sol_vae
+    request.output.use_crisp_vae = effective.use_crisp_vae
     request.output.use_lynnreal_vae = effective.use_lynnreal_vae
     request.output.video_encoder = effective.video_encoder
     request.output.lightvae_decoder = effective.lightvae_decoder

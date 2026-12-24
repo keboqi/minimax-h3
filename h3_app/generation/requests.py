@@ -220,6 +220,7 @@ class H3OutputInputs:
     image_frames: int
     use_lynnreal_vae: bool = False
     use_sol_vae: bool = False
+    use_crisp_vae: bool = False
     video_encoder: str = "Original"
     lightvae_decoder: str = "none"
     auto_megapixels: str = "1 MP"

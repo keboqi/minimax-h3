@@ -182,6 +182,7 @@ class H3View:
     use_int8_vae: gr.components.Component
     use_lynnreal_vae: gr.components.Component
     use_sol_vae: gr.components.Component
+    use_crisp_vae: gr.components.Component
     video_encoder: gr.components.Component
     lightvae_decoder: gr.components.Component
     use_trt_vae: gr.components.Component
@@ -402,6 +403,7 @@ def build_h3_view(
                     use_trt_vae=defaults["use_trt_vae"],
                     use_lynnreal_vae=defaults["use_lynnreal_vae"],
                     use_sol_vae=defaults["use_sol_vae"],
+                    use_crisp_vae=defaults["use_crisp_vae"],
                     video_encoder=defaults["video_encoder"],
                     lightvae_decoder=defaults["lightvae_decoder"],
                 ),

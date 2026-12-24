@@ -23,6 +23,8 @@ SOL_REF = "930a4d6e432ff8b8ed5e30ff2f72519b92d69bdf"
 # The original Saganaki22 repository became unavailable. This public fork retains
 # the exact reviewed v0.6.2 commit, so the node code and graph contract stay fixed.
 SOL_REPO = "https://github.com/wildparky/ComfyUI-sol-attn.git"
+CRISPVAE_REF = "736134816dd42300172381d45b6526e58d0bdef1"
+CRISPVAE_REPO = "https://github.com/dheeai/ComfyUI-H3-CrispVAE.git"
 FACE_REFINE_REF = "9b4a7c13493272b2341d57d28739686a11f891e8"  # v1.1.3
 FACE_REFINE_REPO = "https://github.com/Carasibana/ComfyUI-H3-FaceRefine.git"
 SPECTRUM_REF = "7df883bb2361b7884ad789e97effd1dc37c8963a"  # v0.2.30: native PDD grids/layout compatibility

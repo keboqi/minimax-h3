@@ -159,6 +159,7 @@ def owned_generation(callback, family: str, input_names=None, *, metadata_output
             "encoder_small_input": False,
             "use_lynnreal_vae": False,
             "use_sol_vae": False,
+            "use_crisp_vae": False,
             "auto_megapixels": "1 MP",
             "image_edit_size": "Match first image size",
             "face_refine": False,

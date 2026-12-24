@@ -119,7 +119,7 @@
     [4, "reuse_unchanged_inputs", "Reuse unchanged prompt and media", "bool", {hint: "Reuse matching prompt/media encoding and unchanged workflow nodes. Off forces fresh conditioning at every stage, including refinement. Sampling still reruns when the seed changes."}],
     [4, "encoder_small_input", "Qwen small input attention", "bool", {hint: "On: upstream PyTorch/basic attention. Off: the server attention backend. Applies to Qwen text and vision encoding. Changing this rebuilds conditioning on the next generation."}],
     [4, "video_encoder", "Video encoder", "choice", {hint: "LightVAE downloads on first use. First/last-frame encoding is experimental; compare keyframe and reference fidelity."}],
-    [4, "video_decoder", "Video decoder", "decoder", {hint: "Sol INT8 decodes whole clips with more VRAM and may change fine detail. One decoder per run. TensorRT prepares a local engine when needed."}],
+    [4, "video_decoder", "Video decoder", "decoder", {hint: "Sol INT8 decodes whole clips with more VRAM and may change fine detail. CrispVAE INT8 enhances fine detail and loads in BF16. TensorRT prepares a local engine when needed."}],
     [4, "compile", "TensorRT engine", "button", {text: "Compile TensorRT VAE engine", run: () => startRun("/compile-trt"), status: () => app.runs.compile}],
 
     [5, null, "Temporal latent upscale (before spatial)", "head"],

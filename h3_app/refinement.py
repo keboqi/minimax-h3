@@ -38,7 +38,7 @@ def refinement_settings(values, *, latent_upscale=True):
     settings = {**requested, **asdict(effective.sampling), **asdict(effective.finishing),
                 **{name: getattr(effective, name) for name in (
                     "generation_mode", "cache_mode", "use_trt_vae", "use_int8_vae", "use_lynnreal_vae",
-                    "use_sol_vae", "video_encoder", "lightvae_decoder", "semantic_bridge", "semantic_bridge_alpha")}}
+                    "use_sol_vae", "use_crisp_vae", "video_encoder", "lightvae_decoder", "semantic_bridge", "semantic_bridge_alpha")}}
     return settings
 
 

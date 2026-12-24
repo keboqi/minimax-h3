@@ -1824,6 +1824,7 @@ def selftest() -> None:
         "video_vae_int8",
         "video_vae_lynnreal_int8",
         "video_vae_sol_int8",
+        "video_vae_crisp_int8",
         "h3_regenerate_refiner_16",
         "h3_regenerate_refiner_384",
         "face_yolov8m",

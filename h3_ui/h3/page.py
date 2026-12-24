@@ -80,7 +80,7 @@ INTEGER_FIELDS = frozenset({"width", "height", "steps", "seed", "sol_dense_steps
                             "fbcache_max_hits", "latent_upscale_refine_steps", "temporal_latent_upscale_steps",
                             "batch_count", "image_frames", "local_prompt_max_tokens", "local_prompt_seed",
                             "codecopsd_drop_rate"})
-DECODER_FLAGS = ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder", "use_sol_vae")
+DECODER_FLAGS = ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder", "use_sol_vae", "use_crisp_vae")
 FBCACHE_VALUES = ("fbcache_threshold", "fbcache_start", "fbcache_end", "fbcache_max_hits")
 # ``upscale_selected_input_images`` answers with these eleven pictures, then the files and a status.
 UPSCALE_OUTPUTS = IMAGE_SLOTS
@@ -428,7 +428,7 @@ class H3PageState(OwnerPageState):
         try:
             decoder = VideoDecoder.from_flags(values["use_int8_vae"], values["use_lynnreal_vae"],
                                               values["use_trt_vae"], values["lightvae_decoder"],
-                                              values["use_sol_vae"]).value
+                                              values["use_sol_vae"], values["use_crisp_vae"]).value
         except ValueError:
             decoder = ""
         latent = bool(values["latent_upscale"])

@@ -54,7 +54,7 @@ class LightVAETests(unittest.TestCase):
                                 MODELS, video_vae_lynnreal_int8="lynnreal.safetensors"
                             ),
                             available_nodes=H3_DEFAULTS["available_nodes"]
-                            | {"LightVAELoader", "MiniMaxH3TRTVAELoader"},
+                            | {"LightVAELoader", "MiniMaxH3TRTVAELoader", "MiniMaxH3CrispVAELoader"},
                             latent_upscale_model_name="upscale.safetensors",
                             latent_upscale_refine_steps=2,
                         )
@@ -91,7 +91,9 @@ class LightVAETests(unittest.TestCase):
                         encode_node = graph[encode_refs[0][0]]
                         if encoder == "Original":
                             self.assertEqual(
-                                encode_node["inputs"], {"vae_name": MODELS.video_vae}
+                                encode_node["inputs"], {"vae_name": (
+                                    MODELS.video_vae_crisp_int8 if decoder == VideoDecoder.CRISP_INT8 else MODELS.video_vae
+                                )}
                             )
                         else:
                             self.assertEqual(
@@ -120,6 +122,11 @@ class LightVAETests(unittest.TestCase):
                                 MODEL_SPECS[key].local_name,
                             )
                             self.assertEqual(decode_node["inputs"]["encoder"], "none")
+                        elif decoder == VideoDecoder.CRISP_INT8:
+                            self.assertEqual(decode_node["class_type"], "MiniMaxH3CrispVAELoader")
+                            self.assertEqual(decode_node["inputs"]["vae_name"], MODEL_SPECS["video_vae_crisp_int8"].local_name)
+                            if encoder == "Original":
+                                self.assertIs(encode_node, decode_node)
                         elif decoder == VideoDecoder.TENSORRT:
                             self.assertEqual(
                                 decode_node["class_type"], "MiniMaxH3TRTVAELoader"
@@ -144,6 +151,22 @@ class LightVAETests(unittest.TestCase):
                             graph[audio["inputs"]["vae"][0]]["inputs"]["vae_name"],
                             MODELS.audio_vae,
                         )
+
+    def test_crispvae_requires_its_own_loader_and_downloads_only_the_combined_file(self):
+        flags = VideoDecoder.CRISP_INT8.workflow_flags()
+        key = "video_vae_crisp_int8"
+        self.assertNotIn(key, PRELOAD_MODEL_KEYS)
+        with patch.object(model_service, "ensure_models") as ensure:
+            model_service.ensure_int8_video_vae(MODELS, runtime=Mock(), crisp=True)
+            self.assertEqual(ensure.call_args.args[0], (key,))
+            self.assertEqual(ensure.call_args.kwargs["files"], {key: MODEL_SPECS[key].local_name})
+        with self.assertRaisesRegex(H3Error, "CrispVAE is unavailable"):
+            h3.build_fl2va_graph(**dict(H3_DEFAULTS, **flags))
+        resources = resolve_decoders("Video", "", **flags)
+        self.assertEqual(resources.optional_model_keys, ("video_vae_crisp_int8",))
+        self.assertEqual(resolve_decoders("Audio", "", **flags).optional_model_keys, ())
+        with self.assertRaisesRegex(ValueError, "only one"):
+            resolve_decoders("Video", "", **{**flags, "use_sol_vae": True})
 
     def test_encoder_changes_conditioning_cache_and_missing_node_fails(self):
         args = dict(

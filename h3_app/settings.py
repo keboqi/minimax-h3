@@ -187,6 +187,7 @@ class GenerationRequest:
     use_int8_vae: bool = False
     use_lynnreal_vae: bool = False
     use_sol_vae: bool = False
+    use_crisp_vae: bool = False
     video_encoder: str = "Original"
     lightvae_decoder: str = "none"
     semantic_bridge: bool = True
@@ -702,6 +703,7 @@ def resolve_settings(
             use_int8_vae=request.use_int8_vae,
             use_lynnreal_vae=request.use_lynnreal_vae,
             use_sol_vae=request.use_sol_vae,
+            use_crisp_vae=request.use_crisp_vae,
             video_encoder=request.video_encoder,
             lightvae_decoder=request.lightvae_decoder,
         )
@@ -709,7 +711,7 @@ def resolve_settings(
         issues.append(str(exc))
         decoders = None
     if decoders and decoders.video_decoder == "none":
-        inactive.update({"use_trt_vae", "use_int8_vae", "use_lynnreal_vae", "use_sol_vae", "lightvae_decoder"})
+        inactive.update({"use_trt_vae", "use_int8_vae", "use_lynnreal_vae", "use_sol_vae", "use_crisp_vae", "lightvae_decoder"})
     effective = replace(
         request,
         sampling=sampling,
@@ -740,6 +742,7 @@ def resolve_settings(
         use_int8_vae=decoders.use_int8_vae if decoders else request.use_int8_vae,
         use_lynnreal_vae=decoders.use_lynnreal_vae if decoders else request.use_lynnreal_vae,
         use_sol_vae=decoders.use_sol_vae if decoders else request.use_sol_vae,
+        use_crisp_vae=decoders.use_crisp_vae if decoders else request.use_crisp_vae,
     )
     if fmt == "Image":
         # P-H3-Image runs its own workflow, so the video checks above can't block it.
@@ -837,23 +840,9 @@ def transition_modes(
             mode = _apply_baked_turbo_defaults(current)
         else:
             _restore_external_turbo_variant(current, mode)
-    elif action == "use_trt_vae" and current.get("use_trt_vae"):
-        current["use_sol_vae"] = False
-        current["lightvae_decoder"] = "none"
-        current["use_int8_vae"] = False
-        current["use_lynnreal_vae"] = False
-    elif action == "use_int8_vae" and current.get("use_int8_vae"):
-        current["use_sol_vae"] = False
-        current["lightvae_decoder"] = "none"
-        current["use_trt_vae"] = False
-        current["use_lynnreal_vae"] = False
-    elif action == "use_lynnreal_vae" and current.get("use_lynnreal_vae"):
-        current["use_sol_vae"] = False
-        current["lightvae_decoder"] = "none"
-        current["use_int8_vae"] = False
-        current["use_trt_vae"] = False
-    elif action == "use_sol_vae" and current.get("use_sol_vae"):
-        current.update(use_int8_vae=False, use_lynnreal_vae=False, use_trt_vae=False, lightvae_decoder="none")
+    elif action in {"use_trt_vae", "use_int8_vae", "use_lynnreal_vae", "use_sol_vae", "use_crisp_vae"} and current.get(action):
+        current.update(VideoDecoder.STANDARD.workflow_flags())
+        current[action] = True
     elif action == "turbo_variant" and mode == "Turbo":
         if is_baked_turbo_profile(current.get("model_profile")):
             _apply_baked_turbo_defaults(current)

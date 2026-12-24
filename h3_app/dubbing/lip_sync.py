@@ -227,7 +227,9 @@ def _prepare_h3_lip_sync_models(services: ModelsServices, models, refinement: di
     encoder, decoder = settings["video_encoder"], settings["lightvae_decoder"]
     if encoder != "Original" or decoder != "none":
         services.ensure_lightvae(encoder, decoder)
-    if settings["use_sol_vae"]:
+    if settings.get("use_crisp_vae"):
+        services.ensure_int8_video_vae(models, crisp=True)
+    elif settings["use_sol_vae"]:
         services.ensure_int8_video_vae(models, sol=True)
     elif settings["use_lynnreal_vae"]:
         services.ensure_int8_video_vae(models, lynnreal=True)

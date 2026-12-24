@@ -236,6 +236,7 @@ def add_model_stack(
     lightvae_decoder: str = "none",
     use_lynnreal_vae: bool = False,
     use_sol_vae: bool = False,
+    use_crisp_vae: bool = False,
     use_int8_vae: bool = False,
     use_trt_vae: bool = False,
     use_sage: bool = False,
@@ -508,9 +509,13 @@ def add_model_stack(
     clip = add_h3_clip(graph, text_encoder_name or models.text_encoder)
     if lightvae_decoder not in {"none", "lite", "int8"}:
         raise H3Error("Unsupported LightVAE decoder.")
-    if sum((use_sol_vae, use_int8_vae, use_trt_vae, use_lynnreal_vae, lightvae_decoder != "none")) > 1:
+    if sum((use_crisp_vae, use_sol_vae, use_int8_vae, use_trt_vae, use_lynnreal_vae, lightvae_decoder != "none")) > 1:
         raise H3Error("Select only one video decoder.")
-    if use_trt_vae:
+    if use_crisp_vae:
+        if "MiniMaxH3CrispVAELoader" not in available_nodes:
+            raise H3Error("CrispVAE is unavailable. Run setup_h3.py and restart ComfyUI or rebuild the Modal image.")
+        video_vae = graph.add("MiniMaxH3CrispVAELoader", vae_name=models.video_vae_crisp_int8)
+    elif use_trt_vae:
         if "MiniMaxH3TRTVAELoader" not in available_nodes:
             raise H3Error(
                 "TensorRT VAE is unavailable. Run setup_h3.py and restart ComfyUI."
@@ -569,9 +574,9 @@ def h3_conditioning_video_vae(
         raise H3Error("Unsupported video encoder.")
     if not has_visual_conditioning:
         return decode_vae_ref
-    # Only the original full VAE can be reused for original encoding. Decoder
-    # checkpoints (including quantized and distilled ones) never select encoding.
     node = graph.nodes.get(decode_vae_ref[0], {})
+    if video_encoder == "Original" and node.get("class_type") == "MiniMaxH3CrispVAELoader":
+        return decode_vae_ref
     if (video_encoder == "Original" and not use_trt_vae
             and node.get("class_type") == "VAELoader"
             and node.get("inputs", {}).get("vae_name") == models.video_vae):
@@ -1393,6 +1398,7 @@ class H3GraphOptions:
     lightvae_decoder: str = "none"
     use_lynnreal_vae: bool = False
     use_sol_vae: bool = False
+    use_crisp_vae: bool = False
     use_int8_vae: bool = False
     use_trt_vae: bool = False
     use_sage: bool = False
@@ -1495,6 +1501,7 @@ def _add_options_model_stack(
         text_encoder_name=o.text_encoder_name,
         use_lynnreal_vae=o.use_lynnreal_vae,
         use_sol_vae=o.use_sol_vae,
+        use_crisp_vae=o.use_crisp_vae,
         lightvae_decoder=o.lightvae_decoder,
         use_int8_vae=o.use_int8_vae,
         use_trt_vae=o.use_trt_vae,

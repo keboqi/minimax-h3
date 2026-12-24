@@ -168,6 +168,10 @@ backends; GPU inference and deployment are validated separately.
 - Bit-exact fused H3 modulation projections for LightX2V Turbo
 - Two-way feed-forward chunking for ConvRot quality checkpoints
 - Optional official INT8 ConvRot video VAE, lazy-downloaded on first use
+- Select **CrispVAE INT8** under **Video decoder** for extra fine detail.
+  The [combined H3 encoder and CrispVAE decoder](https://huggingface.co/indhic-ai/MiniMax-H3-CrispVAE)
+  downloads on first use (2.23 GiB) and expands to BF16 in memory. Existing
+  installs need to rerun `setup_h3.py` and restart ComfyUI or rebuild the Modal image.
 - Optional LynnReal Light INT8 video VAE, lazy-downloaded on first use
 - Independent Original / LightVAE Lite video encoding and optional LightVAE Lite
   or LightVAE Lite INT8 ConvRot decoding, lazy-downloaded on first use

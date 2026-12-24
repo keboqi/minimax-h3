@@ -43,6 +43,8 @@ from h3_sources import (
     VEDA_REPO,
     SOL_REF,
     SOL_REPO,
+    CRISPVAE_REF,
+    CRISPVAE_REPO,
     FACE_REFINE_REF,
     FACE_REFINE_REPO,
     SPECTRUM_REF,
@@ -1030,6 +1032,8 @@ def sync_external_nodes(
         (SOL_REPO, sol, SOL_REF, ("__init__.py",)),
         (SLA_REPO, sla, SLA_REF, ("__init__.py", "ComfyUI-H3-SLA-Attention/sla_node.py")),
         (VEDA_REPO, veda, VEDA_REF, ("__init__.py", "veda_comfy/nodes.py")),
+        (CRISPVAE_REPO, comfy / "custom_nodes" / "ComfyUI-H3-CrispVAE", CRISPVAE_REF,
+         ("__init__.py", "nodes.py", "crispvae.py")),
         # FaceRefine requirements stay uninstalled on purpose; ultralytics is pinned with app packages.
         (FACE_REFINE_REPO, comfy / "custom_nodes" / "ComfyUI-H3-FaceRefine", FACE_REFINE_REF,
          ("__init__.py", "nodes.py")),

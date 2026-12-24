@@ -346,6 +346,7 @@ def generate(
             lightvae_decoder=request.output.lightvae_decoder,
             use_lynnreal_vae=request.output.use_lynnreal_vae,
             use_sol_vae=request.output.use_sol_vae,
+            use_crisp_vae=request.output.use_crisp_vae,
         )
         if prepared.effective_veda:
             predictor_key = (

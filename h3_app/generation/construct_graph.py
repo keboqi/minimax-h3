@@ -80,6 +80,7 @@ def graph_options(
         lightvae_decoder=request.output.lightvae_decoder,
         use_lynnreal_vae=bool(request.output.use_lynnreal_vae),
         use_sol_vae=bool(request.output.use_sol_vae),
+        use_crisp_vae=bool(request.output.use_crisp_vae),
         use_int8_vae=bool(request.output.use_int8_vae),
         use_trt_vae=bool(request.output.use_trt_vae),
         latent_upscale_model_name=prepared.latent_upscale_model_name,

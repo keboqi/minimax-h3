@@ -107,6 +107,7 @@ GENERATION_FIELDS = (
     "accelerator_preset",
     "silent_acting",
     "silent_acting_strength",
+    "use_crisp_vae",
 )
 GENERATION_COMPONENTS = (
     "mode",
@@ -199,6 +200,7 @@ GENERATION_COMPONENTS = (
     "accelerator_preset",
     "silent_acting",
     "silent_acting_strength",
+    "use_crisp_vae",
 )
 
 
@@ -248,6 +250,8 @@ class GenerationArguments:
             args = (*args, DEFAULT_H3_ACCELERATOR_PRESET)
         if len(args) == GENERATION_FIELDS.index("silent_acting"):
             args = (*args, DEFAULT_SILENT_ACTING, DEFAULT_SILENT_ACTING_STRENGTH)
+        if len(args) == GENERATION_FIELDS.index("use_crisp_vae"):
+            args = (*args, False)
         if len(args) != len(GENERATION_FIELDS):
             raise ValueError(
                 f"Expected {len(GENERATION_FIELDS)} generation inputs, received {len(args)}."
