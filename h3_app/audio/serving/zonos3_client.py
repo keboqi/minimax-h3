@@ -567,12 +567,17 @@ if marker not in txt:
             # H3_ZONOS3_NVFP4_MOE_BACKEND, e.g. `humming`, `b12x`, or `auto`).
             moe_backend = os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "humming").strip() or "humming"
             attn_backend = os.getenv("H3_ZONOS3_ATTN_BACKEND", "TRITON_ATTN").strip()
+            gpu_util = os.getenv("H3_ZONOS3_GPU_MEM_UTIL", "0.62").strip() or "0.62"
             try:
                 raw_yaml = Path(out).read_text(encoding="utf-8")
                 lines: list[str] = []
                 for line in raw_yaml.splitlines():
                     stripped = line.strip()
                     if stripped.startswith("quantization:"):
+                        continue
+                    if stripped == "gpu_memory_utilization: 0.92":
+                        indent = line[: len(line) - len(line.lstrip())]
+                        lines.append(f"{indent}gpu_memory_utilization: {gpu_util}")
                         continue
                     if moe_backend == "auto" and stripped.startswith("moe_backend:"):
                         continue
