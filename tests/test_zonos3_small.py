@@ -360,8 +360,8 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
 
         def transcribe(self, _path, *, speaker_labels=False, pauses=False, instructions="", **_k):
             assert instructions == DESCRIPTIVE_ASR_PROMPT
-            assert speaker_labels is True
-            return "[speaker:1] [laughs] Hello there! [speaker:2] [softly] Hi!"
+            assert speaker_labels is False
+            return "[Speaker 1: male] [laughs] Hello there! [Speaker 2: female] [softly] Hi!"
 
         def translate(self, _path, *, language="English", **_k):
             return f"Translated to {language}"
@@ -437,14 +437,14 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     assert payload["max_new_tokens"] == budget
     assert payload["seed"] == 1234
     assert payload["instructions"] == "沉稳老练的探险队长男声"
-    # Official Zyphra ZONOS3-Small AUDIO_DEFAULT (temperature=0.75, top_p=0.69, top_k=80)
-    assert payload["extra_params"]["temperature"] == 0.75
-    assert payload["extra_params"]["top_p"] == 0.69
-    assert payload["extra_params"]["top_k"] == 80
+    # Official vLLM-Omni zonos3_small.yaml defaults (temperature=1.0, top_p=1.0, top_k=-1)
+    assert payload["extra_params"]["temperature"] == 1.0
+    assert payload["extra_params"]["top_p"] == 1.0
+    assert payload["extra_params"]["top_k"] == -1
     assert "max_new_tokens" not in payload["extra_params"]
     assert "seed" not in payload["extra_params"]
 
-    # Short voice clone binds explicitly to [speaker:1] with official AUDIO_DEFAULT sampling
+    # Short voice clone binds explicitly to [speaker:1] with official vLLM-Omni defaults
     ref_wav = _write_test_wav(tmp_path / "short_ref.wav")
     clone_payload = srv.payload(
         text="好，出发。",
@@ -454,9 +454,9 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
         sampling={},
     )
     assert clone_payload["input"] == "[speaker:1] 好，出发。"
-    assert clone_payload["extra_params"]["temperature"] == 0.75
-    assert clone_payload["extra_params"]["top_p"] == 0.69
-    assert clone_payload["extra_params"]["top_k"] == 80
+    assert clone_payload["extra_params"]["temperature"] == 1.0
+    assert clone_payload["extra_params"]["top_p"] == 1.0
+    assert clone_payload["extra_params"]["top_k"] == -1
     assert clone_payload["ref_text"] == "参考声音。"
 
     # Existing [speaker:k] tag is not duplicated
@@ -477,27 +477,18 @@ def test_zonos3_official_sampling_presets_and_studio_instruction():
         zonos3_sampling_params,
     )
 
-    # Soundstage presets map onto official Zyphra Studio presets on BOTH vLLM-Omni and zonos3-serve
-    for vllm in (True, False):
-        calm = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=0.7, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (calm["temperature"], calm["top_p"], calm["top_k"]) == (0.60, 0.60, 80)
+    # map_preset=True skips Drama 3 presets and uses each backend's exact official default
+    for raw_t in (0.7, 1.0, 2.0):
+        z = zonos3_sampling_params(uses_vllm_omni=False, temperature=raw_t, top_p=1.0, top_k=30, cloned=True, map_preset=True)
+        assert (z["temperature"], z["top_p"], z["top_k"]) == (0.75, 0.69, 80)
+        v = zonos3_sampling_params(uses_vllm_omni=True, temperature=raw_t, top_p=1.0, top_k=30, cloned=True, map_preset=True)
+        assert (v["temperature"], v["top_p"], v["top_k"]) == (1.0, 1.0, -1)
 
-        natural = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=1.0, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (natural["temperature"], natural["top_p"], natural["top_k"]) == (0.75, 0.69, 80)
-
-        expressive_clone = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=2.0, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (expressive_clone["temperature"], expressive_clone["top_p"], expressive_clone["top_k"]) == (0.85, 0.75, 80)
-
-        expressive_vd = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=2.0, top_p=1.0, top_k=30, cloned=False, map_preset=True)
-        assert (expressive_vd["temperature"], expressive_vd["top_p"], expressive_vd["top_k"]) == (0.85, 0.75, 80)
-
-        # Explicit ZONOS3 preset values (e.g. Natural 0.75/0.69/80) are preserved instead of re-bucketed
-        explicit_nat = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=True)
-        assert (explicit_nat["temperature"], explicit_nat["top_p"], explicit_nat["top_k"]) == (0.75, 0.69, 80)
-
-        # Direct /audio/#tts defaults are honored without silent override to unfiltered 1.0/-1
-        direct = zonos3_sampling_params(uses_vllm_omni=vllm, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=False)
-        assert (direct["temperature"], direct["top_p"], direct["top_k"]) == (0.75, 0.69, 80)
+    # Direct /audio/#tts calls pass explicit values through without silent override
+    direct_z = zonos3_sampling_params(uses_vllm_omni=False, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=False)
+    assert (direct_z["temperature"], direct_z["top_p"], direct_z["top_k"]) == (0.75, 0.69, 80)
+    direct_v = zonos3_sampling_params(uses_vllm_omni=True, temperature=0.9, top_p=0.95, top_k=80, cloned=True, map_preset=False)
+    assert (direct_v["temperature"], direct_v["top_p"], direct_v["top_k"]) == (0.9, 0.95, 80)
 
     # Voice design appends Zyphra's clean studio acoustic cue when none is specified
     bare = ensure_zonos3_studio_instruction("Warm middle-aged male narrator, calm cadence")
@@ -529,14 +520,37 @@ def test_zonos3_vllm_omni_transcribe_translate_and_caption_match_official_prompt
 
     srv._session.post = fake_post  # type: ignore[method-assign]
 
-    # 1. Transcribe with speaker_labels + earlier prompt -> exact trained system instructions, audio-only user turn
+    # 1. Transcribe with speaker_labels + earlier prompt -> exact trained system instructions,
+    #    audio-only user turn, skip_special_tokens=False so vLLM preserves ⟨speaker:k⟩ tokens!
     srv.transcribe(wav, speaker_labels=True, prompt="Previous sentence.")
     body = sent_bodies[-1]
     assert body["chat_template_kwargs"] == {"task": "asr"}
+    assert body["skip_special_tokens"] is False
     assert body["messages"][0]["role"] == "system"
     assert "Label each speaker turn as [speaker:k]." in body["messages"][0]["content"]
     assert "Earlier in this recording: “Previous sentence.”" in body["messages"][0]["content"]
     assert len(body["messages"][1]["content"]) == 1  # audio_url only, no trailing user text
+    assert body["max_tokens"] <= 512  # duration-scaled cap, never runaway 8192
+
+    # 1b. vLLM-Omni raw ⟨speaker:k⟩ / ⟨pause:k⟩ / ⟨end⟩ special tokens decode into [speaker:k] turns
+    class _SpecialResp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "⟨speaker:1⟩ Hello ⟨pause:3⟩ ⟨speaker:2⟩ Hi there!⟨end⟩"}}]}
+
+    srv._session.post = lambda *_a, **_k: _SpecialResp()  # type: ignore[method-assign]
+    decoded = srv.transcribe(wav, speaker_labels=True)
+    assert "[speaker:1] Hello [pause:0.65] [speaker:2] Hi there!" == decoded
+    turns = parse_zonos3_transcript(decoded)
+    assert len(turns) == 2 and turns[0].speaker == "speaker1" and turns[1].speaker == "speaker2"
+    srv._session.post = fake_post  # type: ignore[method-assign]
+
+    # 1c. Repetition loop guard trims runaway greedy loops cleanly
+    from h3_app.audio.zonos3_script import trim_repetition_loop
+
+    assert trim_repetition_loop("あ、そうですね。 日本人と日本人と日本人と日本人と日本人と日本人と") == "あ、そうですね。 日本人と"
 
     # 2. Transcribe with pauses=True -> forwards pauses in chat_template_kwargs
     srv.transcribe(wav, pauses=True)

@@ -63,9 +63,10 @@ _SPEAKER_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_SPEAKER_RE = re.compile(
-    r"\[(?:speaker\s*[:\s]\s*(\d+)(?:\s*:\s*([^\]]+))?)\]",
+    r"[\[\u27e8](?:speaker\s*[:\s]\s*(\d+)(?:\s*:\s*([^\]\u27e9]+))?)[\]\u27e9]",
     re.IGNORECASE,
 )
+_REPEAT_LOOP_RE = re.compile(r"(.{4,120}?)(?:\s*\1){4,}", re.DOTALL)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 
 
@@ -152,6 +153,15 @@ class ParsedTranscriptTurn:
     speaker_trait: str
     tagged_text: str
     plain_text: str
+
+
+def trim_repetition_loop(text: str) -> str:
+    """Truncate degenerate greedy ASR repetition loops (e.g. a phrase repeated 5+ times in a row)."""
+    raw = str(text or "")
+    match = _REPEAT_LOOP_RE.search(raw)
+    if not match:
+        return raw
+    return (raw[: match.start()] + match.group(1)).strip()
 
 
 def parse_zonos3_transcript(raw_text: str) -> list[ParsedTranscriptTurn]:

@@ -231,11 +231,16 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         : parallelCapable && count > 1
           ? `${engine} generates all ${count} voices concurrently.`
           : `Generate ${count} described voice${count === 1 ? "" : "s"} with ${engine || "the selected generator"}.`;
-      makeAllBtn.onclick = () => (
-        hasPicked
-          ? make("voices", null, {slots: [...selectedVoiceSlots].sort((a, b) => a - b)})
-          : make("voices", null, {regenerate_all: regenerateAll})
-      );
+      makeAllBtn.onclick = () => {
+        if (hasPicked) {
+          const slots = [...selectedVoiceSlots].sort((a, b) => a - b);
+          selectedVoiceSlots.clear();
+          renderCastLists();
+          make("voices", null, {slots});
+        } else {
+          make("voices", null, {regenerate_all: regenerateAll});
+        }
+      };
     }
     const pick = state.castPick;
     const cards = project.speakers.map((speaker) => {

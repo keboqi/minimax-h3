@@ -2108,7 +2108,11 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
             : "Select one or more lines (or click Select flagged) to batch regenerate",
         onclick: () => {
           const keys = [...selectedTakeKeys];
-          if (keys.length) speak("regenerate", null, keys);
+          if (keys.length) {
+            selectedTakeKeys.clear();
+            renderLines();
+            speak("regenerate", null, keys);
+          }
         },
       }, selCount > 0 ? `Regenerate selected (${selCount})` : "Regenerate selected"),
     ].filter(Boolean));
@@ -2344,23 +2348,28 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               onclick: () => switchEngine(eng.id),
             }, eng.label))),
           h("span", {class: "muted small"}, isZonos3
-            ? "ZONOS3-Small (Apache 2.0 · 44.1 kHz): shares Drama 3 format directly — [cues], <scoped> tags & <#pauses#> are auto-handled."
+            ? "ZONOS3-Small (Apache 2.0 · 44.1 kHz): uses its backend's official default sampling automatically; [cues], <scoped> tags & <#pauses#> are auto-handled."
             : (isS2Pro
               ? "Fish Audio S2 Pro (4.5B · lightweight): compatible with Drama 3 [cues] and {phonemes} directly without script translation."
               : "Drama 3: native multi-speaker bracket cues and phoneme overrides."))),
       );
     }
-    const presetTable = (isZonos3 && state.boot.zonos3_presets)
-      ? state.boot.zonos3_presets
-      : ((isS2Pro && state.boot.s2pro_presets) ? state.boot.s2pro_presets : state.boot.presets);
-    const names = Object.keys(presetTable);
-    const buttons = names.map((name) => h("button", {
-      type: "button", "aria-pressed": String(settings.preset === name),
-      onclick: () => saveSettings({temperature: presetTable[name][0], top_p: presetTable[name][1],
-                                   top_k: presetTable[name][2]}),
-    }, name));
-    if (!settings.preset) buttons.push(h("button", {type: "button", "aria-pressed": "true", disabled: true}, "Custom"));
-    $("presets").replaceChildren(...buttons);
+    const presetsEl = $("presets");
+    if (isZonos3) {
+      presetsEl.hidden = true;
+      presetsEl.replaceChildren();
+    } else {
+      presetsEl.hidden = false;
+      const presetTable = (isS2Pro && state.boot.s2pro_presets) ? state.boot.s2pro_presets : state.boot.presets;
+      const names = Object.keys(presetTable);
+      const buttons = names.map((name) => h("button", {
+        type: "button", "aria-pressed": String(settings.preset === name),
+        onclick: () => saveSettings({temperature: presetTable[name][0], top_p: presetTable[name][1],
+                                     top_k: presetTable[name][2]}),
+      }, name));
+      if (!settings.preset) buttons.push(h("button", {type: "button", "aria-pressed": "true", disabled: true}, "Custom"));
+      presetsEl.replaceChildren(...buttons);
+    }
     $("word-timing").checked = settings.word_timing;
     $("auto-illustrate").checked = settings.auto_illustrate;
     const autoVfx = $("auto-vfx-layers");

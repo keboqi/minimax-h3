@@ -82,6 +82,37 @@ ZONOS3_STUDIO_INSTRUCTION = "Close-miked delivery at full bandwidth in a profess
 ZONOS3_SPEAKER_LABEL_INSTRUCTION = "Label each speaker turn as [speaker:k]."
 ZONOS3_TRANSLATE_INSTRUCTION = "Translate the speech into {language}."
 ZONOS3_EARLIER_INSTRUCTION = "Earlier in this recording: \u201c{context}\u201d"
+_ZONOS3_PAUSE_EDGES: tuple[float, ...] = (0.35, 0.5, 0.65, 0.85, 1.15, 1.5, 2.0, 2.8, 3.7, 5.0)
+_VLLM_SPEAKER_SPECIAL_RE = re.compile(r"\u27e8speaker:(\d{1,2})\u27e9")
+_VLLM_BC_SPECIAL_RE = re.compile(r"\u27e8backchannel:(\d{1,2})\u27e9")
+_VLLM_PAUSE_SPECIAL_RE = re.compile(r"\u27e8pause:(\d{1,2})\u27e9")
+_VLLM_CONTROL_SPECIAL_RE = re.compile(r"\u27e8[^\u27e8\u27e9]+\u27e9|<\|zonos_[^|]+\|>")
+
+
+def _normalize_vllm_asr_specials(text: str) -> str:
+    """Convert vLLM-Omni's raw `⟨speaker:k⟩` / `⟨pause:k⟩` special tokens into `[speaker:k]` / `[pause:x]`."""
+    out = str(text or "")
+    out = _VLLM_SPEAKER_SPECIAL_RE.sub(r" [speaker:\1] ", out)
+    out = _VLLM_BC_SPECIAL_RE.sub(r" [backchannel:speaker:\1] ", out)
+
+    def _pause_sub(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        if 1 <= idx <= len(_ZONOS3_PAUSE_EDGES):
+            val = f"{_ZONOS3_PAUSE_EDGES[idx - 1]:g}"
+            return f" [pause:{val}] "
+        return " "
+
+    out = _VLLM_PAUSE_SPECIAL_RE.sub(_pause_sub, out)
+    out = _VLLM_CONTROL_SPECIAL_RE.sub("", out)
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+
+def _asr_max_tokens(duration_seconds: float, *, descriptive: bool = False) -> int:
+    """Duration-scaled ASR token cap matching official `zonos3/engine.py` (`64 + 12 * s`, roomier for tags)."""
+    dur = max(1.0, float(duration_seconds or 0.0))
+    if descriptive:
+        return int(max(512, min(4096, 256 + 28 * dur)))
+    return int(max(256, min(4096, 128 + 16 * dur)))
 _ENV_ACOUSTIC_RE = re.compile(
     r"\b(studio|close[- ]?mik\w*|clean|dry|noise|noisy|silent|quiet|room|reverb|echo|hall|"
     r"phone|telephone|radio|walkie|intercom|megaphon\w*|lo[- ]?fi|vintage|static|hiss|"
@@ -108,28 +139,28 @@ def ensure_zonos3_studio_instruction(description: str) -> str:
     return f"{cleaned}{sep}{ZONOS3_STUDIO_INSTRUCTION}"
 
 
-def zonos3_preset_sampling(raw_temp: float, *, cloned: bool = True) -> tuple[float, float, int]:
-    """Map Calm (<=0.70) / Natural (<=1.15) / Expressive (>1.15) onto Zyphra's clean Studio presets.
+def zonos3_preset_sampling(
+    raw_temp: float = ZONOS3_DEFAULT_TEMPERATURE,
+    *,
+    cloned: bool = True,
+    uses_vllm_omni: bool = False,
+) -> tuple[float, float, int]:
+    """Return the official backend default sampling for ZONOS3-Small (skips Drama 3 presets).
 
-    Matches `Zyphra/ZONOS3-Small` (`zonos3/sampling.py` `AUDIO_DEFAULT` and `studio/src/lib/variation.ts`),
-    capped at `(0.85, 0.75, 80)` for Expressive so cloned speech and voice design stay crisp and
-    free of tail-token background noise on both `vLLM-Omni` and `zonos3-serve`:
-    - Calm / Steady:       T=0.60, top_p=0.60, top_k=80
-    - Natural / Balanced:  T=0.75, top_p=0.69, top_k=80
-    - Expressive:          T=0.85, top_p=0.75, top_k=80
+    - `vLLM-Omni`: `(1.0, 1.0, -1)` — exact `default_sampling_params` from `zonos3_small.yaml` /
+      `zonos3_small_1gpu.yaml` (keeps the fused Gumbel-max kernel active and never silence-locks).
+    - `zonos3-serve`: `(0.75, 0.69, 80)` — exact `AUDIO_DEFAULT` from `Zyphra/ZONOS3-Small`
+      `zonos3/sampling.py` (paired with `repetition_penalty=2.4`).
     """
-    del cloned
-    val = float(raw_temp)
-    if val <= 0.70:
-        return (0.60, 0.60, ZONOS3_DEFAULT_TOP_K)
-    if val <= 1.15:
-        return (ZONOS3_DEFAULT_TEMPERATURE, ZONOS3_DEFAULT_TOP_P, ZONOS3_DEFAULT_TOP_K)
-    return (0.85, 0.75, ZONOS3_DEFAULT_TOP_K)
+    del raw_temp, cloned
+    if uses_vllm_omni:
+        return (1.0, 1.0, -1)
+    return (ZONOS3_DEFAULT_TEMPERATURE, ZONOS3_DEFAULT_TOP_P, ZONOS3_DEFAULT_TOP_K)
 
 
-def zonos3_preset_temperature(raw_temp: float, *, cloned: bool = True) -> float:
-    """Map Calm (<=0.75) / Natural (<=1.15) / Expressive (>1.15) presets onto Zyphra's official temperatures."""
-    return zonos3_preset_sampling(raw_temp, cloned=cloned)[0]
+def zonos3_preset_temperature(raw_temp: float = ZONOS3_DEFAULT_TEMPERATURE, *, cloned: bool = True, uses_vllm_omni: bool = False) -> float:
+    """Return the official backend default temperature for ZONOS3-Small."""
+    return zonos3_preset_sampling(raw_temp, cloned=cloned, uses_vllm_omni=uses_vllm_omni)[0]
 
 
 def zonos3_frame_budget(text: str, expected_seconds_fn: Callable[[str], float]) -> int:
@@ -161,33 +192,18 @@ def zonos3_sampling_params(
     stay filtered and free of noisy tail-token artifacts.
     """
     raw_t = float(temperature)
-    is_explicit_zonos3 = (
-        map_preset
-        and top_p is not None
-        and float(top_p) < 0.99
-        and top_k is not None
-        and int(top_k) >= 40
-        and 0.3 <= raw_t <= 1.05
-    )
-    if map_preset and not is_explicit_zonos3:
-        resolved_t, resolved_p, resolved_k = zonos3_preset_sampling(raw_t, cloned=cloned)
+    if map_preset:
+        resolved_t, resolved_p, resolved_k = zonos3_preset_sampling(
+            raw_t, cloned=cloned, uses_vllm_omni=uses_vllm_omni
+        )
     else:
         resolved_t = max(0.0, min(1.4, raw_t))
-        resolved_p = (
-            max(0.05, min(1.0, float(top_p)))
-            if top_p is not None
-            else ZONOS3_DEFAULT_TOP_P
-        )
-        if top_k is None:
-            resolved_k = ZONOS3_DEFAULT_TOP_K
+        if uses_vllm_omni:
+            resolved_p = max(0.05, min(1.0, float(top_p))) if top_p is not None else 1.0
+            resolved_k = int(top_k) if (top_k is not None and (int(top_k) > 0 or int(top_k) == -1)) else -1
         else:
-            k_int = int(top_k)
-            if k_int > 0:
-                resolved_k = k_int
-            elif uses_vllm_omni and k_int == -1:
-                resolved_k = -1
-            else:
-                resolved_k = ZONOS3_DEFAULT_TOP_K
+            resolved_p = max(0.05, min(1.0, float(top_p))) if top_p is not None else ZONOS3_DEFAULT_TOP_P
+            resolved_k = int(top_k) if (top_k is not None and int(top_k) > 0) else ZONOS3_DEFAULT_TOP_K
 
     params: dict[str, Any] = {
         "temperature": resolved_t,
@@ -1306,14 +1322,12 @@ if marker not in txt:
             instructions = str(sampling.get("instructions") or "").strip()
             if instructions:
                 body["instructions"] = instructions
-            # Official Zyphra ZONOS3-Small audio defaults (`AUDIO_DEFAULT`):
-            # temperature=0.75, top_p=0.69, top_k=80. vLLM-Omni's Zonos3SmallTTSAdapter
-            # passes these through `extra_params` to `_sample_from_logits` so all 10 ZAC-1
-            # codebooks stay nucleus/top-k filtered instead of sampling noisy tail tokens.
+            # Official vLLM-Omni `zonos3_small.yaml` defaults: temperature=1.0, top_p=1.0, top_k=-1
+            # (fused Gumbel-max sampling; avoids silence-lock without audio repetition_penalty).
             extra: dict[str, Any] = {
-                "temperature": float(sampling.get("temperature", ZONOS3_DEFAULT_TEMPERATURE)),
-                "top_p": float(sampling.get("top_p", ZONOS3_DEFAULT_TOP_P)),
-                "top_k": int(sampling.get("top_k", ZONOS3_DEFAULT_TOP_K)),
+                "temperature": float(sampling.get("temperature", 1.0)),
+                "top_p": float(sampling.get("top_p", 1.0)),
+                "top_k": int(sampling.get("top_k", -1)),
             }
             if sampling.get("pauses"):
                 extra["pauses"] = True
@@ -1482,14 +1496,17 @@ if marker not in txt:
                 tail_ctx = self._recent_context_tail(context_so_far)
                 if tail_ctx:
                     sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=tail_ctx))
-                part = self.chat_audio(
-                    chunk_wav,
-                    "",
-                    system=" ".join(sys_parts),
-                    max_tokens=8192,
-                    temperature=temperature,
-                    task="asr",
-                    pauses=pauses,
+                part = _normalize_vllm_asr_specials(
+                    self.chat_audio(
+                        chunk_wav,
+                        "",
+                        system=" ".join(sys_parts),
+                        max_tokens=_asr_max_tokens((b - a) / float(ZONOS3_AUDIO_RATE), descriptive=bool(instructions.strip())),
+                        temperature=temperature,
+                        task="asr",
+                        pauses=pauses,
+                        skip_special_tokens=False,
+                    )
                 )
                 if part:
                     pieces.append(part)
@@ -1523,9 +1540,21 @@ if marker not in txt:
             )
             if windowed is not None:
                 return windowed
+            duration = 0.0
+            if path.suffix.lower() == ".wav":
+                try:
+                    import wave
+
+                    with wave.open(str(path), "rb") as wf:
+                        if wf.getframerate() > 0:
+                            duration = wf.getnframes() / float(wf.getframerate())
+                except Exception:
+                    duration = 0.0
             # Match official `zonos3/prompt.py` `asr()`: all instructions (speaker labels,
             # custom instructions, earlier context) go in the system turn; the user turn
             # carries only the audio (`<system><asr>[<pauses>] ... <user><audio> ctx`).
+            # Pass `skip_special_tokens=False` because `⟨speaker:k⟩` and `⟨pause:k⟩` are
+            # marked `special=True` in `tokenizer.json` and vLLM strips them by default!
             sys_parts: list[str] = []
             if speaker_labels:
                 sys_parts.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
@@ -1534,15 +1563,17 @@ if marker not in txt:
             tail_ctx = self._recent_context_tail(prompt)
             if tail_ctx:
                 sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=tail_ctx))
-            return self.chat_audio(
+            raw_out = self.chat_audio(
                 path,
                 "",
                 system=" ".join(sys_parts),
-                max_tokens=8192,
+                max_tokens=_asr_max_tokens(duration or 30.0, descriptive=bool(instructions.strip())),
                 temperature=temperature,
                 task="asr",
                 pauses=pauses,
+                skip_special_tokens=False,
             )
+            return _normalize_vllm_asr_specials(raw_out)
         data: dict[str, Any] = {
             "model": self.effective_model_id,
             "temperature": str(float(temperature)),
@@ -1638,6 +1669,7 @@ if marker not in txt:
         temperature: float = 0.0,
         task: str = "chat",
         pauses: bool = False,
+        skip_special_tokens: bool | None = None,
     ) -> str:
         """Call `POST /v1/chat/completions` with audio input for freeform audio QA/analysis, ASR, or structured JSON."""
         messages: list[dict[str, Any]] = []
@@ -1663,6 +1695,8 @@ if marker not in txt:
             "stream": False,
         }
         if self.uses_vllm_omni:
+            if skip_special_tokens is not None:
+                body["skip_special_tokens"] = bool(skip_special_tokens)
             ct_kwargs: dict[str, Any] = {}
             if task and task != "chat":
                 ct_kwargs["task"] = task

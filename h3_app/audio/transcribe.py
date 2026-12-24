@@ -367,6 +367,7 @@ def transcribe_audio(
                 format_turns_as_drama3_script,
                 parse_zonos3_transcript,
                 strip_speech_tags,
+                trim_repetition_loop,
             )
 
             with wave.open(str(asr_input), "rb") as source:
@@ -412,10 +413,11 @@ def transcribe_audio(
             )
             raw_transcript = server.transcribe(
                 asr_input,
-                speaker_labels=use_speakers,
+                speaker_labels=use_speakers and not use_tags,
                 instructions=instructions,
                 temperature=0.0,
             )
+            raw_transcript = trim_repetition_loop(raw_transcript)
             src_turns = parse_zonos3_transcript(raw_transcript)
 
             if target_lang:
