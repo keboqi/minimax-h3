@@ -306,6 +306,8 @@ def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: P
     assert "--omni" in launched["cmd"]
     assert "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml" in launched["cmd"]
     assert launched["env"]["ZONOS3_CODEC_PATH"] == str(fake_codec_dir)
+    assert launched["env"]["HF_HUB_OFFLINE"] == "1"
+    assert launched["env"]["TRANSFORMERS_OFFLINE"] == "1"
 
     ref_wav = _write_test_wav(tmp_path / "ref2.wav")
     payload = srv.payload(

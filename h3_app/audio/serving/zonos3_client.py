@@ -123,18 +123,33 @@ def _hf_cache_roots() -> list[Path]:
 
 def cleanup_zonos3_hf_history(repo_id: str, *, log: Callable[[str], None] = lambda _m: None) -> int:
     """Remove stacked/stale Hugging Face Hub & Xet cache entries for ZONOS3-Small to reclaim disk."""
-    repo_slug = "models--" + str(repo_id or ZONOS3_HF_REPO).strip().replace("/", "--")
+    repo_slug_lower = ("models--" + str(repo_id or ZONOS3_HF_REPO).strip().replace("/", "--")).lower()
     removed = 0
     targets: list[Path] = []
     for base in _hf_cache_roots():
-        for candidate in (
-            base / "hub" / repo_slug,
-            base / repo_slug,
-            base / "xet",
-            base / "hub" / ".locks" / repo_slug,
-        ):
-            if candidate not in targets:
-                targets.append(candidate)
+        for hub_dir in (base / "hub", base):
+            if hub_dir.is_dir():
+                try:
+                    for entry in hub_dir.iterdir():
+                        low = entry.name.lower()
+                        if low == repo_slug_lower or ("zonos3" in low and low.startswith("models--")):
+                            if entry not in targets:
+                                targets.append(entry)
+                except OSError:
+                    pass
+            locks_dir = hub_dir / ".locks"
+            if locks_dir.is_dir():
+                try:
+                    for entry in locks_dir.iterdir():
+                        low = entry.name.lower()
+                        if low == repo_slug_lower or "zonos3" in low:
+                            if entry not in targets:
+                                targets.append(entry)
+                except OSError:
+                    pass
+        xet_dir = base / "xet"
+        if xet_dir.exists() and xet_dir not in targets:
+            targets.append(xet_dir)
     for target in targets:
         if target.exists():
             try:
@@ -144,6 +159,27 @@ def cleanup_zonos3_hf_history(repo_id: str, *, log: Callable[[str], None] = lamb
             except OSError:
                 pass
     return removed
+
+
+def _prune_outdated_zonos3_models(root: Path, keep_names: set[str], *, log: Callable[[str], None]) -> None:
+    """Remove outdated/previous ZONOS3-Small checkpoint directories under `root` so old models never stack."""
+    if not root.is_dir():
+        return
+    for entry in root.iterdir():
+        if entry.name.startswith(".") or entry.name in keep_names:
+            continue
+        if entry.is_dir() or entry.is_symlink():
+            try:
+                if entry.is_symlink():
+                    target = entry.resolve()
+                    entry.unlink(missing_ok=True)
+                    if target.is_dir() and "/dev/shm/" in target.as_posix():
+                        shutil.rmtree(target, ignore_errors=True)
+                else:
+                    shutil.rmtree(entry, ignore_errors=True)
+                log(f"Removed outdated ZONOS3 model directory: {entry}")
+            except OSError:
+                pass
 
 
 def ensure_zonos3_vllm_weights_local(
@@ -206,6 +242,7 @@ def ensure_zonos3_vllm_weights_local(
         return candidate_local.resolve(), codec_dir.resolve()
 
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_or_path).strip("_") or "zonos3_small"
+    _prune_outdated_zonos3_models(root, {"zac1_hf", slug}, log=_report)
     model_dir = root / slug
     model_marker = model_dir / ZONOS3_COMPLETE_MARKER
     if not model_marker.is_file():
@@ -530,6 +567,10 @@ class Zonos3Server:
                     ram=True,
                 )
                 env["ZONOS3_CODEC_PATH"] = str(codec_dir)
+                # Both model_dir and codec_dir are already materialized locally; prevent vLLM from
+                # ever re-downloading duplicate shards into ~/.cache/huggingface/hub/blobs.
+                env["HF_HUB_OFFLINE"] = "1"
+                env["TRANSFORMERS_OFFLINE"] = "1"
                 if self.settings.devices:
                     env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
                 deploy_cfg = self._resolve_vllm_deploy_config(python)
