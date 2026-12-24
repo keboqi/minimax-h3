@@ -179,6 +179,25 @@ def test_zonos3_server_payload_and_engine_normalization(tmp_path: Path):
     assert payload["ref_text"] == "Reference words."
 
 
+def test_zonos3_ensure_venv_calls_prepare_venv(tmp_path: Path, monkeypatch):
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE))
+    called: dict[str, object] = {}
+
+    def fake_prepare(venv, log, **kwargs):
+        called["venv"] = venv
+        called["log"] = log
+        called["kwargs"] = kwargs
+        return venv / "bin" / "python"
+
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.worker_env.prepare_venv", fake_prepare)
+    py = srv._ensure_venv(lambda _m: None)
+    assert py == srv.venv_dir / "bin" / "python"
+    assert called["kwargs"]["name"] == "zonos3_serve"
+    cmds = called["kwargs"]["install_commands"](srv.venv_dir, ["uv"])
+    assert cmds[0][:2] == ["uv", "venv"]
+
+
 def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypatch):
     rt = _fake_runtime(tmp_path)
     wav = _write_test_wav(tmp_path / "clip.wav", seconds=2.0)

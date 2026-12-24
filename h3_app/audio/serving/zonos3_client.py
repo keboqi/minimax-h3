@@ -192,23 +192,18 @@ class Zonos3Server:
         return self.process is not None and self.process.poll() is None
 
     def _ensure_venv(self, progress: Callable[[str], None]) -> Path:
-        venv = self.venv_dir
-        python = worker_env.venv_python(venv)
-        marker = venv / ZONOS3_READY_MARKER
-        fp = zonos3_fingerprint()
-        if python.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fp:
-            return python
-        progress("Installing native ZONOS3-Small CuTe DSL server environment (first run)…")
-        log_path = self.data_dir / "install.log"
-        worker_env.ensure_venv(
-            venv,
-            python_version="3.12",
-            commands=zonos3_install_commands(),
-            marker_path=marker,
-            fingerprint=fp,
-            log_path=log_path,
+        return worker_env.prepare_venv(
+            self.venv_dir,
+            self.data_dir / "install.log",
+            name="zonos3_serve",
+            label="ZONOS3-Small (CuTe DSL)",
+            fingerprint=zonos3_fingerprint(),
+            ready_marker=ZONOS3_READY_MARKER,
+            install_commands=zonos3_install_commands,
+            timeout=2400,
+            env=worker_env.compiler_env(),
+            report=progress,
         )
-        return worker_env.venv_python(venv)
 
     def ensure_ready(
         self,
