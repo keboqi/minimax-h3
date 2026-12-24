@@ -51,6 +51,11 @@ _SCOPED_CLOSE_RE = re.compile(
     re.IGNORECASE,
 )
 _PAUSE_RE = re.compile(r"<#\s*(-?\d+(?:\.\d+)?)\s*#>")
+_ZONOS3_PAUSE_RE = re.compile(r"\[pause\s*:\s*(-?\d+(?:\.\d+)?)\s*s?\]", re.IGNORECASE)
+_QUOTE_PAIRS: dict[str, str] = {
+    "\u201c": "\u201d", "\u201e": "\u201c", "\u00ab": "\u00bb", "\u2039": "\u203a",
+    "\u300c": "\u300d", "\u300e": "\u300f", "\u2018": "\u2019", '"': '"',
+}
 _GENERIC_XML_RE = re.compile(r"<[^>\r\n]+>")
 _BRACKET_TAG_RE = re.compile(r"\[[^\[\]\r\n]+\]")
 _SPEAKER_HEADER_RE = re.compile(
@@ -87,12 +92,23 @@ def strip_speech_tags(text: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+def drop_enclosing_quote(text: str) -> str:
+    """Match official `zonos3/prompt.py` `drop_enclosing_quote`: strip an opening quotation mark
+    (and its matching closing mark) because Chinese text opening with a quote can cause early stop."""
+    cleaned = str(text or "").strip()
+    close = _QUOTE_PAIRS.get(cleaned[:1])
+    if close is None:
+        return cleaned
+    return cleaned[1:-1].strip() if len(cleaned) > 1 and cleaned.endswith(close) else cleaned[1:].strip()
+
+
 def adapt_drama3_text_for_zonos3(raw_text: str) -> str:
     """Deterministically adapt one Drama 3 line into ZONOS3-Small native TTS input.
 
     Preserves all `[...]` delivery cues and audible events verbatim, converts
     Drama 3 scoped XML tags to inline `[...]` cues, converts `<#x#>` pauses >= 0.35s
-    into `[pause:x]`, and strips `{pronunciation}` notes and DSP vocal-effect tags.
+    into `[pause:x]`, drops short `[pause:x]` (< 0.35s) and enclosing quotes per official
+    `zonos3/prompt.py`, and strips `{pronunciation}` notes and DSP vocal-effect tags.
     """
     cleaned, _effects = extract_speaker_effects(str(raw_text or ""))
     cleaned = strip_notes(cleaned)
@@ -108,6 +124,7 @@ def adapt_drama3_text_for_zonos3(raw_text: str) -> str:
         return " "
 
     cleaned = _PAUSE_RE.sub(_replace_pause, cleaned)
+    cleaned = _ZONOS3_PAUSE_RE.sub(_replace_pause, cleaned)
 
     def _replace_scoped_open(match: re.Match[str]) -> str:
         tag = match.group(1).lower()
@@ -119,6 +136,7 @@ def adapt_drama3_text_for_zonos3(raw_text: str) -> str:
     cleaned = _GENERIC_XML_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    cleaned = drop_enclosing_quote(cleaned)
     return cleaned or strip_notes(str(raw_text or "")).strip()
 
 

@@ -70,6 +70,7 @@ COEXISTING_FAMILIES = frozenset({
 
 ZONOS3_AUDIO_RATE = 44100
 ZONOS3_FRAME_RATE = 15.0
+ZONOS3_TRANSCRIBE_WINDOW_SECONDS = 300.0
 # Official Zyphra ZONOS3-Small audio defaults (`zonos3/sampling.py` AUDIO_DEFAULT & Studio `variation.ts`):
 # Steady=(0.60, 0.60, 80), Balanced/Default=(0.75, 0.69, 80), Adventurous=(0.95, 0.85, 80), rep_pen=2.4.
 ZONOS3_DEFAULT_TEMPERATURE = 0.75
@@ -1394,6 +1395,107 @@ if marker not in txt:
         finally:
             self._end_request()
 
+    @staticmethod
+    def _split_asr_windows(samples, sr: int, window_seconds: float = ZONOS3_TRANSCRIBE_WINDOW_SECONDS) -> list[tuple[int, int]]:
+        """Match official `zonos3/engine.py` `_split_windows`: <= 300 s cut at lowest-energy 0.5 s in last 30 s."""
+        import numpy as np
+
+        n = int(len(samples))
+        win = max(1, int(window_seconds * sr))
+        tail = min(win, max(1, int(30.0 * sr)))
+        hop = max(1, int(0.5 * sr))
+        out: list[tuple[int, int]] = []
+        a = 0
+        while n - a > win:
+            lo = a + win - tail
+            seg = samples[lo:a + win]
+            k = len(seg) // hop
+            if k >= 1:
+                energy = np.mean(seg[: k * hop].reshape(k, hop) ** 2, axis=1)
+                cut = lo + int(np.argmin(energy)) * hop + hop // 2
+            else:
+                cut = a + win
+            out.append((a, cut))
+            a = cut
+        out.append((a, n))
+        return out
+
+    @staticmethod
+    def _recent_context_tail(text: str, max_chars: int = 420) -> str:
+        """Keep the trailing words of earlier windows within ZONOS3-Small's 256-token ASR instruction budget."""
+        cleaned = " ".join(str(text or "").split()).strip()
+        if len(cleaned) <= max_chars:
+            return cleaned
+        tail = cleaned[-max_chars:]
+        if " " in tail:
+            tail = tail.split(" ", 1)[1]
+        return tail.strip()
+
+    def _transcribe_vllm_windowed(
+        self,
+        path: Path,
+        *,
+        speaker_labels: bool,
+        pauses: bool,
+        instructions: str,
+        prompt: str,
+        temperature: float,
+    ) -> str | None:
+        """Window recordings > 300 s on vLLM-Omni (matching `zonos3/engine.py` `_transcribe_long`).
+
+        Returns ``None`` when the clip fits in a single <= 300 s window.
+        """
+        import tempfile
+        import wave
+        from h3_app.audio import pcm as audio_pcm
+
+        duration = 0.0
+        if path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(path), "rb") as wf:
+                    sr = wf.getframerate()
+                    if sr > 0:
+                        duration = wf.getnframes() / float(sr)
+            except Exception:
+                duration = 0.0
+        if duration <= ZONOS3_TRANSCRIBE_WINDOW_SECONDS:
+            return None
+
+        samples = audio_pcm.load_audio_file(path, ZONOS3_AUDIO_RATE, stereo=False)
+        windows = self._split_asr_windows(samples, ZONOS3_AUDIO_RATE)
+        if len(windows) <= 1:
+            return None
+
+        pieces: list[str] = []
+        context_so_far = str(prompt or "").strip()
+        with tempfile.TemporaryDirectory(prefix="zonos3-asr-win-") as tmp:
+            tmp_dir = Path(tmp)
+            for idx, (a, b) in enumerate(windows):
+                check_cancelled()
+                chunk_wav = tmp_dir / f"win_{idx:03d}.wav"
+                audio_pcm.write_wav(samples[a:b], ZONOS3_AUDIO_RATE, chunk_wav)
+                sys_parts: list[str] = []
+                if speaker_labels:
+                    sys_parts.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
+                if instructions.strip():
+                    sys_parts.append(instructions.strip())
+                tail_ctx = self._recent_context_tail(context_so_far)
+                if tail_ctx:
+                    sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=tail_ctx))
+                part = self.chat_audio(
+                    chunk_wav,
+                    "",
+                    system=" ".join(sys_parts),
+                    max_tokens=8192,
+                    temperature=temperature,
+                    task="asr",
+                    pauses=pauses,
+                )
+                if part:
+                    pieces.append(part)
+                    context_so_far = f"{context_so_far} {part}".strip()
+        return " ".join(pieces).strip()
+
     def transcribe(
         self,
         audio_path: Path | str,
@@ -1411,6 +1513,16 @@ if marker not in txt:
         if speaker_labels and pauses:
             pauses = False  # ZONOS3-Small rejects both simultaneously
         if self.uses_vllm_omni:
+            windowed = self._transcribe_vllm_windowed(
+                path,
+                speaker_labels=speaker_labels,
+                pauses=pauses,
+                instructions=instructions,
+                prompt=prompt,
+                temperature=temperature,
+            )
+            if windowed is not None:
+                return windowed
             # Match official `zonos3/prompt.py` `asr()`: all instructions (speaker labels,
             # custom instructions, earlier context) go in the system turn; the user turn
             # carries only the audio (`<system><asr>[<pauses>] ... <user><audio> ctx`).
@@ -1419,8 +1531,9 @@ if marker not in txt:
                 sys_parts.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
             if instructions.strip():
                 sys_parts.append(instructions.strip())
-            if prompt.strip():
-                sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=prompt.strip()))
+            tail_ctx = self._recent_context_tail(prompt)
+            if tail_ctx:
+                sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=tail_ctx))
             return self.chat_audio(
                 path,
                 "",
@@ -1582,6 +1695,51 @@ if marker not in txt:
             return str(content or "").strip()
         except requests.RequestException as exc:
             raise H3Error(f"ZONOS3-Small audio chat error: {exc}") from exc
+        finally:
+            self._end_request()
+
+    def chat_text(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> str:
+        """Call text-only `POST /v1/chat/completions` on ZONOS3-Small (e.g. translating diarized ASR transcripts)."""
+        messages: list[dict[str, Any]] = []
+        if system.strip():
+            messages.append({"role": "system", "content": system.strip()})
+        messages.append({"role": "user", "content": str(prompt or "").strip()})
+        body: dict[str, Any] = {
+            "model": self.effective_model_id,
+            "messages": messages,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "stream": False,
+        }
+        self._begin_request()
+        try:
+            headers = {"Content-Type": "application/json", **self._auth_headers()}
+            resp = self._session.post(
+                f"{self.base_url}/v1/chat/completions",
+                headers=headers,
+                json=body,
+                timeout=max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0))),
+            )
+            if resp.status_code >= 400:
+                raise H3Error(f"ZONOS3-Small text chat failed (HTTP {resp.status_code}): {resp.text[:400]}")
+            payload = resp.json()
+            choices = payload.get("choices") or []
+            if not choices:
+                return ""
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, list):
+                return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict)).strip()
+            return str(content or "").strip()
+        except requests.RequestException as exc:
+            raise H3Error(f"ZONOS3-Small text chat error: {exc}") from exc
         finally:
             self._end_request()
 

@@ -86,6 +86,11 @@ def test_drama3_to_zonos3_auto_adaptation():
     assert "[" not in plain and "<" not in plain and "{" not in plain
     assert "channel four wakes up" in plain
 
+    # Official zonos3/prompt.py: drop enclosing quotes (Chinese early-stop bug) & short literal [pause:<0.35]
+    assert adapt_drama3_text_for_zonos3("“你好世界”") == "你好世界"
+    assert adapt_drama3_text_for_zonos3("「テスト」 [pause:0.2]") == "テスト」" or "0.2" not in adapt_drama3_text_for_zonos3("「テスト」 [pause:0.2]")
+    assert adapt_drama3_text_for_zonos3("Hello [pause:0.2] world [pause:0.5]") == "Hello world [pause:0.5]"
+
 
 def test_parse_zonos3_descriptive_and_speaker_transcript():
     raw = (
@@ -354,15 +359,17 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
             return None
 
         def transcribe(self, _path, *, speaker_labels=False, pauses=False, instructions="", **_k):
-            if "Translate the speech into English." in instructions:
-                assert speaker_labels is False
-                return "[Speaker 1: male] [laughs] Hello"
             assert instructions == DESCRIPTIVE_ASR_PROMPT
-            assert speaker_labels is False
-            return "[Speaker 1: male] [laughs] Hello there! [Speaker 2: female] [softly] Hi!"
+            assert speaker_labels is True
+            return "[speaker:1] [laughs] Hello there! [speaker:2] [softly] Hi!"
 
         def translate(self, _path, *, language="English", **_k):
             return f"Translated to {language}"
+
+        def chat_text(self, prompt, *, system="", **_k):
+            assert "Translate the following speech transcript into English." in system
+            assert "speaker1:" in prompt and "speaker2:" in prompt
+            return "speaker1: [laughs] Hello\nspeaker2: [softly] Hi!"
 
         def chat_audio(self, _path, prompt, *, system="", **_k):
             return f"QA answer for: {prompt}"
@@ -586,6 +593,115 @@ def test_soundstage_batch_regenerate_multiple_speech_lines():
     out = list(gen.regenerate_soundstage_line(["key_a", "key_b", "key_a"], "val1"))
     assert out == [("ok.wav", "Done.")]
     assert seen["kwargs"]["regenerate"] == ("key_a", "key_b")
+
+
+def test_dubbing_zonos3_pipeline_uses_clean_asr_and_forced_alignment(tmp_path: Path, monkeypatch):
+    from h3_app.audio.align import WordAlignmentResult
+    from h3_app.audio.transcribe import TranscriptionResult
+    from h3_app.dubbing import pipeline as dub_pipeline, voices as dub_voices
+
+    rt = _fake_runtime(tmp_path)
+    src = _write_test_wav(tmp_path / "dialog.wav", seconds=6.0, rate=16000)
+
+    seen: dict[str, object] = {}
+
+    def fake_transcribe(source_path, _rt, **kwargs):
+        seen["transcribe_kwargs"] = kwargs
+        return TranscriptionResult(
+            text="speaker1: こんにちは\nspeaker2: 元気ですか",
+            language="Japanese",
+            segments=[
+                {"start": 0.0, "end": 3.0, "speaker": "speaker1", "text": "こんにちは"},
+                {"start": 3.0, "end": 6.0, "speaker": "speaker2", "text": "元気ですか"},
+            ],
+            words=[],
+            engine="zonos3_small",
+        )
+
+    def fake_align(audio_path, lines, _rt, **kwargs):
+        seen["align_lines"] = list(lines)
+        return WordAlignmentResult(
+            duration_seconds=6.0,
+            lines=[
+                {"index": 0, "text": lines[0], "start": 0.4, "end": 1.9, "words": []},
+                {"index": 1, "text": lines[1], "start": 2.3, "end": 4.8, "words": []},
+            ],
+            words=[],
+        )
+
+    def fake_translate(session, indices, request, **_kwargs):
+        seen["translated_indices"] = list(indices)
+        for i in indices:
+            session.segments[i]["translation"] = f"ZH_{i}"
+        session.save()
+        if False:
+            yield ""
+
+    monkeypatch.setattr("h3_app.audio.transcribe.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("h3_app.audio.align.align_audio_words", fake_align)
+    monkeypatch.setattr(dub_pipeline, "_translate", fake_translate)
+
+    req = dub_pipeline.AnalyzeRequest(
+        source=str(src),
+        pipeline=dub_voices.PIPELINE_ZONOS3,
+        target_language="Chinese",
+        translate=True,
+        separate=False,
+        drama3_tags=True,
+        notes="Casual YouTube tone",
+    )
+    events = list(dub_pipeline.analyze(req, runtime=rt, free_gpu=lambda: None))
+    analysis = events[-1]
+    assert isinstance(analysis, dub_pipeline.Analysis)
+
+    # Pure diarized ASR (no translation prompt, no descriptive tags, no dubbing notes polluting ASR)
+    assert seen["transcribe_kwargs"]["zonos3_speaker_labels"] is True
+    assert seen["transcribe_kwargs"]["zonos3_audio_tags"] is False
+    assert seen["transcribe_kwargs"]["zonos3_translate_to"] == ""
+    assert seen["transcribe_kwargs"]["zonos3_instructions"] == ""
+    # Forced alignment replaced fake proportional timestamps (0..3, 3..6) with real bounds
+    assert seen["align_lines"] == ["こんにちは", "元気ですか"]
+    segs = analysis.session.segments
+    assert len(segs) == 2
+    assert segs[0]["start"] == 0.4 and segs[0]["end"] == 1.9
+    assert segs[1]["start"] == 2.3 and segs[1]["end"] == 4.8
+    assert segs[0]["speaker"] == "speaker1" and segs[1]["speaker"] == "speaker2"
+    assert segs[0]["translation"] == "ZH_0" and segs[1]["translation"] == "ZH_1"
+
+
+def test_zonos3_vllm_omni_windows_long_asr_over_300s(tmp_path: Path, monkeypatch):
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+
+    # Build a synthetic 65s array with a quiet gap at 50s and test _split_asr_windows with window_seconds=60
+    sr = 1000
+    sig = np.ones(65 * sr, dtype=np.float32) * 0.5
+    sig[50 * sr : 51 * sr] = 0.0
+    wins = Zonos3Server._split_asr_windows(sig, sr, window_seconds=60.0)
+    assert len(wins) == 2
+    assert wins[0][0] == 0 and 50 * sr <= wins[0][1] <= 51 * sr
+    assert wins[1] == (wins[0][1], 65 * sr)
+
+    # End-to-end transcribe() windows a >300s WAV and passes trailing context into window 2
+    wav = _write_test_wav(tmp_path / "long.wav", seconds=1.0, rate=16000)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.ZONOS3_TRANSCRIBE_WINDOW_SECONDS", 0.4)
+    monkeypatch.setattr(
+        Zonos3Server,
+        "_split_asr_windows",
+        staticmethod(lambda samples, _sr, **_k: [(0, len(samples) // 2), (len(samples) // 2, len(samples))]),
+    )
+    calls: list[dict] = []
+
+    def fake_chat_audio(_path, _prompt, **kwargs):
+        calls.append(kwargs)
+        return f"Window {len(calls)} text."
+
+    srv.chat_audio = fake_chat_audio  # type: ignore[method-assign]
+    out = srv.transcribe(wav, speaker_labels=True)
+    assert out == "Window 1 text. Window 2 text."
+    assert len(calls) == 2
+    assert "Label each speaker turn as [speaker:k]." in calls[0]["system"]
+    assert "Earlier in this recording: “Window 1 text.”" in calls[1]["system"]
 
 
 def test_zonos3_resolved_vllm_model_id_defaults_to_nvfp4_repo():
