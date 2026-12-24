@@ -562,16 +562,16 @@ if marker not in txt:
         if not out:
             return None
         if prequantized:
-            # Strip online `quantization: int8_per_channel_weight_only` and use non-monolithic
-            # Triton NVFP4 emulation (`emulation`, overridable via H3_ZONOS3_NVFP4_MOE_BACKEND)
-            # so vLLM uses the checkpoint's native compressed-tensors NVFP4A16 config without
-            # hitting CUDA 13.0 Marlin PTX mismatches on CUDA 12.8 host drivers (e.g. Colab).
-            moe_backend = os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "emulation").strip() or "emulation"
+            # Strip online `quantization: int8_per_channel_weight_only` and use `humming`
+            # (`humming-kernels`, non-monolithic NVFP4A16 weight-only MoE; overridable via
+            # H3_ZONOS3_NVFP4_MOE_BACKEND, e.g. `humming`, `b12x`, or `auto`).
+            moe_backend = os.getenv("H3_ZONOS3_NVFP4_MOE_BACKEND", "humming").strip() or "humming"
             try:
                 raw_yaml = Path(out).read_text(encoding="utf-8")
                 lines = [
                     line for line in raw_yaml.splitlines()
                     if not line.strip().startswith("quantization:")
+                    and not (moe_backend == "auto" and line.strip().startswith("moe_backend:"))
                 ]
                 patched_yaml = "\n".join(
                     line.replace("moe_backend: triton", f"moe_backend: {moe_backend}") for line in lines
