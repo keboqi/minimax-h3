@@ -927,9 +927,14 @@ if marker not in txt:
         sampling: dict[str, Any],
     ) -> dict[str, Any]:
         if self.uses_vllm_omni:
+            input_text = str(text)
+            if reference is not None and not re.search(r"\[(?:backchannel:)?speaker[: ]\d{1,2}\]", input_text, re.IGNORECASE):
+                # Explicitly bind cloned turns to reference [speaker:1] so short lines
+                # do not drift to a random speaker voice.
+                input_text = f"[speaker:1] {input_text.lstrip()}"
             body: dict[str, Any] = {
                 "model": self.effective_model_id,
-                "input": str(text),
+                "input": input_text,
                 "response_format": "wav",
                 "stream": False,
                 "max_new_tokens": int(max_new_tokens),
@@ -941,11 +946,12 @@ if marker not in txt:
             if instructions:
                 body["instructions"] = instructions
             # vLLM-Omni's ZONOS3-Small defaults to unfiltered Gumbel-max sampling
-            # (temperature=1.0, top_p=1.0, top_k=-1). Overly tight Drama 3 / Mini
-            # defaults (top_p=0.69, top_k=80) truncate multi-sentence speech and
-            # disable the CUDA-graphed fused Gumbel-max kernel.
+            # (top_p=1.0, top_k=-1). Slightly lower temperature (0.85) on voice clones
+            # keeps short utterances locked to the reference timbre while keeping
+            # the CUDA-graphed fused Gumbel-max kernel enabled.
+            default_temp = 0.85 if reference is not None else 1.0
             extra: dict[str, Any] = {
-                "temperature": float(sampling.get("temperature", 1.0)),
+                "temperature": float(sampling.get("temperature", default_temp)),
                 "top_p": float(sampling.get("top_p", 1.0)),
                 "top_k": int(sampling.get("top_k", -1)),
             }

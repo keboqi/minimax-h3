@@ -623,10 +623,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             return sampling
         if getattr(server, "uses_vllm_omni", False):
             # vLLM-Omni ZONOS3-Small runs best with unfiltered Gumbel-max (top_p=1.0, top_k=-1)
-            # and temperature ~1.0; Drama 3's top_p=0.7/top_k=80 truncates multi-sentence speech.
+            # and temperature ~0.85 for voice-cloned Soundstage chunks.
             req_temp = float(request.temperature)
             z_params: dict[str, Any] = {
-                "temperature": min(1.3, max(0.7, req_temp)) if 0.7 <= req_temp <= 1.3 else 1.0,
+                "temperature": min(1.15, max(0.75, req_temp)) if 0.75 <= req_temp <= 1.15 else 0.85,
                 "top_p": 1.0,
                 "top_k": -1,
             }

@@ -440,6 +440,29 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     assert "max_new_tokens" not in payload["extra_params"]
     assert "seed" not in payload["extra_params"]
 
+    # Short voice clone must bind explicitly to [speaker:1] and use 0.85 temperature
+    ref_wav = _write_test_wav(tmp_path / "short_ref.wav")
+    clone_payload = srv.payload(
+        text="好，出发。",
+        reference=ref_wav,
+        transcript="参考声音。",
+        max_new_tokens=200,
+        sampling={},
+    )
+    assert clone_payload["input"] == "[speaker:1] 好，出发。"
+    assert clone_payload["extra_params"]["temperature"] == 0.85
+    assert clone_payload["ref_text"] == "参考声音。"
+
+    # Existing [speaker:k] tag is not duplicated
+    tagged_payload = srv.payload(
+        text="[speaker:1] 收到。",
+        reference=ref_wav,
+        transcript="参考声音。",
+        max_new_tokens=200,
+        sampling={},
+    )
+    assert tagged_payload["input"] == "[speaker:1] 收到。"
+
 
 def test_zonos3_speech_rejects_empty_or_non_wav(tmp_path: Path):
     from h3_app.drama3.serving.server import SpeechRequestError

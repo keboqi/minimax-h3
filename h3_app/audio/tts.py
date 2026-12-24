@@ -377,18 +377,34 @@ def synthesize_single_speech(
         if resolved_engine == ENGINE_ZONOS3:
             formatted_text = adapt_drama3_text_for_zonos3(cleaned_input)
             spoken_clean = strip_speech_tags(formatted_text)
-            sampling: dict[str, Any] = {
-                "temperature": float(temperature),
-                "top_p": float(top_p),
-                "top_k": int(top_k),
-                "repetition_penalty": float(repetition_penalty),
-            }
-            if float(reference_cfg) > 1.0:
-                sampling["reference_cfg"] = float(reference_cfg)
-            if float(instruction_cfg) > 1.0:
-                sampling["instruction_cfg"] = float(instruction_cfg)
-            if float(tag_cfg) > 1.0:
-                sampling["tag_cfg"] = float(tag_cfg)
+            if getattr(speaker.server, "uses_vllm_omni", False):
+                # Map legacy Mini/Drama 3 defaults (0.75/0.69/80) onto vLLM-Omni's
+                # Gumbel-max ZONOS3-Small defaults (top_p=1.0, top_k=-1).
+                raw_t = float(temperature)
+                raw_p = float(top_p)
+                raw_k = int(top_k)
+                use_default_t = abs(raw_t - 0.75) < 1e-6
+                z_temp = (0.85 if staged_ref is not None else 1.0) if use_default_t else max(0.0, min(1.4, raw_t))
+                z_top_p = 1.0 if abs(raw_p - 0.69) < 1e-6 else raw_p
+                z_top_k = -1 if raw_k == 80 else raw_k
+                sampling: dict[str, Any] = {
+                    "temperature": z_temp,
+                    "top_p": z_top_p,
+                    "top_k": z_top_k,
+                }
+            else:
+                sampling = {
+                    "temperature": float(temperature),
+                    "top_p": float(top_p),
+                    "top_k": int(top_k),
+                    "repetition_penalty": float(repetition_penalty),
+                }
+                if float(reference_cfg) > 1.0:
+                    sampling["reference_cfg"] = float(reference_cfg)
+                if float(instruction_cfg) > 1.0:
+                    sampling["instruction_cfg"] = float(instruction_cfg)
+                if float(tag_cfg) > 1.0:
+                    sampling["tag_cfg"] = float(tag_cfg)
             if int(seed) >= 0:
                 sampling["seed"] = int(seed)
             if instructions.strip():
