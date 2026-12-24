@@ -292,7 +292,7 @@ def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: P
         "h3_app.audio.serving.zonos3_client.ensure_zonos3_vllm_weights_local",
         lambda *_a, **_k: (fake_model_dir, fake_codec_dir),
     )
-    monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", lambda _py: "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml")
+    monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", lambda _py, **_k: "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304, ""))
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
     monkeypatch.setattr(srv, "healthy", lambda: True)

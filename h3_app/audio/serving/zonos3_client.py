@@ -259,8 +259,10 @@ def ensure_zonos3_vllm_weights_local(
                     f"Downloading {repo_or_path} for vLLM-Omni (skipping unused gguf/lm/autoencoder subdirs)… "
                     f"({_vram_disk_summary(root)})"
                 )
-                # Estimate ~122 GB for full root BF16 shards (ram_directory automatically falls back to disk if tight).
-                with ram_directory(model_dir, int(125e9), log=_report, new=ram):
+                # Estimate ~42 GB for pre-quantized NVFP4/FP4/INT4 repos, ~122 GB for full root BF16 shards.
+                low_repo = repo_or_path.lower()
+                est_bytes = int(42e9) if any(t in low_repo for t in ("nvfp4", "fp4", "int4", "w4a")) else int(125e9)
+                with ram_directory(model_dir, est_bytes, log=_report, new=ram):
                     model_dir.mkdir(parents=True, exist_ok=True)
                     model_cache = model_dir / ".hf_cache"
                     try:
@@ -460,7 +462,60 @@ class Zonos3Server:
             report=progress,
         )
 
-    def _resolve_vllm_deploy_config(self, python: Path) -> str | None:
+    @staticmethod
+    def _is_prequantized_checkpoint(model_dir: Path) -> bool:
+        cfg_path = model_dir / "config.json"
+        if not cfg_path.is_file():
+            return False
+        try:
+            import json as _json
+
+            cfg = _json.loads(cfg_path.read_text(encoding="utf-8"))
+            return bool(cfg.get("quantization_config"))
+        except Exception:
+            return False
+
+    def _ensure_vllm_prequant_backbone_patch(self, python: Path, progress: Callable[[str], None]) -> None:
+        """Idempotently teach vllm-omni's Zonos3SmallBackbone.load_weights() to load pre-quantized
+        compressed-tensors NVFP4A16 MoE weights (`w13_weight_packed`/`scale`/`global_scale`, `w2_*`)."""
+        patch_script = r'''
+import pathlib, vllm_omni
+p = pathlib.Path(vllm_omni.__file__).resolve().parent / "model_executor" / "models" / "zonos3_small" / "backbone.py"
+txt = p.read_text(encoding="utf-8")
+marker = "# H3_PREQUANT_NVFP4_LOADER"
+if marker not in txt:
+    anchor = '            if name.endswith(".mlp.experts.gate_up_proj"):'
+    hook = (
+        f"            {marker}\n"
+        "            if '.mlp.experts.w13_weight' in name or '.mlp.experts.w2_weight' in name:\n"
+        "                target_name = name\n"
+        "                if target_name not in params_dict:\n"
+        "                    target_name = name.replace('.mlp.experts.', '.mlp.experts.routed_experts.')\n"
+        "                if target_name in params_dict:\n"
+        "                    param = params_dict[target_name]\n"
+        "                    param.data.copy_(loaded_weight.to(device=param.device, dtype=param.dtype))\n"
+        "                    loaded.add(target_name)\n"
+        "                    continue\n"
+        + anchor
+    )
+    if anchor in txt:
+        p.write_text(txt.replace(anchor, hook, 1), encoding="utf-8")
+        print("patched")
+'''
+        try:
+            out = subprocess.check_output(
+                [str(python), "-c", patch_script],
+                env=worker_env.worker_env(),
+                text=True,
+                timeout=30,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if out == "patched":
+                progress("Patched vLLM-Omni Zonos3SmallBackbone for pre-quantized NVFP4A16 weights.")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _resolve_vllm_deploy_config(self, python: Path, *, prequantized: bool = False) -> str | None:
         devices = [d.strip() for d in str(self.settings.devices or "0").split(",") if d.strip()]
         preferred = (
             "zonos3_small.yaml"
@@ -481,9 +536,28 @@ class Zonos3Server:
                 timeout=30,
                 stderr=subprocess.DEVNULL,
             ).strip()
-            return out or None
         except (OSError, subprocess.SubprocessError):
             return None
+        if not out:
+            return None
+        if prequantized:
+            # Strip online `quantization: int8_per_channel_weight_only` and use non-monolithic `marlin`
+            # so vLLM uses the checkpoint's native compressed-tensors NVFP4A16 quantization_config.
+            try:
+                raw_yaml = Path(out).read_text(encoding="utf-8")
+                lines = [
+                    line for line in raw_yaml.splitlines()
+                    if not line.strip().startswith("quantization:")
+                ]
+                patched_yaml = "\n".join(
+                    line.replace("moe_backend: triton", "moe_backend: marlin") for line in lines
+                ) + "\n"
+                custom_cfg = self.data_dir / "zonos3_small_prequant_1gpu.yaml"
+                custom_cfg.write_text(patched_yaml, encoding="utf-8")
+                return str(custom_cfg)
+            except OSError:
+                return out
+        return out
 
     def _effective_local_backend(self, progress: Callable[[str], None]) -> str:
         if self.settings.backend == BACKEND_VLLM_OMNI:
@@ -576,7 +650,10 @@ class Zonos3Server:
                 env["VLLM_CACHE_ROOT"] = str(self.cache_dir / "vllm")
                 if self.settings.devices:
                     env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
-                deploy_cfg = self._resolve_vllm_deploy_config(python)
+                prequant = self._is_prequantized_checkpoint(model_dir)
+                if prequant:
+                    self._ensure_vllm_prequant_backbone_patch(python, _emit)
+                deploy_cfg = self._resolve_vllm_deploy_config(python, prequantized=prequant)
                 stage_init_timeout = max(300, int(os.getenv("H3_ZONOS3_STAGE_INIT_TIMEOUT", "1800") or "1800"))
                 cmd = [
                     str(python),
