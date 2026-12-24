@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import h3_model_catalog
 import h3_models as models
 
 
@@ -39,7 +40,7 @@ class ModelSyncConcurrencyTests(unittest.TestCase):
                                           token="test", model_keys=[key])
 
             with (patch.dict(models.MODEL_SPECS, specs),
-                  patch.object(models, "MIN_VALID_MODEL_BYTES", 0),
+                  patch.object(h3_model_catalog, "MIN_VALID_MODEL_BYTES", 0),
                   patch.object(models, "_fetch_repo", return_value=("revision", files)),
                   patch("huggingface_hub.hf_hub_download", side_effect=download),
                   ThreadPoolExecutor(max_workers=2) as pool):
@@ -89,7 +90,7 @@ class ModelSyncConcurrencyTests(unittest.TestCase):
                                           token="test", model_keys=[key])
 
             with (patch.dict(models.MODEL_SPECS, {"first": spec, "alias": spec}),
-                  patch.object(models, "MIN_VALID_MODEL_BYTES", 0),
+                  patch.object(h3_model_catalog, "MIN_VALID_MODEL_BYTES", 0),
                   patch.object(models, "_fetch_repo", side_effect=metadata),
                   patch("huggingface_hub.hf_hub_download", side_effect=download),
                   ThreadPoolExecutor(max_workers=2) as pool):
@@ -119,7 +120,7 @@ class ModelSyncConcurrencyTests(unittest.TestCase):
                 return str(result)
 
             with (patch.dict(models.MODEL_SPECS, {"first": spec}),
-                  patch.object(models, "MIN_VALID_MODEL_BYTES", 0),
+                  patch.object(h3_model_catalog, "MIN_VALID_MODEL_BYTES", 0),
                   patch.object(models, "_fetch_repo", return_value=(
                       "revision", {"shared": SimpleNamespace(size=7, blob_id="blob", lfs=None)})),
                   patch("huggingface_hub.hf_hub_download", side_effect=download) as hub,
@@ -147,7 +148,7 @@ class ModelSyncConcurrencyTests(unittest.TestCase):
                 return str(result)
 
             with (patch.dict(models.MODEL_SPECS, specs),
-                  patch.object(models, "MIN_VALID_MODEL_BYTES", 0),
+                  patch.object(h3_model_catalog, "MIN_VALID_MODEL_BYTES", 0),
                   patch.object(models, "_fetch_repo", return_value=("revision", files)),
                   patch("huggingface_hub.hf_hub_download", side_effect=download),
                   self.assertRaisesRegex(RuntimeError, "interrupted")):

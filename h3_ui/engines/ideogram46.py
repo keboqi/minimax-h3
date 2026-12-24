@@ -37,6 +37,7 @@ class Ideogram46View:
     magic_prompt: gr.Checkbox
     snapback: gr.Checkbox
     turbo_2step: gr.Checkbox
+    turbo_3step: gr.Checkbox
     output: gr.Gallery
     run: gr.Button
     stop: gr.Button
@@ -65,6 +66,7 @@ class Ideogram46Handlers:
         magic_prompt,
         snapback,
         turbo_2step=False,
+        turbo_3step=False,
         progress=gr.Progress(track_tqdm=False),
     ):
         paths = reference_images or []
@@ -83,6 +85,7 @@ class Ideogram46Handlers:
             bool(magic_prompt),
             bool(snapback),
             bool(turbo_2step),
+            bool(turbo_3step),
         )
         validate_ideogram46(request)
         request = replace(
@@ -144,6 +147,11 @@ def build_ideogram46_view(root):
                     info="Loads the 2-step DMD2 LoRA (134 MB, ComfyUI fused-QKV conversion of linoyts/Ideogram-4.6-dev-DMD2-2steps) "
                          "for fast 2-step generation and editing. Automatically switches Steps between 2 and 12.",
                 )
+                turbo_3step = gr.Checkbox(
+                    value=False,
+                    label="Turbo 3-step (eDMD-LADD LoRA)",
+                    info="Uses the ComfyUI rank 64 adapter at strength 1.0 with the native three-step schedule.",
+                )
                 snapback = gr.Checkbox(
                     value=True,
                     label="Snapback",
@@ -179,13 +187,14 @@ def build_ideogram46_view(root):
                 with gr.Accordion("Sampling", open=False):
                     steps = gr.Slider(1, 50, value=12, step=1, label="Steps")
                     seed = gr.Number(value=-1, precision=0, label="Seed (-1 random)")
-                turbo_2step.input(
-                    lambda enabled: 2 if enabled else 12,
-                    inputs=turbo_2step,
-                    outputs=steps,
-                    queue=False,
-                    api_name=False,
-                )
+                for option, other, count in ((turbo_2step, turbo_3step, 2), (turbo_3step, turbo_2step, 3)):
+                    option.input(
+                        lambda enabled, n=count: (gr.update(value=n if enabled else 12, interactive=not enabled), False),
+                        inputs=option,
+                        outputs=[steps, other],
+                        queue=False,
+                        api_name=False,
+                    )
             with gr.Column(scale=2, min_width=320, elem_classes=["h3-preview-panel"]):
                 output = gr.Gallery(label="Generated image", columns=1, interactive=False)
                 output.h3_metadata_root = gr.Column()
@@ -203,6 +212,7 @@ def build_ideogram46_view(root):
         magic_prompt,
         snapback,
         turbo_2step,
+        turbo_3step,
         output,
         run,
         stop,
@@ -233,6 +243,7 @@ def bind_ideogram46(view, deps: EngineDeps) -> Ideogram46Handlers:
             view.magic_prompt,
             view.snapback,
             view.turbo_2step,
+            view.turbo_3step,
         ],
     )
     return handlers

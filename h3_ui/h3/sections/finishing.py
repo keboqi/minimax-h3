@@ -57,7 +57,7 @@ def build_finishing_section(
             info=(
                 "Optional step before 2x spatial latent upscaling (or standalone). Detects "
                 "fast-motion 17-frame blocks in latent space, slows them down up to 4x with the "
-                "V2 temporal upscaler (659 MB, downloaded on first use), repairs only the active "
+                "V3-A temporal upscaler (661 MiB, downloaded on first use, V2 fallback available), repairs only the active "
                 "burst, then recovers exact 24 fps frames while keeping original audio locked. "
                 "Calm clips auto-skip in 0 steps. Single-window videos up to 15 s."
             ),
@@ -78,7 +78,7 @@ def build_finishing_section(
                 step=1,
                 label="Temporal repair steps",
                 info=(
-                    "Turbo runs 1–3 step DMAD re-noise repair (2 recommended for V2). "
+                    "Turbo runs 1–3 step DMAD re-noise repair (2 recommended). "
                     "Normal runs a matching tail of the base scheduler. Calm clips auto-skip in 0 steps."
                 ),
             )

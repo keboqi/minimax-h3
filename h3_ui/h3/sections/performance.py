@@ -188,7 +188,7 @@ def build_performance_section(
                     "Accelerator (MiniMax H3 Accelerator) is the default: combines Residual Forecast "
                     "with mixed-precision Reference Cache, works with 8-step Turbo, >15 s sequential "
                     "context windows, and Stage 1 of native latent upscale (plus Stage 2 at ≥3 refine steps). "
-                    "Spectrum, FirstBlockCache, and EasyCache remain available as alternatives; modes are "
+                    "Spectrum, FirstBlockCache, EasyCache, and experimental ForecastCache remain available as alternatives; modes are "
                     "mutually exclusive and disabled while CodecOPSD reference pruning is active."
                 ),
             )
@@ -257,7 +257,7 @@ def build_performance_section(
                     ),
                 )
             with gr.Group(visible=False) as easycache_settings:
-                gr.Markdown("**EasyCache fallback settings**")
+                gr.Markdown("**Cache reuse settings**")
                 easycache_threshold = gr.Slider(
                     0.0,
                     0.5,

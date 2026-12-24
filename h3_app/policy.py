@@ -565,9 +565,9 @@ def resolve_cache_policy(cache_mode: str, *, use_turbo: bool) -> tuple[str, str 
             "Spectrum forecasting with Turbo is experimental. Compare the same "
             "prompt and seed with acceleration Off for quality-critical output."
         )
-    if normalized == "easycache":
+    if normalized in {"easycache", "forecastcache"}:
         return requested, (
-            "EasyCache with Turbo is experimental and may amplify low-step "
+            f"{requested} with Turbo is experimental and may amplify low-step "
             "approximation error. Compare the same prompt and seed with Off."
         )
     if normalized == "firstblockcache":

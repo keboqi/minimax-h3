@@ -1,5 +1,47 @@
 # Upstream status
 
+## Framework, component and LoRA upgrades — 2026-12-24
+
+Local setup and Modal share the following pins.
+
+- [ComfyUI v0.50.0](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.50.0)
+  at `908b255d84823bcd8449ce149bdd1ef3706a6490` with comfy-kitchen 0.2.45,
+  frontend 1.62.3, templates 0.11.145 and embedded docs 0.5.21. Both local
+  Realita and Kandinsky Flash patches apply, compile and are idempotent
+  against the release files. The existing shared Torch and FP8 stack is unchanged.
+- [T8 v1.113.0](https://github.com/T8mars/comfyui-minimax-h3-audio-T8/commit/6e71cd62cdf9f83c4617049ad8140d123de0314b)
+  retains the voice-reference conditioning inputs used by our graphs.
+- [Basalt v0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0)
+  ships all three configured archives. The existing Muse Glimmer NVFP4
+  profile remains unchanged.
+
+### Models and workflow choices
+
+- All 46 existing LoRA files matched their configured hashes or the December 15
+  snapshot. Added 18 missing hashes and 35 missing revisions. All 48 LoRA
+  entries including the two additions now have both pins.
+- [Temporal V3-A](https://huggingface.co/BobMcoy/MinimaxH3_Temporal_Upscaler4x/tree/527521d7964e8741592340f2eac091414b8b1ef3)
+  is the default when de-smear is enabled. Existing unprefixed settings use
+  V3-A. Select the V2 version of any motion mode to reproduce an older run.
+  The [loader](https://github.com/HyRo34/Minimax-H3-Temporal-Latent-Upscaler/commit/6776c5bccf16c1fb359e79e1a67c176c5f707183)
+  matched all 385 V3-A tensor names and shapes in a strict meta-device check
+  against the checkpoint header. The local memory guards remain in place.
+- [WAS Singularity V3 rank 32](https://huggingface.co/WAS/Minimax-h3_Singularity_v3_lora)
+  uses the Comfy-Org pruned INT8 ConvRot Ref2VA base and strength 1.0.
+  The profile loads both files on demand and rejects non-reference requests.
+- [Ideogram 4.6 three-step](https://huggingface.co/lvladikov/Ideogram-4.6-dev-Distill-3steps-eDMD-LADD-LoRA)
+  uses the fused ComfyUI file, native scheduler and BasicGuider. The two-step
+  DMD2 option stays separate.
+
+### Runtime validation still needed
+
+ForecastCache is opt-in. Compare Off, Accelerator and ForecastCache on the
+same GPU using identical inputs, seed and resolution. Use a single window
+without refinement or CodecOPSD, warm each mode, then compare three runs
+for sampling time, peak VRAM and visible motion artifacts. Test temporal
+V3-A against V2 separately. No GPU render or Basalt model load was performed.
+Audit metadata is in `.cache/upstream-audit-2026-12-24/`.
+
 ## Component and LoRA audit & upgrades — 2026-12-20
 
 Applied all user-approved drop-in upgrades, adaptation-gated upgrades, and new

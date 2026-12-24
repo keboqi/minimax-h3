@@ -61,6 +61,7 @@ def validate_ideogram46_inputs(
     magic_prompt=True,
     snapback=True,
     turbo_2step=False,
+    turbo_3step=False,
 ):
     if model_choice not in IDEOGRAM46_MODEL_CHOICES:
         raise ValueError("Choose a valid Ideogram 4.6 Dev model precision.")
@@ -72,8 +73,10 @@ def validate_ideogram46_inputs(
         raise ValueError(f"Ideogram 4.6 Dev supports up to {IDEOGRAM46_MAX_REFERENCES} reference images.")
     if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 50:
         raise ValueError("Ideogram 4.6 Dev steps must be an integer between 1 and 50.")
-    if not isinstance(magic_prompt, bool) or not isinstance(snapback, bool) or not isinstance(turbo_2step, bool):
-        raise ValueError("Magic Prompt, Snapback, and Turbo 2-step must be boolean flags.")
+    if not all(isinstance(flag, bool) for flag in (magic_prompt, snapback, turbo_2step, turbo_3step)):
+        raise ValueError("Magic Prompt, Snapback, and Turbo options must be boolean flags.")
+    if turbo_2step and turbo_3step:
+        raise ValueError("Select only one Ideogram Turbo LoRA.")
 
 
 def ideogram46_model_keys(
@@ -81,6 +84,7 @@ def ideogram46_model_keys(
     text_encoder_choice=DEFAULT_IDEOGRAM46_TEXT_ENCODER,
     magic_prompt=True,
     turbo_2step=False,
+    turbo_3step=False,
 ):
     return (
         IDEOGRAM46_MODEL_CHOICES[model_choice],
@@ -88,6 +92,7 @@ def ideogram46_model_keys(
         "flux3_vae",
         *(("ideogram46_magic_prompt_lora",) if magic_prompt else ()),
         *(("ideogram46_dmd2_2step_lora",) if turbo_2step else ()),
+        *(("ideogram46_edmd_3step_lora",) if turbo_3step else ()),
     )
 
 
@@ -104,6 +109,7 @@ def build_ideogram46_graph(
     magic_prompt=True,
     snapback=True,
     turbo_2step=False,
+    turbo_3step=False,
     output_stamp="0",
     output_nonce="ideogram46",
 ):
@@ -116,12 +122,14 @@ def build_ideogram46_graph(
         magic_prompt=magic_prompt,
         snapback=snapback,
         turbo_2step=turbo_2step,
+        turbo_3step=turbo_3step,
     )
-    unet, text_encoder, vae_key, *_ = ideogram46_model_keys(
+    unet, text_encoder, vae_key, *adapters = ideogram46_model_keys(
         model_choice,
         text_encoder_choice,
         magic_prompt=magic_prompt,
         turbo_2step=turbo_2step,
+        turbo_3step=turbo_3step,
     )
     g = Graph()
 
@@ -184,16 +192,16 @@ def build_ideogram46_graph(
         )
         positive = Graph.out(refs, 0)
 
-    if turbo_2step:
+    if turbo_2step or turbo_3step:
         model = add(
             "LoraLoaderModelOnly",
             model=model,
-            lora_name=MODEL_SPECS["ideogram46_dmd2_2step_lora"].local_name,
+            lora_name=MODEL_SPECS[adapters[-1]].local_name,
             strength_model=1.0,
         )
     sigmas = add(
         "Ideogram4Scheduler",
-        steps=int(steps),
+        steps=3 if turbo_3step else int(steps),
         width=int(width),
         height=int(height),
         mu=IDEOGRAM46_SCHEDULER_MU,

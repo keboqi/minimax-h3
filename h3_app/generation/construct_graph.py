@@ -128,6 +128,7 @@ def construct_graph(
             reference_videos=prepared.refs_v,
             reference_audios=prepared.refs_a,
             ref_image_size=request.media.ref_image_size,
+            singularity_r32=prepared.singularity_r32,
             codecopsd=prepared.effective_codecopsd,
             codecopsd_pruning=request.sampling.codecopsd_pruning,
             codecopsd_drop_rate=int(request.sampling.codecopsd_drop_rate),

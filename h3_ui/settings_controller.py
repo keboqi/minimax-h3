@@ -342,6 +342,8 @@ class SettingsController:
                     bool(plan.effective.codecopsd)
                     and plan.effective.codecopsd_pruning == "priority"
                 )
+            if name == "easycache_verbose":
+                props["visible"] = plan.effective.cache_mode != "ForecastCache"
             if name == "silent_acting":
                 props["interactive"] = "silent_acting" not in plan.inactive
             if name == "silent_acting_strength":
@@ -423,7 +425,7 @@ class SettingsController:
             not uses_pytorch_attention() and current["attention_mode"] in {"Sol-Attn", "Auto"},
             plan.effective.cache_mode == "Accelerator",
             plan.effective.cache_mode == "FirstBlockCache",
-            plan.effective.cache_mode == "EasyCache",
+            plan.effective.cache_mode in {"EasyCache", "ForecastCache"},
             fmt != "Audio",
             current["latent_upscale"] and fmt != "Audio",
             bool(plan.effective.finishing.temporal_latent_upscale) and fmt == "Video",

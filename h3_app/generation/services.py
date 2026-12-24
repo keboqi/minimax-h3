@@ -96,7 +96,7 @@ class EnsureH3LatentUpscalerModel(Protocol):
 
 
 class EnsureH3TemporalUpscalerModel(Protocol):
-    def __call__(self) -> bool: ...
+    def __call__(self, key: str) -> bool: ...
 
 
 class EnsureH3SemanticBridge(Protocol):

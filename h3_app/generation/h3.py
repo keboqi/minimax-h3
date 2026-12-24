@@ -17,6 +17,7 @@ from h3_app.provenance import write_snapshot
 from h3_app.status import StageTimings, progress_status
 from h3_models import MODEL_SPECS, PROFILE_MODEL_KEYS, is_baked_turbo_profile
 from h3_app.catalog import (
+    temporal_upscaler_key,
     BUILTIN_TURBO,
     DEFAULT_PRESET,
     H3_REGENERATE_MODELS,
@@ -218,6 +219,16 @@ def generate(
             execution_snapshot["sampling_profile"] = builtin_turbo_sampling_profile(
                 prepared.selected_model, prepared.effective_steps, prepared.effective_scheduler,
             )
+        temporal = (
+            MODEL_SPECS[temporal_upscaler_key(request.finishing.temporal_latent_upscale_mode)]
+            if request.finishing.temporal_latent_upscale else None
+        )
+        if prepared.singularity_r32:
+            adapter = MODEL_SPECS["singularity_v3_r32_lora"]
+            execution_snapshot["singularity_adapter"] = {
+                "filename": adapter.local_name, "strength": 1.0,
+                "revision": adapter.revision, "sha256": adapter.expected_sha256,
+            }
         execution_snapshot["settings"].update(
             seed=prepared.actual_seed,
             width=prepared.resolved_width,
@@ -250,26 +261,10 @@ def generate(
                 if request.finishing.temporal_latent_upscale
                 else None
             ),
-            temporal_latent_upscaler_model=(
-                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].local_name
-                if request.finishing.temporal_latent_upscale
-                else None
-            ),
-            temporal_latent_upscaler_repo_id=(
-                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].repo_id
-                if request.finishing.temporal_latent_upscale
-                else None
-            ),
-            temporal_latent_upscaler_revision=(
-                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].revision
-                if request.finishing.temporal_latent_upscale
-                else None
-            ),
-            temporal_latent_upscaler_sha256=(
-                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].expected_sha256
-                if request.finishing.temporal_latent_upscale
-                else None
-            ),
+            temporal_latent_upscaler_model=temporal.local_name if temporal else None,
+            temporal_latent_upscaler_repo_id=temporal.repo_id if temporal else None,
+            temporal_latent_upscaler_revision=temporal.revision if temporal else None,
+            temporal_latent_upscaler_sha256=temporal.expected_sha256 if temporal else None,
             regenerate_refiner=(
                 prepared.refinement_lora_name if prepared.refinement_variant in H3_REGENERATE_MODELS else None
             ),
@@ -424,9 +419,9 @@ def generate(
                 "Spectrum (degree=1, audio-isolated offline replay, "
                 "audio-blend=0, history/archive=system RAM)"
             )
-        elif prepared.effective_cache_mode.lower() == "easycache":
+        elif prepared.effective_cache_mode.lower() in {"easycache", "forecastcache"}:
             cache_status = (
-                f"EasyCache (threshold={float(request.sampling.easycache_threshold):.2f}, "
+                f"{prepared.effective_cache_mode} (threshold={float(request.sampling.easycache_threshold):.2f}, "
                 f"{float(request.sampling.easycache_start):.2f}–{float(request.sampling.easycache_end):.2f})"
             )
         else:

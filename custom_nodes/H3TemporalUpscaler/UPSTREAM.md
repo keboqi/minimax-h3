@@ -15,6 +15,13 @@ Ported upstream improvements (2026-12-20):
   `taomate_2step` / `openregen_ic_2step` / `openregen_ic_up3` schedule presets, and
   Sol-H3-VAE 1080p/2K tight-VRAM block-sizing OOM guard.
 
+On 2026-12-24, updated `temporal_checkpoint.py` to upstream
+`6776c5bccf16c1fb359e79e1a67c176c5f707183` for V3-A, retaining the local node
+wrapper and memory guards. V3-A uses
+`minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors` from the same
+weight repository at `527521d7964e8741592340f2eac091414b8b1ef3` (CC BY-NC 4.0).
+V2 remains selectable. The application does not provision the experimental RF model.
+
 Model weights are NOT part of this directory; the V2 temporal upscaler checkpoint
 (`minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors`, derived from
 George0667/MiniMax_Temporal_Upscaler under CC BY-NC 4.0) is downloaded on demand

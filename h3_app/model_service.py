@@ -477,9 +477,8 @@ def ensure_h3_latent_upscaler_model(
     )
 
 
-def ensure_h3_temporal_upscaler_model(*, runtime: RuntimeConfig) -> bool:
-    """Download the V2 native 4x temporal latent upscaler on first use."""
-    key = "h3_temporal_upscaler_4x_v2"
+def ensure_h3_temporal_upscaler_model(key: str = "h3_temporal_upscaler_4x_v3", *, runtime: RuntimeConfig) -> bool:
+    """Download the selected temporal checkpoint on first use."""
     return ensure_models(
         (key,), runtime=runtime, log_prefix="[h3-temporal-upscaler-on-demand]",
         files=spec_files((key,)), verify_always=True,
@@ -494,9 +493,14 @@ def ensure_profile_model(
     reference = str(mode).strip().lower() == "reference media"
     filename = profile.ref2va if reference else profile.fl2va
     model_key = PROFILE_MODEL_KEYS[profile_key][1 if reference else 0]
+    files = {model_key: filename}
+    if profile_key == "singularity_r32":
+        if not reference:
+            raise H3Error("Singularity V3 LoRA requires Reference media mode.")
+        files.update(spec_files(("singularity_v3_r32_lora",)))
     return ensure_models(
-        (model_key,), runtime=runtime, log_prefix="[h3-on-demand]",
-        files={model_key: filename},
+        tuple(files), runtime=runtime, log_prefix="[h3-on-demand]",
+        files=files,
         failure="On-demand model download did not produce {name}.",
     )
 

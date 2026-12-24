@@ -512,8 +512,8 @@ and fall back to the built-in rules. Set `H3_GEMMA=0` to turn them off.
 The Modal runtime mounts every model-specific prompt instruction file, including
 the Qwen Image 2.1 and YuE2 writers, without rebuilding the heavy ComfyUI image.
 
-The deployment pins the ComfyUI v0.48.0 release at immutable revision
-`96489a738aa2b10cf8505d63348543d5d9e0595a`. It adds native Ideogram 4.6 Dev
+The deployment pins the ComfyUI v0.50.0 release at immutable revision
+`908b255d84823bcd8449ce149bdd1ef3706a6490`. It includes native Ideogram 4.6 Dev
 support (`Ideogram4Scheduler`, `Ideogram46MagicPrompt`, `Ideogram46Snapback`,
 [Comfy-Org/ComfyUI#18322](https://github.com/Comfy-Org/ComfyUI/pull/18322),
 [Comfy-Org/ComfyUI#18325](https://github.com/Comfy-Org/ComfyUI/pull/18325)),
@@ -530,8 +530,20 @@ VAE slicing ([Comfy-Org/ComfyUI#17508](https://github.com/Comfy-Org/ComfyUI/pull
 H3 latent upscaling, official H3 Image conditioning/PDD sampling, Pruna LoRA bypass support,
 and native Fibo 2.0 support ([Comfy-Org/ComfyUI#17240](https://github.com/Comfy-Org/ComfyUI/pull/17240),
 [Comfy-Org/ComfyUI#17285](https://github.com/Comfy-Org/ComfyUI/pull/17285)).
-It requires frontend package 1.61.21, Comfy Kitchen 0.2.44,
-aimdo 0.6.2, workflow templates 0.11.136 and embedded docs 0.5.20.
+It requires frontend package 1.62.3, Comfy Kitchen 0.2.45,
+aimdo 0.6.2, workflow templates 0.11.145 and embedded docs 0.5.21.
+
+- H3 temporal de-smear uses V3-A on first use. Select a mode prefixed with
+  **V2** to use the earlier checkpoint. Both are CC BY-NC 4.0.
+- In Reference media mode, **Singularity V3 LoRA (Ref2VA only)** downloads
+  the pruned INT8 ConvRot base and WAS rank 32 adapter on demand. It does
+  not need the merged Singularity checkpoint.
+- **ForecastCache** is experimental. It shares EasyCache's threshold and timing
+  controls and skips at most two consecutive steps. Compare against Off with
+  the same seed, resolution and prompt. Accelerator remains the default.
+- Ideogram 4.6 Dev supports either Turbo 2-step DMD2 or Turbo 3-step eDMD-LADD
+  for generation and editing. The adapters are mutually exclusive.
+
 Media offers native RelayVSR 2x and 4x enhancement for videos and images,
 ReCaVSR 2x/4x and Kandinsky 6.0 VSR 2x/2.25x/4x for videos, and Kandinsky
 ImageSR 2.0 (1x/2x/4x with Creativity 0–8) for images, with matching models

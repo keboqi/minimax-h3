@@ -142,7 +142,7 @@ H3_ACCELERATOR_PRESETS = ("Balanced", "Max Speed", "Reference Cache Only")
 DEFAULT_H3_ACCELERATOR_PRESET = "Balanced"
 
 
-CACHE_MODE_CHOICES = ("Accelerator", "Spectrum", "FirstBlockCache", "EasyCache", "Off")
+CACHE_MODE_CHOICES = ("Accelerator", "Spectrum", "FirstBlockCache", "EasyCache", "ForecastCache", "Off")
 
 
 DEFAULT_ACCELERATOR = "Accelerator"
@@ -536,6 +536,17 @@ H3_TEMPORAL_UPSCALE_MODES = {
     "Full clip 2x": "full_2x",
     "Full clip 4x": "full_4x",
 }
+# Unprefixed motion modes use V3-A. Keep every dilation strategy available on V2.
+H3_TEMPORAL_UPSCALE_MODES.update({
+    f"V2 · {label.removesuffix(' (recommended)')}": raw
+    for label, raw in H3_TEMPORAL_UPSCALE_MODES.items()
+})
+
+
+def temporal_upscaler_key(mode: str) -> str:
+    return "h3_temporal_upscaler_4x_v2" if mode.startswith("V2 · ") else "h3_temporal_upscaler_4x_v3"
+
+
 DEFAULT_TEMPORAL_LATENT_UPSCALE = False
 DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE = "Adaptive 4x (recommended)"
 DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS = 2

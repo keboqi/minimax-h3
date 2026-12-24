@@ -24,10 +24,11 @@ folder_paths.add_model_folder_path(TEMPORAL_MODELS, str(Path(folder_paths.models
 
 
 def _pick_default_temporal_checkpoint(models):
-    """Prefer the V2 4x desmear checkpoint, then V1, then newest desmear checkpoint, then stock v2."""
+    """Prefer the V3, then V2 4x desmear checkpoint, then V1, then newest desmear checkpoint, then stock v2."""
     if not models:
         return "none"
     for preferred in (
+        "minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors",
         "minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors",
         "minimax_h3_temporal_upscaler_4x_desmear_v1_bf16.safetensors",
     ):
@@ -594,7 +595,7 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
                     "checkpoint",
                     options=models or ["none"],
                     default=default_ckpt,
-                    tooltip="Temporal latent upscaler in models/h3_temporal_models/ (recommended: minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors).",
+                    tooltip="Temporal latent upscaler in models/h3_temporal_models/ (recommended: minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors).",
                 ),
                 io.Combo.Input(
                     "motion_mode",
@@ -632,7 +633,7 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
                     options=["auto", "native_4x", "cascaded_2x2"],
                     default="auto",
                     optional=True,
-                    tooltip="'auto' uses single-pass native_4x on V1/V2 native-4x checkpoints and cascaded_2x2 on legacy 2x/3x checkpoints.",
+                    tooltip="'auto' uses single-pass native_4x on V1/V2/V3 native-4x checkpoints and cascaded_2x2 on legacy 2x/3x checkpoints.",
                 ),
                 io.Float.Input(
                     "latent_sharpen",
@@ -916,7 +917,7 @@ class MiniMaxH3TemporalUpscaler(io.ComfyNode):
 
         if needs_temporal and checkpoint == "none":
             raise ValueError(
-                "No temporal upscaler checkpoint found. Place minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors "
+                "No temporal upscaler checkpoint found. Place minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors "
                 "in ComfyUI/models/h3_temporal_models/ and refresh."
             )
         if needs_spatial and checkpoint == "none" and spatial_path is None:

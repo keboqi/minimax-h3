@@ -246,6 +246,7 @@ def add_model_stack(
     sampling_steps: int = 4,
     sla_preset: str = DEFAULT_SLA_PRESET,
     adapter_lora_name: str | None = None,
+    singularity_r32: bool = False,
     silent_acting_lora_name: str | None = None,
     silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH,
     use_codecopsd: bool = False,
@@ -265,7 +266,7 @@ def add_model_stack(
             "CodecOPSD bypasses Sol-Attn's attn.forward hook; use SLA, Veda, Sage 2, Kitchen, or PyTorch."
         )
     if use_codecopsd and str(cache_mode).strip().lower() in {
-        "accelerator", "firstblockcache", "spectrum", "easycache",
+        "accelerator", "firstblockcache", "spectrum", "easycache", "forecastcache",
     }:
         raise H3Error(
             "Sampling cache acceleration is incompatible with CodecOPSD reference pruning."
@@ -277,6 +278,16 @@ def add_model_stack(
         # Merging into BF16 weights loses part of the update, so the adapter runs in bypass.
         model_ref = Graph.out(graph.add(
             "LoraLoaderBypassModelOnly", model=model_ref, lora_name=adapter_lora_name, strength_model=1.0,
+        ))
+
+    if singularity_r32:
+        if model_name != MODEL_SPECS["singularity_r32_base"].local_name:
+            raise H3Error("Singularity V3 rank 32 requires the base Ref2VA INT8 checkpoint.")
+        if CORE_LORA_LOADER_NODE not in available_nodes:
+            raise H3Error(f"Singularity V3 requires {CORE_LORA_LOADER_NODE}.")
+        model_ref = Graph.out(graph.add(
+            CORE_LORA_LOADER_NODE, model=model_ref,
+            lora_name=MODEL_SPECS["singularity_v3_r32_lora"].local_name, strength_model=1.0,
         ))
 
     if silent_acting_lora_name and float(silent_acting_strength) != 0.0:
@@ -471,23 +482,25 @@ def add_model_stack(
         )
         model_ref = Graph.out(spectrum)
 
-    if cache_mode_normalized == "easycache":
-        if "EasyCache" not in available_nodes:
+    if cache_mode_normalized in {"easycache", "forecastcache"}:
+        forecast = cache_mode_normalized == "forecastcache"
+        cache_node = "ForecastCache" if forecast else "EasyCache"
+        if cache_node not in available_nodes:
             raise H3Error(
-                "EasyCache was requested, but the native ComfyUI EasyCache node "
+                f"{cache_node} was requested, but the native ComfyUI {cache_node} node "
                 "is not loaded. Update ComfyUI and restart the service."
             )
         if not 0.0 <= float(easycache_threshold) <= 3.0:
-            raise H3Error("EasyCache threshold must be between 0 and 3.")
+            raise H3Error(f"{cache_node} threshold must be between 0 and 3.")
         if not 0.0 <= float(easycache_start) < float(easycache_end) <= 1.0:
-            raise H3Error("EasyCache requires 0 ≤ start percent < end percent ≤ 1.")
+            raise H3Error(f"{cache_node} requires 0 ≤ start percent < end percent ≤ 1.")
         cache = graph.add(
-            "EasyCache",
+            cache_node,
             model=model_ref,
             reuse_threshold=float(easycache_threshold),
             start_percent=float(easycache_start),
             end_percent=float(easycache_end),
-            verbose=bool(easycache_verbose),
+            **({"max_skip": 2} if forecast else {"verbose": bool(easycache_verbose)}),
         )
         model_ref = Graph.out(cache)
 
@@ -707,7 +720,10 @@ def h3_refinement_lora_model(
     # Preserve motion/behavior LoRAs (such as Silent Acting) across Stage-2 refinement swaps.
     if (
         node["class_type"] == CORE_LORA_LOADER_NODE
-        and inputs.get("lora_name") == MODEL_SPECS["silent_acting_lora"].local_name
+        and inputs.get("lora_name") in {
+            MODEL_SPECS["silent_acting_lora"].local_name,
+            MODEL_SPECS["singularity_v3_r32_lora"].local_name,
+        }
     ):
         return Graph.out(graph.add(node["class_type"], **{**inputs, "model": replacement}), model_ref[1])
     # These belong to the old LoRA. The replacement adds its own loader,
@@ -857,7 +873,7 @@ def _add_temporal_latent_upscale(
     veda_dense_tail: bool,
     guard_full_res: bool,
 ) -> tuple[list[Any], list[Any]]:
-    """Run the V2 adaptive 4x temporal de-smear pass directly in latent space."""
+    """Run the adaptive 4x temporal de-smear pass directly in latent space."""
     clamped_steps = max(1, min(3, int(temporal_upscale_steps)))
     temporal_up = graph.add(
         H3_TEMPORAL_UPSCALER_NODE,
@@ -1425,6 +1441,7 @@ class H3GraphOptions:
     semantic_bridge: bool = False
     semantic_bridge_alpha: float = 0.10
     # T2VA / I2VA / Ref2VA: SOLRICKS Silent Acting motion LoRA.
+    singularity_r32: bool = False
     silent_acting_lora_name: str | None = None
     silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH
     # Ref2VA only: reference-token codec pruning + reference-row LoRA.
@@ -1447,6 +1464,7 @@ class H3GraphOptions:
 
 FL2VA_ONLY_OPTIONS = frozenset({"semantic_bridge", "semantic_bridge_alpha"})
 REF2VA_ONLY_OPTIONS = frozenset({
+    "singularity_r32",
     "codecopsd", "codecopsd_pruning", "codecopsd_drop_rate", "codecopsd_vlm_drop",
 })
 
@@ -1512,6 +1530,7 @@ def _add_options_model_stack(
         veda_predictor=MODEL_SPECS[veda_key].local_name,
         sla_preset=o.sla_preset,
         adapter_lora_name=adapter_lora_name,
+        singularity_r32=o.singularity_r32,
         silent_acting_lora_name=o.silent_acting_lora_name,
         silent_acting_strength=o.silent_acting_strength,
         use_codecopsd=use_codecopsd,
@@ -2130,7 +2149,7 @@ def required_nodes_for(
         common |= turbo_required_nodes(turbo_variant, turbo_lora_filename)
     else:
         common.add(CORE_SAMPLER_NODE)
-    if use_silent_acting:
+    if use_silent_acting or model_filename == MODEL_SPECS["singularity_r32_base"].local_name:
         common.add(CORE_LORA_LOADER_NODE)
     if use_sol:
         common.add(SOL_ATTENTION_NODE)
@@ -2184,4 +2203,6 @@ def required_nodes_for(
         common.add("SpectrumApplyMiniMaxH3")
     elif str(cache_mode).strip().lower() == "easycache":
         common.add("EasyCache")
+    elif str(cache_mode).strip().lower() == "forecastcache":
+        common.add("ForecastCache")
     return common

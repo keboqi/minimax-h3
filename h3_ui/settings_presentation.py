@@ -312,7 +312,7 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
     if finishing.temporal_latent_upscale:
         technical += detail(
             "Temporal upscale",
-            f"V2 native 4x · {finishing.temporal_latent_upscale_mode} · {finishing.temporal_latent_upscale_steps} repair step(s)",
+            f"Native 4x · {finishing.temporal_latent_upscale_mode} · {finishing.temporal_latent_upscale_steps} repair step(s)",
         )
     if finishing.latent_upscale:
         technical += detail(

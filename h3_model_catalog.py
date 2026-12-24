@@ -227,6 +227,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         key: ModelSpec(
             "PrunaAI/P-H3-Image-Comfy", folder, f"{folder}/{filename}",
             "Pruna P-H3-Image · ComfyUI", revision="44a0fb73f299da1bb715bdb5ff59ce3fd3c6f543",
+            expected_sha256="0e9013ae2873e3415dcb7bb59a9677293bdbdb6f663e138a79bb9bdced00ea61" if folder == "loras" else None,
         )
         for key, folder, filename in (
             ("ph3_image_lora", "loras", "p-h3-image_lora_bf16.safetensors"),
@@ -318,12 +319,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "loras/minimax_h3_open_regenerate_2k_refiner_rank_16_bf16.safetensors",
         "Open H3 Regenerate 2K refiner only · rank 16 BF16",
         expected_sha256="add559cd92e2b17b42ac080516b476df120903e485fc98add4538e0217820fbd",
+        revision="43680538b2fc75274b1852b41b1e9cc7956b5dfb",
     ),
     "h3_regenerate_refiner_384": ModelSpec(
         "Kijai/MiniMax-H3-experimental", "loras",
         "loras/minimax_h3_open_regenerate_2k_refiner_rank_384_bf16.safetensors",
         "Open H3 Regenerate 2K refiner only · rank 384 BF16",
         expected_sha256="4bf30291343eef5e51ee867ba37dd31bce3133d1da1ace1a245a7130b88818c2",
+        revision="43680538b2fc75274b1852b41b1e9cc7956b5dfb",
     ),
     "flux3_nvfp4": ModelSpec(
         "black-forest-labs/flux-3-image-klein-comfy", "diffusion_models",
@@ -422,12 +425,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "Lodestones MOSS-Image SFT 8-step DMD LoRA",
         local_filename="moss_image_sft_dmd_8step_lora.safetensors",
         expected_sha256="4abb14e39c1a59018907581e609f43616ec6810126144ec2b1d2e6f8969628fe",
+        revision="f95df83b5e90ae91ea412434b3f9b7f1c8c6314f",
     ),
     # Frozen v2.0 name: the canonical lora.safetensors is overwritten by later releases.
     "moss_image_4step_v2_lora": ModelSpec(
         MOSS_IMAGE_4STEP_REPO, "loras", "moss_image_sft_4step_v2.0.safetensors",
         "akhaliq MOSS-Image SFT 4-step DMD LoRA v2.0",
         expected_sha256="154c7f1455c3bf9925945c2f1ea2e4f09d0d0c67256081384a094b2b585f913f",
+        revision="2ded95c37a029360245926fe72e475e30039bbfb",
     ),
     # Ungated ComfyUI repack. Its INT8 Qwen3-VL and FLUX.2 VAE are byte-identical to
     # flux3_text_encoder and flux3_vae, which Fibo shares.
@@ -547,6 +552,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         IDEOGRAM46_REPO, "loras", "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
         "Ideogram 4.6 Dev Magic Prompt LoRA BF16",
         revision=IDEOGRAM46_REVISION,
+        expected_sha256="6619532aa6cd3ee869a5efeb7f808b35fbdf48c0e96e52bcba24fdcedf2670c0",
+    ),
+    "ideogram46_edmd_3step_lora": ModelSpec(
+        "lvladikov/Ideogram-4.6-dev-Distill-3steps-eDMD-LADD-LoRA", "loras",
+        "ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors",
+        "Ideogram 4.6 Dev · eDMD-LADD 3-step ComfyUI",
+        expected_sha256="255667cc2f9f613dc2e6d6b4f39ffd2549a23fcf873924dc181f220fe96e5492",
+        revision="0e0a21847a1848ba62ecf9ed8d95a83db64b01df",
     ),
     "ideogram46_dmd2_2step_lora": ModelSpec(
         IDEOGRAM46_DMD2_REPO, "loras", "Ideogram46_dev_DMD2_2steps_comfy.safetensors",
@@ -655,6 +668,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="6836d3496613f806e2c3bd69b81e267c9f8741a0bb9ef24ad1ea3692ed1b79c8",
         revision=CODECOPSD_REF2VA_REVISION,
     ),
+    "singularity_v3_r32_lora": ModelSpec(
+        "WAS/Minimax-h3_Singularity_v3_lora", "loras",
+        "minimax_h3_singularity_v3_lora_r32_bf16.safetensors",
+        "WAS Singularity V3 · Ref2VA rank 32",
+        expected_sha256="d63bff4109eb57f583626b73efd0f724dd0e96a27c79e6414ab880c34822a95a",
+        revision="ecc94c1e266895c801c6ac4e3c5facd349afd8fc",
+    ),
     "silent_acting_lora": ModelSpec(
         SILENT_ACTING_REPO,
         "loras",
@@ -700,6 +720,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "diffusion_models",
         "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
         "Original · BF16",
+    ),
+    "singularity_r32_base": ModelSpec(
+        "Comfy-Org/MiniMax-H3", "diffusion_models",
+        "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "Ref2VA · pruned INT8 ConvRot",
+        expected_sha256="9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779",
+        revision="7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e",
     ),
     "original_ref2va": ModelSpec(
         ORIGINAL_MODEL_REPO,
@@ -861,36 +888,32 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "loras",
         "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
         "LightX2V Turbo 4-step v1.3 · official 768p ComfyUI BF16",
-        expected_sha256=(
-            "70103fd0d80a947ed4e7fe6f88915863d54ef22c5cab03bd5d2fd649385ffe1e"
-        ),
+        expected_sha256="70103fd0d80a947ed4e7fe6f88915863d54ef22c5cab03bd5d2fd649385ffe1e",
+        revision="ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
     ),
     "turbo_ref_lora": ModelSpec(
         TURBO_REPO,
         "loras",
         "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         "LightX2V Ref2V Turbo 4-step v1.0 · official 768p ComfyUI BF16",
-        expected_sha256=(
-            "b4da466e43588004097dfbcde245ccc439c34a26bc997cb76a0b53a1d549ea0d"
-        ),
+        expected_sha256="b4da466e43588004097dfbcde245ccc439c34a26bc997cb76a0b53a1d549ea0d",
+        revision="ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
     ),
     "turbo_8step_lora": ModelSpec(
         TURBO_REPO,
         "loras",
         "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
         "LightX2V Turbo 8-step v1.2 · official 768p ComfyUI BF16",
-        expected_sha256=(
-            "2d8e2235c2f24c44507ab762f7b48e6f80dcd6cca3d304b9eb80212be2d93fd2"
-        ),
+        expected_sha256="2d8e2235c2f24c44507ab762f7b48e6f80dcd6cca3d304b9eb80212be2d93fd2",
+        revision="ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
     ),
     "turbo_8step_ref_lora": ModelSpec(
         TURBO_REPO,
         "loras",
         "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
         "LightX2V Turbo 8-step v1.2 (Ref2VA) · official 768p ComfyUI BF16",
-        expected_sha256=(
-            "2d8e2235c2f24c44507ab762f7b48e6f80dcd6cca3d304b9eb80212be2d93fd2"
-        ),
+        expected_sha256="2d8e2235c2f24c44507ab762f7b48e6f80dcd6cca3d304b9eb80212be2d93fd2",
+        revision="ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
     ),
     "turbo_fusion_4step_full_lora": ModelSpec(
         TURBO_FUSION_REPO,
@@ -916,28 +939,30 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "Kijai/MiniMax-H3-experimental", "loras",
         "loras/minimax_h3_pdmd_4step_lora_avg_rank_57_bf16.safetensors",
         "Experimental PDMD 4-step LoRA · rank reduced BF16",
+        expected_sha256="b5c62eb228a4f604890566ad698713703ed221302e0df1c067725c39f11efc37",
+        revision="43680538b2fc75274b1852b41b1e9cc7956b5dfb",
     ),
     "dmad_4step_lora": ModelSpec(
         "ZhengmingYu/DMAD", "loras",
         "minimax_h3/dmad_minimax_h3_4step_full_critic_comfyui.safetensors",
         "DMAD 4-step full-critic LoRA · official exact ComfyUI BF16 conversion",
-        expected_sha256=(
-            "d3ee9f599ef1ac2d76850e90372ce9064fdc2c16e7f3de6a7ba9bc90cb91eb1b"
-        ),
+        expected_sha256="d3ee9f599ef1ac2d76850e90372ce9064fdc2c16e7f3de6a7ba9bc90cb91eb1b",
+        revision="17c0d9cf1f271105d0a9b91551ebef44d5837a8a",
     ),
     "dmad_8step_lora": ModelSpec(
         "ZhengmingYu/DMAD", "loras",
         "minimax_h3/dmad_minimax_h3_8step_full_critic_comfyui.safetensors",
         "DMAD 8-step full-critic LoRA · official exact ComfyUI BF16 conversion",
-        expected_sha256=(
-            "acb2c015ca171eb175165fca962ba29e2ace8a78f6ce015017561c4b78474933"
-        ),
+        expected_sha256="acb2c015ca171eb175165fca962ba29e2ace8a78f6ce015017561c4b78474933",
+        revision="17c0d9cf1f271105d0a9b91551ebef44d5837a8a",
     ),
     "larry_turbo_lora": ModelSpec(
         LARRY_TURBO_REPO,
         "loras",
         "minimax_h3_turbo_v4_step600_ema.safetensors",
         "Larry v4-600 EMA Turbo · recommended 6-step quality option",
+        expected_sha256="5f3a626cd72c93a8b9318d6760c510bc5092d2ab13aaba1f932c5bab07a416d3",
+        revision="43a74557ac3f6539db8e0f2a959d03feb7a81480",
     ),
     "seedvr2_3b_fp16": ModelSpec(
         SEEDVR2_REPO,
@@ -1017,6 +1042,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp32.pth",
         "MiniMax H3 native 3D latent upscaler · Quality FP32",
     ),
+    "h3_temporal_upscaler_4x_v3": ModelSpec(
+        "BobMcoy/MinimaxH3_Temporal_Upscaler4x", "h3_temporal_models",
+        "minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors",
+        "H3 temporal latent upscaler V3-A · BF16",
+        expected_sha256="41f0c93a703916814fa243fb0d57b00d582f1f710ee0e7d8000a6b1ae0d8be0b",
+        revision="527521d7964e8741592340f2eac091414b8b1ef3",
+    ),
     "h3_temporal_upscaler_4x_v2": ModelSpec(
         H3_TEMPORAL_UPSCALER_REPO,
         "h3_temporal_models",
@@ -1090,18 +1122,24 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "loras",
         "ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors",
         "LTX-2.5 22B IC-LoRA generative pixel-space 2x video upscaler",
+        expected_sha256="984851b769ea2bcb4c9e0a239a7676239e42c6a6001ddc69943b41ff0b283c1d",
+        revision="0d85601add8298d431507144d370c9aa00ac7863",
     ),
     "ltx25_decompression": ModelSpec(
         "Lightricks/LTX-2.5-22b-IC-LoRA-Decompression",
         "loras",
         "ltx-2.5-22b-ic-lora-decompression-0.9.safetensors",
         "LTX-2.5 IC-LoRA compression artifact removal",
+        expected_sha256="dd42b8fb53e2fb004bc36479ce4f1ea977ec5ba2160aba51e0fbfdcce00db0b1",
+        revision="34d894589c9ae0e4e62646c8d3e24fe95862a033",
     ),
     "ltx25_deblur": ModelSpec(
         "Lightricks/LTX-2.5-22b-IC-LoRA-Deblur",
         "loras",
         "ltx-2.5-22b-ic-lora-deblur-0.9.safetensors",
         "LTX-2.5 IC-LoRA defocus restoration",
+        expected_sha256="62dce32f671429c0ca98fdba997cabb9925fcfe79bbf788c5aa62a3a4c4a5a93",
+        revision="3cb83280c7559fbfd85a499a888f16728f548090",
     ),
     "ltx25_cq_video_enhancer_v2": ModelSpec(
         LTX25_CQ_ENHANCER_REPO,
@@ -1109,6 +1147,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "ltx2.5-CQ-enhancer-lora-V2.safetensors",
         "LTX-2.5 CQ generative video quality enhancer V2",
         expected_sha256="bc0924477007509db63a5a1a6c51c83194e724e8db6f04bc1fc3ba8225a5b730",
+        revision="aae40cc5b3137c2bfac35673e5d075c5e0352038",
     ),
     "ltx25_cq_video_enhancer_rank128": ModelSpec(
         LTX25_CQ_ENHANCER_REPO,
@@ -1116,6 +1155,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "ltx2.5-CQ-enhancer-lora-for-videos-rank128.safetensors",
         "LTX-2.5 CQ generative video enhancer (Rank 128)",
         expected_sha256="cbd721d4e462832977f0d23a533fdf998016b63608820424f993a2ed9e21aa10",
+        revision="aae40cc5b3137c2bfac35673e5d075c5e0352038",
     ),
     "ltx25_cq_image_enhancer": ModelSpec(
         LTX25_CQ_ENHANCER_REPO,
@@ -1123,6 +1163,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "ltx2.5-CQ-enhancer-lora-for-images-rank128.safetensors",
         "LTX-2.5 CQ generative image enhancer",
         expected_sha256="c62abb5ef784c24b5bffc798c0ed9098404f3118ab8c446693de647821c6ee96",
+        revision="aae40cc5b3137c2bfac35673e5d075c5e0352038",
     ),
     "ltx25_dev_int8": ModelSpec(
         LTX25_REPO,
@@ -1135,30 +1176,40 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "loras",
         "loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors",
         "LTX-2.5 distillation adapter for CQ image enhancement",
+        expected_sha256="86370bbf79a9eb4edaa158907e2b48a5188fe4c5dc8ce30c7eb8f2f131a9bbf5",
+        revision="69ecadd4932572caf956135d41cbcdbd697aa442",
     ),
     "ltx25_iclora_ingredients": ModelSpec(
         "Lightricks/LTX-2.5-22b-IC-LoRA-Ingredients",
         "loras",
         "ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors",
         "LTX IC-LoRA ingredients/reference-sheet control",
+        expected_sha256="ff873a5beada3c579a8137c7c53343916f78bcc9a529ba910143073fe8715e95",
+        revision="e7ab724d46630b9f8b974c7ed807826ab040f4e6",
     ),
     "ltx25_refine_details": ModelSpec(
         "Lightricks/LTX-2.5-22b-IC-LoRA-Refine-Details",
         "loras",
         "ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors",
         "LTX-2.5 IC-LoRA detail refinement",
+        expected_sha256="771a84f70e143af89867fc714ebbf7bd6edcaa4974c0360cba4a2d292a99f0e6",
+        revision="92ff73686c0d6c69a7202caad7e22d1aaa309b9d",
     ),
     "ltx25_restore": ModelSpec(
         "Lightricks/LTX-2.5-22b-IC-LoRA-Restore",
         "loras",
         "ltx-2.5-22b-ic-lora-restore-1.0.safetensors",
         "LTX-2.5 IC-LoRA archive footage restoration",
+        expected_sha256="357728bc704b3f56e59c5f09cf0540ef3b3fb88a93bbd0b050dbfacd5e05c8b0",
+        revision="edcc59233ba034620962fd0fd554a37abaf64c23",
     ),
     "ltx25_sdr_to_hdr": ModelSpec(
         "Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR",
         "loras",
         "ltx-2.5-22b-ic-lora-sdr-to-hdr-1.0.safetensors",
         "LTX-2.5 IC-LoRA SDR to HDR conversion",
+        expected_sha256="0b39eac09672c18d0d10f401d5e71a68a73225f1169df826b092b7e5ef489675",
+        revision="d634dfb62a077b528a6e68ec5c8fd5d6cee88142",
     ),
     "ltx25_sdr_to_hdr_conditioning": ModelSpec(
         "Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR",
@@ -1171,24 +1222,32 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "loras",
         "ltx-2.3-22b-ic-lora-in-outpainting-0.9.safetensors",
         "LTX IC-LoRA video inpainting and outpainting",
+        expected_sha256="73dd0841c0d4f0eb26fb1f017781b841b2752021944ac5ecefe57917f6dae6b5",
+        revision="2518b28f758b5fd9d21089400ea983187156e490",
     ),
     "ltx25_iclora_motion_track": ModelSpec(
         "Lightricks/LTX-2.3-22b-IC-LoRA-Motion-Track-Control",
         "loras",
         "ltx-2.3-22b-ic-lora-motion-track-control-ref0.5.safetensors",
         "LTX IC-LoRA sparse motion-track control",
+        expected_sha256="e279807ee3aa3db1ce60188d665ff83342860367dcd6bac19f8bd5a99a9e1dca",
+        revision="022bf183b6da565fd2e2800e135ba0b46db57d32",
     ),
     "ltx25_iclora_union_control": ModelSpec(
         "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control",
         "loras",
         "ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors",
         "LTX IC-LoRA pose, depth, and canny union control",
+        expected_sha256="a1b888a87f661d27f08b394ae559e8e1050be33900bcc36a5cdf659e48f88d18",
+        revision="20a580c8606c06a0988d40375a61309e0fe5893d",
     ),
     "ltx25_iclora_instant_shave": ModelSpec(
         "Lightricks/LTX-2.3-22b-IC-LoRA-Instant-Shave",
         "loras",
         "ltx-2.3-22b-ic-lora-instant-shave-0.9.safetensors",
         "LTX IC-LoRA instant-shave video edit",
+        expected_sha256="04231f1befeda653ab98081dd0f58114b9bc71782cdc687239a1610a39a9b0a2",
+        revision="04963ce005065594f7224e89ff1315253c99af65",
     ),
     "music3_dit_int8": ModelSpec(
         MINIMAX_MUSIC3_REPO,
@@ -1295,6 +1354,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "loras/qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors",
         "Official Qwen Image 2.1 Turbo 8-step LoRA extraction by Kijai",
         expected_sha256="208dd43250e1e01467ba190572ae2e7107a7870ec1ff026bc65f791fa1e80e95",
+        revision="aacf31a6d48e707f352ecba714cee0680da3479b",
     ),
     "qwen_image21_lightning_lora": ModelSpec(
         QWEN_IMAGE21_LIGHTNING_REPO,
@@ -1303,38 +1363,47 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "LightX2V Qwen Image 2.1 Lightning 4-step LoRA",
         local_filename="qwen_image_2.1_lightning_4step.safetensors",
         expected_sha256="53c69320d4163da51032f90275074028cb098556039c72b45f8dce9f0f9e34a3",
+        revision="6b0a1176327c01522a44276c5da67331a025b6fc",
     ),
     "qwen_image21_pruna_v02_lora": ModelSpec(
         QWEN_IMAGE21_PRUNA_REPO, "loras", "p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors",
         "Pruna v0.2 6-step LoRA",
         expected_sha256="683877d06c234b8bd8b870855b38b914642a41d050593db7661faf57d66596b0",
+        revision="471b431e09f63ed3b6f8235e8a0c4860a3e89d7a",
     ),
     "qwen_image21_pruna_v02_upsampled_lora": ModelSpec(
         QWEN_IMAGE21_PRUNA_REPO, "loras", "p_q_image_2.1_6_steps_upsampled_v0.2_comfyui_bf16.safetensors",
         "Pruna v0.2 upsampled 6-step LoRA",
         expected_sha256="b10e6231bebc4852d921f168366fdb0f495ff867bcabd592a0626ca11dba7561",
+        revision="471b431e09f63ed3b6f8235e8a0c4860a3e89d7a",
     ),
     "qwen_image21_pruna_v01_5_lora": ModelSpec(
         QWEN_IMAGE21_PRUNA_REPO, "loras", "p_q_image_2.1_5_steps_v0.1_comfyui_bf16.safetensors",
         "Pruna v0.1 5-step LoRA",
         expected_sha256="1e6bf020221d890bfd838f99f1136a4cacc33a07a14752d583ed99e7c35673c6",
+        revision="471b431e09f63ed3b6f8235e8a0c4860a3e89d7a",
     ),
     "qwen_image21_pruna_v01_8_lora": ModelSpec(
         QWEN_IMAGE21_PRUNA_REPO, "loras", "p_q_image_2.1_8_steps_v0.1_comfyui_bf16.safetensors",
         "Pruna v0.1 8-step LoRA",
         expected_sha256="0c9ff10dc5f8007ed53db3e9084f7082b60d5c82d4e2eb74326048e0d55740eb",
+        revision="471b431e09f63ed3b6f8235e8a0c4860a3e89d7a",
     ),
     "qwen_image21_viggle_v02_lora": ModelSpec(
         QWEN_IMAGE21_VIGGLE_REPO,
         "loras",
         "Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r256.safetensors",
         "Viggle Qwen Image 2.1 Turbo v0.2.1 6-step LoRA",
+        expected_sha256="2a0148f5c73abbed5f97da5ea356e439318aadb281d01fce4af39cdf43728803",
+        revision="009a44a895ef85f7e643c80fdca9543795248867",
     ),
     "qwen_image21_viggle_v03_lora": ModelSpec(
         QWEN_IMAGE21_VIGGLE_REPO,
         "loras",
         "Qwen-Image-2.1-viggle-turbo-v0.3-6step-lora-r256.safetensors",
         "Viggle Qwen Image 2.1 Turbo v0.3 LoRA (6-step or 9-step hybrid)",
+        expected_sha256="f06c266e04438b5272bdfb99410421d52a65d7a37f6f42aabc3cb1faf0142644",
+        revision="009a44a895ef85f7e643c80fdca9543795248867",
     ),
 }
 
@@ -1345,6 +1414,7 @@ PROFILE_MODEL_KEYS = {
     "singularity": ("singularity_fl2va", "singularity_ref2va"),
     "singularity_v2": ("singularity_v2_fl2va", "singularity_v2_ref2va"),
     "singularity_v3": ("singularity_v3_fl2va", "singularity_v3_ref2va"),
+    "singularity_r32": ("singularity_r32_base", "singularity_r32_base"),
     "10eros": ("eros_max_v1_fl2va", "eros_max_v1_ref2va"),
 }
 PROFILE_LABELS = {
@@ -1354,6 +1424,7 @@ PROFILE_LABELS = {
     "singularity": "Singularity",
     "singularity_v2": "Singularity V2",
     "singularity_v3": "Singularity V3",
+    "singularity_r32": "Singularity V3 LoRA (Ref2VA only)",
     "10eros": "10Eros v1.0",
 }
 BAKED_TURBO_PROFILES = frozenset({"10eros"})
@@ -1695,6 +1766,7 @@ IDEOGRAM46_MODEL_KEYS = (
     *IDEOGRAM46_MODEL_CHOICES.values(),
     "ideogram46_magic_prompt_lora",
     "ideogram46_dmd2_2step_lora",
+    "ideogram46_edmd_3step_lora",
     *IDEOGRAM46_TEXT_ENCODER_CHOICES.values(),
     "flux3_vae",
 )
@@ -1789,6 +1861,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "semantic_bridge_v1",
     "codecopsd_ref2va_lora",
     "silent_acting_lora",
+    "singularity_v3_r32_lora",
     *QWEN35_H3_ADAPTER_KEYS,
     *H3_OPTIONAL_TEXT_ENCODER_KEYS,
     "video_vae_int8",
@@ -1811,6 +1884,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "h3_latent_upscaler_3d_bf16",
     "h3_latent_upscaler_3d_fp16",
     "h3_temporal_upscaler_4x_v2",
+    "h3_temporal_upscaler_4x_v3",
     *LAZY_POSTPROCESS_MODEL_KEYS,
     *LTX25_MODEL_KEYS,
     *LTX25_OFFICIAL_WORKFLOW_MODEL_KEYS,

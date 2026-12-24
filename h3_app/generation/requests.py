@@ -100,6 +100,7 @@ class Ideogram46Request:
     magic_prompt: bool = True
     snapback: bool = True
     turbo_2step: bool = False
+    turbo_3step: bool = False
 
 
 @dataclass(frozen=True)

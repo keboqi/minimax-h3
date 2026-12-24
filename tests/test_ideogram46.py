@@ -345,6 +345,23 @@ class Ideogram46QueueAndRegistrationTests(unittest.TestCase):
         )
         self.assertTrue(snapshot.call_args.args[1]["settings"]["turbo_2step"])
 
+    def test_three_step_schedule_and_lazy_adapter(self):
+        graph = build_ideogram46_graph(prompt="owl", turbo_3step=True, magic_prompt=True)
+        adapter, = inputs(graph, "LoraLoaderModelOnly")
+        self.assertEqual(adapter["lora_name"], MODEL_SPECS["ideogram46_edmd_3step_lora"].local_name)
+        self.assertEqual(adapter["strength_model"], 1.0)
+        self.assertEqual(inputs(graph, "Ideogram4Scheduler")[0]["steps"], 3)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            build_ideogram46_graph(prompt="owl", turbo_2step=True, turbo_3step=True)
+        services = self.services(self.full_info())
+        request = Ideogram46Request("owl", turbo_3step=True, magic_prompt=False)
+        with patch("h3_app.generation.image_jobs.write_snapshot") as snapshot:
+            list(generate_ideogram46(request, services, SimpleNamespace(input_dir=None)))
+        keys = services.models.ensure_model_keys.call_args.args[0]
+        self.assertIn("ideogram46_edmd_3step_lora", keys)
+        self.assertNotIn("ideogram46_dmd2_2step_lora", keys)
+        self.assertEqual(snapshot.call_args.args[1]["settings"]["steps"], 3)
+
     def test_backend_without_native_ideogram46_is_refused(self):
         request = Ideogram46Request("a poster")
         info = self.full_info()

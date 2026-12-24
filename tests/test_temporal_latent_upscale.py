@@ -12,6 +12,7 @@ from unittest import mock
 import torch
 
 from h3_app.catalog import (
+    temporal_upscaler_key,
     DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
     H3_LATENT_UPSCALER_NODE,
     H3_REFINEMENT_COMPILER_GUARD_NODE,
@@ -138,6 +139,16 @@ def _load_temporal_node_module():
 
 
 class TemporalLatentUpscaleTests(unittest.TestCase):
+    def test_v3_default_and_v2_fallback_share_motion_strategies(self):
+        key = temporal_upscaler_key(DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE)
+        self.assertTrue(MODEL_SPECS[key].local_name.endswith("desmear_v3_bf16.safetensors"))
+        self.assertNotIn(key, PRELOAD_MODEL_KEYS)
+        for mode, raw in H3_TEMPORAL_UPSCALE_MODES.items():
+            if not mode.startswith("V2 · "):
+                fallback = "V2 · " + mode.removesuffix(" (recommended)")
+                self.assertEqual(temporal_upscaler_key(fallback), "h3_temporal_upscaler_4x_v2")
+                self.assertEqual(resolve_h3_temporal_upscale_mode(fallback), raw)
+
     def test_model_catalog_and_packaging_register_v2_temporal_upscaler(self):
         spec = MODEL_SPECS["h3_temporal_upscaler_4x_v2"]
         self.assertEqual(spec.repo_id, H3_TEMPORAL_UPSCALER_REPO)

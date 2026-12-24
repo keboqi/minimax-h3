@@ -44,14 +44,14 @@ PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
-H3_AUDIO_T8_REF = "e119f3f8ced7dc80835c47b844c1eee402cfc231"  # v1.111.1
+H3_AUDIO_T8_REF = "6e71cd62cdf9f83c4617049ad8140d123de0314b"  # v1.113.0
 
-# ComfyUI main (2026-12-19, commit 3345662d): retains native Kandinsky ImageSR 2.0 support (#18511),
-# comfy-kitchen 0.2.44, and comfyui-frontend-package 1.62.3; requires rebased Realita patch v3
+# ComfyUI v0.50.0: retains native Kandinsky ImageSR 2.0 support (#18511),
+# comfy-kitchen 0.2.45, and comfyui-frontend-package 1.62.3; requires rebased Realita patch v3
 # and our Kandinsky ImageSR 2.0 Flash 2B patch.
-COMFY_REF = "3345662d7ab15b79fad722a618152b8d3d4dc7a7"
+COMFY_REF = "908b255d84823bcd8449ce149bdd1ef3706a6490"
 # Keep these versions aligned with the pinned ComfyUI requirements.
-COMFY_KITCHEN_VERSION = "0.2.44"
+COMFY_KITCHEN_VERSION = "0.2.45"
 COMFY_FRONTEND_VERSION = "1.62.3"
 # Drama 3 speech supports SGLang-Omni or ComfyUI-Drama3; this node pack supplies both
 # Qwen3-ASR transcription nodes and ComfyUI Drama 3 speech generation/codec nodes.
@@ -1161,7 +1161,7 @@ def amphionlive_install_commands(
     ]
 
 # Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
-BASALT_VERSION = "v0.10.0"
+BASALT_VERSION = "v0.11.0"
 BASALT_REPO = "jesdga95/basalt"
 BASALT_READY_MARKER = "h3-basalt-ready.txt"
 BASALT_PYTHON = "3.12"
@@ -1300,9 +1300,9 @@ def selftest() -> None:
     assert LTX_HDR_REQUIREMENTS == ("colour-science==0.4.6", "openimageio==3.0.12.0")
     assert KERNELS_VERSION == "0.16.0"
     assert TRANSFORMERS_REQUIREMENT == "transformers>=4.57.1,<5.18"
-    assert COMFY_REF == "3345662d7ab15b79fad722a618152b8d3d4dc7a7"
+    assert COMFY_REF == "908b255d84823bcd8449ce149bdd1ef3706a6490"
     assert DRAMA3_REF == "cb44d7cbbe80f51611153579df58da69ee9dc01f"
-    assert COMFY_KITCHEN_VERSION == "0.2.44"
+    assert COMFY_KITCHEN_VERSION == "0.2.45"
     assert COMFY_FRONTEND_VERSION == "1.62.3"
     assert WSPROTO_VERSION == "1.2.0"
     assert len(LTX25_WORKFLOW_FILENAMES) == 13

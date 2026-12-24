@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Generator
 
 from h3_app.catalog import (
+    temporal_upscaler_key,
     DEFAULT_SILENT_ACTING_STRENGTH,
     BUILTIN_TURBO,
     COMFY_UPSCALE_OPTIONS,
@@ -144,6 +145,7 @@ class PreparedH3:
     temporal_upscale_model_name: str | None = None
     temporal_upscale_mode: str = "auto_adaptive_4x (1x/2x/3x/4x)"
     temporal_upscale_steps: int = 2
+    singularity_r32: bool = False
     silent_acting_lora_name: str | None = None
     silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH
 
@@ -232,6 +234,8 @@ def _ensure_decoders(request, services, runtime, models, *, needs_video_encoder,
 def _ensure_profile_model(request, services, runtime, models, *, started, progress):
     """The selected base checkpoint for this task; returns (profile key, profile, file name)."""
     profile_key = models.profile_key(request.sampling.model_profile)
+    if profile_key == "singularity_r32" and request.media.mode != "Reference media":
+        raise H3Error("Singularity V3 LoRA requires Reference media mode.")
     profile = models.profiles[profile_key]
 
     selected_model = (
@@ -927,23 +931,25 @@ def prepare_h3(
         temporal_upscale_mode = resolve_h3_temporal_upscale_mode(
             request.finishing.temporal_latent_upscale_mode
         )
-        temporal_spec = MODEL_SPECS["h3_temporal_upscaler_4x_v2"]
+        temporal_key = temporal_upscaler_key(request.finishing.temporal_latent_upscale_mode)
+        temporal_spec = MODEL_SPECS[temporal_key]
+        version = "V2" if temporal_key.endswith("_v2") else "V3-A"
         temporal_upscale_model_name = temporal_spec.local_name
         temporal_path = runtime.comfy_dir / "models" / temporal_spec.folder / temporal_spec.local_name
         if not services.models.model_file_is_ready(temporal_path):
-            progress(0, desc="Downloading H3 temporal latent upscaler V2")
+            progress(0, desc=f"Downloading H3 temporal latent upscaler {version}")
             yield GenerationUpdate(
                 None,
                 progress_status(
-                    "Downloading H3 4x temporal latent upscaler V2 on first use",
+                    f"Downloading H3 4x temporal latent upscaler {version} on first use",
                     started=started,
-                    detail="DeGhostTemporalBridge BF16 checkpoint (~659 MB).",
+                    detail=temporal_spec.local_name,
                 ),
             )
         if services.models.ensure_h3_temporal_upscaler_model is not None:
-            services.models.ensure_h3_temporal_upscaler_model()
+            services.models.ensure_h3_temporal_upscaler_model(temporal_key)
         else:
-            services.models.ensure_model_keys(("h3_temporal_upscaler_4x_v2",))
+            services.models.ensure_model_keys((temporal_key,))
 
     refs_i, refs_v, refs_a = _collect_references(request)
 
@@ -983,6 +989,7 @@ def prepare_h3(
         selected_image_vae=selected_image_vae,
         selected_label=selected_label,
         selected_model=selected_model,
+        singularity_r32=profile_key == "singularity_r32",
         selected_text_encoder=selected_text_encoder,
         selected_turbo=turbo.selected_turbo,
         smart_stage_offload=smart_stage_offload,

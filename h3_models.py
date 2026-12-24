@@ -1814,6 +1814,9 @@ def selftest() -> None:
         "singularity_v2_ref2va",
         "singularity_v3_fl2va",
         "singularity_v3_ref2va",
+        "singularity_r32_base",
+        "singularity_v3_r32_lora",
+        "h3_temporal_upscaler_4x_v3",
         "eros_max_v1_fl2va",
         "eros_max_v1_ref2va",
         "text_encoder",
@@ -2090,6 +2093,7 @@ def selftest() -> None:
         "singularity",
         "singularity_v2",
         "singularity_v3",
+        "singularity_r32",
         "10eros",
     ]
     assert cfg["turbo_supported_modes"] == ["fl2va", "ref2va"]

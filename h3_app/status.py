@@ -150,6 +150,7 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         "SpectrumApplyMiniMaxH3",
         "H3FirstBlockCache",
         "EasyCache",
+        "ForecastCache",
         "ModelAttentionBackend",
         "QwenSpectrumModelPatcher",
     }:
