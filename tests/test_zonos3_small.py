@@ -26,6 +26,7 @@ from h3_app.audio.serving import (
 )
 from h3_app.audio.zonos3_script import (
     DESCRIPTIVE_ASR_PROMPT,
+    DESCRIPTIVE_DIARIZED_ASR_PROMPT,
     adapt_drama3_text_for_zonos3,
     build_zonos3_segments,
     format_turns_as_drama3_script,
@@ -349,6 +350,8 @@ def test_cleanup_zonos3_hf_history_removes_stale_hub_and_xet_caches(tmp_path: Pa
 
 
 def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypatch):
+    from h3_app.audio.align import WordAlignmentResult
+
     rt = _fake_runtime(tmp_path)
     wav = _write_test_wav(tmp_path / "clip.wav", seconds=2.0)
 
@@ -359,9 +362,11 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
             return None
 
         def transcribe(self, _path, *, speaker_labels=False, pauses=False, instructions="", **_k):
-            assert instructions == DESCRIPTIVE_ASR_PROMPT
-            assert speaker_labels is False
-            return "[Speaker 1: male] [laughs] Hello there! [Speaker 2: female] [softly] Hi!"
+            if speaker_labels:
+                assert instructions == DESCRIPTIVE_DIARIZED_ASR_PROMPT
+            else:
+                assert instructions == DESCRIPTIVE_ASR_PROMPT
+            return "[speaker:1] [laughs] Hello there! [speaker:2] [softly] Hi!"
 
         def translate(self, _path, *, language="English", **_k):
             return f"Translated to {language}"
@@ -376,24 +381,54 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
 
     monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda _rt: _FakeServer())
 
-    # 1. Descriptive ASR with audio tags + speaker separation
+    # 1. Descriptive ASR with audio tags + speaker separation preserves speaker_labels=True
     res = audio_transcribe.transcribe_audio(
         wav,
         rt,
         engine=audio_transcribe.ASR_ZONOS3,
+        align_words=False,
         zonos3_speaker_labels=True,
         zonos3_audio_tags=True,
         free_gpu=lambda: None,
     )
     assert res.engine == audio_transcribe.ASR_ZONOS3
     assert len(res.segments) == 2
+    assert res.segments[0]["speaker"] == "speaker1"
+    assert res.segments[1]["speaker"] == "speaker2"
     assert "speaker1: [laughs] Hello there!" in res.regenerable_script
+
+    # 1b. Word-level timestamps (align_words=True) populates real bounds and speaker-tagged words
+    monkeypatch.setattr(
+        "h3_app.audio.align.align_audio_words",
+        lambda _p, lines, _rt, **_k: WordAlignmentResult(
+            duration_seconds=2.0,
+            lines=[
+                {"index": 0, "text": lines[0], "start": 0.15, "end": 1.1, "words": [{"word": "Hello", "start": 0.15, "end": 0.6}]},
+                {"index": 1, "text": lines[1], "start": 1.25, "end": 1.8, "words": [{"word": "Hi!", "start": 1.25, "end": 1.8}]},
+            ],
+            words=[],
+        ),
+    )
+    aligned_res = audio_transcribe.transcribe_audio(
+        wav,
+        rt,
+        engine=audio_transcribe.ASR_ZONOS3,
+        align_words=True,
+        zonos3_speaker_labels=True,
+        zonos3_audio_tags=True,
+        free_gpu=lambda: None,
+    )
+    assert aligned_res.segments[0]["start"] == 0.15 and aligned_res.segments[0]["end"] == 1.1
+    assert aligned_res.segments[1]["start"] == 1.25 and aligned_res.segments[1]["end"] == 1.8
+    assert aligned_res.words[0]["speaker"] == "speaker1"
+    assert aligned_res.words[1]["speaker"] == "speaker2"
 
     # 2. Single-call transcribe + speaker separation + audio tags + translate
     tr_res = audio_transcribe.transcribe_audio(
         wav,
         rt,
         engine=audio_transcribe.ASR_ZONOS3,
+        align_words=False,
         zonos3_speaker_labels=True,
         zonos3_audio_tags=True,
         zonos3_translate_to="English",
@@ -414,10 +449,17 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
     assert qa.engine == audio_transcribe.ASR_ZONOS3
 
 
-def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path: Path):
+def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path: Path, monkeypatch):
     rt = _fake_runtime(tmp_path)
     srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
     assert srv.frames_per_second == 15.0
+
+    # Pre-ensure_ready() on Linux non-Hopper GPUs resolves uses_vllm_omni=True immediately
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (12, 0))
+    auto_srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
+    assert auto_srv.uses_vllm_omni is True
+    assert auto_srv.take_engine_id == "vllm_omni:zonos3_small"
 
     zh_text = (
         "在高原雪线上走了二十年，什么古怪的地形我都见过。"
@@ -437,14 +479,15 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     assert payload["max_new_tokens"] == budget
     assert payload["seed"] == 1234
     assert payload["instructions"] == "沉稳老练的探险队长男声"
-    # Official vLLM-Omni zonos3_small.yaml defaults (temperature=1.0, top_p=1.0, top_k=-1)
-    assert payload["extra_params"]["temperature"] == 1.0
-    assert payload["extra_params"]["top_p"] == 1.0
-    assert payload["extra_params"]["top_k"] == -1
+    # Official Zyphra ZONOS3-Small AUDIO_DEFAULT (temperature=0.75, top_p=0.69, top_k=80, repetition_penalty=2.4)
+    assert payload["extra_params"]["temperature"] == 0.75
+    assert payload["extra_params"]["top_p"] == 0.69
+    assert payload["extra_params"]["top_k"] == 80
+    assert payload["extra_params"]["repetition_penalty"] == 2.4
     assert "max_new_tokens" not in payload["extra_params"]
     assert "seed" not in payload["extra_params"]
 
-    # Short voice clone binds explicitly to [speaker:1] with official vLLM-Omni defaults
+    # Short voice clone binds explicitly to [speaker:1] with official Zyphra AUDIO_DEFAULT
     ref_wav = _write_test_wav(tmp_path / "short_ref.wav")
     clone_payload = srv.payload(
         text="好，出发。",
@@ -454,10 +497,23 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
         sampling={},
     )
     assert clone_payload["input"] == "[speaker:1] 好，出发。"
-    assert clone_payload["extra_params"]["temperature"] == 1.0
-    assert clone_payload["extra_params"]["top_p"] == 1.0
-    assert clone_payload["extra_params"]["top_k"] == -1
+    assert clone_payload["extra_params"]["temperature"] == 0.75
+    assert clone_payload["extra_params"]["top_p"] == 0.69
+    assert clone_payload["extra_params"]["top_k"] == 80
+    assert clone_payload["extra_params"]["repetition_penalty"] == 2.4
     assert clone_payload["ref_text"] == "参考声音。"
+
+    # Safe fallback if connected to an unpatched vLLM-Omni runtime without audio repetition_penalty
+    srv._vllm_audio_rep_penalty_patched = False
+    unpatched_payload = srv.payload(
+        text="好，出发。",
+        reference=ref_wav,
+        transcript="参考声音。",
+        max_new_tokens=200,
+        sampling={},
+    )
+    assert unpatched_payload["extra_params"] == {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
+    srv._vllm_audio_rep_penalty_patched = True
 
     # Existing [speaker:k] tag is not duplicated
     tagged_payload = srv.payload(
@@ -477,18 +533,20 @@ def test_zonos3_official_sampling_presets_and_studio_instruction():
         zonos3_sampling_params,
     )
 
-    # map_preset=True skips Drama 3 presets and uses each backend's exact official default
+    # map_preset=True skips Drama 3 presets and uses Zyphra's official AUDIO_DEFAULT across both backends
     for raw_t in (0.7, 1.0, 2.0):
         z = zonos3_sampling_params(uses_vllm_omni=False, temperature=raw_t, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (z["temperature"], z["top_p"], z["top_k"]) == (0.75, 0.69, 80)
+        assert (z["temperature"], z["top_p"], z["top_k"], z["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
         v = zonos3_sampling_params(uses_vllm_omni=True, temperature=raw_t, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (v["temperature"], v["top_p"], v["top_k"]) == (1.0, 1.0, -1)
+        assert (v["temperature"], v["top_p"], v["top_k"], v["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
 
     # Direct /audio/#tts calls pass explicit values through without silent override
     direct_z = zonos3_sampling_params(uses_vllm_omni=False, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=False)
-    assert (direct_z["temperature"], direct_z["top_p"], direct_z["top_k"]) == (0.75, 0.69, 80)
-    direct_v = zonos3_sampling_params(uses_vllm_omni=True, temperature=0.9, top_p=0.95, top_k=80, cloned=True, map_preset=False)
-    assert (direct_v["temperature"], direct_v["top_p"], direct_v["top_k"]) == (0.9, 0.95, 80)
+    assert (direct_z["temperature"], direct_z["top_p"], direct_z["top_k"], direct_z["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
+    direct_v = zonos3_sampling_params(
+        uses_vllm_omni=True, temperature=0.9, top_p=0.95, top_k=80, repetition_penalty=2.1, cloned=True, map_preset=False
+    )
+    assert (direct_v["temperature"], direct_v["top_p"], direct_v["top_k"], direct_v["repetition_penalty"]) == (0.9, 0.95, 80, 2.1)
 
     # Voice design appends Zyphra's clean studio acoustic cue when none is specified
     bare = ensure_zonos3_studio_instruction("Warm middle-aged male narrator, calm cadence")
@@ -521,16 +579,20 @@ def test_zonos3_vllm_omni_transcribe_translate_and_caption_match_official_prompt
     srv._session.post = fake_post  # type: ignore[method-assign]
 
     # 1. Transcribe with speaker_labels + earlier prompt -> exact trained system instructions,
-    #    audio-only user turn, skip_special_tokens=False so vLLM preserves ⟨speaker:k⟩ tokens!
+    #    audio-only user turn, modalities=["text"], return_token_ids=True, and Stage-0 sampling_params_list!
     srv.transcribe(wav, speaker_labels=True, prompt="Previous sentence.")
     body = sent_bodies[-1]
     assert body["chat_template_kwargs"] == {"task": "asr"}
+    assert body["modalities"] == ["text"]
+    assert body["return_token_ids"] is True
     assert body["skip_special_tokens"] is False
+    assert body["sampling_params_list"][0]["skip_special_tokens"] is False
+    assert body["sampling_params_list"][0]["temperature"] == 0.0
     assert body["messages"][0]["role"] == "system"
     assert "Label each speaker turn as [speaker:k]." in body["messages"][0]["content"]
     assert "Earlier in this recording: “Previous sentence.”" in body["messages"][0]["content"]
     assert len(body["messages"][1]["content"]) == 1  # audio_url only, no trailing user text
-    assert body["max_tokens"] <= 512  # duration-scaled cap, never runaway 8192
+    assert body["max_tokens"] <= 256  # official zonos3/engine.py duration-scaled cap, never runaway 8192
 
     # 1b. vLLM-Omni raw ⟨speaker:k⟩ / ⟨pause:k⟩ / ⟨end⟩ special tokens decode into [speaker:k] turns
     class _SpecialResp:
@@ -545,12 +607,67 @@ def test_zonos3_vllm_omni_transcribe_translate_and_caption_match_official_prompt
     assert "[speaker:1] Hello [pause:0.65] [speaker:2] Hi there!" == decoded
     turns = parse_zonos3_transcript(decoded)
     assert len(turns) == 2 and turns[0].speaker == "speaker1" and turns[1].speaker == "speaker2"
+
+    # 1b-2. Lossless raw integer `token_ids` decoding (bypasses incremental DecodeStream CJK boundary bugs)
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    fake_model_dir = tmp_path / "local_zonos3_tok"
+    fake_model_dir.mkdir(parents=True)
+    vocab = {
+        "<unk>": 0,
+        "<pad>": 1,
+        "<|zonos_bos|>": 2,
+        "<|zonos_eos|>": 3,
+        "こんにちは": 10,
+        "元気ですか": 11,
+        "IGNORED_AFTER_END": 12,
+    }
+    tk = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tk.save(str(fake_model_dir / "tokenizer.json"))
+    srv._vllm_model_dir = fake_model_dir
+    srv._local_bpe_tokenizer_checked = False
+
+    class _TokenIdsResp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {"content": "corrupted fallback"},
+                        "token_ids": [40975, 10, 41014, 40976, 11, 40967, 12],
+                    }
+                ]
+            }
+
+    srv._session.post = lambda *_a, **_k: _TokenIdsResp()  # type: ignore[method-assign]
+    decoded_from_ids = srv.transcribe(wav, speaker_labels=True)
+    assert decoded_from_ids == "[speaker:1] こんにちは [pause:0.65] [speaker:2] 元気ですか"
+    srv._vllm_model_dir = None
+    srv._local_bpe_tokenizer = None
+    srv._local_bpe_tokenizer_checked = False
     srv._session.post = fake_post  # type: ignore[method-assign]
 
-    # 1c. Repetition loop guard trims runaway greedy loops cleanly
+    # 1c. Repetition loop guard trims both short token loops and multi-sentence descriptive conversational loops
     from h3_app.audio.zonos3_script import trim_repetition_loop
 
     assert trim_repetition_loop("あ、そうですね。 日本人と日本人と日本人と日本人と日本人と日本人と") == "あ、そうですね。 日本人と"
+    conversational_block = (
+        " [curious, clear rising pitch] あ、ありますか？"
+        " [soft, candid, slightly hesitant] あ、なんか、[brief pause] ちょっと、[slightly sheepish tone] 日本語が上手じゃないと、[slight pause] なんか、伝わらない、みたいな、[soft trailing cadence] 感じがする。"
+        " [empathetic, slightly lower, knowing tone] ああ、なるほど。"
+        " [earnest, clear conversational pace] で、ま、相手の国の人と話すときに、[slight emphasis] 相手の国の言葉を、[emphatic] ちゃんと話さないと、[slightly faster] 伝わらない、みたいな、[soft concluding tone] ある気がする。"
+        " [bright, immediate, energetic agreement] うん、ある、ある。"
+        " [animated, slightly faster pace] で、、その、相手の国の人と話すときに、[emphatic] その、日本語が上手じゃないと、[slightly higher pitch] なんか、伝わらない、みたいな、[earnest, expressive cadence] コミュニケーションが取れない、みたいな、[soft, candid drop] あるじゃないですか。"
+        " [warm, validating, slightly amused tone] あー、そうですね。日本語が母国語じゃないと、[emphatic] 伝わりづらい、みたいな。"
+        " [quick, light agreement] うん、ある。"
+    )
+    looped_descriptive = "[quick breath] 導入の会話です。" + conversational_block * 5
+    trimmed_descriptive = trim_repetition_loop(looped_descriptive)
+    assert len(trimmed_descriptive) < len(looped_descriptive) // 2
+    assert trimmed_descriptive.count("日本語が母国語じゃないと") == 1
 
     # 2. Transcribe with pauses=True -> forwards pauses in chat_template_kwargs
     srv.transcribe(wav, pauses=True)
@@ -954,3 +1071,150 @@ def test_zonos3_vllm_root_cause_extraction_and_fallback_retry(tmp_path: Path, mo
     assert resolve_calls[0].get("moe_backend_override") is None
     assert resolve_calls[1].get("moe_backend_override") == "emulation"
     srv.process = None
+
+
+def test_zonos3_vllm_official_audio_sampling_patch_parity(tmp_path: Path):
+    import torch
+
+    omni_root = tmp_path / "vllm_omni"
+    adapter_p = omni_root / "entrypoints" / "openai" / "tts_adapters" / "zonos3_small.py"
+    sampling_p = omni_root / "model_executor" / "models" / "zonos3_small" / "sampling.py"
+    model_p = omni_root / "model_executor" / "models" / "zonos3_small" / "zonos3_model.py"
+    state_p = omni_root / "model_executor" / "models" / "zonos3_small" / "model_state.py"
+    for p in (adapter_p, sampling_p, model_p, state_p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+
+    adapter_p.write_text(
+        'import math\n'
+        'class Zonos3SmallTTSAdapter:\n'
+        '    def _validate_sampling(self, extra):\n'
+        '        top_k = extra.get("top_k")\n'
+        '        if top_k is not None and (type(top_k) is not int or top_k < -1 or top_k == 0):\n'
+        '            return "extra_params.top_k must be -1 or a positive integer"\n'
+        '        return None\n'
+        '    def build(self, extra):\n'
+        '        info = {}\n'
+        '        for key in ("temperature", "top_p", "top_k"):\n'
+        '            if key in extra and extra[key] is not None:\n'
+        '                info[key] = extra[key]\n'
+        '        return info\n',
+        encoding="utf-8",
+    )
+    sampling_p.write_text(
+        'from __future__ import annotations\n'
+        'import torch\n'
+        'AUDIO_EOS_TOKEN_ID = 4096\n'
+        'AUDIO_PAD_TOKEN_ID = 4097\n'
+        'AUDIO_VOCAB_SIZE = 4098\n'
+        'LOGIT_SOFTCAP = 15.0\n'
+        'NUM_CODEBOOKS = 10\n'
+        'def softcap_logits(logits: torch.Tensor, cap: float = LOGIT_SOFTCAP) -> torch.Tensor:\n'
+        '    return cap * torch.tanh(logits.float() / cap)\n'
+        'def sample_audio_rows(\n'
+        '    hidden_states: torch.Tensor,\n'
+        '    audio_head_weight: torch.Tensor,\n'
+        '    *,\n'
+        '    force_codes: torch.Tensor,\n'
+        '    allow_eoa: torch.Tensor,\n'
+        '    temperature: torch.Tensor,\n'
+        '    top_k: torch.Tensor,\n'
+        '    top_p: torch.Tensor,\n'
+        '    seeds: torch.Tensor,\n'
+        '    step_counters: torch.Tensor,\n'
+        '    softcap: float = LOGIT_SOFTCAP,\n'
+        '    use_gumbel: bool = False,\n'
+        ') -> torch.Tensor:\n'
+        '    bsz = hidden_states.shape[0]\n'
+        '    raw_logits = torch.nn.functional.linear(hidden_states, audio_head_weight).view(bsz * NUM_CODEBOOKS, AUDIO_VOCAB_SIZE)\n'
+        '    logits = softcap_logits(raw_logits.view(bsz, NUM_CODEBOOKS, AUDIO_VOCAB_SIZE), softcap)\n'
+        '    logits[:, :, AUDIO_PAD_TOKEN_ID] = float("-inf")\n'
+        '    eoa_col = logits[:, :, AUDIO_EOS_TOKEN_ID]\n'
+        '    logits[:, :, AUDIO_EOS_TOKEN_ID] = torch.where(allow_eoa, eoa_col, torch.full_like(eoa_col, float("-inf")))\n'
+        '    return logits\n',
+        encoding="utf-8",
+    )
+    model_p.write_text(
+        'import torch\n'
+        'AUDIO_EOS_TOKEN_ID = 4096\n'
+        'class Zonos3Buffers:\n'
+        '    def __init__(self, max_num_seqs: int, device: torch.device):\n'
+        '        self.slot_top_p = torch.ones(max_num_seqs + 1, dtype=torch.float32, device=device)\n'
+        'class Zonos3Model:\n'
+        '    def step(self, buf, s_slots, steps, active, is_audio, sample_h, n_sample, use_gumbel):\n'
+        '        if True:\n'
+        '            audio_codes = sample_audio_rows(\n'
+        '                sample_h,\n'
+        '                softcap=self.config.final_logit_softcapping,\n'
+        '                use_gumbel=use_gumbel,\n'
+        '            )\n'
+        '            buf.sampled_audio[:n_sample].copy_(audio_codes)\n',
+        encoding="utf-8",
+    )
+    state_p.write_text(
+        'import secrets\n'
+        'class Zonos3ModelState:\n'
+        '    def add_request(self, req_index, info, params):\n'
+        '        temperature = float(info.get("temperature", getattr(params, "temperature", 1.0) if params else 1.0))\n'
+        '        top_k = int(info.get("top_k", getattr(params, "top_k", -1) if params else -1))\n'
+        '        top_p = float(info.get("top_p", getattr(params, "top_p", 1.0) if params else 1.0))\n'
+        '        raw_seed = info.get("seed", getattr(params, "seed", None) if params else None)\n'
+        '        seed = int(raw_seed) if raw_seed is not None else secrets.randbits(31)\n'
+        '        self._tracks_by_slot[req_index].unfiltered_sampling = (top_k <= 0) and (top_p >= 1.0)\n'
+        '\n'
+        '        buf = self.step_buffers\n'
+        '        buf.slot_temperature[req_index] = temperature\n'
+        '        buf.slot_top_k[req_index] = top_k\n'
+        '        buf.slot_top_p[req_index] = top_p\n',
+        encoding="utf-8",
+    )
+
+    supported, newly_patched = Zonos3Server._apply_vllm_official_sampling_patch_to_root(omni_root)
+    assert (supported, newly_patched) == (True, True)
+    # Second invocation is strictly idempotent
+    assert Zonos3Server._apply_vllm_official_sampling_patch_to_root(omni_root) == (True, False)
+
+    for p in (adapter_p, sampling_p, model_p, state_p):
+        compile(p.read_text(encoding="utf-8"), str(p), "exec")
+
+    # Verify adapter validation + info forwarding
+    adapter_ns: dict = {}
+    exec(adapter_p.read_text(encoding="utf-8"), adapter_ns)
+    adapter = adapter_ns["Zonos3SmallTTSAdapter"]()
+    assert adapter._validate_sampling({"repetition_penalty": 0.0}) is not None
+    assert adapter._validate_sampling({"repetition_penalty": 2.4}) is None
+    assert adapter.build({"temperature": 0.75, "top_p": 0.69, "top_k": 80, "repetition_penalty": 2.4})["repetition_penalty"] == 2.4
+
+    # Verify exact numerical parity of 96-frame x 6-codebook repetition_penalty=2.4 with Zyphra/ZONOS3-Small
+    sampling_ns: dict = {}
+    exec(sampling_p.read_text(encoding="utf-8"), sampling_ns)
+    fn = sampling_ns["sample_audio_rows"]
+
+    torch.manual_seed(0)
+    hidden = torch.ones((1, 4), dtype=torch.float32)
+    weight = torch.zeros((10 * 4098, 4), dtype=torch.float32)
+    # Token 0 (checks -1 sentinel never clobbers code 0!) has positive logit; token 7 has negative logit; cb 7 unpenalized
+    weight[0 * 4098 + 0, :] = 0.5   # cb 0, token 0 -> positive softcapped logit
+    weight[0 * 4098 + 7, :] = -0.5  # cb 0, token 7 -> negative softcapped logit
+    weight[7 * 4098 + 0, :] = 0.5   # cb 7, token 0 -> codebook >= 6 must NOT be penalized
+
+    recent = torch.full((1, 96, 6), -1, dtype=torch.int64)
+    recent[0, 0, 0] = 0
+    recent[0, 5, 0] = 7
+    allow_eoa = torch.ones((1, 10), dtype=torch.bool)
+    force = torch.full((1, 10), -1, dtype=torch.int64)
+    ones = torch.ones((1,), dtype=torch.float32)
+    zeros_i = torch.zeros((1,), dtype=torch.int64)
+
+    unpenalized = fn(
+        hidden, weight, force_codes=force, allow_eoa=allow_eoa,
+        temperature=ones, top_k=zeros_i, top_p=ones, seeds=zeros_i, step_counters=zeros_i,
+        recent_codes=recent, repetition_penalty=torch.tensor([1.0]),
+    )
+    penalized = fn(
+        hidden, weight, force_codes=force, allow_eoa=allow_eoa,
+        temperature=ones, top_k=zeros_i, top_p=ones, seeds=zeros_i, step_counters=zeros_i,
+        recent_codes=recent, repetition_penalty=torch.tensor([2.4]),
+    )
+    assert torch.isclose(penalized[0, 0, 0], unpenalized[0, 0, 0] / 2.4, atol=1e-6)
+    assert torch.isclose(penalized[0, 0, 7], unpenalized[0, 0, 7] * 2.4, atol=1e-6)
+    assert torch.isclose(penalized[0, 7, 0], unpenalized[0, 7, 0], atol=1e-6)

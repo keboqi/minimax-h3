@@ -533,6 +533,7 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
                 runtime,
                 engine=audio_transcribe.ASR_ZONOS3,
                 language=_language(request.source_language),
+                align_words=False,
                 zonos3_speaker_labels=True,
                 zonos3_audio_tags=False,
                 zonos3_translate_to="",
@@ -559,18 +560,37 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             # ZONOS3-Small ASR does not emit timestamps; run forced alignment on the
             # original-language turns so dubbing timing and speaker reference clips are accurate.
             try:
+                def _align_zonos3_turns(report):
+                    src_lines = [line["source"] for line in raw_lines]
+                    lang_hint = _language(request.source_language) or str(res.language or "")
+                    try:
+                        return audio_align.align_audio_words(
+                            speech,
+                            src_lines,
+                            runtime,
+                            language=lang_hint,
+                            refine_boundaries=bool(request.refine_timestamps),
+                            free_gpu=free_gpu,
+                            hf_token=hf_token,
+                            report=report,
+                        )
+                    except H3Error:
+                        if not request.refine_timestamps:
+                            raise
+                        return audio_align.align_audio_words(
+                            speech,
+                            src_lines,
+                            runtime,
+                            language=lang_hint,
+                            refine_boundaries=False,
+                            free_gpu=free_gpu,
+                            hf_token=hf_token,
+                            report=report,
+                        )
+
                 aligned = yield from blocking(
                     "Aligning ZONOS3-Small transcript timestamps",
-                    lambda report: audio_align.align_audio_words(
-                        speech,
-                        [line["source"] for line in raw_lines],
-                        runtime,
-                        language=_language(request.source_language) or str(res.language or ""),
-                        refine_boundaries=bool(request.refine_timestamps),
-                        free_gpu=free_gpu,
-                        hf_token=hf_token,
-                        report=report,
-                    ),
+                    _align_zonos3_turns,
                 )
                 if aligned and len(aligned.lines) == len(raw_lines):
                     for line, entry in zip(raw_lines, aligned.lines):
@@ -780,6 +800,7 @@ def _transcript_key(request: AnalyzeRequest) -> str:
             language=_language(request.source_language),
             aligned=True,
             refine_timestamps=bool(request.refine_timestamps),
+            revision=2,
         )
     elif request.pipeline == PIPELINE_NEMOTRON:
         settings.update(model=nemotron.MODEL_REPO)

@@ -363,6 +363,7 @@ def transcribe_audio(
             from h3_app.audio.serving import resolve_zonos3_server
             from h3_app.audio.zonos3_script import (
                 DESCRIPTIVE_ASR_PROMPT,
+                DESCRIPTIVE_DIARIZED_ASR_PROMPT,
                 build_zonos3_segments,
                 format_turns_as_drama3_script,
                 parse_zonos3_transcript,
@@ -399,9 +400,11 @@ def transcribe_audio(
 
             # Step 1: Always run native `task="asr"` in the original language so ZONOS3-Small's
             # trained speaker-separation (`[speaker:k]`) and descriptive `[tags]` stay in-distribution.
+            # Per official `zonos3/prompt.py` `asr_instructions()`, `speaker_labels=True` prepends
+            # `SPEAKER_LABEL_INSTRUCTION` BEFORE custom `instructions` (only `pauses` conflicts).
             inst_parts: list[str] = []
             if use_tags:
-                inst_parts.append(DESCRIPTIVE_ASR_PROMPT)
+                inst_parts.append(DESCRIPTIVE_DIARIZED_ASR_PROMPT if use_speakers else DESCRIPTIVE_ASR_PROMPT)
             if custom_inst:
                 inst_parts.append(custom_inst)
             instructions = " ".join(inst_parts)
@@ -413,12 +416,63 @@ def transcribe_audio(
             )
             raw_transcript = server.transcribe(
                 asr_input,
-                speaker_labels=use_speakers and not use_tags,
+                speaker_labels=use_speakers,
                 instructions=instructions,
                 temperature=0.0,
             )
             raw_transcript = trim_repetition_loop(raw_transcript)
             src_turns = parse_zonos3_transcript(raw_transcript)
+
+            aligned_words: list[dict[str, Any]] = []
+            aligned_bounds: list[tuple[float, float]] = []
+            if align_words and src_turns:
+                plain_lines = [t.plain_text for t in src_turns if t.plain_text.strip()]
+                if len(plain_lines) == len(src_turns):
+                    try:
+                        from .align import align_audio_words
+
+                        report("Aligning word-level timestamps")
+                        try:
+                            aligned_res = align_audio_words(
+                                asr_input,
+                                plain_lines,
+                                runtime,
+                                language=raw_lang,
+                                refine_boundaries=bool(refine_boundaries),
+                                free_gpu=free_gpu,
+                                hf_token=hf_token,
+                                report=report,
+                            )
+                        except H3Error:
+                            if not refine_boundaries:
+                                raise
+                            aligned_res = align_audio_words(
+                                asr_input,
+                                plain_lines,
+                                runtime,
+                                language=raw_lang,
+                                refine_boundaries=False,
+                                free_gpu=free_gpu,
+                                hf_token=hf_token,
+                                report=report,
+                            )
+                        if len(aligned_res.lines) == len(src_turns):
+                            collected_words: list[dict[str, Any]] = []
+                            for line_item, turn in zip(aligned_res.lines, src_turns):
+                                aligned_bounds.append(
+                                    (float(line_item.get("start", 0.0)), float(line_item.get("end", 0.0)))
+                                )
+                                for w in line_item.get("words") or ():
+                                    if isinstance(w, dict):
+                                        if not w.get("speaker"):
+                                            w["speaker"] = turn.speaker
+                                        collected_words.append(w)
+                            aligned_words = collected_words or list(aligned_res.words or [])
+                        else:
+                            aligned_words = list(aligned_res.words or [])
+                    except Exception:
+                        aligned_words = []
+                        aligned_bounds = []
 
             if target_lang:
                 report(f"Translating transcript to {target_lang} with ZONOS3-Small ({server.label})")
@@ -458,17 +512,23 @@ def transcribe_audio(
                 )
                 tr_turns = parse_zonos3_transcript(normalized_tr or raw_transcript)
                 segments = build_zonos3_segments(tr_turns, duration, include_tags=use_tags or bool(custom_inst))
+                if len(aligned_bounds) == len(segments):
+                    for seg, (s_t, e_t) in zip(segments, aligned_bounds):
+                        if e_t > s_t:
+                            seg["start"], seg["end"] = round(s_t, 3), round(e_t, 3)
                 for idx, seg in enumerate(segments):
                     seg["translated_text"] = seg.get("text") or ""
                     if idx < len(src_turns):
                         seg["source_text"] = src_turns[idx].tagged_text if use_tags else src_turns[idx].plain_text
+                if aligned_words:
+                    segments = _attach_segment_words(segments, aligned_words)
                 regen_script = format_turns_as_drama3_script(tr_turns, include_tags=True)
                 full_text = regen_script if (use_speakers or len(tr_turns) > 1) else (translated_raw or raw_transcript)
                 return TranscriptionResult(
                     text=full_text,
                     language=target_lang,
                     segments=segments,
-                    words=[],
+                    words=aligned_words,
                     engine=ASR_ZONOS3,
                     vocals_path=vocals_out,
                     background_path=bg_out,
@@ -477,13 +537,19 @@ def transcribe_audio(
                 )
 
             segments = build_zonos3_segments(src_turns, duration, include_tags=use_tags or bool(custom_inst))
+            if len(aligned_bounds) == len(segments):
+                for seg, (s_t, e_t) in zip(segments, aligned_bounds):
+                    if e_t > s_t:
+                        seg["start"], seg["end"] = round(s_t, 3), round(e_t, 3)
+            if aligned_words:
+                segments = _attach_segment_words(segments, aligned_words)
             regen_script = format_turns_as_drama3_script(src_turns, include_tags=True)
             full_text = regen_script if (use_speakers or len(src_turns) > 1) else raw_transcript
             return TranscriptionResult(
                 text=full_text,
                 language=raw_lang,
                 segments=segments,
-                words=[],
+                words=aligned_words,
                 engine=ASR_ZONOS3,
                 vocals_path=vocals_out,
                 background_path=bg_out,

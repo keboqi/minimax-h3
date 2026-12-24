@@ -29,6 +29,10 @@ DESCRIPTIVE_ASR_PROMPT = (
     "Transcribe every word in the original language and wrap descriptions of who is speaking, "
     "delivery, emotion, breaths, and background sounds in [square brackets]"
 )
+DESCRIPTIVE_DIARIZED_ASR_PROMPT = (
+    "Transcribe every word in the original language and wrap delivery, emotion, breaths, "
+    "and background sounds in [square brackets]."
+)
 
 MIN_ZONOS3_PAUSE_SECONDS = 0.35
 
@@ -155,13 +159,63 @@ class ParsedTranscriptTurn:
     plain_text: str
 
 
+def _clause_signature(clause: str) -> str:
+    """Normalize a clause for repetition-loop detection (strips `[tags]` and punctuation)."""
+    bare = _BRACKET_TAG_RE.sub(" ", clause)
+    bare = _INLINE_SPEAKER_RE.sub(" ", bare)
+    bare = re.sub(r"[\s,.;:!?，。、；：！？「」『』“”\"'()（）\-—…]+", "", bare).lower()
+    return bare
+
+
 def trim_repetition_loop(text: str) -> str:
-    """Truncate degenerate greedy ASR repetition loops (e.g. a phrase repeated 5+ times in a row)."""
+    """Truncate degenerate ASR repetition loops (both short exact loops and multi-sentence conversational loops)."""
     raw = str(text or "")
-    match = _REPEAT_LOOP_RE.search(raw)
-    if not match:
+    if not raw:
         return raw
-    return (raw[: match.start()] + match.group(1)).strip()
+
+    # 1. Multi-sentence / multi-clause loop detection (catches 4-10 sentence paragraphs
+    #    repeating with minor 1-word or [tag] variations in descriptive ASR).
+    clause_re = re.compile(r"[^。！？.!?\n]+[。！？.!?\n]*")
+    clauses = [m for m in clause_re.finditer(raw) if m.group(0).strip()]
+    if len(clauses) >= 6:
+        sigs = [_clause_signature(m.group(0)) for m in clauses]
+        n = len(clauses)
+        # Try block lengths W from 2..16 clauses; if block [i : i+W] repeats 2+ more times
+        # consecutively (>=3 total occurrences, or >=2 occurrences for blocks >=4 clauses & >=60 chars)
+        for i in range(n):
+            if len(sigs[i]) < 2:
+                continue
+            max_w = min(18, (n - i) // 2)
+            for w in range(2, max_w + 1):
+                block = sigs[i : i + w]
+                block_chars = sum(len(x) for x in block)
+                if block_chars < 20:
+                    continue
+                repeats = 1
+                pos = i + w
+                while pos + w <= n:
+                    cand = sigs[pos : pos + w]
+                    # Allow up to 1 minor clause variation in longer blocks (w >= 5)
+                    matches = sum(1 for a, b in zip(block, cand) if a == b or (len(a) >= 6 and (a in b or b in a)))
+                    if matches >= w or (w >= 5 and matches >= w - 1):
+                        repeats += 1
+                        pos += w
+                    else:
+                        break
+                min_needed = 2 if (w >= 4 and block_chars >= 55) else 3
+                if repeats >= min_needed:
+                    cut_at = clauses[i + w - 1].end()
+                    raw = raw[:cut_at].strip()
+                    break
+            else:
+                continue
+            break
+
+    # 2. Short exact phrase / token loop guard (e.g. "日本人と日本人と...")
+    match = _REPEAT_LOOP_RE.search(raw)
+    if match:
+        raw = (raw[: match.start()] + match.group(1)).strip()
+    return raw
 
 
 def parse_zonos3_transcript(raw_text: str) -> list[ParsedTranscriptTurn]:
@@ -273,14 +327,17 @@ def build_zonos3_segments(
 
 __all__ = [
     "DESCRIPTIVE_ASR_PROMPT",
+    "DESCRIPTIVE_DIARIZED_ASR_PROMPT",
     "MIN_ZONOS3_PAUSE_SECONDS",
     "ParsedTranscriptTurn",
     "adapt_drama3_text_for_zonos3",
     "build_zonos3_segments",
     "detect_speech_language",
+    "drop_enclosing_quote",
     "format_turns_as_drama3_script",
     "format_turns_as_zonos3_multispeaker",
     "has_zonos3_pause_tags",
     "parse_zonos3_transcript",
     "strip_speech_tags",
+    "trim_repetition_loop",
 ]

@@ -383,6 +383,7 @@ def synthesize_single_speech(
                 temperature=float(temperature),
                 top_p=float(top_p),
                 top_k=int(top_k),
+                repetition_penalty=float(repetition_penalty),
                 cloned=staged_ref is not None,
                 instructions=instructions,
                 seed=int(seed) if int(seed) >= 0 else None,
@@ -390,6 +391,7 @@ def synthesize_single_speech(
                 reference_cfg=float(reference_cfg),
                 instruction_cfg=float(instruction_cfg),
                 tag_cfg=float(tag_cfg),
+                pauses=has_zonos3_pause_tags(formatted_text),
             )
         elif resolved_engine == ENGINE_S2_PRO:
             formatted_text = cleaned_input

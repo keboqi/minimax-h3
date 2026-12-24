@@ -111,8 +111,8 @@ def _asr_max_tokens(duration_seconds: float, *, descriptive: bool = False) -> in
     """Duration-scaled ASR token cap matching official `zonos3/engine.py` (`64 + 12 * s`, roomier for tags)."""
     dur = max(1.0, float(duration_seconds or 0.0))
     if descriptive:
-        return int(max(512, min(4096, 256 + 28 * dur)))
-    return int(max(256, min(4096, 128 + 16 * dur)))
+        return int(max(256, min(4096, 128 + 20 * dur)))
+    return int(max(160, min(4096, 64 + 12 * dur)))
 _ENV_ACOUSTIC_RE = re.compile(
     r"\b(studio|close[- ]?mik\w*|clean|dry|noise|noisy|silent|quiet|room|reverb|echo|hall|"
     r"phone|telephone|radio|walkie|intercom|megaphon\w*|lo[- ]?fi|vintage|static|hiss|"
@@ -145,21 +145,18 @@ def zonos3_preset_sampling(
     cloned: bool = True,
     uses_vllm_omni: bool = False,
 ) -> tuple[float, float, int]:
-    """Return the official backend default sampling for ZONOS3-Small (skips Drama 3 presets).
+    """Return Zyphra's official `AUDIO_DEFAULT` sampling for ZONOS3-Small (skips Drama 3 presets).
 
-    - `vLLM-Omni`: `(1.0, 1.0, -1)` — exact `default_sampling_params` from `zonos3_small.yaml` /
-      `zonos3_small_1gpu.yaml` (keeps the fused Gumbel-max kernel active and never silence-locks).
-    - `zonos3-serve`: `(0.75, 0.69, 80)` — exact `AUDIO_DEFAULT` from `Zyphra/ZONOS3-Small`
-      `zonos3/sampling.py` (paired with `repetition_penalty=2.4`).
+    Matches `Zyphra/ZONOS3-Small` `generation_config.json` and `zonos3/sampling.py` `AUDIO_DEFAULT`:
+    `(temperature=0.75, top_p=0.69, top_k=80)` paired with `repetition_penalty=2.4` on both
+    `zonos3-serve` and `vLLM-Omni` (with the 96-frame × 6-codebook audio repetition penalty).
     """
-    del raw_temp, cloned
-    if uses_vllm_omni:
-        return (1.0, 1.0, -1)
+    del raw_temp, cloned, uses_vllm_omni
     return (ZONOS3_DEFAULT_TEMPERATURE, ZONOS3_DEFAULT_TOP_P, ZONOS3_DEFAULT_TOP_K)
 
 
 def zonos3_preset_temperature(raw_temp: float = ZONOS3_DEFAULT_TEMPERATURE, *, cloned: bool = True, uses_vllm_omni: bool = False) -> float:
-    """Return the official backend default temperature for ZONOS3-Small."""
+    """Return the official default temperature for ZONOS3-Small."""
     return zonos3_preset_sampling(raw_temp, cloned=cloned, uses_vllm_omni=uses_vllm_omni)[0]
 
 
@@ -175,6 +172,7 @@ def zonos3_sampling_params(
     temperature: float = ZONOS3_DEFAULT_TEMPERATURE,
     top_p: float | None = None,
     top_k: int | None = None,
+    repetition_penalty: float = ZONOS3_DEFAULT_REPETITION_PENALTY,
     cloned: bool = True,
     map_preset: bool = False,
     instructions: str = "",
@@ -187,9 +185,9 @@ def zonos3_sampling_params(
 ) -> dict[str, Any]:
     """Build normalized ZONOS3-Small sampling parameters for vLLM-Omni or native zonos3-serve.
 
-    Uses Zyphra's official `AUDIO_DEFAULT` (`temperature=0.75, top_p=0.69, top_k=80`, plus
-    `repetition_penalty=2.4` on `zonos3-serve`) on both backends so all 10 ZAC-1 codebooks
-    stay filtered and free of noisy tail-token artifacts.
+    Uses Zyphra's official `AUDIO_DEFAULT` (`temperature=0.75, top_p=0.69, top_k=80,
+    repetition_penalty=2.4`) on both backends so all 10 ZAC-1 codebooks stay filtered
+    without tail-token noise or silence-locks.
     """
     raw_t = float(temperature)
     if map_preset:
@@ -198,20 +196,20 @@ def zonos3_sampling_params(
         )
     else:
         resolved_t = max(0.0, min(1.4, raw_t))
-        if uses_vllm_omni:
-            resolved_p = max(0.05, min(1.0, float(top_p))) if top_p is not None else 1.0
-            resolved_k = int(top_k) if (top_k is not None and (int(top_k) > 0 or int(top_k) == -1)) else -1
+        resolved_p = max(0.05, min(1.0, float(top_p))) if top_p is not None else ZONOS3_DEFAULT_TOP_P
+        if top_k is not None and (int(top_k) > 0 or (uses_vllm_omni and int(top_k) == -1)):
+            resolved_k = int(top_k)
         else:
-            resolved_p = max(0.05, min(1.0, float(top_p))) if top_p is not None else ZONOS3_DEFAULT_TOP_P
-            resolved_k = int(top_k) if (top_k is not None and int(top_k) > 0) else ZONOS3_DEFAULT_TOP_K
+            resolved_k = ZONOS3_DEFAULT_TOP_K
 
+    resolved_rep = max(0.1, min(5.0, float(repetition_penalty)))
     params: dict[str, Any] = {
         "temperature": resolved_t,
         "top_p": resolved_p,
         "top_k": resolved_k,
+        "repetition_penalty": resolved_rep,
     }
     if not uses_vllm_omni:
-        params["repetition_penalty"] = ZONOS3_DEFAULT_REPETITION_PENALTY
         if float(reference_cfg) > 1.0:
             params["reference_cfg"] = float(reference_cfg)
         if float(instruction_cfg) > 1.0:
@@ -469,7 +467,16 @@ class Zonos3Server:
         self.label = self.settings.backend_label
         self.max_workers = max(1, min(32, int(self.settings.max_streams or 16)))
         self.process: subprocess.Popen | None = None
-        self._active_backend: str = self.settings.backend
+        if not self.settings.is_remote and sys.platform.startswith("linux"):
+            self._active_backend: str = self._effective_local_backend(lambda _m: None)
+            if self._active_backend == BACKEND_VLLM_OMNI:
+                self.label = "vLLM-Omni"
+        else:
+            self._active_backend = self.settings.backend
+        self._vllm_model_dir: Path | None = None
+        self._vllm_audio_rep_penalty_patched: bool = True
+        self._local_bpe_tokenizer: tuple[Any, int] | None = None
+        self._local_bpe_tokenizer_checked: bool = False
         self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._active_lock = threading.Lock()
@@ -483,9 +490,9 @@ class Zonos3Server:
 
     @property
     def take_engine_id(self) -> str:
-        if self.settings.backend == BACKEND_ZONOS3_SERVE:
+        if self._active_backend == BACKEND_ZONOS3_SERVE:
             return f"zonos3_serve:{self.settings.precision}"
-        return f"{self.settings.backend}:zonos3_small"
+        return f"{self._active_backend}:zonos3_small"
 
     @property
     def data_dir(self) -> Path:
@@ -691,6 +698,174 @@ if marker not in txt:
                 progress("Patched vLLM-Omni Zonos3SmallBackbone for pre-quantized NVFP4A16 weights.")
         except (OSError, subprocess.SubprocessError):
             pass
+
+    @staticmethod
+    def _apply_vllm_official_sampling_patch_to_root(omni_root: Path) -> tuple[bool, bool]:
+        """Idempotently add Zyphra's official 96-frame × 6-codebook `repetition_penalty` to vLLM-Omni.
+
+        Returns ``(supported, newly_patched)`` where ``supported`` is True when all 4 files have
+        `repetition_penalty` wired end-to-end and ``newly_patched`` is True when at least one file
+        was modified during this call.
+        """
+        marker = "# H3_ZONOS3_OFFICIAL_AUDIO_SAMPLING_V1"
+        adapter_p = omni_root / "entrypoints" / "openai" / "tts_adapters" / "zonos3_small.py"
+        sampling_p = omni_root / "model_executor" / "models" / "zonos3_small" / "sampling.py"
+        model_p = omni_root / "model_executor" / "models" / "zonos3_small" / "zonos3_model.py"
+        state_p = omni_root / "model_executor" / "models" / "zonos3_small" / "model_state.py"
+        if not all(p.is_file() for p in (adapter_p, sampling_p, model_p, state_p)):
+            return (False, False)
+
+        adapter_txt = adapter_p.read_text(encoding="utf-8")
+        sampling_txt = sampling_p.read_text(encoding="utf-8")
+        model_txt = model_p.read_text(encoding="utf-8")
+        state_txt = state_p.read_text(encoding="utf-8")
+
+        if all(marker in t for t in (adapter_txt, sampling_txt, model_txt, state_txt)):
+            return (True, False)
+        if '"repetition_penalty"' in adapter_txt and marker not in adapter_txt:
+            return (True, False)
+
+        new_adapter = adapter_txt
+        if marker not in new_adapter:
+            a1 = '        if top_k is not None and (type(top_k) is not int or top_k < -1 or top_k == 0):\n            return "extra_params.top_k must be -1 or a positive integer"'
+            r1 = (
+                a1
+                + f"\n        {marker}\n"
+                + '        rep_pen = extra.get("repetition_penalty")\n'
+                + "        if rep_pen is not None and (\n"
+                + "            isinstance(rep_pen, bool) or not isinstance(rep_pen, (int, float)) or not math.isfinite(rep_pen) or float(rep_pen) <= 0.0\n"
+                + "        ):\n"
+                + '            return "extra_params.repetition_penalty must be a finite number > 0"'
+            )
+            a2 = '        for key in ("temperature", "top_p", "top_k"):'
+            r2 = '        for key in ("temperature", "top_p", "top_k", "repetition_penalty"):'
+            if a1 not in new_adapter or a2 not in new_adapter:
+                return (False, False)
+            new_adapter = new_adapter.replace(a1, r1, 1).replace(a2, r2, 1)
+
+        new_sampling = sampling_txt
+        if marker not in new_sampling:
+            s1 = "    softcap: float = LOGIT_SOFTCAP,\n    use_gumbel: bool = False,\n) -> torch.Tensor:"
+            sr1 = (
+                "    softcap: float = LOGIT_SOFTCAP,\n"
+                "    use_gumbel: bool = False,\n"
+                "    recent_codes: torch.Tensor | None = None,\n"
+                "    repetition_penalty: torch.Tensor | None = None,\n"
+                ") -> torch.Tensor:"
+            )
+            s2 = "    logits[:, :, AUDIO_EOS_TOKEN_ID] = torch.where(allow_eoa, eoa_col, torch.full_like(eoa_col, float(\"-inf\")))"
+            sr2 = (
+                s2
+                + f"\n    {marker}\n"
+                + "    if recent_codes is not None and repetition_penalty is not None:\n"
+                + "        win = recent_codes.transpose(1, 2)\n"
+                + "        valid_recent = (win >= 0) & (win < AUDIO_EOS_TOKEN_ID)\n"
+                + "        safe_idx = torch.where(valid_recent, win, AUDIO_PAD_TOKEN_ID)\n"
+                + "        seen = torch.zeros((bsz, 6, AUDIO_VOCAB_SIZE), dtype=torch.bool, device=logits.device)\n"
+                + "        seen.scatter_(2, safe_idx, True)\n"
+                + "        seen[:, :, AUDIO_EOS_TOKEN_ID:] = False\n"
+                + "        pen = repetition_penalty.clamp(min=1e-6)[:, None, None]\n"
+                + "        cb6 = logits[:, :6, :]\n"
+                + "        logits[:, :6, :] = torch.where(seen, torch.where(cb6 > 0, cb6 / pen, cb6 * pen), cb6)"
+            )
+            if s1 not in new_sampling or s2 not in new_sampling:
+                return (False, False)
+            new_sampling = new_sampling.replace(s1, sr1, 1).replace(s2, sr2, 1)
+
+        new_model = model_txt
+        if marker not in new_model:
+            m1 = "        self.slot_top_p = torch.ones(max_num_seqs + 1, dtype=torch.float32, device=device)"
+            mr1 = (
+                m1
+                + f"\n        {marker}\n"
+                + "        self.slot_rep_penalty = torch.ones(max_num_seqs + 1, dtype=torch.float32, device=device)\n"
+                + "        self.slot_recent_codes = torch.full((max_num_seqs + 1, 96, 6), -1, dtype=torch.int64, device=device)"
+            )
+            m2 = (
+                "                softcap=self.config.final_logit_softcapping,\n"
+                "                use_gumbel=use_gumbel,\n"
+                "            )\n"
+                "            buf.sampled_audio[:n_sample].copy_(audio_codes)"
+            )
+            mr2 = (
+                "                softcap=self.config.final_logit_softcapping,\n"
+                "                use_gumbel=use_gumbel,\n"
+                "                recent_codes=buf.slot_recent_codes[s_slots],\n"
+                "                repetition_penalty=buf.slot_rep_penalty[s_slots],\n"
+                "            )\n"
+                "            buf.sampled_audio[:n_sample].copy_(audio_codes)\n"
+                "            rec_row = steps % 96\n"
+                "            cur_rec = buf.slot_recent_codes[s_slots, rec_row]\n"
+                "            new_rec = torch.where(audio_codes[:, :6] < AUDIO_EOS_TOKEN_ID, audio_codes[:, :6], -1)\n"
+                "            buf.slot_recent_codes[s_slots, rec_row] = torch.where((active & is_audio)[:, None], new_rec, cur_rec)"
+            )
+            if m1 not in new_model or m2 not in new_model:
+                return (False, False)
+            new_model = new_model.replace(m1, mr1, 1).replace(m2, mr2, 1)
+
+        new_state = state_txt
+        if marker not in new_state:
+            st1 = (
+                '        top_p = float(info.get("top_p", getattr(params, "top_p", 1.0) if params else 1.0))\n'
+                '        raw_seed = info.get("seed", getattr(params, "seed", None) if params else None)\n'
+                "        seed = int(raw_seed) if raw_seed is not None else secrets.randbits(31)\n"
+                "        self._tracks_by_slot[req_index].unfiltered_sampling = (top_k <= 0) and (top_p >= 1.0)\n"
+                "\n"
+                "        buf = self.step_buffers\n"
+                "        buf.slot_temperature[req_index] = temperature\n"
+                "        buf.slot_top_k[req_index] = top_k\n"
+                "        buf.slot_top_p[req_index] = top_p"
+            )
+            str1 = (
+                '        top_p = float(info.get("top_p", getattr(params, "top_p", 1.0) if params else 1.0))\n'
+                f"        {marker}\n"
+                '        rep_penalty = float(info.get("repetition_penalty", getattr(params, "repetition_penalty", 1.0) if params else 1.0))\n'
+                '        raw_seed = info.get("seed", getattr(params, "seed", None) if params else None)\n'
+                "        seed = int(raw_seed) if raw_seed is not None else secrets.randbits(31)\n"
+                "        self._tracks_by_slot[req_index].unfiltered_sampling = (top_k <= 0) and (top_p >= 1.0) and (abs(rep_penalty - 1.0) < 1e-6)\n"
+                "\n"
+                "        buf = self.step_buffers\n"
+                "        buf.slot_temperature[req_index] = temperature\n"
+                "        buf.slot_top_k[req_index] = top_k\n"
+                "        buf.slot_top_p[req_index] = top_p\n"
+                "        buf.slot_rep_penalty[req_index] = rep_penalty\n"
+                "        buf.slot_recent_codes[req_index].fill_(-1)"
+            )
+            if st1 not in new_state:
+                return (False, False)
+            new_state = new_state.replace(st1, str1, 1)
+
+        adapter_p.write_text(new_adapter, encoding="utf-8")
+        sampling_p.write_text(new_sampling, encoding="utf-8")
+        model_p.write_text(new_model, encoding="utf-8")
+        state_p.write_text(new_state, encoding="utf-8")
+        return (True, True)
+
+    def _ensure_vllm_official_sampling_patch(self, python: Path, progress: Callable[[str], None]) -> bool:
+        """Ensure vLLM-Omni implements Zyphra's official 96-frame × 6-codebook audio `repetition_penalty`.
+
+        Returns True when files in the venv were newly modified (so any pre-patch running worker should restart).
+        """
+        if not python.is_file():
+            return False
+        probe = "import pathlib, vllm_omni; print(pathlib.Path(vllm_omni.__file__).resolve().parent)"
+        try:
+            omni_dir = subprocess.check_output(
+                [str(python), "-c", probe],
+                env=worker_env.worker_env(),
+                text=True,
+                timeout=30,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if not omni_dir:
+            return False
+        supported, newly_patched = self._apply_vllm_official_sampling_patch_to_root(Path(omni_dir))
+        self._vllm_audio_rep_penalty_patched = supported
+        if newly_patched:
+            progress("Patched vLLM-Omni ZONOS3-Small with official 96-frame × 6-codebook audio repetition_penalty.")
+        return newly_patched
 
     @staticmethod
     def _recommended_gpu_util(
@@ -995,6 +1170,27 @@ if marker not in txt:
             self._active_backend = target_backend
             self.label = "vLLM-Omni" if target_backend == BACKEND_VLLM_OMNI else f"zonos3-serve ({self.settings.precision})"
 
+            if target_backend == BACKEND_VLLM_OMNI:
+                existing_vllm_py = self.vllm_venv_dir / "bin" / "python"
+                if existing_vllm_py.is_file():
+                    newly_patched = self._ensure_vllm_official_sampling_patch(existing_vllm_py, progress)
+                    if newly_patched and self.running():
+                        progress("Restarting vLLM-Omni worker to activate official ZONOS3-Small audio sampling…")
+                        proc = self.process
+                        self.process = None
+                        if proc is not None and proc.poll() is None:
+                            try:
+                                if hasattr(os, "killpg"):
+                                    os.killpg(proc.pid, signal.SIGTERM)
+                                else:
+                                    proc.terminate()
+                                proc.wait(timeout=35.0)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+
             if self.running() and self.healthy():
                 return
 
@@ -1030,6 +1226,7 @@ if marker not in txt:
 
             if target_backend == BACKEND_VLLM_OMNI:
                 vllm_python = self._ensure_vllm_venv(_emit)
+                self._ensure_vllm_official_sampling_patch(vllm_python, _emit)
                 vllm_model_dir, codec_dir = ensure_zonos3_vllm_weights_local(
                     self.runtime,
                     self.settings.resolved_vllm_model_id,
@@ -1037,6 +1234,8 @@ if marker not in txt:
                     progress=_emit,
                     ram=True,
                 )
+                self._vllm_model_dir = vllm_model_dir
+                self._local_bpe_tokenizer_checked = False
                 env["ZONOS3_CODEC_PATH"] = str(codec_dir)
                 # Both model_dir and codec_dir are already materialized locally; prevent vLLM from
                 # ever re-downloading duplicate shards into ~/.cache/huggingface/hub/blobs.
@@ -1322,13 +1521,22 @@ if marker not in txt:
             instructions = str(sampling.get("instructions") or "").strip()
             if instructions:
                 body["instructions"] = instructions
-            # Official vLLM-Omni `zonos3_small.yaml` defaults: temperature=1.0, top_p=1.0, top_k=-1
-            # (fused Gumbel-max sampling; avoids silence-lock without audio repetition_penalty).
-            extra: dict[str, Any] = {
-                "temperature": float(sampling.get("temperature", 1.0)),
-                "top_p": float(sampling.get("top_p", 1.0)),
-                "top_k": int(sampling.get("top_k", -1)),
-            }
+            if self._vllm_audio_rep_penalty_patched:
+                # Official Zyphra ZONOS3-Small `AUDIO_DEFAULT` (`generation_config.json` & `zonos3/sampling.py`):
+                # temperature=0.75, top_p=0.69, top_k=80, repetition_penalty=2.4 (96-frame × 6-codebook window).
+                extra: dict[str, Any] = {
+                    "temperature": float(sampling.get("temperature", ZONOS3_DEFAULT_TEMPERATURE)),
+                    "top_p": float(sampling.get("top_p", ZONOS3_DEFAULT_TOP_P)),
+                    "top_k": int(sampling.get("top_k", ZONOS3_DEFAULT_TOP_K)),
+                    "repetition_penalty": float(sampling.get("repetition_penalty", ZONOS3_DEFAULT_REPETITION_PENALTY)),
+                }
+            else:
+                # Safe fallback if connected to an unpatched vLLM-Omni runtime without audio repetition_penalty.
+                extra = {
+                    "temperature": 1.0,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                }
             if sampling.get("pauses"):
                 extra["pauses"] = True
             body["extra_params"] = extra
@@ -1659,6 +1867,79 @@ if marker not in txt:
         finally:
             self._end_request()
 
+    def _get_local_bpe_tokenizer(self) -> tuple[Any, int] | None:
+        """Load an already-materialized local `tokenizer.json` for lossless `token_ids` decoding (never downloads)."""
+        if self._local_bpe_tokenizer_checked:
+            return self._local_bpe_tokenizer
+        self._local_bpe_tokenizer_checked = True
+        candidates: list[Path] = []
+        if self._vllm_model_dir is not None:
+            candidates.append(self._vllm_model_dir / "tokenizer.json")
+        configured_path = Path(str(self.settings.model_id or "").strip())
+        if configured_path.is_dir():
+            candidates.append(configured_path / "tokenizer.json")
+        try:
+            root = zonos3_models_root(self.runtime)
+            if root.is_dir():
+                for child in sorted(root.iterdir()):
+                    if child.is_dir() and child.name != "zac1_hf":
+                        candidates.append(child / "tokenizer.json")
+        except Exception:
+            pass
+        for tok_path in candidates:
+            if tok_path.is_file():
+                try:
+                    from tokenizers import Tokenizer
+
+                    tk = Tokenizer.from_file(str(tok_path))
+                    bos_id = tk.token_to_id("<|zonos_bos|>")
+                    bpe_offset = 0 if bos_id == 2 else 4
+                    self._local_bpe_tokenizer = (tk, bpe_offset)
+                    return self._local_bpe_tokenizer
+                except Exception:
+                    continue
+        return None
+
+    def _decode_vllm_token_ids(self, token_ids: list[int] | tuple[int, ...]) -> str | None:
+        """Decode raw Stage-0 integer `token_ids` matching official `Zonos3TextTokenizer.decode`.
+
+        Preserves `[speaker:k]` (`40975..40990`), `[backchannel:speaker:k]` (`40996..41011`),
+        and `[pause:x]` (`41012..41021`) directly from integer IDs while batch-decoding contiguous
+        BPE spans (`4..40963`) so multi-byte CJK UTF-8 sequences never split across special tokens.
+        """
+        tok_entry = self._get_local_bpe_tokenizer()
+        if tok_entry is None:
+            return None
+        tk, bpe_offset = tok_entry
+        parts: list[str] = []
+        bpe_buf: list[int] = []
+
+        def _flush() -> None:
+            if not bpe_buf:
+                return
+            raw = [i - bpe_offset for i in bpe_buf] if bpe_offset else list(bpe_buf)
+            parts.append(tk.decode(raw, skip_special_tokens=False))
+            bpe_buf.clear()
+
+        for tok in token_ids:
+            tid = int(tok)
+            if tid in (3, 40967):  # EOS_TOKEN_ID, END_TOKEN_ID
+                break
+            if 40975 <= tid <= 40990:
+                _flush()
+                parts.append(f" [speaker:{tid - 40974}] ")
+            elif 40996 <= tid <= 41011:
+                _flush()
+                parts.append(f" [backchannel:speaker:{tid - 40995}] ")
+            elif 41012 <= tid <= 41021:
+                _flush()
+                val = f"{_ZONOS3_PAUSE_EDGES[tid - 41012]:g}"
+                parts.append(f" [pause:{val}] ")
+            elif 4 <= tid < 40964:
+                bpe_buf.append(tid)
+        _flush()
+        return re.sub(r"[ \t]{2,}", " ", "".join(parts)).strip()
+
     def chat_audio(
         self,
         audio_path: Path | str,
@@ -1695,8 +1976,16 @@ if marker not in txt:
             "stream": False,
         }
         if self.uses_vllm_omni:
+            body["modalities"] = ["text"]
+            body["return_token_ids"] = True
+            stage0_sp: dict[str, Any] = {
+                "temperature": float(temperature),
+                "max_tokens": int(max_tokens),
+            }
             if skip_special_tokens is not None:
                 body["skip_special_tokens"] = bool(skip_special_tokens)
+                stage0_sp["skip_special_tokens"] = bool(skip_special_tokens)
+            body["sampling_params_list"] = [stage0_sp]
             ct_kwargs: dict[str, Any] = {}
             if task and task != "chat":
                 ct_kwargs["task"] = task
@@ -1722,7 +2011,14 @@ if marker not in txt:
             choices = payload.get("choices") or []
             if not choices:
                 return ""
-            msg = choices[0].get("message") or {}
+            choice0 = choices[0]
+            if self.uses_vllm_omni:
+                raw_tids = choice0.get("token_ids")
+                if isinstance(raw_tids, list) and raw_tids:
+                    decoded = self._decode_vllm_token_ids(raw_tids)
+                    if decoded is not None:
+                        return decoded
+            msg = choice0.get("message") or {}
             content = msg.get("content")
             if isinstance(content, list):
                 return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict)).strip()
@@ -1752,6 +2048,14 @@ if marker not in txt:
             "temperature": float(temperature),
             "stream": False,
         }
+        if self.uses_vllm_omni:
+            body["modalities"] = ["text"]
+            body["sampling_params_list"] = [
+                {
+                    "temperature": float(temperature),
+                    "max_tokens": int(max_tokens),
+                }
+            ]
         self._begin_request()
         try:
             headers = {"Content-Type": "application/json", **self._auth_headers()}
