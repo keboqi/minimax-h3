@@ -182,6 +182,23 @@ def _prune_outdated_zonos3_models(root: Path, keep_names: set[str], *, log: Call
                 pass
 
 
+def _ensure_zac1_teacher_config(codec_dir: Path) -> None:
+    """Ensure `Zyphra/ZAC-1-hf/config.json` exposes `teacher` (aliased from `semantic_model_config`)
+    for `vllm_omni.model_executor.models.zonos3_small.codec_encoder`."""
+    cfg_path = codec_dir / "config.json"
+    if not cfg_path.is_file():
+        return
+    try:
+        import json as _json
+
+        cfg = _json.loads(cfg_path.read_text(encoding="utf-8"))
+        if "teacher" not in cfg and isinstance(cfg.get("semantic_model_config"), dict):
+            cfg["teacher"] = cfg["semantic_model_config"]
+            cfg_path.write_text(_json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def ensure_zonos3_vllm_weights_local(
     runtime,
     model_id: str | None = None,
@@ -228,13 +245,17 @@ def ensure_zonos3_vllm_weights_local(
                             repo_id=ZONOS3_CODEC_HF_REPO,
                             local_dir=str(codec_dir),
                             cache_dir=str(codec_cache),
+                            ignore_patterns=["model.safetensors"],
                             token=token or None,
                         )
                     finally:
                         shutil.rmtree(codec_cache, ignore_errors=True)
                         shutil.rmtree(codec_dir / ".cache", ignore_errors=True)
+                    _ensure_zac1_teacher_config(codec_dir)
                     codec_marker.write_text(f"{ZONOS3_CODEC_HF_REPO}\n", encoding="utf-8")
                 _report(f"ZAC-1 codec ready at {codec_dir}")
+    else:
+        _ensure_zac1_teacher_config(codec_dir)
 
     # 2. Main ZONOS3-Small checkpoint (local dir or selective HF download)
     candidate_local = Path(repo_or_path)
