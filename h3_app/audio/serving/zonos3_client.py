@@ -250,13 +250,12 @@ class Zonos3Server:
                     free_gpu()
 
             python = self._ensure_venv(progress)
-            env = os.environ.copy()
+            env = worker_env.worker_env()
             if hf_token:
                 env["HF_TOKEN"] = hf_token
                 env["HUGGING_FACE_HUB_TOKEN"] = hf_token
             env["ZONOS3_CACHE"] = str(self.cache_dir)
             env["QUACK_CACHE_DIR"] = str(self.cute_cache_dir)
-            persist_caches(env)
 
             cmd = [
                 str(python),
@@ -307,6 +306,7 @@ class Zonos3Server:
                         f"Tail of {log_path}:\n{tail}"
                     )
                 if self.healthy():
+                    persist_caches()
                     progress(f"ZONOS3-Small ({self.settings.precision}) ready.")
                     return
                 time.sleep(1.5)

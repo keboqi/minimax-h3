@@ -198,6 +198,38 @@ def test_zonos3_ensure_venv_calls_prepare_venv(tmp_path: Path, monkeypatch):
     assert cmds[0][:2] == ["uv", "venv"]
 
 
+def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, monkeypatch):
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
+    persisted = []
+    launched = {}
+
+    class _FakeProc:
+        pid = 12345
+        returncode = None
+
+        def poll(self):
+            return None
+
+    def fake_popen(cmd, **kwargs):
+        launched["cmd"] = cmd
+        launched["env"] = kwargs.get("env") or {}
+        return _FakeProc()
+
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
+    monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(srv, "healthy", lambda: True)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: persisted.append(True))
+
+    srv.ensure_ready(lambda: None, evict=False)
+    assert persisted == [True]
+    assert "--precision" in launched["cmd"] and "nvfp4" in launched["cmd"]
+    assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir)
+    srv.process = None
+
+
 def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypatch):
     rt = _fake_runtime(tmp_path)
     wav = _write_test_wav(tmp_path / "clip.wav", seconds=2.0)
