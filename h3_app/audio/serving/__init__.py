@@ -12,6 +12,7 @@ from .config import (
     DEFAULT_ZONOS3_KV_PAGES,
     DEFAULT_ZONOS3_MAX_STREAMS,
     DEFAULT_ZONOS3_MODEL_ID,
+    DEFAULT_ZONOS3_NVFP4_MODEL_ID,
     DEFAULT_ZONOS3_PORT,
     PRECISION_BF16,
     PRECISION_CHOICES,
@@ -41,10 +42,14 @@ from .s2pro import (
 )
 from .zonos3_client import (
     ZONOS3_AUDIO_RATE,
+    ZONOS3_FRAME_RATE,
     Zonos3Server,
     release_zonos3_for_job,
     shared_zonos3_server,
     stop_zonos3_server,
+    zonos3_frame_budget,
+    zonos3_preset_temperature,
+    zonos3_sampling_params,
 )
 
 
@@ -62,6 +67,7 @@ __all__ = [
     "DEFAULT_ZONOS3_KV_PAGES",
     "DEFAULT_ZONOS3_MAX_STREAMS",
     "DEFAULT_ZONOS3_MODEL_ID",
+    "DEFAULT_ZONOS3_NVFP4_MODEL_ID",
     "DEFAULT_ZONOS3_PORT",
     "PRECISIONS",
     "PRECISION_BF16",
@@ -76,8 +82,12 @@ __all__ = [
     "S2ProServer",
     "S2ProSettings",
     "ZONOS3_AUDIO_RATE",
+    "ZONOS3_FRAME_RATE",
     "Zonos3Server",
     "Zonos3ServingSettings",
+    "zonos3_frame_budget",
+    "zonos3_preset_temperature",
+    "zonos3_sampling_params",
     "clamp_s2pro_top_k",
     "default_zonos3_settings",
     "ensure_s2pro_model",

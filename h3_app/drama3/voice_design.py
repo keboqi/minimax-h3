@@ -102,12 +102,9 @@ def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, 
 
 def _zonos3_design_temperature(temperature: float) -> float:
     """Map Calm (0.7) / Natural (1.0) / Expressive (2.0) into ZONOS3-Small's clean range."""
-    val = float(temperature)
-    if val <= 0.75:
-        return 0.85
-    if val <= 1.15:
-        return 1.0
-    return 1.2
+    from h3_app.audio.serving import zonos3_preset_temperature
+
+    return zonos3_preset_temperature(temperature, cloned=False)
 
 
 def generate_zonos3_references(
@@ -130,6 +127,7 @@ def generate_zonos3_references(
     """
     from pathlib import Path
     from h3_app.audio import pcm as audio_pcm
+    from h3_app.audio.serving import zonos3_sampling_params
     from h3_app.audio.tts import Zonos3LineSpeaker
     from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3, strip_speech_tags
 
@@ -157,20 +155,15 @@ def generate_zonos3_references(
     folder.mkdir(parents=True, exist_ok=True)
     lines = [(key, adapted, None, "") for key, (_desc, adapted, _clean) in validated.items()]
     line_instructions = {key: desc for key, (desc, _adapted, _clean) in validated.items()}
-    if getattr(speaker.server, "uses_vllm_omni", False):
-        sampling = {
-            "temperature": _zonos3_design_temperature(temperature),
-            "top_p": 1.0,
-            "top_k": -1,
-        }
-    else:
-        sampling = {
-            "temperature": _zonos3_design_temperature(temperature),
-            "top_p": max(0.8, min(1.0, float(top_p))),
-            "instruction_cfg": max(1.0, min(5.0, float(guidance_scale))),
-            "repetition_penalty": 2.4,
-            "top_k": int(top_k) if int(top_k) > 0 else 240,
-        }
+    sampling = zonos3_sampling_params(
+        uses_vllm_omni=bool(getattr(speaker.server, "uses_vllm_omni", False)),
+        temperature=float(temperature),
+        top_p=float(top_p),
+        top_k=int(top_k),
+        cloned=False,
+        map_preset=True,
+        instruction_cfg=max(1.0, min(5.0, float(guidance_scale))),
+    )
 
     total = len(validated)
     done = 0

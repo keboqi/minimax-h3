@@ -1876,11 +1876,16 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     from .enhance import clean_drama3_text
 
     if is_zonos3:
-        z_temp = 0.75 if temperature <= 0.75 else (0.90 if temperature <= 1.15 else 1.15)
-        if getattr(getattr(speaker, "server", None), "uses_vllm_omni", False):
-            sampling.update(temperature=z_temp, top_p=1.0, top_k=-1)
-        else:
-            sampling.update(temperature=z_temp, top_p=max(0.8, top_p), top_k=top_k or 240, repetition_penalty=2.4)
+        from h3_app.audio.serving import zonos3_sampling_params
+
+        sampling = zonos3_sampling_params(
+            uses_vllm_omni=bool(getattr(getattr(speaker, "server", None), "uses_vllm_omni", False)),
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            cloned=True,
+            map_preset=True,
+        )
     elif is_s2pro:
         sampling.update(temperature=min(1.5, temperature), top_k=clamp_s2pro_top_k(top_k))
     store = take_store.takes_root(runtime)

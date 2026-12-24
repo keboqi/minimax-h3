@@ -366,8 +366,6 @@ def transcribe_audio(
                 parse_zonos3_transcript,
                 strip_speech_tags,
             )
-            from h3_app.llm import repair_json, strip_code_fence
-            import json as _json
 
             with wave.open(str(asr_input), "rb") as source:
                 duration = source.getnframes() / source.getframerate()

@@ -621,42 +621,26 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     def chunk_sampling(chunk: Chunk) -> dict:
         if not using_zonos3:
             return sampling
-        if getattr(server, "uses_vllm_omni", False):
-            # Map Soundstage's Calm (0.7) / Natural (1.0) / Expressive (2.0) presets
-            # onto ZONOS3-Small's sweet spot while keeping Gumbel-max (top_p=1.0, top_k=-1).
-            req_temp = float(request.temperature)
-            if req_temp <= 0.75:
-                z_temp = 0.75
-            elif req_temp <= 1.15:
-                z_temp = 0.90
-            else:
-                z_temp = 1.15
-            z_params: dict[str, Any] = {
-                "temperature": z_temp,
-                "top_p": 1.0,
-                "top_k": -1,
-            }
-        else:
-            z_params = {
-                "temperature": min(1.5, max(0.0, float(request.temperature))) if float(request.temperature) <= 1.5 else 1.0,
-                "top_p": max(0.8, float(request.top_p)),
-                "top_k": int(request.top_k) if int(request.top_k) > 0 else 240,
-                "repetition_penalty": 2.4,
-            }
-            if zonos3_ref_cfg > 1.0:
-                z_params["reference_cfg"] = zonos3_ref_cfg
-            if zonos3_inst_cfg > 1.0:
-                z_params["instruction_cfg"] = zonos3_inst_cfg
-            if zonos3_tag_cfg > 1.0:
-                z_params["tag_cfg"] = zonos3_tag_cfg
-        if has_zonos3_pause_tags(chunk_synth_text(chunk)):
-            z_params["pauses"] = True
-        return z_params
+        from h3_app.audio.serving import zonos3_sampling_params
+
+        return zonos3_sampling_params(
+            uses_vllm_omni=bool(getattr(server, "uses_vllm_omni", False)),
+            temperature=float(request.temperature),
+            top_p=float(request.top_p),
+            top_k=int(request.top_k),
+            cloned=True,
+            map_preset=True,
+            reference_cfg=zonos3_ref_cfg,
+            instruction_cfg=zonos3_inst_cfg,
+            tag_cfg=zonos3_tag_cfg,
+            pauses=has_zonos3_pause_tags(chunk_synth_text(chunk)),
+        )
 
     def budget(chunk: Chunk) -> int:
         if using_zonos3:
-            seconds = expected_seconds(chunk.text) * 2.5 + 8.0
-            return int(max(180, min(4500, seconds * 15.0)))
+            from h3_app.audio.serving import zonos3_frame_budget
+
+            return zonos3_frame_budget(chunk.text, expected_seconds)
         return frame_budget(chunk.text, int(request.max_frames))
 
     keys: dict[int, str] = {}

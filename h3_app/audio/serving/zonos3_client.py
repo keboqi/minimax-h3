@@ -68,12 +68,93 @@ COEXISTING_FAMILIES = frozenset({
 })
 
 ZONOS3_AUDIO_RATE = 44100
+ZONOS3_FRAME_RATE = 15.0
 ZONOS3_CODEC_HF_REPO = "Zyphra/ZAC-1-hf"
 ZONOS3_COMPLETE_MARKER = ".h3-complete"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Monolithic Zyphra/ZONOS3-Small repo contains >220 GB across root BF16 shards + gguf/ + lm/ + autoencoder/.
 # For vLLM-Omni, only download the root HF safetensors + configs (~122 GB), skipping >100 GB of unused formats.
 ZONOS3_VLLM_IGNORE_PATTERNS = ("gguf/*", "lm/*", "autoencoder/*", "zonos3/*", "assets/*")
+
+
+def zonos3_preset_temperature(raw_temp: float, *, cloned: bool = True) -> float:
+    """Map Calm (<=0.75) / Natural (<=1.15) / Expressive (>1.15) presets onto ZONOS3-Small's sweet spot."""
+    val = float(raw_temp)
+    if val <= 0.75:
+        return 0.75 if cloned else 0.85
+    if val <= 1.15:
+        return 0.90 if cloned else 1.0
+    return 1.15 if cloned else 1.2
+
+
+def zonos3_frame_budget(text: str, expected_seconds_fn: Callable[[str], float]) -> int:
+    """Generous 15-fps frame budget for ZONOS3-Small (ZAC-1 codec)."""
+    seconds = float(expected_seconds_fn(text or ".")) * 2.5 + 8.0
+    return int(max(180, min(4500, seconds * ZONOS3_FRAME_RATE)))
+
+
+def zonos3_sampling_params(
+    *,
+    uses_vllm_omni: bool,
+    temperature: float = 1.0,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    cloned: bool = True,
+    map_preset: bool = False,
+    instructions: str = "",
+    seed: int | None = None,
+    language: str = "",
+    reference_cfg: float = 1.0,
+    instruction_cfg: float = 1.0,
+    tag_cfg: float = 1.0,
+    pauses: bool = False,
+) -> dict[str, Any]:
+    """Build normalized ZONOS3-Small sampling parameters for vLLM-Omni or native zonos3-serve.
+
+    On `vLLM-Omni`, keeps unfiltered Gumbel-max (`top_p=1.0, top_k=-1`) by default so the
+    CUDA-graphed fused sampling kernel stays active and multi-sentence speech is never truncated.
+    """
+    raw_t = float(temperature)
+    if map_preset:
+        resolved_t = zonos3_preset_temperature(raw_t, cloned=cloned)
+    elif uses_vllm_omni and abs(raw_t - 0.75) < 1e-6:
+        resolved_t = 0.85 if cloned else 1.0
+    else:
+        resolved_t = max(0.0, min(1.4, raw_t))
+
+    if uses_vllm_omni:
+        resolved_p = 1.0 if (top_p is None or map_preset or abs(float(top_p) - 0.69) < 1e-6) else float(top_p)
+        resolved_k = -1 if (top_k is None or map_preset or int(top_k) in (0, 80)) else int(top_k)
+        params: dict[str, Any] = {
+            "temperature": resolved_t,
+            "top_p": resolved_p,
+            "top_k": resolved_k,
+        }
+    else:
+        resolved_p = max(0.8, min(1.0, float(top_p))) if top_p is not None else 0.8
+        resolved_k = int(top_k) if (top_k is not None and int(top_k) > 0) else 240
+        params = {
+            "temperature": resolved_t,
+            "top_p": resolved_p,
+            "top_k": resolved_k,
+            "repetition_penalty": 2.4,
+        }
+        if float(reference_cfg) > 1.0:
+            params["reference_cfg"] = float(reference_cfg)
+        if float(instruction_cfg) > 1.0:
+            params["instruction_cfg"] = float(instruction_cfg)
+        if float(tag_cfg) > 1.0:
+            params["tag_cfg"] = float(tag_cfg)
+
+    if seed is not None and int(seed) >= 0:
+        params["seed"] = int(seed)
+    if str(instructions or "").strip():
+        params["instructions"] = str(instructions).strip()
+    if str(language or "").strip() and str(language).strip().lower() != "auto":
+        params["language"] = str(language).strip()
+    if pauses:
+        params["pauses"] = True
+    return params
 
 
 def _clean_log_line(raw: str) -> str:
@@ -307,7 +388,7 @@ def ensure_zonos3_vllm_weights_local(
 class Zonos3Server:
     """Managed local `zonos3-serve` or remote OpenAI-compatible ZONOS3-Small client."""
 
-    frames_per_second: float = 15.0
+    frames_per_second: float = ZONOS3_FRAME_RATE
 
     def __init__(self, runtime, settings: Zonos3ServingSettings | None = None):
         self.runtime = runtime
@@ -626,9 +707,10 @@ if marker not in txt:
             return BACKEND_VLLM_OMNI
         cap = detect_gpu_compute_cap()
         if cap is not None and cap != (9, 0):
+            mode_label = "1-GPU NVFP4A16" if self.settings.precision == "nvfp4" else "1-GPU INT8"
             progress(
                 f"Detected sm_{cap[0]}{cap[1]} GPU (non-Hopper); "
-                "using vLLM-Omni (1-GPU INT8) instead of Hopper-only zonos3-serve…"
+                f"using vLLM-Omni ({mode_label}) instead of Hopper-only zonos3-serve…"
             )
             return BACKEND_VLLM_OMNI
         return BACKEND_ZONOS3_SERVE
@@ -1254,8 +1336,12 @@ atexit.register(stop_zonos3_server)
 __all__ = [
     "COEXISTING_FAMILIES",
     "ZONOS3_AUDIO_RATE",
+    "ZONOS3_FRAME_RATE",
     "Zonos3Server",
     "release_zonos3_for_job",
     "shared_zonos3_server",
     "stop_zonos3_server",
+    "zonos3_frame_budget",
+    "zonos3_preset_temperature",
+    "zonos3_sampling_params",
 ]

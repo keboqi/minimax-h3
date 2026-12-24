@@ -151,27 +151,17 @@ def design_voice_candidates(
         out_dir.mkdir(parents=True, exist_ok=True)
         seeds = [secrets.randbelow(2**31 - 10) + 1 for _ in range(takes_count)]
         lines = [(idx, adapted_preview, None, "") for idx in range(takes_count)]
-        if getattr(speaker.server, "uses_vllm_omni", False):
-            # vLLM-Omni ZONOS3-Small uses unfiltered Gumbel-max sampling (top_p=1.0, top_k=-1)
-            # with temperature ~1.0; Drama 3 / ZONOS3-Mini's top_p=0.69 truncates speech.
-            z_temp = max(0.7, min(1.3, float(temperature) if float(temperature) >= 0.85 else 1.0))
-            sampling: dict[str, object] = {
-                "instructions": desc,
-                "temperature": z_temp,
-                "top_p": 1.0,
-                "top_k": -1,
-            }
-        else:
-            sampling = {
-                "instructions": desc,
-                "instruction_cfg": max(1.0, min(5.0, float(guidance_scale))),
-                "temperature": float(temperature),
-                "top_p": 0.8,
-                "top_k": 240,
-                "repetition_penalty": 2.4,
-            }
-        if language and str(language).strip().lower() not in {"", "auto"}:
-            sampling["language"] = str(language).strip()
+        from h3_app.audio.serving import zonos3_sampling_params
+
+        sampling = zonos3_sampling_params(
+            uses_vllm_omni=bool(getattr(speaker.server, "uses_vllm_omni", False)),
+            temperature=float(temperature),
+            cloned=False,
+            map_preset=True,
+            instructions=desc,
+            language=str(language or ""),
+            instruction_cfg=max(1.0, min(5.0, float(guidance_scale))),
+        )
         results_z: list[VoiceDesignCandidate | None] = [None] * takes_count
         report(f"Auditioning {takes_count} ZONOS3-Small voice candidate(s)")
         for batch in speaker.speak(
