@@ -56,24 +56,25 @@ def validate_drama3(request):
             raise H3Error(f"{name} must be between {low} and {high}.")
     whole_number(request.top_k, 0, 4096, "Top-k")
     whole_number(request.max_frames, 1, MAX_FRAMES, "Maximum audio frames")
-    if str(getattr(request, "tts_engine", "drama3") or "drama3").strip().lower() in {"breeze_tts2", "breeze-tts-2", "breeze"}:
-        from h3_app.audio.breeze_script import BREEZE_TRANSLATE_MODES
-        mode = str(getattr(request, "breeze_translate_mode", "single") or "single").strip()
-        if mode not in BREEZE_TRANSLATE_MODES:
-            raise H3Error("Choose single request, line-by-line, or skip for Breeze-TTS-2 auto-translation.")
-        guidance = float(getattr(request, "breeze_guidance_scale", 2.5))
-        if not 0.5 <= guidance <= 6.0:
-            raise H3Error("Breeze-TTS-2 guidance_scale must be between 0.5 and 6.0.")
+    if str(getattr(request, "tts_engine", "drama3") or "drama3").strip().lower() in {"zonos3_small", "zonos3-small", "zonos3"}:
+        for attr, label in (
+            ("zonos3_reference_cfg", "ZONOS3-Small reference_cfg"),
+            ("zonos3_instruction_cfg", "ZONOS3-Small instruction_cfg"),
+            ("zonos3_tag_cfg", "ZONOS3-Small tag_cfg"),
+        ):
+            val = float(getattr(request, attr, 1.0))
+            if not 1.0 <= val <= 5.0:
+                raise H3Error(f"{label} must be between 1.0 and 5.0.")
 
 
 def generate_drama3(request, services, runtime, *, progress=no_progress, free_gpu=None):
     """``free_gpu`` releases ComfyUI's VRAM before Drama 3 starts or wakes SGLang-Omni."""
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, ENGINE_S2_PRO, normalize_speech_engine
+    from h3_app.audio.tts import ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3, normalize_speech_engine
 
     resolved_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
     stage_title = (
-        "Breeze-TTS-2"
-        if resolved_engine == ENGINE_BREEZE_TTS2
+        "ZONOS3-Small"
+        if resolved_engine == ENGINE_ZONOS3
         else ("S2 Pro" if resolved_engine == ENGINE_S2_PRO else "Drama 3")
     )
     timings = StageTimings(stage_title, time.monotonic(), "Validating request")
@@ -84,10 +85,10 @@ def generate_drama3(request, services, runtime, *, progress=no_progress, free_gp
 
         if not request.remix_only:
             services.models.unload_prompt_rewriter()
-        if resolved_engine == ENGINE_BREEZE_TTS2:
-            from h3_app.audio.serving import load_breeze_settings
+        if resolved_engine == ENGINE_ZONOS3:
+            from h3_app.audio.serving import load_zonos3_settings
 
-            timings.transition(f"{load_breeze_settings().backend_label} Breeze-TTS-2")
+            timings.transition(f"{load_zonos3_settings().backend_label} ZONOS3-Small")
         elif resolved_engine == ENGINE_S2_PRO:
             timings.transition("SGLang-Omni S2 Pro")
         else:

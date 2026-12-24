@@ -678,7 +678,7 @@ def render_ast(
 
 
 def resolve_mix_rate(takes: list[Any], *, has_sounds: bool = False) -> int:
-    """Choose the mix sample rate, preserving 44.1 kHz SFX/room air on 24 kHz TTS engines (e.g. Breeze)."""
+    """Choose the mix sample rate, preserving 44.1 kHz SFX/room air on 24 kHz TTS engines."""
     rates = [int(t.rate) for t in takes if getattr(t, "rate", 0) > 0]
     if not rates:
         return audio.FITTED_AUDIO_RATE

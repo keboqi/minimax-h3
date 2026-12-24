@@ -454,7 +454,7 @@ class PublicUrlStartupTests(unittest.TestCase):
                          DRAMA3_SGLANG_VENV=ROOT, DRAMA3_SGLANG_DATA=ROOT, AUDIO_TOOLS_VENV=ROOT, DUB_TOOLS_VENV=ROOT,
                          MOSS_PYTHON_VENV=ROOT, COHERE_TRANSCRIBE_VENV=ROOT, DIARIZATION_VENV=ROOT, LIP_SYNC_VENV=ROOT,
                          UNLIMITED_SVG_VENV=ROOT, VIDU_S3_VENV=ROOT, NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT,
-                         VLLM_OMNI_VENV=ROOT, BREEZE_OMNI_VENV=ROOT, BREEZE_OMNI_DATA=ROOT, HARU_SERVING_DATA=ROOT,
+                         VLLM_OMNI_VENV=ROOT, ZONOS3_DATA=ROOT, HARU_SERVING_DATA=ROOT,
                          SGLANG_OMNI_VENV=ROOT, BASALT_DIR=ROOT, BASALT_DATA=ROOT, GPT_IMAGE_SECRET_ENVS=(),
                          MODELS=ROOT, VOL="test-volume")
         exec(compile(ast.Module(body=[function], type_ignores=[]), "<modal env>", "exec"), namespace)

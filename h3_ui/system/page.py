@@ -100,7 +100,6 @@ _TASK_DISPLAY = {"TTS": "Soundstage", "Dub": "Dubbing"}
 _KIND_ORDER = {kind: index for index, kind in enumerate(PROJECT_KINDS)}
 _FAMILY_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Drama 3", ("drama3_",)),
-    ("Breeze-TTS-2", ("breeze_tts2_",)),
     ("LTX 2.5", ("ltx25_",)),
     ("Qwen Image 2.1", ("qwen_image21_",)),
     ("FLUX 3", ("flux3_",)),
@@ -125,7 +124,6 @@ _FAMILY_ORDER = (
     "MiniMax H3",
     "Local LLM (Basalt)",
     "Drama 3",
-    "Breeze-TTS-2",
     "LTX 2.5",
     "Qwen Image 2.1",
     "FLUX 3",
@@ -1226,21 +1224,28 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         runs[run.kind].start(run, work)
         return {"runs": run_payloads(run.owner)}
 
-    def breeze_settings() -> dict[str, Any]:
-        from h3_app.audio.serving import BACKEND_CHOICES as BREEZE_CHOICES, load_breeze_settings
-        from h3_models import BREEZE_TTS2_COMFY_MODELS
+    def zonos3_settings() -> dict[str, Any]:
+        from h3_app.audio.serving import (
+            BACKEND_CHOICES as ZONOS3_BACKEND_CHOICES,
+            PRECISION_CHOICES as ZONOS3_PRECISION_CHOICES,
+            load_zonos3_settings,
+        )
 
-        cfg = load_breeze_settings()
+        cfg = load_zonos3_settings()
         return {
             "backend": cfg.backend,
             "backend_label": cfg.backend_label,
-            "comfy_model": cfg.comfy_model,
+            "precision": cfg.precision,
             "active_model_label": cfg.active_model_label,
-            "omni_port": cfg.omni_port,
-            "omni_url": cfg.omni_url,
-            "sleep_mode": cfg.sleep_mode,
-            "backends": [{"key": k, "label": label} for label, k in BREEZE_CHOICES],
-            "comfy_models": [{"key": k, "label": label} for k, label in BREEZE_TTS2_COMFY_MODELS.items()],
+            "port": cfg.port,
+            "url": cfg.url,
+            "api_key_set": bool(cfg.api_key),
+            "devices": cfg.devices,
+            "max_streams": cfg.max_streams,
+            "kv_pages": cfg.kv_pages,
+            "model_id": cfg.model_id,
+            "backends": [{"key": k, "label": label} for label, k in ZONOS3_BACKEND_CHOICES],
+            "precisions": [{"key": k, "label": label} for label, k in ZONOS3_PRECISION_CHOICES],
         }
 
     def session(owner: str) -> dict[str, Any]:
@@ -1254,7 +1259,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             return {
                 "backend": pages.backend(),
                 "drama3": pages.drama3(),
-                "breeze_tts2": breeze_settings(),
+                "zonos3_small": zonos3_settings(),
                 "llm": pages.llm(owner),
                 "gemini_key": gemini.session_key_status(owner),
                 "decision": decisions.decision_status(owner=owner, store=pages.services.store),
@@ -1323,38 +1328,48 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 str(body.get("comfy_experts") or ""),
             )
 
-    @app.get(f"{API}/breeze", include_in_schema=False)
+    @app.get(f"{API}/zonos3", include_in_schema=False)
     @guarded
-    def read_breeze(request: Request):
+    def read_zonos3(request: Request):
         _owner(request)
-        return {"breeze_tts2": breeze_settings()}
+        return {"zonos3_small": zonos3_settings()}
 
-    @app.post(f"{API}/breeze", include_in_schema=False)
+    @app.post(f"{API}/zonos3", include_in_schema=False)
     @guarded
-    def update_breeze(request: Request, body: dict = Body(...)):
-        from h3_app.audio.serving import BreezeServingSettings, load_breeze_settings, save_breeze_settings
+    def update_zonos3(request: Request, body: dict = Body(...)):
+        from h3_app.audio.serving import Zonos3ServingSettings, load_zonos3_settings, save_zonos3_settings
 
         if not isinstance(body, dict):
-            raise H3Error("Invalid Breeze-TTS-2 request body.")
+            raise H3Error("Invalid ZONOS3-Small request body.")
         _owner(request)
-        existing = load_breeze_settings()
-        saved = save_breeze_settings(
-            BreezeServingSettings(
+        existing = load_zonos3_settings()
+        raw_key = body.get("api_key")
+        api_key = existing.api_key if raw_key is None else str(raw_key)
+        saved = save_zonos3_settings(
+            Zonos3ServingSettings(
                 backend=str(body.get("backend") or existing.backend),
-                comfy_model=str(body.get("comfy_model") or existing.comfy_model),
-                omni_url=str(body.get("omni_url") if "omni_url" in body else existing.omni_url),
-                omni_port=int(body.get("omni_port") or existing.omni_port),
-                sleep_mode=str(body.get("sleep_mode") or existing.sleep_mode),
+                precision=str(body.get("precision") or existing.precision),
+                url=str(body.get("url") if "url" in body else existing.url),
+                port=int(body.get("port") or existing.port),
+                api_key=api_key,
+                devices=str(body.get("devices") or existing.devices),
+                max_streams=int(body.get("max_streams") or existing.max_streams),
+                kv_pages=int(body.get("kv_pages") or existing.kv_pages),
+                model_id=str(body.get("model_id") or existing.model_id),
             )
         )
         return {
             "backend": saved.backend,
             "backend_label": saved.backend_label,
-            "comfy_model": saved.comfy_model,
+            "precision": saved.precision,
             "active_model_label": saved.active_model_label,
-            "omni_port": saved.omni_port,
-            "omni_url": saved.omni_url,
-            "sleep_mode": saved.sleep_mode,
+            "port": saved.port,
+            "url": saved.url,
+            "api_key_set": bool(saved.api_key),
+            "devices": saved.devices,
+            "max_streams": saved.max_streams,
+            "kv_pages": saved.kv_pages,
+            "model_id": saved.model_id,
         }
 
     @app.get(f"{API}/llm", include_in_schema=False)

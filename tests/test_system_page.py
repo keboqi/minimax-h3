@@ -218,7 +218,7 @@ class SystemPageTests(unittest.TestCase):
             for route, key in (
                 ("session", "runs"),
                 ("drama3", "drama3"),
-                ("breeze", "breeze_tts2"),
+                ("zonos3", "zonos3_small"),
                 ("gemini-key", "gemini_key"),
                 ("hf-token", "hf_token"),
                 ("projects", "projects"),
@@ -228,12 +228,12 @@ class SystemPageTests(unittest.TestCase):
                 with self.subTest(route=route):
                     self.assertIn(key, self.ok(self.client.get(f"{API}/{route}")))
 
-    def test_breeze_serving_form_and_omni_settings_round_trip(self):
+    def test_zonos3_serving_form_and_settings_round_trip(self):
         page = self.client.get("/system/")
-        self.assertIn('id="breeze-serving-form"', page.text)
-        settings = {"backend": "sglang_omni", "omni_url": "http://localhost:8200", "omni_port": 8201}
-        self.ok(self.client.post(f"{API}/breeze", json=settings))
-        saved = self.ok(self.client.get(f"{API}/boot"))["breeze_tts2"]
+        self.assertIn('id="zonos3-serving-form"', page.text)
+        settings = {"backend": "sglang_omni", "url": "http://localhost:8200", "port": 8201, "precision": "nvfp4"}
+        self.ok(self.client.post(f"{API}/zonos3", json=settings))
+        saved = self.ok(self.client.get(f"{API}/boot"))["zonos3_small"]
         self.assertEqual({name: saved[name] for name in settings}, settings)
 
     # 4. VRAM unload ------------------------------------------------------------

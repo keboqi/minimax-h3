@@ -168,12 +168,6 @@ def normalize(segments: Iterable[dict]) -> list[dict]:
         drama3_text = " ".join(str(raw.get("drama3_text") or "").splitlines()).strip()
         if drama3_text:
             segment["drama3_text"] = drama3_text
-        breeze_text = " ".join(str(raw.get("breeze_text") or "").splitlines()).strip()
-        if breeze_text:
-            segment["breeze_text"] = breeze_text
-        breeze_instructions = " ".join(str(raw.get("breeze_instructions") or "").split()).strip()
-        if breeze_instructions:
-            segment["breeze_instructions"] = breeze_instructions
         voice = normalize_line_voice(raw.get("voice"))
         if voice is not None:
             segment["voice"] = voice
@@ -236,7 +230,7 @@ def parse_transcript(text: str) -> dict:
     if not isinstance(data, list):
         raise ValueError("The reply has no segments array.")
     found = normalize(data)
-    from .enhance import clean_breeze_fields, clean_drama3_text, strip_drama3_to_plain
+    from .enhance import clean_drama3_text, strip_drama3_to_plain
 
     for segment in found:
         if "drama3_text" in segment:
@@ -252,19 +246,6 @@ def parse_transcript(text: str) -> dict:
                 segment.pop("drama3_text", None)
         else:
             segment["translation"] = keep_valid_notes(segment["translation"])
-        if "breeze_text" in segment or "breeze_instructions" in segment:
-            b_txt, b_inst = clean_breeze_fields(
-                segment.get("breeze_text", ""),
-                segment.get("breeze_instructions", ""),
-            )
-            if b_txt:
-                segment["breeze_text"] = b_txt
-            else:
-                segment.pop("breeze_text", None)
-            if b_inst:
-                segment["breeze_instructions"] = b_inst
-            else:
-                segment.pop("breeze_instructions", None)
     return {**transcript, "segments": found}
 
 
@@ -319,7 +300,7 @@ def parse_translation_reply(text: str, count: int) -> list[str]:
 
 
 def parse_lines_reply(text: str, count: int) -> list[dict[str, str]]:
-    """``count`` line replies from a JSON array of strings or objects with translation/drama3/breeze fields."""
+    """``count`` line replies from a JSON array of strings or objects with translation/drama3 fields."""
     from .enhance import strip_drama3_to_plain
 
     data = _json_payload(text)
@@ -343,22 +324,10 @@ def parse_lines_reply(text: str, count: int) -> list[dict[str, str]]:
                 if key in item and item[key] is not None:
                     raw_d3 = " ".join(str(item[key]).splitlines()).strip()
                     break
-            raw_bt = (
-                " ".join(str(item["breeze_text"]).splitlines()).strip()
-                if item.get("breeze_text") is not None else None
-            )
-            raw_bi = (
-                " ".join(str(item["breeze_instructions"]).split()).strip()
-                if item.get("breeze_instructions") is not None else None
-            )
             plain = strip_drama3_to_plain(raw_tr) if (raw_tr and raw_d3 is not None) else keep_valid_notes(raw_tr or "")
             entry: dict[str, str] = {"translation": plain}
             if raw_d3 is not None:
                 entry["drama3_text"] = raw_d3
-            if raw_bt is not None:
-                entry["breeze_text"] = raw_bt
-            if raw_bi is not None:
-                entry["breeze_instructions"] = raw_bi
             entries.append(entry)
         else:
             entries.append({"translation": keep_valid_notes(str(item or "").strip())})

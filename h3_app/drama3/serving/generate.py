@@ -283,10 +283,10 @@ def _resolve_backend(runtime, *, default_label: str = LABEL):
 def _ready_backend(cfg, settings, server, label, free_gpu, hf_token,
                    *, evict=True, warmup=False) -> Iterator[GenerationUpdate]:
     if evict:
-        from h3_app.audio.serving.omni_client import release_breeze_for_job
+        from h3_app.audio.serving.zonos3_client import release_zonos3_for_job
         from h3_app.audio.serving.s2pro import release_s2pro_for_job
 
-        release_breeze_for_job("drama3_switch")
+        release_zonos3_for_job("drama3_switch")
         release_s2pro_for_job("drama3_switch")
     if cfg.backend == BACKEND_COMFYUI:
         yield from _with_heartbeat(
@@ -495,31 +495,24 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     Saved takes are reused unless their key is in ``request.regenerate``; with
     ``request.remix_only`` nothing is generated and every take must be saved.
     """
-    from h3_app.audio.breeze_script import (
-        TRANSLATE_MODE_LINE_BY_LINE,
-        TRANSLATE_MODE_SKIP,
-        adapt_drama3_lines_for_breeze,
-        normalize_translate_mode,
-        resolve_translate_model,
-        strip_drama3_tags_for_breeze,
-    )
     from h3_app.audio.serving import (
         clamp_s2pro_top_k,
-        load_breeze_settings,
-        resolve_breeze_server,
+        load_zonos3_settings,
+        resolve_zonos3_server,
         shared_s2pro_server,
     )
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, ENGINE_S2_PRO, normalize_speech_engine
+    from h3_app.audio.tts import ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3, normalize_speech_engine
+    from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3, has_zonos3_pause_tags
 
     resolved_tts_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
-    using_breeze = resolved_tts_engine == ENGINE_BREEZE_TTS2
+    using_zonos3 = resolved_tts_engine == ENGINE_ZONOS3
     using_s2pro = resolved_tts_engine == ENGINE_S2_PRO
-    breeze_cfg = None
-    if using_breeze:
+    zonos3_cfg = None
+    if using_zonos3:
         cfg, settings = None, None
-        breeze_cfg = load_breeze_settings()
-        server = resolve_breeze_server(runtime, breeze_cfg)
-        label = f"Breeze-TTS-2 ({server.label})"
+        zonos3_cfg = load_zonos3_settings()
+        server = resolve_zonos3_server(runtime, zonos3_cfg)
+        label = f"ZONOS3-Small ({server.label})"
     elif using_s2pro:
         cfg, settings = None, None
         server = shared_s2pro_server(runtime)
@@ -598,10 +591,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if missing:
             raise H3Error("No clip for sound(s): " + ", ".join(f'"{name}"' for name in dict.fromkeys(missing)) + ".")
 
-    engine_id = server.take_engine_id if (using_breeze or using_s2pro) else _take_engine(server)
+    engine_id = server.take_engine_id if (using_zonos3 or using_s2pro) else _take_engine(server)
     stage_ref = (
         server.stage_reference
-        if using_breeze or using_s2pro or cfg.backend == BACKEND_COMFYUI
+        if using_zonos3 or using_s2pro or cfg.backend == BACKEND_COMFYUI
         else lambda path: _staged_reference(path, settings.media_dir)
     )
     # Each request is only the line's text and its speaker's clip with that clip's transcript.
@@ -615,137 +608,33 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         "top_k": clamp_s2pro_top_k(request.top_k) if using_s2pro else int(request.top_k),
     }
 
-    breeze_adapted: dict[int, tuple[str, str]] = {}
-    breeze_translate_mode = normalize_translate_mode(getattr(request, "breeze_translate_mode", "single"))
-    breeze_translate_model = resolve_translate_model(
-        getattr(request, "breeze_translate_model", ""), breeze_translate_mode
-    )
-    breeze_guidance = float(getattr(request, "breeze_guidance_scale", 2.5))
-    if using_breeze:
-        reused_prev_translations = 0
-        skip_translate = breeze_translate_mode == TRANSLATE_MODE_SKIP
-        if forced or remix_only:
-            for chunk in chunks:
-                pchunk = matched_prev.get(chunk.index)
-                if not pchunk:
-                    continue
-                if skip_translate and forced and str(pchunk.get("take") or "") in forced:
-                    continue
-                if pchunk.get("breeze_text") or pchunk.get("breeze_instructions"):
-                    breeze_adapted[chunk.index] = (
-                        str(pchunk.get("breeze_instructions") or ""),
-                        str(pchunk.get("breeze_text") or chunk.text),
-                    )
-                    reused_prev_translations += 1
-
-        if forced and matched_prev and any(
-            str(matched_prev.get(c.index, {}).get("take") or "") in forced for c in chunks
-        ):
-            chunks_to_adapt = [
-                c for c in chunks
-                if c.index not in breeze_adapted
-                and str(matched_prev.get(c.index, {}).get("take") or "") in forced
-            ]
-        elif remix_only and matched_prev:
-            chunks_to_adapt = [
-                c for c in chunks
-                if c.index not in breeze_adapted
-                and not str(matched_prev.get(c.index, {}).get("take") or "")
-            ]
-        else:
-            chunks_to_adapt = [c for c in chunks if c.index not in breeze_adapted]
-
-        if chunks_to_adapt and skip_translate:
-            for c in chunks_to_adapt:
-                breeze_adapted[c.index] = ("", strip_drama3_tags_for_breeze(c.text))
-            print(
-                f"[breeze-tts2] Skipping auto-translation for {len(chunks_to_adapt)} line(s) (stripped Drama 3 tags)",
-                flush=True,
-            )
-            yield GenerationUpdate(
-                None,
-                f"Skipped auto-translation for {len(chunks_to_adapt)} line(s); stripped Drama 3 tags for Breeze-TTS-2.",
-            )
-        elif chunks_to_adapt:
-            cast_hints = {
-                speaker_label(speaker, names): " ".join(str(desc or "").split())
-                for speaker, desc in (getattr(request, "voice_descriptions", ()) or ())
-                if str(desc or "").strip()
-            }
-            adapt_items = [
-                {
-                    "id": str(c.index),
-                    "speaker": str(c.speaker),
-                    "text": c.text,
-                    "cast_hint": cast_hints.get(c.speaker, ""),
-                }
-                for c in chunks_to_adapt
-            ]
-            mode_label = "line by line" if breeze_translate_mode == TRANSLATE_MODE_LINE_BY_LINE else "single request"
-            print(
-                f"[breeze-tts2] Auto-translating {len(chunks_to_adapt)} line(s) "
-                f"({mode_label} · {breeze_translate_model})",
-                flush=True,
-            )
-            yield GenerationUpdate(
-                None,
-                f"Auto-translating {len(chunks_to_adapt)} line(s) for Breeze-TTS-2 ({mode_label} · {breeze_translate_model})…",
-            )
-            adapted_rows = yield from _with_heartbeat(
-                f"Auto-translating script for Breeze-TTS-2 ({breeze_translate_model})",
-                lambda report: adapt_drama3_lines_for_breeze(
-                    adapt_items,
-                    runtime=runtime,
-                    writer_config=getattr(request, "writer_config", None),
-                    use_llm=True,
-                    mode=breeze_translate_mode,
-                    model=breeze_translate_model,
-                    progress=report,
-                    translate_all_lines=True,
-                ),
-            )
-            llm_count = sum(1 for row in adapted_rows if row.source_mode in {"llm", "gemma"})
-            cache_count = sum(1 for row in adapted_rows if row.source_mode == "cache")
-            rule_count = sum(1 for row in adapted_rows if row.source_mode == "rule")
-            parts = []
-            if llm_count:
-                parts.append(f"{llm_count} {breeze_translate_model}")
-            if cache_count:
-                parts.append(f"{cache_count} cached")
-            if rule_count:
-                parts.append(f"{rule_count} rule fallback")
-            detail = f" ({', '.join(parts)})" if parts else ""
-            print(f"[breeze-tts2] Translated {len(adapted_rows)} line(s){detail}", flush=True)
-            yield GenerationUpdate(None, f"Translated {len(adapted_rows)} line(s) for Breeze-TTS-2{detail}.")
-            for row in adapted_rows:
-                breeze_adapted[int(row.id)] = (row.instructions, row.text)
-        elif reused_prev_translations:
-            print(
-                f"[breeze-tts2] Reusing saved Breeze translation for {reused_prev_translations} line(s)",
-                flush=True,
-            )
-            yield GenerationUpdate(
-                None,
-                f"Reusing saved Breeze-TTS-2 translation for {reused_prev_translations} line(s).",
-            )
-
-    def chunk_sampling(chunk: Chunk) -> dict:
-        if not using_breeze:
-            return sampling
-        breeze_params = {
-            "temperature": float(request.temperature),
-            "top_p": float(request.top_p),
-            "top_k": int(request.top_k) if int(request.top_k) > 0 else 50,
-            "guidance_scale": breeze_guidance,
-        }
-        if chunk.index in breeze_adapted and breeze_adapted[chunk.index][0]:
-            breeze_params["instructions"] = breeze_adapted[chunk.index][0]
-        return breeze_params
+    zonos3_ref_cfg = float(getattr(request, "zonos3_reference_cfg", 1.0))
+    zonos3_inst_cfg = float(getattr(request, "zonos3_instruction_cfg", 1.0))
+    zonos3_tag_cfg = float(getattr(request, "zonos3_tag_cfg", 1.0))
 
     def chunk_synth_text(chunk: Chunk) -> str:
-        if not using_breeze or chunk.index not in breeze_adapted:
+        if not using_zonos3:
             return chunk.text
-        return breeze_adapted[chunk.index][1]
+        return adapt_drama3_text_for_zonos3(chunk.text)
+
+    def chunk_sampling(chunk: Chunk) -> dict:
+        if not using_zonos3:
+            return sampling
+        z_params: dict[str, Any] = {
+            "temperature": min(1.5, max(0.0, float(request.temperature))) if float(request.temperature) <= 1.5 else 0.75,
+            "top_p": float(request.top_p),
+            "top_k": int(request.top_k) if int(request.top_k) > 0 else 80,
+            "repetition_penalty": 2.4,
+        }
+        if zonos3_ref_cfg > 1.0:
+            z_params["reference_cfg"] = zonos3_ref_cfg
+        if zonos3_inst_cfg > 1.0:
+            z_params["instruction_cfg"] = zonos3_inst_cfg
+        if zonos3_tag_cfg > 1.0:
+            z_params["tag_cfg"] = zonos3_tag_cfg
+        if has_zonos3_pause_tags(chunk_synth_text(chunk)):
+            z_params["pauses"] = True
+        return z_params
 
     def budget(chunk: Chunk) -> int:
         return frame_budget(chunk.text, int(request.max_frames))
@@ -761,19 +650,13 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         keys[chunk.index] = take_store.occurrence_key(content_key, occurrence)
         occurrences[content_key] = occurrence + 1
     store = take_store.takes_root(runtime)
-    if getattr(request, "previous_result", "") and not legacy and not using_breeze:
+    if getattr(request, "previous_result", "") and not legacy and not using_zonos3:
         from .incremental import migrate_lines
         migrate_lines(request.previous_result, store, set(keys.values()), references, sampling, budget,
                       runtime=runtime, free_gpu=free_gpu, hf_token=hf_token, engine=engine_id)
     forced_indices: set[int] = {
         chunk.index for chunk in chunks if keys[chunk.index] in forced
     }
-    if forced and not forced_indices and using_breeze and matched_prev:
-        forced_indices = {
-            chunk.index
-            for chunk in chunks
-            if str(matched_prev.get(chunk.index, {}).get("take") or "") in forced
-        }
     if forced and not forced_indices:
         raise H3Error("That line changed since it was generated. Generate speech, then choose the line again.")
     takes: dict[int, Take] = {}
@@ -782,13 +665,6 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if chunk.index in forced_indices:
             continue
         saved = take_store.load_take(store, keys[chunk.index])
-        if saved is None and using_breeze and (forced or remix_only) and chunk.index in matched_prev:
-            prev_key = str(matched_prev[chunk.index].get("take") or "")
-            if prev_key and prev_key != keys[chunk.index]:
-                fallback_saved = take_store.load_take(store, prev_key)
-                if fallback_saved is not None:
-                    saved = fallback_saved
-                    keys[chunk.index] = prev_key
         if saved is not None:
             try:
                 check = audio.check_take(*saved, expected_seconds(chunk.text),
@@ -818,9 +694,9 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         return Take(chunk, attempt.samples, attempt.rate, attempt.number, attempt.check, attempt.wav)
 
     if pending_chunks:
-        if using_breeze:
+        if using_zonos3:
             print(
-                f"[breeze-tts2] Generating {len(pending_chunks)} chunk(s) on {label} ({reused} reused)",
+                f"[zonos3-small] Generating {len(pending_chunks)} chunk(s) on {label} ({reused} reused)",
                 flush=True,
             )
             yield from _with_heartbeat(
@@ -842,7 +718,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         total = len(pending_chunks)
         done_count = 0
         workers = _worker_count(request.parallel, total, server)
-        pool_prefix = "breeze-tts2" if using_breeze else (
+        pool_prefix = "zonos3-small" if using_zonos3 else (
             "s2pro-sglang" if using_s2pro else (
                 "drama3-comfy" if cfg.backend == BACKEND_COMFYUI else "drama3-sglang"
             )
@@ -998,14 +874,13 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             "backend": label,
             "tts_engine": resolved_tts_engine,
             "drama3_model": (
-                breeze_cfg.active_model_label
-                if using_breeze and breeze_cfg is not None
+                zonos3_cfg.active_model_label
+                if using_zonos3 and zonos3_cfg is not None
                 else ("fishaudio/s2-pro" if using_s2pro else cfg.active_model_key)
             ),
-            **({"breeze_translate_mode": breeze_translate_mode,
-                **({"breeze_translate_model": breeze_translate_model}
-                   if breeze_translate_mode != TRANSLATE_MODE_SKIP else {}),
-                "breeze_guidance_scale": breeze_guidance} if using_breeze else {}),
+            **({"zonos3_reference_cfg": zonos3_ref_cfg,
+                "zonos3_instruction_cfg": zonos3_inst_cfg,
+                "zonos3_tag_cfg": zonos3_tag_cfg} if using_zonos3 else {}),
             "temperature": request.temperature,
             "top_p": request.top_p, "top_k": request.top_k, "parallel": request.parallel,
             "retries": request.retries, "reference_count": len(request.voices),
@@ -1019,9 +894,6 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                         "text": t.chunk.text, "take": keys[t.chunk.index], "reused": t.attempts == 0,
                         "attempts": t.attempts,
                         "speaker_effects": list(t.chunk.speaker_effects),
-                        **({"breeze_instructions": breeze_adapted[t.chunk.index][0],
-                            "breeze_text": breeze_adapted[t.chunk.index][1]}
-                           if using_breeze and t.chunk.index in breeze_adapted else {}),
                         **({"pan": round(placements[t.chunk.index], 3)} if t.chunk.index in placements else {}),
                         "check": t.check.reason if t.check is not None else "skipped",
                         # False only for a take kept after every attempt failed its check
@@ -1064,6 +936,6 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if word_timing:
             note += ". Use Generate / repair word alignment to retry missing timings."
     reuse_note = f" ({reused} reused)" if reused else ""
-    done_prefix = label if (using_breeze or using_s2pro) else f"Drama 3 ({label})"
+    done_prefix = label if (using_zonos3 or using_s2pro) else f"Drama 3 ({label})"
     yield GenerationUpdate(fresh_audio(result), f"{done_prefix} complete · {len(chunks)} chunks{reuse_note} · "
                                         f"{len(joined) / rate:.1f}s in {time.monotonic() - started:.0f}s{note}")

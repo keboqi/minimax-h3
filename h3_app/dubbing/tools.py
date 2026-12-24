@@ -112,9 +112,9 @@ def _make_room(op: str, worker, free_gpu, payload: dict | None = None) -> None:
     if short():
         release_idle_servers()
     if short():
-        from h3_app.audio.serving.omni_client import release_breeze_for_job
+        from h3_app.audio.serving.zonos3_client import release_zonos3_for_job
 
-        release_breeze_for_job("align_make_room")
+        release_zonos3_for_job("align_make_room")
 
 
 def run(op: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = None,

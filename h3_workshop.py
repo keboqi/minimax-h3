@@ -269,7 +269,6 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
         "Fibo 2.0": ("fibo2_",),
         "Ideogram 4.6 Dev": ("ideogram46_",),
         "Drama 3": ("drama3_",),
-        "Breeze-TTS-2": ("breeze_tts2_",),
         AUDIO_TOOLS_FAMILY: (),
         "Podcast (Haru)": (),
         "Vidu S3": (),

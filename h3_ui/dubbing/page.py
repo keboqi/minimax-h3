@@ -341,13 +341,11 @@ def install_dubbing_page(
             "tts_engines": [
                 {"key": "drama3", "label": "Drama 3"},
                 {"key": "s2_pro", "label": "S2 Pro"},
-                {"key": "breeze_tts2", "label": "Breeze-TTS-2"},
+                {"key": "zonos3_small", "label": "ZONOS3-Small"},
             ],
             "default_tts_engine": "drama3",
             "enhance_targets": [
-                {"key": "drama3", "label": "Drama 3"},
-                {"key": "breeze_tts2", "label": "Breeze-TTS-2"},
-                {"key": "both", "label": "Drama 3 + Breeze-TTS-2"},
+                {"key": "drama3", "label": "Drama 3 / ZONOS3-Small"},
             ],
             "default_enhance_target": "drama3",
             "timings": [{"key": key, "label": label, "desc": desc} for key, label, desc in TIMINGS],
@@ -536,8 +534,6 @@ def install_dubbing_page(
             body.get("speaker"), body.get("original"), body.get("translation"),
             bool(body.get("dub", True)),
             drama3_text=body.get("drama3_text"),
-            breeze_text=body.get("breeze_text"),
-            breeze_instructions=body.get("breeze_instructions"),
             _fast=True,
             **extra_kwargs,
         )

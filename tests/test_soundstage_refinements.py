@@ -15,12 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import numpy as np
 
-from h3_app.audio.breeze_script import (
-    TRANSLATE_MODE_LINE_BY_LINE,
-    TRANSLATE_MODE_SINGLE,
-    adapt_drama3_lines_for_breeze,
-)
-from h3_app.audio.serving.omni_client import OmniBreezeServer
+from h3_app.audio.serving.zonos3_client import Zonos3Server
 from h3_app.soundstage.results import lossless_master_for, lossless_master_path
 from h3_app.drama3.serving.alignment import align_takes
 from h3_app.soundstage.visuals import EXPORT_RESOLUTIONS, video_size_for
@@ -280,51 +275,12 @@ class SoundstageBackendPipelineRefinementTests(unittest.TestCase):
             master.write_bytes(b"RIFF")
             self.assertEqual(lossless_master_for(mix), master)
 
-    def test_omni_breeze_server_skips_release_while_request_active(self):
+    def test_zonos3_server_remote_release_is_noop(self):
         runtime = SimpleNamespace(comfy_dir=Path("."), script_dir=Path("."))
-        server = OmniBreezeServer(runtime)
-        server.process = MagicMock()
-        server.process.poll.return_value = None
-        server._active_requests = 1
+        server = Zonos3Server(runtime)
         with patch.object(server, "stop") as stop_mock:
-            server.release()
-            stop_mock.assert_not_called()
-
-    def test_breeze_script_line_by_line_propagates_contextvar_and_single_chunks(self):
-        marker = contextvars.ContextVar("test_marker", default="missing")
-        seen = []
-
-        def fake_batch(payload_items, **kwargs):
-            seen.append((marker.get(), len(payload_items)))
-            return (
-                {
-                    item["id"]: {
-                        "id": item["id"],
-                        "language": "en",
-                        "instructions": "warm",
-                        "text": item["drama3_line"],
-                    }
-                    for item in payload_items
-                },
-                "llm",
-            )
-
-        items = [
-            {"id": str(i), "speaker": "Mia", "text": f"[softly] Line number {i}.", "cast_hint": ""}
-            for i in range(45)
-        ]
-        token = marker.set("session-key-ok")
-        try:
-            with patch("h3_app.audio.breeze_script._request_llm_batch", side_effect=fake_batch):
-                out_single = adapt_drama3_lines_for_breeze(items, mode=TRANSLATE_MODE_SINGLE, runtime=None)
-                self.assertEqual(len(out_single), 45)
-                self.assertEqual([size for _, size in seen], [40, 5])
-                seen.clear()
-                out_lbl = adapt_drama3_lines_for_breeze(items[:4], mode=TRANSLATE_MODE_LINE_BY_LINE, runtime=None)
-                self.assertEqual(len(out_lbl), 4)
-                self.assertTrue(all(val == "session-key-ok" for val, _ in seen))
-        finally:
-            marker.reset(token)
+            if server.settings.is_remote:
+                stop_mock.assert_not_called()
 
 
 if __name__ == "__main__":

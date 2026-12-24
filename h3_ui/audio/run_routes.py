@@ -67,8 +67,8 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         def work(_run: Run):
             with _claim_audio_job(owner, "audio_tts", run):
                 resolved_engine = audio_tts.normalize_speech_engine(
-                    str(body.get("engine") or audio_tts.ENGINE_BREEZE_TTS2),
-                    default=audio_tts.ENGINE_BREEZE_TTS2,
+                    str(body.get("engine") or audio_tts.ENGINE_ZONOS3),
+                    default=audio_tts.ENGINE_ZONOS3,
                 )
                 is_qwen = resolved_engine == audio_tts.ENGINE_QWEN3_TTS
                 voice_key = "" if is_qwen else str(body.get("voice_key") or "").strip()
@@ -83,7 +83,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                 elif ref_path:
                     ref_path = str(pages.require_media(owner, ref_path))
                     voice_label = Path(ref_path).stem[:24]
-                if ref_path and not ref_transcript:
+                if ref_path and not ref_transcript and resolved_engine != audio_tts.ENGINE_ZONOS3:
                     run.status = "Transcribing reference clip…"
                     ref_transcript = audio_transcribe.transcribe_reference_clip(
                         ref_path,
@@ -98,8 +98,10 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                 elif resolved_engine == audio_tts.ENGINE_S2_PRO:
                     default_temp, default_top_p, default_top_k = 0.8, 0.8, 30
                 else:
-                    default_temp, default_top_p, default_top_k = 0.9, 0.95, 50
-                guidance_val = float(body["guidance_scale"]) if body.get("guidance_scale") not in (None, "") else 2.5
+                    default_temp, default_top_p, default_top_k = 0.75, 0.69, 80
+                ref_cfg = float(body["reference_cfg"]) if body.get("reference_cfg") not in (None, "") else 1.0
+                inst_cfg = float(body["instruction_cfg"]) if body.get("instruction_cfg") not in (None, "") else 1.0
+                tag_cfg = float(body["tag_cfg"]) if body.get("tag_cfg") not in (None, "") else 1.0
                 temp_val = float(body["temperature"]) if body.get("temperature") not in (None, "") else default_temp
                 top_p_val = float(body["top_p"]) if body.get("top_p") not in (None, "") else default_top_p
                 top_k_val = int(body["top_k"]) if body.get("top_k") not in (None, "") else default_top_k
@@ -113,7 +115,9 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         reference_audio=ref_path or None,
                         reference_transcript=ref_transcript,
                         language=str(body.get("language") or "Auto"),
-                        guidance_scale=guidance_val,
+                        reference_cfg=ref_cfg,
+                        instruction_cfg=inst_cfg,
+                        tag_cfg=tag_cfg,
                         temperature=temp_val,
                         top_p=top_p_val,
                         top_k=top_k_val,
@@ -149,9 +153,11 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         "engine": res.engine,
                         "voice_key": voice_key,
                         "instructions": str(body.get("instructions") or ""),
-                        "language": str(body.get("language") or ("Auto" if is_qwen else "en")),
+                        "language": str(body.get("language") or "Auto"),
                         "text": str(body.get("text") or ""),
-                        "guidance_scale": guidance_val,
+                        "reference_cfg": ref_cfg,
+                        "instruction_cfg": inst_cfg,
+                        "tag_cfg": tag_cfg,
                         "temperature": temp_val,
                         "top_p": top_p_val,
                         "top_k": top_k_val,
@@ -186,7 +192,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
 
         def work(_run: Run):
             with _claim_audio_job(owner, "drama3_voice", run):
-                engine = str(body.get("engine") or audio_vd.ENGINE_BREEZE)
+                engine = str(body.get("engine") or audio_vd.ENGINE_ZONOS3)
                 count = int(body.get("count") or 2)
                 generation = pages.services.generation_services
                 drama3_options = {}
@@ -202,7 +208,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     engine=engine,
                     language=str(body.get("language") or "Auto"),
                     count=count,
-                    guidance_scale=float(body.get("guidance_scale") or 3.0),
+                    guidance_scale=float(body.get("guidance_scale") or 2.0),
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
@@ -351,6 +357,10 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         max_speakers=int(body.get("max_speakers") or 0),
                         gemini_transcribe_tier=gemini_transcribe_tier,
                         api_key=api_key,
+                        zonos3_speaker_labels=bool(body.get("zonos3_speaker_labels", True)),
+                        zonos3_audio_tags=bool(body.get("zonos3_audio_tags", False)),
+                        zonos3_translate_to=str(body.get("zonos3_translate_to") or ""),
+                        zonos3_instructions=str(body.get("zonos3_instructions") or ""),
                         free_gpu=pages.services.free_gpu,
                         hf_token=pages.services.hf_token(),
                         report=lambda m: setattr(run, "status", m),
@@ -366,6 +376,8 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     "words": res.words,
                     "overlaps": res.overlaps or [],
                     "diarization": res.diarization,
+                    "regenerable_script": res.regenerable_script,
+                    "translated_text": res.translated_text,
                     "vtt": audio_align.format_vtt(res.segments, include_word_tags=False) if res.segments else "",
                     "srt": audio_align.format_srt(res.segments) if res.segments else "",
                     "vocals_path": str(res.vocals_path or ""),
@@ -383,6 +395,45 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                 _execute()
 
         pages.runs["transcribe"].start(run, work)
+        return {"run": run.public()}
+
+    @app.post(f"{api}/analyze")
+    @guarded
+    def start_audio_analyze(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        if pages.active_run(owner, "analyze") is not None:
+            raise H3Error("Audio analysis is already running.")
+        src_str = str(pages.require_media(owner, body.get("source_path")))
+        question = str(body.get("question") or "").strip()
+        if not question:
+            raise H3Error("Enter a question or analysis prompt for the audio clip.")
+        run = AudioRun(owner, "analyze", status="Queued ZONOS3-Small Audio QA…")
+        runtime = pages.services.runtime()
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "zonos3_small", run):
+                res = audio_transcribe.analyze_audio_zonos3(
+                    src_str,
+                    question,
+                    runtime,
+                    system=str(body.get("system") or ""),
+                    max_tokens=int(body.get("max_tokens") or 2048),
+                    temperature=float(body.get("temperature") or 0.2),
+                    free_gpu=pages.services.free_gpu,
+                    hf_token=pages.services.hf_token(),
+                    report=lambda m: setattr(run, "status", m),
+                )
+                run.payload = {
+                    "source_path": src_str,
+                    "source_url": pages.media_url_for(src_str, owner=owner),
+                    "question": res.prompt,
+                    "answer": res.answer,
+                    "engine": res.engine,
+                    "backend_label": res.backend_label,
+                }
+                run.status = f"Analysis complete ({res.backend_label})"
+
+        pages.runs["analyze"].start(run, work)
         return {"run": run.public()}
 
     @app.post(f"{api}/align")

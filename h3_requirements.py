@@ -159,18 +159,24 @@ FISH_REALTIME_THINKER_HF_REPO = "fishaudio/realtime1-mini-thinker"
 FISH_REALTIME_THINKER_HF_REVISION = "ef956067ef3ec89fc59d9391719b5472854d8a59"
 FISH_REALTIME_ATD_HF_REPO = "fishaudio/realtime1-mini-atd"
 FISH_REALTIME_ATD_HF_REVISION = "86d58f08907d3c9f304eff936109f586516fb2d2"
-# Shared vLLM-Omni serving stack for Breeze-TTS-2 and Haru full-duplex Podcast Studio.
+# Shared vLLM-Omni serving stack for Haru full-duplex Podcast Studio.
 # vLLM-Omni main after v0.34.0 on vLLM 0.34.0: adds native Haru-122B / Haru-122B-NVFP4
-# + Haru-4B Model Runner V2 support (#11069, #11685) and resolved_gpu_memory_utilization
-# alongside Breeze-TTS-2, eliminating the external `haru-speech-vllm` plugin (MRv1-only).
+# + Haru-4B Model Runner V2 support (#11069, #11685) and resolved_gpu_memory_utilization,
+# eliminating the external `haru-speech-vllm` plugin (MRv1-only).
 VLLM_OMNI_VERSION = "0.34.0"
 VLLM_OMNI_REPO = "https://github.com/vllm-project/vllm-omni.git"
 VLLM_OMNI_REF = "f2fd25ed47e3fff321b753a221d4f2cf4ba28965"
-# Breeze-TTS-2 (BreezeBlue Research & Non-Commercial License): ComfyUI node pack and vLLM-Omni serving.
-BREEZE_TTS2_COMFY_REPO = "https://github.com/Saganaki22/ComfyUI-Breeze-TTS-2.git"
-BREEZE_TTS2_COMFY_REF = "0a7f8db7990439d417f8d04f1629785aa35dd120"
-BREEZE_TTS2_HF_REPO = "BreezeBlue/Breeze-TTS-2"
-BREEZE_TTS2_HF_REVISION = "3e28c5151381a722f1d8661b4118c298caa77aa4"
+# ZONOS3-Small (Apache 2.0): native CuTe DSL (sm_90a) server for TTS, Voice Design, ASR, Translate & Audio QA.
+ZONOS3_REPO = "https://github.com/Zyphra/ZONOS3-Small.git"
+ZONOS3_HF_REPO = "Zyphra/ZONOS3-Small"
+ZONOS3_PYTHON = "3.12"
+ZONOS3_READY_MARKER = "h3-zonos3-ready.txt"
+ZONOS3_SMOKE = (
+    "import torch, zonos3; "
+    "from zonos3.serve import main; "
+    "assert torch.version.cuda, 'ZONOS3-Small installed CPU-only Torch'; "
+    "assert callable(main)"
+)
 VLLM_OMNI_READY_MARKER = "h3-vllm-omni-ready.txt"
 VLLM_OMNI_PYTHON = "3.12"
 VLLM_OMNI_REQUIREMENTS = (
@@ -196,18 +202,12 @@ VLLM_OMNI_SMOKE = (
     "assert 'vllm_omni.model_executor.models.haru' in str(ModelRegistry.models['HaruForConditionalGeneration']), "
     "f'Haru model registry mismatch: {ModelRegistry.models[\"HaruForConditionalGeneration\"]}'; "
     "assert 'vllm_omni.model_executor.models.haru.duplex.plugin' in str(OMNI_PIPELINES['haru'].duplex_plugin); "
-    "assert 'breeze' in OMNI_PIPELINES; "
     "deploy = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
-    "missing = [n for n in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml', 'breeze_tts_2.yaml') "
+    "missing = [n for n in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml') "
     "if not (deploy / n).is_file()]; "
     "assert not missing, f'Missing native deploy configs in {deploy}: {missing}'; "
     "assert callable(main)"
 )
-# Backward-compatible aliases
-BREEZE_OMNI_READY_MARKER = VLLM_OMNI_READY_MARKER
-BREEZE_OMNI_PYTHON = VLLM_OMNI_PYTHON
-BREEZE_OMNI_REQUIREMENTS = VLLM_OMNI_REQUIREMENTS
-BREEZE_OMNI_SMOKE = VLLM_OMNI_SMOKE
 WSPROTO_VERSION = "1.2.0"
 # Drama 3 speaker vocal effects; without it they fall back to cruder scipy versions.
 PEDALBOARD_VERSION = "0.9.19"
@@ -1035,13 +1035,13 @@ def vidu_s3_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> li
 
 
 def vllm_omni_ref(omni_ref: str | None = None) -> str:
-    """Resolve the git ref used for `vllm-omni` in the shared Breeze-TTS-2 + Haru environment."""
+    """Resolve the git ref used for `vllm-omni` in the Haru environment."""
     raw = omni_ref if omni_ref is not None else os.getenv("H3_VLLM_OMNI_REF", VLLM_OMNI_REF)
     return str(raw or "").strip() or VLLM_OMNI_REF
 
 
 def vllm_omni_requirements(omni_ref: str | None = None) -> tuple[str, ...]:
-    """Full requirement list for the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru)."""
+    """Full requirement list for the vLLM-Omni environment (native Haru)."""
     ref = vllm_omni_ref(omni_ref)
     return (
         f"vllm=={VLLM_OMNI_VERSION}",
@@ -1053,14 +1053,12 @@ def vllm_omni_requirements(omni_ref: str | None = None) -> tuple[str, ...]:
 
 
 def vllm_omni_fingerprint(omni_ref: str | None = None) -> str:
-    """Fingerprint for the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru)."""
+    """Fingerprint for the vLLM-Omni environment (native Haru)."""
     import hashlib
 
     reqs = vllm_omni_requirements(omni_ref)
     pins = "|".join((
         VLLM_OMNI_PYTHON,
-        BREEZE_TTS2_HF_REPO,
-        BREEZE_TTS2_HF_REVISION,
         *reqs,
         TORCH_INDEX,
         VLLM_OMNI_SMOKE,
@@ -1074,7 +1072,7 @@ def vllm_omni_install_commands(
     *,
     omni_ref: str | None = None,
 ) -> list[list[str]]:
-    """Install steps for the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru)."""
+    """Install steps for the vLLM-Omni environment (native Haru)."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv = [uv] if isinstance(uv, str) else list(uv)
@@ -1090,10 +1088,40 @@ def vllm_omni_install_commands(
     ]
 
 
-# Backward-compatible aliases
-breeze_omni_requirements = vllm_omni_requirements
-breeze_omni_fingerprint = vllm_omni_fingerprint
-breeze_omni_install_commands = vllm_omni_install_commands
+def zonos3_fingerprint() -> str:
+    """Fingerprint for the native ZONOS3-Small CuTe DSL server environment."""
+    import hashlib
+
+    pins = "|".join((
+        ZONOS3_PYTHON,
+        ZONOS3_REPO,
+        ZONOS3_HF_REPO,
+        TORCH_INDEX,
+        ZONOS3_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def zonos3_install_commands(
+    venv: str | Path | None = None,
+    uv: str | list[str] = "uv",
+) -> list[list[str]]:
+    """Install commands for the isolated native `zonos3-serve` environment."""
+    pkg = f"zonos3[server] @ git+{ZONOS3_REPO}"
+    if venv is None:
+        return [
+            ["pip", "install", "--extra-index-url", TORCH_INDEX, pkg],
+            ["python", "-c", ZONOS3_SMOKE],
+        ]
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    uv_cmd = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv_cmd, "venv", "--python", ZONOS3_PYTHON, "--seed", str(base)],
+        [*uv_cmd, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", pkg],
+        [python, "-c", ZONOS3_SMOKE],
+    ]
 
 # AmphionLive-1.0 full-duplex speech server (optional Podcast Studio backend engine).
 # Runs in its own isolated Python 3.12 + cu128 venv because AmphionLive pins

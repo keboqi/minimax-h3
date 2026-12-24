@@ -64,7 +64,7 @@
     tab: "runtime",
     backend: null,
     drama3: null,
-    breeze: null,
+    zonos3: null,
     llm: null,
     llmError: null,
     basaltBusy: false,
@@ -307,28 +307,31 @@
     if (qcBadge) qcBadge.hidden = !app.decision?.enabled;
   };
 
-  const refreshBreezeFields = () => {
-    const backend = $("breeze-backend").value;
-    $("breeze-model-wrap").hidden = backend !== "comfyui";
-    $("breeze-omni-wrap").hidden = backend === "comfyui";
-    $("breeze-omni-url").required = backend === "sglang_omni";
+  const refreshZonos3Fields = () => {
+    const backend = $("zonos3-backend").value;
+    const isNative = backend === "zonos3_serve";
+    $("zonos3-native-wrap").hidden = !isNative;
+    $("zonos3-url").required = !isNative;
   };
 
-  const renderBreezeSettings = () => {
-    const b = app.breeze;
-    $("breeze-serving-form").hidden = !b;
-    if (!b) return;
+  const renderZonos3Settings = () => {
+    const z = app.zonos3;
+    $("zonos3-serving-form").hidden = !z;
+    if (!z) return;
     for (const [id, choices, value] of [
-      ["breeze-backend", b.backends, b.backend],
-      ["breeze-model", b.comfy_models, b.comfy_model],
+      ["zonos3-backend", z.backends, z.backend],
+      ["zonos3-precision", z.precisions, z.precision],
     ]) {
       $(id).replaceChildren(...choices.map(({key, label}) => h("option", {value: key, text: label})));
       $(id).value = value;
     }
-    $("breeze-omni-url").value = b.omni_url;
-    $("breeze-omni-port").value = b.omni_port;
-    $("breeze-sleep").value = b.sleep_mode;
-    refreshBreezeFields();
+    $("zonos3-url").value = z.url || "";
+    $("zonos3-port").value = z.port || 8098;
+    $("zonos3-max-streams").value = z.max_streams || 16;
+    $("zonos3-devices").value = z.devices || "0";
+    $("zonos3-api-key").value = "";
+    $("zonos3-api-key").placeholder = z.api_key_set ? "API key saved (leave blank to keep)" : "Optional Bearer token";
+    refreshZonos3Fields();
   };
 
   const renderUnload = () => {
@@ -2703,9 +2706,9 @@
       app.drama3 = data.drama3;
       renderDrama3();
     }],
-    breeze: ["Breeze-TTS-2 settings", "/breeze", (data) => {
-      app.breeze = data.breeze_tts2;
-      renderBreezeSettings();
+    zonos3: ["ZONOS3-Small settings", "/zonos3", (data) => {
+      app.zonos3 = data.zonos3_small;
+      renderZonos3Settings();
     }],
     llm: ["global LLM settings", "/llm", (data) => {
       app.llm = data.llm;
@@ -2838,18 +2841,22 @@
       saveDrama3(d.backend, event.target.value, d.comfy_experts);
     });
 
-    $("breeze-backend").addEventListener("change", refreshBreezeFields);
-    $("breeze-serving-form").addEventListener("submit", guard(async (event) => {
+    $("zonos3-backend").addEventListener("change", refreshZonos3Fields);
+    $("zonos3-serving-form").addEventListener("submit", guard(async (event) => {
       event.preventDefault();
-      Object.assign(app.breeze, await post("/breeze", {
-        backend: $("breeze-backend").value,
-        comfy_model: $("breeze-model").value,
-        omni_url: $("breeze-omni-url").value.trim(),
-        omni_port: Number($("breeze-omni-port").value),
-        sleep_mode: $("breeze-sleep").value,
-      }));
-      renderBreezeSettings();
-      toast("Breeze serving settings saved.");
+      const payload = {
+        backend: $("zonos3-backend").value,
+        precision: $("zonos3-precision").value,
+        url: $("zonos3-url").value.trim(),
+        port: Number($("zonos3-port").value),
+        max_streams: Number($("zonos3-max-streams").value),
+        devices: $("zonos3-devices").value.trim() || "0",
+      };
+      const rawKey = $("zonos3-api-key").value.trim();
+      if (rawKey) payload.api_key = rawKey;
+      Object.assign(app.zonos3, await post("/zonos3", payload));
+      renderZonos3Settings();
+      toast("ZONOS3-Small serving settings saved.");
     }));
 
     $("llm-refresh").addEventListener("click", async () => {

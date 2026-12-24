@@ -2194,11 +2194,6 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       castRefBox,
       activeSoundsBox,
       take && take.text !== line.text ? h("p", {class: "muted small"}, `Spoken in one take with: “${take.text}”`) : null,
-      take && (take.breeze_instructions || take.breeze_text) ? h("details", {class: "more breeze-take-meta"},
-        h("summary", {}, "Breeze-TTS-2 translation"),
-        h("div", {class: "more-body"},
-          take.breeze_instructions ? h("p", {class: "muted small"}, h("strong", {}, "Direction: "), take.breeze_instructions) : null,
-          take.breeze_text ? h("p", {class: "muted small"}, h("strong", {}, "Spoken text: "), take.breeze_text) : null)) : null,
       take?.warnings.length ? h("ul", {class: "warnings"}, take.warnings.map((warning) => h("li", {}, warning))) : null,
       h("div", {class: "inspector-actions"},
         h("button", {type: "button", class: "btn btn-primary", id: "regenerate", "data-gpu": true, disabled: !take || !state.boot.gpu || isRunning(),
@@ -2208,31 +2203,13 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       h("p", {class: "muted small"}, "Regenerate makes a new take of this line, then remixes.")].filter(Boolean));
   }
 
-  function breezeModelLabel(modelId, translateCfg) {
-    if (modelId === "global") return `Global LLM (${state.boot?.global_llm?.summary || "System"})`;
-    if (modelId === "openai") return "OpenAI-compatible (from System)";
-    const singleDef = translateCfg?.default_model_by_mode?.single;
-    const lineDef = translateCfg?.default_model_by_mode?.line_by_line;
-    if (modelId === singleDef) return `${modelId} (default · single)`;
-    if (modelId === lineDef) return `${modelId} (default · line by line)`;
-    return modelId;
-  }
-
   function renderSettings() {
     const settings = state.project.settings;
     const activeEngine = settings.tts_engine || "drama3";
-    const isBreeze = activeEngine === "breeze_tts2";
+    const isZonos3 = activeEngine === "zonos3_small";
     const isS2Pro = activeEngine === "s2_pro";
     const engineControls = $("speech-engine-controls");
     if (engineControls && state.boot.tts_engines) {
-      const translateCfg = state.boot.breeze_translate;
-      const mode = settings.breeze_translate_mode || translateCfg?.default_mode || "single";
-      const isSkip = mode === "skip";
-      const defaultsByMode = translateCfg?.default_model_by_mode || {
-        single: "gemma-4-26b-a4b-it",
-        line_by_line: "gemma-4-31b-it",
-      };
-      const activeModel = settings.breeze_translate_model || defaultsByMode[mode] || "gemma-4-26b-a4b-it";
       const switchEngine = (engineId) => {
         if (engineId === activeEngine) return;
         const patch = {tts_engine: engineId};
@@ -2240,25 +2217,15 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         const same = (a, b) => a && b && Math.abs(a[0] - b[0]) < 0.001 && Math.abs(a[1] - b[1]) < 0.001 && a[2] === b[2];
         const dramaDefault = state.boot.presets?.Expressive || [2.0, 1.0, 30];
         const s2proDefault = state.boot.s2pro_presets?.Natural || [0.8, 0.8, 30];
-        const breezeDefault = state.boot.breeze_presets?.Natural || [0.9, 0.95, 50];
-        const wasKnownDefault = same(currentTuple, dramaDefault) || same(currentTuple, s2proDefault) || same(currentTuple, breezeDefault);
+        const zonos3Default = state.boot.zonos3_presets?.Natural || [0.75, 0.69, 80];
+        const wasKnownDefault = same(currentTuple, dramaDefault) || same(currentTuple, s2proDefault) || same(currentTuple, zonos3Default);
         if (wasKnownDefault) {
-          const nextDefault = engineId === "breeze_tts2"
-            ? breezeDefault
+          const nextDefault = engineId === "zonos3_small"
+            ? zonos3Default
             : (engineId === "s2_pro" ? s2proDefault : dramaDefault);
           patch.temperature = nextDefault[0];
           patch.top_p = nextDefault[1];
           patch.top_k = nextDefault[2];
-        }
-        saveSettings(patch);
-      };
-      const switchMode = (nextMode) => {
-        if (nextMode === mode) return;
-        const patch = {breeze_translate_mode: nextMode};
-        const prevDefault = defaultsByMode[mode];
-        const nextDefault = defaultsByMode[nextMode];
-        if (nextDefault && (!settings.breeze_translate_model || activeModel === prevDefault)) {
-          patch.breeze_translate_model = nextDefault;
         }
         saveSettings(patch);
       };
@@ -2271,40 +2238,15 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               "aria-pressed": String(activeEngine === eng.id),
               onclick: () => switchEngine(eng.id),
             }, eng.label))),
-          h("span", {class: "muted small"}, isBreeze
-            ? (isSkip
-              ? "Script stays Drama 3 for view & edit. Speaking strips Drama 3 audio tags and sends raw script lines to Breeze-TTS-2."
-              : "Script stays Drama 3 for view & edit. Speaking auto-translates to Breeze-TTS-2 (clone + direction + official EN/ZH audio tags).")
+          h("span", {class: "muted small"}, isZonos3
+            ? "ZONOS3-Small (Apache 2.0 · 44.1 kHz): shares Drama 3 format directly — [cues], <scoped> tags & <#pauses#> are auto-handled."
             : (isS2Pro
               ? "Fish Audio S2 Pro (4.5B · lightweight): compatible with Drama 3 [cues] and {phonemes} directly without script translation."
               : "Drama 3: native multi-speaker bracket cues and phoneme overrides."))),
-        ...(isBreeze && translateCfg ? [h("div", {class: "breeze-translate-box"},
-          h("div", {class: "field"},
-            h("span", {class: "label"}, "Auto-translate before speaking"),
-            h("div", {class: "seg", role: "group", "aria-label": "Breeze auto-translate mode"},
-              ...translateCfg.modes.map((opt) => h("button", {
-                type: "button",
-                "aria-pressed": String(mode === opt.id),
-                onclick: () => switchMode(opt.id),
-              }, opt.label)))),
-          ...(isSkip ? [] : [h("label", {class: "field"},
-            h("span", {class: "label"}, "Translation LLM"),
-            h("select", {
-              id: "breeze-translate-model",
-              onchange: (event) => saveSettings({breeze_translate_model: event.target.value}),
-            }, translateCfg.models.map((modelId) => h("option", {
-              value: modelId,
-              selected: modelId === activeModel,
-            }, breezeModelLabel(modelId, translateCfg)))))]),
-          h("span", {class: "muted small"}, isSkip
-            ? "Skips LLM translation. Strips Drama 3 audio tags and uses raw script lines for Breeze-TTS-2 generation."
-            : mode === "line_by_line"
-              ? "Translates each line individually with surrounding context (uses session/server GEMINI_API_KEY for Gemma/Gemini)."
-              : "Translates all lines in one request for fast, consistent pacing (uses session/server GEMINI_API_KEY for Gemma/Gemini)."))] : []),
       );
     }
-    const presetTable = (isBreeze && state.boot.breeze_presets)
-      ? state.boot.breeze_presets
+    const presetTable = (isZonos3 && state.boot.zonos3_presets)
+      ? state.boot.zonos3_presets
       : ((isS2Pro && state.boot.s2pro_presets) ? state.boot.s2pro_presets : state.boot.presets);
     const names = Object.keys(presetTable);
     const buttons = names.map((name) => h("button", {
@@ -2322,12 +2264,15 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     // Leave the sliders alone while one is being dragged or typed in.
     if ($("speech-settings").contains(document.activeElement)) return;
     const sliders = [
-      ...(isBreeze && state.boot.ranges.breeze_guidance_scale
-        ? [["breeze_guidance_scale", "Direction strength (CFG)", "How strongly Breeze-TTS-2 follows the auto-translated Voice Direction. 2.5 is balanced."]]
+      ...(isZonos3 && state.boot.ranges.zonos3_reference_cfg
+        ? [
+            ["zonos3_reference_cfg", "Reference CFG", "Classifier-free guidance toward the reference voice (1.0 = off, 1–5)."],
+            ["zonos3_tag_cfg", "Tag CFG", "Classifier-free guidance toward inline [cues] and expressive tags (1.0 = off, 1–5)."],
+          ]
         : []),
-      ["temperature", "Temperature", isBreeze ? "0.9 is recommended for Breeze-TTS-2." : (isS2Pro ? "0.8 is recommended for S2 Pro." : "")],
-      ["top_p", "Top-p", isS2Pro ? "0.8 is recommended for S2 Pro." : ""],
-      ["top_k", "Top-k", isBreeze ? "50 is recommended for Breeze-TTS-2." : (isS2Pro ? "1–30 for S2 Pro (30 recommended; 0 = uncapped)." : "0 keeps all candidates. Small caps can make speech stall at pauses.")],
+      ["temperature", "Temperature", isZonos3 ? "0.75 is recommended for ZONOS3-Small." : (isS2Pro ? "0.8 is recommended for S2 Pro." : "")],
+      ["top_p", "Top-p", isZonos3 ? "0.69 is recommended for ZONOS3-Small." : (isS2Pro ? "0.8 is recommended for S2 Pro." : "")],
+      ["top_k", "Top-k", isZonos3 ? "80 is recommended for ZONOS3-Small." : (isS2Pro ? "1–30 for S2 Pro (30 recommended; 0 = uncapped)." : "0 keeps all candidates. Small caps can make speech stall at pauses.")],
       ["parallel", "Parallel requests", "Lines go out in parallel with their speaker's clip."],
       ["retries", "Retries per chunk", "0 keeps the first take. Retries only near-silent audio."],
       ["max_frames", "Maximum audio frames per take", "21.5 frames a second; 8192 is about 6.3 minutes. Only limits a take that runs on."],
@@ -2348,8 +2293,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                                 onchange: (event) => commit(event.target.value)});
       return h("div", {class: "slider-row"}, h("span", {class: "label"}, label), range, number,
                hint ? h("span", {class: "hint"}, hint) : null);
-    }), h("p", {class: "muted small"}, isBreeze
-      ? "Breeze-TTS-2 runs on vLLM-Omni, SGLang-Omni, or ComfyUI (configure in System -> Speech Serving)."
+    }), h("p", {class: "muted small"}, isZonos3
+      ? "ZONOS3-Small runs on native zonos3-serve (CuTe DSL), SGLang-Omni, or Remote / Zyphra Cloud (configure in System -> Speech Serving)."
       : "Drama 3 runs on SGLang-Omni (Linux, CUDA) or ComfyUI; the checkpoint downloads on first use."));
   }
 

@@ -31,20 +31,7 @@ from h3_app.audio import background_music as bgm_store
 from h3_app.audio import music as audio_music
 from h3_app.audio import preset_files
 
-from h3_app.audio.breeze_script import (
-    BREEZE_TRANSLATE_MODES,
-    BREEZE_TRANSLATE_MODELS,
-    DEFAULT_BREEZE_MODEL_BY_MODE,
-    DEFAULT_BREEZE_TRANSLATE_MODE,
-    DEFAULT_BREEZE_TRANSLATE_MODEL,
-    GEMMA_LINE_BY_LINE_DEFAULT_MODEL,
-    GEMMA_SINGLE_DEFAULT_MODEL,
-    TRANSLATE_MODE_LINE_BY_LINE,
-    TRANSLATE_MODE_SINGLE,
-    TRANSLATE_MODE_SKIP,
-    resolve_translate_model,
-)
-from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, ENGINE_S2_PRO
+from h3_app.audio.tts import ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3
 from h3_app.soundstage.music_state import (
     MUSIC_FIELD, applied_music, desired_music, music_clip, music_mix_id, music_model,
     music_settings, music_track, needs_music_clip, remember_applied_music,
@@ -121,26 +108,25 @@ GENERATE, REMIX, REGENERATE = "generate", "remix", "regenerate"
 SETTING_FIELDS = {"temperature": float, "top_p": float, "top_k": int, "word_timing": bool, "parallel": int,
                   "retries": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool,
                   "auto_vfx_layers": bool,
-                  "tts_engine": str, "breeze_translate_mode": str, "breeze_translate_model": str,
-                  "breeze_guidance_scale": float}
+                  "tts_engine": str, "zonos3_reference_cfg": float, "zonos3_instruction_cfg": float,
+                  "zonos3_tag_cfg": float}
 # The Speak step's slider ranges, which the page draws and saved values are kept inside.
 SETTING_RANGES = {"temperature": (0.0, 2.0, 0.05), "top_p": (0.05, 1.0, 0.05), "top_k": (0, 4096, 1),
                   "parallel": (1, 32, 1), "retries": (0, 4, 1), "max_frames": (1, 8192, 1),
-                  "breeze_guidance_scale": (0.5, 6.0, 0.1)}
+                  "zonos3_reference_cfg": (1.0, 5.0, 0.25), "zonos3_instruction_cfg": (1.0, 5.0, 0.25),
+                  "zonos3_tag_cfg": (1.0, 5.0, 0.25)}
 SETTING_CHOICES = {
-    "tts_engine": (ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_BREEZE_TTS2),
-    "breeze_translate_mode": BREEZE_TRANSLATE_MODES,
-    "breeze_translate_model": BREEZE_TRANSLATE_MODELS,
+    "tts_engine": (ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3),
 }
 S2PRO_SAMPLING_PRESETS = {
     "Calm": (0.7, 0.75, 20),
     "Natural": (0.8, 0.8, 30),
     "Expressive": (0.95, 0.9, 30),
 }
-BREEZE_SAMPLING_PRESETS = {
-    "Calm": (0.7, 0.9, 50),
-    "Natural": (0.9, 0.95, 50),
-    "Expressive": (1.1, 1.0, 50),
+ZONOS3_SAMPLING_PRESETS = {
+    "Calm": (0.6, 0.65, 60),
+    "Natural": (0.75, 0.69, 80),
+    "Expressive": (0.95, 0.8, 100),
 }
 RUN_KIND = "speak"
 
@@ -215,23 +201,19 @@ def result_payload(path: str | Path | None, settings: dict | None = None) -> dic
                       "speaker": str(chunk.get("name") or f"Speaker {chunk.get('speaker', 0)}"),
                       "text": clean_line(chunk.get("text", "")), "seconds": chunk.get("seconds"),
                       "status": _take_status(chunk), "warnings": list(chunk.get("warnings") or []),
-                      "start": chunk.get("start"), "end": chunk.get("end"),
-                      **({"breeze_instructions": chunk["breeze_instructions"]} if chunk.get("breeze_instructions") else {}),
-                      **({"breeze_text": chunk["breeze_text"]} if chunk.get("breeze_text") else {})})
+                      "start": chunk.get("start"), "end": chunk.get("end")})
     file = Path(path)
     return {**timeline_payload(settings), "file": file.name, "version": _mix_version(file),
             "title": settings.get("title") or "", "word_timing": bool(settings.get("word_timing")),
             **({"tts_engine": settings["tts_engine"]} if settings.get("tts_engine") else {}),
-            **({"breeze_translate_mode": settings["breeze_translate_mode"]} if settings.get("breeze_translate_mode") else {}),
-            **({"breeze_translate_model": settings["breeze_translate_model"]} if settings.get("breeze_translate_model") else {}),
             "takes": takes}
 
 
 def _preset(data: dict) -> str | None:
     current = tuple(float(speech_value(data, key)) for key in ("temperature", "top_p", "top_k"))
     engine = speech_value(data, "tts_engine")
-    if engine == ENGINE_BREEZE_TTS2:
-        table = BREEZE_SAMPLING_PRESETS
+    if engine == ENGINE_ZONOS3:
+        table = ZONOS3_SAMPLING_PRESETS
     elif engine == ENGINE_S2_PRO:
         table = S2PRO_SAMPLING_PRESETS
     else:
@@ -466,25 +448,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 "music_models": music_models,
                 "tts_engines": [{"id": ENGINE_DRAMA3, "label": "Drama 3"},
                                 {"id": ENGINE_S2_PRO, "label": "S2 Pro"},
-                                {"id": ENGINE_BREEZE_TTS2, "label": "Breeze-TTS-2"}],
-                "breeze_translate": {
-                    "modes": [
-                        {"id": TRANSLATE_MODE_SINGLE, "label": "Single request (all lines)",
-                         "default_model": GEMMA_SINGLE_DEFAULT_MODEL},
-                        {"id": TRANSLATE_MODE_LINE_BY_LINE, "label": "Line by line",
-                         "default_model": GEMMA_LINE_BY_LINE_DEFAULT_MODEL},
-                        {"id": TRANSLATE_MODE_SKIP, "label": "Skip"},
-                    ],
-                    "models": list(BREEZE_TRANSLATE_MODELS),
-                    "default_mode": DEFAULT_BREEZE_TRANSLATE_MODE,
-                    "default_model": DEFAULT_BREEZE_TRANSLATE_MODEL,
-                    "default_model_by_mode": dict(DEFAULT_BREEZE_MODEL_BY_MODE),
-                },
-                "capabilities": {"prepare": True, "library_upload": True, "batch_resume": True, "breeze_tts2": True, "s2_pro": True},
+                                {"id": ENGINE_ZONOS3, "label": "ZONOS3-Small"}],
+                "capabilities": {"prepare": True, "library_upload": True, "batch_resume": True, "zonos3_small": True, "s2_pro": True},
                 "projects": [{"name": name, "generated": generated} for name, generated in store.soundstage_projects()],
                 "presets": {name: list(values) for name, values in DRAMA3_SAMPLING_PRESETS.items()},
                 "s2pro_presets": {name: list(values) for name, values in S2PRO_SAMPLING_PRESETS.items()},
-                "breeze_presets": {name: list(values) for name, values in BREEZE_SAMPLING_PRESETS.items()},
+                "zonos3_presets": {name: list(values) for name, values in ZONOS3_SAMPLING_PRESETS.items()},
                 "ranges": {key: list(bounds) for key, bounds in SETTING_RANGES.items()},
                 "video": video_boot_payload(video_export.engines) if video_export else None,
                 **boot_payload(), **cast_boot_payload()}
@@ -1019,26 +988,19 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         callback = callbacks[action]
         chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or ENGINE_DRAMA3)
         raw_writer = (body or {}).get("writer") if isinstance(body, dict) else None
-        translate_mode = str(
-            (body or {}).get("breeze_translate_mode")
-            or speech_value(data, "breeze_translate_mode")
-            or DEFAULT_BREEZE_TRANSLATE_MODE
-        )
-        translate_model = resolve_translate_model(
-            (body or {}).get("breeze_translate_model") or speech_value(data, "breeze_translate_model"),
-            translate_mode,
-        )
-        raw_guidance = (body or {}).get("breeze_guidance_scale") if isinstance(body, dict) else None
-        guidance_scale = float(
-            raw_guidance if raw_guidance is not None else speech_value(data, "breeze_guidance_scale")
-        )
+        raw_ref_cfg = (body or {}).get("zonos3_reference_cfg") if isinstance(body, dict) else None
+        raw_inst_cfg = (body or {}).get("zonos3_instruction_cfg") if isinstance(body, dict) else None
+        raw_tag_cfg = (body or {}).get("zonos3_tag_cfg") if isinstance(body, dict) else None
+        ref_cfg = float(raw_ref_cfg if raw_ref_cfg is not None else speech_value(data, "zonos3_reference_cfg"))
+        inst_cfg = float(raw_inst_cfg if raw_inst_cfg is not None else speech_value(data, "zonos3_instruction_cfg"))
+        tag_cfg = float(raw_tag_cfg if raw_tag_cfg is not None else speech_value(data, "zonos3_tag_cfg"))
         voice_descriptions = (
             tuple(
                 (entry["slot"], entry["description"])
                 for entry in speakers_payload(name, data, clip, runtime_config)
                 if entry["description"].strip()
             )
-            if chosen_tts_engine == ENGINE_BREEZE_TTS2
+            if chosen_tts_engine == ENGINE_ZONOS3
             else ()
         )
 
@@ -1051,9 +1013,9 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 publish=False,
                 tts_engine=chosen_tts_engine,
                 writer_config=raw_writer,
-                breeze_translate_mode=translate_mode,
-                breeze_translate_model=translate_model,
-                breeze_guidance_scale=guidance_scale,
+                zonos3_reference_cfg=ref_cfg,
+                zonos3_instruction_cfg=inst_cfg,
+                zonos3_tag_cfg=tag_cfg,
                 voice_descriptions=voice_descriptions,
             )
 

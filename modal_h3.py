@@ -52,7 +52,6 @@ PROMPT_FILES = (
     "prompt_soundstage_guided_sound.txt",
     "prompt_moss_image.txt",
     "prompt_remake.txt",
-    "prompt_breeze_script_adapt.txt",
     "prompt_vidu_s3_avatar.txt",
     "prompt_vidu_s3_editing.txt",
 )
@@ -86,10 +85,9 @@ VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
-# Shared vLLM-Omni 0.34 serving (Breeze-TTS-2 + Haru): isolated env in the image, compile caches/logs/media on the volume.
+# Shared vLLM-Omni 0.34 serving (Haru): isolated env in the image, compile caches/logs/media on the volume.
 VLLM_OMNI_VENV = ROOT / "vllm-omni-venv"
-BREEZE_OMNI_VENV = VLLM_OMNI_VENV
-BREEZE_OMNI_DATA = DATA / "breeze-serving"
+ZONOS3_DATA = DATA / "zonos3-serving"
 HARU_SERVING_DATA = DATA / "haru-serving"
 # Basalt local LLM engine (Qwen4-35B-A3B NVFP4 with sleep/wake): prebuilt binary + tiny venv in the image, model packs on the volume.
 BASALT_DIR = ROOT / "basalt"
@@ -215,8 +213,6 @@ from h3_requirements import (  # noqa: E402
     basalt_fingerprint,
     basalt_release_url,
     basalt_venv_install_commands,
-    BREEZE_TTS2_COMFY_REPO,
-    BREEZE_TTS2_COMFY_REF,
     PLAYWRIGHT_REQUIREMENT,
     TIMM_REQUIREMENT,
     DEPTH_PRO2_EXTRA_REQUIREMENTS,
@@ -353,7 +349,6 @@ def build(revision: str) -> None:
     sources = {
         "ComfyUI-Drama3": (DRAMA3_REPO, DRAMA3_REF),
         "minimax-h3-audio-T8": (H3_AUDIO_T8_REPO, H3_AUDIO_T8_REF),
-        "ComfyUI-Breeze-TTS-2": (BREEZE_TTS2_COMFY_REPO, BREEZE_TTS2_COMFY_REF),
         "ComfyUI-ReCaVSR": (RECAVSR_REPO, RECAVSR_REF),
         "ComfyUI-Nemotron-Image": (NEMOTRON_IMAGE_REPO, NEMOTRON_IMAGE_REF),
         "kandinsky6-sr": (KANDINSKY_VSR_REPO, KANDINSKY_VSR_REF),
@@ -816,7 +811,7 @@ image = image.run_commands(
     f"echo {moss_python_fingerprint()} > {(MOSS_PYTHON_VENV / MOSS_PYTHON_READY_MARKER).as_posix()}",
 )
 
-# Prebuild the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru) in its own layer; weights download lazily to the volume.
+# Prebuild the vLLM-Omni environment (native Haru) in its own layer; weights download lazily to the volume.
 image = image.run_commands(
     *(
         f"VLLM_OMNI_TARGET_DEVICE=cuda CC=gcc CXX=g++ {shlex.join(command)}"
@@ -1022,9 +1017,9 @@ def service_env() -> dict[str, str]:
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
             "H3_VLLM_OMNI_VENV": VLLM_OMNI_VENV.as_posix(),
-            "H3_BREEZE_OMNI_VENV": VLLM_OMNI_VENV.as_posix(),
-            "H3_BREEZE_OMNI_DATA": BREEZE_OMNI_DATA.as_posix(),
-            "H3_BREEZE_OMNI_MODELS": (MODELS / "breeze_serving").as_posix(),
+            "H3_ZONOS3_DATA": ZONOS3_DATA.as_posix(),
+            "H3_ZONOS3_CACHE": (MODELS / "zonos3_cache").as_posix(),
+            "QUACK_CACHE_DIR": (MODELS / "zonos3_cache" / "cute").as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
             "H3_PODCAST_HARU_VENV": VLLM_OMNI_VENV.as_posix(),
             "H3_PODCAST_HARU_DATA": HARU_SERVING_DATA.as_posix(),

@@ -364,8 +364,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),
             "NEMOTRON_DATA": PurePosixPath("/data/nemotron-serving"),
             "VLLM_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
-            "BREEZE_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
-            "BREEZE_OMNI_DATA": PurePosixPath("/data/breeze-serving"),
+            "ZONOS3_DATA": PurePosixPath("/data/zonos3-serving"),
             "HARU_SERVING_DATA": PurePosixPath("/data/haru-serving"),
             "BASALT_DIR": PurePosixPath("/opt/h3/basalt"),
             "BASALT_DATA": PurePosixPath("/data/basalt-serving"),
@@ -384,7 +383,7 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_SGLANG_OMNI_VENV"], "/opt/h3/sglang-omni-venv")
             self.assertEqual(env["H3_DRAMA3_SGLANG_VENV"], "/opt/h3/sglang-omni-venv")
             self.assertEqual(env["H3_VLLM_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
-            self.assertEqual(env["H3_BREEZE_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
+            self.assertEqual(env["H3_ZONOS3_DATA"], "/data/zonos3-serving")
             self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_PODCAST_HARU_DATA"], "/data/haru-serving")
             self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/cohere-transcribe-venv")

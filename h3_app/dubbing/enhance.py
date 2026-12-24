@@ -1,8 +1,7 @@
-"""Optional TTS expression enhancement for Dubbing: Drama 3 tags and Breeze-TTS-2 adaptation.
+"""Optional TTS expression enhancement for Dubbing: Drama 3 tags (shared with ZONOS3-Small).
 
 Keeps ``segment["translation"]`` as clean plain text (for subtitles, word alignment, and checks)
-while populating optional ``segment["drama3_text"]`` and ``segment["breeze_text"]`` +
-``segment["breeze_instructions"]`` for expressive speech synthesis.
+while populating optional ``segment["drama3_text"]`` for expressive speech synthesis.
 """
 
 from __future__ import annotations
@@ -12,8 +11,6 @@ import os
 import re
 from typing import Any, Iterator
 
-from h3_app.audio import breeze_script
-from h3_app.audio.breeze_tags import detect_speech_language, normalize_breeze_tags
 from h3_app.audio.phonemes import keep_valid_notes, strip_notes
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS
 from h3_app.soundstage import lint as drama_lint
@@ -33,9 +30,7 @@ from . import gemini as dub_gemini, segments as segment_tools, session as sessio
 from .text import SAME_LANGUAGE, dub_language, same_language, unchanged
 
 ENHANCE_DRAMA3 = "drama3"
-ENHANCE_BREEZE = "breeze_tts2"
-ENHANCE_BOTH = "both"
-ENHANCE_TARGETS = (ENHANCE_DRAMA3, ENHANCE_BREEZE, ENHANCE_BOTH)
+ENHANCE_TARGETS = (ENHANCE_DRAMA3,)
 
 ENHANCE_BATCH_SIZE = 30
 
@@ -110,11 +105,7 @@ DRAMA3_REFINE_ENHANCE_PROMPT = (
 
 
 def normalize_enhance_target(raw: str | None) -> str:
-    value = str(raw or "").strip().lower().replace("-", "_")
-    if value in {"breeze", "breeze_tts2", "breeze_tts_2"}:
-        return ENHANCE_BREEZE
-    if value in {"both", "all", "drama3_and_breeze"}:
-        return ENHANCE_BOTH
+    del raw
     return ENHANCE_DRAMA3
 
 
@@ -181,54 +172,6 @@ def clean_drama3_text(raw: str, plain_fallback: str = "", *, verify_words: bool 
         if _comparable_units(repaired) != _comparable_units(plain_fallback):
             return ""
     return repaired
-
-
-def clean_breeze_fields(
-    breeze_text: str,
-    breeze_instructions: str,
-    *,
-    language_hint: str = "",
-) -> tuple[str, str]:
-    """Normalize Breeze-TTS-2 inline tags and single-line voice direction."""
-    raw_text = " ".join(str(breeze_text or "").splitlines()).strip()
-    cleaned_inst = " ".join(str(breeze_instructions or "").split()).strip()
-    if not raw_text:
-        return "", cleaned_inst
-    stripped_xml, _effects = extract_speaker_effects(raw_text)
-    stripped_xml = _STRUCTURAL_TOKEN_RE.sub(" ", stripped_xml)
-    stripped_xml = _PAUSE_TAG_RE.sub(" ", stripped_xml)
-    stripped_xml = _ANY_XML_TAG_RE.sub(" ", stripped_xml)
-    lang = detect_speech_language(stripped_xml, language_hint)
-    normalized_text = normalize_breeze_tags(strip_notes(stripped_xml), lang, drop_unknown_brackets=True)
-    normalized_text = _LOOSE_PUNCT_SPACE_RE.sub(r"\1", normalized_text)
-    normalized_text = re.sub(r"[ \t]{2,}", " ", normalized_text).strip()
-    return normalized_text, cleaned_inst
-
-
-def breeze_line_for_segment(segment: dict, *, language_hint: str = "") -> breeze_script.BreezeAdaptedLine:
-    """Resolve the Breeze-TTS-2 `(instructions, text)` to speak for one dubbing segment."""
-    saved_text = str(segment.get("breeze_text") or "").strip()
-    saved_inst = str(segment.get("breeze_instructions") or "").strip()
-    base_drama = str(segment.get("drama3_text") or "").strip()
-    fallback = breeze_script.adapt_line_deterministic(
-        base_drama or segment.get("translation", ""),
-        speaker=str(segment.get("speaker") or ""),
-        language_hint=language_hint,
-    )
-    if not saved_text and not saved_inst:
-        return fallback
-    norm_text, norm_inst = clean_breeze_fields(saved_text, saved_inst, language_hint=language_hint or fallback.language)
-    final_text = norm_text or fallback.text
-    final_inst = norm_inst or fallback.instructions
-    lang = detect_speech_language(final_text, language_hint or fallback.language)
-    return breeze_script.BreezeAdaptedLine(
-        id="0",
-        speaker=str(segment.get("speaker") or ""),
-        language=lang,
-        instructions=final_inst,
-        text=final_text,
-        source_mode="saved",
-    )
 
 
 def _neighbor_context(lines: list[dict], index: int) -> dict[str, str]:
@@ -449,9 +392,6 @@ def _save_enhancements(
                 seg["translation"] = new_translation
                 if "drama3_text" not in patch_fields:
                     seg.pop("drama3_text", None)
-                if "breeze_text" not in patch_fields and "breeze_instructions" not in patch_fields:
-                    seg.pop("breeze_text", None)
-                    seg.pop("breeze_instructions", None)
             for field, val in patch_fields.items():
                 if field == "translation":
                     continue
@@ -459,7 +399,7 @@ def _save_enhancements(
                     seg[field] = val
                 else:
                     seg.pop(field, None)
-            has_tags = any(patch_fields.get(k) for k in ("drama3_text", "breeze_text", "breeze_instructions"))
+            has_tags = bool(patch_fields.get("drama3_text"))
             if is_same:
                 if translation_changed:
                     seg["dub"] = bool(seg["translation"].strip()) and (not unchanged(seg) or has_tags)
@@ -513,15 +453,15 @@ def enhance_session_lines(
     readings: bool = False,
     runtime,
 ) -> Iterator[str | tuple[sessions.Session, str]]:
-    """Auto-enhance plain translations or translate Drama 3 cues to Breeze-TTS-2 for chosen lines.
+    """Auto-enhance plain translations with Drama 3 speech tags (shared with ZONOS3-Small) for chosen lines.
 
     When ``refine_translations`` is True, also refines plain translations against their source lines
     and timing before/while generating speech tags.
     Yields progress strings and finishes with ``(updated_session, message)``.
     """
-    from .pipeline import GEMINI_TRANSLATE_BATCH, blocking, rewrite_style_text, style_text
+    from .pipeline import blocking, rewrite_style_text, style_text
 
-    resolved_target = normalize_enhance_target(target)
+    del target
     refine = bool(refine_translations)
     session = sessions.load(runtime, session_id)
     lines = session.segments
@@ -556,269 +496,104 @@ def enhance_session_lines(
     refined_translations: dict[int, str] = {}
     rejected_drama3 = 0
 
-    if resolved_target in (ENHANCE_DRAMA3, ENHANCE_BOTH):
-        # Validate credentials upfront so missing keys fail immediately with a clear message.
-        _require_active_llm(api_key)
-        for start_pos in range(0, len(chosen), ENHANCE_BATCH_SIZE):
-            batch_indices = chosen[start_pos : start_pos + ENHANCE_BATCH_SIZE]
-            payload_items = []
-            for idx in batch_indices:
-                seg = lines[idx]
-                item: dict[str, Any] = {
-                    "id": str(idx),
-                    "speaker": seg["speaker"],
-                    "seconds": round(max(0.1, float(seg["end"]) - float(seg["start"])), 1),
-                    "translation": seg["translation"],
-                }
-                desc = str(speakers_desc.get(seg["speaker"]) or "").strip()
-                if desc:
-                    item["speaker_description"] = desc
-                if seg.get("source") and (refine or (not is_same and seg["source"] != seg["translation"])):
-                    item["source"] = seg["source"]
-                item.update(_neighbor_context(lines, idx))
-                payload_items.append(item)
-            label_range = (
-                f"line {batch_indices[0] + 1}"
-                if len(batch_indices) == 1
-                else f"lines {start_pos + 1}–{start_pos + len(batch_indices)} of {len(chosen)}"
-            )
-            if refine:
-                batch_map = yield from blocking(
-                    f"Refining and enhancing {label_range} with Drama 3 audio tags",
-                    lambda _report, payload_items=payload_items: _request_drama3_refine_batch(
-                        payload_items,
-                        model=gemini_model,
-                        api_key=api_key,
-                        target_language=lang,
-                        same=is_same,
-                        style=resolved_style,
-                        notes=cleaned_notes,
-                        shorten_lines=bool(shorten_lines),
-                        readings=bool(readings),
-                    ),
-                )
-                for idx in batch_indices:
-                    old_plain = lines[idx]["translation"]
-                    raw_tr, raw_d3 = batch_map.get(str(idx), ("", ""))
-                    refined_plain = strip_drama3_to_plain(raw_tr) if raw_tr.strip() else ""
-                    if not refined_plain and raw_d3.strip():
-                        refined_plain = strip_drama3_to_plain(raw_d3)
-                    refined_plain = refined_plain or old_plain
-                    refined_translations[idx] = refined_plain
-                    cleaned = clean_drama3_text(raw_d3, plain_fallback=refined_plain, verify_words=True)
-                    if cleaned:
-                        drama3_results[idx] = cleaned
-                    elif raw_d3.strip():
-                        rejected_drama3 += 1
-                        drama3_results[idx] = refined_plain
-                    else:
-                        drama3_results[idx] = refined_plain
-            else:
-                batch_map = yield from blocking(
-                    f"Enhancing {label_range} with Drama 3 audio tags",
-                    lambda _report, payload_items=payload_items: _request_drama3_batch(
-                        payload_items,
-                        model=gemini_model,
-                        api_key=api_key,
-                        target_language=lang,
-                    ),
-                )
-                for idx in batch_indices:
-                    plain = lines[idx]["translation"]
-                    raw_val = batch_map.get(str(idx), "")
-                    cleaned = clean_drama3_text(raw_val, plain_fallback=plain, verify_words=True)
-                    if cleaned:
-                        drama3_results[idx] = cleaned
-                    elif raw_val.strip():
-                        rejected_drama3 += 1
-                        drama3_results[idx] = plain
-                    else:
-                        drama3_results[idx] = plain
-
-        if resolved_target == ENHANCE_DRAMA3:
-            patch_map = {}
-            for idx in chosen:
-                if idx not in drama3_results:
-                    continue
-                fields: dict[str, str] = {"drama3_text": drama3_results[idx]}
-                if refine and refined_translations.get(idx):
-                    fields["translation"] = refined_translations[idx]
-                patch_map[(idx, *_enhancement_identity(lines[idx]))] = fields
-            applied = _save_enhancements(session, patch_map)
-            session = sessions.load(runtime, session_id)
-            note = f" ({rejected_drama3} kept plain because wording changed)" if rejected_drama3 else ""
-            if refine:
-                updated_count = sum(
-                    1
-                    for idx in chosen
-                    if refined_translations.get(idx) and refined_translations[idx] != lines[idx]["translation"]
-                )
-                yield (
-                    session,
-                    f"Refined and enhanced {applied} line(s) for Drama 3 ({updated_count} translation(s) updated){note}.",
-                )
-            else:
-                yield session, f"Enhanced {applied} line(s) for Drama 3{note}. Plain translations stay unchanged."
-            return
-
-    # Breeze-TTS-2 enhancement or Drama 3 -> Breeze-TTS-2 translation
-    if refine and resolved_target == ENHANCE_BREEZE:
-        _require_active_llm(api_key)
-        chosen_gemini_for_refine = gemini_model if gemini_model in GEMINI_PROMPT_MODELS else load_llm_settings().gemini_model
-        for start_pos in range(0, len(chosen), GEMINI_TRANSLATE_BATCH):
-            batch_indices = chosen[start_pos : start_pos + GEMINI_TRANSLATE_BATCH]
-            sources_b = [lines[i]["source"] for i in batch_indices]
-            trans_b = [lines[i]["translation"] for i in batch_indices]
-            speakers_b = [lines[i]["speaker"] for i in batch_indices]
-            seconds_b = [max(0.1, float(lines[i]["end"]) - float(lines[i]["start"])) for i in batch_indices]
-            label_range = (
-                f"line {batch_indices[0] + 1}"
-                if len(batch_indices) == 1
-                else f"lines {start_pos + 1}–{start_pos + len(batch_indices)} of {len(chosen)}"
-            )
-            refined_batch = yield from blocking(
-                f"Refining {label_range} before Breeze-TTS-2 enhancement",
-                lambda _report, sources_b=sources_b, trans_b=trans_b, speakers_b=speakers_b, seconds_b=seconds_b: dub_gemini.refine(
-                    sources_b,
-                    trans_b,
-                    model=chosen_gemini_for_refine,
-                    api_key=api_key,
-                    target_language="" if is_same else lang,
-                    source_language="" if is_same else str(session.data.get("source_language") or ""),
-                    language=lang if is_same else "",
-                    same_language=is_same,
-                    speakers=speakers_b,
-                    notes=cleaned_notes,
-                    seconds=seconds_b,
-                    style=resolved_style,
-                    shorten=bool(shorten_lines),
-                    readings=bool(readings),
-                    drama3_tags=False,
-                ),
-            )
-            for idx, new_text in zip(batch_indices, refined_batch):
-                cleaned_plain = strip_drama3_to_plain(new_text) if str(new_text or "").strip() else ""
-                refined_translations[idx] = cleaned_plain or lines[idx]["translation"]
-
-    has_key = _has_any_llm(api_key)
-    any_drama3_input = any(
-        bool(
-            drama3_results.get(idx)
-            or (
-                str(lines[idx].get("drama3_text") or "").strip()
-                and (not refine or refined_translations.get(idx) == lines[idx]["translation"])
-            )
-        )
-        for idx in chosen
-    )
-    if not has_key and not any_drama3_input:
-        # Plain text -> Breeze-TTS-2 with no Drama 3 cues requires an active LLM to infer emotion/tags.
-        _require_active_llm(api_key)
-
-    breeze_items: list[dict[str, Any]] = []
-    from_drama3_count = 0
-    for idx in chosen:
-        seg = lines[idx]
-        active_translation = refined_translations.get(idx) or seg["translation"]
-        translation_changed = active_translation != seg["translation"]
-        drama_source = drama3_results.get(idx) or ("" if translation_changed else str(seg.get("drama3_text") or "").strip())
-        if drama_source:
-            from_drama3_count += 1
-        hint_parts = []
-        desc = str(speakers_desc.get(seg["speaker"]) or "").strip()
-        if desc:
-            hint_parts.append(desc)
-        if not is_same and seg.get("source") and seg["source"] != active_translation:
-            hint_parts.append(f"Original: {seg['source'][:120]}")
-        neighbors = _neighbor_context(lines, idx)
-        if len(chosen) < len(lines):
-            if "prev_line" in neighbors:
-                hint_parts.append(f"Prev: {neighbors['prev_line'][:90]}")
-            if "next_line" in neighbors:
-                hint_parts.append(f"Next: {neighbors['next_line'][:90]}")
-        breeze_items.append(
-            {
+    # Validate credentials upfront so missing keys fail immediately with a clear message.
+    _require_active_llm(api_key)
+    for start_pos in range(0, len(chosen), ENHANCE_BATCH_SIZE):
+        batch_indices = chosen[start_pos : start_pos + ENHANCE_BATCH_SIZE]
+        payload_items = []
+        for idx in batch_indices:
+            seg = lines[idx]
+            item: dict[str, Any] = {
                 "id": str(idx),
                 "speaker": seg["speaker"],
-                "text": drama_source or active_translation,
-                "cast_hint": " | ".join(hint_parts),
+                "seconds": round(max(0.1, float(seg["end"]) - float(seg["start"])), 1),
+                "translation": seg["translation"],
             }
+            desc = str(speakers_desc.get(seg["speaker"]) or "").strip()
+            if desc:
+                item["speaker_description"] = desc
+            if seg.get("source") and (refine or (not is_same and seg["source"] != seg["translation"])):
+                item["source"] = seg["source"]
+            item.update(_neighbor_context(lines, idx))
+            payload_items.append(item)
+        label_range = (
+            f"line {batch_indices[0] + 1}"
+            if len(batch_indices) == 1
+            else f"lines {start_pos + 1}–{start_pos + len(batch_indices)} of {len(chosen)}"
         )
-
-    global_cfg = load_llm_settings()
-    use_global_llm = not str(api_key or "").strip() and global_cfg.provider != PROVIDER_GEMINI
-    chosen_gemini = gemini_model if gemini_model in GEMINI_PROMPT_MODELS else global_cfg.gemini_model
-    mode = (
-        breeze_script.TRANSLATE_MODE_LINE_BY_LINE
-        if len(breeze_items) <= 2
-        else breeze_script.TRANSLATE_MODE_SINGLE
-    )
-    writer_cfg = (
-        {"backend": "global"}
-        if use_global_llm
-        else {"backend": "Gemini", "model": chosen_gemini, "gemini_api_key": str(api_key or "")}
-    )
-    selected_breeze_model = (
-        breeze_script.BREEZE_TRANSLATE_GLOBAL_MODEL
-        if use_global_llm
-        else (chosen_gemini if gemini_model in GEMINI_PROMPT_MODELS else None)
-    )
-
-    adapted_list = yield from blocking(
-        "Translating Drama 3 cues to Breeze-TTS-2"
-        if from_drama3_count == len(chosen)
-        else f"Enhancing {len(chosen)} line(s) for Breeze-TTS-2",
-        lambda report: breeze_script.adapt_drama3_lines_for_breeze(
-            breeze_items,
-            runtime=runtime,
-            writer_config=writer_cfg,
-            language_hint=lang,
-            use_llm=has_key,
-            mode=mode,
-            model=selected_breeze_model,
-            progress=report,
-            translate_all_lines=True,
-        ),
-    )
+        if refine:
+            batch_map = yield from blocking(
+                f"Refining and enhancing {label_range} with Drama 3 audio tags",
+                lambda _report, payload_items=payload_items: _request_drama3_refine_batch(
+                    payload_items,
+                    model=gemini_model,
+                    api_key=api_key,
+                    target_language=lang,
+                    same=is_same,
+                    style=resolved_style,
+                    notes=cleaned_notes,
+                    shorten_lines=bool(shorten_lines),
+                    readings=bool(readings),
+                ),
+            )
+            for idx in batch_indices:
+                old_plain = lines[idx]["translation"]
+                raw_tr, raw_d3 = batch_map.get(str(idx), ("", ""))
+                refined_plain = strip_drama3_to_plain(raw_tr) if raw_tr.strip() else ""
+                if not refined_plain and raw_d3.strip():
+                    refined_plain = strip_drama3_to_plain(raw_d3)
+                refined_plain = refined_plain or old_plain
+                refined_translations[idx] = refined_plain
+                cleaned = clean_drama3_text(raw_d3, plain_fallback=refined_plain, verify_words=True)
+                if cleaned:
+                    drama3_results[idx] = cleaned
+                elif raw_d3.strip():
+                    rejected_drama3 += 1
+                    drama3_results[idx] = refined_plain
+                else:
+                    drama3_results[idx] = refined_plain
+        else:
+            batch_map = yield from blocking(
+                f"Enhancing {label_range} with Drama 3 audio tags",
+                lambda _report, payload_items=payload_items: _request_drama3_batch(
+                    payload_items,
+                    model=gemini_model,
+                    api_key=api_key,
+                    target_language=lang,
+                ),
+            )
+            for idx in batch_indices:
+                plain = lines[idx]["translation"]
+                raw_val = batch_map.get(str(idx), "")
+                cleaned = clean_drama3_text(raw_val, plain_fallback=plain, verify_words=True)
+                if cleaned:
+                    drama3_results[idx] = cleaned
+                elif raw_val.strip():
+                    rejected_drama3 += 1
+                    drama3_results[idx] = plain
+                else:
+                    drama3_results[idx] = plain
 
     patch_map = {}
-    rule_only = True
-    for idx, adapted in zip(chosen, adapted_list):
-        if adapted.source_mode != "rule":
-            rule_only = False
-        fields: dict[str, str] = {
-            "breeze_text": adapted.text,
-            "breeze_instructions": adapted.instructions,
-        }
-        if idx in drama3_results:
-            fields["drama3_text"] = drama3_results[idx]
+    for idx in chosen:
+        if idx not in drama3_results:
+            continue
+        fields: dict[str, str] = {"drama3_text": drama3_results[idx]}
         if refine and refined_translations.get(idx):
             fields["translation"] = refined_translations[idx]
         patch_map[(idx, *_enhancement_identity(lines[idx]))] = fields
-
     applied = _save_enhancements(session, patch_map)
     session = sessions.load(runtime, session_id)
-    updated_count = (
-        sum(
+    note = f" ({rejected_drama3} kept plain because wording changed)" if rejected_drama3 else ""
+    if refine:
+        updated_count = sum(
             1
             for idx in chosen
             if refined_translations.get(idx) and refined_translations[idx] != lines[idx]["translation"]
         )
-        if refine
-        else 0
-    )
-    if resolved_target == ENHANCE_BOTH:
-        msg = (
-            f"Refined and enhanced {applied} line(s) for both Drama 3 and Breeze-TTS-2 "
-            f"({updated_count} translation(s) updated)."
-            if refine
-            else f"Enhanced {applied} line(s) for both Drama 3 and Breeze-TTS-2."
+        yield (
+            session,
+            f"Refined and enhanced {applied} line(s) for Drama 3 ({updated_count} translation(s) updated){note}.",
         )
-    elif refine:
-        msg = f"Refined and enhanced {applied} line(s) for Breeze-TTS-2 ({updated_count} translation(s) updated)."
-    elif from_drama3_count == len(chosen):
-        via = " (rule-based)" if rule_only and not has_key else ""
-        msg = f"Translated {applied} Drama 3 line(s) into Breeze-TTS-2 direction and tags{via}."
     else:
-        msg = f"Enhanced {applied} line(s) for Breeze-TTS-2."
-    yield session, msg
+        yield session, f"Enhanced {applied} line(s) for Drama 3{note}. Plain translations stay unchanged."

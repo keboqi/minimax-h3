@@ -82,8 +82,6 @@ from h3_node_patches import (
 from h3_requirements import (
     H3_AUDIO_T8_REPO,
     H3_AUDIO_T8_REF,
-    BREEZE_TTS2_COMFY_REPO,
-    BREEZE_TTS2_COMFY_REF,
     DRAMA3_REPO,
     DRAMA3_REF,
     RECAVSR_REPO,
@@ -1021,9 +1019,6 @@ def sync_external_nodes(
         )),
         (H3_AUDIO_T8_REPO, comfy / "custom_nodes" / "minimax-h3-audio-T8", H3_AUDIO_T8_REF, (
             "__init__.py", "h3_t8/nodes.py", "h3_t8/conditioning.py", "h3_t8/core.py",
-        )),
-        (BREEZE_TTS2_COMFY_REPO, comfy / "custom_nodes" / "ComfyUI-Breeze-TTS-2", BREEZE_TTS2_COMFY_REF, (
-            "__init__.py", "nodes.py", "loader.py", "runtime.py",
         )),
         (RECAVSR_REPO, comfy / "custom_nodes" / "ComfyUI-ReCaVSR", RECAVSR_REF, ("__init__.py", "nodes.py")),
         (NEMOTRON_IMAGE_REPO, comfy / "custom_nodes" / "ComfyUI-Nemotron-Image", NEMOTRON_IMAGE_REF,

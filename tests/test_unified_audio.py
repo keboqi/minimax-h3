@@ -1,4 +1,4 @@
-"""Unit and integration tests for Unified Audio (`h3_app/audio/`, `/audio/`, and `Breeze-TTS-2`)."""
+"""Unit and integration tests for Unified Audio (`h3_app/audio/`, `/audio/`, and `ZONOS3-Small`)."""
 
 from __future__ import annotations
 
@@ -14,162 +14,48 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from h3_app.audio import align as audio_align
-from h3_app.audio import breeze_script
-from h3_app.audio import breeze_tags
 from h3_app.audio import library as audio_library
 from h3_app.audio import pcm as audio_pcm
+from h3_app.audio import zonos3_script
 from h3_app.audio.serving import (
-    BACKEND_COMFYUI,
+    BACKEND_REMOTE,
     BACKEND_SGLANG_OMNI,
-    BACKEND_VLLM_OMNI,
-    BreezeServingSettings,
-    ComfyBreezeServer,
-    OmniBreezeServer,
-    default_breeze_settings,
-    load_breeze_settings,
-    resolve_breeze_server,
-    save_breeze_settings,
+    BACKEND_ZONOS3_SERVE,
+    PRECISION_NVFP4,
+    Zonos3Server,
+    Zonos3ServingSettings,
+    default_zonos3_settings,
+    load_zonos3_settings,
+    resolve_zonos3_server,
+    save_zonos3_settings,
 )
 from h3_app.config import RuntimeConfig
 from h3_app.jobs import JOBS
-from h3_app.workflows.breeze_tts2 import build_breeze_tts2_comfy_graph
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.audio import AudioPageServices, AudioPageState, install_audio_page
 
 
-class BreezeTagsAndScriptAdapterTests(unittest.TestCase):
-    def test_official_34_events_cover_english_and_simplified_chinese(self):
-        self.assertEqual(len(breeze_tags.BREEZE_CANONICAL_EVENTS), 34)
-        self.assertEqual(set(breeze_tags.BREEZE_TAGS_EN), set(breeze_tags.BREEZE_TAGS_ZH))
-        for tag in breeze_tags.BREEZE_TAGS_EN.values():
-            self.assertTrue(tag.startswith("(") and tag.endswith(")"), tag)
-        for tag in breeze_tags.BREEZE_TAGS_ZH.values():
-            self.assertTrue(tag.startswith("[") and tag.endswith("]"), tag)
-
-    def test_normalize_tags_prevents_mixed_en_zh_syntax_and_strips_cleanly(self):
-        en = breeze_tags.normalize_breeze_tags("Hello [叹气] world (laugh) and (clear throat)!", "en")
-        self.assertEqual(en, "Hello (sighs) world (laughs) and (clears throat)!")
-        self.assertEqual(breeze_tags.strip_breeze_tags(en), "Hello world and !")
-
-        zh = breeze_tags.normalize_breeze_tags("没想到过了这么久 (sigh) 你还记得 [清嗓子] 我的声音。", "zh")
-        self.assertEqual(zh, "没想到过了这么久 [叹气] 你还记得 [清嗓] 我的声音。")
-        self.assertEqual(breeze_tags.strip_breeze_tags(zh), "没想到过了这么久 你还记得 我的声音。")
-
-    def test_deterministic_and_llm_drama3_to_breeze_script_adaptation(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
-                "COMFY_DIR": str(root / "comfy"),
-                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
-            })
-            en_adapted = breeze_script.adapt_line_deterministic(
-                " <behind_door> [hushed, uneasy] They cut channel four, [sighs] <whisper>do not answer.</whisper> <#0.6#>",
-                line_id="0",
-                speaker="Clara",
-            )
-            self.assertEqual(en_adapted.language, "en")
-            self.assertIn("hushed, uneasy", en_adapted.instructions)
-            self.assertIn("(sighs)", en_adapted.text)
-            self.assertIn("(whispers)", en_adapted.text)
-            self.assertNotIn("<behind_door>", en_adapted.text)
-            self.assertNotIn("[hushed", en_adapted.text)
-
-            zh_adapted = breeze_script.adapt_line_deterministic(
-                "[压低声音，不安] 银行{yin2 hang2}信号断了，[叹气] <whisper>别回答。</whisper>",
-                line_id="1",
-                speaker="林克拉",
-            )
-            self.assertEqual(zh_adapted.language, "zh")
-            self.assertIn("压低声音", zh_adapted.instructions)
-            self.assertIn("银行信号断了", zh_adapted.text)
-            self.assertIn("[叹气]", zh_adapted.text)
-            self.assertIn("[耳语]", zh_adapted.text)
-            self.assertNotIn("{yin2", zh_adapted.text)
-
-            # LLM JSON mode + caching check
-            fake_llm_reply = json.dumps({
-                "items": [{
-                    "id": "c1",
-                    "language": "zh",
-                    "instructions": "以紧张压低的语气轻声警告，带着克制的不安。",
-                    "text": "第四频道失联了，[叹气] 千万别回应信标。",
-                }]
-            }, ensure_ascii=False)
-            with patch("h3_app.audio.breeze_script.common.write_prompt", return_value=(fake_llm_reply, "Enhanced")) as mocked:
-                first = breeze_script.adapt_drama3_lines_for_breeze(
-                    [{"id": "c1", "speaker": "林克拉", "text": "[uneasy] 第四频道失联了，[sighs] 千万别回应信标。"}],
-                    runtime=runtime,
-                    writer_config={"gemini_api_key": "test-key"},
-                )
-                self.assertEqual(mocked.call_count, 1)
-                self.assertEqual(first[0].source_mode, "llm")
-                self.assertEqual(first[0].text, "第四频道失联了，[叹气] 千万别回应信标。")
-
-                # Second call hits SHA-256 disk cache without calling LLM again
-                second = breeze_script.adapt_drama3_lines_for_breeze(
-                    [{"id": "c1", "speaker": "林克拉", "text": "[uneasy] 第四频道失联了，[sighs] 千万别回应信标。"}],
-                    runtime=runtime,
-                    writer_config={"gemini_api_key": "test-key"},
-                )
-                self.assertEqual(mocked.call_count, 1)
-                self.assertEqual(second[0].source_mode, "cache")
-
-
-class BreezeWorkflowAndServingTests(unittest.TestCase):
-    def test_comfy_graph_switches_between_design_clone_and_direction(self):
-        design_graph, save_id = build_breeze_tts2_comfy_graph(
-            text="(sighs) Hello there.",
-            instruction="Warm female alto narrator.",
+class Zonos3ServingAndProvisioningTests(unittest.TestCase):
+    def test_drama3_auto_adaptation_preserves_brackets_and_converts_xml_and_pauses(self):
+        adapted = zonos3_script.adapt_drama3_text_for_zonos3(
+            "<behind_door> [hushed, uneasy] They cut channel four, [sighs] <whisper>do not answer.</whisper> <#0.6#>"
         )
-        self.assertEqual(design_graph["1"]["inputs"]["model"], "bf16 (best quality)")
-        self.assertEqual(design_graph["3"]["class_type"], "BreezeTTS2VoiceDesign")
-        self.assertEqual(design_graph[save_id]["class_type"], "SaveAudio")
+        self.assertIn("[hushed, uneasy]", adapted)
+        self.assertIn("[sighs]", adapted)
+        self.assertIn("[whispering] do not answer.", adapted)
+        self.assertIn("[pause:0.6]", adapted)
+        self.assertNotIn("<behind_door>", adapted)
+        self.assertNotIn("<whisper>", adapted)
 
-        clone_graph, _ = build_breeze_tts2_comfy_graph(
-            text="Hello there.",
-            reference_audio="breeze_comfy/ref.wav",
-            reference_transcript="Exact reference words.",
-        )
-        self.assertEqual(clone_graph["3"]["class_type"], "BreezeTTS2VoiceClone")
-
-        dir_graph, _ = build_breeze_tts2_comfy_graph(
-            text="(whispers) Keep quiet.",
-            instruction="Whisper tensely.",
-            reference_audio="breeze_comfy/ref.wav",
-            reference_transcript="Exact reference words.",
-        )
-        self.assertEqual(dir_graph["3"]["class_type"], "BreezeTTS2VoiceDirection")
-
-    def test_defaults_to_comfyui_and_bf16(self):
-        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("H3_BREEZE_")}
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, clean_env, clear=True):
-            root = Path(tmp)
-            store = WorkspaceStore(root / "ws")
-            defaults = default_breeze_settings()
-            self.assertEqual(defaults.backend, BACKEND_COMFYUI)
-            self.assertEqual(defaults.comfy_model, "breeze_tts2_bf16")
-            self.assertEqual(BreezeServingSettings().backend, BACKEND_COMFYUI)
-            self.assertEqual(BreezeServingSettings().comfy_model, "breeze_tts2_bf16")
-            loaded = load_breeze_settings(store=store)
-            self.assertEqual(loaded.backend, BACKEND_COMFYUI)
-            self.assertEqual(loaded.comfy_model, "breeze_tts2_bf16")
-            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
-                "COMFY_DIR": str(root / "comfy"),
-                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
-            })
-            server = resolve_breeze_server(runtime, loaded)
-            self.assertIsInstance(server, ComfyBreezeServer)
-            self.assertEqual(server.model_key, "breeze_tts2_bf16")
-
-    def test_omni_payload_and_settings_roundtrip(self):
+    def test_zonos3_settings_roundtrip_and_payload(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = WorkspaceStore(root / "ws")
-            saved = save_breeze_settings(
-                BreezeServingSettings(backend=BACKEND_SGLANG_OMNI, comfy_model="breeze_tts2_bf16", omni_port=8091),
+            saved = save_zonos3_settings(
+                Zonos3ServingSettings(backend=BACKEND_SGLANG_OMNI, precision=PRECISION_NVFP4, port=8091),
                 store=store,
             )
-            loaded = load_breeze_settings(store=store)
+            loaded = load_zonos3_settings(store=store)
             self.assertEqual(loaded, saved)
             self.assertEqual(loaded.backend_label, "SGLang-Omni")
 
@@ -179,83 +65,44 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
             })
             ref_wav = root / "ref.wav"
             audio_pcm.write_wav(np.zeros(2400, dtype=np.float32), 24000, ref_wav)
-            srv = OmniBreezeServer(runtime, BreezeServingSettings(backend=BACKEND_VLLM_OMNI))
+            srv = Zonos3Server(runtime, Zonos3ServingSettings(backend=BACKEND_REMOTE, url="http://127.0.0.1:8098"))
+            srv.register_voice = lambda *_a, **_k: None
             payload = srv.payload(
-                text="(laughs) Welcome back!",
+                text="[laughs] Welcome back!",
                 reference=ref_wav,
                 transcript="Reference sample.",
                 max_new_tokens=512,
                 sampling={
                     "instructions": "Speak cheerfully.",
-                    "guidance_scale": 2.5,
-                    "temperature": 0.9,
-                    "top_p": 0.95,
-                    "top_k": 50,
+                    "reference_cfg": 2.0,
+                    "temperature": 0.75,
+                    "top_p": 0.69,
+                    "top_k": 80,
                     "seed": 42,
                 },
             )
-            self.assertEqual(payload["model"], "BreezeBlue/Breeze-TTS-2")
+            self.assertEqual(payload["model"], "zyphra/ZONOS3-Small")
             self.assertEqual(payload["instructions"], "Speak cheerfully.")
             self.assertEqual(payload["ref_text"], "Reference sample.")
             self.assertTrue(payload["ref_audio"].startswith("data:audio/wav;base64,"))
             self.assertEqual(payload["seed"], 42)
-            self.assertEqual(
-                payload["extra_params"],
-                {"guidance_scale": 2.5, "temperature": 0.9, "top_p": 0.95, "top_k": 50},
-            )
-            self.assertNotIn("guidance_scale", payload)
+            self.assertEqual(payload["reference_cfg"], 2.0)
 
-    def test_unsuccessful_omni_wake_leaves_server_asleep(self):
-        from types import SimpleNamespace
-
-        server = OmniBreezeServer(None, BreezeServingSettings(backend=BACKEND_VLLM_OMNI))
-        server.sleeping = True
-        with patch("requests.post", side_effect=[SimpleNamespace(status_code=404),
-                                                 SimpleNamespace(status_code=503)]):
-            self.assertFalse(server.wake())
-            self.assertTrue(server.sleeping)
-        with patch("requests.post", return_value=SimpleNamespace(status_code=200)) as post:
-            self.assertTrue(server.wake())
-            self.assertFalse(server.sleeping)
-            urls = [call.args[0] for call in post.call_args_list]
-            self.assertEqual(urls, [f"{server.base_url}/v1/omni/wakeup", f"{server.base_url}/resume"])
-
-        # Tolerate /resume returning 404 (e.g. external non-dev endpoint), fail on 500.
-        server.sleeping = True
-        with patch("requests.post", side_effect=[SimpleNamespace(status_code=200),
-                                                 SimpleNamespace(status_code=404)]):
-            self.assertTrue(server.wake())
-            self.assertFalse(server.sleeping)
-
-        server.sleeping = True
-        with patch("requests.post", side_effect=[SimpleNamespace(status_code=200),
-                                                 SimpleNamespace(status_code=500)]):
-            self.assertFalse(server.wake())
-            self.assertTrue(server.sleeping)
-
-    def test_breeze_provisioning_wired_into_requirements_setup_and_modal(self):
+    def test_zonos3_provisioning_wired_into_requirements_and_modal(self):
         import h3_requirements
 
-        reqs = h3_requirements.BREEZE_OMNI_REQUIREMENTS
-        self.assertTrue(any(r.startswith("vllm==") for r in reqs), reqs)
-        self.assertTrue(
-            any(r.startswith("vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@") for r in reqs),
-            reqs,
-        )
-        self.assertFalse(any("huggingface-hub<2" in r or "<2" in r for r in reqs if "huggingface-hub" in r), reqs)
+        self.assertEqual(h3_requirements.ZONOS3_HF_REPO, "Zyphra/ZONOS3-Small")
+        cmds = h3_requirements.zonos3_install_commands(Path("/opt/h3/zonos3-venv"))
+        self.assertEqual(cmds[0][:2], ["uv", "venv"])
+        joined = " ".join(" ".join(c) for c in cmds)
+        self.assertIn("Zyphra/ZONOS3-Small", joined)
 
         root = Path(__file__).resolve().parents[1]
-        setup_src = (root / "setup_h3.py").read_text(encoding="utf-8")
-        self.assertIn("BREEZE_TTS2_COMFY_REPO", setup_src)
-        self.assertIn("ComfyUI-Breeze-TTS-2", setup_src)
-
         modal_src = (root / "modal_h3.py").read_text(encoding="utf-8")
-        self.assertIn("BREEZE_TTS2_COMFY_REPO", modal_src)
-        self.assertIn("ComfyUI-Breeze-TTS-2", modal_src)
+        self.assertIn("H3_ZONOS3_DATA", modal_src)
+        self.assertIn("QUACK_CACHE_DIR", modal_src)
         self.assertIn("H3_VLLM_OMNI_VENV", modal_src)
-        self.assertIn("H3_BREEZE_OMNI_VENV", modal_src)
         self.assertIn("vllm_omni_install_commands", modal_src)
-        self.assertIn("VLLM_OMNI_TARGET_DEVICE=cuda", modal_src)
 
     def test_vllm_omni_install_cleans_legacy_haru_plugin_and_verifies_native_haru(self):
         import h3_requirements
@@ -271,7 +118,6 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
         self.assertNotIn("haru-speech-vllm @", joined)
         self.assertIn("find_spec('haru_vllm') is None", h3_requirements.VLLM_OMNI_SMOKE)
         self.assertIn("haru_122b_nvfp4.yaml", h3_requirements.VLLM_OMNI_SMOKE)
-        self.assertIn("breeze_tts_2.yaml", h3_requirements.VLLM_OMNI_SMOKE)
         compile(h3_requirements.VLLM_OMNI_SMOKE, "<vllm-omni-smoke>", "exec")
 
 
@@ -310,14 +156,15 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertNotIn(".h3-workspace", index_res.text)
             for required_id in (
                 "runtime-popover",
-                "runtime-breeze-controls",
+                "runtime-zonos3-controls",
                 "runtime-drama3-controls",
                 "runtime-info-controls",
                 "tts-source-qwen",
                 "tts-lang-select",
                 "tts-drama3-params",
                 "tts-qwen-script-tip",
-                "tts-adapt-banner",
+                "tr-zonos3-options",
+                "tr-zonos3-qa-box",
                 "sm-use",
                 "btn-sm-duck-toggle",
                 "sm-duck-box",
@@ -343,7 +190,8 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertEqual(boot["modes"], ["tts", "voice_design", "music", "sfx", "transcribe", "align"])
             self.assertEqual(client.post("/audio/api/state", json={"mode": "song"}).json()["mode"], "music")
             self.assertEqual(boot["state"]["voice_design"]["group"], "")
-            self.assertEqual(len(boot["breeze_tags"]["en"]), 34)
+            self.assertIn("zonos3_serving", boot)
+            self.assertTrue(boot["zonos3_qa_presets"])
             self.assertEqual(len(boot["qwen_languages"]), 11)
             self.assertIn("Japanese", boot["qwen_languages"])
             self.assertIn("backend_choices", boot["drama3_serving"])
@@ -406,10 +254,10 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertEqual(del_grp_res.status_code, 200)
             self.assertNotIn("Night Signal", soundstage_speakers.list_groups(runtime))
 
-            srv_res = client.post("/audio/api/serving/breeze", json={"backend": BACKEND_COMFYUI, "sleep_mode": "off"})
+            srv_res = client.post("/audio/api/serving/zonos3", json={"backend": BACKEND_REMOTE, "precision": PRECISION_NVFP4})
             self.assertEqual(srv_res.status_code, 200)
-            self.assertEqual(srv_res.json()["backend"], BACKEND_COMFYUI)
-            self.assertEqual(srv_res.json()["sleep_mode"], "off")
+            self.assertEqual(srv_res.json()["backend"], BACKEND_REMOTE)
+            self.assertEqual(srv_res.json()["precision"], PRECISION_NVFP4)
 
             drama_srv_res = client.post(
                 "/audio/api/serving/drama3",
@@ -456,7 +304,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             # Session take A/B tracking and cleanup
             owner_id = Path(uploaded["path"]).parent.parent.name
             takes_a = state.record_take(
-                owner_id, kind="tts", title="Take 1", meta="Breeze-TTS-2", audio_path=sample_wav, duration_seconds=1.0,
+                owner_id, kind="tts", title="Take 1", meta="ZONOS3-Small", audio_path=sample_wav, duration_seconds=1.0,
             )
             takes_b = state.record_take(
                 owner_id, kind="tts", title="Take 2", meta="Drama 3", audio_path=uploaded["path"], duration_seconds=1.0,
@@ -468,13 +316,6 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             del_take = client.post("/audio/api/takes/delete", json={"id": takes_b[0]["id"]})
             self.assertEqual(del_take.status_code, 200)
             self.assertEqual(len(del_take.json()["recent_takes"]), 1)
-
-            adapt_res = client.post(
-                "/audio/api/breeze-adapt",
-                json={"script": "Maya: [whispering] Hold still! [sighs]", "use_llm": False},
-            )
-            self.assertEqual(adapt_res.status_code, 200)
-            self.assertIn("(sighs)", adapt_res.json()["items"][0]["text"])
 
             # Live word-boundary nudge reformatting endpoint
             fmt_res = client.post("/audio/api/align/format", json={
@@ -600,7 +441,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                     runtime,
                     engine=audio_tts.ENGINE_DRAMA3,
                     instructions="hushed, uneasy",
-                    guidance_scale=4.0,
+                    instruction_cfg=2.0,
                     temperature=1.0,
                     top_p=0.9,
                     top_k=0,
@@ -674,16 +515,16 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertIn("if (!run.active)", js_res.text)
             self.assertNotIn("if (run.done)", js_res.text)
 
-            # Fake Breeze server producing a valid 1-second 24 kHz tone so both vLLM-Omni and ComfyUI paths run.
+            # Fake ZONOS3-Small server producing a valid 1-second 24 kHz tone.
             tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 440, 24000, dtype=np.float32))).astype(np.float32)
             tone_wav = audio_pcm.encode_wav(tone, 24000)
             seen_jobs: list[tuple[str, str]] = []
             voice_seeds = set()
 
-            class _FakeBreezeServer:
-                label = "FakeBreeze"
-                max_workers = 2
-                take_engine_id = "fake:breeze"
+            class _FakeZonos3Server:
+                label = "FakeZonos3"
+                max_workers = 4
+                take_engine_id = "fake:zonos3"
 
                 def ensure_ready(self, *_a, **_kw):
                     job = CURRENT_JOB.get()
@@ -701,15 +542,14 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                         voice_seeds.add(payload["sampling"]["seed"])
                     return tone_wav
 
-            # 1. /audio/api/tts succeeds for Breeze-TTS-2 across both vLLM-Omni and ComfyUI settings.
-            with patch("h3_app.audio.tts.resolve_breeze_server", return_value=_FakeBreezeServer()):
-                for backend in (BACKEND_VLLM_OMNI, BACKEND_COMFYUI):
-                    save_breeze_settings(BreezeServingSettings(backend=backend), store=store)
+            # 1. /audio/api/tts succeeds for ZONOS3-Small across backends.
+            with patch("h3_app.audio.tts.resolve_zonos3_server", return_value=_FakeZonos3Server()):
+                for backend in (BACKEND_ZONOS3_SERVE, BACKEND_REMOTE):
+                    save_zonos3_settings(Zonos3ServingSettings(backend=backend), store=store)
                     started = client.post("/audio/api/tts", json={
-                        "engine": "breeze_tts2",
-                        "text": "Hello from Breeze.",
+                        "engine": "zonos3_small",
+                        "text": "Hello [sighs] from ZONOS3-Small.",
                         "instructions": "Warm narrator.",
-                        "language": "en",
                         "align_output": False,
                     })
                     self.assertEqual(started.status_code, 200)
@@ -719,13 +559,13 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                     self.assertFalse(finished["active"])
                     self.assertTrue(finished["done"])
                     self.assertIsNotNone(finished["payload"])
-                    self.assertEqual(finished["payload"]["engine"], "breeze_tts2")
+                    self.assertEqual(finished["payload"]["engine"], "zonos3_small")
                     audio_res = client.get(finished["payload"]["audio_url"])
                     self.assertEqual(audio_res.status_code, 200)
 
-                # 2. /audio/api/voice-design succeeds for Breeze-TTS-2 and returns candidate takes.
+                # 2. /audio/api/voice-design succeeds for ZONOS3-Small and returns candidate takes.
                 vd_started = client.post("/audio/api/voice-design", json={
-                    "engine": "Breeze-TTS-2",
+                    "engine": "ZONOS3-Small",
                     "description": "Warm documentary baritone.",
                     "preview_text": "Welcome back to Night Signal.",
                     "count": 2,
@@ -774,14 +614,14 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 self.assertEqual(client.get(result["payload"]["audio_url"]).status_code, 200)
 
             # 3. Backend errors settle cleanly (active=False, done=True) and preserve the error message.
-            class _FailingBreezeServer(_FakeBreezeServer):
+            class _FailingZonos3Server(_FakeZonos3Server):
                 def ensure_ready(self, *_a, **_kw):
-                    raise H3Error("ComfyUI-Breeze-TTS-2 is not installed.")
+                    raise H3Error("ZONOS3-Small endpoint is not reachable.")
 
-            with patch("h3_app.audio.tts.resolve_breeze_server", return_value=_FailingBreezeServer()):
+            with patch("h3_app.audio.tts.resolve_zonos3_server", return_value=_FailingZonos3Server()):
                 failed_start = client.post("/audio/api/tts", json={
-                    "engine": "breeze_tts2",
-                    "text": "Hello from Breeze.",
+                    "engine": "zonos3_small",
+                    "text": "Hello from ZONOS3-Small.",
                     "align_output": False,
                 })
                 self.assertEqual(failed_start.status_code, 200)
@@ -789,7 +629,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 self.assertFalse(failed_run["active"])
                 self.assertTrue(failed_run["done"])
                 self.assertEqual(failed_run["status"], "Stopped.")
-                self.assertEqual(failed_run["error"], "ComfyUI-Breeze-TTS-2 is not installed.")
+                self.assertEqual(failed_run["error"], "ZONOS3-Small endpoint is not reachable.")
 
 
 class AudioTranscribeBackendTests(unittest.TestCase):

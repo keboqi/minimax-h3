@@ -1758,7 +1758,7 @@ def selftest() -> None:
         "ltx25_cq_video_enhancer_rank128",
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
-        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS, *BREEZE_TTS2_COMFY_MODEL_KEYS,
+        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,
         *(key for pair in QWEN_IMAGE21_PROMPT_ENHANCERS.values() for key in pair),
         "lightvae_encoder", "lightvae_decoder", "lightvae_decoder_int8",
         "veda_t2va",

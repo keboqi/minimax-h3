@@ -155,9 +155,6 @@ def readiness_payload(session: sessions.Session) -> dict:
         "untranslated": sum(not s["translation"] and s.get("dub", True) for s in lines),
         "speakers": len({s["speaker"] for s in lines}),
         "drama3_enhanced": sum(bool(s.get("drama3_text")) and s.get("dub", True) for s in lines),
-        "breeze_enhanced": sum(
-            bool(s.get("breeze_text") or s.get("breeze_instructions")) and s.get("dub", True) for s in lines
-        ),
         "voice_overrides": sum(bool(s.get("voice")) and s.get("dub", True) for s in lines),
         "failed": sorted(pipeline.take_problems(session)),
         "rushed": sorted(pipeline.timing_problems(session)),

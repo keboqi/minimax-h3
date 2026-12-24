@@ -1,0 +1,247 @@
+"""Unit tests for ZONOS3-Small serving, Drama 3 auto-adaptation, ASR, translation, and Audio QA."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import wave
+
+import numpy as np
+import pytest
+
+from h3_app.audio import transcribe as audio_transcribe
+from h3_app.audio import tts as audio_tts
+from h3_app.audio import voice_design as audio_vd
+from h3_app.audio.serving import (
+    BACKEND_REMOTE,
+    BACKEND_SGLANG_OMNI,
+    BACKEND_ZONOS3_SERVE,
+    PRECISION_NVFP4,
+    PRECISION_Q8,
+    Zonos3Server,
+    Zonos3ServingSettings,
+    validate_zonos3_settings,
+)
+from h3_app.audio.zonos3_script import (
+    DESCRIPTIVE_ASR_PROMPT,
+    adapt_drama3_text_for_zonos3,
+    build_zonos3_segments,
+    format_turns_as_drama3_script,
+    format_turns_as_zonos3_multispeaker,
+    has_zonos3_pause_tags,
+    parse_zonos3_transcript,
+    strip_speech_tags,
+)
+from h3_app.errors import H3Error
+
+
+def _write_test_wav(path: Path, seconds: float = 0.5, rate: int = 16000) -> Path:
+    n = int(seconds * rate)
+    samples = (np.sin(np.linspace(0, 20 * np.pi, n)) * 8000).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(samples.tobytes())
+    return path
+
+
+def _fake_runtime(tmp_path: Path):
+    out = tmp_path / "outputs"
+    out.mkdir(parents=True, exist_ok=True)
+    comfy = tmp_path / "ComfyUI"
+    comfy.mkdir(parents=True, exist_ok=True)
+    return SimpleNamespace(
+        script_dir=tmp_path,
+        comfy_dir=comfy,
+        output_dir=out,
+        outputs_dir=out,
+        input_dir=comfy / "input",
+        request_timeout=30.0,
+        generation_timeout=60.0,
+    )
+
+
+def test_drama3_to_zonos3_auto_adaptation():
+    raw = (
+        "<phone_call> We thought the signal faded, [hushed, uneasy] "
+        "<whisper>channel four wakes up</whisper> <#0.8#> [sighs] <#0.2#> "
+        "还{huan2} Siobhan{SH IH0 V AO1 N}!"
+    )
+    adapted = adapt_drama3_text_for_zonos3(raw)
+    assert "[hushed, uneasy]" in adapted
+    assert "[whispering] channel four wakes up" in adapted
+    assert "[pause:0.8]" in adapted
+    assert "0.2" not in adapted
+    assert "[sighs]" in adapted
+    assert "还" in adapted and "{huan2}" not in adapted
+    assert "Siobhan" in adapted and "SH IH0" not in adapted
+    assert "<phone_call>" not in adapted
+    assert "<whisper>" not in adapted
+    assert has_zonos3_pause_tags(adapted) is True
+
+    plain = strip_speech_tags(raw)
+    assert "[" not in plain and "<" not in plain and "{" not in plain
+    assert "channel four wakes up" in plain
+
+
+def test_parse_zonos3_descriptive_and_speaker_transcript():
+    raw = (
+        "[Speaker 1: male]\n"
+        "[loud, demanding] Where's my super suit?\n"
+        "[Speaker 2: female]\n"
+        "[flat, exasperated] What?\n"
+    )
+    turns = parse_zonos3_transcript(raw)
+    assert len(turns) == 2
+    assert turns[0].speaker == "speaker1"
+    assert turns[0].speaker_trait == "male"
+    assert "[loud, demanding]" in turns[0].tagged_text
+    assert turns[0].plain_text == "Where's my super suit?"
+    assert turns[1].speaker == "speaker2"
+    assert turns[1].plain_text == "What?"
+
+    drama3_script = format_turns_as_drama3_script(turns, include_tags=True)
+    assert "speaker1: [loud, demanding] Where's my super suit?" in drama3_script
+    assert "speaker2: [flat, exasperated] What?" in drama3_script
+
+    zonos_multi = format_turns_as_zonos3_multispeaker(turns, include_tags=True)
+    assert "[speaker:1] [loud, demanding] Where's my super suit?" in zonos_multi
+    assert "[speaker:2] [flat, exasperated] What?" in zonos_multi
+
+    segs = build_zonos3_segments(turns, 10.0, include_tags=True)
+    assert len(segs) == 2
+    assert segs[0]["start"] == 0.0
+    assert segs[-1]["end"] == 10.0
+    assert segs[0]["speaker"] == "speaker1"
+
+
+def test_zonos3_serving_settings_validation():
+    cfg = validate_zonos3_settings(
+        Zonos3ServingSettings(
+            backend=BACKEND_ZONOS3_SERVE,
+            precision=PRECISION_NVFP4,
+            port=8098,
+            max_streams=16,
+            kv_pages=1024,
+        )
+    )
+    assert cfg.backend == BACKEND_ZONOS3_SERVE
+    assert cfg.precision == PRECISION_NVFP4
+    assert cfg.resolved_url == "http://127.0.0.1:8098"
+    assert not cfg.is_remote
+
+    remote = validate_zonos3_settings(
+        Zonos3ServingSettings(
+            backend=BACKEND_REMOTE,
+            precision=PRECISION_Q8,
+            url="https://api.zyphra.com/",
+            api_key="zk-test",
+        )
+    )
+    assert remote.is_remote
+    assert remote.resolved_url == "https://api.zyphra.com"
+
+    with pytest.raises(H3Error):
+        validate_zonos3_settings(Zonos3ServingSettings(backend=BACKEND_SGLANG_OMNI, url="ftp://bad"))
+
+
+def test_zonos3_server_payload_and_engine_normalization(tmp_path: Path):
+    assert audio_tts.normalize_speech_engine("zonos3") == audio_tts.ENGINE_ZONOS3
+    assert audio_tts.normalize_speech_engine("Zyphra/ZONOS3-Small") == audio_tts.ENGINE_ZONOS3
+
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_REMOTE, url="http://localhost:8098"))
+    ref_wav = _write_test_wav(tmp_path / "ref.wav")
+    # Force inline ref_audio fallback (no live server to register voice)
+    srv.register_voice = lambda *_a, **_k: None  # type: ignore[method-assign]
+    payload = srv.payload(
+        text="[sighs] Hello [pause:0.5] world.",
+        reference=ref_wav,
+        transcript="Reference words.",
+        max_new_tokens=512,
+        sampling={
+            "instructions": "Close miked studio voice",
+            "reference_cfg": 2.0,
+            "tag_cfg": 1.5,
+            "pauses": True,
+            "seed": 42,
+        },
+    )
+    assert payload["input"] == "[sighs] Hello [pause:0.5] world."
+    assert payload["instructions"] == "Close miked studio voice"
+    assert payload["reference_cfg"] == 2.0
+    assert payload["tag_cfg"] == 1.5
+    assert payload["pauses"] is True
+    assert payload["seed"] == 42
+    assert payload["ref_audio"].startswith("data:audio/wav;base64,")
+    assert payload["ref_text"] == "Reference words."
+
+
+def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypatch):
+    rt = _fake_runtime(tmp_path)
+    wav = _write_test_wav(tmp_path / "clip.wav", seconds=2.0)
+
+    class _FakeServer:
+        label = "Remote / Cloud"
+
+        def ensure_ready(self, *_a, **_k):
+            return None
+
+        def transcribe(self, _path, *, speaker_labels=False, pauses=False, instructions="", **_k):
+            assert instructions == DESCRIPTIVE_ASR_PROMPT
+            assert speaker_labels is False
+            return "[Speaker 1: male] [laughs] Hello there! [Speaker 2: female] [softly] Hi!"
+
+        def translate(self, _path, *, language="English", **_k):
+            return f"Translated to {language}"
+
+        def chat_audio(self, _path, prompt, *, system="", **_k):
+            if "JSON" in system:
+                return json.dumps({
+                    "language": "Chinese",
+                    "segments": [
+                        {"speaker": "speaker1", "source_text": "[laughs] 你好", "translated_text": "[laughs] Hello"},
+                    ],
+                })
+            return f"QA answer for: {prompt}"
+
+    monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda _rt: _FakeServer())
+
+    # 1. Descriptive ASR with audio tags + speaker separation
+    res = audio_transcribe.transcribe_audio(
+        wav,
+        rt,
+        engine=audio_transcribe.ASR_ZONOS3,
+        zonos3_speaker_labels=True,
+        zonos3_audio_tags=True,
+        free_gpu=lambda: None,
+    )
+    assert res.engine == audio_transcribe.ASR_ZONOS3
+    assert len(res.segments) == 2
+    assert "speaker1: [laughs] Hello there!" in res.regenerable_script
+
+    # 2. Single-call transcribe + speaker separation + audio tags + translate
+    tr_res = audio_transcribe.transcribe_audio(
+        wav,
+        rt,
+        engine=audio_transcribe.ASR_ZONOS3,
+        zonos3_speaker_labels=True,
+        zonos3_audio_tags=True,
+        zonos3_translate_to="English",
+        free_gpu=lambda: None,
+    )
+    assert tr_res.language == "Chinese"
+    assert tr_res.segments[0]["translated_text"] == "[laughs] Hello"
+    assert "speaker1: [laughs] Hello" in tr_res.regenerable_script
+
+    # 3. Freeform Audio QA / Analysis
+    qa = audio_transcribe.analyze_audio_zonos3(
+        wav,
+        "What key is the music in?",
+        rt,
+        free_gpu=lambda: None,
+    )
+    assert qa.answer == "QA answer for: What key is the music in?"
+    assert qa.engine == audio_transcribe.ASR_ZONOS3

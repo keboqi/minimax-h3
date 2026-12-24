@@ -368,49 +368,56 @@
           </div>
         </section>
 
-        <!-- Breeze-TTS-2 -->
-        <section class="panel" aria-label="Breeze-TTS-2 speech serving">
+        <!-- ZONOS3-Small -->
+        <section class="panel" aria-label="ZONOS3-Small audio-language serving">
           <div class="panel-head">
             <div class="panel-head-col">
-              <h2>Breeze-TTS-2</h2>
-              <p class="muted small">Configure local vLLM-Omni, remote SGLang-Omni, or ComfyUI execution.</p>
+              <h2>ZONOS3-Small</h2>
+              <p class="muted small">Configure native CuTe DSL (zonos3-serve on H100), SGLang-Omni, or Remote / Zyphra Cloud API.</p>
             </div>
-            <span class="pill muted-pill">Voice endpoint</span>
+            <span class="pill muted-pill">TTS · ASR · Omni</span>
           </div>
 
-          <div id="breeze-load" role="status"></div>
-          <form id="breeze-serving-form" class="stack-10" hidden>
+          <div id="zonos3-load" role="status"></div>
+          <form id="zonos3-serving-form" class="stack-10" hidden>
             <label class="stack small muted">
               <span class="label-strong">Serving backend</span>
-              <select class="field" id="breeze-backend"></select>
+              <select class="field" id="zonos3-backend"></select>
             </label>
-            <label class="stack small muted" id="breeze-model-wrap">
-              <span class="label-strong">ComfyUI checkpoint</span>
-              <select class="field" id="breeze-model"></select>
-            </label>
-            <div class="stack-10" id="breeze-omni-wrap">
+            <div class="stack-10" id="zonos3-native-wrap">
+              <label class="stack small muted">
+                <span class="label-strong">Expert precision</span>
+                <select class="field" id="zonos3-precision"></select>
+              </label>
               <div class="auth-grid">
                 <label class="stack small muted">
-                  <span class="label-strong">Managed Omni port</span>
-                  <input class="field mono" id="breeze-omni-port" type="number" min="1024" max="65535" required>
+                  <span class="label-strong">Local port</span>
+                  <input class="field mono" id="zonos3-port" type="number" min="1024" max="65535" required>
                 </label>
                 <label class="stack small muted">
-                  <span class="label-strong">Sleep mode</span>
-                  <select class="field" id="breeze-sleep">
-                    <option value="auto">Auto</option>
-                    <option value="off">Off</option>
-                  </select>
+                  <span class="label-strong">Max streams</span>
+                  <input class="field mono" id="zonos3-max-streams" type="number" min="1" max="64" required>
                 </label>
               </div>
               <label class="stack small muted">
-                <span class="label-strong">Omni endpoint URL</span>
-                <input class="field mono" id="breeze-omni-url" type="url" placeholder="http://127.0.0.1:8099">
+                <span class="label-strong">CUDA devices</span>
+                <input class="field mono" id="zonos3-devices" type="text" placeholder="0 (or 0,1 for bf16)">
               </label>
-              <p class="small muted">Leave the URL blank for local vLLM-Omni. SGLang-Omni requires an endpoint URL.</p>
+            </div>
+            <div class="stack-10" id="zonos3-remote-wrap">
+              <label class="stack small muted">
+                <span class="label-strong">Endpoint URL</span>
+                <input class="field mono" id="zonos3-url" type="url" placeholder="http://127.0.0.1:8098">
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">API key (optional Bearer token)</span>
+                <input class="field mono" id="zonos3-api-key" type="password" placeholder="Leave blank to keep existing key">
+              </label>
+              <p class="small muted">Leave URL blank for managed local zonos3-serve. Remote / SGLang-Omni / Zyphra Cloud requires a URL.</p>
             </div>
             <div class="row between">
               <span></span>
-              <button class="btn compact primary" type="submit">Save Breeze settings</button>
+              <button class="btn compact primary" type="submit">Save ZONOS3 settings</button>
             </div>
           </form>
         </section>

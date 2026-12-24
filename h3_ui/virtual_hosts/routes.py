@@ -166,7 +166,7 @@ def install_avatar_routes(
         modal_vd_ok = bool(shared_vd.modal_tts_url())
         engines = [
             *([] if not local_vd_ok else [{"id": shared_vd.ENGINE_QWEN, "label": "Qwen3-TTS VoiceDesign (Local GPU)"}]),
-            *([] if not comfy_enabled() else [{"id": shared_vd.ENGINE_BREEZE, "label": "Breeze-TTS-2 (Fast)"}]),
+            {"id": shared_vd.ENGINE_ZONOS3, "label": "ZONOS3-Small (TTS / Voice Design)"},
             *([] if not modal_vd_ok else [{"id": shared_vd.ENGINE_MODAL, "label": "Modal VoiceDesign (Cloud)"}]),
         ]
         return engines, bool(local_vd_ok or modal_vd_ok)

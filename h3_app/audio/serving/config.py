@@ -1,90 +1,128 @@
-"""Global Breeze-TTS-2 serving settings shared across `/audio/`, Soundstage, Dubbing, and `/system/`."""
+"""Global ZONOS3-Small serving settings shared across `/audio/`, Soundstage, Dubbing, and `/system/`."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
 import os
+import sys
 
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
-from h3_models import BREEZE_TTS2_COMFY_MODELS, DEFAULT_BREEZE_TTS2_COMFY_MODEL
 
-BACKEND_COMFYUI = "comfyui"
-BACKEND_VLLM_OMNI = "vllm_omni"
+BACKEND_ZONOS3_SERVE = "zonos3_serve"
 BACKEND_SGLANG_OMNI = "sglang_omni"
-BACKENDS = (BACKEND_COMFYUI, BACKEND_VLLM_OMNI, BACKEND_SGLANG_OMNI)
+BACKEND_REMOTE = "remote"
+BACKENDS = (BACKEND_ZONOS3_SERVE, BACKEND_SGLANG_OMNI, BACKEND_REMOTE)
 BACKEND_CHOICES = (
-    ("ComfyUI (sequential, BF16/INT8)", BACKEND_COMFYUI),
-    ("vLLM-Omni (parallel, streaming)", BACKEND_VLLM_OMNI),
-    ("SGLang-Omni (compatible Omni endpoint)", BACKEND_SGLANG_OMNI),
+    ("Native zonos3-serve (CuTe DSL · H100 Linux)", BACKEND_ZONOS3_SERVE),
+    ("SGLang-Omni (OpenAI-compatible endpoint)", BACKEND_SGLANG_OMNI),
+    ("Remote URL / Zyphra Cloud API", BACKEND_REMOTE),
 )
-SETTINGS_KEY = "breeze_tts2.serving"
-DEFAULT_OMNI_PORT = 8099
+
+PRECISION_NVFP4 = "nvfp4"
+PRECISION_Q8 = "q8"
+PRECISION_BF16 = "bf16"
+PRECISIONS = (PRECISION_NVFP4, PRECISION_Q8, PRECISION_BF16)
+PRECISION_CHOICES = (
+    ("NVFP4 (~40 GiB VRAM · 1× H100, fastest)", PRECISION_NVFP4),
+    ("Q8 (~73 GiB VRAM · 1× H100, near-BF16)", PRECISION_Q8),
+    ("BF16 (~140 GiB VRAM · 2× H100)", PRECISION_BF16),
+)
+
+SETTINGS_KEY = "zonos3_small.serving"
+DEFAULT_ZONOS3_PORT = 8098
+DEFAULT_ZONOS3_MODEL_ID = "zyphra/ZONOS3-Small"
+DEFAULT_ZONOS3_MAX_STREAMS = 16
+DEFAULT_ZONOS3_KV_PAGES = 1024
 
 
 @dataclass(frozen=True)
-class BreezeServingSettings:
-    backend: str = BACKEND_COMFYUI
-    comfy_model: str = DEFAULT_BREEZE_TTS2_COMFY_MODEL
-    omni_url: str = ""
-    omni_port: int = DEFAULT_OMNI_PORT
-    sleep_mode: str = "auto"
+class Zonos3ServingSettings:
+    backend: str = BACKEND_ZONOS3_SERVE
+    precision: str = PRECISION_NVFP4
+    url: str = ""
+    port: int = DEFAULT_ZONOS3_PORT
+    api_key: str = ""
+    devices: str = "0"
+    max_streams: int = DEFAULT_ZONOS3_MAX_STREAMS
+    kv_pages: int = DEFAULT_ZONOS3_KV_PAGES
+    model_id: str = DEFAULT_ZONOS3_MODEL_ID
 
     @property
     def backend_label(self) -> str:
-        if self.backend == BACKEND_COMFYUI:
-            return "ComfyUI"
         if self.backend == BACKEND_SGLANG_OMNI:
             return "SGLang-Omni"
-        return "vLLM-Omni"
+        if self.backend == BACKEND_REMOTE:
+            return "Remote / Cloud"
+        return f"zonos3-serve ({self.precision})"
 
     @property
     def active_model_label(self) -> str:
-        if self.backend == BACKEND_COMFYUI:
-            return BREEZE_TTS2_COMFY_MODELS.get(self.comfy_model, self.comfy_model)
-        return "BF16 — BreezeBlue/Breeze-TTS-2 (~7.5 GB)"
+        if self.backend == BACKEND_ZONOS3_SERVE:
+            return dict((k, v) for v, k in PRECISION_CHOICES).get(
+                self.precision, f"ZONOS3-Small ({self.precision})"
+            )
+        if self.backend == BACKEND_SGLANG_OMNI:
+            return "Zyphra/ZONOS3-Small (SGLang-Omni BF16)"
+        return self.model_id or DEFAULT_ZONOS3_MODEL_ID
 
     @property
-    def resolved_omni_url(self) -> str:
-        if self.omni_url.strip():
-            return self.omni_url.strip().rstrip("/")
-        return f"http://127.0.0.1:{int(self.omni_port)}"
+    def resolved_url(self) -> str:
+        if self.url.strip():
+            return self.url.strip().rstrip("/")
+        return f"http://127.0.0.1:{int(self.port)}"
+
+    @property
+    def is_remote(self) -> bool:
+        return self.backend in (BACKEND_REMOTE, BACKEND_SGLANG_OMNI) or bool(self.url.strip())
 
 
 def _normalize_backend(raw: str | None) -> str:
     value = str(raw or "").strip().lower()
-    return value if value in BACKENDS else BACKEND_COMFYUI
+    if value in {"zonos3", "zonos3_serve", "native", "cute"}:
+        return BACKEND_ZONOS3_SERVE
+    if value in {"sglang", "sglang_omni", "sgl_omni", "sgl-omni"}:
+        return BACKEND_SGLANG_OMNI
+    if value in {"remote", "cloud", "zyphra", "api"}:
+        return BACKEND_REMOTE
+    return BACKEND_ZONOS3_SERVE if sys.platform.startswith("linux") else BACKEND_REMOTE
 
 
-def _normalize_comfy_model(raw: str | None) -> str:
-    value = str(raw or "").strip()
-    return value if value in BREEZE_TTS2_COMFY_MODELS else DEFAULT_BREEZE_TTS2_COMFY_MODEL
-
-
-def _normalize_sleep_mode(raw: str | None) -> str:
+def _normalize_precision(raw: str | None) -> str:
     value = str(raw or "").strip().lower()
-    return value if value in {"auto", "off"} else "auto"
+    return value if value in PRECISIONS else PRECISION_NVFP4
 
 
-def default_breeze_settings() -> BreezeServingSettings:
-    env = os.environ
-    port_raw = env.get("H3_BREEZE_OMNI_PORT") or str(DEFAULT_OMNI_PORT)
+def _clamp_int(raw: object, default: int, lo: int, hi: int) -> int:
     try:
-        port = int(port_raw)
-    except ValueError:
-        port = DEFAULT_OMNI_PORT
-    return BreezeServingSettings(
-        backend=_normalize_backend(env.get("H3_BREEZE_BACKEND") or BACKEND_COMFYUI),
-        comfy_model=_normalize_comfy_model(env.get("H3_BREEZE_COMFY_MODEL") or DEFAULT_BREEZE_TTS2_COMFY_MODEL),
-        omni_url=str(env.get("H3_BREEZE_OMNI_URL") or "").strip(),
-        omni_port=port,
-        sleep_mode=_normalize_sleep_mode(env.get("H3_BREEZE_SLEEP") or "auto"),
+        return max(lo, min(hi, int(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+def default_zonos3_settings() -> Zonos3ServingSettings:
+    env = os.environ
+    url = str(env.get("H3_ZONOS3_URL") or env.get("ZYPHRA_API_URL") or "").strip()
+    api_key = str(env.get("H3_ZONOS3_API_KEY") or env.get("ZYPHRA_API_KEY") or "").strip()
+    default_backend = BACKEND_REMOTE if url else (
+        BACKEND_ZONOS3_SERVE if sys.platform.startswith("linux") else BACKEND_REMOTE
+    )
+    return Zonos3ServingSettings(
+        backend=_normalize_backend(env.get("H3_ZONOS3_BACKEND") or default_backend),
+        precision=_normalize_precision(env.get("H3_ZONOS3_PRECISION") or PRECISION_NVFP4),
+        url=url,
+        port=_clamp_int(env.get("H3_ZONOS3_PORT"), DEFAULT_ZONOS3_PORT, 1024, 65535),
+        api_key=api_key,
+        devices=str(env.get("H3_ZONOS3_DEVICES") or "0").strip() or "0",
+        max_streams=_clamp_int(env.get("H3_ZONOS3_MAX_STREAMS"), DEFAULT_ZONOS3_MAX_STREAMS, 1, 64),
+        kv_pages=_clamp_int(env.get("H3_ZONOS3_KV_PAGES"), DEFAULT_ZONOS3_KV_PAGES, 128, 8192),
+        model_id=str(env.get("H3_ZONOS3_MODEL_ID") or DEFAULT_ZONOS3_MODEL_ID).strip() or DEFAULT_ZONOS3_MODEL_ID,
     )
 
 
-def load_breeze_settings(store=None) -> BreezeServingSettings:
-    defaults = default_breeze_settings()
+def load_zonos3_settings(store=None) -> Zonos3ServingSettings:
+    defaults = default_zonos3_settings()
     target = JOBS.store if store is None else store
     payload: dict = {}
     if target is not None and hasattr(target, "get_setting"):
@@ -96,33 +134,52 @@ def load_breeze_settings(store=None) -> BreezeServingSettings:
                     payload = parsed
             except (TypeError, ValueError):
                 payload = {}
-    try:
-        port = int(payload.get("omni_port") or defaults.omni_port)
-    except (TypeError, ValueError):
-        port = defaults.omni_port
-    return BreezeServingSettings(
+    return Zonos3ServingSettings(
         backend=_normalize_backend(payload.get("backend") or defaults.backend),
-        comfy_model=_normalize_comfy_model(payload.get("comfy_model") or defaults.comfy_model),
-        omni_url=str(payload.get("omni_url") if "omni_url" in payload else defaults.omni_url).strip(),
-        omni_port=max(1024, min(65535, port)),
-        sleep_mode=_normalize_sleep_mode(payload.get("sleep_mode") or defaults.sleep_mode),
+        precision=_normalize_precision(payload.get("precision") or defaults.precision),
+        url=str(payload.get("url") if "url" in payload else defaults.url).strip(),
+        port=_clamp_int(payload.get("port"), defaults.port, 1024, 65535),
+        api_key=str(payload.get("api_key") if "api_key" in payload else defaults.api_key).strip(),
+        devices=str(payload.get("devices") or defaults.devices).strip() or "0",
+        max_streams=_clamp_int(payload.get("max_streams"), defaults.max_streams, 1, 64),
+        kv_pages=_clamp_int(payload.get("kv_pages"), defaults.kv_pages, 128, 8192),
+        model_id=str(payload.get("model_id") or defaults.model_id).strip() or DEFAULT_ZONOS3_MODEL_ID,
     )
 
 
-def validate_breeze_settings(settings: BreezeServingSettings) -> BreezeServingSettings:
+def validate_zonos3_settings(settings: Zonos3ServingSettings) -> Zonos3ServingSettings:
     if settings.backend not in BACKENDS:
-        raise H3Error(f"Unsupported Breeze-TTS-2 backend: {settings.backend!r}.")
-    if settings.comfy_model not in BREEZE_TTS2_COMFY_MODELS:
-        raise H3Error(f"Unsupported ComfyUI Breeze-TTS-2 checkpoint: {settings.comfy_model!r}.")
-    if settings.sleep_mode not in {"auto", "off"}:
-        raise H3Error("Breeze-TTS-2 sleep mode must be 'auto' or 'off'.")
-    if not (1024 <= int(settings.omni_port) <= 65535):
-        raise H3Error("Breeze-TTS-2 Omni port must be between 1024 and 65535.")
-    return settings
+        raise H3Error(f"Unsupported ZONOS3-Small backend: {settings.backend!r}.")
+    if settings.precision not in PRECISIONS:
+        raise H3Error(f"Unsupported ZONOS3-Small precision: {settings.precision!r}.")
+    if not (1024 <= int(settings.port) <= 65535):
+        raise H3Error("ZONOS3-Small port must be between 1024 and 65535.")
+    if not (1 <= int(settings.max_streams) <= 64):
+        raise H3Error("ZONOS3-Small max_streams must be between 1 and 64.")
+    if not (128 <= int(settings.kv_pages) <= 8192):
+        raise H3Error("ZONOS3-Small kv_pages must be between 128 and 8192.")
+    url = settings.url.strip()
+    if settings.backend in (BACKEND_REMOTE, BACKEND_SGLANG_OMNI) and url and not (
+        url.startswith("http://") or url.startswith("https://")
+    ):
+        raise H3Error("ZONOS3-Small URL must start with http:// or https://.")
+    if url and not (url.startswith("http://") or url.startswith("https://")):
+        raise H3Error("ZONOS3-Small URL must start with http:// or https://.")
+    return Zonos3ServingSettings(
+        backend=settings.backend,
+        precision=settings.precision,
+        url=url,
+        port=int(settings.port),
+        api_key=settings.api_key.strip(),
+        devices=settings.devices.strip() or "0",
+        max_streams=int(settings.max_streams),
+        kv_pages=int(settings.kv_pages),
+        model_id=settings.model_id.strip() or DEFAULT_ZONOS3_MODEL_ID,
+    )
 
 
-def save_breeze_settings(settings: BreezeServingSettings, store=None) -> BreezeServingSettings:
-    validated = validate_breeze_settings(settings)
+def save_zonos3_settings(settings: Zonos3ServingSettings, store=None) -> Zonos3ServingSettings:
+    validated = validate_zonos3_settings(settings)
     target = JOBS.store if store is None else store
     if target is not None and hasattr(target, "set_setting"):
         target.set_setting(
@@ -130,12 +187,39 @@ def save_breeze_settings(settings: BreezeServingSettings, store=None) -> BreezeS
             json.dumps(
                 {
                     "backend": validated.backend,
-                    "comfy_model": validated.comfy_model,
-                    "omni_url": validated.omni_url,
-                    "omni_port": validated.omni_port,
-                    "sleep_mode": validated.sleep_mode,
-                },
-                sort_keys=True,
+                    "precision": validated.precision,
+                    "url": validated.url,
+                    "port": validated.port,
+                    "api_key": validated.api_key,
+                    "devices": validated.devices,
+                    "max_streams": validated.max_streams,
+                    "kv_pages": validated.kv_pages,
+                    "model_id": validated.model_id,
+                }
             ),
         )
     return validated
+
+
+__all__ = [
+    "BACKENDS",
+    "BACKEND_CHOICES",
+    "BACKEND_REMOTE",
+    "BACKEND_SGLANG_OMNI",
+    "BACKEND_ZONOS3_SERVE",
+    "DEFAULT_ZONOS3_KV_PAGES",
+    "DEFAULT_ZONOS3_MAX_STREAMS",
+    "DEFAULT_ZONOS3_MODEL_ID",
+    "DEFAULT_ZONOS3_PORT",
+    "PRECISIONS",
+    "PRECISION_BF16",
+    "PRECISION_CHOICES",
+    "PRECISION_NVFP4",
+    "PRECISION_Q8",
+    "SETTINGS_KEY",
+    "Zonos3ServingSettings",
+    "default_zonos3_settings",
+    "load_zonos3_settings",
+    "save_zonos3_settings",
+    "validate_zonos3_settings",
+]

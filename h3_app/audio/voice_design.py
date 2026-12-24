@@ -1,9 +1,8 @@
-"""Unified Voice Design service supporting Breeze-TTS-2, Qwen3-TTS VoiceDesign, and Drama 3."""
+"""Unified Voice Design service supporting ZONOS3-Small, Qwen3-TTS VoiceDesign, Drama 3, and Modal."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from pathlib import Path
 import secrets
 from typing import Callable
@@ -15,14 +14,14 @@ from h3_app.errors import H3Error
 from h3_app.gpt_image import gpt_image_env
 
 from . import pcm
-from .breeze_tags import detect_speech_language, strip_breeze_tags
-from .tts import BreezeLineSpeaker
+from .tts import Zonos3LineSpeaker
+from .zonos3_script import adapt_drama3_text_for_zonos3, strip_speech_tags
 
-ENGINE_BREEZE = "Breeze-TTS-2"
+ENGINE_ZONOS3 = "ZONOS3-Small"
 ENGINE_QWEN = drama3_vd.ENGINE_QWEN
 ENGINE_DRAMA3 = drama3_vd.ENGINE_DRAMA3
 ENGINE_MODAL = "Modal VoiceDesign"
-UNIFIED_VOICE_DESIGN_ENGINES: tuple[str, ...] = (ENGINE_BREEZE, ENGINE_QWEN, ENGINE_DRAMA3, ENGINE_MODAL)
+UNIFIED_VOICE_DESIGN_ENGINES: tuple[str, ...] = (ENGINE_ZONOS3, ENGINE_QWEN, ENGINE_DRAMA3, ENGINE_MODAL)
 
 
 def modal_tts_url() -> str:
@@ -87,18 +86,18 @@ def design_voice_candidates(
     preview_text: str,
     runtime,
     *,
-    engine: str = ENGINE_BREEZE,
+    engine: str = ENGINE_ZONOS3,
     language: str = "Auto",
     count: int = 2,
-    guidance_scale: float = 3.0,
-    temperature: float = 0.9,
+    guidance_scale: float = 2.0,
+    temperature: float = 0.75,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     services=None,
     drama3_request=None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> list[VoiceDesignCandidate]:
-    """Generate 1–4 synthetic voice audition takes across Breeze-TTS-2, Qwen3-TTS, or Drama 3."""
+    """Generate 1–4 synthetic voice audition takes across ZONOS3-Small, Qwen3-TTS, Drama 3, or Modal."""
     desc = " ".join(str(description or "").split()).strip()
     text = " ".join(str(preview_text or "").split()).strip()
     if not desc or len(desc) > 2000:
@@ -140,10 +139,10 @@ def design_voice_candidates(
                 results.append(VoiceDesignCandidate(None, text, seed, ENGINE_MODAL, str(exc)))
         return results
 
-    if engine == ENGINE_BREEZE or str(engine).lower().startswith("breeze"):
-        clean_preview = strip_breeze_tags(text)
-        lang_code = detect_speech_language(clean_preview, language)
-        speaker = BreezeLineSpeaker(runtime)
+    if engine == ENGINE_ZONOS3 or str(engine).lower().startswith("zonos"):
+        adapted_preview = adapt_drama3_text_for_zonos3(text)
+        clean_preview = strip_speech_tags(adapted_preview) or adapted_preview
+        speaker = Zonos3LineSpeaker(runtime)
         for update in speaker.ready(free_gpu, hf_token=hf_token):
             if getattr(update, "status", ""):
                 report(str(update.status))
@@ -151,33 +150,39 @@ def design_voice_candidates(
         out_dir = Path(runtime.output_dir) / "drama3_voices"
         out_dir.mkdir(parents=True, exist_ok=True)
         seeds = [secrets.randbelow(2**31 - 10) + 1 for _ in range(takes_count)]
-        lines = [(idx, clean_preview, None, "") for idx in range(takes_count)]
-        sampling = {
+        lines = [(idx, adapted_preview, None, "") for idx in range(takes_count)]
+        sampling: dict[str, object] = {
             "instructions": desc,
-            "guidance_scale": float(guidance_scale),
+            "instruction_cfg": max(1.0, min(5.0, float(guidance_scale))),
             "temperature": float(temperature),
-            "top_p": 1.0,
-            "top_k": 50,
+            "top_p": 0.69,
+            "top_k": 80,
+            "repetition_penalty": 2.4,
         }
-        results: list[VoiceDesignCandidate | None] = [None] * takes_count
-        report(f"Auditioning {takes_count} Breeze-TTS-2 voice candidate(s) ({lang_code})")
+        if language and str(language).strip().lower() not in {"", "auto"}:
+            sampling["language"] = str(language).strip()
+        results_z: list[VoiceDesignCandidate | None] = [None] * takes_count
+        report(f"Auditioning {takes_count} ZONOS3-Small voice candidate(s)")
         for batch in speaker.speak(
-            lines, sampling=sampling, parallel=takes_count, keep_going=True,
+            lines,
+            sampling=sampling,
+            parallel=takes_count,
+            keep_going=True,
             line_seeds=dict(enumerate(seeds)),
         ):
             for spoken in batch:
                 idx = int(spoken.key)
                 if spoken.samples.size > 0 and not spoken.problem:
-                    target = out_dir / f"BreezeVoiceDesign_{uuid.uuid4().hex}.wav"
+                    target = out_dir / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
                     pcm.write_wav(spoken.samples, spoken.rate, target)
-                    results[idx] = VoiceDesignCandidate(target, clean_preview, seeds[idx], ENGINE_BREEZE)
+                    results_z[idx] = VoiceDesignCandidate(target, clean_preview, seeds[idx], ENGINE_ZONOS3)
                 else:
-                    results[idx] = VoiceDesignCandidate(
-                        None, clean_preview, seeds[idx], ENGINE_BREEZE, spoken.problem or "No audio generated."
+                    results_z[idx] = VoiceDesignCandidate(
+                        None, clean_preview, seeds[idx], ENGINE_ZONOS3, spoken.problem or "No audio generated."
                     )
         return [
-            r or VoiceDesignCandidate(None, clean_preview, 0, ENGINE_BREEZE, "Cancelled")
-            for r in results
+            r or VoiceDesignCandidate(None, clean_preview, 0, ENGINE_ZONOS3, "Cancelled")
+            for r in results_z
         ]
 
     if engine == ENGINE_DRAMA3:

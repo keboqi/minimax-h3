@@ -1566,14 +1566,14 @@ class ManagedAmphionServer:
                 )
 
             if evict_others:
-                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and Breeze-TTS-2 before loading AmphionLive")
+                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and ZONOS3-Small before loading AmphionLive")
                 free_gpu()
                 audio_tools.stop()
-                from h3_app.audio.serving import omni_client as breeze_omni
+                from h3_app.audio.serving import zonos3_client
                 from h3_app.drama3.serving import server as drama_server
 
                 drama_server.release_all()
-                breeze_omni.release_breeze_for_job("podcast_haru")
+                zonos3_client.release_zonos3_for_job("podcast_haru")
 
             logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
             logs_dir.mkdir(parents=True, exist_ok=True)

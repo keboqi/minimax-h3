@@ -594,39 +594,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="782cfbbdd504b68cc33700cef8066edd8033bb8a811e2e0e645d77a0d72194c9",
         revision=DRAMA3_COMFY_REVISION,
     ),
-    "breeze_tts2_codec": ModelSpec(
-        "drbaph/Breeze-TTS-2-comfyui",
-        "breezetts2/drbaph_Breeze-TTS-2-comfyui/audio_tokenizer",
-        "audio_tokenizer/model.safetensors",
-        "Breeze-TTS-2 Qwen3 audio tokenizer/codec (Research & Non-Commercial)",
-        local_filename="model.safetensors",
-        expected_sha256="836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258",
-        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
-    ),
-    "breeze_tts2_int8_hybrid": ModelSpec(
-        "drbaph/Breeze-TTS-2-comfyui",
-        "breezetts2/drbaph_Breeze-TTS-2-comfyui",
-        "Breeze-TTS-2-int8-hybrid.safetensors",
-        "Breeze-TTS-2 ComfyUI INT8 Hybrid + BF16 depth decoder (~5.5 GB, Research & Non-Commercial)",
-        expected_sha256="e9f80ab9976caa3b5905e3d87e71d053aad8fae6b0e75caecbca9efdcf1cb2c8",
-        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
-    ),
-    "breeze_tts2_bf16": ModelSpec(
-        "drbaph/Breeze-TTS-2-comfyui",
-        "breezetts2/drbaph_Breeze-TTS-2-comfyui",
-        "Breeze-TTS-2-bf16.safetensors",
-        "Breeze-TTS-2 ComfyUI BF16 combined (~7.5 GB, Research & Non-Commercial)",
-        expected_sha256="86fb2aba30c63e826393dba09168ebd6ef52278f0c0b57fb8dde4448e323300a",
-        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
-    ),
-    "breeze_tts2_int8_convrot": ModelSpec(
-        "drbaph/Breeze-TTS-2-comfyui",
-        "breezetts2/drbaph_Breeze-TTS-2-comfyui",
-        "Breeze-TTS-2-int8-convrot.safetensors",
-        "Breeze-TTS-2 ComfyUI INT8 ConvRot smallest (~5.2 GB, Research & Non-Commercial)",
-        expected_sha256="62a356ec2f09d5fa9ecc5ea9141cc49a3e0e130c13b889ce7e73200881470819",
-        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
-    ),
     "basalt_qwen4_35b_uncensored": ModelSpec(
         BASALT_UNCENSORED_REPO,
         "basalt",
@@ -1741,22 +1708,6 @@ DRAMA3_COMFY_MODEL_KEYS = (
     DRAMA3_COMFY_CODEC_KEY,
     *DRAMA3_COMFY_MODELS,
 )
-BREEZE_TTS2_COMFY_CODEC_KEY = "breeze_tts2_codec"
-BREEZE_TTS2_COMFY_MODELS = {
-    "breeze_tts2_bf16": "BF16 combined (~7.5 GB, best quality)",
-    "breeze_tts2_int8_hybrid": "INT8 Hybrid + BF16 decoder (~5.5 GB)",
-    "breeze_tts2_int8_convrot": "INT8 ConvRot all linears (~5.2 GB, smallest)",
-}
-BREEZE_TTS2_COMFY_LOADER_LABELS = {
-    "breeze_tts2_bf16": "bf16 (best quality)",
-    "breeze_tts2_int8_hybrid": "int8 hybrid (recommended)",
-    "breeze_tts2_int8_convrot": "int8 (smallest, slower)",
-}
-DEFAULT_BREEZE_TTS2_COMFY_MODEL = "breeze_tts2_bf16"
-BREEZE_TTS2_COMFY_MODEL_KEYS = (
-    BREEZE_TTS2_COMFY_CODEC_KEY,
-    *BREEZE_TTS2_COMFY_MODELS,
-)
 BASALT_LLM_MODELS = {
     "basalt_qwen4_35b_official": "Qwen4-35B-A3B Official NVFP4 · jesdga (~32.0 GB)",
     "basalt_qwen4_35b_uncensored": "Qwen4-35B-A3B Uncensored NVFP4 · Delamain21 (~43.4 GB)",
@@ -1824,7 +1775,6 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *IDEOGRAM46_MODEL_KEYS,
     *DRAMA3_ASR_MODEL_KEYS,
     *DRAMA3_COMFY_MODEL_KEYS,
-    *BREEZE_TTS2_COMFY_MODEL_KEYS,
     *BASALT_LLM_MODEL_KEYS,
     "lightvae_encoder",
     "lightvae_decoder",

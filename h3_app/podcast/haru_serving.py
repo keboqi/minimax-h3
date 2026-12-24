@@ -297,14 +297,14 @@ def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: C
     venv = omni_worker.shared_vllm_omni_venv(
         runtime.script_dir,
         primary_env="H3_PODCAST_HARU_VENV",
-        fallback_env="H3_BREEZE_OMNI_VENV",
+        fallback_env="H3_VLLM_OMNI_VENV",
     )
     ref = vllm_omni_ref(os.getenv("H3_VLLM_OMNI_REF", HARU_VLLM_REF))
     worker_env.prepare_venv(
         venv,
         log_path,
         name="vllm_omni",
-        label="vLLM-Omni (Breeze + Haru)",
+        label="vLLM-Omni (Haru)",
         fingerprint=vllm_omni_fingerprint(omni_ref=ref),
         ready_marker=HARU_VLLM_READY_MARKER,
         install_commands=_haru_vllm_install_commands,
@@ -968,14 +968,14 @@ class ManagedHaruServer:
                 )
 
             if evict_others:
-                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and Breeze-TTS-2 before loading Haru")
+                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and ZONOS3-Small before loading Haru")
                 free_gpu()
                 audio_tools.stop()
-                from h3_app.audio.serving import omni_client as breeze_omni
+                from h3_app.audio.serving import zonos3_client
                 from h3_app.drama3.serving import server as drama_server
 
                 drama_server.release_all()
-                breeze_omni.release_breeze_for_job("podcast_haru")
+                zonos3_client.release_zonos3_for_job("podcast_haru")
 
             logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
             logs_dir.mkdir(parents=True, exist_ok=True)

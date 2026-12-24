@@ -1,7 +1,7 @@
 """Unified LLM completion facade routing seamlessly to Gemini, Local (Basalt), or OpenAI-compatible.
 
 Every LLM caller in H3 (prompt writers, Storyboard, Soundstage, Podcast, Dubbing text tasks,
-Ming layer planning, Breeze script adaptation) calls through this module so global System settings
+Ming layer planning) calls through this module so global System settings
 apply uniformly across the entire workspace, while still honoring explicit overrides from
 legacy callers or unit tests.
 """

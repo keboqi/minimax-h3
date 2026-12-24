@@ -1192,14 +1192,14 @@ class ManagedFishRealtimeServer:
                 )
 
             if evict_others:
-                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and Breeze-TTS-2 before loading Fish Realtime1-Mini")
+                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and ZONOS3-Small before loading Fish Realtime1-Mini")
                 free_gpu()
                 audio_tools.stop()
-                from h3_app.audio.serving import omni_client as breeze_omni
+                from h3_app.audio.serving import zonos3_client
                 from h3_app.drama3.serving import server as drama_server
 
                 drama_server.release_all()
-                breeze_omni.release_breeze_for_job("podcast_haru")
+                zonos3_client.release_zonos3_for_job("podcast_haru")
 
             report("Preparing shared SGLang-Omni environment for Fish Realtime1-Mini")
             venv = sglang_env.default_venv(self.runtime.script_dir)

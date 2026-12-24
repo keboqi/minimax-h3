@@ -20,18 +20,17 @@ from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from h3_app.audio import align as audio_align
-from h3_app.audio import breeze_script
-from h3_app.audio import breeze_tags
 from h3_app.audio import library as audio_library
 from h3_app.audio import transcribe as audio_transcribe
 from h3_app.audio import translate as audio_translate
 from h3_app.audio import tts as audio_tts
 from h3_app.audio import voice_design as audio_vd
 from h3_app.audio.serving import (
-    BACKEND_CHOICES as BREEZE_BACKEND_CHOICES,
-    BreezeServingSettings,
-    load_breeze_settings,
-    save_breeze_settings,
+    BACKEND_CHOICES as ZONOS3_BACKEND_CHOICES,
+    PRECISION_CHOICES as ZONOS3_PRECISION_CHOICES,
+    Zonos3ServingSettings,
+    load_zonos3_settings,
+    save_zonos3_settings,
 )
 from h3_app.config import RuntimeConfig
 from h3_app.dubbing import gemini_transcribe, mai_transcribe
@@ -48,7 +47,6 @@ from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_app import voice_design as qwen_voice_design
 from h3_gpu import is_a100, is_cpu_only, local_gpu_summary, runtime_capabilities
-from h3_models import BREEZE_TTS2_COMFY_MODELS
 
 from ..page_fields import change_writer, global_llm_summary, plain, resolve_page_writer, writer_defaults, writer_rows
 from ..page_routes import install_static_page, owner_of
@@ -70,7 +68,7 @@ API = f"{ROUTE}/api"
 
 MODES = ("tts", "voice_design", "music", "sfx", "transcribe", "align")
 MODE_ALIASES = {"song": "music"}
-RUN_KINDS = ("tts", "voice_design", "sfx", "transcribe", "align", "translate", "music_duck")
+RUN_KINDS = ("tts", "voice_design", "sfx", "transcribe", "align", "translate", "music_duck", "analyze")
 
 
 def _normalize_mode(mode: Any) -> str | None:
@@ -158,19 +156,21 @@ class AudioPageState(OwnerPageState):
         return {
             "mode": "tts",
             "tts": {
-                "engine": audio_tts.ENGINE_BREEZE_TTS2,
+                "engine": audio_tts.ENGINE_ZONOS3,
                 "voice_source": "saved",
                 "voice_key": "",
                 "reference_path": "",
                 "reference_name": "",
                 "reference_transcript": "",
                 "instructions": "",
-                "language": "en",
+                "language": "Auto",
                 "qwen_language": "Auto",
-                "guidance_scale": 2.5,
-                "temperature": 0.9,
-                "top_p": 0.95,
-                "top_k": 50,
+                "reference_cfg": 1.0,
+                "instruction_cfg": 1.0,
+                "tag_cfg": 1.0,
+                "temperature": 0.75,
+                "top_p": 0.69,
+                "top_k": 80,
                 "drama3_temperature": 1.0,
                 "drama3_top_p": 0.9,
                 "drama3_top_k": 0,
@@ -179,7 +179,7 @@ class AudioPageState(OwnerPageState):
                 "text": "",
             },
             "voice_design": {
-                "engine": audio_vd.ENGINE_BREEZE,
+                "engine": audio_vd.ENGINE_ZONOS3,
                 "description": "",
                 "preview_text": "",
                 "language": "Auto",
@@ -412,7 +412,7 @@ class AudioPageState(OwnerPageState):
     def boot_payload(self, owner: str) -> dict[str, Any]:
         runtime = self.services.runtime()
         state = self.load(owner)
-        breeze_cfg = load_breeze_settings()
+        zonos3_cfg = load_zonos3_settings()
         voices = [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)]
         sounds = self.sound_library(owner, runtime)
         public_state = {k: v for k, v in state.items() if k != "writer"}
@@ -428,24 +428,26 @@ class AudioPageState(OwnerPageState):
             "speech_engines": [{"label": label, "id": eid} for label, eid in audio_tts.SPEECH_ENGINE_CHOICES],
             "voice_design_engines": list(audio_vd.UNIFIED_VOICE_DESIGN_ENGINES),
             "asr_engines": [{"label": label, "id": eid} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
+            "zonos3_qa_presets": [{"label": label, "prompt": prompt} for label, prompt in audio_transcribe.ZONOS3_AUDIO_QA_PRESETS],
             "mai_configured": mai_transcribe.available(),
             "gemini_transcribe": self._gemini_transcribe_status(owner),
             "stem_modes": [{"label": label, "id": mid} for label, mid in audio_transcribe.STEM_MODES],
             "translation_languages": list(audio_translate.TARGET_LANGUAGES),
             "translation_translators": list(audio_translate.TRANSLATORS),
             "translation_models": list(audio_translate.TRANSLATION_MODELS),
-            "breeze_tags": breeze_tags.tag_catalog_payload(),
             "qwen_languages": list(qwen_voice_design.LANGUAGES),
-            "breeze_serving": {
-                "backend": breeze_cfg.backend,
-                "backend_label": breeze_cfg.backend_label,
-                "comfy_model": breeze_cfg.comfy_model,
-                "active_model_label": breeze_cfg.active_model_label,
-                "omni_port": breeze_cfg.omni_port,
-                "omni_url": breeze_cfg.omni_url,
-                "sleep_mode": breeze_cfg.sleep_mode,
-                "backend_choices": [{"label": l, "id": k} for l, k in BREEZE_BACKEND_CHOICES],
-                "comfy_models": [{"label": v, "id": k} for k, v in BREEZE_TTS2_COMFY_MODELS.items()],
+            "zonos3_serving": {
+                "backend": zonos3_cfg.backend,
+                "backend_label": zonos3_cfg.backend_label,
+                "precision": zonos3_cfg.precision,
+                "active_model_label": zonos3_cfg.active_model_label,
+                "port": zonos3_cfg.port,
+                "url": zonos3_cfg.url,
+                "api_key_set": bool(zonos3_cfg.api_key),
+                "devices": zonos3_cfg.devices,
+                "max_streams": zonos3_cfg.max_streams,
+                "backend_choices": [{"label": l, "id": k} for l, k in ZONOS3_BACKEND_CHOICES],
+                "precisions": [{"label": l, "id": k} for l, k in ZONOS3_PRECISION_CHOICES],
             },
             "drama3_serving": self._drama3_serving_payload(),
             "qwen_serving": {
@@ -564,28 +566,36 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             pages.save(owner, current)
         return {"writer": writer_rows(current["writer"])}
 
-    @app.post(f"{API}/serving/breeze")
+    @app.post(f"{API}/serving/zonos3")
     @guarded
-    def update_breeze_serving(request: Request, body: dict[str, Any] = Body(default={})):
+    def update_zonos3_serving(request: Request, body: dict[str, Any] = Body(default={})):
         owner_of(request)
-        existing = load_breeze_settings()
-        updated = save_breeze_settings(
-            BreezeServingSettings(
+        existing = load_zonos3_settings()
+        raw_key = body.get("api_key")
+        api_key = existing.api_key if raw_key is None else str(raw_key)
+        updated = save_zonos3_settings(
+            Zonos3ServingSettings(
                 backend=str(body.get("backend") or existing.backend),
-                comfy_model=str(body.get("comfy_model") or existing.comfy_model),
-                omni_url=str(body.get("omni_url") if "omni_url" in body else existing.omni_url),
-                omni_port=int(body.get("omni_port") or existing.omni_port),
-                sleep_mode=str(body.get("sleep_mode") or existing.sleep_mode),
+                precision=str(body.get("precision") or existing.precision),
+                url=str(body.get("url") if "url" in body else existing.url),
+                port=int(body.get("port") or existing.port),
+                api_key=api_key,
+                devices=str(body.get("devices") or existing.devices),
+                max_streams=int(body.get("max_streams") or existing.max_streams),
+                kv_pages=int(body.get("kv_pages") or existing.kv_pages),
+                model_id=str(body.get("model_id") or existing.model_id),
             )
         )
         return {
             "backend": updated.backend,
             "backend_label": updated.backend_label,
-            "comfy_model": updated.comfy_model,
+            "precision": updated.precision,
             "active_model_label": updated.active_model_label,
-            "omni_port": updated.omni_port,
-            "omni_url": updated.omni_url,
-            "sleep_mode": updated.sleep_mode,
+            "port": updated.port,
+            "url": updated.url,
+            "api_key_set": bool(updated.api_key),
+            "devices": updated.devices,
+            "max_streams": updated.max_streams,
         }
 
     @app.post(f"{API}/serving/drama3")
@@ -610,46 +620,6 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         return pages.upload_file(owner_of(request), file)
 
     install_library_routes(app, pages, API)
-
-    @app.post(f"{API}/breeze-adapt")
-    @guarded
-    def adapt_script_preview(request: Request, body: dict[str, Any] = Body(default={})):
-        owner = owner_of(request)
-        state = pages.load(owner)
-        lines_in = body.get("items")
-        if not isinstance(lines_in, list) or not lines_in:
-            raw_script = str(body.get("script") or "").strip()
-            lines_in = []
-            for idx, ln in enumerate(raw_script.splitlines()):
-                ln = ln.strip()
-                if not ln:
-                    continue
-                if ":" in ln:
-                    spk, rest = ln.split(":", 1)
-                    lines_in.append({"id": str(idx), "speaker": spk.strip(), "text": rest.strip()})
-                else:
-                    lines_in.append({"id": str(idx), "speaker": "Narrator", "text": ln})
-        with owner_context(owner):
-            adapted = breeze_script.adapt_drama3_lines_for_breeze(
-                lines_in,
-                runtime=pages.services.runtime(),
-                writer_config=resolve_page_writer(state.get("writer"), owner=owner),
-                language_hint=str(body.get("language") or ""),
-                use_llm=bool(body.get("use_llm", True)),
-            )
-        return {
-            "items": [
-                {
-                    "id": a.id,
-                    "speaker": a.speaker,
-                    "language": a.language,
-                    "instructions": a.instructions,
-                    "text": a.text,
-                    "source_mode": a.source_mode,
-                }
-                for a in adapted
-            ]
-        }
 
     @app.post(f"{API}/align/format")
     @guarded

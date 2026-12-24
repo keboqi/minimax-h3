@@ -788,7 +788,7 @@ li.active .h3-word:not(.spoken) { color: var(--muted); }
   body:has(.ls-mobile-dock) .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
 }
 
-/* Speech enhancement (Drama 3 & Breeze-TTS-2) */
+/* Speech enhancement (Drama 3 & ZONOS3-Small) */
 .enhance-select {
   min-height: 34px; padding: 0 8px; border: 0; border-left: 1px solid var(--line-soft);
   border-radius: 0 7px 7px 0; background: transparent; font-size: 13px; font-weight: 600;

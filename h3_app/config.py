@@ -39,7 +39,6 @@ PROMPT_SYSTEM_FILES: dict[str, str] = {
     "Sound Stage guided voices": "prompt_soundstage_guided_voices.txt",
     "Sound Stage guided direction": "prompt_soundstage_guided_direction.txt",
     "Sound Stage guided sound": "prompt_soundstage_guided_sound.txt",
-    "Breeze script adapt": "prompt_breeze_script_adapt.txt",
 }
 
 

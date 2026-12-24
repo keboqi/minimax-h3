@@ -1,4 +1,4 @@
-"""Shared vLLM-Omni 0.34+ helpers for Breeze-TTS-2 and Haru (env path, per-stage sleep/wake/resume)."""
+"""Shared vLLM-Omni 0.34+ helpers for Haru (env path, per-stage sleep/wake/resume)."""
 
 from __future__ import annotations
 

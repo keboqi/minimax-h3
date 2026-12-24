@@ -15,7 +15,7 @@ from h3_app.dubbing import tools as dub_tools
 from h3_app.errors import H3Error
 
 from . import pcm
-from .breeze_tags import strip_breeze_tags
+from .zonos3_script import strip_speech_tags
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,7 @@ def _clean_alignment_lines(transcript_or_lines: str | Sequence[str]) -> list[str
         raw_lines = [line.strip() for line in transcript_or_lines.splitlines() if line.strip()]
     else:
         raw_lines = [str(line).strip() for line in transcript_or_lines if str(line).strip()]
-    cleaned = [strip_breeze_tags(line) for line in raw_lines]
+    cleaned = [strip_speech_tags(line) for line in raw_lines]
     cleaned = [line for line in cleaned if line]
     if not cleaned:
         raise H3Error("Provide non-empty transcript text to align against the audio.")

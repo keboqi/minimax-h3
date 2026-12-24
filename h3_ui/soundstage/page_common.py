@@ -45,9 +45,9 @@ SPEECH_DEFAULTS = {
     "temperature": 2.0, "top_p": 1.0, "top_k": 30, "max_frames": 8192, "parallel": 16, "retries": 0,
     "word_timing": True, "script_mode": "Basic", "text": "", "title": "",
     "tts_engine": "drama3",
-    "breeze_translate_mode": "single",
-    "breeze_translate_model": "gemma-4-26b-a4b-it",
-    "breeze_guidance_scale": 2.5,
+    "zonos3_reference_cfg": 1.0,
+    "zonos3_instruction_cfg": 1.0,
+    "zonos3_tag_cfg": 1.0,
 }
 
 

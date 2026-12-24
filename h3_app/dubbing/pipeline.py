@@ -357,7 +357,7 @@ def _copy_lines(session: sessions.Session, indices: list[int]) -> None:
         for line in updated:
             if (line["start"], line["speaker"], line["source"]) in keys:
                 if line["translation"] and line["translation"] != line["source"]:
-                    for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                    for enhanced_key in ("drama3_text",):
                         line.pop(enhanced_key, None)
                 line["translation"], line["dub"] = line["source"], False
         latest.segments = updated
@@ -933,7 +933,7 @@ def _save_translations(session: sessions.Session, results: dict, target: str) ->
         updated = latest.segments
         for line, text in segment_tools.matching_updates(updated, results, _source_identity):
             if line["translation"] != text:
-                for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                for enhanced_key in ("drama3_text",):
                     line.pop(enhanced_key, None)
             line["translation"] = text
             if target == SAME_LANGUAGE:
@@ -953,7 +953,7 @@ def _save_rich_line_updates(
     *,
     enhance_only: bool = False,
 ) -> tuple[int, int, int]:
-    """Save translation and/or Drama 3 / Breeze fields onto matched lines.
+    """Save translation and/or Drama 3 fields onto matched lines.
 
     Returns ``(applied_count, drama3_count, rejected_drama3_count)``.
     """
@@ -996,7 +996,7 @@ def _save_rich_line_updates(
                 continue
             changed = line["translation"] != plain
             if changed:
-                for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                for enhanced_key in ("drama3_text",):
                     line.pop(enhanced_key, None)
             line["translation"] = plain
             has_tags = False
@@ -1009,18 +1009,6 @@ def _save_rich_line_updates(
                 elif str(raw_d3).strip():
                     rejected_drama3 += 1
                     line.pop("drama3_text", None)
-            if entry.get("breeze_text") is not None or entry.get("breeze_instructions") is not None:
-                b_txt, b_inst = dub_enhance.clean_breeze_fields(
-                    entry.get("breeze_text", ""),
-                    entry.get("breeze_instructions", ""),
-                    language_hint=dub_language(latest),
-                )
-                if b_txt:
-                    line["breeze_text"] = b_txt
-                    has_tags = True
-                if b_inst:
-                    line["breeze_instructions"] = b_inst
-                    has_tags = True
             if target == SAME_LANGUAGE:
                 line["dub"] = bool(plain.strip()) and (not unchanged(line) or has_tags)
             applied += 1
@@ -1141,7 +1129,7 @@ def apply_translation_reply(session_id: str, request: dict | None, reply: str, *
     mode = str(request.get("mode") or "translate").strip().lower()
     enhance_only = mode == "enhance"
     has_rich = enhance_only or bool(request.get("drama3_tags")) or any(
-        "drama3_text" in entry or "breeze_text" in entry or "breeze_instructions" in entry
+        "drama3_text" in entry
         for entry in entries
     )
     target = request.get("target") or session.data.get("target_language") or ""
@@ -1817,7 +1805,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
                 hf_token=None):
     """Fill each line's ``take`` (mono at RATE), reusing saved takes unless regeneration was asked."""
     from h3_app.audio.serving import clamp_s2pro_top_k
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_S2_PRO, create_line_speaker, normalize_speech_engine
+    from h3_app.audio.tts import ENGINE_S2_PRO, ENGINE_ZONOS3, create_line_speaker, normalize_speech_engine
     from h3_app.drama3.serving import audio, takes as take_store
     from h3_app.drama3.serving.generate import FRAMES_PER_SECOND
     from h3_app.drama3.serving.planner import expected_seconds
@@ -1826,15 +1814,14 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     temperature, top_p, top_k = VOICE_PRESETS.get(request.preset, VOICE_PRESETS["Balance"])
     sampling = {"temperature": temperature, "top_p": top_p, "top_k": top_k}
     resolved_tts = normalize_speech_engine(request.tts_engine)
-    is_breeze = resolved_tts == ENGINE_BREEZE_TTS2
+    is_zonos3 = resolved_tts == ENGINE_ZONOS3
     is_s2pro = resolved_tts == ENGINE_S2_PRO
-    speaker = create_line_speaker(runtime, resolved_tts) if (is_breeze or is_s2pro) else LineSpeaker(runtime)
-    serving = getattr(speaker, "settings" if (is_breeze or is_s2pro) else "global_settings", None)
-    from .enhance import breeze_line_for_segment, clean_drama3_text
+    speaker = create_line_speaker(runtime, resolved_tts) if (is_zonos3 or is_s2pro) else LineSpeaker(runtime)
+    serving = getattr(speaker, "settings" if (is_zonos3 or is_s2pro) else "global_settings", None)
+    from .enhance import clean_drama3_text
 
-    lang_hint = dub_language(session) if is_breeze else ""
-    if is_breeze:
-        sampling.update(temperature=min(1.5, temperature), top_k=top_k or 50)
+    if is_zonos3:
+        sampling.update(temperature=min(1.5, temperature) if temperature <= 1.5 else 0.75, top_k=top_k or 80, repetition_penalty=2.4)
     elif is_s2pro:
         sampling.update(temperature=min(1.5, temperature), top_k=clamp_s2pro_top_k(top_k))
     store = take_store.takes_root(runtime)
@@ -1845,7 +1832,6 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     pending = []
     speech_inputs = []
     line_texts: dict[int, str] = {}
-    instructions = {}
     for checked, line in enumerate(planned):
         check_cancelled()
         if checked and checked % 100 == 0:
@@ -1854,15 +1840,9 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
             staged[line.reference] = speaker.reference(line.reference)
         reference = staged[line.reference]
         line_sampling = sampling
-        if is_breeze:
-            adapted = breeze_line_for_segment(line.segment, language_hint=lang_hint)
-            text = adapted.text
-            instructions[line.index] = adapted.instructions
-            line_sampling = {**sampling, "instructions": adapted.instructions}
-        else:
-            plain = line.segment["translation"]
-            tagged = str(line.segment.get("drama3_text") or "").strip()
-            text = (clean_drama3_text(tagged, plain_fallback=plain) or plain) if tagged else plain
+        plain = line.segment["translation"]
+        tagged = str(line.segment.get("drama3_text") or "").strip()
+        text = (clean_drama3_text(tagged, plain_fallback=plain) or plain) if tagged else plain
         line_texts[line.index] = text
         budget = speaker.budget(text)
         content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=text,
@@ -1885,7 +1865,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
                 pass
         if line.take is None:
             pending.append(line)
-            speech_inputs.append((line.index if is_breeze else line, text, reference, line.transcript))
+            speech_inputs.append((line, text, reference, line.transcript))
     reused = len(planned) - len(pending)
     if not pending:
         _record_line_take_keys(session, planned)
@@ -1898,14 +1878,12 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
 
     started, done, failed = time.monotonic(), 0, 0
     outcomes: dict[int, tuple[dict, str]] = {}
-    pending_by_index = {line.index: line for line in pending}
-    speaker_options = {"line_instructions": instructions} if is_breeze else {}
     try:
         with closing(speaker.speak(speech_inputs, sampling=sampling, parallel=request.parallel,
-                                   thread_prefix="dub-sglang", keep_going=True, **speaker_options)) as batches:
+                                   thread_prefix="dub-sglang", keep_going=True)) as batches:
             for batch in batches:
                 for spoken in batch:
-                    line = pending_by_index[spoken.key] if is_breeze else spoken.key
+                    line = spoken.key
                     problem = spoken.problem
                     if spoken.no_audio:
                         problem = KEPT_ORIGINAL
@@ -1943,7 +1921,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         # Recorded even when interrupted, so the lines voiced so far keep their marks.
         if outcomes:
             _record_take_problems(session, outcomes)
-    if not is_breeze:
+    if not is_zonos3:
         yield from _drama3_fallback_retries(
             pending, line_texts, staged, speaker, sampling, request, session, store, audio, take_store
         )
@@ -2654,12 +2632,12 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         denoise_references=request.denoise_references)
     serving = yield from _synthesize(planned, request, session, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
 
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_S2_PRO, normalize_speech_engine
+    from h3_app.audio.tts import ENGINE_S2_PRO, ENGINE_ZONOS3, normalize_speech_engine
 
     resolved_tts = normalize_speech_engine(request.tts_engine)
     engine_label = (
-        "Breeze-TTS-2"
-        if resolved_tts == ENGINE_BREEZE_TTS2
+        "ZONOS3-Small"
+        if resolved_tts == ENGINE_ZONOS3
         else ("S2 Pro" if resolved_tts == ENGINE_S2_PRO else "Drama 3")
     )
     # Lines the TTS engine cannot voice keep their original voice; other failures stop the dub
@@ -2757,12 +2735,11 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
     yield "Encoding the dubbed audio"
     audio_out = _ffmpeg(["-i", str(mix), *OUTPUT_MP3], output_dir / f"{stem}.mp3",
                         action="Encoding the dubbed audio")
-    if resolved_tts == ENGINE_BREEZE_TTS2:
-        from h3_app.audio.serving.config import BACKEND_COMFYUI
-        from h3_requirements import BREEZE_TTS2_HF_REPO
+    if resolved_tts == ENGINE_ZONOS3:
+        from h3_requirements import ZONOS3_HF_REPO
 
-        backend = serving.backend_label if serving else None
-        model = (serving.comfy_model if serving and serving.backend == BACKEND_COMFYUI else BREEZE_TTS2_HF_REPO)
+        backend = serving.backend_label if serving else "ZONOS3-Small"
+        model = serving.active_model_label if serving else ZONOS3_HF_REPO
     elif resolved_tts == ENGINE_S2_PRO:
         from h3_requirements import S2_PRO_HF_REPO
 

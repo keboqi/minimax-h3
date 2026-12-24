@@ -34,22 +34,14 @@
     <div class="row wrap gap-md">
       <strong class="small" id="runtime-popover-title">Engine runtime</strong>
 
-      <div class="row wrap gap-md" id="runtime-breeze-controls">
-        <div class="seg" id="breeze-backend-seg" role="group" aria-label="Breeze-TTS-2 serving mode"></div>
-        <label class="inline-field" id="breeze-comfy-weights-wrap">
-          <span class="small muted">Weights</span>
-          <select id="breeze-comfy-model" class="field compact-select"></select>
+      <div class="row wrap gap-md" id="runtime-zonos3-controls">
+        <div class="seg" id="zonos3-backend-seg" role="group" aria-label="ZONOS3-Small serving mode"></div>
+        <label class="inline-field" id="zonos3-precision-wrap">
+          <span class="small muted">Precision</span>
+          <select id="zonos3-precision" class="field compact-select"></select>
         </label>
-        <span class="badge soft" id="breeze-omni-weights-badge" hidden>BF16 (~7.5 GB)</span>
-        <label class="inline-field" id="breeze-sleep-wrap">
-          <span class="small muted">When idle</span>
-          <select id="breeze-sleep-mode" class="field compact-select">
-            <option value="auto">Sleep to RAM automatically</option>
-            <option value="off">Stop when idle</option>
-          </select>
-        </label>
-        <span class="small muted" id="breeze-sglang-note" hidden></span>
-        <span class="badge warn" id="breeze-license-badge">Research / Non-Commercial weights</span>
+        <span class="small muted" id="zonos3-endpoint-note" hidden></span>
+        <span class="badge soft" id="zonos3-license-badge">Apache 2.0 · 44.1 kHz</span>
       </div>
 
       <div class="row wrap gap-md" id="runtime-drama3-controls" hidden>
@@ -210,7 +202,7 @@
                 <strong class="small">Prompt-driven Voice Design</strong>
                 <span class="badge soft">No ref clip</span>
               </div>
-              <p class="small muted">Qwen3-TTS 1.7B generates the speaker directly from your voice description below. To clone a saved voice or audio clip, switch to Breeze-TTS-2 or Drama 3.</p>
+              <p class="small muted">Qwen3-TTS 1.7B generates the speaker directly from your voice description below. To clone a saved voice or audio clip, switch to ZONOS3-Small, S2 Pro, or Drama 3.</p>
             </div>
           </section>
 
@@ -219,36 +211,7 @@
             <div class="row between wrap gap-sm">
               <div class="row gap-sm wrap">
                 <h3 class="section-title" id="tts-script-h"><label for="tts-text">Script</label></h3>
-                <span class="small muted" id="tts-script-subtitle">Single passage with inline Breeze vocal cues</span>
-              </div>
-              <div class="row gap-xs wrap">
-                <button type="button" class="btn compact" id="btn-undo-adapt" hidden>Undo adaptation</button>
-                <button type="button" class="btn soft-btn compact" id="btn-adapt-drama3">Adapt Drama 3 cues</button>
-              </div>
-            </div>
-
-            <details id="tts-writer-settings" class="stack">
-              <summary>Adaptation writer settings</summary>
-              <div id="tts-writer-fields" class="stack"></div>
-            </details>
-
-            <div id="tts-adapt-banner" class="suggestion-banner" role="region" aria-label="Suggested cue adaptation" hidden>
-              <div class="row between wrap">
-                <strong class="small ink">Suggested Breeze-TTS-2 adaptation (direction separated from vocal cues)</strong>
-                <div class="row gap-xs">
-                  <button type="button" class="btn primary compact" id="btn-accept-adapt">Accept suggestion</button>
-                  <button type="button" class="btn compact" id="btn-keep-adapt">Keep original</button>
-                </div>
-              </div>
-              <div class="grid-two">
-                <div class="preview-box">
-                  <span class="eyebrow-mini">Voice direction</span>
-                  <p class="small" id="adapt-preview-dir"></p>
-                </div>
-                <div class="preview-box">
-                  <span class="eyebrow-mini">Script &amp; cues</span>
-                  <p class="small mono" id="adapt-preview-text"></p>
-                </div>
+                <span class="small muted" id="tts-script-subtitle">ZONOS3-Small · Drama 3 [cues], [pause:x] &amp; natural-language tags</span>
               </div>
             </div>
 
@@ -256,9 +219,9 @@
               Qwen3-TTS speaks plain words without <code>[cues]</code> or <code>&lt;tags&gt;</code> (up to 1,000 characters). Shape timbre, emotion, and pacing in the voice description below.
             </p>
 
-            <textarea id="tts-text" class="field script-box hero-box" aria-describedby="tts-script-subtitle tts-script-stats" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up."></textarea>
+            <textarea id="tts-text" class="field script-box hero-box" aria-describedby="tts-script-subtitle tts-script-stats" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. [sighs] Yet every winter solstice, [hushed, uneasy] channel four wakes up."></textarea>
             <div id="tts-tagbar"></div>
-            <p class="small muted" id="tts-script-hint">Select a cue to insert it at the cursor.</p>
+            <p class="small muted" id="tts-script-hint">Select a cue to insert it at the cursor. Drama 3 markup is auto-handled for ZONOS3-Small.</p>
           </section>
 
           <!-- Direction & language -->
@@ -289,19 +252,31 @@
             </button>
 
             <div id="tts-finetune-body" class="stack" hidden>
-              <div id="tts-breeze-params" class="grid-three">
-                <label class="stack tight">
-                  <span class="small muted">Guidance (1–10)</span>
-                  <input type="number" id="tts-guidance" class="field mono" min="0.5" max="10" step="0.5" value="2.5">
-                </label>
-                <label class="stack tight">
-                  <span class="small muted">Temp</span>
-                  <input type="number" id="tts-temperature" class="field mono" min="0.1" max="1.5" step="0.05" value="0.9">
-                </label>
-                <label class="stack tight">
-                  <span class="small muted">Seed (-1 auto)</span>
-                  <input type="number" id="tts-seed" class="field mono" value="-1">
-                </label>
+              <div id="tts-zonos3-params" class="stack tight">
+                <div class="grid-three">
+                  <label class="stack tight">
+                    <span class="small muted">Temp (0–1.5)</span>
+                    <input type="number" id="tts-temperature" class="field mono" min="0" max="1.5" step="0.05" value="0.75">
+                  </label>
+                  <label class="stack tight">
+                    <span class="small muted">Seed (-1 auto)</span>
+                    <input type="number" id="tts-seed" class="field mono" value="-1">
+                  </label>
+                  <label class="stack tight">
+                    <span class="small muted">Ref CFG (1–5)</span>
+                    <input type="number" id="tts-ref-cfg" class="field mono" min="1" max="5" step="0.25" value="1.0">
+                  </label>
+                </div>
+                <div class="grid-two">
+                  <label class="stack tight">
+                    <span class="small muted">Instruction CFG (1–5)</span>
+                    <input type="number" id="tts-inst-cfg" class="field mono" min="1" max="5" step="0.25" value="1.0">
+                  </label>
+                  <label class="stack tight">
+                    <span class="small muted">Tag CFG (1–5)</span>
+                    <input type="number" id="tts-tag-cfg" class="field mono" min="1" max="5" step="0.25" value="1.0">
+                  </label>
+                </div>
               </div>
 
               <div id="tts-drama3-params" class="stack tight" hidden>
@@ -642,6 +617,32 @@
                 <span class="small muted" id="tr-gemini-tier-hint"></span>
               </div>
               <span class="small muted" id="tr-mai-hint" hidden></span>
+            </div>
+            <div class="stack tight" id="tr-zonos3-options" hidden>
+              <div class="grid-two">
+                <label class="check-row">
+                  <span>Speaker separation</span>
+                  <input type="checkbox" id="tr-zonos3-speakers" checked>
+                </label>
+                <label class="check-row">
+                  <span>Include audio/delivery [tags] (for regenerate)</span>
+                  <input type="checkbox" id="tr-zonos3-tags">
+                </label>
+              </div>
+              <label class="stack tight">
+                <span class="small muted">Single-call translate to (optional · 195 languages)</span>
+                <input type="text" id="tr-zonos3-translate" class="field" placeholder="Leave blank for original language, or e.g. English, Chinese, Japanese, French">
+              </label>
+              <details class="stack tight" id="tr-zonos3-qa-box">
+                <summary class="small strong">Freeform Audio QA / Analysis (ZONOS3-Small Omni)</summary>
+                <div class="chip-row" id="tr-zonos3-qa-presets"></div>
+                <textarea id="tr-zonos3-qa-prompt" class="field" rows="2" placeholder="Ask anything about this audio clip (speakers, emotions, recording quality, music key, pronunciation notes)…"></textarea>
+                <div class="row between wrap gap-sm">
+                  <span class="small muted" id="tr-zonos3-qa-status"></span>
+                  <button type="button" class="btn compact primary" id="btn-zonos3-qa">Ask ZONOS3-Small</button>
+                </div>
+                <pre id="tr-zonos3-qa-answer" class="suggestion-pre" hidden></pre>
+              </details>
             </div>
             <div class="stack tight" id="tr-cohere-options" hidden>
               <label class="stack tight" id="tr-transcript-mode-wrap">

@@ -441,7 +441,7 @@ export function lineSignature(session) {
 
 function computeReadiness(board) {
   const lines = board?.lines || [];
-  let voiced = 0, kept = 0, untranslated = 0, drama3_enhanced = 0, breeze_enhanced = 0, voice_overrides = 0;
+  let voiced = 0, kept = 0, untranslated = 0, drama3_enhanced = 0, voice_overrides = 0;
   const failed = [], rushed = [], long = [], issues = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -449,7 +449,6 @@ function computeReadiness(board) {
     if (!line.translation) { untranslated++; continue; }
     voiced++;
     if (line.drama3_text) drama3_enhanced++;
-    if (line.breeze_text || line.breeze_instructions) breeze_enhanced++;
     if (line.voice) voice_overrides++;
     const flags = line.flags || [];
     if (flags.includes("failed")) failed.push(i);
@@ -460,7 +459,7 @@ function computeReadiness(board) {
   return {
     voiced, kept, untranslated,
     speakers: (board?.speakers || []).length,
-    drama3_enhanced, breeze_enhanced, voice_overrides,
+    drama3_enhanced, voice_overrides,
     failed, rushed, long, issues,
   };
 }

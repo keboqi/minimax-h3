@@ -131,23 +131,13 @@ def _merged(group: list[dict]) -> dict:
         "translation": _join_text(line["translation"] for line in group),
         "dub": any(line.get("dub", True) for line in group),
     }
-    for key in ("drama3_text", "breeze_text", "breeze_instructions", "voice"):
+    for key in ("drama3_text", "voice"):
         merged.pop(key, None)
     voices = [line.get("voice") for line in group if isinstance(line.get("voice"), dict)]
     if voices and all(v == voices[0] for v in voices):
         merged["voice"] = dict(voices[0])
     if any(line.get("drama3_text") for line in group):
         merged["drama3_text"] = _join_text(line.get("drama3_text") or line["translation"] for line in group)
-    if any(line.get("breeze_text") for line in group):
-        merged["breeze_text"] = _join_text(line.get("breeze_text") or line["translation"] for line in group)
-    if any(line.get("breeze_instructions") for line in group):
-        insts = list(dict.fromkeys(
-            str(line.get("breeze_instructions") or "").strip()
-            for line in group
-            if str(line.get("breeze_instructions") or "").strip()
-        ))
-        if insts:
-            merged["breeze_instructions"] = " ".join(insts)
     return merged
 
 
@@ -363,14 +353,14 @@ class DubbingHandlers:
         return session, presenters.board_value(session, board, focus=focus), ""
 
     def save_focused(self, session_id, key, board, start, end, speaker, original, translation, dub,
-                     drama3_text=None, breeze_text=None, breeze_instructions=None, *,
+                     drama3_text=None, *,
                      voice=_UNSET, _fast: bool = False):
         """Save the inspector's fields to the line it shows, found by ``key``.
 
         Outputs: board, table rows, inspector heading, fit, status, key.
         """
         begin, finish = segment_tools.parse_time(start), segment_tools.parse_time(end)
-        needs_enhance = drama3_text is not None or breeze_text is not None or breeze_instructions is not None
+        needs_enhance = drama3_text is not None
 
         def change(lines, latest, meta):
             index = _find_line(lines, key)
@@ -390,8 +380,7 @@ class DubbingHandlers:
                                 speaker=new_speaker, source=str(original or "").strip(),
                                 translation=new_translation, dub=bool(dub))
             if translation_changed and not needs_enhance:
-                for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
-                    lines[index].pop(enhanced_key, None)
+                lines[index].pop("drama3_text", None)
             elif needs_enhance:
                 from h3_app.dubbing import enhance as dub_enhance
 
@@ -401,20 +390,6 @@ class DubbingHandlers:
                         lines[index]["drama3_text"] = cleaned_d3
                     else:
                         lines[index].pop("drama3_text", None)
-                if breeze_text is not None or breeze_instructions is not None:
-                    lang_hint = pipeline.dub_language(latest)
-                    raw_bt = lines[index].get("breeze_text", "") if breeze_text is None else breeze_text
-                    raw_bi = (lines[index].get("breeze_instructions", "")
-                              if breeze_instructions is None else breeze_instructions)
-                    norm_bt, norm_bi = dub_enhance.clean_breeze_fields(raw_bt, raw_bi, language_hint=lang_hint)
-                    if norm_bt:
-                        lines[index]["breeze_text"] = norm_bt
-                    else:
-                        lines[index].pop("breeze_text", None)
-                    if norm_bi:
-                        lines[index]["breeze_instructions"] = norm_bi
-                    else:
-                        lines[index].pop("breeze_instructions", None)
             if voice is not _UNSET:
                 self._apply_line_voice(lines[index], latest, voice)
             return lines[index]
@@ -739,7 +714,7 @@ class DubbingHandlers:
                 meta["prev_speakers"] = list(dict.fromkeys(s["speaker"] for s in prev_segs))
                 existing_by_sig = {
                     (round(float(seg["start"]), 3), seg["speaker"], seg["source"], seg["translation"]): {
-                        k: seg[k] for k in ("drama3_text", "breeze_text", "breeze_instructions", "voice") if seg.get(k)
+                        k: seg[k] for k in ("drama3_text", "voice") if seg.get(k)
                     }
                     for seg in prev_segs
                 }
@@ -751,7 +726,7 @@ class DubbingHandlers:
                     if enh is None and prev_idx is not None and 0 <= prev_idx < len(prev_segs):
                         old = prev_segs[prev_idx]
                         if old.get("translation") == item["translation"]:
-                            enh = {k: old[k] for k in ("drama3_text", "breeze_text", "breeze_instructions", "voice") if old.get(k)}
+                            enh = {k: old[k] for k in ("drama3_text", "voice") if old.get(k)}
                         else:
                             if old.get("voice"):
                                 enh = {"voice": old["voice"]}
@@ -1033,7 +1008,7 @@ class DubbingHandlers:
     def enhance_lines(self, session_id, board, target="drama3", gemini_model="", api_key="",
                       refine_translations=False, style=pipeline.DEFAULT_STYLE, notes="",
                       shorten_lines=False, readings=False):
-        """Auto-enhance plain translations for Drama 3 / Breeze-TTS-2, or translate Drama 3 cues to Breeze-TTS-2.
+        """Auto-enhance plain translations with Drama 3 speech tags (shared with ZONOS3-Small).
 
         Outputs: board, table rows, line status.
         """

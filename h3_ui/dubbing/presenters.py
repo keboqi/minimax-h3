@@ -119,7 +119,7 @@ def _build_board_and_readiness(
     issues = suspect | set(checks)
     tempo_hi = pipeline.TEMPO_WARNING[1]
     long_list: list[int] = []
-    voiced = kept = untranslated = drama3_enhanced = breeze_enhanced = voice_overrides = 0
+    voiced = kept = untranslated = drama3_enhanced = voice_overrides = 0
     items = []
     for number, line in enumerate(lines):
         dub = bool(line.get("dub", True))
@@ -136,8 +136,6 @@ def _build_board_and_readiness(
             voiced += 1
             if line.get("drama3_text"):
                 drama3_enhanced += 1
-            if line.get("breeze_text") or line.get("breeze_instructions"):
-                breeze_enhanced += 1
             if line.get("voice"):
                 voice_overrides += 1
             if number in issues:
@@ -162,8 +160,6 @@ def _build_board_and_readiness(
             "tone": spk_idx % TONES, "source": display(line["source"]),
             "translation": display(translation), "dub": dub, "flags": flags,
             "drama3_text": display(line.get("drama3_text", "")),
-            "breeze_text": display(line.get("breeze_text", "")),
-            "breeze_instructions": display(line.get("breeze_instructions", "")),
             "voice": line_voice,
             "voice_label": display(voice_label),
             "problem": display(failed.get(number, "")),
@@ -196,7 +192,6 @@ def _build_board_and_readiness(
         "untranslated": untranslated,
         "speakers": len(counts),
         "drama3_enhanced": drama3_enhanced,
-        "breeze_enhanced": breeze_enhanced,
         "voice_overrides": voice_overrides,
         "failed": sorted(failed),
         "rushed": sorted(rushed),
@@ -258,8 +253,6 @@ def single_line_item(session: sessions.Session, index: int, *, speaker_order: li
         "tone": spk_idx % TONES, "source": line["source"],
         "translation": translation, "dub": dub, "flags": flags,
         "drama3_text": line.get("drama3_text", ""),
-        "breeze_text": line.get("breeze_text", ""),
-        "breeze_instructions": line.get("breeze_instructions", ""),
         "voice": line_voice,
         "voice_label": voice_label,
         "problem": problem,

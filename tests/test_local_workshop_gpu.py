@@ -308,7 +308,7 @@ class LocalStudioCapabilitiesTests(unittest.TestCase):
         for cap in ("diarization", "dub_tools", "voice_design", "cohere_transcribe",
                     "kandinsky_imagesr_flash", "stable_audio", "unlimited_svg"):
             self.assertTrue(feats[cap], f"expected {cap} enabled on 12 GB Local Studio")
-        for heavy in ("video_gen", "image_local", "music_gen", "lip_sync", "breeze_tts2",
+        for heavy in ("video_gen", "image_local", "music_gen", "lip_sync", "zonos3_small",
                       "moss_asr", "nemotron_asr", "podcast_local", "basalt_local"):
             self.assertFalse(feats[heavy], f"expected {heavy} disabled without ComfyUI / Linux")
 
@@ -318,7 +318,7 @@ class LocalStudioCapabilitiesTests(unittest.TestCase):
             win_caps = h3_gpu.runtime_capabilities(env, platform="win32")
             linux_caps = h3_gpu.runtime_capabilities(env, platform="linux")
         self.assertTrue(win_caps["comfy"])
-        self.assertTrue(win_caps["features"]["breeze_tts2"])
+        self.assertFalse(win_caps["features"]["zonos3_small"])
         self.assertTrue(win_caps["features"]["image_local"])
         self.assertTrue(win_caps["features"]["video_gen"])
         self.assertTrue(win_caps["features"]["lip_sync"])

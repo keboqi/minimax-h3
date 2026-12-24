@@ -1,4 +1,4 @@
-"""Unified Speech (TTS) service and `LineSpeaker` protocol for Breeze-TTS-2, S2 Pro, Drama 3, and Qwen3-TTS."""
+"""Unified Speech (TTS) service and `LineSpeaker` protocol for ZONOS3-Small, S2 Pro, Drama 3, and Qwen3-TTS."""
 
 from __future__ import annotations
 
@@ -22,23 +22,27 @@ from h3_app.jobs import CURRENT_JOB
 from h3_app import voice_design as qwen_voice_design
 
 from . import pcm
-from .breeze_tags import detect_speech_language, normalize_breeze_tags, strip_breeze_tags
 from .serving import (
-    BreezeServingSettings,
     S2ProSettings,
+    Zonos3ServingSettings,
     clamp_s2pro_top_k,
-    load_breeze_settings,
-    resolve_breeze_server,
+    load_zonos3_settings,
+    resolve_zonos3_server,
     shared_s2pro_server,
 )
+from .zonos3_script import (
+    adapt_drama3_text_for_zonos3,
+    has_zonos3_pause_tags,
+    strip_speech_tags,
+)
 
-ENGINE_BREEZE_TTS2 = "breeze_tts2"
+ENGINE_ZONOS3 = "zonos3_small"
 ENGINE_S2_PRO = "s2_pro"
 ENGINE_DRAMA3 = "drama3"
 ENGINE_QWEN3_TTS = "qwen3_tts"
 
 SPEECH_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
-    ("Breeze-TTS-2", ENGINE_BREEZE_TTS2),
+    ("ZONOS3-Small", ENGINE_ZONOS3),
     ("S2 Pro", ENGINE_S2_PRO),
     ("Drama 3", ENGINE_DRAMA3),
     ("Qwen3-TTS", ENGINE_QWEN3_TTS),
@@ -46,14 +50,14 @@ SPEECH_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
 DUBBING_SPEECH_ENGINES: tuple[tuple[str, str], ...] = (
     ("Drama 3", ENGINE_DRAMA3),
     ("S2 Pro", ENGINE_S2_PRO),
-    ("Breeze-TTS-2", ENGINE_BREEZE_TTS2),
+    ("ZONOS3-Small", ENGINE_ZONOS3),
 )
 
 
 def normalize_speech_engine(raw: str | None, *, default: str = ENGINE_DRAMA3) -> str:
     val = str(raw or "").strip().lower()
-    if val in {"breeze_tts2", "breeze-tts-2", "breeze", "breezeblue/breeze-tts-2"}:
-        return ENGINE_BREEZE_TTS2
+    if val in {"zonos3_small", "zonos3-small", "zonos3", "zonos", "zyphra/zonos3-small"}:
+        return ENGINE_ZONOS3
     if val in {"s2_pro", "s2-pro", "s2pro", "s2 pro", "fishaudio/s2-pro", "fish-s2-pro"}:
         return ENGINE_S2_PRO
     if val in {"qwen3_tts", "qwen3-tts", "qwen", "qwen3-tts voicedesign"}:
@@ -63,14 +67,19 @@ def normalize_speech_engine(raw: str | None, *, default: str = ENGINE_DRAMA3) ->
     return default
 
 
-class BreezeLineSpeaker:
-    """`LineSpeaker`-compatible batch speaker backed by Breeze-TTS-2 (`vLLM-Omni`, `SGLang-Omni`, or `ComfyUI`)."""
+class Zonos3LineSpeaker:
+    """`LineSpeaker`-compatible batch speaker backed by ZONOS3-Small (`zonos3-serve`, `SGLang-Omni`, or Remote API).
 
-    def __init__(self, runtime, settings: BreezeServingSettings | None = None):
+    Automatically adapts Drama 3 markup deterministically via `adapt_drama3_text_for_zonos3`
+    (preserving `[...]` delivery cues and audible events verbatim, converting scoped XML tags
+    and `<#x#>` pauses >= 0.35s, and stripping `{pronunciation}` notes).
+    """
+
+    def __init__(self, runtime, settings: Zonos3ServingSettings | None = None):
         self.runtime = runtime
-        self.settings = settings or load_breeze_settings()
-        self.server = resolve_breeze_server(runtime, self.settings)
-        self.label = f"Breeze-TTS-2 ({self.server.label})"
+        self.settings = settings or load_zonos3_settings()
+        self.server = resolve_zonos3_server(runtime, self.settings)
+        self.label = f"ZONOS3-Small ({self.server.label})"
 
     @property
     def take_engine_id(self) -> str:
@@ -81,7 +90,7 @@ class BreezeLineSpeaker:
 
     @staticmethod
     def budget(text: str) -> int:
-        clean = strip_breeze_tags(strip_notes(str(text or "")))
+        clean = strip_speech_tags(str(text or ""))
         return max(128, min(3000, drama_generate.frame_budget(clean or ".", 2400)))
 
     def ready(self, free_gpu: Callable[[], None], hf_token: str | None = None) -> Iterator[GenerationUpdate]:
@@ -96,18 +105,26 @@ class BreezeLineSpeaker:
         *,
         sampling: dict[str, Any],
         parallel: int,
-        thread_prefix: str = "breeze-lines",
+        thread_prefix: str = "zonos3-lines",
         keep_going: bool = False,
         line_instructions: dict[Any, str] | None = None,
         line_seeds: dict[Any, int] | None = None,
     ) -> Iterator[list[SpokenLine]]:
-        max_workers = max(1, min(int(parallel or 1), getattr(self.server, "max_workers", 1), max(1, len(lines))))
+        cfg_multiplier = 1 + sum(
+            1
+            for k in ("reference_cfg", "instruction_cfg", "tag_cfg")
+            if float((sampling or {}).get(k) or 1.0) > 1.0
+        )
+        server_cap = max(1, int(getattr(self.server, "max_workers", 16)) // cfg_multiplier)
+        max_workers = max(1, min(int(parallel or 1), server_cap, max(1, len(lines))))
         stopped = threading.Event()
 
         def synthesize(item) -> SpokenLine:
             key, raw_text, reference, transcript = item
-            clean_text = normalize_breeze_tags(strip_notes(str(raw_text or "")), drop_unknown_brackets=True)
+            clean_text = adapt_drama3_text_for_zonos3(str(raw_text or ""))
             per_line_sampling = dict(sampling or {})
+            if has_zonos3_pause_tags(clean_text):
+                per_line_sampling["pauses"] = True
             if line_seeds and key in line_seeds:
                 per_line_sampling["seed"] = line_seeds[key]
             if line_instructions and key in line_instructions and line_instructions[key]:
@@ -271,10 +288,10 @@ class S2ProLineSpeaker:
 
 
 def create_line_speaker(runtime, engine: str | None = None):
-    """Return a `LineSpeaker` instance for `drama3`, `s2_pro`, or `breeze_tts2`."""
+    """Return a `LineSpeaker` instance for `drama3`, `s2_pro`, or `zonos3_small`."""
     resolved = normalize_speech_engine(engine, default=ENGINE_DRAMA3)
-    if resolved == ENGINE_BREEZE_TTS2:
-        return BreezeLineSpeaker(runtime)
+    if resolved == ENGINE_ZONOS3:
+        return Zonos3LineSpeaker(runtime)
     if resolved == ENGINE_S2_PRO:
         return S2ProLineSpeaker(runtime)
     return Drama3LineSpeaker(runtime)
@@ -295,27 +312,30 @@ def synthesize_single_speech(
     text: str,
     runtime,
     *,
-    engine: str = ENGINE_BREEZE_TTS2,
+    engine: str = ENGINE_ZONOS3,
     instructions: str = "",
     reference_audio: str | Path | None = None,
     reference_transcript: str = "",
     language: str = "Auto",
-    guidance_scale: float = 2.5,
-    temperature: float = 0.9,
-    top_p: float = 0.95,
-    top_k: int = 50,
+    reference_cfg: float = 1.0,
+    instruction_cfg: float = 1.0,
+    tag_cfg: float = 1.0,
+    temperature: float = 0.75,
+    top_p: float = 0.69,
+    top_k: int = 80,
+    repetition_penalty: float = 2.4,
     seed: int = -1,
     align_output: bool = False,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> SingleSpeechResult:
-    """Synthesize a standalone clip in `/audio/#tts` across Breeze-TTS-2, Drama 3, or Qwen3-TTS."""
+    """Synthesize a standalone clip in `/audio/#tts` across ZONOS3-Small, S2 Pro, Drama 3, or Qwen3-TTS."""
     cleaned_input = str(text or "").strip()
     if not cleaned_input:
         raise H3Error("Enter speech text before generating audio.")
 
-    resolved_engine = normalize_speech_engine(engine, default=ENGINE_BREEZE_TTS2)
+    resolved_engine = normalize_speech_engine(engine, default=ENGINE_ZONOS3)
     output_dir = Path(runtime.output_dir) / "audio"
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"{resolved_engine}_{uuid.uuid4().hex[:12]}.wav"
@@ -332,7 +352,7 @@ def synthesize_single_speech(
             qwen_lang = "English"
         else:
             qwen_lang = "Auto"
-        plain_spoken = strip_breeze_tags(strip_notes(cleaned_input))
+        plain_spoken = strip_speech_tags(cleaned_input)
         report("Synthesizing with Qwen3-TTS")
         clip_path, _transcript = qwen_voice_design.generate_reference(
             desc, plain_spoken, qwen_lang, runtime, free_gpu=free_gpu, hf_token=hf_token
@@ -353,25 +373,32 @@ def synthesize_single_speech(
         if reference_audio and str(reference_audio).strip():
             staged_ref = speaker.reference(reference_audio)
 
-        if resolved_engine == ENGINE_BREEZE_TTS2:
-            lang_code = detect_speech_language(cleaned_input, language)
-            formatted_text = normalize_breeze_tags(strip_notes(cleaned_input), lang_code, drop_unknown_brackets=True)
-            spoken_clean = strip_breeze_tags(formatted_text)
+        if resolved_engine == ENGINE_ZONOS3:
+            formatted_text = adapt_drama3_text_for_zonos3(cleaned_input)
+            spoken_clean = strip_speech_tags(formatted_text)
             sampling: dict[str, Any] = {
                 "temperature": float(temperature),
                 "top_p": float(top_p),
                 "top_k": int(top_k),
-                "guidance_scale": float(guidance_scale),
+                "repetition_penalty": float(repetition_penalty),
             }
+            if float(reference_cfg) > 1.0:
+                sampling["reference_cfg"] = float(reference_cfg)
+            if float(instruction_cfg) > 1.0:
+                sampling["instruction_cfg"] = float(instruction_cfg)
+            if float(tag_cfg) > 1.0:
+                sampling["tag_cfg"] = float(tag_cfg)
             if int(seed) >= 0:
                 sampling["seed"] = int(seed)
             if instructions.strip():
                 sampling["instructions"] = instructions.strip()
+            if language and str(language).strip().lower() not in {"", "auto"}:
+                sampling["language"] = str(language).strip()
         elif resolved_engine == ENGINE_S2_PRO:
             formatted_text = cleaned_input
             if instructions.strip() and "[" not in formatted_text:
                 formatted_text = f"[{instructions.strip()}] {formatted_text}"
-            spoken_clean = strip_breeze_tags(strip_notes(cleaned_input))
+            spoken_clean = strip_speech_tags(cleaned_input)
             sampling = {
                 "temperature": float(temperature),
                 "top_p": float(top_p),
@@ -383,7 +410,7 @@ def synthesize_single_speech(
             formatted_text = cleaned_input
             if instructions.strip() and "[" not in formatted_text:
                 formatted_text = f"[{instructions.strip()}] {formatted_text}"
-            spoken_clean = strip_breeze_tags(strip_notes(cleaned_input))
+            spoken_clean = strip_speech_tags(cleaned_input)
             sampling = {
                 "temperature": float(temperature),
                 "top_p": float(top_p),

@@ -114,7 +114,7 @@ def check_system_page(browser):
             "gemini-key": {"gemini_key": {}},
             "hf-token": {"hf_token": {}},
             "drama3": {"drama3": {}},
-            "breeze": {"breeze_tts2": {"backends": [], "comfy_models": []}},
+            "zonos3": {"zonos3_small": {"backends": [], "precisions": []}},
         }
         assert method == "GET", (path, method)
         route.fulfill(json=payloads[path])
@@ -202,7 +202,7 @@ def check_system_page(browser):
     page.get_by_role("tab", name="Speech & LLM").click()
     expect(page.locator("#llm-content")).to_be_visible()
     expect(page.locator("#drama3-content")).to_be_visible()
-    expect(page.locator("#breeze-serving-form")).to_be_visible()
+    expect(page.locator("#zonos3-serving-form")).to_be_visible()
 
     page.get_by_role("tab", name="Credentials & QC").click()
     expect(page.locator("#gemini-key-form")).to_be_visible()

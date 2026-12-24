@@ -82,8 +82,7 @@ function legend(app, ready) {
     ? `<button type="button" class="legend-btn tone-${tone}" data-action="triage-filter" data-triage="${filterKey}"><span class="legend-swatch ${tone}"></span><b>${count}</b> ${label}</button>`
     : `<span class="legend-item"><span class="legend-swatch ${tone}"></span><b>${count}</b> ${label}</span>`;
   const enhancedParts = [
-    r.drama3_enhanced ? `${r.drama3_enhanced} Drama 3 enhanced` : "",
-    r.breeze_enhanced ? `${r.breeze_enhanced} Breeze-TTS-2 enhanced` : "",
+    r.drama3_enhanced ? `${r.drama3_enhanced} enhanced` : "",
   ].filter(Boolean);
   const enhancedNote = enhancedParts.length ? `<span class="legend-item">${enhancedParts.join(" · ")}</span>` : "";
   if (app.session.same) {
@@ -109,9 +108,7 @@ function legend(app, ready) {
 
 function enhanceTargetOptions(app) {
   const targets = app.boot.enhance_targets || [
-    {key: "drama3", label: "Drama 3"},
-    {key: "breeze_tts2", label: "Breeze-TTS-2"},
-    {key: "both", label: "Drama 3 + Breeze-TTS-2"},
+    {key: "drama3", label: "Drama 3 / ZONOS3-Small"},
   ];
   const current = app.settings.enhance_target || "drama3";
   return targets.map((t) => `<option value="${esc(t.key)}" ${t.key === current ? "selected" : ""}>${esc(t.label)}</option>`).join("");
@@ -148,7 +145,7 @@ function readiness(app) {
             title="Refine existing ${same ? "rewrites" : "translations"} with the configured LLM for natural spoken dubbing, accuracy, and timing. Uses picked lines, or every voiced line.">Refine${app.picks.size ? ` (${app.picks.size})` : same ? " rewrites" : " translations"}</button>
           <span class="combine-tools enhance-tools">
             <button type="button" class="btn btn-small" data-action="enhance-all" data-busy="lines"
-              title="Optional step: auto-enhance plain translations with audio tags and emotion cues, or translate Drama 3 tags to Breeze-TTS-2.${app.settings.enhance_refine ? ` Also refines ${same ? "rewrites" : "translations"}.` : ""} Uses picked lines, or every voiced line.">${icon("sparkle", 14)} Enhance${app.picks.size ? ` (${app.picks.size})` : " lines"}</button>
+              title="Optional step: auto-enhance plain translations with audio tags and emotion cues (shared by Drama 3 &amp; ZONOS3-Small).${app.settings.enhance_refine ? ` Also refines ${same ? "rewrites" : "translations"}.` : ""} Uses picked lines, or every voiced line.">${icon("sparkle", 14)} Enhance${app.picks.size ? ` (${app.picks.size})` : " lines"}</button>
             <select class="enhance-select" data-setting="enhance_target" aria-label="Enhance target">${enhanceTargetOptions(app)}</select>
             <label class="check small enhance-refine-check" title="Optional: also refine existing ${same ? "rewrites" : "translations"} for natural spoken dubbing, accuracy, and timing while enhancing.">
               <input type="checkbox" data-setting="enhance_refine" data-redraw ${app.settings.enhance_refine ? "checked" : ""}> Refine ${same ? "rewrites" : "translations"}</label>
@@ -367,7 +364,7 @@ function picksBarHtml(app) {
             title="Refine picked ${same ? "rewrites" : "translations"} with the configured LLM">Refine ${same ? "rewrites" : "translations"}</button>
           <span class="combine-tools enhance-tools">
             <button type="button" class="btn btn-small" data-action="enhance-picked" data-busy="lines"
-              title="Auto-enhance picked lines or translate Drama 3 format to Breeze-TTS-2">${icon("sparkle", 14)} Enhance</button>
+              title="Auto-enhance picked lines with Drama 3 / ZONOS3-Small audio tags">${icon("sparkle", 14)} Enhance</button>
             <select class="enhance-select" data-setting="enhance_target" aria-label="Enhance picked lines target">${enhanceTargetOptions(app)}</select>
             <label class="check small enhance-refine-check" title="Optional: also refine picked ${same ? "rewrites" : "translations"} while enhancing.">
               <input type="checkbox" data-setting="enhance_refine" data-redraw ${app.settings.enhance_refine ? "checked" : ""}> Refine</label>
@@ -392,15 +389,10 @@ function renderLineRow(app, line, index, same, group) {
               <span class="mobile-meta mono muted small">#${index + 1} · ${clock(line.s)}${flag ? ` · ${esc(flag[0])}` : ""}</span>
               <span class="muted small ellipsis">${esc(line.source)}</span></span>
             <span class="line-new ${line.translation ? (line.dub ? "" : "muted") : "missing"}">${esc(line.translation || (same ? "No new text" : "Not translated yet"))}</span>
-            ${(line.drama3_text || line.breeze_text || line.breeze_instructions) ? `
+            ${line.drama3_text ? `
               <span class="enhance-row-meta">
-                ${line.drama3_text ? `<span class="chip chip-quiet" title="${esc(line.drama3_text)}">Drama 3</span>` : ""}
-                ${(line.breeze_text || line.breeze_instructions) ? `<span class="chip chip-quiet" title="${esc([line.breeze_instructions, line.breeze_text].filter(Boolean).join(" · "))}">Breeze-TTS-2</span>` : ""}
-                <span class="muted small ellipsis">${esc(
-                  (app.settings.tts_engine === "breeze_tts2" && (line.breeze_text || line.breeze_instructions))
-                    ? [line.breeze_instructions && `[${line.breeze_instructions}]`, line.breeze_text].filter(Boolean).join(" ")
-                    : (line.drama3_text || [line.breeze_instructions && `[${line.breeze_instructions}]`, line.breeze_text].filter(Boolean).join(" "))
-                )}</span>
+                <span class="chip chip-quiet" title="${esc(line.drama3_text)}">Enhanced</span>
+                <span class="muted small ellipsis">${esc(line.drama3_text)}</span>
               </span>` : ""}
             ${line.problem ? `<span class="small fail-text">${esc(line.problem)}</span>` : ""}
             ${line.check ? `<span class="small warn-text">${esc(line.check)}</span>` : ""}
@@ -621,9 +613,8 @@ function inspector(app) {
   const isVideo = app.session.source?.kind === "Video";
   const videoSrc = isVideo ? api.url("source-media", {session: app.session.id, ...(sourceVer ? {v: sourceVer} : {})}) : "";
   const activeEngine = app.settings.tts_engine || "drama3";
-  const showDrama3 = activeEngine !== "breeze_tts2" || !!app.showAllEnhance || !!line.drama3_text;
-  const showBreeze = activeEngine === "breeze_tts2" || !!app.showAllEnhance || !!(line.breeze_text || line.breeze_instructions);
-  const hasEnhance = Boolean(line.drama3_text || line.breeze_text || line.breeze_instructions);
+  const showDrama3 = true;
+  const hasEnhance = Boolean(line.drama3_text);
   const tab = app.inspectorTab === "enhance" ? "enhance" : "edit";
   return `
     <aside class="card inspector" aria-label="Line inspector">
@@ -700,47 +691,27 @@ function inspector(app) {
           <div class="row row-wrap align-center">
             <div class="grow">
               <strong>Speech enhancement</strong>
-              <span class="muted small"> · engine: <strong>${activeEngine === "breeze_tts2" ? "Breeze-TTS-2" : "Drama 3"}</strong></span>
+              <span class="muted small"> · engine: <strong>${activeEngine === "zonos3_small" ? "ZONOS3-Small" : (activeEngine === "s2_pro" ? "S2 Pro" : "Drama 3")}</strong></span>
               <button type="button" class="linkish small" data-action="switch-tts-engine" title="Switch active speech engine for Preview &amp; Dub">Switch</button>
             </div>
             <div class="row row-wrap enhance-btn-row">
               <button type="button" class="btn btn-small" data-action="enhance-line" data-target="drama3" data-busy="lines"
-                title="Auto-generate Drama 3 delivery cues and audio tags for ${app.picks.size ? "picked lines" : "this line"}">${icon("sparkle", 13)} Drama 3</button>
-              <button type="button" class="btn btn-small" data-action="enhance-line" data-target="breeze_tts2" data-busy="lines"
-                title="${line.drama3_text ? "Translate Drama 3 cues and tags into Breeze-TTS-2 voice direction and official tags" : "Auto-generate Breeze-TTS-2 voice direction and official audio tags"}">${icon("sparkle", 13)} ${line.drama3_text ? "Drama 3 → Breeze" : "Breeze-TTS-2"}</button>
-              <button type="button" class="btn btn-small" data-action="enhance-line" data-target="both" data-busy="lines"
-                title="Generate both Drama 3 enhanced and Breeze-TTS-2 enhanced">${icon("sparkle", 13)} Both</button>
+                title="Auto-generate Drama 3 / ZONOS3-Small delivery cues and audio tags for ${app.picks.size ? "picked lines" : "this line"}">${icon("sparkle", 13)} Enhance</button>
             </div>
           </div>
           <label class="check small" title="Optional: also refine existing ${same ? "rewrites" : "translations"} for natural spoken dubbing, accuracy, and timing while enhancing.">
             <input type="checkbox" data-setting="enhance_refine" data-redraw ${app.settings.enhance_refine ? "checked" : ""}>
             <span>Refine ${same ? "rewrites" : "translations"} while enhancing</span>
           </label>
-          ${showDrama3 ? `
           <div class="field">
             <div class="row align-center">
-              <label for="inspector-drama3" class="small-label grow"><strong>Drama 3 enhanced</strong> · [delivery cues], [sighs] &amp; &lt;scoped&gt; tags</label>
+              <label for="inspector-drama3" class="small-label grow"><strong>Expressive markup</strong> · [delivery cues], [sighs] &amp; &lt;scoped&gt; tags (Drama 3 &amp; ZONOS3-Small)</label>
               ${line.drama3_text ? '<button type="button" class="linkish small" data-action="clear-enhance" data-field="drama3">Clear</button>' : ""}
             </div>
             <textarea id="inspector-drama3" data-line-field="drama3_text" rows="2"
               placeholder="Optional — uses plain translation when empty">${esc(line.drama3_text || "")}</textarea>
             <div data-tagbar="drama3"></div>
-          </div>` : ""}
-          ${showBreeze ? `
-          <div class="field">
-            <div class="row align-center">
-              <label for="inspector-breeze-text" class="small-label grow"><strong>Breeze-TTS-2 enhanced</strong> · direction &amp; (tags) / [标签]</label>
-              ${(line.breeze_text || line.breeze_instructions) ? '<button type="button" class="linkish small" data-action="clear-enhance" data-field="breeze">Clear</button>' : ""}
-            </div>
-            <input id="inspector-breeze-inst" data-line-field="breeze_instructions"
-              value="${esc(line.breeze_instructions || "")}"
-              placeholder="Voice direction / emotion (same language as speech)…"
-              aria-label="Breeze-TTS-2 voice direction">
-            <textarea id="inspector-breeze-text" data-line-field="breeze_text" rows="2"
-              placeholder="Optional — spoken text with official tags, e.g. (sighs) or [叹气]">${esc(line.breeze_text || "")}</textarea>
-            <div data-tagbar="breeze"></div>
-          </div>` : ""}
-          ${(!showDrama3 || !showBreeze) ? `<button type="button" class="linkish small" data-action="toggle-all-enhance">Show ${!showDrama3 ? "Drama 3" : "Breeze-TTS-2"} fields too</button>` : ""}
+          </div>
         </div>`}
         <div class="row align-center">
           <div class="run-status grow" data-run="lines" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
@@ -840,8 +811,6 @@ function snapshotSegments(app) {
     translation: line.translation,
     dub: Boolean(line.dub),
     ...(line.drama3_text ? {drama3_text: line.drama3_text} : {}),
-    ...(line.breeze_text ? {breeze_text: line.breeze_text} : {}),
-    ...(line.breeze_instructions ? {breeze_instructions: line.breeze_instructions} : {}),
     ...(line.voice ? {voice: line.voice} : {}),
   }));
   return {focus: app.focus, segments, key: JSON.stringify(segments)};
@@ -1132,16 +1101,12 @@ function applyOptimisticLineFields(line, fields) {
     const next = String(fields.translation ?? "").trim();
     const changed = next !== line.translation;
     line.translation = next;
-    if (changed && !("drama3_text" in fields) && !("breeze_text" in fields) && !("breeze_instructions" in fields)) {
+    if (changed && !("drama3_text" in fields)) {
       line.drama3_text = "";
-      line.breeze_text = "";
-      line.breeze_instructions = "";
     }
   }
   if ("dub" in fields) line.dub = Boolean(fields.dub);
   if ("drama3_text" in fields) line.drama3_text = String(fields.drama3_text ?? "").trim();
-  if ("breeze_text" in fields) line.breeze_text = String(fields.breeze_text ?? "").trim();
-  if ("breeze_instructions" in fields) line.breeze_instructions = String(fields.breeze_instructions ?? "").trim();
   if ("voice" in fields) {
     line.voice = fields.voice || null;
     line.voice_label = fields.voice ? (fields.voice.label || fields.voice.name || fields.voice.key || "") : "";
@@ -1527,19 +1492,6 @@ function mountReviewEnhancements(app) {
       },
     });
   }
-  const bzBar = document.querySelector('[data-tagbar="breeze"]');
-  const bzText = document.getElementById("inspector-breeze-text");
-  if (bzBar && bzText && kit?.renderBreezeTagBar) {
-    kit.renderBreezeTagBar(bzBar, {
-      language: langHint,
-      onInsert: (token) => {
-        kit.insertAtCursor(bzText, token, langHint);
-        dirtyInputEl = bzText;
-        editVersion++;
-        saveLine(app, {breeze_text: bzText.value});
-      },
-    });
-  }
   const videoSlot = document.querySelector("[data-review-video-slot]");
   if (videoSlot) {
     const src = videoSlot.dataset.src || "";
@@ -1717,7 +1669,7 @@ export function bindReview(app) {
       }
     } else if (action === "switch-tts-engine") {
       const order = (app.boot.tts_engines || []).map((e) => e.key);
-      const engines = order.length ? order : ["drama3", "s2_pro", "breeze_tts2"];
+      const engines = order.length ? order : ["drama3", "s2_pro", "zonos3_small"];
       const idx = engines.indexOf(app.settings.tts_engine || "drama3");
       app.settings.tts_engine = engines[(idx + 1) % engines.length];
       app.saveSettings();
@@ -1851,7 +1803,6 @@ export function bindReview(app) {
       app.startRun("enhance", enhanceBody(app, lineNumbers(app), target.dataset.target || ""));
     } else if (action === "clear-enhance") {
       if (target.dataset.field === "drama3") saveLine(app, {drama3_text: ""});
-      else if (target.dataset.field === "breeze") saveLine(app, {breeze_text: "", breeze_instructions: ""});
     } else if (action === "interrupt") {
       try {
         toast((await api.post("interrupt", {kind: "lines", session: app.session.id})).message);

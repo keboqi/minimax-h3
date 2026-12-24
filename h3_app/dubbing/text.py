@@ -110,14 +110,11 @@ def apply_same_language_rule(session: sessions.Session, lines: list[dict]) -> li
                 line["translation"], line["dub"] = line["source"], False
                 continue
         if before is None or before["translation"] != line["translation"]:
-            has_overrides = bool(
-                line.get("drama3_text") or line.get("breeze_text")
-                or line.get("breeze_instructions") or line.get("voice")
-            )
+            has_overrides = bool(line.get("drama3_text") or line.get("voice"))
             line["dub"] = bool(line["translation"].strip()) and (not unchanged(line) or has_overrides)
-        elif any(line.get(k) for k in ("drama3_text", "breeze_text", "breeze_instructions", "voice")) and (
-            (line.get("drama3_text"), line.get("breeze_text"), line.get("breeze_instructions"), line.get("voice"))
-            != (before.get("drama3_text"), before.get("breeze_text"), before.get("breeze_instructions"), before.get("voice"))
+        elif any(line.get(k) for k in ("drama3_text", "voice")) and (
+            (line.get("drama3_text"), line.get("voice"))
+            != (before.get("drama3_text"), before.get("voice"))
         ):
             line["dub"] = bool(line["translation"].strip())
     return lines
@@ -174,17 +171,10 @@ def translation_advice(lines: list[dict]) -> str:
             "Edit these lines or translate them again before dubbing.")
 
 
-_BREEZE_INLINE_TAG_RE = re.compile(r"\([A-Za-z][A-Za-z0-9 _-]{1,24}\)|\[[^\[\]\r\n]{1,16}\]")
-
-
 def spoken_estimate_text(line: dict) -> str:
-    """Text used to estimate spoken duration before synthesis (Drama 3, stripped Breeze, or plain)."""
+    """Text used to estimate spoken duration before synthesis (Drama 3 or plain)."""
     if line.get("drama3_text"):
         return str(line["drama3_text"])
-    if line.get("breeze_text"):
-        stripped = _BREEZE_INLINE_TAG_RE.sub(" ", str(line["breeze_text"])).strip()
-        if stripped:
-            return stripped
     return str(line.get("translation") or "")
 
 

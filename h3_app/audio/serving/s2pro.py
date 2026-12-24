@@ -462,12 +462,12 @@ class S2ProServer:
                 self.stop()
 
             if evict and not self.settings.colocated:
-                progress("Freeing VRAM from Drama 3, Breeze-TTS-2, and ComfyUI before loading S2-Pro")
-                from h3_app.audio.serving import omni_client as breeze_omni
+                progress("Freeing VRAM from Drama 3, ZONOS3-Small, and ComfyUI before loading S2-Pro")
+                from h3_app.audio.serving import zonos3_client
                 from h3_app.drama3.serving import server as drama_server
 
                 drama_server.release_all()
-                breeze_omni.release_breeze_for_job("s2_pro_switch")
+                zonos3_client.release_zonos3_for_job("s2_pro_switch")
                 memory = gpu_runtime.gpu_memory()
                 needed_mib = self.settings.footprint_mib(memory[1]) if memory else None
                 if needed_mib is None or memory is None or memory[0] < needed_mib:

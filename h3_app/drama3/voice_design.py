@@ -17,8 +17,8 @@ from h3_app.voice_design import validate_inputs
 
 ENGINE_DRAMA3 = "Drama 3"
 ENGINE_QWEN = "Qwen3-TTS VoiceDesign"
-ENGINE_BREEZE = "Breeze-TTS-2"
-VOICE_DESIGN_ENGINES = (ENGINE_DRAMA3, ENGINE_QWEN, ENGINE_BREEZE)
+ENGINE_ZONOS3 = "ZONOS3-Small"
+VOICE_DESIGN_ENGINES = (ENGINE_DRAMA3, ENGINE_QWEN, ENGINE_ZONOS3)
 # Drama 3's reliability rules: speech opens the line; the first cue follows the opening phrase.
 _OPENING = re.compile(r"[,;:.!?，、；：。！？](?=\s*\S)")
 
@@ -100,45 +100,46 @@ def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, 
             yield update
 
 
-def _breeze_design_temperature(temperature: float) -> float:
-    """Keep Breeze-TTS-2 voice design inside a clean range even if Drama 3's Expressive 2.0 is set."""
+def _zonos3_design_temperature(temperature: float) -> float:
+    """Keep ZONOS3-Small voice design inside a clean range even if Drama 3's Expressive 2.0 is set."""
     val = float(temperature)
     if val > 1.5:
-        return 0.9
+        return 0.75
     return max(0.0, val)
 
 
-def generate_breeze_references(
+def generate_zonos3_references(
     briefs,
     runtime,
     services=None,
     *,
-    temperature: float = 0.9,
-    top_p: float = 1.0,
-    top_k: int = 50,
-    guidance_scale: float = 3.0,
+    temperature: float = 0.75,
+    top_p: float = 0.69,
+    top_k: int = 80,
+    guidance_scale: float = 2.0,
     parallel: int = 1,
     free_gpu,
     hf_token=None,
 ):
-    """Design ``{key: (description, preview)}`` with Breeze-TTS-2; yield status updates and one ``DesignResult`` each.
+    """Design ``{key: (description, preview)}`` with ZONOS3-Small; yield status updates and one ``DesignResult`` each.
 
-    Prepares the configured Breeze-TTS-2 backend once, then synthesizes takes concurrently up to
-    ``parallel`` (parallel on vLLM-Omni/SGLang-Omni, sequential on ComfyUI). Failures stay per voice.
+    Prepares the configured ZONOS3-Small backend once, then synthesizes takes concurrently up to
+    ``parallel``. Failures stay per voice.
     """
     from pathlib import Path
     from h3_app.audio import pcm as audio_pcm
-    from h3_app.audio.breeze_tags import strip_breeze_tags
-    from h3_app.audio.tts import BreezeLineSpeaker
+    from h3_app.audio.tts import Zonos3LineSpeaker
+    from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3, strip_speech_tags
 
-    validated: dict[object, tuple[str, str]] = {}
+    validated: dict[object, tuple[str, str, str]] = {}
     for key, (description, text) in briefs.items():
         try:
             desc, preview, _lang = validate_inputs(description, text, "Auto")
-            clean_preview = strip_breeze_tags(" ".join(preview.split()))
+            adapted_preview = adapt_drama3_text_for_zonos3(" ".join(preview.split()))
+            clean_preview = strip_speech_tags(adapted_preview) or adapted_preview
             if not clean_preview:
-                raise H3Error("Add preview speech text for Breeze-TTS-2 voice design.")
-            validated[key] = (" ".join(desc.split()), clean_preview)
+                raise H3Error("Add preview speech text for ZONOS3-Small voice design.")
+            validated[key] = (" ".join(desc.split()), adapted_preview, clean_preview)
         except H3Error as exc:
             yield DesignResult(key, None, "", str(exc))
     if not validated:
@@ -147,22 +148,23 @@ def generate_breeze_references(
     if services is not None and getattr(services, "models", None) is not None:
         services.models.unload_prompt_rewriter()
 
-    speaker = BreezeLineSpeaker(runtime)
+    speaker = Zonos3LineSpeaker(runtime)
     yield from speaker.ready(free_gpu, hf_token=hf_token)
 
     folder = Path(runtime.output_dir) / "drama3_voices"
     folder.mkdir(parents=True, exist_ok=True)
-    lines = [(key, preview, None, "") for key, (_desc, preview) in validated.items()]
-    line_instructions = {key: desc for key, (desc, _preview) in validated.items()}
+    lines = [(key, adapted, None, "") for key, (_desc, adapted, _clean) in validated.items()]
+    line_instructions = {key: desc for key, (desc, _adapted, _clean) in validated.items()}
     sampling = {
-        "temperature": _breeze_design_temperature(temperature),
+        "temperature": _zonos3_design_temperature(temperature),
         "top_p": max(0.05, min(1.0, float(top_p))),
-        "guidance_scale": float(guidance_scale),
+        "instruction_cfg": max(1.0, min(5.0, float(guidance_scale))),
+        "repetition_penalty": 2.4,
     }
     if int(top_k) > 0:
         sampling["top_k"] = int(top_k)
     else:
-        sampling["top_k"] = 50
+        sampling["top_k"] = 80
 
     total = len(validated)
     done = 0
@@ -171,15 +173,15 @@ def generate_breeze_references(
         lines,
         sampling=sampling,
         parallel=max(1, int(parallel or 1)),
-        thread_prefix="breeze-voice",
+        thread_prefix="zonos3-voice",
         keep_going=True,
         line_instructions=line_instructions,
     ):
         for spoken in batch:
             done += 1
-            transcript = validated[spoken.key][1]
+            transcript = validated[spoken.key][2]
             if spoken.samples.size > 0 and not spoken.problem:
-                target = folder / f"BreezeVoiceDesign_{uuid.uuid4().hex}.wav"
+                target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
                 audio_pcm.write_wav(spoken.samples, spoken.rate, target)
                 yield DesignResult(spoken.key, str(target), transcript)
             else:
@@ -196,7 +198,7 @@ def pick_best_design_result(
     language: str = "",
     api_key: str = "",
 ) -> tuple[DesignResult, dict | None]:
-    """Select the strongest Drama 3 / Breeze Voice Design candidate using Gemini Decision."""
+    """Select the strongest Drama 3 / ZONOS3-Small Voice Design candidate using Gemini Decision."""
     from h3_app.audio import decision_qc
 
     valid = [r for r in results if r.audio]

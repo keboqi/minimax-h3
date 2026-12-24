@@ -20,7 +20,7 @@ function latest(app) {
 function speakers(app) {
   const panel = app.session.speakers;
   if (!panel) return "";
-  const engineName = (app.settings.tts_engine || "drama3") === "breeze_tts2" ? "Breeze-TTS-2" : "Drama 3";
+  const engineName = (app.settings.tts_engine || "drama3") === "zonos3_small" ? "ZONOS3-Small" : ((app.settings.tts_engine || "drama3") === "s2_pro" ? "S2 Pro" : "Drama 3");
   const hasVoiceModal = Boolean(app.boot.gpu && window.H3AudioKit?.openVoicePickerModal);
   return `
     <section class="card card-pad stack-14" aria-labelledby="cast-h">
@@ -102,15 +102,9 @@ function settings(app) {
           </div>
           <div class="field">Delivery ${seg("preset", app.boot.presets.map((p) => [p, p]), s.preset, {label: "Delivery"})}</div>
           ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || "drama3", {label: "Speech engine"})}
-            <span class="muted small">${(s.tts_engine || "drama3") === "breeze_tts2"
-              ? (app.session.readiness?.breeze_enhanced
-                ? `${app.session.readiness.breeze_enhanced} of ${app.session.readiness.voiced} voiced lines use Breeze-TTS-2 direction & tags.`
-                : app.session.readiness?.drama3_enhanced
-                  ? `${app.session.readiness.drama3_enhanced} lines have Drama 3 tags (auto-adapted on dub, or translate in Review lines).`
-                  : "Optional: enhance lines with emotion & audio tags in Review lines.")
-              : (app.session.readiness?.drama3_enhanced
-                ? `${app.session.readiness.drama3_enhanced} of ${app.session.readiness.voiced} voiced lines use Drama 3 cues & tags.`
-                : "Optional: enhance lines with Drama 3 audio tags in Review lines.")}</span></div>` : ""}
+            <span class="muted small">${app.session.readiness?.drama3_enhanced
+              ? `${app.session.readiness.drama3_enhanced} of ${app.session.readiness.voiced} voiced lines use expressive cues &amp; tags (shared across Drama 3 &amp; ZONOS3-Small).`
+              : "Optional: enhance lines with Drama 3 / ZONOS3-Small audio tags in Review lines."}</span></div>` : ""}
         </div>
         <label class="check top-gap"><input type="checkbox" data-setting="denoise_references" data-redraw ${s.denoise_references ? "checked" : ""}>
           <span>Clean voice-clone references with Inworld Voice Isolator <span class="muted small">· strips room noise, chatter, and reverb from extracted speaker clips while keeping the stereo backing track untouched</span></span></label>

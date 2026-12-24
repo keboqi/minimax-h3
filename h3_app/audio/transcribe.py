@@ -22,18 +22,27 @@ ASR_QWEN3 = "qwen3_asr"
 ASR_COHERE = "cohere_transcribe"
 ASR_MOSS_DIARIZE = "moss_diarize"
 ASR_NEMOTRON = "nemotron_asr"
+ASR_ZONOS3 = "zonos3_small"
 ASR_MAI = "mai_transcribe"
 ASR_GEMINI_TRANSCRIBE = "gemini_transcribe"
 
 CLOUD_ASR_ENGINES = frozenset({ASR_MAI, ASR_GEMINI_TRANSCRIBE})
 
 ASR_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("ZONOS3-Small (speakers · audio tags · 195-lang translate)", ASR_ZONOS3),
     ("Qwen3-ASR 1.7B + OmniVAD (fast)", ASR_QWEN3),
     ("Cohere Transcribe 2.0 + OmniVAD (14 langs · 10ms timing)", ASR_COHERE),
     ("MOSS-Transcribe-Diarize (speaker-aware, up to 90m)", ASR_MOSS_DIARIZE),
     ("Nemotron 3.5 Transcribe 30B (overlapping speakers)", ASR_NEMOTRON),
     ("MAI Transcribe 2.5 (Azure cloud · speakers · up to 2h)", ASR_MAI),
     ("Gemini Transcribe 1 (Google cloud · Free 1h / Paid 8h)", ASR_GEMINI_TRANSCRIBE),
+)
+
+ZONOS3_AUDIO_QA_PRESETS: tuple[tuple[str, str], ...] = (
+    ("Full audio breakdown", "Please give me a detailed explanation of everything that happened in this audio clip, including speakers, delivery, emotions, and background sounds."),
+    ("Describe all speakers", "Please describe all of the speakers in this clip in as much detail as possible (gender, approximate age, vocal timbre, accent, pace, and emotion)."),
+    ("Recording environment & quality", "Describe all aspects of the recording environment, mic proximity, acoustics, and background noise in this clip."),
+    ("Delivery & pronunciation feedback", "Analyze the speaker's vocal delivery, pacing, clarity, and pronunciation, and provide actionable notes on how to improve."),
 )
 
 VOICE_ISOLATOR_STEM = dub_tools.layout.VOICE_ISOLATOR_MODEL
@@ -58,6 +67,16 @@ class TranscriptionResult:
     background_path: Path | None = None
     overlaps: list[dict[str, Any]] | None = None
     diarization: dict[str, Any] | None = None
+    regenerable_script: str = ""
+    translated_text: str = ""
+
+
+@dataclass(frozen=True)
+class AudioAnalysisResult:
+    answer: str
+    prompt: str
+    engine: str
+    backend_label: str
 
 
 def _refine_cohere_groups(
@@ -228,6 +247,10 @@ def transcribe_audio(
     max_speakers: int = 0,
     gemini_transcribe_tier: str = "free",
     api_key: str = "",
+    zonos3_speaker_labels: bool = True,
+    zonos3_audio_tags: bool = False,
+    zonos3_translate_to: str = "",
+    zonos3_instructions: str = "",
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
@@ -286,6 +309,156 @@ def transcribe_audio(
                 asr_input = pcm.extract_mono_wav(vocals_out, tmp_dir / "vocals_16k.wav", sample_rate=16000)
             if sep_reply.get("backing") and Path(sep_reply["backing"]).is_file():
                 bg_out = Path(sep_reply["backing"])
+
+        if engine == ASR_ZONOS3:
+            from h3_app.audio.serving import resolve_zonos3_server
+            from h3_app.audio.zonos3_script import (
+                DESCRIPTIVE_ASR_PROMPT,
+                build_zonos3_segments,
+                format_turns_as_drama3_script,
+                parse_zonos3_transcript,
+                strip_speech_tags,
+            )
+            from h3_app.llm import repair_json, strip_code_fence
+            import json as _json
+
+            with wave.open(str(asr_input), "rb") as source:
+                duration = source.getnframes() / source.getframerate()
+
+            server = resolve_zonos3_server(runtime)
+            server.ensure_ready(free_gpu, progress=report, hf_token=hf_token)
+
+            target_lang = str(zonos3_translate_to or "").strip()
+            custom_inst = str(zonos3_instructions or "").strip()
+            use_tags = bool(zonos3_audio_tags)
+            use_speakers = bool(zonos3_speaker_labels)
+
+            if target_lang and (use_speakers or use_tags):
+                report(f"Transcribing & translating to {target_lang} in one call with ZONOS3-Small ({server.label})")
+                tag_clause = (
+                    " Wrap delivery, emotion, breaths, and background sounds in [square brackets] in both source_text and translated_text."
+                    if use_tags
+                    else ""
+                )
+                sys_prompt = (
+                    "You are an expert transcription, speaker diarization, and translation engine. "
+                    f"Transcribe every spoken utterance with speaker separation and translate into {target_lang}.{tag_clause} "
+                    "Return JSON only with keys \"language\" (detected source language) and \"segments\" "
+                    "(array of {\"speaker\": \"speaker1\", \"source_text\": \"...\", \"translated_text\": \"...\"})."
+                )
+                raw_json = server.chat_audio(
+                    asr_input,
+                    custom_inst or f"Transcribe and translate this audio into {target_lang}.",
+                    system=sys_prompt,
+                    max_tokens=max(1024, min(8192, int(256 + 18 * duration))),
+                    temperature=0.0,
+                )
+                parsed_obj: Any = None
+                try:
+                    parsed_obj = _json.loads(strip_code_fence(raw_json))
+                except ValueError:
+                    parsed_obj = repair_json(raw_json)
+                if isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("segments"), list):
+                    raw_segs = parsed_obj["segments"]
+                    detected_lang = str(parsed_obj.get("language") or raw_lang or "")
+                    total_chars = sum(max(1, len(str(s.get("source_text") or s.get("translated_text") or ""))) for s in raw_segs if isinstance(s, dict)) or 1
+                    cursor = 0.0
+                    segments: list[dict[str, Any]] = []
+                    regen_lines: list[str] = []
+                    trans_lines: list[str] = []
+                    for idx, row in enumerate(raw_segs):
+                        if not isinstance(row, dict):
+                            continue
+                        spk = str(row.get("speaker") or f"speaker{idx + 1}").strip()
+                        src_txt = " ".join(str(row.get("source_text") or "").split()).strip()
+                        tr_txt = " ".join(str(row.get("translated_text") or "").split()).strip()
+                        weight = max(1, len(src_txt or tr_txt))
+                        seg_dur = duration * (weight / float(total_chars)) if duration > 0 else 0.0
+                        start = round(cursor, 3)
+                        end = round(duration if idx == len(raw_segs) - 1 else min(duration, cursor + seg_dur), 3)
+                        cursor = end
+                        display_txt = tr_txt or src_txt
+                        segments.append({
+                            "start": start,
+                            "end": end,
+                            "speaker": spk,
+                            "text": display_txt,
+                            "source_text": src_txt,
+                            "translated_text": tr_txt,
+                            "plain_text": strip_speech_tags(display_txt),
+                            "tagged_text": display_txt,
+                        })
+                        if display_txt:
+                            regen_lines.append(f"{spk}: {display_txt}")
+                        if tr_txt:
+                            trans_lines.append(f"{spk}: {tr_txt}")
+                    full_text = "\n".join(regen_lines)
+                    return TranscriptionResult(
+                        text=full_text,
+                        language=detected_lang,
+                        segments=segments,
+                        words=[],
+                        engine=ASR_ZONOS3,
+                        vocals_path=vocals_out,
+                        background_path=bg_out,
+                        regenerable_script=full_text,
+                        translated_text="\n".join(trans_lines),
+                    )
+                # Fallback if model returned plain text instead of JSON
+                return TranscriptionResult(
+                    text=raw_json.strip(),
+                    language=raw_lang,
+                    segments=[{"start": 0.0, "end": round(duration, 3), "speaker": "speaker1", "text": raw_json.strip()}],
+                    words=[],
+                    engine=ASR_ZONOS3,
+                    vocals_path=vocals_out,
+                    background_path=bg_out,
+                    regenerable_script=f"speaker1: {raw_json.strip()}",
+                    translated_text=raw_json.strip(),
+                )
+
+            if target_lang:
+                report(f"Translating speech to {target_lang} with ZONOS3-Small ({server.label})")
+                translated = server.translate(asr_input, language=target_lang, temperature=0.0)
+                seg = {"start": 0.0, "end": round(duration, 3), "speaker": "speaker1", "text": translated, "translated_text": translated}
+                return TranscriptionResult(
+                    text=translated,
+                    language=target_lang,
+                    segments=[seg] if translated else [],
+                    words=[],
+                    engine=ASR_ZONOS3,
+                    vocals_path=vocals_out,
+                    background_path=bg_out,
+                    regenerable_script=f"speaker1: {translated}" if translated else "",
+                    translated_text=translated,
+                )
+
+            instructions = custom_inst or (DESCRIPTIVE_ASR_PROMPT if use_tags else "")
+            report(
+                f"Transcribing with ZONOS3-Small ({server.label}"
+                f"{' · speaker separation' if use_speakers else ''}"
+                f"{' · audio tags' if use_tags else ''})"
+            )
+            raw_transcript = server.transcribe(
+                asr_input,
+                speaker_labels=use_speakers and not use_tags,
+                instructions=instructions,
+                temperature=0.0,
+            )
+            turns = parse_zonos3_transcript(raw_transcript)
+            segments = build_zonos3_segments(turns, duration, include_tags=use_tags or bool(custom_inst))
+            regen_script = format_turns_as_drama3_script(turns, include_tags=True)
+            full_text = regen_script if (use_speakers or len(turns) > 1) else raw_transcript
+            return TranscriptionResult(
+                text=full_text,
+                language=raw_lang,
+                segments=segments,
+                words=[],
+                engine=ASR_ZONOS3,
+                vocals_path=vocals_out,
+                background_path=bg_out,
+                regenerable_script=regen_script,
+            )
 
         if engine in CLOUD_ASR_ENGINES:
             from h3_app.dubbing import gemini_transcribe, mai_transcribe
@@ -494,3 +667,48 @@ def transcribe_reference_clip(
     if not result.text.strip():
         raise H3Error("No speech was detected in the reference audio clip.")
     return result.text.strip()
+
+
+def analyze_audio_zonos3(
+    source_path: str | Path,
+    question: str,
+    runtime,
+    *,
+    system: str = "",
+    max_tokens: int = 2048,
+    temperature: float = 0.2,
+    free_gpu: Callable[[], None],
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> AudioAnalysisResult:
+    """Run freeform Audio QA / analysis on an audio or video clip using ZONOS3-Small Omni chat."""
+    from h3_app.audio.serving import resolve_zonos3_server
+
+    src = Path(source_path)
+    if not src.is_file():
+        raise H3Error(f"Audio or video file not found: {src}")
+    prompt = str(question or "").strip()
+    if not prompt:
+        raise H3Error("Enter a question or analysis prompt for the audio clip.")
+
+    report = report or (lambda _m: None)
+    server = resolve_zonos3_server(runtime)
+    server.ensure_ready(free_gpu, progress=report, hf_token=hf_token)
+
+    with tempfile.TemporaryDirectory(prefix="zonos3-qa-") as tmp:
+        # Preserve higher bandwidth (44.1 kHz mono WAV) for acoustic/environment/music QA
+        wav_path = pcm.extract_mono_wav(src, Path(tmp) / "qa_44k.wav", sample_rate=44100)
+        report(f"Analyzing audio with ZONOS3-Small ({server.label})…")
+        answer = server.chat_audio(
+            wav_path,
+            prompt,
+            system=system,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+    return AudioAnalysisResult(
+        answer=answer,
+        prompt=prompt,
+        engine=ASR_ZONOS3,
+        backend_label=server.label,
+    )

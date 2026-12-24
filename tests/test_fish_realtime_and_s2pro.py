@@ -19,9 +19,9 @@ from h3_app.audio import pcm
 from h3_app.audio.serving import s2pro as s2pro_serving
 from h3_app.audio.tts import (
     DUBBING_SPEECH_ENGINES,
-    ENGINE_BREEZE_TTS2,
     ENGINE_DRAMA3,
     ENGINE_S2_PRO,
+    ENGINE_ZONOS3,
     SPEECH_ENGINE_CHOICES,
     S2ProLineSpeaker,
     create_line_speaker,

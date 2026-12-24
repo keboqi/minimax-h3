@@ -128,13 +128,13 @@ class Drama3Request:
     title: str = ""
     # Previous project mix, for migrating older merged takes to line-sized cached takes.
     previous_result: str = ""
-    # Speech synthesis engine ("drama3", "s2_pro", or "breeze_tts2") and Breeze auto-translation options.
+    # Speech synthesis engine ("drama3", "s2_pro", or "zonos3_small") and ZONOS3 CFG options.
     tts_engine: str = "drama3"
     writer_config: dict | None = None
-    breeze_translate_mode: str = "single"
-    breeze_translate_model: str = ""
-    breeze_guidance_scale: float = 2.5
-    # Optional (speaker number, voice description) cast hints for Breeze Voice Direction translation.
+    zonos3_reference_cfg: float = 1.0
+    zonos3_instruction_cfg: float = 1.0
+    zonos3_tag_cfg: float = 1.0
+    # Optional (speaker number, voice description) cast hints for ZONOS3-Small Voice Direction.
     voice_descriptions: tuple[tuple[int, str], ...] = ()
 
 

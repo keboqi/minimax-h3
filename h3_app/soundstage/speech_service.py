@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, ENGINE_S2_PRO
+from h3_app.audio.tts import ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3
 
-SPEECH_ENGINES = (ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_BREEZE_TTS2)
+SPEECH_ENGINES = (ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3)
 
 
 def normalize_speech_engine(raw: str | None) -> str:

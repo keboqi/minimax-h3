@@ -13,7 +13,7 @@ DRAMA3_VOICE_DESIGN_SETTINGS = ("engine", "temperature", "top_p", "top_k", "max_
 # New voices tried for a saved speaker: at most four, offered beside keeping the saved one.
 KEEP_SAVED = "Keep saved voice"
 MAX_TAKES = 4
-BATCH_ENGINES = (voice_design.ENGINE_DRAMA3, voice_design.ENGINE_BREEZE, "breeze_tts2")
+BATCH_ENGINES = (voice_design.ENGINE_DRAMA3, voice_design.ENGINE_ZONOS3, "zonos3_small")
 VOICE_READY = "Voice generated. Preview speech copied as its exact transcript; ready to save."
 
 
@@ -22,9 +22,9 @@ def _batch_backend(engine):
         from h3_app.drama3.serving.config import load_drama3_settings
 
         return load_drama3_settings().backend_label
-    from h3_app.audio.serving import load_breeze_settings
+    from h3_app.audio.serving import load_zonos3_settings
 
-    return load_breeze_settings().backend_label
+    return load_zonos3_settings().backend_label
 
 
 def take_label(index):
@@ -76,22 +76,22 @@ class VoiceHandlers:
                         audio, transcript = update.output, update.status
                     else:
                         yield gr.skip(), gr.skip(), update.status
-            elif engine in ("Breeze-TTS-2", "breeze_tts2"):
+            elif engine in ("ZONOS3-Small", "zonos3_small"):
                 backend_label = _batch_backend(engine)
-                yield gr.skip(), gr.skip(), f"Preparing Breeze-TTS-2 voice design on {backend_label}."
+                yield gr.skip(), gr.skip(), f"Preparing ZONOS3-Small voice design on {backend_label}."
                 audio = transcript = None
                 settings = (engine, temperature, top_p, top_k, max_frames)
                 for update in self._batch_references({0: (description, preview_text)}, settings, parallel=1):
                     if isinstance(update, voice_design.DesignResult):
                         if not update.audio:
-                            raise H3Error(update.error or "Breeze-TTS-2 Voice Design returned no audio.")
+                            raise H3Error(update.error or "ZONOS3-Small Voice Design returned no audio.")
                         audio, transcript = update.audio, update.transcript
                     else:
                         yield gr.skip(), gr.skip(), update.status
                 if not audio:
-                    raise H3Error("Breeze-TTS-2 Voice Design returned no audio.")
+                    raise H3Error("ZONOS3-Small Voice Design returned no audio.")
             else:
-                raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or Breeze-TTS-2 to generate a voice.")
+                raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or ZONOS3-Small to generate a voice.")
         except JobCancelled:
             raise
         except Exception as exc:
@@ -220,14 +220,14 @@ class VoiceHandlers:
             request = self._drama3_design_request(temperature, top_p, top_k, max_frames, parallel)
             return voice_design.generate_drama3_references(
                 briefs, request, runtime, services, free_gpu=self.free_comfy_vram, hf_token=token)
-        return voice_design.generate_breeze_references(
+        return voice_design.generate_zonos3_references(
             briefs, runtime, services, temperature=temperature, top_p=top_p, top_k=top_k,
             parallel=parallel, free_gpu=self.free_comfy_vram, hf_token=token)
 
     def _generate_cast_designs(self, targets, settings, parallel, updates, frame, failed):
         engine = settings[0]
         backend = _batch_backend(engine)
-        name = voice_design.ENGINE_BREEZE if engine == "breeze_tts2" else engine
+        name = voice_design.ENGINE_ZONOS3 if engine == "zonos3_small" else engine
         location = backend if engine == voice_design.ENGINE_DRAMA3 else f"{name} ({backend})"
         briefs = {speaker: (description, preview) for speaker, description, preview, _language in targets}
         for speaker in briefs:
@@ -287,7 +287,7 @@ class VoiceHandlers:
         try:
             if engine in BATCH_ENGINES:
                 backend = _batch_backend(engine)
-                location = backend if engine == voice_design.ENGINE_DRAMA3 else f"Breeze-TTS-2 ({backend})"
+                location = backend if engine == voice_design.ENGINE_DRAMA3 else f"ZONOS3-Small ({backend})"
                 briefs = {index: (brief["description"], brief["transcript"]) for index in range(count)}
                 settings = (engine, temperature, top_p, top_k, max_frames)
                 for result in self._batch_references(briefs, settings, parallel):
@@ -314,7 +314,7 @@ class VoiceHandlers:
                     except Exception as exc:
                         errors.append(str(exc))
             else:
-                raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or Breeze-TTS-2 to generate a voice.")
+                raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or ZONOS3-Small to generate a voice.")
         except JobCancelled:
             raise
         except Exception as exc:

@@ -137,8 +137,8 @@
             type: "button", class: "btn compact", text: "Use in TTS",
             onclick: () => {
               if (boot.state.tts.engine === "qwen3_tts") {
-                boot.state.tts.engine = "breeze_tts2";
-                toast("Switched TTS model to Breeze-TTS-2 for saved voice cloning.");
+                boot.state.tts.engine = "zonos3_small";
+                toast("Switched TTS model to ZONOS3-Small for saved voice cloning.");
               }
               setGroupFilter("All");
               renderVoices(boot.voices, boot.voice_groups);

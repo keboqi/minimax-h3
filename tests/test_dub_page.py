@@ -1128,7 +1128,7 @@ class StudioPageTests(PageTests):
         boot = self.client.get(f"{API}/boot").json()
         self.assertIn("drama3_tags", boot["project_keys"])
         self.assertIn("enhance_target", boot["project_keys"])
-        self.assertEqual([t["key"] for t in boot["enhance_targets"]], ["drama3", "breeze_tts2", "both"])
+        self.assertEqual([t["key"] for t in boot["enhance_targets"]], ["drama3"])
 
         src_prompt = self.client.post(f"{API}/source-prompt", json={
             "target_language": "French", "translate": True, "drama3_tags": True,
@@ -1163,28 +1163,13 @@ class StudioPageTests(PageTests):
         self.assertIn("[surprised, rising]", board["board"]["lines"][1]["drama3_text"])
         self.assertEqual(board["board"]["lines"][1]["translation"], "Vraiment ?")
 
-        # 3. Translate line 1 from Drama 3 format -> Breeze-TTS-2
-        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
-                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
-                patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
-            res_breeze = self.client.post(f"{API}/enhance", json={
-                "session": created.id, "picked": [1], "target": "breeze_tts2",
-            })
-            self.assertEqual(res_breeze.status_code, 200)
-            self.assertIsNone(self.wait("lines", created.id)["error"])
-
-        board2 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
-        self.assertEqual(board2["readiness"]["breeze_enhanced"], 1)
-        self.assertIn("surprised, rising", board2["board"]["lines"][1]["breeze_instructions"])
-
-        # 4. Table edits to other lines keep enhanced fields; editing a line's plain translation clears stale tags
+        # 3. Table edits to other lines keep enhanced fields; editing a line's plain translation clears stale tags
         rows = [
             [1, "0:00.0", "0:02.0", "speaker1", "Hello!", "Salut !", True],
             [2, "0:03.0", "0:05.0", "speaker2", "Really?", "Vraiment ?", True],
         ]
         after_table = self.client.put(f"{API}/lines", json={"session": created.id, "rows": rows}).json()["session"]
         self.assertIn("[surprised, rising]", after_table["board"]["lines"][1]["drama3_text"])
-        self.assertTrue(after_table["board"]["lines"][1]["breeze_instructions"])
 
         key1 = {"index": 1, "start": 3, "speaker": "speaker2", "source": "Really?"}
         edited = self.client.patch(f"{API}/line", json={
@@ -1193,7 +1178,6 @@ class StudioPageTests(PageTests):
         }).json()["session"]
         self.assertEqual(edited["board"]["lines"][1]["translation"], "Sérieusement ?")
         self.assertEqual(edited["board"]["lines"][1]["drama3_text"], "")
-        self.assertEqual(edited["board"]["lines"][1]["breeze_instructions"], "")
 
     def test_line_split_restore_undo_and_table_timestamp_preserves_enhanced_tags(self):
         created = self.session([
@@ -1204,8 +1188,6 @@ class StudioPageTests(PageTests):
                 "source": "Hello there, how are you today?",
                 "translation": "Bonjour, comment allez-vous aujourd'hui ?",
                 "drama3_text": "Bonjour, [warm] comment allez-vous aujourd'hui ?",
-                "breeze_text": "(smiles) Bonjour, comment allez-vous aujourd'hui ?",
-                "breeze_instructions": "Warm greeting.",
             },
         ], target_language="French")
 
@@ -1219,8 +1201,6 @@ class StudioPageTests(PageTests):
         self.assertEqual(line0["speakerId"], "host")
         self.assertAlmostEqual(line0["s"], 0.2, places=2)
         self.assertIn("[warm]", line0["drama3_text"])
-        self.assertIn("(smiles)", line0["breeze_text"])
-        self.assertEqual(line0["breeze_instructions"], "Warm greeting.")
 
         # Splitting the line creates two timed halves
         split_res = self.client.post(f"{API}/line/split", json={
@@ -1305,12 +1285,10 @@ class StudioPageTests(PageTests):
                 "source": "Are you sure?",
                 "translation": "Are you sure?",
                 "drama3_text": "Are you [whispering] sure?",
-                "breeze_text": "(whispers) Are you sure?",
-                "breeze_instructions": "Softly",
             },
         ], target_language="English")
 
-        # Editing Drama 3 enhanced via Table 8th column updates drama3_text and keeps Breeze fields.
+        # Editing Drama 3 enhanced via Table 8th column updates drama3_text.
         res = self.client.put(f"{API}/lines", json={
             "session": created.id,
             "rows": [[1, "0:00.0", "0:03.0", "speaker1", "Are you sure?", "Are you sure?", True, "Are you [urgent] sure?"]],
@@ -1318,8 +1296,6 @@ class StudioPageTests(PageTests):
         self.assertEqual(res.status_code, 200, res.text)
         line = res.json()["session"]["board"]["lines"][0]
         self.assertEqual(line["drama3_text"], "Are you [urgent] sure?")
-        self.assertEqual(line["breeze_text"], "(whispers) Are you sure?")
-        self.assertEqual(line["breeze_instructions"], "Softly")
 
         # Clearing the 8th column removes drama3_text.
         cleared = self.client.put(f"{API}/lines", json={
@@ -1428,7 +1404,7 @@ class StudioPageTests(PageTests):
             {
                 "start": 0.0, "end": 2.0, "speaker": "speaker1",
                 "source": "Hello there!", "translation": "Salut là !",
-                "breeze_text": "(chuckles) Salut là !", "breeze_instructions": "Warm",
+                "drama3_text": "Salut [warm] là !",
             },
             {
                 "start": 2.5, "end": 4.5, "speaker": "speaker2",
@@ -1459,7 +1435,7 @@ class StudioPageTests(PageTests):
 
         board = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
         self.assertEqual(board["board"]["lines"][0]["translation"], "Coucou !")
-        self.assertEqual(board["board"]["lines"][0]["breeze_text"], "")
+        self.assertEqual(board["board"]["lines"][0]["drama3_text"], "")
 
         # 2. Enhance lines (Drama 3) with refine_translations=True refines translation & tags together
         with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
@@ -1481,67 +1457,6 @@ class StudioPageTests(PageTests):
         board2 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
         self.assertEqual(board2["board"]["lines"][0]["translation"], "Salut toi!")
         self.assertEqual(board2["board"]["lines"][0]["drama3_text"], "Salut [warm and cheerful] toi! [chuckles]")
-
-        # 3. Enhance lines (Breeze-TTS-2) with refine_translations=True refines translation first & clears stale drama3_text
-        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
-                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
-                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
-                patch.object(dub_gemini, "refine", return_value=["Tu es vraiment sûr?"]), \
-                patch.object(
-                    dub_enhance.breeze_script, "adapt_drama3_lines_for_breeze",
-                    return_value=[
-                        dub_enhance.breeze_script.BreezeAdaptedLine(
-                            id="1", speaker="speaker2", language="fr",
-                            instructions="Doucement, hésitant", text="Tu es vraiment sûr?",
-                            source_mode="llm",
-                        )
-                    ],
-                ):
-            res_bz = self.client.post(f"{API}/enhance", json={
-                "session": created.id, "picked": [1], "target": "breeze_tts2",
-                "refine_translations": True,
-            })
-            self.assertEqual(res_bz.status_code, 200, res_bz.text)
-            done_bz = self.wait("lines", created.id)
-            self.assertIsNone(done_bz["error"])
-            self.assertIn("Refined and enhanced", done_bz["status"])
-
-        board3 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
-        self.assertEqual(board3["board"]["lines"][1]["translation"], "Tu es vraiment sûr?")
-        self.assertEqual(board3["board"]["lines"][1]["breeze_instructions"], "Doucement, hésitant")
-        self.assertEqual(board3["board"]["lines"][1]["drama3_text"], "")
-
-        # 4. Enhance lines (Both) with refine_translations=True updates translation, drama3_text, and Breeze atomically
-        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
-                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
-                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
-                patch.object(
-                    dub_enhance, "_request_drama3_refine_batch",
-                    return_value={"0": ("Bon sang, salut!", "Bon sang, [excited] salut!")},
-                ), \
-                patch.object(
-                    dub_enhance.breeze_script, "adapt_drama3_lines_for_breeze",
-                    return_value=[
-                        dub_enhance.breeze_script.BreezeAdaptedLine(
-                            id="0", speaker="speaker1", language="fr",
-                            instructions="Enthousiaste", text="Bon sang, salut!",
-                            source_mode="llm",
-                        )
-                    ],
-                ) as breeze_adapt:
-            res_both = self.client.post(f"{API}/enhance", json={
-                "session": created.id, "picked": [0], "target": "both",
-                "refine_translations": True,
-            })
-            self.assertEqual(res_both.status_code, 200, res_both.text)
-            done_both = self.wait("lines", created.id)
-            self.assertIsNone(done_both["error"])
-            self.assertIn("Bon sang, [excited] salut!", breeze_adapt.call_args.args[0][0]["text"])
-
-        board4 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
-        self.assertEqual(board4["board"]["lines"][0]["translation"], "Bon sang, salut!")
-        self.assertEqual(board4["board"]["lines"][0]["drama3_text"], "Bon sang, [excited] salut!")
-        self.assertEqual(board4["board"]["lines"][0]["breeze_instructions"], "Enthousiaste")
 
 
 if __name__ == "__main__":

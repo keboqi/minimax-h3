@@ -1937,15 +1937,15 @@ class WorkerRoomTests(unittest.TestCase):
 
     def test_other_engines_go_only_when_still_short(self):
         worker, free_gpu = self.Worker(set()), unittest.mock.Mock()
-        with self.memory(3000, 3000, 3000, 3000), \
+        with self.memory(3000, 3000, 3000, 3000, 3000, 3000), \
              patch("h3_app.drama3.serving.server.release_all") as release, \
              patch.object(tools.audio_tools, "stop") as stop_voice_design, \
-             patch("h3_app.audio.serving.omni_client.release_breeze_for_job") as release_breeze:
+             patch("h3_app.audio.serving.zonos3_client.release_zonos3_for_job") as release_zonos3:
             tools._make_room("transcribe", worker, free_gpu)
         free_gpu.assert_called_once()
         stop_voice_design.assert_called_once()
         release.assert_called_once()
-        release_breeze.assert_called_once()
+        release_zonos3.assert_called_once()
 
     def test_a_loaded_model_needs_no_room(self):
         worker = self.Worker({"translator"})
@@ -2008,31 +2008,30 @@ class DubRenderTests(Workspace):
         self.assertTrue(all(line["translation_spoken"] for line in result.player.lines))
         self.assertEqual(len(sessions.load(self.runtime, session.id).segments), 1)
 
-    def test_breeze_preview_adapts_cues_and_uses_supported_sampling(self):
-        from h3_app.audio.tts import BreezeLineSpeaker
+    def test_zonos3_preview_uses_drama3_text_and_supported_sampling(self):
+        from h3_app.audio.tts import Zonos3LineSpeaker
         from h3_app.drama3.serving.speech import SpokenLine
 
         session = self.analyze(self.make_video(), separate=True)
-        target = "[hushed, uneasy] Hello again."
+        target = "Hello [hushed, uneasy] again."
         sessions.update_segments(self.runtime, session.id, [
-            {**session.segments[0], "translation": target}, *session.segments[1:],
+            {**session.segments[0], "translation": "Hello again.", "drama3_text": target}, *session.segments[1:],
         ])
 
-        def speak(lines, *, sampling, line_instructions, **_kwargs):
+        def speak(lines, *, sampling, **_kwargs):
             key, text, *_ = lines[0]
-            self.assertEqual(text, "Hello again.")
-            self.assertIn("hushed, uneasy", line_instructions[key])
-            self.assertEqual(sampling["temperature"], 1.5)
+            self.assertIn("[hushed, uneasy]", text)
+            self.assertEqual(sampling["temperature"], 0.75)
             self.assertEqual(sampling["top_k"], 30)
             take = (.2 * np.sin(np.arange(pipeline.RATE // 2) / 20)).astype(np.float32)
             yield [SpokenLine(key, b"wav", take, pipeline.RATE, "")]
 
-        speaker = unittest.mock.Mock(spec=BreezeLineSpeaker)
+        speaker = unittest.mock.Mock(spec=Zonos3LineSpeaker)
         speaker.reference.side_effect = Path
         speaker.budget.return_value = 256
         speaker.ready.return_value = iter(())
         speaker.speak.side_effect = speak
-        request = pipeline.DubRequest(session.id, preset="Expressive", tts_engine="breeze_tts2")
+        request = pipeline.DubRequest(session.id, preset="Expressive", tts_engine="zonos3_small")
         with patch("h3_app.audio.tts.create_line_speaker", return_value=speaker), \
              patch("h3_app.drama3.serving.takes.save_take"), patch.object(pipeline.tools, "stop"):
             results = list(pipeline.preview_line(request, 0, runtime=self.runtime, free_gpu=lambda: None))
@@ -2335,21 +2334,20 @@ class DubRenderTests(Workspace):
                 self.assertFalse((folder / "alignment.json").exists())
 
     def test_unseparated_player_switches_between_the_mix_and_the_original(self):
-        from h3_app.audio.serving.config import BACKEND_SGLANG_OMNI, BreezeServingSettings
-        from h3_requirements import BREEZE_TTS2_HF_REPO
+        from h3_app.audio.serving.config import BACKEND_SGLANG_OMNI, Zonos3ServingSettings
         from h3_ui.dubbing.player import player_html
 
         session = self.analyze(self.make_video(), separate=False)
         def synthesize(*args, **kwargs):
             yield from self.fake_synthesize(*args, **kwargs)
-            return BreezeServingSettings(backend=BACKEND_SGLANG_OMNI)
+            return Zonos3ServingSettings(backend=BACKEND_SGLANG_OMNI)
 
         with patch.object(pipeline, "_synthesize", side_effect=synthesize):
-            result = list(pipeline.dub(pipeline.DubRequest(session.id, tts_engine="breeze_tts2"), runtime=self.runtime,
+            result = list(pipeline.dub(pipeline.DubRequest(session.id, tts_engine="zonos3_small"), runtime=self.runtime,
                                        free_gpu=lambda: None))[-1]
         settings = pipeline.read_snapshot(result.audio)["settings"]
         self.assertEqual(settings["drama3_backend"], "SGLang-Omni")
-        self.assertEqual(settings["drama3_model"], BREEZE_TTS2_HF_REPO)
+        self.assertEqual(settings["drama3_model"], "Zyphra/ZONOS3-Small (SGLang-Omni BF16)")
         self.assertIsNone(result.player.music)
         self.assertEqual(result.player.dub, result.audio)
         self.assertTrue(result.player.original.is_file())
@@ -2862,7 +2860,7 @@ class SpeechEnhancementTests(Workspace):
         self.assertEqual(seg["translation"], "Thank you so much!")
         self.assertEqual(seg["drama3_text"], "Thank [warmly] you <emphasis>so much</emphasis>! [sighs]")
 
-    def test_enhance_session_lines_auto_drama3_and_translate_to_breeze(self):
+    def test_enhance_session_lines_auto_drama3(self):
         from h3_app.dubbing import enhance as dub_enhance
 
         src_file = self.root / "sample.wav"
@@ -2875,7 +2873,7 @@ class SpeechEnhancementTests(Workspace):
         ]
         session.save()
 
-        # 1. Auto-enhance only selected line 0 for Drama 3 (with word fidelity enforcement)
+        # 1. Auto-enhance only selected line 0 for Drama 3 (shared with ZONOS3-Small)
         fake_drama_reply = {
             "0": "[hushed, tense] Keep your <whisper>voice down</whisper>.",
         }
@@ -2899,46 +2897,6 @@ class SpeechEnhancementTests(Workspace):
         updated2, msg2 = updates2[-1]
         self.assertIn("kept plain", msg2)
         self.assertEqual(updated2.segments[1]["drama3_text"], "It is already too late.")
-
-        # 3. Translate Drama 3 format -> Breeze-TTS-2 offline (rule fallback when no API key)
-        sessions.modify(session, lambda s: s.segments[0].update(
-            drama3_text="Keep [hushed, tense] your <whisper>voice down</whisper>. [sighs]"
-        ))
-        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
-            updates3 = list(dub_enhance.enhance_session_lines(
-                session.id, [0], target="breeze_tts2", runtime=self.runtime
-            ))
-        updated3, msg3 = updates3[-1]
-        self.assertIn("Breeze-TTS-2", msg3)
-        self.assertEqual(updated3.segments[0]["translation"], "Keep your voice down.")
-        self.assertIn("(whispers)", updated3.segments[0]["breeze_text"])
-        self.assertIn("(sighs)", updated3.segments[0]["breeze_text"])
-        self.assertIn("hushed, tense", updated3.segments[0]["breeze_instructions"])
-
-        # 4. Enhance "both" populates both drama3_text and breeze fields via LLM
-        breeze_llm_reply = {
-            "items": [{
-                "id": "1",
-                "language": "en",
-                "instructions": "Speak with quiet, heavy resignation.",
-                "text": "(sighs) It is already too late.",
-            }]
-        }
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
-                patch.object(dub_enhance, "_request_drama3_batch",
-                             return_value={"1": "It is [heavy, resigned] already <slow>too late</slow>. [sighs]"}), \
-                patch("h3_app.audio.breeze_script.common.write_prompt",
-                      return_value=(json.dumps(breeze_llm_reply), "Enhanced")):
-            updates4 = list(dub_enhance.enhance_session_lines(
-                session.id, [1], target="both", gemini_model="gemini-2.5-pro", runtime=self.runtime
-            ))
-        updated4, msg4 = updates4[-1]
-        self.assertIn("both Drama 3 and Breeze-TTS-2", msg4)
-        seg1 = updated4.segments[1]
-        self.assertEqual(seg1["translation"], "It is already too late.")
-        self.assertIn("[heavy, resigned]", seg1["drama3_text"])
-        self.assertEqual(seg1["breeze_instructions"], "Speak with quiet, heavy resignation.")
-        self.assertEqual(seg1["breeze_text"], "(sighs) It is already too late.")
 
     def test_synthesize_uses_drama3_and_breeze_enhanced_fields_while_keeping_plain_translation(self):
         from h3_app.audio import pcm as audio_pcm
@@ -3002,25 +2960,25 @@ class SpeechEnhancementTests(Workspace):
         self.assertEqual(seen_drama3_texts, ["等一 [urgent, breathless] <emphasis>下</emphasis>！ [gasps]"])
         self.assertEqual(session.segments[0]["translation"], "等一下！")
 
-        seen_breeze: list[tuple[str, dict]] = []
+        seen_zonos3: list[str] = []
 
-        class _FakeBreezeSpeaker(_FakeDrama3Speaker):
-            label = "Breeze-TTS-2"
-            take_engine_id = "breeze-test"
+        class _FakeZonos3Speaker(_FakeDrama3Speaker):
+            label = "ZONOS3-Small"
+            take_engine_id = "zonos3-test"
 
-            def speak(self, lines, *, line_instructions=None, **_kwargs):
+            def speak(self, lines, **_kwargs):
                 for item in lines:
-                    seen_breeze.append((item[1], dict(line_instructions or {})))
+                    seen_zonos3.append(item[1])
                 yield [SpokenLine(item[0], wav_bytes, tone, pipeline.RATE, "") for item in lines]
 
-        planned_breeze = pipeline._plan(session, [0], pipeline.VOICE_LINE, self.runtime)
-        with patch("h3_app.audio.tts.create_line_speaker", return_value=_FakeBreezeSpeaker(self.runtime)), \
+        planned_zonos3 = pipeline._plan(session, [0], pipeline.VOICE_LINE, self.runtime)
+        with patch("h3_app.audio.tts.create_line_speaker", return_value=_FakeZonos3Speaker(self.runtime)), \
                 patch.object(pipeline.tools, "stop"):
             list(pipeline._synthesize(
-                planned_breeze, pipeline.DubRequest(session.id, tts_engine="breeze_tts2"),
+                planned_zonos3, pipeline.DubRequest(session.id, tts_engine="zonos3_small"),
                 session, runtime=self.runtime, free_gpu=lambda: None,
             ))
-        self.assertEqual(seen_breeze, [("[惊呼] 等一下！", {0: "带着急促紧张的语气喊出。"})])
+        self.assertEqual(seen_zonos3, ["等一 [urgent, breathless] <emphasis>下</emphasis>！ [gasps]"])
 
     def test_fallback_failed_takes_keeps_original_voice_only_when_opted_in(self):
         source = _tone_wav(self.root / "fallback_src.wav", 3.0)
@@ -3145,17 +3103,17 @@ class SpeechEnhancementTests(Workspace):
         )
         self.assertGreater(slots[0].tempo, 1.0)
 
-        # long_lines checks expanded breeze_text when plain translation is short
-        breeze_segs = [{
+        # long_lines checks expanded drama3_text when plain translation is short
+        expanded_segs = [{
             "start": 0.0,
             "end": 1.0,
             "speaker": "speaker1",
             "source": "Hi",
             "translation": "Hola",
-            "breeze_text": "(sighs) Hola amigo mio, realmente necesitamos hablar de todo esto ahora mismo.",
+            "drama3_text": "[sighs] Hola amigo mio, realmente necesitamos hablar de todo esto ahora mismo.",
             "dub": True,
         }]
-        flagged = dub_text.long_lines(breeze_segs)
+        flagged = dub_text.long_lines(expanded_segs)
         self.assertIn(0, flagged)
 
     def test_nearby_mode_short_line_without_clean_speech_uses_speakers_best_clip(self):

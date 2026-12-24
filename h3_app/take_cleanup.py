@@ -68,7 +68,7 @@ def ensure_project_idle(kind: str, project_id: str) -> None:
         soundstage_families = {
             "drama3", "drama3_visuals", "voice_design", "stable_audio",
             "drama3_voice", "drama3_sound", "drama3_prepare", "drama3_preload",
-            "drama3_words", "drama3_remix", "breeze_tts2",
+            "drama3_words", "drama3_remix", "zonos3_small",
         }
         if any(job.family in soundstage_families for job in active_jobs):
             raise H3Error("Wait for the current Soundstage run to finish before clearing history takes.")
@@ -272,7 +272,7 @@ def _derive_legacy_dubbing_take_keys(
                 seg = segments[idx]
                 translation = str(seg.get("translation") or "")
                 candidate_texts = list(dict.fromkeys(
-                    t for t in (translation, str(seg.get("drama3_text") or "").strip(), str(seg.get("breeze_text") or "").strip()) if t
+                    t for t in (translation, str(seg.get("drama3_text") or "").strip()) if t
                 ))
                 speaker = f"dub:{seg.get('speaker') or ''}"
                 ref_pairs = candidate_refs_for(idx)
