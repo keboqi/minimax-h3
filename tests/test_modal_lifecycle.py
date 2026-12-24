@@ -41,12 +41,15 @@ class ModalImageSetupTests(unittest.TestCase):
 
     def test_prebuilt_workers_publish_current_readiness_markers(self):
         for prefix, fingerprint in (("DRAMA3_SGLANG", "drama3_sglang"), ("AUDIO_TOOLS", "audio_tools"),
-                                    ("DUB_TOOLS", "dub_tools"), ("LIP_SYNC", "lip_sync"),
-                                    ("NEMOTRON", "nemotron"), ("MOSS_PYTHON", "moss_python"),
-                                    ("COHERE_TRANSCRIBE", "cohere_transcribe")):
+                                    ("DUB_TOOLS", "dub_tools"), ("NEMOTRON", "nemotron"),
+                                    ("DIARIZATION", "diarization"), ("VLLM_OMNI", "vllm_omni")):
             ns = self.namespace
             marker = (ns[f"{prefix}_VENV"] / ns[f"{prefix}_READY_MARKER"]).as_posix()
             self.assertIn(f"echo {ns[f'{fingerprint}_fingerprint']()} > {marker}", self.commands)
+        # Merged workers reuse their shared venvs instead of building duplicate Modal layers.
+        self.assertEqual(self.namespace["LIP_SYNC_VENV"], self.namespace["AUDIO_TOOLS_VENV"])
+        self.assertEqual(self.namespace["COHERE_TRANSCRIBE_VENV"], self.namespace["DIARIZATION_VENV"])
+        self.assertEqual(self.namespace["MOSS_PYTHON_VENV"], self.namespace["DIARIZATION_VENV"])
 
     def test_modal_gpu_profile_mapping_and_validation(self):
         import os
@@ -355,10 +358,10 @@ class ModalLifecycleTests(unittest.TestCase):
             "DRAMA3_SGLANG_DATA": PurePosixPath("/data/drama3-serving"),
             "AUDIO_TOOLS_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
             "DUB_TOOLS_VENV": PurePosixPath("/opt/h3/dub-tools-venv"),
-            "MOSS_PYTHON_VENV": PurePosixPath("/opt/h3/moss-python-venv"),
-            "COHERE_TRANSCRIBE_VENV": PurePosixPath("/opt/h3/cohere-transcribe-venv"),
+            "MOSS_PYTHON_VENV": PurePosixPath("/opt/h3/diarization-venv"),
+            "COHERE_TRANSCRIBE_VENV": PurePosixPath("/opt/h3/diarization-venv"),
             "DIARIZATION_VENV": PurePosixPath("/opt/h3/diarization-venv"),
-            "LIP_SYNC_VENV": PurePosixPath("/opt/h3/lip-sync-venv"),
+            "LIP_SYNC_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
             "UNLIMITED_SVG_VENV": PurePosixPath("/opt/h3/unlimited-svg-venv"),
             "VIDU_S3_VENV": PurePosixPath("/opt/h3/vidu-s3-venv"),
             "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),
@@ -386,8 +389,10 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_ZONOS3_DATA"], "/data/zonos3-serving")
             self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_PODCAST_HARU_DATA"], "/data/haru-serving")
-            self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/cohere-transcribe-venv")
+            self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/diarization-venv")
             self.assertEqual(env["H3_DIARIZATION_VENV"], "/opt/h3/diarization-venv")
+            self.assertEqual(env["H3_MOSS_PYTHON_VENV"], "/opt/h3/diarization-venv")
+            self.assertEqual(env["H3_LIP_SYNC_VENV"], "/opt/h3/audio-tools-venv")
             self.assertEqual(env["H3_VIDU_S3_VENV"], "/opt/h3/vidu-s3-venv")
 
 

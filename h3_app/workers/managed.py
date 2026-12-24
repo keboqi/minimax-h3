@@ -38,6 +38,7 @@ class SingleBundleWorkerSpec:
     weights_ready: Callable[[Path], bool]
     setup_timeout: int = 1800
     local_gpu_capability: str | None = None
+    fallback_venv_env_var: str = ""
 
 
 class SingleBundleWorker:
@@ -77,6 +78,7 @@ class SingleBundleWorker:
     def prepare(self, runtime, log: Path, *, report: Callable[[str], None] | None = None) -> Path:
         venv = Path(
             os.getenv(self.spec.venv_env_var)
+            or (os.getenv(self.spec.fallback_venv_env_var) if self.spec.fallback_venv_env_var else "")
             or runtime.script_dir / "h3" / self.spec.default_venv_dirname
         )
         return worker_env.prepare_venv(

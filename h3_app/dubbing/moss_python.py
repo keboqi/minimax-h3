@@ -32,7 +32,11 @@ def _make_room(duration: float, free_gpu) -> None:
 
 
 def transcribe(runtime, audio: Path, *, duration: float, free_gpu, hf_token, report, model: moss.MossModel) -> str:
-    venv = Path(os.getenv("H3_MOSS_PYTHON_VENV") or runtime.script_dir / "h3" / "moss-python-venv")
+    venv = Path(
+        os.getenv("H3_MOSS_PYTHON_VENV")
+        or os.getenv("H3_DIARIZATION_VENV")
+        or runtime.script_dir / "h3" / "diarization-venv"
+    )
     logs = tools.log_dir(runtime)
     with TemporaryDirectory(prefix="moss-python-", dir=logs) as temp:
         work = Path(temp).resolve()

@@ -74,12 +74,14 @@ DATA = PurePosixPath("/data")
 SGLANG_OMNI_VENV = ROOT / "sglang-omni-venv"
 DRAMA3_SGLANG_VENV = SGLANG_OMNI_VENV
 DRAMA3_SGLANG_DATA = DATA / "drama3-serving"
+# Shared Qwen VoiceDesign + Stable Audio 3 + Lip-Sync (MuseTalk / LatentSync / TBDub) venv.
 AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
+LIP_SYNC_VENV = AUDIO_TOOLS_VENV
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
-MOSS_PYTHON_VENV = ROOT / "moss-python-venv"
-COHERE_TRANSCRIBE_VENV = ROOT / "cohere-transcribe-venv"
+# Shared Transformers 5.24+ speech analysis venv (Cohere Transcribe 2.0 + Nemotron/Pyannote Diarization + MOSS Python).
 DIARIZATION_VENV = ROOT / "diarization-venv"
-LIP_SYNC_VENV = ROOT / "lip-sync-venv"
+COHERE_TRANSCRIBE_VENV = DIARIZATION_VENV
+MOSS_PYTHON_VENV = DIARIZATION_VENV
 UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
 VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
@@ -184,18 +186,9 @@ from h3_requirements import (  # noqa: E402
     DUB_TOOLS_READY_MARKER,
     dub_tools_fingerprint,
     dub_tools_install_commands,
-    MOSS_PYTHON_READY_MARKER,
-    moss_python_fingerprint,
-    moss_python_install_commands,
-    COHERE_TRANSCRIBE_READY_MARKER,
-    cohere_transcribe_fingerprint,
-    cohere_transcribe_install_commands,
     DIARIZATION_READY_MARKER,
     diarization_fingerprint,
     diarization_install_commands,
-    LIP_SYNC_READY_MARKER,
-    lip_sync_fingerprint,
-    lip_sync_install_commands,
     UNLIMITED_SVG_READY_MARKER,
     unlimited_svg_fingerprint,
     unlimited_svg_install_commands,
@@ -762,11 +755,11 @@ image = image.run_commands(
     f"echo {nemotron_fingerprint()} > {(NEMOTRON_VENV / NEMOTRON_READY_MARKER).as_posix()}",
 )
 
-# Qwen VoiceDesign and Stable Audio 3 Medium share one cached layer: Qwen's pinned
-# Transformers stack, stable-audio-tools and FlashAttention. Weights stay on the
-# models volume and download only when a voice or sound is first requested.
+# Qwen VoiceDesign, Stable Audio 3 Medium, and Lip-Sync (MuseTalk 1.5 / LatentSync 1.6 /
+# TBDub) share one cached layer: Qwen's Transformers 4.57.3 stack, stable-audio-tools,
+# FlashAttention, diffusers 0.32.2, and MediaPipe 0.10.21. Weights stay on the volume.
 image = image.run_commands(
-    *(shlex.join(command) for command in audio_tools_install_commands(AUDIO_TOOLS_VENV)),
+    *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in audio_tools_install_commands(AUDIO_TOOLS_VENV)),
     f"echo {audio_tools_fingerprint()} > "
     f"{(AUDIO_TOOLS_VENV / AUDIO_TOOLS_READY_MARKER).as_posix()}",
 )
@@ -778,14 +771,6 @@ image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in dub_tools_install_commands(DUB_TOOLS_VENV)),
     f"echo {dub_tools_fingerprint()} > "
     f"{(DUB_TOOLS_VENV / DUB_TOOLS_READY_MARKER).as_posix()}",
-)
-
-# MuseTalk 1.5, LatentSync 1.6, and TBDub lip-sync backends share one isolated
-# diffusers 0.32.2 environment beside ComfyUI. Model checkpoints download lazily on first use.
-image = image.run_commands(
-    *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in lip_sync_install_commands(LIP_SYNC_VENV)),
-    f"echo {lip_sync_fingerprint()} > "
-    f"{(LIP_SYNC_VENV / LIP_SYNC_READY_MARKER).as_posix()}",
 )
 
 # Baidu Unlimited-SVG requires transformers==4.46.3, so it runs in an isolated
@@ -804,14 +789,7 @@ image = image.run_commands(
     f"{(VIDU_S3_VENV / VIDU_S3_READY_MARKER).as_posix()}",
 )
 
-# Keep MOSS Python's Transformers environment in its own layer so the first short
-# clip in a fresh container only needs the model checkpoint from the volume.
-image = image.run_commands(
-    *(shlex.join(command) for command in moss_python_install_commands(MOSS_PYTHON_VENV)),
-    f"echo {moss_python_fingerprint()} > {(MOSS_PYTHON_VENV / MOSS_PYTHON_READY_MARKER).as_posix()}",
-)
-
-# Prebuild the vLLM-Omni environment (native Haru) in its own layer; weights download lazily to the volume.
+# Prebuild the vLLM-Omni environment (native Haru + ZONOS3-Small) in its own layer; weights download lazily to the volume.
 image = image.run_commands(
     *(
         f"VLLM_OMNI_TARGET_DEVICE=cuda CC=gcc CXX=g++ {shlex.join(command)}"
@@ -841,14 +819,8 @@ image = image.run_commands(
     f"echo {basalt_fingerprint('linux-x64', BASALT_VERSION)} > {(BASALT_DIR / BASALT_READY_MARKER).as_posix()}",
 )
 
-# Cohere Transcribe 2.0 requires transformers main (`cohere_asr_v2`), isolated from ComfyUI and dub-tools.
-# Weights download lazily to the volume on first use.
-image = image.run_commands(
-    *(shlex.join(command) for command in cohere_transcribe_install_commands(COHERE_TRANSCRIBE_VENV)),
-    f"echo {cohere_transcribe_fingerprint()} > {(COHERE_TRANSCRIBE_VENV / COHERE_TRANSCRIBE_READY_MARKER).as_posix()}",
-)
-
-# Optional Pyannote + WeSpeaker diarization and voice identity worker, isolated from dub-tools.
+# Unified Transformers 5.24+ speech analysis layer: Cohere Transcribe 2.0 (`cohere_asr_v2`),
+# Nemotron 3 Diarization + Pyannote + WeSpeaker, and MOSS-Transcribe-Diarize Python fallback.
 image = image.run_commands(
     *(shlex.join(command) for command in diarization_install_commands(DIARIZATION_VENV)),
     f"echo {diarization_fingerprint()} > {(DIARIZATION_VENV / DIARIZATION_READY_MARKER).as_posix()}",

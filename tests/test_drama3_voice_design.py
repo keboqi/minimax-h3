@@ -197,10 +197,11 @@ class VoiceDesignTests(unittest.TestCase):
         with patch.dict(os.environ, {"H3_AUDIO_TOOLS_VENV": str(venv)}), \
                 patch.object(worker_env, "uv_command", return_value=["uv"]), \
                 patch.object(worker_env, "run_process") as run:
+            expected_calls = len(audio_tools_install_commands(venv, ["uv"])) - 1
             self.assertEqual(audio_tools.prepare(self.runtime, log), interpreter)
-            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_count, expected_calls)
             audio_tools.prepare(self.runtime, log)
-            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_count, expected_calls)
 
 
 REAL_RESIDENT_WORKER = audio_tools.ResidentWorker

@@ -51,7 +51,11 @@ def models_dir(runtime) -> Path:
 
 
 def venv_dir(runtime) -> Path:
-    return Path(os.getenv("H3_LIP_SYNC_VENV") or runtime.script_dir / "h3" / "lip-sync-venv")
+    return Path(
+        os.getenv("H3_LIP_SYNC_VENV")
+        or os.getenv("H3_AUDIO_TOOLS_VENV")
+        or runtime.script_dir / "h3" / "audio-tools-venv"
+    )
 
 
 def prepare(runtime, log: Path, *, report=None) -> Path:

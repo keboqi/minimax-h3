@@ -525,9 +525,11 @@ FLASH_ATTN_WHEELS = {
     "windows": (f"{_FLASH_ATTN_RELEASES}/v0.9.6/flash_attn-2.8.3%2Bcu130torch2.11-cp312-cp312-win_amd64.whl",
                 "c779503a38ec91f8fed4cfd8b3446c1d1724df03fad13dad3997dc5fbed5f5fd"),
 }
-# Qwen VoiceDesign and Stable Audio 3 Medium share one interpreter and one resident
-# worker. qwen-tts pins Transformers 4.57.3 (Hub < 1), which also provides
-# stable-audio-tools' T5Gemma encoder; keep both outside ComfyUI's environment.
+# Qwen VoiceDesign, Stable Audio 3 Medium, and Lip-Sync (MuseTalk 1.5, LatentSync 1.6,
+# TBDub V1.1) share one CUDA 13 / Python 3.12 environment (`audio-tools-venv`).
+# qwen-tts pins Transformers 4.57.3 (Hub < 1), which also satisfies stable-audio-tools'
+# T5Gemma encoder and lip-sync's transformers>=4.46,<5 + diffusers==0.32.2 + MediaPipe 0.10.21
+# stack on numpy==1.26.4 / scipy==1.15.3.
 AUDIO_TOOLS_REQUIREMENTS = (
     "qwen-tts==0.1.1",
     f"torch=={TORCH_VERSION}",
@@ -556,6 +558,35 @@ AUDIO_TOOLS_REQUIREMENTS = (
     "tqdm",
     "v-diffusion-pytorch",
     "vector-quantize-pytorch",
+    # MuseTalk 1.5, LatentSync 1.6, and TBDub V1.1 lip-sync dependencies.
+    "diffusers==0.32.2",
+    "accelerate>=0.34",
+    "omegaconf",
+    f"opencv-python-headless=={OPENCV_VERSION}",
+    "pillow<13",
+    "scikit-image==0.25.2",
+    "librosa",
+    "timm",
+    "kornia",
+    "av",
+    "imageio",
+    "imageio-ffmpeg",
+    "flatbuffers",
+    "absl-py",
+    "attrs",
+    "matplotlib",
+    "sounddevice",
+    "protobuf>=4.25.3,<5",
+    "insightface",
+    "onnxruntime-gpu",
+    "face-alignment",
+    "decord",
+    "ffmpeg-python",
+    "python_speech_features",
+    "scenedetect",
+    "tiktoken",
+    "more-itertools",
+    "pyyaml",
 )
 AUDIO_TOOLS_SMOKE = (
     "import importlib.metadata as m, inspect, torch, soundfile, hf_xet; "
@@ -579,20 +610,48 @@ def flash_attn_wheel(windows: bool) -> str:
 
 
 def audio_tools_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal audio tools environment."""
+    """Match first-use installs and the prebuilt Modal shared audio-tools + lip-sync environment."""
     import hashlib
 
     wheels = (part for wheel in FLASH_ATTN_WHEELS.values() for part in wheel)
-    pins = "|".join((AUDIO_TOOLS_PYTHON, *AUDIO_TOOLS_REQUIREMENTS, STABLE_AUDIO_TOOLS_REPO,
-                     STABLE_AUDIO_TOOLS_REF, *wheels, TORCH_INDEX, AUDIO_TOOLS_SMOKE))
+    pins = "|".join((
+        AUDIO_TOOLS_PYTHON,
+        *AUDIO_TOOLS_REQUIREMENTS,
+        STABLE_AUDIO_TOOLS_REPO,
+        STABLE_AUDIO_TOOLS_REF,
+        MUSETALK_REPO,
+        MUSETALK_REF,
+        LATENTSYNC_REPO,
+        LATENTSYNC_REF,
+        TBDUB_REPO,
+        TBDUB_REF,
+        LIP_SYNC_MEDIAPIPE_REQUIREMENT,
+        *wheels,
+        TORCH_INDEX,
+        AUDIO_TOOLS_SMOKE,
+        LIP_SYNC_SMOKE,
+    ))
     return hashlib.sha256(pins.encode("utf-8")).hexdigest()
 
 
 def audio_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install VoiceDesign, stable-audio-tools (--no-deps, pinned) and FlashAttention together."""
+    """Install VoiceDesign, stable-audio-tools, FlashAttention, and Lip-Sync (MuseTalk/LatentSync/TBDub) together."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     windows = isinstance(base, PureWindowsPath)
     python = str(base / ("Scripts/python.exe" if windows else "bin/python"))
+    source_root, musetalk_dir, latentsync_dir, tbdub_dir = lip_sync_src_dirs(base)
+    musetalk = str(musetalk_dir)
+    latentsync = str(latentsync_dir)
+    tbdub = str(tbdub_dir)
+    clear_sources = (
+        "import pathlib, shutil; "
+        f"[shutil.rmtree(p, ignore_errors=True) for p in (pathlib.Path({musetalk!r}), pathlib.Path({latentsync!r}), pathlib.Path({tbdub!r}))]; "
+        f"pathlib.Path({str(source_root)!r}).mkdir(parents=True, exist_ok=True)"
+    )
+    smoke = (
+        f"import os; os.environ['H3_LIP_SYNC_SRC_DIR'] = {str(source_root)!r}; "
+        f"{AUDIO_TOOLS_SMOKE}; {LIP_SYNC_SMOKE}"
+    )
     uv = [uv] if isinstance(uv, str) else list(uv)
     return [
         [*uv, "venv", "--python", AUDIO_TOOLS_PYTHON, "--seed", str(base)],
@@ -600,109 +659,30 @@ def audio_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -
         [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", *AUDIO_TOOLS_REQUIREMENTS],
         [*uv, "pip", "install", "--python", python, "--no-deps",
-         f"git+{STABLE_AUDIO_TOOLS_REPO}@{STABLE_AUDIO_TOOLS_REF}", flash_attn_wheel(windows)],
-        [python, "-c", AUDIO_TOOLS_SMOKE],
+         f"git+{STABLE_AUDIO_TOOLS_REPO}@{STABLE_AUDIO_TOOLS_REF}",
+         flash_attn_wheel(windows),
+         LIP_SYNC_MEDIAPIPE_REQUIREMENT],
+        [python, "-c", clear_sources],
+        ["git", "clone", "--filter=blob:none", MUSETALK_REPO, musetalk],
+        ["git", "-C", musetalk, "checkout", "--detach", MUSETALK_REF],
+        ["git", "clone", "--filter=blob:none", LATENTSYNC_REPO, latentsync],
+        ["git", "-C", latentsync, "checkout", "--detach", LATENTSYNC_REF],
+        ["git", "clone", "--filter=blob:none", TBDUB_REPO, tbdub],
+        ["git", "-C", tbdub, "checkout", "--detach", TBDUB_REF],
+        [python, "-c", smoke],
     ]
 
 
-MOSS_PYTHON_READY_MARKER = "h3-moss-python-ready.txt"
+# MOSS-Transcribe-Diarize Python fallback, Cohere Transcribe 2.0 (`cohere_asr_v2`),
+# Nemotron 3 Diarization, Pyannote 4, and WeSpeaker all share one Transformers 5.24+
+# CUDA 13 environment (`diarization-venv`).
 MOSS_PYTHON_VERSION = "3.12"
 MOSS_PYTHON_REVISION = "61bc29cd4120be7b5d3b761b64cd5dff57263642"
-MOSS_PYTHON_REQUIREMENTS = (
-    "moss-transcribe-diarize @ https://github.com/OpenMOSS/MOSS-Transcribe-Diarize"
-    f"/archive/{MOSS_PYTHON_REVISION}.tar.gz",
-    "transformers==5.6.0",
-    f"torch=={TORCH_VERSION}",
-    f"torchaudio=={TORCHAUDIO_VERSION}",
-)
-MOSS_PYTHON_SMOKE = (
-    "import torch; "
-    "from transformers import AutoModelForCausalLM, AutoProcessor; "
-    "from moss_transcribe_diarize.inference_utils import generate_transcription; "
-    "assert torch.version.cuda, 'MOSS Python installed CPU-only Torch'"
-)
-
-
-def moss_python_fingerprint() -> str:
-    import hashlib
-
-    pins = "|".join((MOSS_PYTHON_VERSION, *MOSS_PYTHON_REQUIREMENTS, TORCH_INDEX, MOSS_PYTHON_SMOKE))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def moss_python_install_commands(venv: PurePath, uv: str | list[str] = "uv") -> list[list[str]]:
-    python = str(venv / ("Scripts/python.exe" if isinstance(venv, PureWindowsPath) else "bin/python"))
-    uv = [uv] if isinstance(uv, str) else uv
-    return [
-        [*uv, "venv", "--python", MOSS_PYTHON_VERSION, "--seed", str(venv)],
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *MOSS_PYTHON_REQUIREMENTS],
-        [python, "-c", MOSS_PYTHON_SMOKE],
-    ]
-
-
-# Cohere Transcribe 2.0 (`CohereLabs/cohere-transcribe-2.0`, 2B Conformer ASR with native 10 ms
-# word timestamps) uses `cohere_asr_v2`, added on transformers main (PR #51833), so it runs in its
-# own isolated venv beside ComfyUI and Dub & Translate tools.
 COHERE_TRANSCRIBE_HF_REPO = "CohereLabs/cohere-transcribe-2.0"
 COHERE_TRANSCRIBE_HF_REVISION = "48365bd792a8542f8a833ee468c261106a9dc80d"
 COHERE_TRANSCRIBE_TRANSFORMERS_REPO = "https://github.com/huggingface/transformers.git"
 COHERE_TRANSCRIBE_TRANSFORMERS_REF = "581cb5576f975c0d36a1d05a23ea41d0b5b7cc16"
-COHERE_TRANSCRIBE_READY_MARKER = "h3-cohere-transcribe-ready.txt"
 COHERE_TRANSCRIBE_PYTHON = "3.12"
-COHERE_TRANSCRIBE_REQUIREMENTS = (
-    f"torch=={TORCH_VERSION}",
-    f"torchaudio=={TORCHAUDIO_VERSION}",
-    f"transformers @ git+{COHERE_TRANSCRIBE_TRANSFORMERS_REPO}@{COHERE_TRANSCRIBE_TRANSFORMERS_REF}",
-    "omnivad==0.2.13",
-    "onnxruntime>=1.17",
-    "accelerate>=0.34",
-    "safetensors>=0.8",
-    "huggingface-hub>=1.5",
-    "hf-xet>=1.1",
-    "numpy>=1.26",
-    "scipy>=1.13",
-    "soundfile",
-    "librosa>=0.10",
-)
-COHERE_TRANSCRIBE_SMOKE = (
-    "import torch, torchaudio, soundfile, librosa, hf_xet; "
-    "from omnivad import OmniVAD; "
-    "from torchaudio.functional import forced_align, merge_tokens; "
-    "from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, "
-    "CohereAsrV2ForConditionalGeneration, CohereAsrV2Processor; "
-    "assert torch.version.cuda, 'Cohere Transcribe installed CPU-only Torch'; "
-    "assert callable(CohereAsrV2Processor.apply_transcription_request) "
-    "and callable(CohereAsrV2Processor.align_word_timestamps)"
-)
-
-
-def cohere_transcribe_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal Cohere Transcribe 2.0 environment."""
-    import hashlib
-
-    pins = "|".join((
-        COHERE_TRANSCRIBE_PYTHON,
-        COHERE_TRANSCRIBE_TRANSFORMERS_REPO,
-        COHERE_TRANSCRIBE_TRANSFORMERS_REF,
-        *COHERE_TRANSCRIBE_REQUIREMENTS,
-        TORCH_INDEX,
-        COHERE_TRANSCRIBE_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def cohere_transcribe_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install Cohere Transcribe 2.0 in an isolated Transformers main + CUDA Torch venv."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--python", COHERE_TRANSCRIBE_PYTHON, "--seed", str(base)],
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *COHERE_TRANSCRIBE_REQUIREMENTS],
-        [python, "-c", COHERE_TRANSCRIBE_SMOKE],
-    ]
 
 
 DUB_TOOLS_READY_MARKER = "h3-dub-tools-ready.txt"
@@ -764,10 +744,9 @@ def dub_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> 
     ]
 
 
-# Nemotron 3 Diarization (open, ungated, up to 8 concurrent speakers) + optional Pyannote
-# + WeSpeaker voice identity matching for transcribe-only ASR models (Qwen3-ASR, Cohere Transcribe 2.0).
-# Runs in its own isolated venv because nemotron3_diarization uses Transformers main (>=5.24)
-# and pyannote.audio 4.x pulls lightning and torchcodec, keeping dub-tools-venv clean.
+# Unified Transformers 5.24+ speech analysis environment (`diarization-venv`):
+# Cohere Transcribe 2.0 (`cohere_asr_v2`), Nemotron 3 Diarization, Pyannote 4 + WeSpeaker,
+# and MOSS-Transcribe-Diarize Python fallback all share this single CUDA 13 venv.
 NEMOTRON_DIARIZATION_MODEL_REPO = "nvidia/Nemotron-3-Diarization"
 DIARIZATION_MODEL_REPO = "pyannote/speaker-diarization-community-1"
 WESPEAKER_MODEL_REPO = "pyannote/wespeaker-voxceleb-resnet34-LM"
@@ -777,6 +756,10 @@ DIARIZATION_REQUIREMENTS = (
     f"torch=={TORCH_VERSION}",
     f"torchaudio=={TORCHAUDIO_VERSION}",
     f"transformers @ git+{COHERE_TRANSCRIBE_TRANSFORMERS_REPO}@{COHERE_TRANSCRIBE_TRANSFORMERS_REF}",
+    "moss-transcribe-diarize @ https://github.com/OpenMOSS/MOSS-Transcribe-Diarize"
+    f"/archive/{MOSS_PYTHON_REVISION}.tar.gz",
+    "omnivad==0.2.13",
+    "onnxruntime>=1.17",
     "accelerate>=0.34",
     "safetensors>=0.8",
     "pyannote.audio>=4.0,<5",
@@ -785,24 +768,33 @@ DIARIZATION_REQUIREMENTS = (
     "numpy>=1.26",
     "scipy>=1.13",
     "soundfile",
-    "librosa>=0.10",
+    "librosa>=0.11.0",
 )
 DIARIZATION_SMOKE = (
     "import torch, torchaudio, soundfile, librosa, scipy, hf_xet; "
-    "from transformers import AutoModelForAudioFrameClassification, AutoProcessor, Nemotron3DiarizationProcessor; "
+    "from omnivad import OmniVAD; "
+    "from torchaudio.functional import forced_align, merge_tokens; "
+    "from transformers import AutoModelForAudioFrameClassification, AutoModelForCausalLM, "
+    "AutoModelForSpeechSeq2Seq, AutoProcessor, CohereAsrV2ForConditionalGeneration, "
+    "CohereAsrV2Processor, Nemotron3DiarizationProcessor; "
     "from pyannote.audio import Pipeline, Model, Inference; "
-    "assert torch.version.cuda, 'Diarization tools installed CPU-only Torch'; "
+    "from moss_transcribe_diarize.inference_utils import generate_transcription; "
+    "assert torch.version.cuda, 'ASR/Diarization tools installed CPU-only Torch'; "
+    "assert callable(CohereAsrV2Processor.apply_transcription_request) "
+    "and callable(CohereAsrV2Processor.align_word_timestamps); "
     "assert callable(Nemotron3DiarizationProcessor.extract_speaker_dict); "
     "assert callable(Pipeline.from_pretrained) and callable(Model.from_pretrained)"
 )
 
 
 def diarization_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal Pyannote + WeSpeaker environment."""
+    """Match first-use installs and the prebuilt Modal unified ASR + Diarization + MOSS environment."""
     import hashlib
 
     pins = "|".join((
         DIARIZATION_PYTHON,
+        COHERE_TRANSCRIBE_TRANSFORMERS_REPO,
+        COHERE_TRANSCRIBE_TRANSFORMERS_REF,
         *DIARIZATION_REQUIREMENTS,
         TORCH_INDEX,
         DIARIZATION_SMOKE,
@@ -811,7 +803,7 @@ def diarization_fingerprint() -> str:
 
 
 def diarization_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install Pyannote + WeSpeaker in an isolated CUDA Torch environment."""
+    """Install Cohere Transcribe 2.0 + Nemotron/Pyannote Diarization + MOSS Python in one CUDA Torch venv."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv = [uv] if isinstance(uv, str) else list(uv)
@@ -823,62 +815,29 @@ def diarization_install_commands(venv: str | Path, uv: str | list[str] = "uv") -
     ]
 
 
-LIP_SYNC_READY_MARKER = "h3-lip-sync-ready.txt"
-LIP_SYNC_PYTHON = "3.12"
+# Backward-compatible aliases (Cohere Transcribe 2.0 and MOSS Python share `diarization-venv`).
+COHERE_TRANSCRIBE_READY_MARKER = DIARIZATION_READY_MARKER
+COHERE_TRANSCRIBE_REQUIREMENTS = DIARIZATION_REQUIREMENTS
+COHERE_TRANSCRIBE_SMOKE = DIARIZATION_SMOKE
+cohere_transcribe_fingerprint = diarization_fingerprint
+cohere_transcribe_install_commands = diarization_install_commands
+
+MOSS_PYTHON_READY_MARKER = DIARIZATION_READY_MARKER
+MOSS_PYTHON_REQUIREMENTS = DIARIZATION_REQUIREMENTS
+MOSS_PYTHON_SMOKE = DIARIZATION_SMOKE
+moss_python_fingerprint = diarization_fingerprint
+moss_python_install_commands = diarization_install_commands
+
+
+LIP_SYNC_READY_MARKER = AUDIO_TOOLS_READY_MARKER
+LIP_SYNC_PYTHON = AUDIO_TOOLS_PYTHON
 MUSETALK_REPO = "https://github.com/TMElyralab/MuseTalk.git"
 MUSETALK_REF = "2536eaf06b85f775d8e04b7fd81bf6699155a58d"
 LATENTSYNC_REPO = "https://github.com/bytedance/LatentSync.git"
 LATENTSYNC_REF = "a229c3948406bc2cf6eaf4873e662e70c6a04746"
 TBDUB_REPO = "https://github.com/TaoLiveAIGC/TBDub.git"
 TBDUB_REF = "19e18e4ba8e2a19e6716cb38110ee2de1dae9bb3"
-# MuseTalk 1.5, LatentSync 1.6, and TBDub V1.1 share one CUDA 13 environment on
-# diffusers 0.32.2 (ComfyUI uses >=0.36). MuseTalk's OpenMMLab detection is
-# replaced by MediaPipe / InsightFace so no mmcv/mmdet/mmpose C++ extensions are
-# built against Torch 2.11. TBDub's vendored diffsynth stack runs cleanly on the
-# same Torch, Transformers, Diffusers, and MediaPipe 0.10.21 stack.
-LIP_SYNC_REQUIREMENTS = (
-    f"torch=={TORCH_VERSION}",
-    f"torchvision=={TORCHVISION_VERSION}",
-    f"torchaudio=={TORCHAUDIO_VERSION}",
-    f"numpy=={NUMPY_VERSION}",
-    f"scipy=={SCIPY_VERSION}",
-    "diffusers==0.32.2",
-    "transformers>=4.46,<5",
-    "accelerate>=0.34",
-    "huggingface-hub>=0.34,<1",
-    "hf-xet>=1.1",
-    "einops",
-    "omegaconf",
-    f"opencv-python-headless=={OPENCV_VERSION}",
-    "pillow<13",
-    "scikit-image==0.25.2",
-    "sentencepiece",
-    "soundfile",
-    "librosa",
-    "safetensors",
-    "timm",
-    "kornia",
-    "av",
-    "imageio",
-    "imageio-ffmpeg",
-    "flatbuffers",
-    "absl-py",
-    "attrs",
-    "matplotlib",
-    "sounddevice",
-    "protobuf>=4.25.3,<5",
-    "insightface",
-    "onnxruntime-gpu",
-    "face-alignment",
-    "decord",
-    "ffmpeg-python",
-    "python_speech_features",
-    "scenedetect",
-    "tiktoken",
-    "more-itertools",
-    "pyyaml",
-    "tqdm",
-)
+LIP_SYNC_REQUIREMENTS = AUDIO_TOOLS_REQUIREMENTS
 LIP_SYNC_MEDIAPIPE_REQUIREMENT = "mediapipe==0.10.21"
 LIP_SYNC_SMOKE = (
     "import os, sys, types, torch, diffusers, transformers, cv2, mediapipe, insightface, skimage.color; "
@@ -908,58 +867,9 @@ def lip_sync_src_dirs(venv: str | Path) -> tuple[Path, Path, Path, Path]:
     return source_root, source_root / "musetalk", source_root / "latentsync", source_root / "tbdub"
 
 
-def lip_sync_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal lip-sync environment."""
-    import hashlib
-
-    pins = "|".join((
-        LIP_SYNC_PYTHON,
-        MUSETALK_REPO,
-        MUSETALK_REF,
-        LATENTSYNC_REPO,
-        LATENTSYNC_REF,
-        TBDUB_REPO,
-        TBDUB_REF,
-        *LIP_SYNC_REQUIREMENTS,
-        LIP_SYNC_MEDIAPIPE_REQUIREMENT,
-        TORCH_INDEX,
-        LIP_SYNC_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def lip_sync_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install steps for the MuseTalk 1.5 + LatentSync 1.6 + TBDub worker environment."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    source_root, musetalk_dir, latentsync_dir, tbdub_dir = lip_sync_src_dirs(base)
-    musetalk = str(musetalk_dir)
-    latentsync = str(latentsync_dir)
-    tbdub = str(tbdub_dir)
-    clear_sources = (
-        "import pathlib, shutil; "
-        f"[shutil.rmtree(p, ignore_errors=True) for p in (pathlib.Path({musetalk!r}), pathlib.Path({latentsync!r}), pathlib.Path({tbdub!r}))]; "
-        f"pathlib.Path({str(source_root)!r}).mkdir(parents=True, exist_ok=True)"
-    )
-    smoke = (
-        f"import os; os.environ['H3_LIP_SYNC_SRC_DIR'] = {str(source_root)!r}; "
-        f"{LIP_SYNC_SMOKE}"
-    )
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--python", LIP_SYNC_PYTHON, "--seed", str(base)],
-        [python, "-c", clear_sources],
-        ["git", "clone", "--filter=blob:none", MUSETALK_REPO, musetalk],
-        ["git", "-C", musetalk, "checkout", "--detach", MUSETALK_REF],
-        ["git", "clone", "--filter=blob:none", LATENTSYNC_REPO, latentsync],
-        ["git", "-C", latentsync, "checkout", "--detach", LATENTSYNC_REF],
-        ["git", "clone", "--filter=blob:none", TBDUB_REPO, tbdub],
-        ["git", "-C", tbdub, "checkout", "--detach", TBDUB_REF],
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *LIP_SYNC_REQUIREMENTS],
-        [*uv, "pip", "install", "--python", python, "--no-deps", LIP_SYNC_MEDIAPIPE_REQUIREMENT],
-        [python, "-c", smoke],
-    ]
+# Backward-compatible aliases (Lip-Sync shares `audio-tools-venv`).
+lip_sync_fingerprint = audio_tools_fingerprint
+lip_sync_install_commands = audio_tools_install_commands
 
 
 def unlimited_svg_fingerprint() -> str:

@@ -46,8 +46,9 @@ def models_dir(runtime) -> Path:
 def prepare(runtime, log: Path) -> Path:
     venv = Path(os.getenv("H3_AUDIO_TOOLS_VENV") or runtime.script_dir / "h3" / "audio-tools-venv")
     return worker_env.prepare_venv(
-        venv, log, name="VoiceDesign/Stable Audio", label=LABEL, fingerprint=fingerprint(),
-        ready_marker=READY_MARKER, install_commands=install_commands, timeout=1800)
+        venv, log, name="VoiceDesign/Stable Audio/Lip-Sync", label=LABEL, fingerprint=fingerprint(),
+        ready_marker=READY_MARKER, install_commands=install_commands, timeout=2400,
+        env=worker_env.compiler_env())
 
 
 def ensure_weights(model: str, runtime, python: Path, log: Path, *, hf_token: str | None = None) -> None:
