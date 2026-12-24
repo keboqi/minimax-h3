@@ -307,6 +307,8 @@ def ensure_zonos3_vllm_weights_local(
 class Zonos3Server:
     """Managed local `zonos3-serve` or remote OpenAI-compatible ZONOS3-Small client."""
 
+    frames_per_second: float = 15.0
+
     def __init__(self, runtime, settings: Zonos3ServingSettings | None = None):
         self.runtime = runtime
         self.settings = settings or load_zonos3_settings()
@@ -930,20 +932,23 @@ if marker not in txt:
                 "input": str(text),
                 "response_format": "wav",
                 "stream": False,
-            }
-            instructions = str(sampling.get("instructions") or "").strip()
-            if instructions:
-                body["instructions"] = instructions
-            extra: dict[str, Any] = {
                 "max_new_tokens": int(max_new_tokens),
-                "temperature": float(sampling.get("temperature", 0.75)),
-                "top_p": float(sampling.get("top_p", 0.69)),
-                "top_k": int(sampling.get("top_k", 80)),
-                "repetition_penalty": float(sampling.get("repetition_penalty", 2.4)),
             }
             seed = sampling.get("seed")
             if seed is not None and int(seed) >= 0:
-                extra["seed"] = int(seed)
+                body["seed"] = int(seed)
+            instructions = str(sampling.get("instructions") or "").strip()
+            if instructions:
+                body["instructions"] = instructions
+            # vLLM-Omni's ZONOS3-Small defaults to unfiltered Gumbel-max sampling
+            # (temperature=1.0, top_p=1.0, top_k=-1). Overly tight Drama 3 / Mini
+            # defaults (top_p=0.69, top_k=80) truncate multi-sentence speech and
+            # disable the CUDA-graphed fused Gumbel-max kernel.
+            extra: dict[str, Any] = {
+                "temperature": float(sampling.get("temperature", 1.0)),
+                "top_p": float(sampling.get("top_p", 1.0)),
+                "top_k": int(sampling.get("top_k", -1)),
+            }
             if sampling.get("pauses"):
                 extra["pauses"] = True
             body["extra_params"] = extra
@@ -1007,14 +1012,20 @@ if marker not in txt:
                 detail = resp.text[:400].strip()
                 raise SpeechRequestError(
                     f"ZONOS3-Small speech failed (HTTP {resp.status_code}): {detail}",
-                    rejected_line=resp.status_code == 400,
+                    resp.status_code,
                     no_audio=True,
                 )
             if not resp.content or len(resp.content) <= 44:
-                raise SpeechRequestError("ZONOS3-Small returned empty audio.", no_audio=True)
+                raise SpeechRequestError("ZONOS3-Small returned empty audio.", 502, no_audio=True)
+            if payload.get("response_format", "wav") == "wav" and resp.content[:4] != b"RIFF":
+                raise SpeechRequestError(
+                    f"ZONOS3-Small returned non-WAV audio payload ({resp.content[:80]!r}).",
+                    502,
+                    no_audio=True,
+                )
             return resp.content
         except requests.RequestException as exc:
-            raise SpeechRequestError(f"ZONOS3-Small request error: {exc}", no_audio=True) from exc
+            raise SpeechRequestError(f"ZONOS3-Small request error: {exc}", 503, no_audio=True) from exc
         finally:
             self._end_request()
 

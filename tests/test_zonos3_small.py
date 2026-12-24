@@ -318,7 +318,8 @@ def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: P
         sampling={"instructions": "Warm narrator", "seed": 7, "pauses": True},
     )
     assert payload["model"] == "Zyphra/ZONOS3-Small"
-    assert payload["extra_params"]["seed"] == 7
+    assert payload["seed"] == 7
+    assert payload["max_new_tokens"] == 256
     assert payload["extra_params"]["pauses"] is True
     assert payload["ref_audio"].startswith("data:audio/wav;base64,")
     srv.process = None
@@ -408,3 +409,56 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
     )
     assert qa.answer == "QA answer for: What key is the music in?"
     assert qa.engine == audio_transcribe.ASR_ZONOS3
+
+
+def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path: Path):
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+    assert srv.frames_per_second == 15.0
+
+    zh_text = (
+        "在高原雪线上走了二十年，什么古怪的地形我都见过。"
+        "大家都把安全绳扣紧，顺着主索道慢慢往下探，顺便再看一眼氧气瓶的压力表。"
+        "没有我的命令，谁也不准擅自离开主通道。"
+    )
+    budget = audio_tts.Zonos3LineSpeaker.budget(zh_text)
+    assert budget >= 500  # >33s at 15 fps for 3 Chinese sentences
+
+    payload = srv.payload(
+        text=zh_text,
+        reference=None,
+        transcript=None,
+        max_new_tokens=budget,
+        sampling={"instructions": "沉稳老练的探险队长男声", "seed": 1234},
+    )
+    assert payload["max_new_tokens"] == budget
+    assert payload["seed"] == 1234
+    assert payload["instructions"] == "沉稳老练的探险队长男声"
+    assert payload["extra_params"]["temperature"] == 1.0
+    assert payload["extra_params"]["top_p"] == 1.0
+    assert payload["extra_params"]["top_k"] == -1
+    assert "max_new_tokens" not in payload["extra_params"]
+    assert "seed" not in payload["extra_params"]
+
+
+def test_zonos3_speech_rejects_empty_or_non_wav(tmp_path: Path):
+    from h3_app.drama3.serving.server import SpeechRequestError
+
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+
+    class _Resp:
+        def __init__(self, content: bytes):
+            self.status_code = 200
+            self.content = content
+            self.text = content.decode("utf-8", "ignore")
+
+    srv._session.post = lambda *_a, **_k: _Resp(b"RIFF" + b"\x00" * 40)  # type: ignore[method-assign]
+    with pytest.raises(SpeechRequestError) as exc1:
+        srv.speech({"response_format": "wav"})
+    assert exc1.value.no_audio is True
+
+    srv._session.post = lambda *_a, **_k: _Resp(b'{"error": "bad"}' * 4)  # type: ignore[method-assign]
+    with pytest.raises(SpeechRequestError) as exc2:
+        srv.speech({"response_format": "wav"})
+    assert exc2.value.no_audio is True

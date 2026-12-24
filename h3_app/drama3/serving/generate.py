@@ -166,8 +166,9 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
                 return best
             raise
         samples, rate = audio.decode_wav(wav)
+        fps = float(getattr(server, "frames_per_second", FRAMES_PER_SECOND) or FRAMES_PER_SECOND)
         check = audio.check_take(samples, rate, expected_seconds(expected_source),
-                                 max_seconds=max_new_tokens / FRAMES_PER_SECOND)
+                                 max_seconds=max_new_tokens / fps)
         attempt = Attempt(wav, samples, rate, check, number)
         if check.ok:
             return attempt
@@ -620,23 +621,36 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     def chunk_sampling(chunk: Chunk) -> dict:
         if not using_zonos3:
             return sampling
-        z_params: dict[str, Any] = {
-            "temperature": min(1.5, max(0.0, float(request.temperature))) if float(request.temperature) <= 1.5 else 0.75,
-            "top_p": float(request.top_p),
-            "top_k": int(request.top_k) if int(request.top_k) > 0 else 80,
-            "repetition_penalty": 2.4,
-        }
-        if zonos3_ref_cfg > 1.0:
-            z_params["reference_cfg"] = zonos3_ref_cfg
-        if zonos3_inst_cfg > 1.0:
-            z_params["instruction_cfg"] = zonos3_inst_cfg
-        if zonos3_tag_cfg > 1.0:
-            z_params["tag_cfg"] = zonos3_tag_cfg
+        if getattr(server, "uses_vllm_omni", False):
+            # vLLM-Omni ZONOS3-Small runs best with unfiltered Gumbel-max (top_p=1.0, top_k=-1)
+            # and temperature ~1.0; Drama 3's top_p=0.7/top_k=80 truncates multi-sentence speech.
+            req_temp = float(request.temperature)
+            z_params: dict[str, Any] = {
+                "temperature": min(1.3, max(0.7, req_temp)) if 0.7 <= req_temp <= 1.3 else 1.0,
+                "top_p": 1.0,
+                "top_k": -1,
+            }
+        else:
+            z_params = {
+                "temperature": min(1.5, max(0.0, float(request.temperature))) if float(request.temperature) <= 1.5 else 1.0,
+                "top_p": max(0.8, float(request.top_p)),
+                "top_k": int(request.top_k) if int(request.top_k) > 0 else 240,
+                "repetition_penalty": 2.4,
+            }
+            if zonos3_ref_cfg > 1.0:
+                z_params["reference_cfg"] = zonos3_ref_cfg
+            if zonos3_inst_cfg > 1.0:
+                z_params["instruction_cfg"] = zonos3_inst_cfg
+            if zonos3_tag_cfg > 1.0:
+                z_params["tag_cfg"] = zonos3_tag_cfg
         if has_zonos3_pause_tags(chunk_synth_text(chunk)):
             z_params["pauses"] = True
         return z_params
 
     def budget(chunk: Chunk) -> int:
+        if using_zonos3:
+            seconds = expected_seconds(chunk.text) * 2.5 + 8.0
+            return int(max(180, min(4500, seconds * 15.0)))
         return frame_budget(chunk.text, int(request.max_frames))
 
     keys: dict[int, str] = {}

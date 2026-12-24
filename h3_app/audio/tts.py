@@ -90,8 +90,9 @@ class Zonos3LineSpeaker:
 
     @staticmethod
     def budget(text: str) -> int:
-        clean = strip_speech_tags(str(text or ""))
-        return max(128, min(3000, drama_generate.frame_budget(clean or ".", 2400)))
+        clean = strip_speech_tags(str(text or "")) or "."
+        seconds = drama_generate.expected_seconds(clean) * 2.5 + 8.0
+        return int(max(180, min(4500, seconds * 15.0)))
 
     def ready(self, free_gpu: Callable[[], None], hf_token: str | None = None) -> Iterator[GenerationUpdate]:
         def _prepare(report: Callable[[str], None]):
