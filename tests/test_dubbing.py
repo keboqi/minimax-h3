@@ -2021,7 +2021,7 @@ class DubRenderTests(Workspace):
         def speak(lines, *, sampling, **_kwargs):
             key, text, *_ = lines[0]
             self.assertIn("[hushed, uneasy]", text)
-            self.assertEqual(sampling["temperature"], 0.75)
+            self.assertEqual(sampling["temperature"], 1.15)
             self.assertEqual(sampling["top_k"], 30)
             take = (.2 * np.sin(np.arange(pipeline.RATE // 2) / 20)).astype(np.float32)
             yield [SpokenLine(key, b"wav", take, pipeline.RATE, "")]

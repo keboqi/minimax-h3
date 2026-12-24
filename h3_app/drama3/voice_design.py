@@ -101,11 +101,13 @@ def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, 
 
 
 def _zonos3_design_temperature(temperature: float) -> float:
-    """Keep ZONOS3-Small voice design inside a clean range even if Drama 3's Expressive 2.0 is set."""
+    """Map Calm (0.7) / Natural (1.0) / Expressive (2.0) into ZONOS3-Small's clean range."""
     val = float(temperature)
-    if val > 1.5:
-        return 0.75
-    return max(0.0, val)
+    if val <= 0.75:
+        return 0.85
+    if val <= 1.15:
+        return 1.0
+    return 1.2
 
 
 def generate_zonos3_references(
@@ -113,9 +115,9 @@ def generate_zonos3_references(
     runtime,
     services=None,
     *,
-    temperature: float = 0.75,
-    top_p: float = 0.69,
-    top_k: int = 80,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = -1,
     guidance_scale: float = 2.0,
     parallel: int = 1,
     free_gpu,
@@ -155,16 +157,20 @@ def generate_zonos3_references(
     folder.mkdir(parents=True, exist_ok=True)
     lines = [(key, adapted, None, "") for key, (_desc, adapted, _clean) in validated.items()]
     line_instructions = {key: desc for key, (desc, _adapted, _clean) in validated.items()}
-    sampling = {
-        "temperature": _zonos3_design_temperature(temperature),
-        "top_p": max(0.05, min(1.0, float(top_p))),
-        "instruction_cfg": max(1.0, min(5.0, float(guidance_scale))),
-        "repetition_penalty": 2.4,
-    }
-    if int(top_k) > 0:
-        sampling["top_k"] = int(top_k)
+    if getattr(speaker.server, "uses_vllm_omni", False):
+        sampling = {
+            "temperature": _zonos3_design_temperature(temperature),
+            "top_p": 1.0,
+            "top_k": -1,
+        }
     else:
-        sampling["top_k"] = 80
+        sampling = {
+            "temperature": _zonos3_design_temperature(temperature),
+            "top_p": max(0.8, min(1.0, float(top_p))),
+            "instruction_cfg": max(1.0, min(5.0, float(guidance_scale))),
+            "repetition_penalty": 2.4,
+            "top_k": int(top_k) if int(top_k) > 0 else 240,
+        }
 
     total = len(validated)
     done = 0
