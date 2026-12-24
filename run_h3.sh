@@ -8,7 +8,7 @@ set -Eeuo pipefail
 # Optional background model preparation can download default models alongside
 # setup, ComfyUI and Gradio when requested with --prepare or H3_PREPARE_MODELS.
 # GROUPS is a comma-separated list of h3 (MiniMax H3), drama3 (Drama 3),
-# qwen_image (Qwen Image 2.1), haru (Podcast) and basalt (Local LLM), or all / none;
+# qwen_image (Qwen Image 2.1), haru (Podcast), zonos3 (ZONOS3-Small) and basalt (Local LLM), or all / none;
 # H3_PREPARE_MODELS sets the same list. Default is none (download on first use).
 # --workshop (or H3_APP=workshop) starts the Prism Workshop instead: media and
 # storyboards on the same folders, without ComfyUI, models or a GPU.
@@ -27,8 +27,8 @@ validate_launcher_options() {
   # Reject a typo now rather than in the background after setup.
   for group in ${PREPARE_MODELS//,/ }; do
     case "${group,,}" in
-      h3|minimax_h3|minimax-h3|drama3|drama|qwen_image|qwen-image|qwen|haru|podcast|basalt|llm|all|none|off|0|false|no) ;;
-      *) printf '[h3-run error] Unknown model group: %s (use h3, drama3, qwen_image, haru, basalt, all or none)\n' "$group" >&2; exit 2 ;;
+      h3|minimax_h3|minimax-h3|drama3|drama|qwen_image|qwen-image|qwen|haru|podcast|zonos3|zonos3_small|zonos3-small|zonos|basalt|llm|all|none|off|0|false|no) ;;
+      *) printf '[h3-run error] Unknown model group: %s (use h3, drama3, qwen_image, haru, zonos3, basalt, all or none)\n' "$group" >&2; exit 2 ;;
     esac
   done
 }
@@ -637,7 +637,7 @@ case "${PREPARE_MODELS,,}" in
     ;;
   *)
     if (( PREPARE_FILES_EARLY )); then
-      if [[ ",${PREPARE_MODELS,,}," =~ ,(drama3|drama|haru|podcast|basalt|llm|all), ]]; then
+      if [[ ",${PREPARE_MODELS,,}," =~ ,(drama3|drama|haru|podcast|zonos3|zonos3_small|zonos3-small|zonos|basalt|llm|all), ]]; then
         start_prepare "$PREPARE_MODELS environments and checkpoints" --skip-files "$PYTHON_BIN"
       fi
     else

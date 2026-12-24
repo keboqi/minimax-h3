@@ -28,9 +28,10 @@ def bash_path():
 
 class GroupTests(unittest.TestCase):
     def test_groups_accept_aliases_all_and_none(self):
-        self.assertEqual(h3_prepare.parse_groups("minimax_h3, qwen,h3,podcast"), ("h3", "qwen_image", "haru"))
+        self.assertEqual(h3_prepare.parse_groups("minimax_h3, qwen,h3,podcast,zonos3-small"), ("h3", "qwen_image", "haru", "zonos3"))
         self.assertEqual(h3_prepare.parse_groups("all"), h3_prepare.GROUPS)
         self.assertIn("haru", h3_prepare.GROUPS)
+        self.assertIn("zonos3", h3_prepare.GROUPS)
         for off in ("none", "off", "", "0"):
             self.assertEqual(h3_prepare.parse_groups(off), ())
         with self.assertRaises(argparse.ArgumentTypeError):
@@ -75,6 +76,19 @@ class GroupTests(unittest.TestCase):
             "Drama 3 checkpoint",
             "vLLM-Omni (haru_vllm) environment",
             "Haru checkpoint",
+        ])
+
+    def test_zonos3_plan_deduplicates_shared_vllm_omni_with_haru(self):
+        with TemporaryDirectory() as directory, patch(
+            "h3_app.audio.serving.config.recommended_local_backend", return_value="vllm_omni"
+        ):
+            only_z = [label for label, _ in h3_prepare.plan(("zonos3",), None, Path(directory), files=False)]
+            both = [label for label, _ in h3_prepare.plan(("haru", "zonos3"), None, Path(directory), files=False)]
+        self.assertEqual(only_z, ["vLLM-Omni (ZONOS3-Small) environment", "ZONOS3-Small checkpoint"])
+        self.assertEqual(both, [
+            "vLLM-Omni (haru_vllm) environment",
+            "Haru checkpoint",
+            "ZONOS3-Small checkpoint",
         ])
 
     def test_prepare_haru_checkpoint_routes_selected_model_to_ram(self):
@@ -250,8 +264,9 @@ class LauncherOptionTests(unittest.TestCase):
     def test_launcher_accepts_haru_and_podcast_prepare_groups(self):
         source = (ROOT / "run_h3.sh").read_text(encoding="utf-8")
         self.assertIn("haru|podcast", source)
-        self.assertIn("(drama3|drama|haru|podcast|basalt|llm|all)", source)
-        result = self.run_launcher("--prepare", "haru,podcast,basalt", "--help")
+        self.assertIn("zonos3|zonos3_small", source)
+        self.assertIn("(drama3|drama|haru|podcast|zonos3|zonos3_small|zonos3-small|zonos|basalt|llm|all)", source)
+        result = self.run_launcher("--prepare", "haru,podcast,zonos3,basalt", "--help")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unknown_group_or_option_stops_before_setup(self):
