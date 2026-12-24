@@ -282,6 +282,7 @@ _RUNTIME_LOCAL_MOUNTS = (
     (LOCAL_SHARED_MODELS, SHARED_MODELS),
     (LOCAL / "h3_model_catalog.py", ROOT / "h3_model_catalog.py"),
     (LOCAL / "h3_gpu.py", ROOT / "h3_gpu.py"),
+    (LOCAL / "h3_workshop.py", ROOT / "h3_workshop.py"),
     (LOCAL_ATTENTION_HELPER, ATTENTION_HELPER),
     (LOCAL_PROMPT_REWRITER, PROMPT_REWRITER),
     *((LOCAL_PROMPTS / name, PROMPTS / name) for name in PROMPT_FILES),
