@@ -311,7 +311,7 @@
     const backend = $("zonos3-backend").value;
     const isLocalManaged = backend === "zonos3_serve" || backend === "vllm_omni";
     $("zonos3-native-wrap").hidden = !isLocalManaged;
-    $("zonos3-precision").closest("label").hidden = backend !== "zonos3_serve";
+    $("zonos3-precision").closest("label").hidden = !isLocalManaged;
     $("zonos3-url").required = !isLocalManaged;
   };
 
@@ -326,6 +326,7 @@
       $(id).replaceChildren(...choices.map(({key, label}) => h("option", {value: key, text: label})));
       $(id).value = value;
     }
+    $("zonos3-model-id").value = z.model_id || "Zyphra/ZONOS3-Small";
     $("zonos3-url").value = z.url || "";
     $("zonos3-port").value = z.port || 8098;
     $("zonos3-max-streams").value = z.max_streams || 16;
@@ -2848,6 +2849,7 @@
       const payload = {
         backend: $("zonos3-backend").value,
         precision: $("zonos3-precision").value,
+        model_id: $("zonos3-model-id").value.trim() || "Zyphra/ZONOS3-Small",
         url: $("zonos3-url").value.trim(),
         port: Number($("zonos3-port").value),
         max_streams: Number($("zonos3-max-streams").value),

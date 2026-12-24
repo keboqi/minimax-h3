@@ -284,7 +284,7 @@ def prepare_zonos3_env(runtime, log_path: Path) -> None:
 
 def prepare_zonos3_checkpoint(runtime) -> None:
     from h3_app.audio.serving.config import BACKEND_VLLM_OMNI
-    from h3_app.audio.serving.zonos3_client import Zonos3Server
+    from h3_app.audio.serving.zonos3_client import Zonos3Server, ensure_zonos3_vllm_weights_local
     from h3_models import resolve_hf_token
     from h3_requirements import ZONOS3_HF_REPO
 
@@ -294,21 +294,18 @@ def prepare_zonos3_checkpoint(runtime) -> None:
         return
     token = resolve_hf_token()
     backend = server._effective_local_backend(log)
-    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
-    from huggingface_hub import snapshot_download
-
     if backend == BACKEND_VLLM_OMNI:
-        log(f"ZONOS3-Small ({ZONOS3_HF_REPO} + Zyphra/ZAC-1-hf) checkpoints for vLLM-Omni: checking")
-        snapshot_download(
-            repo_id=ZONOS3_HF_REPO,
-            ignore_patterns=["gguf/*", "lm/*", "autoencoder/*", "zonos3/*", "assets/*"],
-            token=token or None,
-        )
-        snapshot_download(
-            repo_id="Zyphra/ZAC-1-hf",
-            token=token or None,
+        ensure_zonos3_vllm_weights_local(
+            runtime,
+            server.settings.model_id,
+            hf_token=token,
+            progress=log,
+            ram=True,
         )
     else:
+        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+        from huggingface_hub import snapshot_download
+
         precision = server.settings.precision
         log(f"ZONOS3-Small ({ZONOS3_HF_REPO}, precision={precision}) checkpoint for zonos3-serve: checking")
         snapshot_download(

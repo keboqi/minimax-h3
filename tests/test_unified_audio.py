@@ -81,7 +81,7 @@ class Zonos3ServingAndProvisioningTests(unittest.TestCase):
                     "seed": 42,
                 },
             )
-            self.assertEqual(payload["model"], "zyphra/ZONOS3-Small")
+            self.assertEqual(payload["model"], "Zyphra/ZONOS3-Small")
             self.assertEqual(payload["instructions"], "Speak cheerfully.")
             self.assertEqual(payload["ref_text"], "Reference sample.")
             self.assertTrue(payload["ref_audio"].startswith("data:audio/wav;base64,"))

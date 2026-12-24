@@ -250,6 +250,7 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (9, 0))
     monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304))
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
     monkeypatch.setattr(srv, "healthy", lambda: True)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: persisted.append(True))
@@ -278,11 +279,21 @@ def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: P
         launched["env"] = kwargs.get("env") or {}
         return _FakeProc()
 
+    fake_model_dir = tmp_path / "models" / "zonos3_serving" / "Zyphra_ZONOS3-Small"
+    fake_codec_dir = tmp_path / "models" / "zonos3_serving" / "zac1_hf"
+    fake_model_dir.mkdir(parents=True)
+    fake_codec_dir.mkdir(parents=True)
+
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (12, 0))
     monkeypatch.setattr(srv, "_ensure_vllm_venv", lambda _p: tmp_path / "vllm-venv" / "bin" / "python")
+    monkeypatch.setattr(
+        "h3_app.audio.serving.zonos3_client.ensure_zonos3_vllm_weights_local",
+        lambda *_a, **_k: (fake_model_dir, fake_codec_dir),
+    )
     monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", lambda _py: "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304))
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
     monkeypatch.setattr(srv, "healthy", lambda: True)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)
@@ -290,8 +301,11 @@ def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: P
     srv.ensure_ready(lambda: None, evict=False)
     assert srv.uses_vllm_omni is True
     assert "vllm.entrypoints.cli.main" in launched["cmd"]
+    assert str(fake_model_dir) in launched["cmd"]
+    assert "--served-model-name" in launched["cmd"]
     assert "--omni" in launched["cmd"]
     assert "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml" in launched["cmd"]
+    assert launched["env"]["ZONOS3_CODEC_PATH"] == str(fake_codec_dir)
 
     ref_wav = _write_test_wav(tmp_path / "ref2.wav")
     payload = srv.payload(
@@ -306,6 +320,24 @@ def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: P
     assert payload["extra_params"]["pauses"] is True
     assert payload["ref_audio"].startswith("data:audio/wav;base64,")
     srv.process = None
+
+
+def test_cleanup_zonos3_hf_history_removes_stale_hub_and_xet_caches(tmp_path: Path, monkeypatch):
+    from h3_app.audio.serving.zonos3_client import cleanup_zonos3_hf_history
+
+    hf_home = tmp_path / "hf_home"
+    stale_repo = hf_home / "hub" / "models--Zyphra--ZONOS3-Small"
+    stale_xet = hf_home / "xet"
+    stale_repo.mkdir(parents=True)
+    stale_xet.mkdir(parents=True)
+    (stale_repo / "dummy.safetensors").write_bytes(b"123")
+    (stale_xet / "chunk").write_bytes(b"456")
+
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    removed = cleanup_zonos3_hf_history("Zyphra/ZONOS3-Small")
+    assert removed >= 2
+    assert not stale_repo.exists()
+    assert not stale_xet.exists()
 
 
 def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypatch):

@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import atexit
 import base64
+from collections import deque
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -33,7 +35,7 @@ from requests.adapters import HTTPAdapter
 
 from h3_app.drama3.serving.server import SpeechRequestError
 from h3_app.errors import H3Error
-from h3_app.gpu_runtime import persist_caches
+from h3_app.gpu_runtime import gpu_memory, persist_caches
 from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
 from h3_app.workers import vllm_omni as omni_worker
@@ -54,6 +56,7 @@ from .config import (
     BACKEND_SGLANG_OMNI,
     BACKEND_VLLM_OMNI,
     BACKEND_ZONOS3_SERVE,
+    PRECISION_BF16,
     Zonos3ServingSettings,
     detect_gpu_compute_cap,
     load_zonos3_settings,
@@ -65,6 +68,169 @@ COEXISTING_FAMILIES = frozenset({
 })
 
 ZONOS3_AUDIO_RATE = 44100
+ZONOS3_CODEC_HF_REPO = "Zyphra/ZAC-1-hf"
+ZONOS3_COMPLETE_MARKER = ".h3-complete"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Monolithic Zyphra/ZONOS3-Small repo contains >220 GB across root BF16 shards + gguf/ + lm/ + autoencoder/.
+# For vLLM-Omni, only download the root HF safetensors + configs (~122 GB), skipping >100 GB of unused formats.
+ZONOS3_VLLM_IGNORE_PATTERNS = ("gguf/*", "lm/*", "autoencoder/*", "zonos3/*", "assets/*")
+
+
+def _clean_log_line(raw: str) -> str:
+    cleaned = _ANSI_RE.sub("", str(raw or "")).replace("\r", " ").strip()
+    return " ".join(cleaned.split())
+
+
+def _vram_disk_summary(path: Path) -> str:
+    parts: list[str] = []
+    try:
+        mem = gpu_memory()
+    except Exception:
+        mem = None
+    if mem is not None:
+        free_mib, total_mib = mem
+        used_gib = max(0.0, (total_mib - free_mib) / 1024.0)
+        total_gib = total_mib / 1024.0
+        parts.append(f"VRAM {used_gib:.1f}/{total_gib:.1f} GiB")
+    try:
+        free_disk = shutil.disk_usage(path).free / float(1024 ** 3)
+        parts.append(f"Disk {free_disk:.0f} GiB free")
+    except OSError:
+        pass
+    return " · ".join(parts)
+
+
+def zonos3_models_root(runtime) -> Path:
+    configured = os.getenv("H3_ZONOS3_MODELS", "").strip()
+    if configured:
+        return Path(configured)
+    return runtime.comfy_dir / "models" / "zonos3_serving"
+
+
+def _hf_cache_roots() -> list[Path]:
+    roots: list[Path] = []
+    for env_key in ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE"):
+        raw = os.getenv(env_key, "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            if p not in roots:
+                roots.append(p)
+    default_hf = Path.home() / ".cache" / "huggingface"
+    if default_hf not in roots:
+        roots.append(default_hf)
+    return roots
+
+
+def cleanup_zonos3_hf_history(repo_id: str, *, log: Callable[[str], None] = lambda _m: None) -> int:
+    """Remove stacked/stale Hugging Face Hub & Xet cache entries for ZONOS3-Small to reclaim disk."""
+    repo_slug = "models--" + str(repo_id or ZONOS3_HF_REPO).strip().replace("/", "--")
+    removed = 0
+    targets: list[Path] = []
+    for base in _hf_cache_roots():
+        for candidate in (
+            base / "hub" / repo_slug,
+            base / repo_slug,
+            base / "xet",
+            base / "hub" / ".locks" / repo_slug,
+        ):
+            if candidate not in targets:
+                targets.append(candidate)
+    for target in targets:
+        if target.exists():
+            try:
+                shutil.rmtree(target, ignore_errors=True)
+                removed += 1
+                log(f"Cleaned stale cache: {target}")
+            except OSError:
+                pass
+    return removed
+
+
+def ensure_zonos3_vllm_weights_local(
+    runtime,
+    model_id: str | None = None,
+    *,
+    hf_token: str | None = None,
+    progress: Callable[[str], None] = lambda _m: None,
+    ram: bool = True,
+) -> tuple[Path, Path]:
+    """Download only the needed HF safetensors + ZAC-1 codec into local/RAM storage for vLLM-Omni.
+
+    Cleans stale HF Hub / Xet history caches first so repeated runs never stack >200 GB on disk,
+    skips unused `gguf/`, `lm/`, and `autoencoder/` subdirs from `Zyphra/ZONOS3-Small`, and routes
+    into `/dev/shm` RAM disk on Colab when space permits.
+    """
+    from h3_models import ram_directory, resolve_hf_token
+
+    repo_or_path = str(model_id or ZONOS3_HF_REPO).strip() or ZONOS3_HF_REPO
+    # Normalize lowercase "zyphra/ZONOS3-Small" to canonical HF repo casing.
+    if repo_or_path.lower() == ZONOS3_HF_REPO.lower():
+        repo_or_path = ZONOS3_HF_REPO
+    token = hf_token or resolve_hf_token()
+    root = zonos3_models_root(runtime)
+    root.mkdir(parents=True, exist_ok=True)
+
+    def _report(msg: str) -> None:
+        print(f"[zonos3] {msg}", flush=True)
+        progress(msg)
+
+    # 1. ZAC-1 codec (~2 GB)
+    codec_dir = root / "zac1_hf"
+    codec_marker = codec_dir / ZONOS3_COMPLETE_MARKER
+    if not codec_marker.is_file():
+        with worker_env.setup_lock(root / ".zac1_hf.lock"):
+            if not codec_marker.is_file():
+                os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+                from huggingface_hub import snapshot_download
+
+                _report(f"Downloading ZAC-1 codec ({ZONOS3_CODEC_HF_REPO})… ({_vram_disk_summary(root)})")
+                with ram_directory(codec_dir, int(3e9), log=_report, new=ram):
+                    codec_dir.mkdir(parents=True, exist_ok=True)
+                    snapshot_download(
+                        repo_id=ZONOS3_CODEC_HF_REPO,
+                        local_dir=str(codec_dir),
+                        token=token or None,
+                    )
+                    shutil.rmtree(codec_dir / ".cache", ignore_errors=True)
+                    codec_marker.write_text(f"{ZONOS3_CODEC_HF_REPO}\n", encoding="utf-8")
+                _report(f"ZAC-1 codec ready at {codec_dir}")
+
+    # 2. Main ZONOS3-Small checkpoint (local dir or selective HF download)
+    candidate_local = Path(repo_or_path)
+    if candidate_local.is_dir():
+        return candidate_local.resolve(), codec_dir.resolve()
+
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_or_path).strip("_") or "zonos3_small"
+    model_dir = root / slug
+    model_marker = model_dir / ZONOS3_COMPLETE_MARKER
+    if not model_marker.is_file():
+        with worker_env.setup_lock(root / f".{slug}.lock"):
+            if not model_marker.is_file():
+                # Clear stacked HF Hub / Xet history downloads first to reclaim disk space.
+                cleanup_zonos3_hf_history(repo_or_path, log=_report)
+                shutil.rmtree(model_dir / ".cache", ignore_errors=True)
+                os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+                from huggingface_hub import snapshot_download
+
+                _report(
+                    f"Downloading {repo_or_path} for vLLM-Omni (skipping unused gguf/lm/autoencoder subdirs)… "
+                    f"({_vram_disk_summary(root)})"
+                )
+                # Estimate ~122 GB for full root BF16 shards (ram_directory automatically falls back to disk if tight).
+                with ram_directory(model_dir, int(125e9), log=_report, new=ram):
+                    model_dir.mkdir(parents=True, exist_ok=True)
+                    snapshot_download(
+                        repo_id=repo_or_path,
+                        local_dir=str(model_dir),
+                        ignore_patterns=list(ZONOS3_VLLM_IGNORE_PATTERNS),
+                        token=token or None,
+                    )
+                    shutil.rmtree(model_dir / ".cache", ignore_errors=True)
+                    model_marker.write_text(f"{repo_or_path}\n", encoding="utf-8")
+                # Drop Xet chunk cache after weights are materialized into local_dir so disk isn't doubled.
+                cleanup_zonos3_hf_history(repo_or_path, log=_report)
+                _report(f"ZONOS3-Small weights ready at {model_dir} ({_vram_disk_summary(root)})")
+    return model_dir.resolve(), codec_dir.resolve()
 
 
 class Zonos3Server:
@@ -248,7 +414,11 @@ class Zonos3Server:
 
     def _resolve_vllm_deploy_config(self, python: Path) -> str | None:
         devices = [d.strip() for d in str(self.settings.devices or "0").split(",") if d.strip()]
-        preferred = "zonos3_small.yaml" if len(devices) >= 2 else "zonos3_small_1gpu.yaml"
+        preferred = (
+            "zonos3_small.yaml"
+            if (len(devices) >= 2 or self.settings.precision == PRECISION_BF16)
+            else "zonos3_small_1gpu.yaml"
+        )
         probe = (
             "import pathlib, vllm_omni; "
             f"d = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
@@ -327,7 +497,12 @@ class Zonos3Server:
                 if callable(free_gpu):
                     free_gpu()
 
+            def _emit(msg: str) -> None:
+                print(f"[zonos3] {msg}", flush=True)
+                progress(msg)
+
             env = worker_env.worker_env()
+            env["PYTHONUNBUFFERED"] = "1"
             if hf_token:
                 env["HF_TOKEN"] = hf_token
                 env["HUGGING_FACE_HUB_TOKEN"] = hf_token
@@ -335,7 +510,15 @@ class Zonos3Server:
             env["QUACK_CACHE_DIR"] = str(self.cute_cache_dir)
 
             if target_backend == BACKEND_VLLM_OMNI:
-                python = self._ensure_vllm_venv(progress)
+                python = self._ensure_vllm_venv(_emit)
+                model_dir, codec_dir = ensure_zonos3_vllm_weights_local(
+                    self.runtime,
+                    self.settings.model_id,
+                    hf_token=hf_token,
+                    progress=_emit,
+                    ram=True,
+                )
+                env["ZONOS3_CODEC_PATH"] = str(codec_dir)
                 if self.settings.devices:
                     env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
                 deploy_cfg = self._resolve_vllm_deploy_config(python)
@@ -344,6 +527,8 @@ class Zonos3Server:
                     "-m",
                     "vllm.entrypoints.cli.main",
                     "serve",
+                    str(model_dir),
+                    "--served-model-name",
                     ZONOS3_HF_REPO,
                     "--omni",
                     "--host",
@@ -354,15 +539,21 @@ class Zonos3Server:
                 if deploy_cfg:
                     cmd.extend(["--deploy-config", deploy_cfg])
                 log_path = self.data_dir / "zonos3_vllm_omni.log"
-                progress(f"Starting ZONOS3-Small via vLLM-Omni (1-GPU INT8) on port {self.settings.port}…")
+                _emit(
+                    f"Starting ZONOS3-Small via vLLM-Omni ({Path(deploy_cfg).name if deploy_cfg else 'default'}) "
+                    f"on port {self.settings.port}… ({_vram_disk_summary(self.data_dir)})"
+                )
             else:
-                python = self._ensure_venv(progress)
+                python = self._ensure_venv(_emit)
+                model_artifact = self.settings.model_id or ZONOS3_HF_REPO
+                if model_artifact.lower() == ZONOS3_HF_REPO.lower():
+                    model_artifact = ZONOS3_HF_REPO
                 cmd = [
                     str(python),
                     "-m",
                     "zonos3.serve",
                     "--artifact",
-                    ZONOS3_HF_REPO,
+                    model_artifact,
                     "--precision",
                     self.settings.precision,
                     "--devices",
@@ -381,36 +572,83 @@ class Zonos3Server:
                     self.settings.model_id,
                 ]
                 log_path = self.data_dir / "zonos3_serve.log"
-                progress(f"Starting ZONOS3-Small ({self.settings.precision}) on port {self.settings.port}…")
+                _emit(
+                    f"Starting ZONOS3-Small ({self.settings.precision}) on port {self.settings.port}… "
+                    f"({_vram_disk_summary(self.data_dir)})"
+                )
 
-            log_fp = log_path.open("ab")
             self.process = subprocess.Popen(
                 cmd,
                 env=env,
-                stdout=log_fp,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
                 start_new_session=True,
             )
-            log_fp.close()
+
+            tail_lines: deque[str] = deque(maxlen=40)
+            last_status: list[str] = [""]
+            stream_lock = threading.Lock()
+
+            def _pump_logs(proc: subprocess.Popen, path: Path) -> None:
+                stream = getattr(proc, "stdout", None)
+                if stream is None:
+                    return
+                try:
+                    with path.open("a", encoding="utf-8", errors="replace") as fp:
+                        for raw_line in stream:
+                            fp.write(raw_line)
+                            fp.flush()
+                            cleaned = _clean_log_line(raw_line)
+                            if cleaned:
+                                print(f"[zonos3] {cleaned}", flush=True)
+                                with stream_lock:
+                                    tail_lines.append(cleaned)
+                                    last_status[0] = cleaned
+                except OSError:
+                    pass
+
+            threading.Thread(target=_pump_logs, args=(self.process, log_path), daemon=True).start()
 
             deadline = time.monotonic() + 900.0
+            last_report_at = 0.0
+            last_reported_msg = ""
             while time.monotonic() < deadline:
                 check_cancelled()
                 if self.process.poll() is not None:
-                    tail = ""
-                    try:
-                        tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1200:]
-                    except OSError:
-                        pass
+                    with stream_lock:
+                        tail = "\n".join(tail_lines)
+                    if not tail:
+                        try:
+                            tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1600:]
+                        except OSError:
+                            pass
                     raise H3Error(
                         f"{self.label} exited with code {self.process.returncode}. "
                         f"Tail of {log_path}:\n{tail}"
                     )
                 if self.healthy():
                     persist_caches()
-                    progress(f"ZONOS3-Small ({self.label}) ready.")
+                    _emit(f"ZONOS3-Small ({self.label}) ready · {_vram_disk_summary(self.data_dir)}")
                     return
-                time.sleep(1.5)
+                now = time.monotonic()
+                if now - last_report_at >= 2.5:
+                    with stream_lock:
+                        snippet = last_status[0][:140]
+                    stats = _vram_disk_summary(self.data_dir)
+                    msg = f"Loading ZONOS3-Small ({self.label})"
+                    if stats:
+                        msg += f" · {stats}"
+                    if snippet:
+                        msg += f" · {snippet}"
+                    if msg != last_reported_msg:
+                        progress(msg)
+                        last_reported_msg = msg
+                    last_report_at = now
+                time.sleep(1.0)
             self.stop()
             raise H3Error(f"Timed out waiting for ZONOS3-Small ({self.label}) to become healthy at {self.base_url}.")
 

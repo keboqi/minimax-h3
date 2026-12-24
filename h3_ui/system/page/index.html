@@ -386,7 +386,14 @@
             </label>
             <div class="stack-10" id="zonos3-native-wrap">
               <label class="stack small muted">
-                <span class="label-strong">Expert precision</span>
+                <span class="label-strong">Model / Checkpoint (HF repo or local path)</span>
+                <input class="field mono" id="zonos3-model-id" type="text" list="zonos3-model-presets" placeholder="Zyphra/ZONOS3-Small">
+                <datalist id="zonos3-model-presets">
+                  <option value="Zyphra/ZONOS3-Small"></option>
+                </datalist>
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">Quantization / Precision</span>
                 <select class="field" id="zonos3-precision"></select>
               </label>
               <div class="auth-grid">

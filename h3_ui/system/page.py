@@ -1230,6 +1230,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             PRECISION_CHOICES as ZONOS3_PRECISION_CHOICES,
             load_zonos3_settings,
         )
+        from h3_app.audio.serving.config import MODEL_CHOICES as ZONOS3_MODEL_CHOICES
 
         cfg = load_zonos3_settings()
         return {
@@ -1246,6 +1247,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             "model_id": cfg.model_id,
             "backends": [{"key": k, "label": label} for label, k in ZONOS3_BACKEND_CHOICES],
             "precisions": [{"key": k, "label": label} for label, k in ZONOS3_PRECISION_CHOICES],
+            "models": [{"key": k, "label": label} for label, k in ZONOS3_MODEL_CHOICES],
         }
 
     def session(owner: str) -> dict[str, Any]:

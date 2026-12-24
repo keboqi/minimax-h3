@@ -28,14 +28,17 @@ PRECISION_Q8 = "q8"
 PRECISION_BF16 = "bf16"
 PRECISIONS = (PRECISION_NVFP4, PRECISION_Q8, PRECISION_BF16)
 PRECISION_CHOICES = (
-    ("NVFP4 (~40 GiB VRAM · 1× H100, fastest)", PRECISION_NVFP4),
-    ("Q8 (~73 GiB VRAM · 1× H100, near-BF16)", PRECISION_Q8),
-    ("BF16 (~140 GiB VRAM · 2× H100)", PRECISION_BF16),
+    ("NVFP4 (default · ~40 GiB VRAM on H100/H200; 1-GPU INT8 Triton on RTX PRO 6000 / Blackwell)", PRECISION_NVFP4),
+    ("Q8 / INT8 (~73 GiB VRAM · 1× GPU, near-BF16)", PRECISION_Q8),
+    ("BF16 (~140 GiB VRAM · 2× GPU)", PRECISION_BF16),
 )
 
 SETTINGS_KEY = "zonos3_small.serving"
 DEFAULT_ZONOS3_PORT = 8098
-DEFAULT_ZONOS3_MODEL_ID = "zyphra/ZONOS3-Small"
+DEFAULT_ZONOS3_MODEL_ID = "Zyphra/ZONOS3-Small"
+MODEL_CHOICES = (
+    ("Zyphra/ZONOS3-Small (Official · 61B MoE / 3.9B active)", DEFAULT_ZONOS3_MODEL_ID),
+)
 DEFAULT_ZONOS3_MAX_STREAMS = 16
 DEFAULT_ZONOS3_KV_PAGES = 1024
 
@@ -105,15 +108,15 @@ class Zonos3ServingSettings:
 
     @property
     def active_model_label(self) -> str:
+        repo = self.model_id or DEFAULT_ZONOS3_MODEL_ID
         if self.backend == BACKEND_ZONOS3_SERVE:
-            return dict((k, v) for v, k in PRECISION_CHOICES).get(
-                self.precision, f"ZONOS3-Small ({self.precision})"
-            )
+            return f"{repo} ({self.precision})"
         if self.backend == BACKEND_VLLM_OMNI:
-            return "Zyphra/ZONOS3-Small (vLLM-Omni INT8 1-GPU)"
+            mode = "BF16 2-GPU" if self.precision == PRECISION_BF16 else "INT8 1-GPU"
+            return f"{repo} (vLLM-Omni {mode})"
         if self.backend == BACKEND_SGLANG_OMNI:
-            return "Zyphra/ZONOS3-Small (SGLang-Omni BF16)"
-        return self.model_id or DEFAULT_ZONOS3_MODEL_ID
+            return f"{repo} (SGLang-Omni BF16)"
+        return repo
 
     @property
     def resolved_url(self) -> str:
