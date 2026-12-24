@@ -186,12 +186,17 @@ def ensure_zonos3_vllm_weights_local(
                 _report(f"Downloading ZAC-1 codec ({ZONOS3_CODEC_HF_REPO})… ({_vram_disk_summary(root)})")
                 with ram_directory(codec_dir, int(3e9), log=_report, new=ram):
                     codec_dir.mkdir(parents=True, exist_ok=True)
-                    snapshot_download(
-                        repo_id=ZONOS3_CODEC_HF_REPO,
-                        local_dir=str(codec_dir),
-                        token=token or None,
-                    )
-                    shutil.rmtree(codec_dir / ".cache", ignore_errors=True)
+                    codec_cache = codec_dir / ".hf_cache"
+                    try:
+                        snapshot_download(
+                            repo_id=ZONOS3_CODEC_HF_REPO,
+                            local_dir=str(codec_dir),
+                            cache_dir=str(codec_cache),
+                            token=token or None,
+                        )
+                    finally:
+                        shutil.rmtree(codec_cache, ignore_errors=True)
+                        shutil.rmtree(codec_dir / ".cache", ignore_errors=True)
                     codec_marker.write_text(f"{ZONOS3_CODEC_HF_REPO}\n", encoding="utf-8")
                 _report(f"ZAC-1 codec ready at {codec_dir}")
 
@@ -209,6 +214,7 @@ def ensure_zonos3_vllm_weights_local(
                 # Clear stacked HF Hub / Xet history downloads first to reclaim disk space.
                 cleanup_zonos3_hf_history(repo_or_path, log=_report)
                 shutil.rmtree(model_dir / ".cache", ignore_errors=True)
+                shutil.rmtree(model_dir / ".hf_cache", ignore_errors=True)
                 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
                 from huggingface_hub import snapshot_download
 
@@ -219,13 +225,18 @@ def ensure_zonos3_vllm_weights_local(
                 # Estimate ~122 GB for full root BF16 shards (ram_directory automatically falls back to disk if tight).
                 with ram_directory(model_dir, int(125e9), log=_report, new=ram):
                     model_dir.mkdir(parents=True, exist_ok=True)
-                    snapshot_download(
-                        repo_id=repo_or_path,
-                        local_dir=str(model_dir),
-                        ignore_patterns=list(ZONOS3_VLLM_IGNORE_PATTERNS),
-                        token=token or None,
-                    )
-                    shutil.rmtree(model_dir / ".cache", ignore_errors=True)
+                    model_cache = model_dir / ".hf_cache"
+                    try:
+                        snapshot_download(
+                            repo_id=repo_or_path,
+                            local_dir=str(model_dir),
+                            cache_dir=str(model_cache),
+                            ignore_patterns=list(ZONOS3_VLLM_IGNORE_PATTERNS),
+                            token=token or None,
+                        )
+                    finally:
+                        shutil.rmtree(model_cache, ignore_errors=True)
+                        shutil.rmtree(model_dir / ".cache", ignore_errors=True)
                     model_marker.write_text(f"{repo_or_path}\n", encoding="utf-8")
                 # Drop Xet chunk cache after weights are materialized into local_dir so disk isn't doubled.
                 cleanup_zonos3_hf_history(repo_or_path, log=_report)
