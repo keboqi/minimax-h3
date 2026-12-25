@@ -619,6 +619,27 @@ def ensure_zonos3_vllm_weights_local(
                 # Drop Xet chunk cache after weights are materialized into local_dir so disk isn't doubled.
                 cleanup_zonos3_hf_history(repo_or_path, log=_report)
                 _report(f"ZONOS3-Small weights ready at {model_dir} ({_vram_disk_summary(root)})")
+
+    # Ensure `wave_encoder.safetensors` is present if declared in `config.json` (protects 3rd-party
+    # pre-quantized checkpoints that omitted it before `HF_HUB_OFFLINE=1` is enabled).
+    cfg_file = model_dir / "config.json"
+    if cfg_file.is_file():
+        try:
+            import json as _json
+
+            wave_name = str(_json.loads(cfg_file.read_text(encoding="utf-8")).get("wave_encoder") or "").strip()
+            if wave_name and not (model_dir / wave_name).is_file():
+                from huggingface_hub import hf_hub_download
+
+                _report(f"Fetching missing {wave_name} from {ZONOS3_HF_REPO}…")
+                hf_hub_download(
+                    repo_id=ZONOS3_HF_REPO,
+                    filename=wave_name,
+                    local_dir=str(model_dir),
+                    token=token or None,
+                )
+        except Exception:
+            pass
     return model_dir.resolve(), codec_dir.resolve()
 
 
@@ -641,6 +662,7 @@ class Zonos3Server:
             self._active_backend = self.settings.backend
         self._vllm_model_dir: Path | None = None
         self._remote_model_id: str | None = None
+        self._remote_is_vllm_omni: bool | None = None
         self._vllm_audio_rep_penalty_patched: bool = True
         self._local_bpe_tokenizer: tuple[Any, int] | None = None
         self._local_bpe_tokenizer_checked: bool = False
@@ -649,7 +671,7 @@ class Zonos3Server:
         self._active_lock = threading.Lock()
         self._active_requests = 0
         self._ref_b64_cache: dict[str, str] = {}
-        self._registered_voices: dict[str, str] = {}
+        self._registered_voices: dict[str, tuple[str, str]] = {}
         self._session = requests.Session()
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
         self._session.mount("http://", adapter)
@@ -708,15 +730,21 @@ class Zonos3Server:
 
     @property
     def uses_vllm_omni(self) -> bool:
-        return self._active_backend == BACKEND_VLLM_OMNI
+        if self._active_backend == BACKEND_VLLM_OMNI:
+            return True
+        if self._active_backend == BACKEND_REMOTE and self._remote_is_vllm_omni is True:
+            return True
+        return False
 
     @property
     def effective_model_id(self) -> str:
+        if self.settings.is_remote and self._remote_model_id:
+            return self._remote_model_id
         if self.uses_vllm_omni:
             return ZONOS3_HF_REPO
         if not self.settings.is_remote:
             return self.settings.native_artifact
-        return self._remote_model_id or self.settings.model_id
+        return self.settings.model_id
 
     @property
     def base_url(self) -> str:
@@ -729,14 +757,54 @@ class Zonos3Server:
         return headers
 
     def stage_reference(self, path: str | Path) -> Path:
+        """Stage a reference voice clip as a clean `[1.05 s, 30.0 s]` WAV accepted by both backends.
+
+        Both `zonos3-serve` (`MIN_REFERENCE_SECONDS = 1.0`) and `vLLM-Omni`
+        (`_REF_AUDIO_MIN_DURATION = 1.0`, `_REF_AUDIO_MAX_DURATION = 30.0`) reject out-of-range
+        clips with HTTP 400; `vLLM-Omni`'s `soundfile` loader also cannot decode AAC/M4A/WebM
+        data URIs directly. Existing `.wav` clips already in `[1.05 s, 30.0 s]` copy straight through.
+        """
         src = Path(path)
         if not src.is_file():
             raise H3Error(f"Reference audio clip not found: {src}")
         digest = hashlib.sha256(src.read_bytes()).hexdigest()[:20]
-        dest = self.media_dir / f"{digest}{src.suffix.lower() or '.wav'}"
-        if not dest.is_file():
+        is_wav = src.suffix.lower() == ".wav"
+        dur = self._probe_audio_duration(src) if is_wav else 0.0
+        dest = self.media_dir / f"{digest}.wav"
+        if dest.is_file():
+            return dest
+        if is_wav and 1.05 <= dur <= 30.0:
             shutil.copyfile(src, dest)
-        return dest
+            return dest
+        try:
+            import numpy as np
+            from h3_app.audio import pcm as audio_pcm
+
+            samples = audio_pcm.load_audio_file(src, ZONOS3_AUDIO_RATE, stereo=False)
+            if samples.size > 0:
+                max_samples = int(30.0 * ZONOS3_AUDIO_RATE)
+                min_samples = int(1.05 * ZONOS3_AUDIO_RATE)
+                if len(samples) > max_samples:
+                    samples = audio_pcm.apply_edge_fade(
+                        samples[:max_samples], ZONOS3_AUDIO_RATE, 0.015, head=False, tail=True
+                    )
+                elif len(samples) < min_samples:
+                    pad_total = min_samples - len(samples)
+                    pad_head = min(int(0.10 * ZONOS3_AUDIO_RATE), pad_total // 2)
+                    pad_tail = pad_total - pad_head
+                    samples = np.concatenate([
+                        np.zeros(pad_head, dtype=np.float32),
+                        audio_pcm.apply_edge_fade(samples, ZONOS3_AUDIO_RATE, 0.008),
+                        np.zeros(pad_tail, dtype=np.float32),
+                    ])
+                audio_pcm.write_wav(samples, ZONOS3_AUDIO_RATE, dest)
+                return dest
+        except Exception:
+            pass
+        fallback = self.media_dir / f"{digest}{src.suffix.lower() or '.wav'}"
+        if not fallback.is_file():
+            shutil.copyfile(src, fallback)
+        return fallback
 
     def _encode_audio_data_uri(self, path: Path | str) -> str:
         p = Path(path)
@@ -784,15 +852,27 @@ class Zonos3Server:
             return False
 
     def _sync_remote_model_id(self) -> None:
-        """Align `effective_model_id` with a remote `zonos3-serve`'s `/v1/models` (e.g. default `zyphra/ZONOS3-Small`)."""
+        """Align `effective_model_id` and remote protocol (`vLLM-Omni` vs `zonos3-serve`) from `/v1/models`."""
         try:
             resp = self._session.get(f"{self.base_url}/v1/models", headers=self._auth_headers(), timeout=3.0)
             if resp.status_code != 200:
                 return
-            entries = resp.json().get("data") or []
-            ids = [str(item["id"]).strip() for item in entries if isinstance(item, dict) and str(item.get("id") or "").strip()]
-            if ids and self.settings.model_id not in ids:
-                self._remote_model_id = ids[0]
+            entries = [item for item in (resp.json().get("data") or []) if isinstance(item, dict)]
+            ids = [str(item["id"]).strip() for item in entries if str(item.get("id") or "").strip()]
+            if ids:
+                preferred = ZONOS3_HF_REPO if self.uses_vllm_omni else self.settings.model_id
+                if preferred not in ids:
+                    self._remote_model_id = ids[0]
+                else:
+                    self._remote_model_id = preferred
+            if self._active_backend == BACKEND_REMOTE and entries:
+                owners = {str(item.get("owned_by") or "").strip().lower() for item in entries}
+                if "vllm" in owners and "zyphra" not in owners:
+                    self._remote_is_vllm_omni = True
+                    self.label = "Remote (vLLM-Omni)"
+                elif "zyphra" in owners:
+                    self._remote_is_vllm_omni = False
+                    self.label = "Remote (zonos3-serve)"
         except (requests.RequestException, ValueError, TypeError):
             pass
 
@@ -1369,12 +1449,19 @@ if marker not in txt:
                                 proc.wait(timeout=35.0)
                             except Exception:
                                 try:
-                                    proc.kill()
+                                    if hasattr(os, "killpg"):
+                                        os.killpg(proc.pid, signal.SIGKILL)
+                                    else:
+                                        proc.kill()
+                                    proc.wait(timeout=5.0)
                                 except Exception:
                                     pass
 
             if self.running() and self.healthy():
                 return
+
+            with self._cache_lock:
+                self._registered_voices.clear()
 
             if evict:
                 progress("Freeing GPU memory for ZONOS3-Small…")
@@ -1627,7 +1714,11 @@ if marker not in txt:
                 proc.wait(timeout=35.0)
             except Exception:
                 try:
-                    proc.kill()
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                    proc.wait(timeout=5.0)
                 except Exception:
                     pass
 
@@ -1645,7 +1736,7 @@ if marker not in txt:
         transcript: str = "",
     ) -> str | None:
         """Register a reference voice on `zonos3-serve` so repeated lines reuse cached encodings."""
-        if self._active_backend in (BACKEND_SGLANG_OMNI, BACKEND_VLLM_OMNI):
+        if self.uses_vllm_omni or self._active_backend == BACKEND_SGLANG_OMNI:
             return None
         path = Path(reference)
         if not path.is_file():
@@ -1671,7 +1762,7 @@ if marker not in txt:
                 )
             if resp.status_code in (200, 201, 409):
                 with self._cache_lock:
-                    self._registered_voices[voice_name] = str(path)
+                    self._registered_voices[voice_name] = (str(path), str(transcript or ""))
                 return voice_name
         except requests.RequestException:
             pass
@@ -1686,15 +1777,26 @@ if marker not in txt:
         max_new_tokens: int,
         sampling: dict[str, Any],
     ) -> dict[str, Any]:
+        from h3_app.audio.zonos3_script import has_zonos3_pause_tags, prepare_zonos3_speech_text
+
+        language = normalize_zonos3_language(sampling.get("language"))
+        raw_pauses = bool(sampling.get("pauses"))
+        cleaned_input = prepare_zonos3_speech_text(
+            str(text),
+            language_code=language,
+            pauses=raw_pauses,
+            apply_textnorm=self.uses_vllm_omni,
+        ) or str(text).strip()
+        effective_pauses = raw_pauses or has_zonos3_pause_tags(cleaned_input)
+        instructions = str(sampling.get("instructions") or "").strip()[:4096]
+
         if self.uses_vllm_omni:
-            input_text = str(text)
-            if reference is not None and not re.search(r"\[(?:backchannel:)?speaker[: ]\d{1,2}\]", input_text, re.IGNORECASE):
-                # Explicitly bind cloned turns to reference [speaker:1] so short lines
-                # do not drift to a random speaker voice.
-                input_text = f"[speaker:1] {input_text.lstrip()}"
+            # Official `zonos3/prompt.py` (`tts`) & `make_prompt_goldens.py` (`tts_refs`):
+            # single-speaker TTS/Voice Clone passes `<user> text` directly without `[speaker:1]`
+            # (prepending `[speaker:1]` in `AudioOnce` conflicts with `pauses=True` training layout).
             body: dict[str, Any] = {
                 "model": self.effective_model_id,
-                "input": input_text,
+                "input": cleaned_input,
                 "response_format": "wav",
                 "stream": False,
                 "max_new_tokens": int(max_new_tokens),
@@ -1702,9 +1804,6 @@ if marker not in txt:
             seed = sampling.get("seed")
             if seed is not None and int(seed) >= 0:
                 body["seed"] = int(seed)
-            instructions = str(sampling.get("instructions") or "").strip()
-            if instructions:
-                body["instructions"] = instructions
             if self._vllm_audio_rep_penalty_patched:
                 # Official Zyphra ZONOS3-Small `AUDIO_DEFAULT` (`generation_config.json` & `zonos3/sampling.py`):
                 # temperature=0.75, top_p=0.69, top_k=80, repetition_penalty=2.4 (96-frame × 6-codebook window).
@@ -1721,7 +1820,14 @@ if marker not in txt:
                     "top_p": 1.0,
                     "top_k": -1,
                 }
-            if sampling.get("pauses"):
+            if instructions:
+                # `vLLM-Omni` root `request.instructions` enforces `_TTS_MAX_INSTRUCTIONS_LENGTH = 500`,
+                # whereas `Zonos3SmallTTSAdapter.build` reads `request.instructions or extra.get("instructions")`.
+                if len(instructions) <= 500:
+                    body["instructions"] = instructions
+                else:
+                    extra["instructions"] = instructions
+            if effective_pauses:
                 extra["pauses"] = True
             body["extra_params"] = extra
             if reference is not None:
@@ -1732,7 +1838,7 @@ if marker not in txt:
 
         body = {
             "model": self.effective_model_id,
-            "input": str(text),
+            "input": cleaned_input[:4096],
             "response_format": "wav",
             "stream": False,
             "max_new_tokens": int(max_new_tokens),
@@ -1744,20 +1850,23 @@ if marker not in txt:
         seed = sampling.get("seed")
         if seed is not None and int(seed) >= 0:
             body["seed"] = int(seed)
-        instructions = str(sampling.get("instructions") or "").strip()
         if instructions:
             body["instructions"] = instructions
-        language = normalize_zonos3_language(sampling.get("language"))
         if language:
             body["language"] = language
-        if sampling.get("pauses"):
+        if effective_pauses:
             body["pauses"] = True
+        max_cfg_twins = 3 if self.settings.is_remote else max(0, int(self.max_workers) - 1)
+        added_twins = 0
         for cfg_key in ("reference_cfg", "instruction_cfg", "tag_cfg"):
+            if added_twins >= max_cfg_twins:
+                break
             val = sampling.get(cfg_key)
             if val is not None:
                 fval = float(val)
                 if fval > 1.0:
                     body[cfg_key] = max(1.0, min(5.0, fval))
+                    added_twins += 1
         if reference is not None:
             voice_name = self.register_voice(reference, str(transcript or ""))
             if voice_name:
@@ -1774,12 +1883,43 @@ if marker not in txt:
         self._begin_request()
         try:
             headers = {"Content-Type": "application/json", **self._auth_headers()}
+            req_timeout = max(120.0, float(getattr(self.runtime, "request_timeout", 300.0)))
             resp = self._session.post(
                 f"{self.base_url}/v1/audio/speech",
                 headers=headers,
                 json=payload,
-                timeout=max(120.0, float(getattr(self.runtime, "request_timeout", 300.0))),
+                timeout=req_timeout,
             )
+            voice_id = str(payload.get("voice") or "")
+            if (
+                resp.status_code in (400, 404)
+                and voice_id.startswith("h3_")
+                and ("not registered" in resp.text.lower() or "voice" in resp.text.lower())
+            ):
+                # Recover transparently if `zonos3-serve` restarted and dropped in-memory/temp voices.
+                with self._cache_lock:
+                    cached_ref = self._registered_voices.pop(voice_id, None)
+                if cached_ref is not None:
+                    ref_path_str, ref_tx = (
+                        cached_ref if isinstance(cached_ref, tuple) else (str(cached_ref), "")
+                    )
+                    ref_path = Path(ref_path_str)
+                    if ref_path.is_file():
+                        retry_payload = dict(payload)
+                        retry_payload.pop("voice", None)
+                        re_registered = self.register_voice(ref_path, ref_tx)
+                        if re_registered:
+                            retry_payload["voice"] = re_registered
+                        else:
+                            retry_payload["ref_audio"] = self._encode_audio_data_uri(ref_path)
+                            if ref_tx:
+                                retry_payload["ref_text"] = ref_tx
+                        resp = self._session.post(
+                            f"{self.base_url}/v1/audio/speech",
+                            headers=headers,
+                            json=retry_payload,
+                            timeout=req_timeout,
+                        )
             if resp.status_code >= 400:
                 detail = resp.text[:400].strip()
                 raise SpeechRequestError(
@@ -2294,8 +2434,13 @@ if marker not in txt:
         if self.uses_vllm_omni:
             body["modalities"] = ["text"]
             body["return_token_ids"] = True
+            # Match official `zonos3/sampling.py` `TEXT_DEFAULT` (`top_p=1.0, top_k=0/-1, repetition_penalty=1.0`)
+            # so `generation_config.json` audio defaults (`0.69 / 80 / 2.4`) never disable Stage-0 fused Triton text sampling.
             stage0_sp: dict[str, Any] = {
                 "temperature": float(temperature),
+                "top_p": 1.0,
+                "top_k": -1,
+                "repetition_penalty": 1.0,
                 "max_tokens": int(max_tokens),
             }
             if skip_special_tokens is not None:
@@ -2374,6 +2519,9 @@ if marker not in txt:
             body["sampling_params_list"] = [
                 {
                     "temperature": float(temperature),
+                    "top_p": 1.0,
+                    "top_k": -1,
+                    "repetition_penalty": 1.0,
                     "max_tokens": int(max_tokens),
                 }
             ]

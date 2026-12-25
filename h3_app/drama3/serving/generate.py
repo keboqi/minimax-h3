@@ -153,10 +153,22 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
     expected_source = re.sub(r"\([^()]{1,40}\)", " ", text)
     expected = expected_seconds(expected_source)
     for number in range(1, attempts + 1):
-        if number > 1 and retry_sampling is not None:
-            sampling = retry_sampling
+        attempt_sampling = sampling
+        if number > 1:
+            if retry_sampling is not None:
+                attempt_sampling = retry_sampling
+                if number > 2 and attempt_sampling.get("seed") is not None:
+                    attempt_sampling = {
+                        **attempt_sampling,
+                        "seed": (int(attempt_sampling["seed"]) + 7919 * (number - 2)) & 0x7FFFFFFF,
+                    }
+            elif isinstance(sampling, dict) and sampling.get("seed") is not None:
+                attempt_sampling = {
+                    **sampling,
+                    "seed": (int(sampling["seed"]) + 7919 * (number - 1)) & 0x7FFFFFFF,
+                }
         payload = server.payload(text=text, reference=reference, transcript=transcript,
-                                 max_new_tokens=max_new_tokens, sampling=sampling)
+                                 max_new_tokens=max_new_tokens, sampling=attempt_sampling)
         try:
             wav = _request_speech(server, payload, stopped)
         except SpeechRequestError as exc:

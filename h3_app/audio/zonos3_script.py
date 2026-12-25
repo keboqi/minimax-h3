@@ -488,8 +488,191 @@ def zonos3_line_instructions(adapted_text: str) -> str:
 
 
 def has_zonos3_pause_tags(text: str) -> bool:
-    """Return True when ``text`` contains any `[pause:x]` tag."""
-    return bool(re.search(r"\[pause\s*:\s*\d+(?:\.\d+)?\]", str(text or ""), re.IGNORECASE))
+    """Return True when ``text`` contains any valid `[pause:x]` tag (>= 0.35s)."""
+    for match in _ZONOS3_PAUSE_RE.finditer(str(text or "")):
+        try:
+            if float(match.group(1)) >= MIN_ZONOS3_PAUSE_SECONDS:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+_DROP_INVISIBLE_CHARS = dict.fromkeys(
+    [c for c in range(0x20) if c not in (0x09, 0x0A, 0x0D)]
+    + [0x7F]
+    + list(range(0x80, 0xA0))
+    + [
+        0x00AD, 0x200B, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+        0x2060, 0x2061, 0x2066, 0x2067, 0x2068, 0x2069, 0xFEFF, 0xFFFD,
+    ]
+    + list(range(0xE000, 0xF900))
+)
+_DROP_INVISIBLE_CHARS[0x0D] = " "
+_SPEAKER_VARIANT_RE = re.compile(r"\[(?:Speaker|SPEAKER)[ _:]?(\d{1,2})\]|\[speaker_(\d{1,2})\]")
+_FW_EVENT_MAP: dict[str, str] = {
+    "笑": "[Laughter]", "笑い": "[Laughter]", "笑声": "[Laughter]", "웃음": "[Laughter]",
+    "拍手": "[Applause]", "音楽": "[Music]", "音乐": "[Music]", "음악": "[Music]", "検閲": "[Bleep]",
+}
+_FW_SQUARE_RE = re.compile(r"［([^［］\n]{1,60})］|【([^【】\n]{1,60})】")
+_STAR_TAG_RE = re.compile(r"\*+(\[[^\[\]\n]{1,60}\])\*+")
+_BOLD_RE = re.compile(r"\*\*([^*\n]{1,200})\*\*")
+_HEX_COLOR_RE = re.compile(r"\[[0-9A-Fa-f]{6,8}\]")
+_EMPTY_SQUARE_RE = re.compile(r"\[\s*\]")
+_SPECIAL_SURFACE_STRICT_RE = re.compile(
+    r"\[(?P<bc>backchannel:)?speaker[: ](?P<k>\d{1,2})\]|\[pause:(?P<p>\d+(?:\.\d+)?)s?\]"
+)
+
+
+def _normalize_multispeaker_pause_turns(text: str) -> str:
+    """Ensure multi-speaker `[speaker:k]` text with `[pause:x]` satisfies official `zonos3/prompt.py` `_tts_mode`.
+
+    Official `zonos3/prompt.py:300` requires speaker-labelled text in pause mode to open with `[speaker:k]`
+    and give every turn non-empty text (`TurnsTTS`). If a line opens with `[cue] [speaker:1] ...` or ends
+    with an empty `[speaker:2]`, move leading cues inside turn 1 and drop empty speaker headers.
+    """
+    spk_matches = [
+        m for m in _SPECIAL_SURFACE_STRICT_RE.finditer(text)
+        if m.group("k") is not None and not m.group("bc")
+    ]
+    if not spk_matches:
+        return text
+    lead = text[: spk_matches[0].start()].strip()
+    ends = [m.start() for m in spk_matches[1:]] + [len(text)]
+    rebuilt: list[str] = []
+    for idx, (m, end_pos) in enumerate(zip(spk_matches, ends)):
+        turn_body = text[m.end() : end_pos].strip()
+        if idx == 0 and lead:
+            if not _has_spoken_chars(lead):
+                turn_body = f"{lead} {turn_body}".strip()
+            else:
+                rebuilt.append(f"[speaker:1] {lead}")
+        if turn_body:
+            rebuilt.append(f"{m.group(0)} {turn_body}")
+    return " ".join(rebuilt).strip() or text
+
+
+def _apply_optional_zyphra_textnorm(text: str, language_code: str) -> str:
+    """Apply `zyphra_textnorm` when installed, protecting `[speaker:k]` / `[pause:x]` per `zonos3/textnorm.py`."""
+    if not language_code or not text:
+        return text
+    try:
+        import zyphra_textnorm  # type: ignore[import-not-found]
+    except ImportError:
+        return text
+    try:
+        if not zyphra_textnorm.supported(language_code):
+            return text
+        keep, end = "\ue000", "\ue001"
+        protected = _SPECIAL_SURFACE_STRICT_RE.sub(lambda m: keep + m.group(0) + end, text)
+        normalizer = getattr(_apply_optional_zyphra_textnorm, "_norm", None)
+        if normalizer is None:
+            normalizer = zyphra_textnorm.Normalizer()
+            setattr(_apply_optional_zyphra_textnorm, "_norm", normalizer)
+        return str(normalizer.normalize(protected, language_code)).replace(keep, "").replace(end, "")
+    except Exception:
+        return text
+
+
+def prepare_zonos3_speech_text(
+    raw_text: str,
+    *,
+    language_code: str = "",
+    pauses: bool = False,
+    apply_textnorm: bool = False,
+) -> str:
+    """Prepare TTS input text identically for both `vLLM-Omni` and native `zonos3-serve`.
+
+    Matches official `zonos3/engine.py` `_request_text` + `speak`:
+    1. Removes invisible/bidi control chars, `**bold**`, `*[tag]*` asterisks, `[ ]`, and hex colors;
+       normalizes `[Speaker 1]` / `[SPEAKER_1]` -> `[speaker:1]` and fullwidth `［笑］` -> `[Laughter]`,
+       leaving all square-bracket `[tags]` verbatim as typed (`zonos3/tags.py`).
+    2. Optionally normalizes numbers/currencies/dates via `zyphra_textnorm` while protecting
+       `[speaker:k]`, `[backchannel:speaker:k]`, and `[pause:x]` (`zonos3/textnorm.py`).
+    3. Drops `[pause:x]` shorter than `0.35 s` so BPE never reads `"[pause:0.2]"` aloud (`drop_short_pauses`).
+    4. Strips enclosing quotes so Voice Design / CJK speech never stops early (`drop_enclosing_quote`).
+    5. Normalizes `[speaker:k]` + `[pause:x]` turn headers so `zonos3-serve` `TurnsTTS` never throws 400.
+    """
+    text = str(raw_text or "").translate(_DROP_INVISIBLE_CHARS)
+    if not text.strip():
+        return ""
+    if "[" in text:
+        text = _SPEAKER_VARIANT_RE.sub(lambda m: f"[speaker:{m.group(1) or m.group(2)}]", text)
+    if "［" in text or "【" in text:
+        text = _FW_SQUARE_RE.sub(
+            lambda m: _FW_EVENT_MAP.get((m.group(1) or m.group(2) or "").strip(), (m.group(1) or m.group(2) or "")),
+            text,
+        )
+    if "*" in text:
+        text = _STAR_TAG_RE.sub(lambda m: m.group(1), text)
+        text = _BOLD_RE.sub(lambda m: m.group(1), text)
+    if "[" in text:
+        text = _HEX_COLOR_RE.sub(_smart_gap, text)
+        text = _EMPTY_SQUARE_RE.sub(_smart_gap, text)
+
+    def _clean_pause(match: re.Match[str]) -> str:
+        try:
+            sec = float(match.group(1))
+        except ValueError:
+            return _smart_gap(match)
+        if sec < MIN_ZONOS3_PAUSE_SECONDS:
+            return _smart_gap(match)
+        formatted = f"{sec:.2f}".rstrip("0").rstrip(".")
+        return f"[pause:{formatted}]"
+
+    text = _ZONOS3_PAUSE_RE.sub(_clean_pause, text)
+    if apply_textnorm and language_code:
+        text = _apply_optional_zyphra_textnorm(text, language_code)
+    text = drop_enclosing_quote(re.sub(r"[ \t\u3000]{2,}", " ", text).strip())
+    if (pauses or has_zonos3_pause_tags(text)) and any(
+        m.group("k") and not m.group("bc") for m in _SPECIAL_SURFACE_STRICT_RE.finditer(text)
+    ):
+        text = _normalize_multispeaker_pause_turns(text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
+def split_zonos3_speech_chunks(text: str, max_chars: int = 3800) -> list[str]:
+    """Split speech text > 4096 chars into sentence-packed chunks matching Zyphra Studio `splitForReading`."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return []
+    limit = max(200, min(4000, int(max_chars)))
+    if len(cleaned) <= limit:
+        return [cleaned]
+
+    pieces: list[tuple[str, str]] = []
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
+    for para in paragraphs:
+        sents = [para] if len(para) <= limit else [
+            s.strip() for s in re.split(r"(?<=[.!?;。！？；])\s*", para) if s.strip()
+        ]
+        for idx, sent in enumerate(sents):
+            rem = sent
+            sep = "\n\n" if idx == 0 else " "
+            while len(rem) > limit:
+                cut = rem.rfind(" ", 0, limit)
+                if cut <= 0:
+                    # Try CJK comma/clause punctuation before hard character cut
+                    for p_ch in ("，", "、", ",", "；", ";"):
+                        c2 = rem.rfind(p_ch, 0, limit)
+                        if c2 > cut:
+                            cut = c2 + 1
+                at = cut if cut > 0 else limit
+                head = rem[:at].strip()
+                if head:
+                    pieces.append((head, sep))
+                rem = rem[at:].strip()
+                sep = " "
+            if rem:
+                pieces.append((rem, sep))
+
+    chunks: list[str] = []
+    for piece_txt, sep in pieces:
+        if chunks and len(chunks[-1]) + len(sep) + len(piece_txt) <= limit:
+            chunks[-1] = f"{chunks[-1]}{sep}{piece_txt}"
+        else:
+            chunks.append(piece_txt)
+    return chunks
 
 
 @dataclass(frozen=True)
@@ -706,6 +889,8 @@ __all__ = [
     "has_zonos3_pause_tags",
     "infer_transcript_language",
     "parse_zonos3_transcript",
+    "prepare_zonos3_speech_text",
+    "split_zonos3_speech_chunks",
     "strip_speech_tags",
     "trim_repetition_loop",
     "zonos3_line_instructions",

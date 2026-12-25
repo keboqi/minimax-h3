@@ -725,7 +725,8 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     assert "max_new_tokens" not in payload["extra_params"]
     assert "seed" not in payload["extra_params"]
 
-    # Short voice clone binds explicitly to [speaker:1] with official Zyphra AUDIO_DEFAULT
+    # Single-speaker voice clone matches official `zonos3/prompt.py` & `make_prompt_goldens.py` (`tts_refs`):
+    # passes `<user> text` directly without injecting `[speaker:1]` (identical to native `zonos3-serve`).
     ref_wav = _write_test_wav(tmp_path / "short_ref.wav")
     clone_payload = srv.payload(
         text="好，出发。",
@@ -734,7 +735,7 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
         max_new_tokens=200,
         sampling={},
     )
-    assert clone_payload["input"] == "[speaker:1] 好，出发。"
+    assert clone_payload["input"] == "好，出发。"
     assert clone_payload["extra_params"]["temperature"] == 0.75
     assert clone_payload["extra_params"]["top_p"] == 0.69
     assert clone_payload["extra_params"]["top_k"] == 80
@@ -2145,3 +2146,262 @@ def test_zonos3_asr_256_token_budget_long_translate_pauses_and_ref_asr(tmp_path:
         assert route_tr_kwargs["zonos3_instructions"] == "Spell ZONOS3 in uppercase."
     finally:
         JOBS.store = prev_store
+
+
+def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_transcribe(
+    tmp_path: Path, monkeypatch
+):
+    from h3_app.audio import pcm as audio_pcm
+    from h3_app.audio import transcribe as audio_transcribe
+    from h3_app.audio import tts as audio_tts
+    from h3_app.audio import voice_design as audio_vd
+    from h3_app.audio.serving import (
+        BACKEND_REMOTE,
+        BACKEND_VLLM_OMNI,
+        BACKEND_ZONOS3_SERVE,
+        PRECISION_NVFP4,
+        PRECISION_Q8,
+        Zonos3Server,
+        Zonos3ServingSettings,
+    )
+    from h3_app.drama3 import voice_design as drama3_vd
+
+    rt = _fake_runtime(tmp_path)
+    rate = 44100
+
+    # Symmetric model_id resolution when switching precision/backends
+    s_nvfp4 = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4, model_id="garyswansrs/ZONOS3-Small-NVFP4")
+    s_q8 = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_Q8, model_id="garyswansrs/ZONOS3-Small-NVFP4")
+    assert s_nvfp4.resolved_vllm_model_id == "garyswansrs/ZONOS3-Small-NVFP4"
+    assert s_q8.resolved_vllm_model_id == "Zyphra/ZONOS3-Small"
+    assert s_nvfp4.native_artifact == "Zyphra/ZONOS3-Small"
+
+    # Reference staging normalizes < 1.0 s short clips and > 30.0 s long clips into [1.05 s, 30.0 s] WAVs
+    srv_stage = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+    tiny_ref = _write_test_wav(tmp_path / "tiny_0p4s.wav", seconds=0.40, rate=16000)
+    huge_ref = _write_test_wav(tmp_path / "huge_36s.wav", seconds=36.0, rate=16000)
+    staged_tiny = srv_stage.stage_reference(tiny_ref)
+    staged_huge = srv_stage.stage_reference(huge_ref)
+    assert 1.04 <= srv_stage._probe_audio_duration(staged_tiny) <= 1.10
+    assert 29.9 <= srv_stage._probe_audio_duration(staged_huge) <= 30.05
+
+    # Build a clean 3.5 s voiced waveform + a truncated 0.25 s waveform to verify early-stop retry on BOTH backends
+    t_good = np.linspace(0.0, 3.6, int(rate * 3.6), endpoint=False, dtype=np.float32)
+    good_wave = (0.24 * np.sin(2.0 * np.pi * 210.0 * t_good)).astype(np.float32)
+    good_wav_bytes = audio_pcm.encode_wav(good_wave, rate)
+    short_early_bytes = audio_pcm.encode_wav(good_wave[: int(rate * 0.25)], rate)
+
+    ref_clip = _write_test_wav(tmp_path / "clean_ref.wav", seconds=3.0, rate=24000)
+    asr_clip = _write_test_wav(tmp_path / "dialogue_in.wav", seconds=4.0, rate=16000)
+
+    long_voice_desc = (
+        "A female voice: late twenties, expressive clear mezzo-soprano, agile natural phrasing, "
+        "crisp consonant articulation, warm conversational authority with subtle curiosity and poise, "
+        + ("clean resonant chest-to-head balance across dynamic shifts, " * 7)
+        + "Clean studio recording."
+    )
+    assert len(long_voice_desc) > 520
+
+    for backend_mode in (BACKEND_VLLM_OMNI, BACKEND_ZONOS3_SERVE):
+        cfg_mode = Zonos3ServingSettings(backend=backend_mode, precision=PRECISION_NVFP4)
+        srv = Zonos3Server(rt, cfg_mode)
+        srv._active_backend = backend_mode
+        srv.label = "vLLM-Omni" if backend_mode == BACKEND_VLLM_OMNI else "zonos3-serve (nvfp4)"
+        monkeypatch.setattr(srv, "ensure_ready", lambda *_a, **_k: None)
+        monkeypatch.setattr(audio_tts, "load_zonos3_settings", lambda _c=cfg_mode: _c)
+        monkeypatch.setattr(audio_tts, "resolve_zonos3_server", lambda *_a, _s=srv, **_k: _s)
+        monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda *_a, _s=srv, **_k: _s)
+        monkeypatch.setattr("h3_app.llm.decisions.key_or_none", lambda *_a, **_k: None)
+
+        speech_bodies: list[dict] = []
+        voice_uploads: list[str] = []
+        chat_bodies: list[dict] = []
+        asr_forms: list[dict] = []
+        fail_first_design = [True]
+        stale_voice_once = [backend_mode == BACKEND_ZONOS3_SERVE]
+
+        class _FakeHTTPResp:
+            def __init__(self, status_code: int, content: bytes = b"", json_data: dict | None = None, ctype: str = "application/json"):
+                self.status_code = status_code
+                self.content = content
+                self._json = json_data or {}
+                self.headers = {"Content-Type": ctype}
+                self.text = content.decode("utf-8", errors="replace") if content and ctype != "audio/wav" else json_str(self._json)
+
+            def json(self):
+                return self._json
+
+        def json_str(d: dict) -> str:
+            import json as _j
+            return _j.dumps(d, ensure_ascii=False)
+
+        def fake_post(url: str, *, json=None, data=None, files=None, **_kwargs):
+            if url.endswith("/v1/audio/voices"):
+                assert backend_mode == BACKEND_ZONOS3_SERVE
+                vname = str((data or {}).get("name") or "")
+                voice_uploads.append(vname)
+                return _FakeHTTPResp(200, json_data={"name": vname, "created_at": 1, "duration_s": 3.0})
+
+            if url.endswith("/v1/audio/speech"):
+                assert isinstance(json, dict)
+                speech_bodies.append(dict(json))
+                # Verify backend wire contract strictly matches official server schemas!
+                if backend_mode == BACKEND_VLLM_OMNI:
+                    assert "extra_params" in json
+                    assert len(str(json.get("instructions") or "")) <= 500
+                    for forbidden_cfg in ("reference_cfg", "instruction_cfg", "tag_cfg"):
+                        assert forbidden_cfg not in json
+                else:
+                    assert "extra_params" not in json
+                    if stale_voice_once[0] and str(json.get("voice") or "").startswith("h3_"):
+                        stale_voice_once[0] = False
+                        return _FakeHTTPResp(400, json_data={"error": {"message": f"voice '{json['voice']}' is not registered"}})
+
+                # Simulate early-stop on 1st Voice Design attempt to verify BOTH backends retry with rotated seed & full-text cue
+                is_vd = json.get("ref_audio") is None and json.get("voice") in (None, "default")
+                if is_vd and fail_first_design[0]:
+                    fail_first_design[0] = False
+                    return _FakeHTTPResp(200, content=short_early_bytes, ctype="audio/wav")
+                return _FakeHTTPResp(200, content=good_wav_bytes, ctype="audio/wav")
+
+            if url.endswith("/v1/audio/transcriptions"):
+                assert backend_mode == BACKEND_ZONOS3_SERVE
+                asr_forms.append(dict(data or {}))
+                if (data or {}).get("speaker_labels") == "true":
+                    txt = "[speaker:1] 日本に海外の方たちが来てるじゃないですか。 [backchannel:speaker:2] そうですね。"
+                else:
+                    txt = "We have plenty of time to walk to the station this morning and check the route."
+                return _FakeHTTPResp(200, json_data={"text": txt})
+
+            if url.endswith("/v1/chat/completions"):
+                assert isinstance(json, dict)
+                chat_bodies.append(dict(json))
+                if backend_mode == BACKEND_VLLM_OMNI:
+                    sp0 = json["sampling_params_list"][0]
+                    assert (sp0["top_p"], sp0["top_k"], sp0["repetition_penalty"]) == (1.0, -1, 1.0)
+                    ct_kw = json.get("chat_template_kwargs") or {}
+                    if ct_kw.get("task") == "asr":
+                        sys_txt = " ".join(m["content"] for m in json["messages"] if m["role"] == "system")
+                        if "Label each speaker turn" in sys_txt:
+                            # Raw Stage-0 token_ids: `[speaker:1]` (40975) + BPE + `[backchannel:speaker:2]` (40997)
+                            return _FakeHTTPResp(
+                                200,
+                                json_data={
+                                    "choices": [{
+                                        "message": {
+                                            "content": "\u27e8speaker:1\u27e9 日本に海外の方たちが来てるじゃないですか。 \u27e8backchannel:2\u27e9 そうですね。"
+                                        }
+                                    }]
+                                },
+                            )
+                        return _FakeHTTPResp(
+                            200,
+                            json_data={"choices": [{"message": {"content": "We have plenty of time to walk to the station this morning and check the route."}}]},
+                        )
+                return _FakeHTTPResp(200, json_data={"choices": [{"message": {"content": "1. 很多外国人来日本吧。\n2. 是啊。"}}]})
+
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(srv._session, "post", fake_post)
+
+        # --- A. VOICE DESIGN (with >500-char brief + enclosing quotes + early-stop seed rotation retry) ---
+        quoted_preview = "“We have plenty of time to walk to the station this morning and check the route.”"
+        cands = audio_vd.design_voice_candidates(
+            long_voice_desc,
+            quoted_preview,
+            rt,
+            engine=audio_vd.ENGINE_ZONOS3,
+            language="English",
+            count=1,
+            free_gpu=lambda: None,
+        )
+        assert len(cands) == 1 and cands[0].audio_path is not None and cands[0].audio_path.is_file()
+        assert len(speech_bodies) == 2  # 1st attempt stopped at 0.25s -> retried with Read-full-text direction!
+        assert not speech_bodies[0]["input"].startswith(("“", '"'))
+        assert speech_bodies[0]["seed"] == speech_bodies[1]["seed"] == cands[0].seed
+        eff_inst_0 = speech_bodies[0].get("instructions") or speech_bodies[0].get("extra_params", {}).get("instructions")
+        eff_inst_1 = speech_bodies[1].get("instructions") or speech_bodies[1].get("extra_params", {}).get("instructions")
+        assert eff_inst_0.startswith("Create a female voice,")
+        assert eff_inst_1.startswith("Read the full text aloud. Create a female voice,")
+        if backend_mode == BACKEND_VLLM_OMNI:
+            assert "instructions" not in speech_bodies[0]
+            assert len(speech_bodies[0]["extra_params"]["instructions"]) > 500
+
+        # Also verify Soundstage `generate_zonos3_references` succeeds cleanly on this backend
+        ss_updates = list(
+            drama3_vd.generate_zonos3_references(
+                {0: ("Warm male narrator, steady baritone.", quoted_preview)},
+                rt,
+                languages={0: "English"},
+                candidates_per_voice=2,
+                parallel=2,
+                free_gpu=lambda: None,
+            )
+        )
+        ss_res, = [u for u in ss_updates if isinstance(u, drama3_vd.DesignResult)]
+        assert ss_res.audio and Path(ss_res.audio).is_file()
+
+        # --- B. VOICE CLONE / SPEAK (with [pause:0.2] dropped, [pause:0.6] honored, no [speaker:1] collision, & stale-voice recovery) ---
+        speech_bodies.clear()
+        clone_res = audio_tts.synthesize_single_speech(
+            "“Wait, [hushed, tense] listen closely [pause:0.2] [pause:0.6] do you hear that?”",
+            rt,
+            engine=audio_tts.ENGINE_ZONOS3,
+            reference_audio=tiny_ref,  # <1.0s clip staged safely to >=1.05s WAV!
+            reference_transcript="Reference words.",
+            language="English",
+            free_gpu=lambda: None,
+        )
+        assert clone_res.audio_path.is_file() and clone_res.duration_seconds > 1.0
+        sent_clone = speech_bodies[-1]
+        assert not sent_clone["input"].startswith("[speaker:1]")
+        assert sent_clone["input"].startswith("[hushed, tense] Wait,")
+        assert "[pause:0.2]" not in sent_clone["input"]
+        assert "[pause:0.6]" in sent_clone["input"]
+        if backend_mode == BACKEND_VLLM_OMNI:
+            assert sent_clone["extra_params"]["pauses"] is True
+            assert sent_clone["ref_audio"].startswith("data:audio/wav;base64,")
+        else:
+            assert sent_clone["pauses"] is True
+            assert len(voice_uploads) >= 2  # initial upload + automatic re-registration after simulated 400!
+
+        # --- C. TRANSCRIBE (diarization + backchannels + single-call translation) ---
+        tr_res = audio_transcribe.transcribe_audio(
+            asr_clip,
+            rt,
+            engine=audio_transcribe.ASR_ZONOS3,
+            align_words=False,
+            zonos3_speaker_labels=True,
+            zonos3_audio_tags=False,
+            zonos3_translate_to="Chinese",
+            free_gpu=lambda: None,
+        )
+        assert [s["speaker"] for s in tr_res.segments] == ["speaker1", "speaker2"]
+        assert "日本に海外の方たち" in tr_res.source_text
+        assert "很多外国人来日本吧" in tr_res.translated_text
+
+    # --- D. Remote URL auto-detects remote `vLLM-Omni` (`owned_by: "vllm"`) vs remote `zonos3-serve` (`owned_by: "zyphra"`) ---
+    remote_srv = Zonos3Server(
+        rt,
+        Zonos3ServingSettings(backend=BACKEND_REMOTE, url="http://127.0.0.1:18098"),
+    )
+    assert remote_srv.uses_vllm_omni is False
+    monkeypatch.setattr(
+        remote_srv._session,
+        "get",
+        lambda url, **_kw: type(
+            "_R",
+            (),
+            {
+                "status_code": 200,
+                "json": lambda self: {
+                    "data": [{"id": "garyswansrs/ZONOS3-Small-NVFP4", "owned_by": "vllm"}]
+                },
+            },
+        )(),
+    )
+    remote_srv.ensure_ready(lambda: None)
+    assert remote_srv.uses_vllm_omni is True
+    assert remote_srv.effective_model_id == "garyswansrs/ZONOS3-Small-NVFP4"
+    rem_payload = remote_srv.payload(text="Hello!", reference=None, transcript=None, max_new_tokens=180, sampling={})
+    assert "extra_params" in rem_payload and rem_payload["model"] == "garyswansrs/ZONOS3-Small-NVFP4"

@@ -143,15 +143,15 @@ class Zonos3LineSpeaker:
                 and per_line_sampling.get("instructions") == ZONOS3_STUDIO_INSTRUCTION
             ):
                 per_line_sampling["instructions"] = zonos3_line_instructions(clean_text)
-            # Native voice design can stop after one codec frame. Repeating a seeded
-            # payload repeats that failure. Change only the direction on retry.
+            # Voice design (no reference voice) on ZONOS3-Small can occasionally emit EOA early
+            # on a given seed across both `zonos3-serve` and `vLLM-Omni`. Change the direction on
+            # retry (keeping the caller's `seed` provenance intact) and reject takes < 45% duration.
             retry = None
-            if (voice_design and per_line_sampling.get("instructions")
-                    and self.settings.backend in (BACKEND_ZONOS3_SERVE, BACKEND_REMOTE)
-                    and not getattr(self.server, "uses_vllm_omni", False)):
+            if voice_design and per_line_sampling.get("instructions"):
                 retry = per_line_sampling.copy()
                 retry.pop("instruction_cfg", None)
-                retry["instructions"] = "Read the full text aloud. " + retry["instructions"]
+                if not str(retry["instructions"]).startswith("Read the full text aloud."):
+                    retry["instructions"] = "Read the full text aloud. " + str(retry["instructions"])
             try:
                 attempt = drama_generate.best_take(
                     self.server,
@@ -455,20 +455,41 @@ def synthesize_single_speech(
                 sampling["seed"] = int(seed)
 
         report(f"Generating speech with {speaker.label}")
-        spoken_result: SpokenLine | None = None
-        for batch in speaker.speak(
-            [("single", formatted_text, staged_ref, str(reference_transcript or ""))],
-            sampling=sampling,
-            parallel=1,
-            keep_going=False,
-            **({"voice_design": True} if resolved_engine == ENGINE_ZONOS3 and staged_ref is None else {}),
-        ):
-            for item in batch:
-                spoken_result = item
-        if spoken_result is None or spoken_result.samples.size == 0:
-            raise H3Error(f"{speaker.label} produced no audio.")
-        samples = spoken_result.samples
-        rate = spoken_result.rate
+        if resolved_engine == ENGINE_ZONOS3 and len(formatted_text) > 3800:
+            from .zonos3_script import split_zonos3_speech_chunks
+
+            chunks_to_read = split_zonos3_speech_chunks(formatted_text, max_chars=3800)
+        else:
+            chunks_to_read = [formatted_text]
+
+        chunk_waves: list[np.ndarray] = []
+        rate = 0
+        for c_idx, chunk_text in enumerate(chunks_to_read):
+            chunk_sampling = dict(sampling)
+            if resolved_engine == ENGINE_ZONOS3:
+                if has_zonos3_pause_tags(chunk_text):
+                    chunk_sampling["pauses"] = True
+                else:
+                    chunk_sampling.pop("pauses", None)
+            spoken_result: SpokenLine | None = None
+            for batch in speaker.speak(
+                [(f"single_{c_idx}", chunk_text, staged_ref, str(reference_transcript or ""))],
+                sampling=chunk_sampling,
+                parallel=1,
+                keep_going=False,
+                **({"voice_design": True} if resolved_engine == ENGINE_ZONOS3 and staged_ref is None else {}),
+            ):
+                for item in batch:
+                    spoken_result = item
+            if spoken_result is None or spoken_result.samples.size == 0:
+                raise H3Error(f"{speaker.label} produced no audio.")
+            rate = spoken_result.rate
+            if chunk_waves and rate > 0:
+                # Official Zyphra Studio `speak.ts` `READ_GAP_S = 0.3` between chunks
+                chunk_waves.append(np.zeros(int(round(0.3 * rate)), dtype=np.float32))
+            chunk_waves.append(np.asarray(spoken_result.samples, dtype=np.float32))
+
+        samples = chunk_waves[0] if len(chunk_waves) == 1 else np.concatenate(chunk_waves)
         pcm.write_wav(samples, rate, target)
         backend_label = speaker.label
 

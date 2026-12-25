@@ -123,7 +123,7 @@ class Zonos3ServingSettings:
     def resolved_vllm_model_id(self) -> str:
         """Checkpoint repo/path used by vLLM-Omni (auto-selects pre-quantized NVFP4A16 for nvfp4)."""
         raw = str(self.model_id or "").strip()
-        if not raw or raw.lower() == DEFAULT_ZONOS3_MODEL_ID.lower():
+        if not raw or raw.lower() in {DEFAULT_ZONOS3_MODEL_ID.lower(), DEFAULT_ZONOS3_NVFP4_MODEL_ID.lower()}:
             if self.precision == PRECISION_NVFP4:
                 return DEFAULT_ZONOS3_NVFP4_MODEL_ID
             return DEFAULT_ZONOS3_MODEL_ID
