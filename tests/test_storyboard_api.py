@@ -211,6 +211,39 @@ class StoryboardApiTests(unittest.TestCase):
         self.assertEqual([member["name"] for member in board["cast"]], ["Mei"])
         self.assertEqual([scene["key"] for scene in board["scenes"]], ["shot_01", "shot_02"])
 
+    def test_soundstage_validation_starts_in_a_clean_interpreter(self):
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        from runpy import run_path
+        cli = root / ".agents/skills/soundstage-workshop/scripts/workshop_sync.py"
+        store, _ = run_path(str(cli))["_make_runtime"](self.root)
+        store.save_soundstage_project("Draft", {"text": "Narrator: Rain falls.", "voice_0_save_name": "Narrator",
+                                               "voice_0_description": "Male, measured delivery.",
+                                               "voice_0_preview_text": "Rain falls on the pier. A bell rings across the bay."})
+        run = subprocess.run([sys.executable, str(cli), "validate", "--strict", "--workspace", str(self.root),
+                              "--project", "Draft"], cwd=root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_promotion_uses_shot_boundaries_and_distinct_avatar_files(self):
+        refs = {}
+        for name in ("Mei", "Jun"):
+            image = self.runtime.output_dir / name / "base.png"
+            image.parent.mkdir(parents=True)
+            image.write_bytes(name.encode())
+            refs[name] = {"image": f"{name}/base.png"}
+        plan = {"characters": {"Mei": "detective", "Jun": "pilot"}, "character_references": refs,
+                "duration": 14, "shots": [{"start": 0, "prompt": "Mei runs."},
+                                          {"start": 5, "prompt": "Jun waves."}]}
+        self.store.save_soundstage_project("Docks", {"visual_plan": {"plan": plan}})
+        owner = "api:client"
+        self.handlers.capture_settings(owner, {}, {})
+        board = self.service.load(owner, self.handlers.create_from_soundstage(owner, "Docks"))
+        self.assertEqual([s["seconds"] for s in board["scenes"]], [5, 9])
+        self.assertEqual({m["name"]: Path(m["image"]).read_bytes() for m in board["cast"]},
+                         {"Mei": b"Mei", "Jun": b"Jun"})
+
     def test_scripted_api_supports_media_scenes(self):
         from tests.test_storyboard_media import make_video
 

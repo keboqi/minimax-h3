@@ -79,6 +79,7 @@ python $cli push --url $url --project "My Film" --takes in_use --verify
    - Write each scene's prompt strictly to `prompts/prompt.txt`: exact alignment header (`I2VA` / `FL2VA` / `L2VA`), exact 3 fields (base modes) or 6 fields (`Ref2VA`), sequential `[Shot 1]`, `[Shot 2] At MM:SS.mmm,` markers, 1-based `(S1)` speaker noun phrases with `<Audio N>` dual binding, post-`</d>` physical mouth closure, official post-`</d>` closed-lips clause for off-screen voiceover (with non-conversational staging for multi-character VO; `import-spec` also auto-enables scene-level `silent_acting: true` on off-screen-only VO scenes with on-stage characters across T2VA/I2VA/Ref2VA to prevent visual lip sync), tight speech timing budget, and zero meta-speech phrases or editorial titles in `summary:`.
    - Remember `<Picture N>` ordering in `Reference media`: board `cast` slots come **first** (`<Picture 1..k>`), followed by `scene["ref_images"]` (`<Picture k+1..k+m>`).
    - Import into a local workspace via `storyboard_sync.py import-spec --workspace <DIR> --spec <SPEC_JSON>` (or promote an existing Soundstage project with `--from-soundstage "<NAME>"`).
+   - For promotion use `import-spec --from-soundstage "<NAME>"` in the same workspace. This produces a draft. Check shot lengths against the mix, cast portraits and continuity at each dissolve. Review the full script for missing beats, especially for script-only sources. Use `export-spec`, adapt the prompts to the selected H3 modes, bind dialogue and conditioning, then reimport with `--project <BOARD_ID>`. Keep the original Soundstage project.
 4. **Validate, locally inspect & push to persistent Workshop**
    - Run `storyboard_sync.py inspect --workspace <DIR> --project "<NAME>" --sheets <DIR>/inspect` to double-check all conditioning images and slot counts.
    - Run `storyboard_sync.py validate --workspace <DIR> --project "<NAME>"` and fix every reported error (and review all warnings).
@@ -86,7 +87,7 @@ python $cli push --url $url --project "My Film" --takes in_use --verify
    - Push to persistent CPU Workshop via `storyboard_sync.py push --url <URL> --project "<NAME>" --workspace <DIR> --verify`.
 5. **GPU Studio rendering handoff**
    - Direct the user to **Prism Studio → Storyboard (`/storyboard/`)** on the GPU endpoint (which shares the workspace with persistent Workshop, or pulls from it) to run **Generate all remaining scenes** or **Auto render** (with optional multi-take Decision scoring), align GPU ASR subtitles if needed, and push rendered takes back to persistent Workshop.
-   - **Never** deploy/modify cloud containers or execute remote GPU video generation from local scripts.
+   - For explicitly authorized temporary GPU runs, delegate VM selection, profile checks, execution and teardown to `nebius-vm`. Otherwise leave generation to the user in Studio.
 
 ---
 

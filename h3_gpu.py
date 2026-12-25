@@ -507,6 +507,21 @@ def normalize_attention_mode(mode: str) -> str:
     return label
 
 
+def migrate_h3_gpu_values(values: dict) -> None:
+    """Adapt a working copy of saved H3 settings to the current device."""
+    if not supports_nvfp4():
+        if values.get("text_encoder") == "NVFP4 / AWQ":
+            values["text_encoder"] = default_text_encoder()
+        if values.get("seedvr2_model") == "7B NVFP4":
+            values["seedvr2_model"] = "7B INT8"
+    attention = values.get("attention_mode")
+    if isinstance(attention, str):
+        attention = normalize_attention_mode(attention)
+        if uses_pytorch_attention() and attention not in attention_choices():
+            attention = "SLA"
+        values["attention_mode"] = attention
+
+
 def validate_attention_mode(mode: str) -> str:
     label = normalize_attention_mode(mode)
     if uses_pytorch_attention() and label not in attention_choices():

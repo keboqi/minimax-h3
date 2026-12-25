@@ -110,6 +110,21 @@ class StoryboardRuleTests(unittest.TestCase):
         add_take(document, 0)
         self.assertEqual(sb.next_runnable(document, queue[1:]), 1)
 
+    def test_scene_requests_adapt_saved_gpu_settings_without_editing_board(self):
+        document = board(takes=False)
+        document["profile"].update(text_encoder="NVFP4 / AWQ", attention_mode="Sol-Attn",
+                                   seedvr2_model="7B NVFP4", stage_model_offload=False)
+        saved = document["profile"].copy()
+        for gpu in ("default", "h100", "h200", "b200", "b300"):
+            with self.subTest(gpu=gpu), patch.dict("os.environ", H3_GPU_PROFILE=gpu):
+                values = sb.scene_request_values(document, 0, PROFILE_VALUES, 7)
+                hopper = gpu in ("h100", "h200")
+                self.assertEqual(values["text_encoder"], "INT8 ConvRot" if hopper else "NVFP4 / AWQ")
+                self.assertEqual(values["seedvr2_model"], "7B INT8" if hopper else "7B NVFP4")
+                self.assertEqual(values["attention_mode"], "Sol-Attn" if gpu == "default" else "SLA")
+                self.assertEqual(values["stage_model_offload"], gpu == "h100")
+                self.assertEqual(document["profile"], saved)
+
     def test_scene_requests_use_the_profile_and_tag_the_cast(self):
         document = board(takes=False)
         document["cast"] = [{"name": "Mei", "image": "/cast/mei.png"}, {"name": "Officer", "image": "/cast/o.png"}]

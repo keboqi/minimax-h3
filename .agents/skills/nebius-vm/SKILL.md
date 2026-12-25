@@ -34,13 +34,40 @@ NEBIUS_SSH_USER=ubuntu
   uploading `public.pem` to the new service account and updating only
   `NEBIUS_SA_ID` and `NEBIUS_PUBLIC_KEY_ID` in `.env`.
 
+## Single-GPU spot selection
+
+For an authorized temporary VM, run `spot-prices --choices` first (add the requested
+`--region` if pinned). Prices are USD per GPU-hour. Use the cheapest available
+RTX PRO 6000 by default. If any H100/H200 is **≤ $1.00** or B200/B300 is
+**≤ $1.50**, ask once before creating anything. Show the cheapest region and
+price per qualifying family alongside RTX PRO 6000 as the default. Wait for
+the choice. Never silently switch families, even when an alternative is cheaper.
+Honor an explicit user choice without asking again. If no RTX is available,
+report that and ask before substituting. A price check alone never authorizes creation.
+
+Use `--gpu` only for the selected family. For an accepted alternative, pass
+`--max-spot-price` with its accepted quote. Recheck if unavailable. The ceiling
+applies at creation only, since spot prices can change during a run.
+
+| CLI family | Expected Studio profile | Runtime notes |
+| --- | --- | --- |
+| rtx6000 | default | RTX attention stack, NVFP4 supported |
+| h100 | h100 | INT8 instead of NVFP4, enable stage offload |
+| h200 | h200 | INT8 instead of NVFP4, larger VRAM |
+| b200 | b200 | NVFP4 supported, datacenter attention |
+| b300 | b300 | Datacenter attention, higher-quality defaults for new work |
+
+Pass the same family to `bootstrap --expect-gpu`. Let `h3_gpu.py` and
+`run_h3.sh` select models from the actual device. Check the startup profile
+before pushing. Preserve compatible saved settings and creative choices.
+
 ## Common Commands
 
 Run from the workspace root:
 
 1. **Check live spot prices** (public endpoint, no auth required):
    ```powershell
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py spot-prices --gpu rtx6000
+   python .agents/skills/nebius-vm/scripts/nebius_vm.py spot-prices --choices
    ```
 2. **List VMs across all regions:**
    ```powershell
@@ -50,46 +77,48 @@ Run from the workspace root:
    `NETWORK_SSD_NON_REPLICATED` managed boot disk, `ubuntu24.04-cuda13.0`,
    user from `NEBIUS_SSH_USER` or `ubuntu`):
    ```powershell
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py create --gpu rtx6000 --gpus 1 --disk-type nrd --disk-gb 1023
+   python .agents/skills/nebius-vm/scripts/nebius_vm.py create
    ```
-4. **Bootstrap `minimax-h3` on the VM** (clones repo, uploads `.env`, starts `GRADIO_SHARE=false bash run_h3.sh` in `tmux`, waits for Cloudflare tunnel URL + ComfyUI readiness):
+4. **Bootstrap** with the chosen GPU. Studio uses VM-local settings only.
+   The workstation `.env` never leaves the workstation. Confirm any required
+   gated models or provider access are available on the VM before starting.
    ```powershell
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py bootstrap <computeinstance-...>
+   python .agents/skills/nebius-vm/scripts/nebius_vm.py bootstrap <INSTANCE_ID> --expect-gpu <GPU>
    ```
-5. **Trigger remote GPU generation & poll until done** (only when explicitly authorized by the user):
+5. **Generate only authorized work** using the Studio URL and the remote board ID or Soundstage name.
    ```powershell
-   # Storyboard (all remaining scenes + optional GPU subtitles)
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py generate --url <TUNNEL_URL> --kind storyboard --project "<NAME>" --subtitles
+   $vm = ".agents/skills/nebius-vm/scripts/nebius_vm.py"
+   python $vm generate --url $url --kind storyboard --project $board
+   python $vm generate --url $url --kind storyboard --project $board --scene-id $scene --subtitles
+   python $vm generate --url $url --kind soundstage --project $name --soundstage-action speak
+   python $vm generate --url $url --kind soundstage --project $name --stages cast_and_audio speech
+   ```
+   Choose one command. Omit `--subtitles` unless requested. Soundstage Auto
+   without stage selection can rewrite scripts or invoke providers. Select
+   `prepare`, `cast_and_audio`, `speech`, `illustrate` and `vfx_layers` explicitly
+   when limiting scope. Only include `prepare` when rewriting is authorized.
+6. **Delete** the temporary VM and confirm removal.
+   ```powershell
+   python .agents/skills/nebius-vm/scripts/nebius_vm.py delete <INSTANCE_ID>
+   ```
 
-   # Soundstage (auto pipeline or speak-only)
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py generate --url <TUNNEL_URL> --kind soundstage --project "<NAME>"
-   ```
-6. **Delete a VM** (managed boot disk auto-deletes with the VM):
-   ```powershell
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py delete <computeinstance-...>
-   ```
+## Temporary GPU handoff
 
-## End-to-End Temp GPU Workflow with Soundstage / Storyboard
-
-Combine `soundstage-workshop` or `storyboard-workshop` with `nebius-vm` to keep GPU cost near zero:
-
-1. **Author & validate locally** in a workspace outside Git (`$ws = "$env:TEMP\h3_ws"`) using `soundstage-workshop` or `storyboard-workshop` until `validate` passes.
-2. **Start & bootstrap a temp spot VM:**
-   ```powershell
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py create --gpu rtx6000 --gpus 1 --disk-type nrd --disk-gb 1023
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py bootstrap <computeinstance-...>
-   ```
-3. **Push local project to the temp VM's `<TUNNEL_URL>`:**
-   - Storyboard: `python .agents/skills/storyboard-workshop/scripts/storyboard_sync.py push --url <TUNNEL_URL> --project "<NAME>" --workspace $ws --verify`
-   - Soundstage: `python .agents/skills/soundstage-workshop/scripts/workshop_sync.py push --url <TUNNEL_URL> --project "<NAME>" --workspace $ws --with-avatars --verify`
-4. **Generate on the temp GPU VM** (via `nebius_vm.py generate ...` when authorized, or interactively in `<TUNNEL_URL>`).
-5. **Pull generated takes/media back to `$ws`** (and optionally push to your persistent CPU Workshop):
-   - Storyboard: `python .agents/skills/storyboard-workshop/scripts/storyboard_sync.py pull --url <TUNNEL_URL> --project "<NAME>" --workspace $ws --takes all`
-   - Soundstage: `python .agents/skills/soundstage-workshop/scripts/workshop_sync.py pull --url <TUNNEL_URL> --project "<NAME>" --workspace $ws --with-avatars`
-6. **Delete the temp VM immediately:**
-   ```powershell
-   python .agents/skills/nebius-vm/scripts/nebius_vm.py delete <computeinstance-...>
-   ```
+1. Validate in the source workspace with the owning workshop skill. Default
+   to shared local storage. Keep any explicit workspace throughout.
+2. Follow selection and bootstrap above. Record the instance ID immediately.
+3. Use the workshop's existing push with `--verify` against the temporary
+   endpoint. On temporary tunnel list/push/pull commands clear inherited
+   credentials with `--api-key=` and, for Storyboard, `--modal-key= --modal-secret=`.
+4. Generate and track the returned run ID. For long runs retrieve completed
+   work at stable checkpoints. On interruption, timeout or an unexpected ID,
+   inspect Studio and recover available results before retrying pending work.
+5. Pull with `--takes all` for Storyboard or `--with-avatars` for Soundstage.
+   Verify expected new take IDs, files, durations and requested subtitles, or
+   the updated mix and requested assets. Run completion alone cannot prove delivery.
+6. Release only the job's temporary VM after verification, or after failure
+   before work started. Report unresolved cleanup or unrecovered work with
+   the instance ID. Do creative QA after release.
 
 ## Operational Notes & Gotchas
 

@@ -178,14 +178,16 @@ class StoryboardHandlers(StoryboardApiHandlers):
         if store is None or not hasattr(store, "soundstage_project"):
             raise H3Error("Soundstage projects aren't available in this workspace.")
         try:
-            project_data, _ = store.soundstage_project(str(project_name or "").strip())
+            project_data, result = store.soundstage_project(str(project_name or "").strip())
         except ValueError as exc:
             raise H3Error(str(exc)) from exc
         spec, cast_files = soundstage_plan(str(project_name).strip(), project_data,
-                                          for_import=True, usual_seconds=int(usual_seconds))
+                                          for_import=True, usual_seconds=int(usual_seconds),
+                                          runtime=self.service.runtime(), result=result)
         if not spec["scenes"]:
             raise H3Error(f'Soundstage project "{project_name}" has no visual shots or script text to import.')
-        storyboard_id, _ = self._create_from_plan(owner, spec, cast_files, self._profile_for(owner))
+        cast = [(member["name"], path) for member, path in zip(spec["cast"], cast_files, strict=True)]
+        storyboard_id, _ = self._create_from_plan(owner, spec, [], self._profile_for(owner), local_cast=cast)
         return storyboard_id
 
     def request_stop_after_current(self, storyboard_id: str) -> None:

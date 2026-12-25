@@ -89,7 +89,9 @@ python .agents/skills/soundstage-workshop/scripts/workshop_sync.py serve --port 
    - Persist project via `WorkspaceStore.save_soundstage_project(name, data)` and plan via `h3_ui.soundstage.project_visuals.save_project_plan(...)`.
    - Run `workshop_sync.py validate --workspace <DIR> --project "<NAME>" --strict` and resolve all errors/warnings.
    - Push only if requested: `workshop_sync.py push --url <URL> --project "<NAME>" --workspace <DIR> --with-avatars --verify`.
-6. **Generation handoff (when authorized)**
+6. **Handoff**
+   - For film adaptation follow the [Storyboard promotion steps](../storyboard-workshop/SKILL.md) in the same workspace. For a multi-stage production use [prism-production](../prism-production/SKILL.md).
+   - For temporary GPU runs, delegate VM selection, profile checks, execution and teardown to `nebius-vm`. Preserve the approved script and only run requested stages.
    - **CPU Workshop**: Draw stills (GPT Image / Nano Banana / MAI-Image) and build `.bcpuppet` avatars (partmap always Nano Banana 3).
    - **GPU Studio**: Pull from Workshop → **Speak** (Drama 3) → **SAM3 segments + MoGe-3 depth/normals** → **Generate videos** (MiniMax H3 for `planned` slots or any stock slot you want replaced) → push back.
 

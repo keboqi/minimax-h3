@@ -18,6 +18,7 @@ from h3_app.catalog import DEFAULT_SILENT_ACTING, DEFAULT_SILENT_ACTING_STRENGTH
 from h3_app.contracts import GENERATION_FIELDS
 from h3_app.policy import h3_latent_upscale_dimensions
 from h3_app.settings import H3_MAX_DURATION_SECONDS
+from h3_gpu import default_stage_model_offload, migrate_h3_gpu_values
 
 # Whole seconds per scene; scenes over 15 s use sequential context windows inside H3.
 SCENE_SECONDS = tuple(range(5, H3_MAX_DURATION_SECONDS + 1))
@@ -515,6 +516,9 @@ def scene_request_values(
     prompt, pictures = cast_prompt(board, scene) if mode == REFERENCES else (scene["prompt"].strip(), [])
     values = dict(defaults)
     values.update(board["profile"] if profile is None else profile)
+    migrate_h3_gpu_values(values)
+    if default_stage_model_offload():
+        values["stage_model_offload"] = True
     values.update(
         mode=mode,
         prompt=prompt,

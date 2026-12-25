@@ -108,8 +108,8 @@ class StoryboardApiHandlers:
         storyboard_id, changes = self._create_from_plan(owner, data, files, profile)
         return {**self._details(owner, storyboard_id), "changes": changes}
 
-    def _create_from_plan(self, owner, data, files, profile):
-        cast, scenes = self._plan(data, files, ())
+    def _create_from_plan(self, owner, data, files, profile, *, local_cast=None):
+        cast, scenes = self._plan(data, files, (), local_cast=local_cast)
         storyboard_id = self.service.create(owner, str(data.get("name") or ""), profile)
         try:
             changes = self.service.sync(owner, storyboard_id, scenes, cast=cast)
@@ -136,7 +136,7 @@ class StoryboardApiHandlers:
         return sb.make_profile({**defaults, **settings}, defaults)
 
     @staticmethod
-    def _plan(data, files, stored_cast):
+    def _plan(data, files, stored_cast, *, local_cast=None):
         """(cast pairs, planned scenes) from the spec; the cast is ``stored_cast`` when the spec has none.
 
         A planned scene always sets its prompt, length, link, mode, cast and media; its
@@ -150,7 +150,9 @@ class StoryboardApiHandlers:
                 raise H3Error(f"{name} is named in the spec but was not uploaded.")
             return uploads[name]
 
-        cast = [(member["name"], upload(member["image"])) for member in data.get("cast") or []]
+        # Local Virtual Hosts can share the basename base.png. Only uploads need filename lookup.
+        cast = local_cast if local_cast is not None else [
+            (member["name"], upload(member["image"])) for member in data.get("cast") or []]
         if len(cast) > sb.model.MAX_CAST:
             raise H3Error(f"A storyboard has at most {sb.model.MAX_CAST} cast pictures.")
         names = {str(name).strip() for name, _ in cast} if "cast" in data else set(stored_cast)

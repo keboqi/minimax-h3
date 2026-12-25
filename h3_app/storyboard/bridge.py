@@ -57,12 +57,27 @@ def storyboard_spec_from_soundstage(
 
 
 def soundstage_plan(name: str, project_data: dict[str, Any], *, for_import: bool, usual_seconds: int = 8,
+                    runtime=None, result=None,
                     visual_plan: dict[str, Any] | None = None,
                     include_metadata: bool = False) -> tuple[dict[str, Any], list[str]]:
     """Build the scene spec and collect the local files its cast pictures refer to."""
     vplan = visual_plan if visual_plan is not None else project_data.get("visual_plan")
     cast_descs, cast_portraits = _soundstage_cast(project_data, vplan)
-    shots = (((vplan or {}).get("plan") or {}).get("shots") or []) if isinstance(vplan, dict) else []
+    plan = (vplan.get("plan") or {}) if isinstance(vplan, dict) else {}
+    if plan.get("characters") and (runtime is not None or plan.get("character_references")):
+        from h3_app.soundstage.visuals import resolve_character_seed_portraits
+        refs = resolve_character_seed_portraits(vplan, vplan.get("style") or "", runtime, project_data=project_data)
+        for key, ref in refs.items():
+            cast_portraits[key] = str(ref["path"])
+    duration = plan.get("duration")
+    if result:
+        from h3_app.soundstage.results import result_settings
+        from h3_app.soundstage.visual_timing import bind_plan
+        settings = result_settings(result)
+        if settings.get("duration"):
+            duration = settings["duration"]
+            plan = bind_plan(plan, settings)
+    shots = plan.get("shots") or []
 
     raw_scenes: list[dict[str, Any]] = []
     if shots:
@@ -71,12 +86,17 @@ def soundstage_plan(name: str, project_data: dict[str, Any], *, for_import: bool
             if not prompt:
                 continue
             transition = str(shot.get("transition") or "cut").strip().lower()
+            start = shot.get("start")
+            end = shots[idx].get("start") if idx < len(shots) else duration
+            seconds = shot.get("seconds")
+            if not seconds and isinstance(start, (int, float)) and isinstance(end, (int, float)) and end > start:
+                seconds = round(end - start) or 1
             raw_scenes.append({
                 "key": f"shot_{idx:02d}",
                 "title": str(shot.get("beat") or f"Shot {idx}"),
                 "prompt": prompt,
-                "seconds": min(max(int(shot.get("seconds") or usual_seconds), SCENE_SECONDS[0]), SCENE_SECONDS[-1]),
-                "link": FLOW if idx > 1 and transition == "dissolve" else CUT,
+                "seconds": int(seconds or usual_seconds),
+                "link": FLOW if raw_scenes and transition == "dissolve" else CUT,
             })
     else:
         script_text = str(project_data.get("text") or "").strip()

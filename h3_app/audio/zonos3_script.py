@@ -23,7 +23,6 @@ import re
 from typing import Any
 
 from h3_app.audio.phonemes import strip_notes
-from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
 
 DESCRIPTIVE_ASR_PROMPT = (
     "Transcribe every word in the original language and wrap descriptions of who is speaking, "
@@ -86,6 +85,8 @@ def detect_speech_language(text: str, language_hint: str = "") -> str:
 
 def strip_speech_tags(text: str) -> str:
     """Remove bracketed `[...]` tags, Drama 3 XML/pause tags, and `{pronunciation}` notes."""
+    # speaker_effects itself imports audio.pcm during package initialization.
+    from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
     cleaned, _effects = extract_speaker_effects(str(text or ""))
     cleaned = strip_notes(cleaned)
     cleaned = _PAUSE_RE.sub(" ", cleaned)
@@ -115,6 +116,7 @@ def adapt_drama3_text_for_zonos3(raw_text: str) -> str:
     into `[pause:x]`, drops short `[pause:x]` (< 0.35s) and enclosing quotes per official
     `zonos3/prompt.py`, and strips `{pronunciation}` notes and DSP vocal-effect tags.
     """
+    from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
     cleaned, _effects = extract_speaker_effects(str(raw_text or ""))
     cleaned = strip_notes(cleaned)
 

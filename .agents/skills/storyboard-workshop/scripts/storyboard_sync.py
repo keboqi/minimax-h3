@@ -1443,16 +1443,15 @@ def cmd_import_spec(args: argparse.Namespace) -> int:
 
     if args.from_soundstage:
         ss_name = str(args.from_soundstage).strip()
-        project_data, _ = store.soundstage_project(ss_name)
+        project_data, result = store.soundstage_project(ss_name)
         spec, cast_files = soundstage_plan(
-            ss_name, project_data, for_import=True, usual_seconds=int(args.usual_seconds)
+            ss_name, project_data, for_import=True, usual_seconds=int(args.usual_seconds), runtime=runtime, result=result
         )
         if not spec.get("scenes"):
             raise SystemExit(f"Soundstage project {ss_name!r} has no visual shots or script text.")
-        cast_by_name = {Path(p).name: p for p in cast_files}
-        for member in spec.get("cast") or []:
-            if member.get("image") in cast_by_name:
-                member["image"] = cast_by_name[member["image"]]
+        # Different Virtual Hosts commonly share the filename base.png.
+        for member, path in zip(spec["cast"], cast_files, strict=True):
+            member["image"] = path
         spec_dir = runtime.outputs_dir if _is_shared_local_workspace(args.workspace) else Path(args.workspace).resolve()
     else:
         if not args.spec:

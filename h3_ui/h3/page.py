@@ -24,7 +24,7 @@ from h3_app import catalog, media_review, take_review
 from h3_app.capabilities import engines_for_task
 from h3_app.config import RuntimeConfig
 from h3_gpu import (
-    attention_choices, normalize_attention_mode, requires_bf16_stage_offload, supports_nvfp4, uses_pytorch_attention,
+    attention_choices, migrate_h3_gpu_values, requires_bf16_stage_offload, uses_pytorch_attention,
 )
 from h3_models import (
     H3_LATENT_UPSCALER_MODEL_CHOICES, H3_TEXT_ENCODER_CHOICES, LTX25_MODEL_CHOICES, SEEDVR2_MODEL_CHOICES,
@@ -211,18 +211,6 @@ def _map_to(mapping: ReferenceMap) -> dict:
                           "engine_ordinal": b.engine_ordinal, "unresolved": b.unresolved} for b in mapping.bindings]}
 
 
-def _migrate_gpu_values(values: dict[str, Any]) -> None:
-    """Keep saved browser settings compatible when moving between GPU profiles."""
-    if not supports_nvfp4() and values.get("text_encoder") == "NVFP4 / AWQ":
-        values["text_encoder"] = "INT8 ConvRot"
-    attention = values.get("attention_mode")
-    if isinstance(attention, str):
-        attention = normalize_attention_mode(attention)
-        if uses_pytorch_attention() and attention not in attention_choices():
-            attention = "SLA"
-        values["attention_mode"] = attention
-
-
 class H3PageState(OwnerPageState):
     """Each owner's settings, prompt and media, saved as one JSON file."""
 
@@ -236,7 +224,7 @@ class H3PageState(OwnerPageState):
                     values[name] = coerce(name, value, defaults[name])
                 except H3Error:
                     continue
-        _migrate_gpu_values(values)
+        migrate_h3_gpu_values(values)
         values["result_format"] = "Video"
         memory = saved.get("memory") or None
         if isinstance(memory, dict) and isinstance(memory.get("modes"), dict):
@@ -244,7 +232,7 @@ class H3PageState(OwnerPageState):
             for mode_name, snapshot in memory["modes"].items():
                 if isinstance(snapshot, dict):
                     migrated = dict(snapshot)
-                    _migrate_gpu_values(migrated)
+                    migrate_h3_gpu_values(migrated)
                     modes[mode_name] = migrated
                 else:
                     modes[mode_name] = snapshot
