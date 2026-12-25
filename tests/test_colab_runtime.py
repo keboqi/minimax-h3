@@ -561,6 +561,10 @@ class CloudflareTests(unittest.TestCase):
 
     def test_notebook_prepare_zonos3_small_env(self):
         self.assertIn("PREPARE_ZONOS3_SMALL = False", cell_source("def run_colab_launcher("))
+        section6_md = cell_source("### 6. Launch MiniMax H3 Studio or Workshop")
+        self.assertIn("zonos3-serve", section6_md)
+        self.assertIn("Zyphra/ZONOS3-Small", section6_md)
+        self.assertNotIn("garyswansrs/ZONOS3-Small-NVFP4", section6_md)
         run = load_function("run_colab_launcher", dict(
             os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
             ENABLE_CLOUDFLARE_TUNNEL=False, ENABLE_GRADIO_SHARE=True, DRAMA3_CHECKPOINT="auto",
@@ -571,9 +575,18 @@ class CloudflareTests(unittest.TestCase):
         proc = Mock(pid=12345, stdout=io.StringIO("[h3-run] MiniMax H3 is ready at http://127.0.0.1:7860\n"))
         proc.poll.return_value = 0
         proc.wait.return_value = 0
-        with patch.object(subprocess, "Popen", return_value=proc) as popen, contextlib.redirect_stdout(io.StringIO()):
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(subprocess, "Popen", return_value=proc) as popen,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            os.environ.pop("H3_ZONOS3_URL", None)
+            os.environ.pop("ZYPHRA_API_URL", None)
             run("fixture.sh")
         self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3,zonos3")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_ZONOS3_BACKEND"], "zonos3_serve")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_ZONOS3_PRECISION"], "nvfp4")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_ZONOS3_MODEL_ID"], "Zyphra/ZONOS3-Small")
 
     def test_notebook_prepare_qwen4_35b_and_uncensored_checkpoint_env(self):
         run = load_function("run_colab_launcher", dict(
