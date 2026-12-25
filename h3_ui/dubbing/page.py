@@ -310,7 +310,7 @@ def install_dubbing_page(
             "pipelines": [{"key": key, "label": label, "desc": desc, "cloud": key in pipeline.CLOUD_PIPELINES}
                           for key, label, desc in TRANSCRIPTIONS
                           if pipeline_enabled(key)],
-            "default_pipeline": pipeline.DEFAULT_TRANSCRIPTION if gpu else None,
+            "default_pipeline": pipeline.DEFAULT_TRANSCRIPTION if pipeline_enabled(pipeline.DEFAULT_TRANSCRIPTION) else None,
             "moss_pipeline": pipeline.PIPELINE_MOSS,
             "cohere_pipeline": pipeline.PIPELINE_COHERE,
             "diarization_pipelines": [pipeline.PIPELINE_LOCAL, pipeline.PIPELINE_COHERE],

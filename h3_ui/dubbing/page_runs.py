@@ -296,13 +296,13 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         inputs = [session_id, *dub_settings(body), float(body.get("speech_volume", 100)),
                   float(body.get("background_volume", 100)), bool(body.get("keep_original", True)),
                   str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
-        fill_gaps = bool(body.get("fill_empty_with_original", True))
+        fill_gaps = bool(body.get("fill_empty_with_original", False))
         denoise_refs = bool(body.get("denoise_references", False))
-        if body.get("tts_engine") or body.get("fallback_failed_takes") or not fill_gaps or denoise_refs:
+        if body.get("tts_engine") or body.get("fallback_failed_takes") or fill_gaps or denoise_refs:
             inputs.append(str(body.get("tts_engine") or pipeline.DEFAULT_TTS_ENGINE))
-        if body.get("fallback_failed_takes") or not fill_gaps or denoise_refs:
+        if body.get("fallback_failed_takes") or fill_gaps or denoise_refs:
             inputs.append(bool(body.get("fallback_failed_takes", False)))
-        if not fill_gaps or denoise_refs:
+        if fill_gaps or denoise_refs:
             inputs.append(fill_gaps)
         if denoise_refs:
             inputs.append(True)

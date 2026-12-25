@@ -145,8 +145,8 @@ from .voices import (
 )
 # Transcriptions that need no GPU on this server, so Workshop can run them.
 CLOUD_PIPELINES = frozenset({PIPELINE_GEMINI, PIPELINE_GEMINI_TRANSCRIBE, PIPELINE_MAI, PIPELINE_MANUAL})
-DEFAULT_TRANSCRIPTION = PIPELINE_ZONOS3
-DEFAULT_TTS_ENGINE = "zonos3_small"
+DEFAULT_TRANSCRIPTION = PIPELINE_COHERE
+DEFAULT_TTS_ENGINE = "drama3"
 TRANSLATOR_HYMT = "Hy-MT 1.8B (local)"
 TRANSLATOR_GEMINI = "Gemini"
 TRANSLATORS = (TRANSLATOR_HYMT, TRANSLATOR_GEMINI)
@@ -246,7 +246,7 @@ class DubRequest:
     # When True, lines whose takes fail checks keep their original voice instead of aborting the dub.
     fallback_failed_takes: bool = False
     # When True (and vocals are separated), fill empty gaps between lines with the original vocal stem.
-    fill_empty_with_original: bool = True
+    fill_empty_with_original: bool = False
     # When True, denoise extracted speaker reference clips with Inworld Voice Isolator before TTS cloning
     # while leaving the stereo backing track and original vocals untouched.
     denoise_references: bool = False

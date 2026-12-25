@@ -1133,7 +1133,7 @@ class DubbingHandlers:
 
     def _dub_request(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume=100,
                      background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine=pipeline.DEFAULT_TTS_ENGINE,
-                     fallback_failed_takes=False, fill_empty_with_original=True, denoise_references=False):
+                     fallback_failed_takes=False, fill_empty_with_original=False, denoise_references=False):
         session = sessions.load(self._runtime(), session_id)
         fresh = tuple(segment_tools.parse_line_numbers(regenerate, len(session.segments)))
         return pipeline.DubRequest(
@@ -1199,7 +1199,7 @@ class DubbingHandlers:
 
     def generate_dub(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume, background_volume,
                      keep_original, regenerate, word_timing=True, tts_engine=pipeline.DEFAULT_TTS_ENGINE, fallback_failed_takes=False,
-                     fill_empty_with_original=True, denoise_references=False):
+                     fill_empty_with_original=False, denoise_references=False):
         """Outputs: player, files, status, and a frozen export source for this result."""
         yield (gr.update(value="", visible=False), gr.update(value=None, visible=False), None, None,
                "Generating dub…", None,

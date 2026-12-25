@@ -71,7 +71,7 @@ class EmptyVocalIntervalsTests(unittest.TestCase):
         from h3_app.dubbing import gemini as dub_gemini
 
         self.assertTrue(pipeline.AnalyzeRequest("clip.mp4").drama3_tags)
-        self.assertTrue(pipeline.DubRequest("a" * 32).fill_empty_with_original)
+        self.assertFalse(pipeline.DubRequest("a" * 32).fill_empty_with_original)
 
         plain_prompt = dub_gemini.transcribe_prompt(
             target_language="English", translate=True, ignore_non_speech=True, drama3_tags=False

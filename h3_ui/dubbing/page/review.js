@@ -612,7 +612,7 @@ function inspector(app) {
   const originalSrc = api.url("original", {session: app.session.id, line: app.focus, v: origVer});
   const isVideo = app.session.source?.kind === "Video";
   const videoSrc = isVideo ? api.url("source-media", {session: app.session.id, ...(sourceVer ? {v: sourceVer} : {})}) : "";
-  const activeEngine = app.settings.tts_engine || app.boot.default_tts_engine || "zonos3_small";
+  const activeEngine = app.settings.tts_engine || app.boot.default_tts_engine || "drama3";
   const showDrama3 = true;
   const hasEnhance = Boolean(line.drama3_text);
   const tab = app.inspectorTab === "enhance" ? "enhance" : "edit";
@@ -1670,7 +1670,7 @@ export function bindReview(app) {
     } else if (action === "switch-tts-engine") {
       const order = (app.boot.tts_engines || []).map((e) => e.key);
       const engines = order.length ? order : ["drama3", "s2_pro", "zonos3_small"];
-      const idx = engines.indexOf(app.settings.tts_engine || app.boot.default_tts_engine || "zonos3_small");
+      const idx = engines.indexOf(app.settings.tts_engine || app.boot.default_tts_engine || "drama3");
       app.settings.tts_engine = engines[(idx + 1) % engines.length];
       app.saveSettings();
       app.render();
@@ -1787,7 +1787,7 @@ export function bindReview(app) {
       app.startRun("preview", {session: app.session.id, line: targetLine, fresh: action === "take",
         ...(action === "take" ? {lines: lineNumbers(app)} : {}),
         voice_mode: s.voice_mode, preset: s.preset, timing: s.timing, max_speed: s.max_speed,
-        parallel: s.parallel, tts_engine: s.tts_engine || app.boot.default_tts_engine || "zonos3_small",
+        parallel: s.parallel, tts_engine: s.tts_engine || app.boot.default_tts_engine || "drama3",
         denoise_references: !!s.denoise_references});
     } else if (action === "translate") {
       app.startRun("translate", translateBody(app, [...app.picks]));

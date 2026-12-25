@@ -442,7 +442,7 @@ function options(app) {
 function analyzeCard(app) {
   const auto = app.boot.gpu && app.settings.auto_mode;
   const s = app.settings;
-  const engineLabel = (app.boot.tts_engines || []).find((e) => e.key === (s.tts_engine || app.boot.default_tts_engine || "zonos3_small"))?.label || "ZONOS3-Small";
+  const engineLabel = (app.boot.tts_engines || []).find((e) => e.key === (s.tts_engine || app.boot.default_tts_engine || "drama3"))?.label || "Drama 3";
   const timingLabel = (app.boot.timings || []).find((t) => t.key === s.timing)?.label || s.timing;
   return `
     <aside class="rail">
@@ -454,7 +454,7 @@ function analyzeCard(app) {
             <details class="sub">
               <summary><strong>Dub defaults</strong> <span class="muted small">· ${esc(engineLabel)} · ${esc(timingLabel)}</span></summary>
               <div class="stack-10 top-gap">
-                ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || app.boot.default_tts_engine || "zonos3_small", {label: "Speech engine"})}</div>` : ""}
+                ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || app.boot.default_tts_engine || "drama3", {label: "Speech engine"})}</div>` : ""}
                 <div class="field">Delivery ${seg("preset", app.boot.presets.map((p) => [p, p]), s.preset, {label: "Delivery"})}</div>
                 <label class="field">Timing
                   <select data-setting="timing">${app.boot.timings.map((t) => `<option value="${esc(t.key)}" ${t.key === s.timing ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>
