@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Callable, Sequence
 
@@ -26,16 +27,41 @@ class WordAlignmentResult:
     refined: bool = False
 
 
-def _clean_alignment_lines(transcript_or_lines: str | Sequence[str]) -> list[str]:
+_SPEAKER_PREFIX_RE = re.compile(
+    r"^\s*(?:\[\s*speaker\s*[:\s]\s*(\d+)\s*(?::[^\]]*)?\]|(speaker\s*\d+)\s*[:：])\s*",
+    re.IGNORECASE,
+)
+
+
+def _parse_alignment_lines(transcript_or_lines: str | Sequence[str]) -> tuple[list[str], list[str]]:
     if isinstance(transcript_or_lines, str):
         raw_lines = [line.strip() for line in transcript_or_lines.splitlines() if line.strip()]
     else:
         raw_lines = [str(line).strip() for line in transcript_or_lines if str(line).strip()]
-    cleaned = [strip_speech_tags(line) for line in raw_lines]
-    cleaned = [line for line in cleaned if line]
-    if not cleaned:
+    cleaned_lines: list[str] = []
+    speakers: list[str] = []
+    for raw in raw_lines:
+        spk = ""
+        body = raw
+        m = _SPEAKER_PREFIX_RE.match(body)
+        if m:
+            if m.group(1):
+                spk = f"speaker{int(m.group(1))}"
+            elif m.group(2):
+                num_m = re.search(r"\d+", m.group(2))
+                spk = f"speaker{int(num_m.group(0))}" if num_m else m.group(2).strip()
+            body = body[m.end() :].strip()
+        plain = strip_speech_tags(body)
+        if plain:
+            cleaned_lines.append(plain)
+            speakers.append(spk)
+    if not cleaned_lines:
         raise H3Error("Provide non-empty transcript text to align against the audio.")
-    return cleaned
+    return cleaned_lines, speakers
+
+
+def _clean_alignment_lines(transcript_or_lines: str | Sequence[str]) -> list[str]:
+    return _parse_alignment_lines(transcript_or_lines)[0]
 
 
 def align_audio_words(
@@ -55,7 +81,7 @@ def align_audio_words(
         raise H3Error(f"Audio file not found: {src}")
     report = report or (lambda _message: None)
     language = "" if language.strip().lower() in {"auto", "auto-detect"} else language.strip()
-    lines = _clean_alignment_lines(transcript_or_lines)
+    lines, line_speakers = _parse_alignment_lines(transcript_or_lines)
 
     with tempfile.TemporaryDirectory(prefix="unified-align-") as tmp:
         wav_path = pcm.extract_mono_wav(src, Path(tmp) / "align_16k.wav", sample_rate=16000)
@@ -76,16 +102,21 @@ def align_audio_words(
             word_lists = reply.get("words") or [[]]
             if errors and errors[0]:
                 raise H3Error(str(errors[0]))
-            words = list(word_lists[0] or [])
-            line_entries = [
-                {
-                    "index": 0,
-                    "text": lines[0],
-                    "start": words[0]["start"] if words else 0.0,
-                    "end": words[-1]["end"] if words else duration,
-                    "words": words,
-                }
+            spk0 = line_speakers[0] if line_speakers else ""
+            words = [
+                ({**w, "speaker": spk0} if (spk0 and isinstance(w, dict) and not w.get("speaker")) else w)
+                for w in (word_lists[0] or [])
             ]
+            entry0: dict[str, Any] = {
+                "index": 0,
+                "text": lines[0],
+                "start": words[0]["start"] if words else 0.0,
+                "end": words[-1]["end"] if words else duration,
+                "words": words,
+            }
+            if spk0:
+                entry0["speaker"] = spk0
+            line_entries = [entry0]
         else:
             reply = dub_tools.run(
                 "align_lines",
@@ -101,17 +132,22 @@ def align_audio_words(
             line_entries = []
             words = []
             for idx, text_line in enumerate(lines):
-                lw = list(per_line_words[idx]) if idx < len(per_line_words) else []
+                spk = line_speakers[idx] if idx < len(line_speakers) else ""
+                lw = [
+                    ({**w, "speaker": spk} if (spk and isinstance(w, dict) and not w.get("speaker")) else w)
+                    for w in (per_line_words[idx] if idx < len(per_line_words) else [])
+                ]
                 start_t, end_t = bounds[idx] if idx < len(bounds) else (0.0, duration)
-                line_entries.append(
-                    {
-                        "index": idx,
-                        "text": text_line,
-                        "start": round(float(start_t), 3),
-                        "end": round(float(end_t), 3),
-                        "words": lw,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "index": idx,
+                    "text": text_line,
+                    "start": round(float(start_t), 3),
+                    "end": round(float(end_t), 3),
+                    "words": lw,
+                }
+                if spk:
+                    entry["speaker"] = spk
+                line_entries.append(entry)
                 words.extend(lw)
 
         did_refine = False
@@ -128,7 +164,15 @@ def align_audio_words(
             try:
                 for group, result in zip(groups, results, strict=True):
                     refined_lines, evidence = refinement.apply_group(group, result, duration)
-                    line_entries[group["index"]] = {**refined_lines[0], "words": evidence["words"]}
+                    spk = str(group.get("speaker") or "")
+                    ref_words = [
+                        ({**w, "speaker": spk} if (spk and isinstance(w, dict) and not w.get("speaker")) else w)
+                        for w in (evidence.get("words") or [])
+                    ]
+                    updated_line = {**refined_lines[0], "words": ref_words}
+                    if spk:
+                        updated_line["speaker"] = spk
+                    line_entries[group["index"]] = updated_line
             except (ValueError, KeyError, TypeError) as exc:
                 raise H3Error(f"Boundary refinement failed: {exc}") from exc
             words = [word for line in line_entries for word in line["words"]]

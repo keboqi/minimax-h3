@@ -125,13 +125,19 @@
       const hasTranslation = alignedLines.some((ln) => String(ln.translation || "").trim());
       box.replaceChildren(...alignedLines.map((ln, lineIdx) => {
         const speakerName = ln.speaker || `Turn ${lineIdx + 1}`;
+        const spkMatch = String(ln.speaker || "").match(/(\d+)/);
+        const isAltSpeaker = spkMatch ? (Number(spkMatch[1]) - 1) % 2 === 1 : lineIdx % 2 === 1;
         const startSec = Number(ln.start || 0);
         const endSec = Number(ln.end || startSec);
         const words = ln.words || [];
+        const lineText = String(ln.source_text || ln.text || "").trim();
+        const hasInlineTags = /\[[^\[\]\r\n]+\]/.test(lineText);
+        const turnTranslation = String(ln.translation || "").trim();
+        const showTranslationRow = hasTranslation && (words.length > 0 || turnTranslation !== lineText);
         return h("div", {class: "turn-card"},
           h("div", {class: "row between wrap"},
             h("div", {class: "row gap-sm"},
-              h("span", {class: `speaker-pill${lineIdx % 2 === 1 ? " alt" : ""}`, text: speakerName}),
+              h("span", {class: `speaker-pill${isAltSpeaker ? " alt" : ""}`, text: speakerName}),
               h("span", {class: "mono small muted", text: `${startSec.toFixed(2)}s → ${endSec.toFixed(2)}s`}),
             ),
             getSourcePath() && endSec - startSec >= 0.5 ? h("button", {
@@ -145,7 +151,7 @@
                   audio_path: getSourcePath(),
                   start: startSec,
                   end: endSec,
-                  transcript: ln.text || words.map((w) => w.text).join(" "),
+                  transcript: ln.plain_text || words.map((w) => w.text).join(" ") || lineText,
                   description: `Extracted from ${$("an-source-label").textContent}`,
                   group: "Global",
                 });
@@ -157,6 +163,7 @@
               }),
             }) : null,
           ),
+          words.length && hasInlineTags ? h("p", {class: "small", text: lineText}) : null,
           words.length
             ? h("div", {class: "chip-row"}, words.map((w, wordIdx) => {
                 const isSelected = selectedWordRef && selectedWordRef.lineIdx === lineIdx && selectedWordRef.wordIdx === wordIdx;
@@ -171,21 +178,20 @@
                       audioEl.currentTime = Number(w.start);
                       audioEl.play().catch(() => {});
                     }
-                    if (getActiveMode() !== "align") switchMode("align");
                     refreshWordInspector();
                     renderAnalyzeTurns();
                   },
                 },
-                h("span", {text: String(w.text || "")}),
+                h("span", {text: String(w.text || w.word || "")}),
                 h("span", {class: "mono word-ms", text: `${durMs}ms`}));
               }))
-            : h("p", {class: "small", text: ln.text || ""}),
-          hasTranslation ? h("div", {class: "turn-translation-row"},
+            : h("p", {class: "small", text: lineText}),
+          showTranslationRow ? h("div", {class: "turn-translation-row"},
             h("span", {class: "eyebrow-mini", text: "Translation"}),
             h("input", {
               type: "text",
               class: "field turn-translation-input",
-              value: ln.translation || "",
+              value: turnTranslation,
               "aria-label": `Translation for ${speakerName}`,
               oninput: (ev) => {
                 ln.translation = ev.target.value;

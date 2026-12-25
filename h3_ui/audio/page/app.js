@@ -1580,9 +1580,24 @@
     const isTranscript = mode === "transcribe";
     const lines = (isTranscript ? result.segments : result.lines) || [];
     const word = !isTranscript && lines[0]?.words?.length ? {lineIdx: 0, wordIdx: 0} : null;
-    analysis[mode] = {lines, word, view: lines.length ? "turns" : "text", exports: result};
+    const hasSingleCallTranslation = Boolean(isTranscript && String(result.translated_text || "").trim());
+    analysis[mode] = {
+      lines,
+      word,
+      view: lines.length ? "turns" : "text",
+      exports: result,
+      translation: hasSingleCallTranslation
+        ? {
+            language: result.language || "Translated",
+            translator: result.engine || "zonos3_small",
+            text: result.translated_text,
+          }
+        : null,
+    };
     if (isTranscript) {
-      analysisDrafts.transcribe = result.text || "";
+      analysisDrafts.transcribe = (hasSingleCallTranslation && result.source_text)
+        ? result.source_text
+        : (result.text || "");
       if (activeMode === mode) $("an-transcript-box").value = analysisDrafts.transcribe;
       transcribeStems = {
         vocals: result.vocals_url && {url: result.vocals_url, path: result.vocals_path},
@@ -2365,6 +2380,17 @@
 
     $("btn-send-to-align").addEventListener("click", () => {
       analysisDrafts.align = $("an-transcript-box").value;
+      if (analysis.transcribe?.lines?.length) {
+        const clonedLines = structuredClone(analysis.transcribe.lines);
+        const firstWithWords = clonedLines.findIndex((ln) => Array.isArray(ln.words) && ln.words.length);
+        analysis.align = {
+          lines: clonedLines,
+          word: firstWithWords >= 0 ? {lineIdx: firstWithWords, wordIdx: 0} : null,
+          view: analysis.transcribe.view || "turns",
+          exports: structuredClone(analysis.transcribe.exports || {}),
+          translation: analysis.transcribe.translation ? structuredClone(analysis.transcribe.translation) : null,
+        };
+      }
       switchMode("align");
     });
     $("btn-stage-to-align").addEventListener("click", () => {

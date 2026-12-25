@@ -48,7 +48,7 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
 TRANSCRIPTIONS = (
     (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "Word timing + Nemotron 3 speaker diarization."),
     (pipeline.PIPELINE_COHERE, "Cohere Transcribe 2.0", "14 languages, 10 ms timing + Nemotron 3 diarization."),
-    (pipeline.PIPELINE_ZONOS3, "ZONOS3-Small", "Single-call speakers, audio tags & translation (local GPU)."),
+    (pipeline.PIPELINE_ZONOS3, "ZONOS3-Small", "Speaker separation + Qwen3 word timing (local GPU)."),
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
     (pipeline.PIPELINE_NEMOTRON, "Nemotron", "Overlapping speakers, with word timing. Up to 60 minutes."),
     (pipeline.PIPELINE_GEMINI, "Gemini (cloud)", "Uploads the vocals. Needs an API key."),

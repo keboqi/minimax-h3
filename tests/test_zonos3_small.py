@@ -799,6 +799,125 @@ def test_dubbing_zonos3_pipeline_uses_clean_asr_and_forced_alignment(tmp_path: P
     assert segs[0]["speaker"] == "speaker1" and segs[1]["speaker"] == "speaker2"
     assert segs[0]["translation"] == "ZH_0" and segs[1]["translation"] == "ZH_1"
 
+    # 2. Long multi-sentence speaker turns split cleanly at sentence boundaries BEFORE forced alignment,
+    #    store speaker-tagged word timings in session transcript, and show accurate plan steps in UI.
+    from h3_ui.dubbing import presenters as dub_presenters
+
+    steps = dub_presenters.plan_steps(
+        separate=True,
+        separator_model="BS-Roformer",
+        reuse=True,
+        transcription=dub_voices.PIPELINE_ZONOS3,
+        translate=True,
+        translator=dub_pipeline.TRANSLATOR_HYMT,
+        target_language="Chinese",
+    )
+    assert any(step[0] == dub_presenters.TRANSCRIPTION and "ZONOS3-Small speaker separation" in step[2] for step in steps)
+    assert any(step[0] == dub_presenters.TRANSLATION and "Hy-MT2" in step[2] for step in steps)
+
+    long_src = _write_test_wav(tmp_path / "long_dialog.wav", seconds=24.0, rate=16000)
+    long_turn = (
+        "海外行ったら、ほぼほぼ外国人で自分たちが外国人だから、そっちに合わせようみたいな感じになって変わるかもしれないです。"
+        "逆になんか自分たちが怖がられちゃうんじゃないかなって思って、最初は少し緊張してしまうこともありますよね。"
+        "でも笑顔で話しかけてもらえたら、すぐに打ち解けて楽しく話せるようになると思います。"
+    )
+
+    def fake_long_transcribe(_source_path, _rt, **_kwargs):
+        return TranscriptionResult(
+            text=f"speaker1: {long_turn}\nspeaker2: そうですね。",
+            language="Japanese",
+            segments=[
+                {"start": 0.0, "end": 20.0, "speaker": "speaker1", "text": long_turn},
+                {"start": 20.0, "end": 24.0, "speaker": "speaker2", "text": "そうですね。"},
+            ],
+            words=[],
+            engine="zonos3_small",
+        )
+
+    def fake_long_align(_audio_path, lines, _rt, **_kwargs):
+        assert len(lines) >= 3  # multi-sentence speaker1 turn was split before forced alignment
+        entries = []
+        t0 = 0.3
+        for idx, ln in enumerate(lines):
+            w = {"text": ln, "start": round(t0, 3), "end": round(t0 + 3.2, 3)}
+            entries.append({"index": idx, "text": ln, "start": w["start"], "end": w["end"], "words": [w]})
+            t0 += 3.6
+        return WordAlignmentResult(duration_seconds=24.0, lines=entries, words=[e["words"][0] for e in entries])
+
+    monkeypatch.setattr("h3_app.audio.transcribe.transcribe_audio", fake_long_transcribe)
+    monkeypatch.setattr("h3_app.audio.align.align_audio_words", fake_long_align)
+    req_long = dub_pipeline.AnalyzeRequest(
+        source=str(long_src),
+        pipeline=dub_voices.PIPELINE_ZONOS3,
+        target_language="Chinese",
+        translate=True,
+        separate=False,
+        reuse=False,
+    )
+    analysis_long = list(dub_pipeline.analyze(req_long, runtime=rt, free_gpu=lambda: None))[-1]
+    assert isinstance(analysis_long, dub_pipeline.Analysis)
+    assert len(analysis_long.session.segments) >= 3
+    assert analysis_long.session.segments[0]["speaker"] == "speaker1"
+    assert analysis_long.session.segments[-1]["speaker"] == "speaker2"
+    stored_words = analysis_long.session.data["transcript"].get("words") or []
+    assert len(stored_words) == len(analysis_long.session.segments)
+    assert stored_words[0]["speaker"] == "speaker1"
+    assert stored_words[-1]["speaker"] == "speaker2"
+
+    # 3. Dubbing _synthesize with tts_engine="zonos3_small" retries failed short-ref lines using speaker's best clip
+    from h3_app.drama3.serving.speech import SpokenLine
+
+    attempt_refs: list[Path] = []
+    tone_samples = np.sin(np.linspace(0, 40 * np.pi, 24000)).astype(np.float32) * 0.25
+    good_wav = _write_test_wav(tmp_path / "good_take.wav", seconds=1.0, rate=24000).read_bytes()
+
+    class _RetryZonosSpeaker:
+        label = "ZONOS3-Small (vLLM-Omni)"
+        take_engine_id = "vllm_omni:zonos3_small"
+        settings = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI)
+        server = SimpleNamespace(uses_vllm_omni=True, frames_per_second=15.0)
+
+        def reference(self, path):
+            return Path(path)
+
+        @staticmethod
+        def budget(_text):
+            return 240
+
+        def ready(self, *_a, **_k):
+            return iter(())
+
+        def speak(self, lines, **_kwargs):
+            out = []
+            for key, _txt, ref, _tr in lines:
+                attempt_refs.append(Path(ref))
+                if len(attempt_refs) == 1:
+                    out.append(SpokenLine(key, b"", np.zeros(0, dtype=np.float32), 0, "noisy short reference"))
+                else:
+                    out.append(SpokenLine(key, good_wav, tone_samples, 24000, ""))
+            yield out
+
+    monkeypatch.setattr("h3_app.audio.tts.create_line_speaker", lambda *_a, **_k: _RetryZonosSpeaker())
+    monkeypatch.setattr(dub_pipeline.tools, "stop", lambda: None)
+    # Give line 0 a short 2.1s noisy clip and line 1 (same speaker1) a clean 5.0s clip so Pass 1 retries with line 1's clip
+    analysis_long.session.segments[0]["start"], analysis_long.session.segments[0]["end"] = 0.0, 2.1
+    analysis_long.session.segments[1]["start"], analysis_long.session.segments[1]["end"] = 4.0, 9.0
+    analysis_long.session.save()
+    planned = dub_pipeline._plan(analysis_long.session, [0], dub_pipeline.VOICE_LINE, rt)
+    list(
+        dub_pipeline._synthesize(
+            planned,
+            dub_pipeline.DubRequest(analysis_long.session.id, tts_engine="zonos3_small"),
+            analysis_long.session,
+            runtime=rt,
+            free_gpu=lambda: None,
+        )
+    )
+    assert len(attempt_refs) == 2
+    assert attempt_refs[0] != attempt_refs[1]
+    assert planned[0].take is not None and len(planned[0].take) > 0
+    assert planned[0].note == ""
+
 
 def test_zonos3_vllm_omni_windows_long_asr_over_300s(tmp_path: Path, monkeypatch):
     rt = _fake_runtime(tmp_path)
@@ -1218,3 +1337,136 @@ def test_zonos3_vllm_official_audio_sampling_patch_parity(tmp_path: Path):
     assert torch.isclose(penalized[0, 0, 0], unpenalized[0, 0, 0] / 2.4, atol=1e-6)
     assert torch.isclose(penalized[0, 0, 7], unpenalized[0, 0, 7] * 2.4, atol=1e-6)
     assert torch.isclose(penalized[0, 7, 0], unpenalized[0, 7, 0], atol=1e-6)
+
+
+def test_zonos3_all_16_transcribe_option_combinations_and_align_speaker_preservation(tmp_path: Path, monkeypatch):
+    import itertools
+    from h3_app.audio import align as audio_align
+    from h3_app.audio.align import WordAlignmentResult
+
+    rt = _fake_runtime(tmp_path)
+    wav = _write_test_wav(tmp_path / "combo.wav", seconds=4.0, rate=16000)
+
+    call_log: list[str] = []
+
+    class _ComboServer:
+        label = "vLLM-Omni"
+
+        def ensure_ready(self, *_a, **_k):
+            return None
+
+        def translate(self, _path, *, language="Chinese", **_k):
+            call_log.append("translate")
+            return f"直接翻译({language})"
+
+        def transcribe(self, _path, *, speaker_labels=False, instructions="", **_k):
+            call_log.append("transcribe")
+            if speaker_labels and instructions:
+                return "[speaker:1] [bright tone] こんにちは [speaker:2] [calm tone] 元気ですか"
+            if speaker_labels:
+                return "[speaker:1] こんにちは [speaker:2] 元気ですか"
+            if instructions:
+                # Even if descriptive ASR emitted a stray [speaker:1], speaker_labels=False must strip it
+                return "[speaker:1] [bright tone] こんにちは [calm tone] 元気ですか"
+            return "こんにちは 元気ですか"
+
+        def chat_text(self, prompt, *, system="", **_k):
+            call_log.append("chat_text")
+            lines = [ln for ln in prompt.splitlines() if ln.strip()]
+            if len(lines) == 2:
+                # Simulate model translating speaker prefix into Chinese ("说话人1：") so we verify
+                # speaker separation from Step 1 is NEVER overwritten by chat_text formatting!
+                has_tag = "[" in prompt
+                if has_tag:
+                    return "1. 说话人1：[bright tone] 你好\n2. 说话人2：[calm tone] 你好吗"
+                return "1. 说话人1：你好\n2. 说话人2：你好吗"
+            has_tag = "[" in prompt
+            return "[bright tone] 你好 [calm tone] 你好吗" if has_tag else "你好 你好吗"
+
+    def fake_align_words(_audio_path, lines, _rt, **_kwargs):
+        call_log.append("align_words")
+        out_lines = []
+        all_words = []
+        t0 = 0.2
+        for idx, line in enumerate(lines):
+            assert "[" not in line  # tags must be stripped before forced aligner
+            assert "speaker" not in line.lower()  # speaker prefixes must never be fed to forced aligner
+            w = {"text": line, "start": round(t0, 3), "end": round(t0 + 1.1, 3)}
+            out_lines.append({"index": idx, "text": line, "start": w["start"], "end": w["end"], "words": [w]})
+            all_words.append(w)
+            t0 += 1.4
+        return WordAlignmentResult(duration_seconds=4.0, lines=out_lines, words=all_words)
+
+    monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda _rt: _ComboServer())
+    monkeypatch.setattr("h3_app.audio.align.align_audio_words", fake_align_words)
+
+    for align_w, spk, tags, tr_lang in itertools.product([False, True], [False, True], [False, True], ["", "Chinese"]):
+        call_log.clear()
+        res = audio_transcribe.transcribe_audio(
+            wav,
+            rt,
+            engine=audio_transcribe.ASR_ZONOS3,
+            align_words=align_w,
+            zonos3_speaker_labels=spk,
+            zonos3_audio_tags=tags,
+            zonos3_translate_to=tr_lang,
+            free_gpu=lambda: None,
+        )
+
+        if spk:
+            assert len(res.segments) == 2, (align_w, spk, tags, tr_lang)
+            assert [s["speaker"] for s in res.segments] == ["speaker1", "speaker2"]
+        else:
+            assert len(res.segments) == 1, (align_w, spk, tags, tr_lang)
+            assert res.segments[0]["speaker"] == ""
+
+        if align_w:
+            assert len(res.words) == len(res.segments)
+            assert res.segments[0]["start"] == 0.2 and res.segments[0]["end"] == 1.3
+            assert len(res.segments[0]["words"]) == 1
+            if spk:
+                assert [w["speaker"] for w in res.words] == ["speaker1", "speaker2"]
+            if tr_lang:
+                # Translation MUST run before forced alignment so Zonos3Server is never evicted mid-call
+                assert call_log.index("chat_text") < call_log.index("align_words")
+        else:
+            assert res.words == []
+
+        if tags:
+            assert "[" in res.segments[0]["text"]
+            if tr_lang:
+                assert "[" in res.segments[0]["translation"]
+
+        if tr_lang:
+            assert res.language == "Chinese"
+            assert res.translated_text
+            for seg in res.segments:
+                assert seg.get("translation") and seg.get("translated_text") == seg.get("translation")
+            if align_w or spk or tags:
+                # Source text stays in original Japanese while translation is populated alongside it
+                assert "こんにちは" in res.source_text
+                assert "你好" in res.translated_text
+
+    # Also verify standalone `align_audio_words` strips `speaker1:` / `[speaker:2]` prefixes and preserves speakers
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        "h3_app.dubbing.tools.run",
+        lambda op, payload, *_a, **_k: {
+            "language": "Japanese",
+            "bounds": [(0.1, 1.2), (1.5, 2.6)],
+            "words": [
+                [{"text": "こんにちは", "start": 0.1, "end": 1.2}],
+                [{"text": "元気ですか", "start": 1.5, "end": 2.6}],
+            ],
+        },
+    )
+    direct_aligned = audio_align.align_audio_words(
+        wav,
+        "speaker1: [bright tone] こんにちは\nspeaker2: [calm tone] 元気ですか",
+        rt,
+        refine_boundaries=False,
+        free_gpu=lambda: None,
+    )
+    assert [ln["speaker"] for ln in direct_aligned.lines] == ["speaker1", "speaker2"]
+    assert [ln["text"] for ln in direct_aligned.lines] == ["こんにちは", "元気ですか"]
+    assert [w["speaker"] for w in direct_aligned.words] == ["speaker1", "speaker2"]

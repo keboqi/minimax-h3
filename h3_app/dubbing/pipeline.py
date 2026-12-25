@@ -548,59 +548,89 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             src_raw = str(seg.get("source_text") or seg.get("text") or "").strip()
             if not src_raw:
                 continue
-            item: dict[str, Any] = {
-                "start": float(seg.get("start", 0.0)),
-                "end": float(seg.get("end", 0.0)),
-                "speaker": str(seg.get("speaker") or "speaker1").strip() or "speaker1",
-                "source": strip_speech_tags(src_raw) or src_raw,
-                "translation": "",
-            }
-            raw_lines.append(item)
+            clean_src = strip_speech_tags(src_raw) or src_raw
+            spk = str(seg.get("speaker") or "speaker1").strip() or "speaker1"
+            start_t = float(seg.get("start", 0.0))
+            end_t = float(seg.get("end", 0.0))
+            # Split long multi-sentence speaker turns at sentence ends so Dubbing gets
+            # subtitle-sized cues, then run forced alignment for exact per-line timestamps.
+            parts = (
+                [{"start": start_t, "end": end_t, "text": clean_src}]
+                if (end_t - start_t <= tools_worker.MAX_LINE_SECONDS and len(clean_src) <= tools_worker.MAX_LINE_CHARS)
+                else tools_worker.proportional_lines(start_t, end_t, clean_src)
+            )
+            for part in parts:
+                part_text = str(part.get("text") or "").strip()
+                if not part_text:
+                    continue
+                raw_lines.append({
+                    "start": float(part.get("start", start_t)),
+                    "end": float(part.get("end", end_t)),
+                    "speaker": spk,
+                    "source": part_text,
+                    "translation": "",
+                })
+        aligned_words_out: list[dict[str, Any]] = []
         if raw_lines:
-            # ZONOS3-Small ASR does not emit timestamps; run forced alignment on the
-            # original-language turns so dubbing timing and speaker reference clips are accurate.
-            try:
-                def _align_zonos3_turns(report):
-                    src_lines = [line["source"] for line in raw_lines]
-                    lang_hint = _language(request.source_language) or str(res.language or "")
-                    try:
-                        return audio_align.align_audio_words(
-                            speech,
-                            src_lines,
-                            runtime,
-                            language=lang_hint,
-                            refine_boundaries=bool(request.refine_timestamps),
-                            free_gpu=free_gpu,
-                            hf_token=hf_token,
-                            report=report,
-                        )
-                    except H3Error:
-                        if not request.refine_timestamps:
-                            raise
-                        return audio_align.align_audio_words(
-                            speech,
-                            src_lines,
-                            runtime,
-                            language=lang_hint,
-                            refine_boundaries=False,
-                            free_gpu=free_gpu,
-                            hf_token=hf_token,
-                            report=report,
-                        )
+            alignable = [
+                (idx, line["source"])
+                for idx, line in enumerate(raw_lines)
+                if any(ch.isalnum() for ch in line["source"])
+            ]
+            if alignable:
+                # ZONOS3-Small ASR does not emit timestamps; run forced alignment on the
+                # original-language sentence lines so dubbing timing and speaker reference clips are accurate.
+                try:
+                    def _align_zonos3_turns(report):
+                        src_lines = [txt for _, txt in alignable]
+                        lang_hint = _language(request.source_language) or str(res.language or "")
+                        try:
+                            return audio_align.align_audio_words(
+                                speech,
+                                src_lines,
+                                runtime,
+                                language=lang_hint,
+                                refine_boundaries=bool(request.refine_timestamps),
+                                free_gpu=free_gpu,
+                                hf_token=hf_token,
+                                report=report,
+                            )
+                        except H3Error:
+                            if not request.refine_timestamps:
+                                raise
+                            return audio_align.align_audio_words(
+                                speech,
+                                src_lines,
+                                runtime,
+                                language=lang_hint,
+                                refine_boundaries=False,
+                                free_gpu=free_gpu,
+                                hf_token=hf_token,
+                                report=report,
+                            )
 
-                aligned = yield from blocking(
-                    "Aligning ZONOS3-Small transcript timestamps",
-                    _align_zonos3_turns,
-                )
-                if aligned and len(aligned.lines) == len(raw_lines):
-                    for line, entry in zip(raw_lines, aligned.lines):
-                        s_t = float(entry.get("start", line["start"]))
-                        e_t = float(entry.get("end", line["end"]))
-                        if e_t > s_t:
-                            line["start"] = round(s_t, 3)
-                            line["end"] = round(e_t, 3)
-            except Exception as exc:
-                yield f"Timestamp alignment skipped ({exc}); using proportional turn timing"
+                    aligned = yield from blocking(
+                        "Aligning ZONOS3-Small transcript timestamps",
+                        _align_zonos3_turns,
+                    )
+                    if aligned and len(aligned.lines) == len(alignable):
+                        for (line_idx, _), entry in zip(alignable, aligned.lines):
+                            line = raw_lines[line_idx]
+                            s_t = float(entry.get("start", line["start"]))
+                            e_t = float(entry.get("end", line["end"]))
+                            if e_t > s_t:
+                                line["start"] = round(s_t, 3)
+                                line["end"] = round(e_t, 3)
+                            for w in entry.get("words") or ():
+                                if isinstance(w, dict) and str(w.get("text") or "").strip():
+                                    aligned_words_out.append({
+                                        "text": str(w["text"]),
+                                        "start": float(w.get("start", s_t)),
+                                        "end": float(w.get("end", e_t)),
+                                        "speaker": line["speaker"],
+                                    })
+                except Exception as exc:
+                    yield f"Timestamp alignment skipped ({exc}); using proportional turn timing"
         normalized_lines = segment_tools.normalize(raw_lines)
         if not normalized_lines:
             raise H3Error("No speech was found in this source.")
@@ -608,6 +638,7 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             "segments": normalized_lines,
             "speakers": {spk: "" for spk in dict.fromkeys(s["speaker"] for s in normalized_lines)},
             "language": str(res.language or _language(request.source_language) or ""),
+            **({"words": aligned_words_out} if aligned_words_out else {}),
         }
     elif request.pipeline == PIPELINE_MOSS:
         duration = float(session.data.get("duration") or 0.0)
@@ -800,7 +831,7 @@ def _transcript_key(request: AnalyzeRequest) -> str:
             language=_language(request.source_language),
             aligned=True,
             refine_timestamps=bool(request.refine_timestamps),
-            revision=2,
+            revision=3,
         )
     elif request.pipeline == PIPELINE_NEMOTRON:
         settings.update(model=nemotron.MODEL_REPO)
@@ -1918,6 +1949,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
 
     if is_zonos3:
         from h3_app.audio.serving import ZONOS3_STUDIO_INSTRUCTION, zonos3_sampling_params
+        from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3, has_zonos3_pause_tags
 
         sampling = zonos3_sampling_params(
             uses_vllm_omni=bool(getattr(getattr(speaker, "server", None), "uses_vllm_omni", False)),
@@ -1930,6 +1962,9 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         )
     elif is_s2pro:
         sampling.update(temperature=min(1.5, temperature), top_k=clamp_s2pro_top_k(top_k))
+    speaker_fps = float(
+        getattr(getattr(speaker, "server", None), "frames_per_second", FRAMES_PER_SECOND) or FRAMES_PER_SECOND
+    )
     store = take_store.takes_root(runtime)
     forced = set(request.regenerate)
     previous_problems = take_problems(session)
@@ -1945,11 +1980,13 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         if line.reference not in staged:
             staged[line.reference] = speaker.reference(line.reference)
         reference = staged[line.reference]
-        line_sampling = sampling
         plain = line.segment["translation"]
         tagged = str(line.segment.get("drama3_text") or "").strip()
         text = (clean_drama3_text(tagged, plain_fallback=plain) or plain) if tagged else plain
         line_texts[line.index] = text
+        line_sampling = sampling
+        if is_zonos3 and has_zonos3_pause_tags(adapt_drama3_text_for_zonos3(text)):
+            line_sampling = {**sampling, "pauses": True}
         budget = speaker.budget(text)
         content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=text,
                                       reference=reference.stem, transcript=line.transcript,
@@ -1964,7 +2001,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         if saved is not None:
             try:
                 check = audio.check_take(saved[0], saved[1], expected_seconds(text),
-                                         max_seconds=budget / FRAMES_PER_SECOND)
+                                         max_seconds=budget / speaker_fps)
                 if check.ok:
                     line.take = _resample(audio.tidy_take(*saved), saved[1], RATE)
             except ValueError:
@@ -2027,10 +2064,9 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         # Recorded even when interrupted, so the lines voiced so far keep their marks.
         if outcomes:
             _record_take_problems(session, outcomes)
-    if not is_zonos3:
-        yield from _drama3_fallback_retries(
-            pending, line_texts, staged, speaker, sampling, request, session, store, audio, take_store
-        )
+    yield from _drama3_fallback_retries(
+        pending, line_texts, staged, speaker, sampling, request, session, store, audio, take_store
+    )
     _record_line_take_keys(session, planned)
     if getattr(speaker, "settings", None) is not None:
         persist_caches()

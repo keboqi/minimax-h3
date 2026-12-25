@@ -366,10 +366,35 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         report=lambda m: setattr(run, "status", m),
                     )
                 src_url = pages.media_url_for(src_str)
+                has_word_timings = bool(res.words)
+                layout_exports = (
+                    audio_align.format_subtitle_exports(res.segments, include_word_tags=has_word_timings)
+                    if (res.segments and res.translated_text)
+                    else {}
+                )
+                json_export = (
+                    json.dumps(
+                        {
+                            "engine": res.engine,
+                            "language": res.language,
+                            "text": res.text,
+                            "source_text": res.source_text or res.text,
+                            "translated_text": res.translated_text,
+                            "regenerable_script": res.regenerable_script,
+                            "segments": res.segments,
+                            "words": res.words,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    if res.segments
+                    else ""
+                )
                 run.payload = {
                     "source_path": src_str,
                     "source_url": src_url,
                     "text": res.text,
+                    "source_text": res.source_text or res.text,
                     "language": res.language,
                     "engine": res.engine,
                     "segments": res.segments,
@@ -378,8 +403,10 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     "diarization": res.diarization,
                     "regenerable_script": res.regenerable_script,
                     "translated_text": res.translated_text,
-                    "vtt": audio_align.format_vtt(res.segments, include_word_tags=False) if res.segments else "",
+                    "vtt": audio_align.format_vtt(res.segments, include_word_tags=has_word_timings) if res.segments else "",
                     "srt": audio_align.format_srt(res.segments) if res.segments else "",
+                    "json": json_export,
+                    **({"layout_exports": layout_exports} if layout_exports else {}),
                     "vocals_path": str(res.vocals_path or ""),
                     "background_path": str(res.background_path or ""),
                     "vocals_url": pages.media_url_for(res.vocals_path, owner=owner) if res.vocals_path else "",

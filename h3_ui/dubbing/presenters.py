@@ -410,7 +410,7 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
                       separator_model + (" · reused when this file was analyzed before" if reuse else "")))
     detail = {pipeline.PIPELINE_LOCAL: "Qwen3-ASR with word timing, on this server",
               pipeline.PIPELINE_COHERE: "Cohere Transcribe 2.0 + OmniVAD with 10 ms word timing, on this server",
-              pipeline.PIPELINE_ZONOS3: "ZONOS3-Small, telling speakers apart, on this server",
+              pipeline.PIPELINE_ZONOS3: "ZONOS3-Small speaker separation + Qwen3 word timing, on this server",
               pipeline.PIPELINE_MOSS: "MOSS, telling speakers apart, on this server",
               pipeline.PIPELINE_NEMOTRON: "Nemotron, with speakers, overlaps and word timing, on this server",
               pipeline.PIPELINE_GEMINI: "Gemini, telling speakers apart",
@@ -425,7 +425,7 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
         if match_voices:
             extras.append("WeSpeaker voice identity")
         detail += " · " + " + ".join(extras)
-    gemini_transcribe = transcription in {pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_ZONOS3, pipeline.PIPELINE_MANUAL}
+    gemini_transcribe = transcription in {pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_MANUAL}
     if drama3_tags and gemini_transcribe and (
             translate or target_language == pipeline.SAME_LANGUAGE):
         detail += " · Drama 3 audio tags"
@@ -436,8 +436,7 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
         hymt = "Hy-MT2 in Studio" if cloud_only else "Hy-MT2 on this server"
         steps.append((TRANSLATION, f"Translate into {target}",
                       "Gemini fills any line it left" if transcription == pipeline.PIPELINE_GEMINI
-                      else ("ZONOS3-Small fills any line it left" if transcription == pipeline.PIPELINE_ZONOS3
-                            else (hymt if translator == pipeline.TRANSLATOR_HYMT else "Gemini"))))
+                      else (hymt if translator == pipeline.TRANSLATOR_HYMT else "Gemini")))
     return steps
 
 

@@ -70,6 +70,7 @@ class TranscriptionResult:
     diarization: dict[str, Any] | None = None
     regenerable_script: str = ""
     translated_text: str = ""
+    source_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -226,6 +227,113 @@ def _attach_segment_words(
     return out
 
 
+_TR_LINE_PREFIX_RE = re.compile(
+    r"^\s*(?:(\d+)\s*[.)、．:：\-]\s*)?"
+    r"(?:\[\s*(?:speaker|说话人|話者)\s*[:\s]*\d+\s*(?::[^\]]*)?\]\s*|(?:speaker|说话人|話者)\s*\d+\s*[:：]\s*)?",
+    re.IGNORECASE,
+)
+
+
+def _strip_tr_line_prefix(line: str) -> tuple[int | None, str]:
+    raw = str(line or "").strip()
+    if not raw:
+        return (None, "")
+    m = _TR_LINE_PREFIX_RE.match(raw)
+    if not m:
+        return (None, raw)
+    num = int(m.group(1)) if m.group(1) else None
+    return (num, raw[m.end() :].strip())
+
+
+def _translate_zonos3_turns(
+    server,
+    turns: list[Any],
+    target_lang: str,
+    *,
+    include_tags: bool,
+    multi_turn: bool,
+) -> list[str]:
+    """Translate `turns` 1-to-1 into `target_lang` without ever altering turn count or speaker IDs."""
+    if not turns:
+        return []
+    tag_rule = (
+        " Keep every [square bracket] delivery/audio tag in place and translate ALL spoken dialogue "
+        f"outside brackets into natural {target_lang}."
+        if include_tags
+        else f" Translate ALL spoken dialogue into natural {target_lang}."
+    )
+    out: list[str] = [""] * len(turns)
+    batch_size = 8
+    for start in range(0, len(turns), batch_size):
+        chunk = turns[start : start + batch_size]
+        count = len(chunk)
+        src_bodies = [(t.tagged_text if include_tags else t.plain_text).strip() for t in chunk]
+        if count == 1 and not multi_turn:
+            raw = server.chat_text(
+                src_bodies[0],
+                system=(
+                    f"Translate the following speech transcript into {target_lang}.{tag_rule} "
+                    "Do not leave spoken dialogue in the source language. Return only the translated transcript."
+                ),
+                max_tokens=max(1024, min(4096, len(src_bodies[0]) * 3 + 256)),
+                temperature=0.0,
+            )
+            _, cleaned = _strip_tr_line_prefix(raw)
+            out[start] = cleaned or str(raw or "").strip() or src_bodies[0]
+            continue
+
+        formatted_lines = [
+            f"{i + 1}. {chunk[i].speaker}: {src_bodies[i]}"
+            for i in range(count)
+        ]
+        prompt = "\n".join(formatted_lines)
+        raw = server.chat_text(
+            prompt,
+            system=(
+                f"Translate the following speech transcript into {target_lang}. "
+                f"Output exactly {count} numbered lines (1. through {count}.), one per input turn in the same order; "
+                f"never merge, split, or skip turns.{tag_rule} "
+                "Do not leave spoken dialogue in the source language. Return only the translated lines."
+            ),
+            max_tokens=max(2048, min(8192, len(prompt) * 3 + 512)),
+            temperature=0.0,
+        )
+        non_empty = [ln.strip() for ln in str(raw or "").splitlines() if ln.strip()]
+        by_num: dict[int, str] = {}
+        unnumbered: list[str] = []
+        for ln in non_empty:
+            num, body = _strip_tr_line_prefix(ln)
+            if not body:
+                continue
+            if num is not None and 1 <= num <= count and num not in by_num:
+                by_num[num] = body
+            unnumbered.append(body)
+
+        if len(by_num) == count:
+            for i in range(count):
+                out[start + i] = by_num[i + 1]
+        elif len(unnumbered) == count:
+            for i in range(count):
+                out[start + i] = unnumbered[i]
+        else:
+            for i in range(count):
+                if (i + 1) in by_num:
+                    out[start + i] = by_num[i + 1]
+                elif src_bodies[i]:
+                    single_raw = server.chat_text(
+                        src_bodies[i],
+                        system=(
+                            f"Translate the following speech transcript into {target_lang}.{tag_rule} "
+                            "Do not leave spoken dialogue in the source language. Return only the translated line."
+                        ),
+                        max_tokens=max(512, min(2048, len(src_bodies[i]) * 3 + 128)),
+                        temperature=0.0,
+                    )
+                    _, single_clean = _strip_tr_line_prefix(single_raw)
+                    out[start + i] = single_clean or str(single_raw or "").strip() or src_bodies[i]
+    return out
+
+
 def _parse_zonos3_json_segments(raw_json: str) -> dict[str, Any] | None:
     """Parse ZONOS3-Small JSON transcription output, salvaging complete segments if truncated."""
     import json as _json
@@ -362,8 +470,8 @@ def transcribe_audio(
         if engine == ASR_ZONOS3:
             from h3_app.audio.serving import resolve_zonos3_server
             from h3_app.audio.zonos3_script import (
-                DESCRIPTIVE_ASR_PROMPT,
                 DESCRIPTIVE_DIARIZED_ASR_PROMPT,
+                ParsedTranscriptTurn,
                 build_zonos3_segments,
                 format_turns_as_drama3_script,
                 parse_zonos3_transcript,
@@ -381,11 +489,21 @@ def transcribe_audio(
             custom_inst = str(zonos3_instructions or "").strip()
             use_tags = bool(zonos3_audio_tags)
             use_speakers = bool(zonos3_speaker_labels)
+            include_tags = use_tags or bool(custom_inst)
 
-            if target_lang and not use_speakers and not use_tags and not custom_inst:
+            # Fast direct speech->text translation ONLY when word timestamps, speaker separation,
+            # and [tags] are all disabled (otherwise we need the original-language turns first).
+            if target_lang and not use_speakers and not use_tags and not custom_inst and not align_words:
                 report(f"Translating speech to {target_lang} with ZONOS3-Small ({server.label})")
                 translated = server.translate(asr_input, language=target_lang, temperature=0.0)
-                seg = {"start": 0.0, "end": round(duration, 3), "speaker": "speaker1", "text": translated, "translated_text": translated}
+                seg = {
+                    "start": 0.0,
+                    "end": round(duration, 3),
+                    "speaker": "",
+                    "text": translated,
+                    "translation": translated,
+                    "translated_text": translated,
+                }
                 return TranscriptionResult(
                     text=translated,
                     language=target_lang,
@@ -396,6 +514,7 @@ def transcribe_audio(
                     background_path=bg_out,
                     regenerable_script=f"speaker1: {translated}" if translated else "",
                     translated_text=translated,
+                    source_text=translated,
                 )
 
             # Step 1: Always run native `task="asr"` in the original language so ZONOS3-Small's
@@ -404,7 +523,7 @@ def transcribe_audio(
             # `SPEAKER_LABEL_INSTRUCTION` BEFORE custom `instructions` (only `pauses` conflicts).
             inst_parts: list[str] = []
             if use_tags:
-                inst_parts.append(DESCRIPTIVE_DIARIZED_ASR_PROMPT if use_speakers else DESCRIPTIVE_ASR_PROMPT)
+                inst_parts.append(DESCRIPTIVE_DIARIZED_ASR_PROMPT)
             if custom_inst:
                 inst_parts.append(custom_inst)
             instructions = " ".join(inst_parts)
@@ -421,16 +540,60 @@ def transcribe_audio(
                 temperature=0.0,
             )
             raw_transcript = trim_repetition_loop(raw_transcript)
-            src_turns = parse_zonos3_transcript(raw_transcript)
+            if use_speakers:
+                src_turns = parse_zonos3_transcript(raw_transcript)
+            else:
+                cleaned_no_spk = re.sub(
+                    r"[\[\u27e8]\s*speaker\s*[:\s]\s*\d+(?:\s*:[^\]\u27e9]*)?[\]\u27e9]",
+                    " ",
+                    raw_transcript,
+                    flags=re.IGNORECASE,
+                )
+                cleaned_no_spk = " ".join(cleaned_no_spk.split()).strip()
+                plain_one = strip_speech_tags(cleaned_no_spk)
+                src_turns = (
+                    [
+                        ParsedTranscriptTurn(
+                            speaker_index=1,
+                            speaker="speaker1",
+                            speaker_trait="",
+                            tagged_text=cleaned_no_spk,
+                            plain_text=plain_one or cleaned_no_spk,
+                        )
+                    ]
+                    if cleaned_no_spk
+                    else []
+                )
 
+            # Step 2: Run optional translation NOW while ZONOS3-Small is still warm in VRAM
+            # (before forced alignment, which may evict ZONOS3-Small to make VRAM room for Qwen3-ForcedAligner).
+            tr_lines: list[str] = []
+            if target_lang and src_turns:
+                report(f"Translating transcript to {target_lang} with ZONOS3-Small ({server.label})")
+                tr_lines = _translate_zonos3_turns(
+                    server,
+                    src_turns,
+                    target_lang,
+                    include_tags=include_tags,
+                    multi_turn=use_speakers or len(src_turns) > 1,
+                )
+
+            # Step 3: Run forced word-level alignment against the original-language turns without
+            # ever overwriting `src_turns`'s speaker separation or `[tags]`.
             aligned_words: list[dict[str, Any]] = []
-            aligned_bounds: list[tuple[float, float]] = []
+            per_turn_bounds: dict[int, tuple[float, float]] = {}
+            per_turn_words: dict[int, list[dict[str, Any]]] = {}
             if align_words and src_turns:
-                plain_lines = [t.plain_text for t in src_turns if t.plain_text.strip()]
-                if len(plain_lines) == len(src_turns):
+                alignable = [
+                    (idx, t)
+                    for idx, t in enumerate(src_turns)
+                    if any(ch.isalnum() for ch in (t.plain_text or ""))
+                ]
+                if alignable:
                     try:
                         from .align import align_audio_words
 
+                        plain_lines = [t.plain_text for _, t in alignable]
                         report("Aligning word-level timestamps")
                         try:
                             aligned_res = align_audio_words(
@@ -456,76 +619,67 @@ def transcribe_audio(
                                 hf_token=hf_token,
                                 report=report,
                             )
-                        if len(aligned_res.lines) == len(src_turns):
-                            collected_words: list[dict[str, Any]] = []
-                            for line_item, turn in zip(aligned_res.lines, src_turns):
-                                aligned_bounds.append(
-                                    (float(line_item.get("start", 0.0)), float(line_item.get("end", 0.0)))
+                        if len(aligned_res.lines) == len(alignable):
+                            for line_item, (turn_idx, turn) in zip(aligned_res.lines, alignable):
+                                per_turn_bounds[turn_idx] = (
+                                    float(line_item.get("start", 0.0)),
+                                    float(line_item.get("end", 0.0)),
                                 )
+                                turn_ws: list[dict[str, Any]] = []
                                 for w in line_item.get("words") or ():
                                     if isinstance(w, dict):
-                                        if not w.get("speaker"):
-                                            w["speaker"] = turn.speaker
-                                        collected_words.append(w)
-                            aligned_words = collected_words or list(aligned_res.words or [])
+                                        w_copy = dict(w)
+                                        if use_speakers:
+                                            w_copy["speaker"] = turn.speaker
+                                        turn_ws.append(w_copy)
+                                        aligned_words.append(w_copy)
+                                if turn_ws:
+                                    per_turn_words[turn_idx] = turn_ws
                         else:
                             aligned_words = list(aligned_res.words or [])
                     except Exception:
                         aligned_words = []
-                        aligned_bounds = []
+                        per_turn_bounds.clear()
+                        per_turn_words.clear()
 
-            if target_lang:
-                report(f"Translating transcript to {target_lang} with ZONOS3-Small ({server.label})")
-                multi_turn = use_speakers or len(src_turns) > 1
-                source_formatted = (
-                    "\n".join(
-                        f"speaker{t.speaker_index}: {t.tagged_text if use_tags else t.plain_text}"
-                        for t in src_turns
+            segments = build_zonos3_segments(src_turns, duration, include_tags=include_tags)
+            for idx, seg in enumerate(segments):
+                src_body = src_turns[idx].tagged_text if include_tags else src_turns[idx].plain_text
+                seg["source_text"] = src_body
+                seg["text"] = src_body
+                if not use_speakers:
+                    seg["speaker"] = ""
+                if idx in per_turn_bounds:
+                    s_t, e_t = per_turn_bounds[idx]
+                    if e_t > s_t:
+                        seg["start"], seg["end"] = round(s_t, 3), round(e_t, 3)
+                if idx in per_turn_words:
+                    seg["words"] = per_turn_words[idx]
+                if idx < len(tr_lines) and tr_lines[idx]:
+                    seg["translation"] = tr_lines[idx]
+                    seg["translated_text"] = tr_lines[idx]
+
+            source_script = (
+                format_turns_as_drama3_script(src_turns, include_tags=include_tags)
+                if use_speakers
+                else (src_turns[0].tagged_text if (src_turns and include_tags) else (src_turns[0].plain_text if src_turns else raw_transcript))
+            )
+
+            if target_lang and tr_lines:
+                tr_regen_turns = [
+                    ParsedTranscriptTurn(
+                        speaker_index=t.speaker_index,
+                        speaker=t.speaker,
+                        speaker_trait=t.speaker_trait,
+                        tagged_text=tr,
+                        plain_text=strip_speech_tags(tr) or tr,
                     )
-                    if multi_turn
-                    else raw_transcript
-                )
-                tag_rule = (
-                    " Keep every [square bracket] delivery/audio tag in place and translate ALL spoken dialogue "
-                    f"outside brackets into natural {target_lang}."
-                    if use_tags
-                    else f" Translate ALL spoken dialogue into natural {target_lang}."
-                )
-                speaker_rule = (
-                    " Preserve every 'speakerN:' prefix and turn boundary exactly (one turn per line)."
-                    if multi_turn
-                    else ""
-                )
-                translated_raw = server.chat_text(
-                    source_formatted,
-                    system=(
-                        f"Translate the following speech transcript into {target_lang}.{speaker_rule}{tag_rule} "
-                        "Do not leave spoken dialogue in the source language. Return only the translated transcript."
-                    ),
-                    max_tokens=max(2048, min(8192, len(source_formatted) * 3 + 512)),
-                    temperature=0.0,
-                )
-                normalized_tr = re.sub(
-                    r"(?im)^\s*speaker\s*(\d+)\s*[:：]\s*",
-                    r"[speaker:\1] ",
-                    translated_raw or "",
-                )
-                tr_turns = parse_zonos3_transcript(normalized_tr or raw_transcript)
-                segments = build_zonos3_segments(tr_turns, duration, include_tags=use_tags or bool(custom_inst))
-                if len(aligned_bounds) == len(segments):
-                    for seg, (s_t, e_t) in zip(segments, aligned_bounds):
-                        if e_t > s_t:
-                            seg["start"], seg["end"] = round(s_t, 3), round(e_t, 3)
-                for idx, seg in enumerate(segments):
-                    seg["translated_text"] = seg.get("text") or ""
-                    if idx < len(src_turns):
-                        seg["source_text"] = src_turns[idx].tagged_text if use_tags else src_turns[idx].plain_text
-                if aligned_words:
-                    segments = _attach_segment_words(segments, aligned_words)
-                regen_script = format_turns_as_drama3_script(tr_turns, include_tags=True)
-                full_text = regen_script if (use_speakers or len(tr_turns) > 1) else (translated_raw or raw_transcript)
+                    for t, tr in zip(src_turns, tr_lines)
+                ]
+                regen_script = format_turns_as_drama3_script(tr_regen_turns, include_tags=True)
+                translated_full = regen_script if use_speakers else "\n".join(tr for tr in tr_lines if tr)
                 return TranscriptionResult(
-                    text=full_text,
+                    text=translated_full,
                     language=target_lang,
                     segments=segments,
                     words=aligned_words,
@@ -533,20 +687,13 @@ def transcribe_audio(
                     vocals_path=vocals_out,
                     background_path=bg_out,
                     regenerable_script=regen_script,
-                    translated_text=full_text,
+                    translated_text=translated_full,
+                    source_text=source_script,
                 )
 
-            segments = build_zonos3_segments(src_turns, duration, include_tags=use_tags or bool(custom_inst))
-            if len(aligned_bounds) == len(segments):
-                for seg, (s_t, e_t) in zip(segments, aligned_bounds):
-                    if e_t > s_t:
-                        seg["start"], seg["end"] = round(s_t, 3), round(e_t, 3)
-            if aligned_words:
-                segments = _attach_segment_words(segments, aligned_words)
             regen_script = format_turns_as_drama3_script(src_turns, include_tags=True)
-            full_text = regen_script if (use_speakers or len(src_turns) > 1) else raw_transcript
             return TranscriptionResult(
-                text=full_text,
+                text=source_script,
                 language=raw_lang,
                 segments=segments,
                 words=aligned_words,
@@ -554,6 +701,7 @@ def transcribe_audio(
                 vocals_path=vocals_out,
                 background_path=bg_out,
                 regenerable_script=regen_script,
+                source_text=source_script,
             )
 
         if engine in CLOUD_ASR_ENGINES:

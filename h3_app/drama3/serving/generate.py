@@ -666,6 +666,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         raise H3Error("That line changed since it was generated. Generate speech, then choose the line again.")
     takes: dict[int, Take] = {}
     invalid_cached: dict[int, str] = {}
+    server_fps = float(getattr(server, "frames_per_second", FRAMES_PER_SECOND) or FRAMES_PER_SECOND)
     for chunk in chunks:
         if chunk.index in forced_indices:
             continue
@@ -673,7 +674,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if saved is not None:
             try:
                 check = audio.check_take(*saved, expected_seconds(chunk.text),
-                                         max_seconds=budget(chunk) / FRAMES_PER_SECOND)
+                                         max_seconds=budget(chunk) / server_fps)
             except ValueError as exc:
                 invalid_cached[chunk.index] = str(exc)
                 continue
