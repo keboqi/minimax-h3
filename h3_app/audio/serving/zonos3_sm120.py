@@ -8,6 +8,15 @@ import math
 from pathlib import Path
 import sys
 
+if __name__ == "__main__":
+    if __package__:
+        from .zonos3_native import main as _native_main
+    else:
+        from zonos3_native import main as _native_main
+
+    _native_main(require_sm120=True)
+    raise SystemExit(0)
+
 import torch
 import triton
 import triton.language as tl
@@ -210,26 +219,25 @@ def install():
 
 def cached_args(argv, args):
     """Skip Hub requests on repeat starts, but only for a complete native snapshot."""
-    from huggingface_hub import try_to_load_from_cache
-    from zonos3.hub import DEFAULT_REPO_ID, NATIVE_FOLDER, required_files
+    if __package__:
+        from .zonos3_native import resolve_cached_native_dir
+    else:
+        from zonos3_native import resolve_cached_native_dir
+
+    from zonos3.hub import DEFAULT_REPO_ID
 
     if args.artifact != DEFAULT_REPO_ID or args.revision or Path(args.artifact).is_dir():
         return argv
-    config = try_to_load_from_cache(args.artifact, f"{NATIVE_FOLDER}/config.json")
-    if isinstance(config, str):
-        folder = Path(config).parent
-        needed = (*required_files(args.precision), "wave_encoder.safetensors")
-        if all((folder / name).is_file() for name in needed):
-            return [*argv, "--artifact", str(folder)]
+    folder = resolve_cached_native_dir(args.artifact, args.precision)
+    if folder is not None:
+        return [*argv, "--artifact", str(folder)]
     return argv
 
 
 if __name__ == "__main__":
-    from zonos3 import serve
+    if __package__:
+        from .zonos3_native import main as _native_main
+    else:
+        from zonos3_native import main as _native_main
 
-    args = serve.parse_args()
-    if args.precision != "nvfp4" or len(args.devices) != 1 or torch.cuda.get_device_capability(args.devices[0]) != (12, 0):
-        raise SystemExit("SM120 adapter requires a single SM120 GPU and native NVFP4 weights")
-    torch.cuda.set_device(args.devices[0])
-    install()
-    serve.main(cached_args(sys.argv[1:], args))
+    _native_main(require_sm120=True)

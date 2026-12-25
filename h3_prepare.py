@@ -303,14 +303,28 @@ def prepare_zonos3_checkpoint(runtime) -> None:
             ram=True,
         )
     else:
-        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
-        from huggingface_hub import snapshot_download
+        from h3_app.audio.serving.zonos3_native import resolve_cached_native_dir
 
         precision = server.settings.precision
         artifact = server.settings.native_artifact
         if Path(artifact).is_dir():
             log(f"ZONOS3-Small: using local native artifact {artifact}")
             return
+        cached_native = resolve_cached_native_dir(artifact, precision)
+        if cached_native is not None:
+            log(f"ZONOS3-Small ({artifact}, precision={precision}) checkpoint: ready at {cached_native}")
+            return
+        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+        from huggingface_hub import snapshot_download
+
+        hf_home = os.environ.get("HF_HOME", "").strip()
+        extra_dl_kwargs = {}
+        if hf_home.startswith("/tmp") and not (
+            os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip() or os.environ.get("HF_HUB_CACHE", "").strip()
+        ):
+            persistent_hf = server.cache_dir / "hf_hub"
+            persistent_hf.mkdir(parents=True, exist_ok=True)
+            extra_dl_kwargs["cache_dir"] = str(persistent_hf)
         log(f"ZONOS3-Small ({artifact}, precision={precision}) checkpoint for zonos3-serve: checking")
         snapshot_download(
             repo_id=artifact,
@@ -322,6 +336,7 @@ def prepare_zonos3_checkpoint(runtime) -> None:
                 )
             ],
             token=token or None,
+            **extra_dl_kwargs,
         )
 
 

@@ -505,9 +505,15 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
         assert Path(cmd[1]).name == "zonos3_sm120.py"
         assert Path(cmd[1]).is_file()
         assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir / "sm120")
+        assert launched["env"]["TRITON_CACHE_DIR"] == str(srv.cache_dir / "triton-sm120")
+        assert launched["env"]["CUDA_CACHE_PATH"] == str(srv.cache_dir / "cuda-sm120")
     else:
-        assert cmd[1:3] == ["-m", "zonos3.serve"]
+        assert Path(cmd[1]).name == "zonos3_native.py"
+        assert Path(cmd[1]).is_file()
         assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir)
+        assert launched["env"]["TRITON_CACHE_DIR"] == str(srv.cache_dir / "triton")
+        assert launched["env"]["CUDA_CACHE_PATH"] == str(srv.cache_dir / "cuda")
+    assert launched["env"]["CUDA_CACHE_MAXSIZE"] == "2147483648"
     srv.process = None
 
 
@@ -2755,4 +2761,89 @@ def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_a
     ss_paused_dur = len(ss_renderer.tidied_take_samples(take_paused)) / float(rate)
     assert 2.25 <= ss_plain_dur <= 2.75
     assert 3.30 <= ss_paused_dur <= 3.85
+
+
+def test_zonos3_native_cached_snapshot_resolution_hot_manifest_and_bulk_windowing(tmp_path: Path, monkeypatch):
+    from h3_app.audio.serving import zonos3_native
+    from h3_requirements import zonos3_install_commands
+
+    # 1. `zonos3_install_commands` precompiles `.pyc` bytecode at install time for faster post-reboot imports
+    install_cmds = zonos3_install_commands(tmp_path / "venv", "uv")
+    pip_cmd = next(c for c in install_cmds if "install" in c)
+    assert "--compile-bytecode" in pip_cmd
+
+    # 2. Pure-filesystem HF Hub snapshot resolution locates a complete native `zonos3/` artifact without Hub network calls
+    hub_root = tmp_path / "hf_hub"
+    repo_dir = hub_root / "models--Zyphra--ZONOS3-Small"
+    rev = "39209811e793187767dc8cd633aee2314c5b44ae"
+    (repo_dir / "refs").mkdir(parents=True)
+    (repo_dir / "refs" / "main").write_text(rev + "\n", encoding="utf-8")
+    snap_zonos = repo_dir / "snapshots" / rev / "zonos3"
+    snap_zonos.mkdir(parents=True)
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_root))
+    monkeypatch.setenv("ZONOS3_CACHE", str(tmp_path / "zonos_cache"))
+
+    for fname in (*zonos3_native.SHARED_REQUIRED_FILES, "lm_experts_nvfp4.safetensors"):
+        (snap_zonos / fname).write_bytes(b"{}")
+    (snap_zonos / "config.json").write_text(
+        json.dumps({"model": {"wave_encoder": "wave_encoder.safetensors"}}),
+        encoding="utf-8",
+    )
+    # Missing `wave_encoder.safetensors` declared in `config.json` -> incomplete, returns None
+    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4") is None
+
+    # Once `wave_encoder.safetensors` is present -> resolves exact local directory
+    (snap_zonos / "wave_encoder.safetensors").write_bytes(b"0123")
+    resolved = zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4")
+    assert resolved == snap_zonos.resolve()
+    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "q8") is None
+    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4", revision="custom-branch") is None
+
+    # 3. Ephemeral `/tmp` `HF_HOME` routes missing native cache downloads to persistent `cache_dir / "hf_hub"`
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_Q8))
+    launched: dict = {}
+
+    class _FakeProc:
+        pid = 54321
+        returncode = None
+
+        def poll(self):
+            return None
+
+    monkeypatch.setenv("HF_HOME", "/tmp/ephemeral-hf")
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (9, 0))
+    monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (70000, 81920, ""))
+    monkeypatch.setattr(
+        "h3_app.audio.serving.zonos3_client.subprocess.Popen",
+        lambda cmd, **kw: launched.update(cmd=cmd, env=kw.get("env") or {}) or _FakeProc(),
+    )
+    monkeypatch.setattr(srv, "healthy", lambda: True)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)
+    srv.ensure_ready(lambda: None, evict=False)
+    assert launched["env"]["HF_HUB_CACHE"] == str(srv.cache_dir / "hf_hub")
+    srv.process = None
+
+    # 4. `PinnedGpuBulkLoader.coalesce_windows` merges adjacent small tensors into 16 MiB windows and splits large tensors
+    entries = [
+        (1024, 4096, "t0"),
+        (1024 + 4096, 8192, "t1"),
+        (1024 + 12288, 20 << 20, "t2"),
+    ]
+    windows = zonos3_native.PinnedGpuBulkLoader.coalesce_windows(entries, chunk_bytes=16 << 20)
+    assert len(windows) == 2
+    w0_off, w0_len, w0_slices = windows[0]
+    w1_off, w1_len, w1_slices = windows[1]
+    assert w0_off == 1024 and w0_len == (16 << 20)
+    assert [s[0] for s in w0_slices] == ["t0", "t1", "t2"]
+    assert w1_off == 1024 + (16 << 20)
+    assert w1_slices == [("t2", 0, (16 << 20) - 12288, (20 << 20) - ((16 << 20) - 12288))]
+    assert w0_len + w1_len == 4096 + 8192 + (20 << 20)
+
 

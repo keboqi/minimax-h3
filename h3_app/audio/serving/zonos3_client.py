@@ -853,6 +853,30 @@ class Zonos3Server:
             report=progress,
         )
 
+    def _schedule_venv_bytecode_warmup(self, python: Path) -> None:
+        """Compile missing `.pyc` files once in the background for older venvs so cold reboots import fast."""
+        marker = self.venv_dir / ".h3-pyc-ready"
+        lib_dir = self.venv_dir / "lib"
+        if marker.is_file() or not python.is_file() or not lib_dir.is_dir():
+            return
+
+        def _compile_bg() -> None:
+            try:
+                jobs = max(1, min(8, os.cpu_count() or 4))
+                subprocess.run(
+                    [str(python), "-m", "compileall", "-q", "-j", str(jobs), str(lib_dir)],
+                    env=worker_env.worker_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=300,
+                    check=False,
+                )
+                marker.write_text("ok\n", encoding="utf-8")
+            except OSError:
+                pass
+
+        threading.Thread(target=_compile_bg, name="zonos3-pyc-warm", daemon=True).start()
+
     def _ensure_vllm_venv(self, progress: Callable[[str], None]) -> Path:
         ref = vllm_omni_ref()
         return worker_env.prepare_venv(
@@ -1484,13 +1508,35 @@ if marker not in txt:
                     self._ensure_vllm_prequant_backbone_patch(vllm_python, _emit)
                 log_path = self.data_dir / "zonos3_vllm_omni.log"
             else:
+                from .zonos3_native import resolve_cached_native_dir
+
                 python = self._ensure_venv(_emit)
                 model_artifact = self.settings.native_artifact
-                entry = ["-m", "zonos3.serve"]
-                if supports_sm120_native(detect_gpu_compute_cap(), self.settings.precision, self.settings.devices):
-                    entry = [str(Path(__file__).with_name("zonos3_sm120.py").resolve())]
+                cap = detect_gpu_compute_cap()
+                is_sm120 = supports_sm120_native(cap, self.settings.precision, self.settings.devices)
+                entry_script = "zonos3_sm120.py" if is_sm120 else "zonos3_native.py"
+                entry = [str(Path(__file__).with_name(entry_script).resolve())]
+                if is_sm120:
                     env["QUACK_CACHE_DIR"] = str(self.cute_cache_dir / "sm120")
                     env["TRITON_CACHE_DIR"] = str(self.cache_dir / "triton-sm120")
+                    cuda_cache_dir = self.cache_dir / "cuda-sm120"
+                else:
+                    env["TRITON_CACHE_DIR"] = str(self.cache_dir / "triton")
+                    cuda_cache_dir = self.cache_dir / "cuda"
+                cuda_cache_dir.mkdir(parents=True, exist_ok=True)
+                env["CUDA_CACHE_PATH"] = str(cuda_cache_dir)
+                env.setdefault("CUDA_CACHE_MAXSIZE", "2147483648")
+                env["TORCHINDUCTOR_CACHE_DIR"] = str(self.cache_dir / "torchinductor")
+                # Keep native Hub downloads on persistent storage when HF_HOME points to ephemeral /tmp (e.g. Modal).
+                hf_home_raw = str(env.get("HF_HOME") or "").strip()
+                if (
+                    hf_home_raw.startswith("/tmp")
+                    and not str(env.get("HUGGINGFACE_HUB_CACHE") or env.get("HF_HUB_CACHE") or "").strip()
+                    and resolve_cached_native_dir(model_artifact, self.settings.precision) is None
+                ):
+                    persistent_hf = self.cache_dir / "hf_hub"
+                    persistent_hf.mkdir(parents=True, exist_ok=True)
+                    env["HF_HUB_CACHE"] = str(persistent_hf)
                 cmd = [
                     str(python),
                     *entry,
@@ -1635,6 +1681,8 @@ if marker not in txt:
                             f"{cause_block}Tail of {log_path}:\n{tail}"
                         )
                     if self.healthy():
+                        if target_backend == BACKEND_ZONOS3_SERVE:
+                            self._schedule_venv_bytecode_warmup(self.venv_dir / "bin" / "python")
                         persist_caches()
                         _emit(f"ZONOS3-Small ({self.label}) ready · {_vram_disk_summary(self.data_dir)}")
                         return
@@ -1652,7 +1700,7 @@ if marker not in txt:
                             progress(msg)
                             last_reported_msg = msg
                         last_report_at = now
-                    time.sleep(1.0)
+                    time.sleep(0.2)
                 if retry_needed:
                     continue
                 self.stop()
@@ -2307,6 +2355,8 @@ if marker not in txt:
                     from tokenizers import Tokenizer
 
                     tk = Tokenizer.from_file(str(tok_path))
+                    if not hasattr(tk, "token_to_id") and hasattr(tk, "compile"):
+                        tk = tk.compile()
                     bos_id = tk.token_to_id("<|zonos_bos|>")
                     bpe_offset = 0 if bos_id == 2 else 4
                     self._local_bpe_tokenizer = (tk, bpe_offset)

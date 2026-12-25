@@ -54,5 +54,13 @@ def test_native_soundstage_and_dubbing(tmp_path, monkeypatch):
     draft.segments = [segment]
     draft.save()
     line = pipeline._Line(0, segment, Path(voice.audio), voice.transcript)
-    list(pipeline._synthesize([line], pipeline.DubRequest(draft.id), draft, runtime=runtime, free_gpu=free_gpu))
+    list(
+        pipeline._synthesize(
+            [line],
+            pipeline.DubRequest(draft.id, tts_engine=DEFAULT_SPEECH_ENGINE),
+            draft,
+            runtime=runtime,
+            free_gpu=free_gpu,
+        )
+    )
     assert line.take is not None and line.take.size, line.note

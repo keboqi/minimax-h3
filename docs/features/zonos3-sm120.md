@@ -2,7 +2,7 @@
 
 New Soundstage projects use ZONOS3-Small for voice design and speech. GPU-enabled Dubbing defaults to it for transcription and dub generation. Saved engine choices, explicit backend settings and remote URLs take precedence.
 
-The default local backend is native. H100 and H200 run the official `zonos3.serve` module directly. A single SM120 GPU with NVFP4 uses the adapter below. Other detected local GPU configurations fall back to vLLM-Omni.
+The default local backend is native (`h3_app/audio/serving/zonos3_native.py`). H100 and H200 run the Hopper CuTe DSL kernels with vectorized NVFP4 MoE repacking, while a single SM120 GPU with NVFP4 installs the SM120 adapter (`zonos3_sm120.py`). Both paths share offline local snapshot resolution, persistent CuTe/Triton/CUDA ComputeCache directories, cold-reboot library prefetching (`hot_files.json`), zero-page-fault pinned-ring bulk safetensors streaming, and lazy fallback codec-encoder loading when `wave_encoder.safetensors` is present. Other detected local GPU configurations fall back to vLLM-Omni.
 
 On Linux, choose **Native zonos3-serve**, **NVFP4**, model `Zyphra/ZONOS3-Small`, one device and an empty URL in System settings. An explicit vLLM-Omni choice stays active. New single-device SM120 NVFP4 configurations default to the native engine. Startup requires enough free GPU memory for weights, KV pages, graphs and the codec. The 16-stream, 1024-page configuration used about 64 GiB on a 96 GB RTX PRO 6000 Server Edition.
 

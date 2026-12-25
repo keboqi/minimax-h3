@@ -1034,7 +1034,8 @@ def zonos3_install_commands(
     uv_cmd = [uv] if isinstance(uv, str) else list(uv)
     return [
         [*uv_cmd, "venv", "--managed-python", "--python", ZONOS3_PYTHON, "--seed", str(base)],
-        [*uv_cmd, "pip", "install", "--python", python, "--extra-index-url", ZONOS3_TORCH_INDEX,
+        [*uv_cmd, "pip", "install", "--python", python, "--compile-bytecode",
+         "--extra-index-url", ZONOS3_TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", ZONOS3_TORCH, pkg],
         [python, "-c", ZONOS3_SMOKE],
     ]
