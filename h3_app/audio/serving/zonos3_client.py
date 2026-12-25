@@ -79,6 +79,9 @@ ZONOS3_DEFAULT_TOP_P = 0.69
 ZONOS3_DEFAULT_TOP_K = 80
 ZONOS3_DEFAULT_REPETITION_PENALTY = 2.4
 ZONOS3_STUDIO_INSTRUCTION = "Close-miked delivery at full bandwidth in a professional recording studio."
+ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION = (
+    f"{ZONOS3_STUDIO_INSTRUCTION} Dry acoustics with no background noise or room reverb."
+)
 # Official Zyphra ZONOS3-Small ASR / translation system instructions (`zonos3/prompt.py`)
 ZONOS3_SPEAKER_LABEL_INSTRUCTION = "Label each speaker turn as [speaker:k]."
 ZONOS3_TRANSLATE_INSTRUCTION = "Translate the speech into {language}."
@@ -115,12 +118,81 @@ def _asr_max_tokens(duration_seconds: float, *, descriptive: bool = False) -> in
         return int(max(256, min(4096, 128 + 20 * dur)))
     return int(max(160, min(4096, 64 + 12 * dur)))
 _ENV_ACOUSTIC_RE = re.compile(
-    r"\b(studio|close[- ]?mik\w*|clean|dry|noise|noisy|silent|quiet|room|reverb|echo|hall|"
-    r"phone|telephone|radio|walkie|intercom|megaphon\w*|lo[- ]?fi|vintage|static|hiss|"
-    r"outdoor|street|crowd|cafe|rain|wind|background|ambien\w*|asmr|podcast|broadcast)\b|"
-    r"(录音棚|无噪音|干净|贴麦|近麦|室内|混响|电话|对讲机|背景音|环境音|街头|户外)",
+    r"(?:"
+    r"\bclose[- ]?(?:to\s+the\s+)?mi(?:c|k\w*)\b|"
+    r"\bfull[- ]?bandwidth\b|"
+    r"\b(?:clean,?\s+)?dry\s+(?:studio|room|recording|speech|acoustic\w*|booth|space|voice\w*)\b|"
+    r"\bacoustically\s+(?:dry|dead|treated|isolated)\b|"
+    r"\b(?:recording|broadcast|professional)\s+studio\b|"
+    r"\b(?:voiceover|vocal|studio)\s+booth\b|"
+    r"\b(?:no|zero|without|free\s+of)\s+(?:background\s+|room\s+|ambient\s+)?(?:noise|music|reverb\w*|ambien\w*|echo\w*)\b|"
+    r"\b(?:reverb\w*|echo\w*|hall|roomy|phone|telephone|walkie|intercom|megaphon\w*|lo[- ]?fi|vintage|static|hiss|noisy|"
+    r"outdoor\w*|street|crowd|cafe|rain|wind|ambien\w*|asmr|far[- ]?field)\b|"
+    r"\bradio(?!\s+(?:host|announcer|presenter|personality|dj|voice))\b|"
+    r"\bdistant\s+(?:mic\w*|array|room|voices)\b|"
+    r"\bbackground\s+(?:noise|music|chatter|sound\w*|voices|hum|ambien\w*)\b|"
+    r"\b(?:lively|small|large)\s+room\b"
+    r")|"
+    r"(录音棚|无噪音|贴麦|近麦|干声|混响|回声|电话|对讲机|背景音|环境音|街头|户外)",
     re.IGNORECASE,
 )
+_QWEN_CLEAN_STUDIO_SUFFIX_RE = re.compile(
+    r"(?:^|(?<=[.!?。！？])\s*)clean\s+studio\s+recording\.?\s*$",
+    re.IGNORECASE,
+)
+_QWEN_VOICE_HEADER_RE = re.compile(
+    r"^(a\s+(?:fe)?male\s+voice|a\s+(?:girl|boy)['\u2019]s\s+voice|an\s+androgynous\s+voice)\s*:\s*",
+    re.IGNORECASE,
+)
+_VOICE_DESC_LANG_OR_ACCENT_RE = re.compile(
+    r"\b("
+    r"mandarin|putonghua|chinese|cantonese|japanese|korean|english|british|american|australian|aussie|"
+    r"scottish|irish|welsh|rp\b|received\s+pronunciation|french|german|spanish|italian|portuguese|"
+    r"russian|arabic|hindi|urdu|bengali|tamil|telugu|marathi|thai|vietnamese|indonesian|malay|"
+    r"tagalog|filipino|turkish|polish|dutch|swedish|danish|norwegian|finnish|czech|slovak|romanian|"
+    r"hungarian|ukrainian|greek|hebrew|persian|farsi|swahili|accent\w*|dialect\w*|bilingual"
+    r")\b|"
+    r"(普通话|中文|国语|粤语|日语|韩语|英语|法语|德语|西班牙语|俄语)",
+    re.IGNORECASE,
+)
+# Official 43 opt-in languages supported by `zyphra_textnorm` (`zonos3/textnorm.py`)
+_ZONOS3_TEXTNORM_CODES: frozenset[str] = frozenset({
+    "ar", "bg", "bn", "cs", "da", "de", "el", "en", "es", "fi", "fr", "gu", "he", "hi", "hu",
+    "id", "it", "ja", "ka", "kn", "ko", "ml", "mr", "ms", "nb", "nl", "or", "pa", "pl", "pt",
+    "ro", "ru", "sk", "sv", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "zh",
+})
+_ZONOS3_TEXTNORM_NAMES: dict[str, str] = {
+    "english": "en", "german": "de", "spanish": "es", "french": "fr", "italian": "it",
+    "portuguese": "pt", "japanese": "ja", "chinese": "zh", "mandarin": "zh", "mandarin chinese": "zh",
+    "simplified chinese": "zh", "traditional chinese": "zh", "简体中文": "zh", "中文": "zh",
+    "korean": "ko", "dutch": "nl", "polish": "pl", "turkish": "tr", "ukrainian": "uk",
+    "czech": "cs", "danish": "da", "finnish": "fi", "greek": "el", "norwegian": "nb",
+    "bokmål": "nb", "norwegian bokmål": "nb", "no": "nb", "romanian": "ro", "slovak": "sk",
+    "bulgarian": "bg", "hebrew": "he", "thai": "th", "tagalog": "tl", "filipino": "tl", "fil": "tl",
+    "malay": "ms", "georgian": "ka", "tamil": "ta", "gujarati": "gu", "kannada": "kn",
+    "malayalam": "ml", "punjabi": "pa", "odia": "or", "oriya": "or", "russian": "ru",
+    "swedish": "sv", "hungarian": "hu", "arabic": "ar", "vietnamese": "vi", "indonesian": "id",
+    "hindi": "hi", "bengali": "bn", "telugu": "te", "marathi": "mr", "urdu": "ur",
+}
+_ZONOS3_CODE_SPOKEN_LABELS: dict[str, str] = {
+    "zh": "crisp, natural Standard Mandarin",
+    "ja": "natural Standard Japanese",
+    "ko": "natural Standard Korean",
+    "fr": "natural French",
+    "de": "natural German",
+    "es": "natural Spanish",
+    "it": "natural Italian",
+    "pt": "natural Portuguese",
+    "ru": "natural Russian",
+    "ar": "natural Arabic",
+    "hi": "natural Hindi",
+    "nl": "natural Dutch",
+    "pl": "natural Polish",
+    "tr": "natural Turkish",
+    "vi": "natural Vietnamese",
+    "th": "natural Thai",
+    "id": "natural Indonesian",
+}
 ZONOS3_CODEC_HF_REPO = "Zyphra/ZAC-1-hf"
 ZONOS3_COMPLETE_MARKER = ".h3-complete"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -129,15 +201,106 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 ZONOS3_VLLM_IGNORE_PATTERNS = ("gguf/*", "lm/*", "autoencoder/*", "zonos3/*", "assets/*")
 
 
+def normalize_zonos3_language(language: str | None) -> str:
+    """Normalize a language name or BCP-47 tag into one of `zyphra_textnorm`'s 43 codes (or `""`).
+
+    Official `zonos3-serve` raises `ValueError: unsupported language` (HTTP 400) if `body["language"]`
+    is outside `zyphra_textnorm`'s 43 supported codes; unsupported or `"Auto"` inputs safely return `""`.
+    """
+    if language is None:
+        return ""
+    key = " ".join(str(language).strip().lower().replace("_", "-").split())
+    if not key or key == "auto":
+        return ""
+    mapped = _ZONOS3_TEXTNORM_NAMES.get(key)
+    if mapped:
+        return mapped
+    base = key.split("-", 1)[0]
+    mapped_base = _ZONOS3_TEXTNORM_NAMES.get(base, base)
+    return mapped_base if mapped_base in _ZONOS3_TEXTNORM_CODES else ""
+
+
+def _infer_spoken_language_label(preview_text: str, language: str) -> str:
+    """Return a `ZONOS3-Omni-Atlas` spoken-language phrase when needed for non-English Voice Design."""
+    code = normalize_zonos3_language(language)
+    if code and code != "en":
+        label = _ZONOS3_CODE_SPOKEN_LABELS.get(code)
+        if label:
+            return label
+        raw = " ".join(str(language or "").split()).strip()
+        if raw and raw.lower() != "auto":
+            return f"natural {raw}"
+    sample = str(preview_text or "")
+    if re.search(r"[\u3040-\u30ff]", sample):
+        return _ZONOS3_CODE_SPOKEN_LABELS["ja"]
+    if re.search(r"[\uac00-\ud7af]", sample):
+        return _ZONOS3_CODE_SPOKEN_LABELS["ko"]
+    if re.search(r"[\u3400-\u9fff]", sample):
+        return _ZONOS3_CODE_SPOKEN_LABELS["zh"]
+    return ""
+
+
 def ensure_zonos3_studio_instruction(description: str) -> str:
-    """Append Zyphra's official clean-studio recording instruction when a voice design brief omits acoustics."""
+    """Append Zyphra's official clean-studio recording instruction when a voice design brief omits acoustics.
+
+    Upgrades Qwen-style generic trailing `"Clean studio recording."` boilerplate to Zyphra's full
+    close-miked, full-bandwidth, dry, zero-noise studio anchor (`ZONOS3-Omni-Atlas` + Zyphra blog)
+    while leaving explicit dry-studio or intentional room/device/ambience briefs untouched.
+    """
     cleaned = " ".join(str(description or "").split()).strip()
     if not cleaned:
-        return ZONOS3_STUDIO_INSTRUCTION
-    if _ENV_ACOUSTIC_RE.search(cleaned):
+        return ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
+    stripped_qwen = _QWEN_CLEAN_STUDIO_SUFFIX_RE.sub("", cleaned).strip()
+    if stripped_qwen != cleaned:
+        if not stripped_qwen:
+            return ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
+        if _ENV_ACOUSTIC_RE.search(stripped_qwen):
+            return cleaned
+        cleaned = stripped_qwen
+    elif _ENV_ACOUSTIC_RE.search(cleaned):
         return cleaned
     sep = " " if cleaned[-1] in ".!?。！？" else ". "
-    return f"{cleaned}{sep}{ZONOS3_STUDIO_INSTRUCTION}"
+    return f"{cleaned}{sep}{ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION}"
+
+
+def format_zonos3_voice_design_instructions(
+    description: str,
+    *,
+    preview_text: str = "",
+    language: str = "",
+) -> str:
+    """Format a Voice Design brief to match ZONOS3-Small's `ZONOS3-Omni-Atlas` training prompts.
+
+    1. Converts Qwen-style `"A female voice: ..."` headers into `"Create a female voice, ..."`
+       (matching HF `Zyphra/ZONOS3-Small` and `ZONOS3-Omni-Atlas` `voice_prompts`).
+    2. Grounds cross-lingual spoken language inside `instructions` when `description` is written in
+       English without naming the target language/accent (since ZONOS3-Small's `language` API field
+       only runs `zyphra_textnorm` and adds zero prompt tokens).
+    3. Ensures full close-miked, full-bandwidth, dry, zero-noise studio acoustics unless an
+       intentional environment/device was requested.
+    """
+    cleaned = " ".join(str(description or "").split()).strip()
+    if not cleaned:
+        return ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
+
+    stripped = _QWEN_CLEAN_STUDIO_SUFFIX_RE.sub("", cleaned).strip() or cleaned
+    m = _QWEN_VOICE_HEADER_RE.match(stripped)
+    if m:
+        head = m.group(1)
+        head_lower = head[0].lower() + head[1:]
+        tail = stripped[m.end() :].lstrip()
+        if tail:
+            stripped = f"Create {head_lower}, {tail}"
+        else:
+            stripped = f"Create {head_lower}."
+
+    if not _VOICE_DESC_LANG_OR_ACCENT_RE.search(stripped):
+        spoken_lang = _infer_spoken_language_label(preview_text, language)
+        if spoken_lang:
+            sep = " " if stripped[-1] in ".!?。！？" else ". "
+            stripped = f"{stripped}{sep}Speaking {spoken_lang}."
+
+    return ensure_zonos3_studio_instruction(stripped)
 
 
 def zonos3_preset_sampling(
@@ -222,8 +385,9 @@ def zonos3_sampling_params(
         params["seed"] = int(seed)
     if str(instructions or "").strip():
         params["instructions"] = str(instructions).strip()
-    if str(language or "").strip() and str(language).strip().lower() != "auto":
-        params["language"] = str(language).strip()
+    norm_lang = normalize_zonos3_language(language)
+    if norm_lang:
+        params["language"] = norm_lang
     if pauses:
         params["pauses"] = True
     return params
@@ -1582,8 +1746,8 @@ if marker not in txt:
         instructions = str(sampling.get("instructions") or "").strip()
         if instructions:
             body["instructions"] = instructions
-        language = str(sampling.get("language") or "").strip()
-        if language and language.lower() != "auto":
+        language = normalize_zonos3_language(sampling.get("language"))
+        if language:
             body["language"] = language
         if sampling.get("pauses"):
             body["pauses"] = True
@@ -1749,6 +1913,7 @@ if marker not in txt:
         instructions: str = "",
         prompt: str = "",
         temperature: float = 0.0,
+        connect_timeout: float | None = None,
     ) -> str:
         """Transcribe audio via `/v1/audio/transcriptions` (`zonos3-serve`) or `/v1/chat/completions` (`vllm_omni`)."""
         path = Path(audio_path)
@@ -1799,6 +1964,7 @@ if marker not in txt:
                 task="asr",
                 pauses=pauses,
                 skip_special_tokens=False,
+                connect_timeout=connect_timeout,
             )
             return _normalize_vllm_asr_specials(raw_out)
         data: dict[str, Any] = {
@@ -1814,6 +1980,10 @@ if marker not in txt:
         if prompt.strip():
             data["prompt"] = prompt.strip()
 
+        read_timeout = max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0)))
+        req_timeout: float | tuple[float, float] = (
+            (float(connect_timeout), read_timeout) if connect_timeout is not None else read_timeout
+        )
         self._begin_request()
         try:
             with path.open("rb") as fp:
@@ -1822,7 +1992,7 @@ if marker not in txt:
                     headers=self._auth_headers(),
                     files={"file": (path.name, fp, "audio/wav")},
                     data=data,
-                    timeout=max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0))),
+                    timeout=req_timeout,
                 )
             if resp.status_code >= 400:
                 raise H3Error(f"ZONOS3-Small transcription failed (HTTP {resp.status_code}): {resp.text[:400]}")
@@ -1970,6 +2140,7 @@ if marker not in txt:
         task: str = "chat",
         pauses: bool = False,
         skip_special_tokens: bool | None = None,
+        connect_timeout: float | None = None,
     ) -> str:
         """Call `POST /v1/chat/completions` with audio input for freeform audio QA/analysis, ASR, or structured JSON."""
         messages: list[dict[str, Any]] = []
@@ -2015,6 +2186,10 @@ if marker not in txt:
         elif task and task != "chat":
             body["task"] = task
 
+        read_timeout = max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0)))
+        req_timeout: float | tuple[float, float] = (
+            (float(connect_timeout), read_timeout) if connect_timeout is not None else read_timeout
+        )
         self._begin_request()
         try:
             headers = {"Content-Type": "application/json", **self._auth_headers()}
@@ -2022,7 +2197,7 @@ if marker not in txt:
                 f"{self.base_url}/v1/chat/completions",
                 headers=headers,
                 json=body,
-                timeout=max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0))),
+                timeout=req_timeout,
             )
             if resp.status_code >= 400:
                 raise H3Error(f"ZONOS3-Small audio chat failed (HTTP {resp.status_code}): {resp.text[:400]}")
@@ -2054,6 +2229,7 @@ if marker not in txt:
         system: str = "",
         max_tokens: int = 4096,
         temperature: float = 0.0,
+        connect_timeout: float | None = None,
     ) -> str:
         """Call text-only `POST /v1/chat/completions` on ZONOS3-Small (e.g. translating diarized ASR transcripts)."""
         messages: list[dict[str, Any]] = []
@@ -2075,6 +2251,10 @@ if marker not in txt:
                     "max_tokens": int(max_tokens),
                 }
             ]
+        read_timeout = max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0)))
+        req_timeout: float | tuple[float, float] = (
+            (float(connect_timeout), read_timeout) if connect_timeout is not None else read_timeout
+        )
         self._begin_request()
         try:
             headers = {"Content-Type": "application/json", **self._auth_headers()}
@@ -2082,7 +2262,7 @@ if marker not in txt:
                 f"{self.base_url}/v1/chat/completions",
                 headers=headers,
                 json=body,
-                timeout=max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0))),
+                timeout=req_timeout,
             )
             if resp.status_code >= 400:
                 raise H3Error(f"ZONOS3-Small text chat failed (HTTP {resp.status_code}): {resp.text[:400]}")
@@ -2149,8 +2329,11 @@ __all__ = [
     "ZONOS3_DEFAULT_TOP_P",
     "ZONOS3_FRAME_RATE",
     "ZONOS3_STUDIO_INSTRUCTION",
+    "ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION",
     "Zonos3Server",
     "ensure_zonos3_studio_instruction",
+    "format_zonos3_voice_design_instructions",
+    "normalize_zonos3_language",
     "release_zonos3_for_job",
     "shared_zonos3_server",
     "stop_zonos3_server",

@@ -81,7 +81,13 @@ class VoiceHandlers:
                 yield gr.skip(), gr.skip(), f"Preparing ZONOS3-Small voice design on {backend_label}."
                 audio = transcript = None
                 settings = (engine, temperature, top_p, top_k, max_frames)
-                for update in self._batch_references({0: (description, preview_text)}, settings, parallel=1):
+                for update in self._batch_references(
+                    {0: (description, preview_text)},
+                    settings,
+                    parallel=2,
+                    languages={0: language},
+                    candidates_per_voice=2,
+                ):
                     if isinstance(update, voice_design.DesignResult):
                         if not update.audio:
                             raise H3Error(update.error or "ZONOS3-Small Voice Design returned no audio.")
@@ -210,7 +216,7 @@ class VoiceHandlers:
             sounds[-1] = "Skipped: Basic scripts do not use sounds."
         yield (*voices, *sounds, f"Preparation finished.\n\nSpeaker voices: {voices[-1]}\n\nSounds: {sounds[-1]}")
 
-    def _batch_references(self, briefs, settings, parallel):
+    def _batch_references(self, briefs, settings, parallel, **zonos3_kwargs):
         from h3_models import resolve_hf_token
 
         engine, temperature, top_p, top_k, max_frames = settings
@@ -222,7 +228,7 @@ class VoiceHandlers:
                 briefs, request, runtime, services, free_gpu=self.free_comfy_vram, hf_token=token)
         return voice_design.generate_zonos3_references(
             briefs, runtime, services, temperature=temperature, top_p=top_p, top_k=top_k,
-            parallel=parallel, free_gpu=self.free_comfy_vram, hf_token=token)
+            parallel=parallel, free_gpu=self.free_comfy_vram, hf_token=token, **zonos3_kwargs)
 
     def _generate_cast_designs(self, targets, settings, parallel, updates, frame, failed):
         engine = settings[0]
@@ -230,12 +236,20 @@ class VoiceHandlers:
         name = voice_design.ENGINE_ZONOS3 if engine == "zonos3_small" else engine
         location = backend if engine == voice_design.ENGINE_DRAMA3 else f"{name} ({backend})"
         briefs = {speaker: (description, preview) for speaker, description, preview, _language in targets}
+        zonos3_kwargs = (
+            {}
+            if engine == voice_design.ENGINE_DRAMA3
+            else {
+                "languages": {speaker: lang for speaker, _desc, _prev, lang in targets},
+                "candidates_per_voice": 2,
+            }
+        )
         for speaker in briefs:
             updates[3 * speaker + 2] = f"Waiting for {name} voice design on {backend}…"
         yield frame(f"Preparing {name} voice design for {len(briefs)} speaker(s) on {backend}.")
         pending = set(briefs)
         try:
-            for result in self._batch_references(briefs, settings, parallel):
+            for result in self._batch_references(briefs, settings, parallel, **zonos3_kwargs):
                 if isinstance(result, voice_design.DesignResult):
                     speaker = result.key
                     pending.discard(speaker)

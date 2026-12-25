@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from h3_app.audio.phonemes import strip_notes
 
@@ -34,17 +34,53 @@ DESCRIPTIVE_DIARIZED_ASR_PROMPT = (
 )
 
 MIN_ZONOS3_PAUSE_SECONDS = 0.35
+ZONOS3_CLEAN_STUDIO_ACOUSTICS = "Clean, full-bandwidth studio recording."
 
 _SCOPED_OPEN_MAP: dict[str, str] = {
     "whisper": "[whispering]",
     "soft": "[softly]",
-    "emphasis": "[emphatically]",
+    "emphasis": "[emphatic]",
     "stress": "[with pointed stress]",
     "forceful": "[forcefully]",
     "fast": "[speaking quickly]",
     "slow": "[speaking slowly]",
 }
 
+_EFFECT_ACTING_MAP: dict[str, str] = {
+    "intimate_whisper": "[whispering]",
+    "megaphone": "[calling out, projecting]",
+    "stadium_announcement": "[calling out, projecting]",
+    "far": "[calling out, projecting]",
+    "monster_voice": "[low, menacing growl]",
+    "ghost_spirit": "[hushed, ethereal]",
+    "dream_sequence": "[hushed, ethereal]",
+    "giant_titan": "[deep, commanding]",
+    "ancient_god": "[deep, commanding]",
+    "fairy_tiny": "[light, bright]",
+}
+
+# Point-in-time non-speech vocal events (from Drama 3 `AUDIBLE_EVENTS` and official `zonos3/tags.py`):
+# these sound where they stand and must NEVER be hoisted to the front of a sentence.
+_AUDIBLE_EVENT_KEYS: frozenset[str] = frozenset({
+    "laugh", "laughs", "laughing", "laughter", "smalllaugh", "audiencelaughter",
+    "chuckle", "chuckles", "chuckling", "giggle", "giggles", "giggling",
+    "snicker", "snickers", "cackle", "cackles",
+    "sigh", "sighs", "sighing", "shakybreath", "breath", "breathing", "breathes",
+    "deepbreath", "heavybreath", "heavybreathing", "softinhale", "quickbreath", "softexhale",
+    "inhale", "inhales", "exhale", "exhales",
+    "gasp", "gasps", "gasping", "pant", "pants", "panting", "yawn", "yawns", "yawning",
+    "cough", "coughs", "coughing", "sneeze", "sneezes", "sniff", "sniffs", "sniffle", "sniffles",
+    "throatclearing", "clearsthroat", "clearingthroat", "snort", "snorts",
+    "scoff", "scoffs", "groan", "groans", "groaning", "grunt", "grunts", "grunting",
+    "moan", "moans", "moaning", "sob", "sobs", "sobbing", "cry", "cries", "crying",
+    "whimper", "whimpers", "whimpering", "gulp", "hiccup", "applause", "clapping",
+    "cheer", "cheers", "cheering", "hmph", "tsk", "phew", "pff", "pfft", "shh", "shush",
+})
+
+_SCOPED_PAIR_RE = re.compile(
+    r"<(whisper|soft|emphasis|stress|forceful|fast|slow)>(.*?)</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
 _SCOPED_OPEN_RE = re.compile(
     r"<(whisper|soft|emphasis|stress|forceful|fast|slow)>",
     re.IGNORECASE,
@@ -55,6 +91,10 @@ _SCOPED_CLOSE_RE = re.compile(
 )
 _PAUSE_RE = re.compile(r"<#\s*(-?\d+(?:\.\d+)?)\s*#>")
 _ZONOS3_PAUSE_RE = re.compile(r"\[pause\s*:\s*(-?\d+(?:\.\d+)?)\s*s?\]", re.IGNORECASE)
+_CONTROL_TAG_RE = re.compile(
+    r"^\[(?:(?:backchannel\s*:\s*)?speaker\s*[:\s]\s*\d{1,2}(?:\s*:[^\]]*)?|pause\s*:\s*-?\d+(?:\.\d+)?s?)\]$",
+    re.IGNORECASE,
+)
 _QUOTE_PAIRS: dict[str, str] = {
     "\u201c": "\u201d", "\u201e": "\u201c", "\u00ab": "\u00bb", "\u2039": "\u203a",
     "\u300c": "\u300d", "\u300e": "\u300f", "\u2018": "\u2019", '"': '"',
@@ -71,6 +111,17 @@ _INLINE_SPEAKER_RE = re.compile(
 )
 _REPEAT_LOOP_RE = re.compile(r"(.{4,120}?)(?:\s*\1){4,}", re.DOTALL)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_WIDE_SCRIPT_CHAR_RE = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+_SENTENCE_SPAN_RE = re.compile(
+    r".*?(?:[.!?。！？]+[\u201d\u2019\u300d\u300f\"')）]*(?=\s|$|\[|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af])|$)",
+    re.DOTALL,
+)
+_WHISPER_HINT_RE = re.compile(r"\b(whisper\w*|hush\w*|soft\w*|quiet\w*|murmur\w*)\b", re.IGNORECASE)
+_PROJECT_HINT_RE = re.compile(
+    r"\b(shout\w*|yell\w*|scream\w*|loud\w*|project\w*|call\w*|boom\w*|roar\w*|"
+    r"whisper\w*|hush\w*|soft\w*|quiet\w*)\b",
+    re.IGNORECASE,
+)
 
 
 def detect_speech_language(text: str, language_hint: str = "") -> str:
@@ -108,43 +159,299 @@ def drop_enclosing_quote(text: str) -> str:
     return cleaned[1:-1].strip() if len(cleaned) > 1 and cleaned.endswith(close) else cleaned[1:].strip()
 
 
-def adapt_drama3_text_for_zonos3(raw_text: str) -> str:
+def _smart_gap(match: re.Match[str]) -> str:
+    """Match official `zonos3/tags.py` `_gap`: insert a space only between non-CJK words."""
+    left = match.string[match.start() - 1] if match.start() > 0 else " "
+    right = match.string[match.end()] if match.end() < len(match.string) else " "
+    if not left.isspace() and not right.isspace():
+        if _WIDE_SCRIPT_CHAR_RE.match(left) or _WIDE_SCRIPT_CHAR_RE.match(right):
+            return ""
+        if right not in ",.;:!?，。；：！？)）]”’」』":
+            return " "
+    return ""
+
+
+def _is_control_tag(tag: str) -> bool:
+    return bool(_CONTROL_TAG_RE.fullmatch(tag.strip()))
+
+
+def _is_audible_event_tag(tag: str) -> bool:
+    inner = tag.strip()
+    if inner.startswith("[") and inner.endswith("]"):
+        inner = inner[1:-1]
+    key = re.sub(r"[\s_\-]+", "", inner.strip().casefold())
+    return key in _AUDIBLE_EVENT_KEYS
+
+
+def _is_delivery_cue_tag(tag: str) -> bool:
+    stripped = tag.strip()
+    if not (stripped.startswith("[") and stripped.endswith("]")):
+        return False
+    return not _is_control_tag(stripped) and not _is_audible_event_tag(stripped)
+
+
+def _has_spoken_chars(text: str) -> bool:
+    without_tags = _BRACKET_TAG_RE.sub(" ", text)
+    return any(ch.isalnum() for ch in without_tags)
+
+
+def _join_around_removed_cue(before: str, after: str) -> str:
+    left = before.rstrip()
+    right = after.lstrip()
+    if not left:
+        return right
+    if not right:
+        return left
+    if right[0] in ",.;:!?，。；：！？":
+        return f"{left}{right}"
+    if _WIDE_SCRIPT_CHAR_RE.match(left[-1]) and (
+        _WIDE_SCRIPT_CHAR_RE.match(right[0]) or right[0] in "“‘「『（("
+    ):
+        return f"{left}{right}"
+    if left[-1] in "，、。！？；：“‘「『（(":
+        return f"{left}{right}"
+    return f"{left} {right}"
+
+
+def _hoist_drama3_sentence_opening_cue(sentence: str) -> str:
+    """Move a Drama 3 post-opening delivery cue to the front of its sentence for ZONOS3-Small.
+
+    Drama 3's script rules forbid opening a line with `[cue]`, forcing writers and `lint.py`
+    to place a sentence's primary emotion cue after its opening words or first comma
+    (e.g. `I got [bursting with excitement] the job.`, `我在桥边，[urgent, low] 别走大路。`).
+    ZONOS3-Small is trained with sentence/turn delivery cues preceding the words they shape;
+    leaving the opening words un-cued makes ZONOS3-Small start in the calm reference voice's
+    neutral prosody and dampens the emotional shift.
+    """
+    lead_ws_len = len(sentence) - len(sentence.lstrip())
+    lead_ws = sentence[:lead_ws_len]
+    body = sentence[lead_ws_len:]
+    if not body:
+        return sentence
+
+    # Preserve any leading `[speaker:k]` control token at index 0.
+    speaker_prefix = ""
+    first_tag = _BRACKET_TAG_RE.match(body)
+    if first_tag and _is_control_tag(first_tag.group(0)) and "speaker" in first_tag.group(0).lower():
+        speaker_prefix = body[: first_tag.end()].rstrip() + " "
+        body = body[first_tag.end() :].lstrip()
+
+    tags = list(_BRACKET_TAG_RE.finditer(body))
+    if not tags:
+        return sentence
+
+    # If a delivery cue already stands before the first spoken character, keep native order.
+    for m in tags:
+        if _has_spoken_chars(body[: m.start()]):
+            break
+        if _is_delivery_cue_tag(m.group(0)):
+            return sentence
+
+    # Inspect the first delivery cue in this sentence.
+    first_delivery = next((m for m in tags if _is_delivery_cue_tag(m.group(0))), None)
+    if first_delivery is None:
+        return sentence
+    before = body[: first_delivery.start()]
+    after = body[first_delivery.end() :]
+    if not _has_spoken_chars(after):
+        return sentence
+    # Never hoist across an explicit `[pause:x]` gap.
+    if has_zonos3_pause_tags(before):
+        return sentence
+
+    before_plain = _BRACKET_TAG_RE.sub(" ", before).strip()
+    # Allow at most one short opening phrase/clause (<=8 words, <=12 CJK chars, <=1 internal comma).
+    wide_count = len(_WIDE_SCRIPT_CHAR_RE.findall(before_plain))
+    word_count = sum(
+        1 for tok in _WIDE_SCRIPT_CHAR_RE.sub(" ", before_plain).split() if any(c.isalnum() for c in tok)
+    )
+    trimmed_clause = before_plain.rstrip(",，、;；:：— ")
+    internal_breaks = sum(ch in ",，、;；:：—" for ch in trimmed_clause)
+    if wide_count > 12 or word_count > 8 or internal_breaks > 0:
+        return sentence
+
+    joined = _join_around_removed_cue(before, after)
+    return f"{lead_ws}{speaker_prefix}{first_delivery.group(0)} {joined}".rstrip()
+
+
+def _hoist_sentence_cues(text: str) -> str:
+    """Apply `_hoist_drama3_sentence_opening_cue` across each sentence span without splitting `[tags]`."""
+    spans: list[str] = []
+    pos = 0
+    n = len(text)
+    # Walk sentence terminators outside `[...]` brackets.
+    in_bracket = 0
+    for idx, ch in enumerate(text):
+        if ch == "[":
+            in_bracket += 1
+        elif ch == "]":
+            in_bracket = max(0, in_bracket - 1)
+        elif not in_bracket and ch in ".!?。！？":
+            # Consume consecutive terminators/closing quotes (`?!`, `。”`, `！」`).
+            nxt = idx + 1
+            if nxt < n and text[nxt] in ".!?。！？":
+                continue
+            end = nxt
+            while end < n and text[end] in "\u201d\u2019\u300d\u300f\"')）":
+                end += 1
+            spans.append(text[pos:end])
+            pos = end
+    if pos < n:
+        spans.append(text[pos:])
+    if not spans:
+        return text
+    rebuilt = [_hoist_drama3_sentence_opening_cue(span) for span in spans]
+    out = ""
+    for piece in rebuilt:
+        if not piece:
+            continue
+        if out and not out[-1].isspace() and not piece[0].isspace():
+            if not _WIDE_SCRIPT_CHAR_RE.match(out[-1]):
+                out += " "
+        out += piece
+    return out.strip()
+
+
+def _effect_acting_cue(effects: Sequence[str], existing_delivery_cues: list[str]) -> str:
+    """Translate vocal/proximity `<effect>` tags into a vocal-acting `[cue]` when not redundant."""
+    joined = " ".join(existing_delivery_cues)
+    for raw_eff in effects:
+        eff = str(raw_eff or "").strip().lower()
+        cue = _EFFECT_ACTING_MAP.get(eff)
+        if not cue:
+            continue
+        if eff == "intimate_whisper":
+            if not _WHISPER_HINT_RE.search(joined):
+                return cue
+        elif eff in ("megaphone", "stadium_announcement", "far"):
+            if not _PROJECT_HINT_RE.search(joined):
+                return cue
+        elif not existing_delivery_cues:
+            return cue
+    return ""
+
+
+def adapt_drama3_text_for_zonos3(raw_text: str, *, speaker_effects: Sequence[str] = ()) -> str:
     """Deterministically adapt one Drama 3 line into ZONOS3-Small native TTS input.
 
-    Preserves all `[...]` delivery cues and audible events verbatim, converts
-    Drama 3 scoped XML tags to inline `[...]` cues, converts `<#x#>` pauses >= 0.35s
-    into `[pause:x]`, drops short `[pause:x]` (< 0.35s) and enclosing quotes per official
-    `zonos3/prompt.py`, and strips `{pronunciation}` notes and DSP vocal-effect tags.
+    - Preserves all `[...]` delivery cues and audible events verbatim.
+    - Hoists Drama 3 post-opening delivery cues (`Opening words, [cue] rest`) to open their
+      sentence so ZONOS3-Small enters the intended emotion from syllable 1 instead of locking
+      to the calm reference clip's prosody.
+    - Unwraps word-level `<emphasis>` / `<stress>` cleanly when the line already carries a
+      delivery cue (preventing `[emphatically]` from overwriting `[softly]` / `[quietly amazed]`),
+      while converting `<whisper>`, `<soft>`, `<forceful>`, `<fast>`, `<slow>` without inserting
+      spurious ASCII spaces inside CJK text.
+    - Translates vocal-acting effect tags (`<intimate_whisper>`, `<far>`, `<megaphone>`, etc.)
+      into non-redundant acting cues while leaving channel/room DSP tags to Soundstage's mixer.
+    - Converts `<#x#>` pauses >= 0.35s into `[pause:x]`, drops short `[pause:x]` (< 0.35s) and
+      enclosing quotes per official `zonos3/prompt.py`, and strips `{pronunciation}` notes.
     """
     from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
-    cleaned, _effects = extract_speaker_effects(str(raw_text or ""))
+    cleaned, inline_effects = extract_speaker_effects(str(raw_text or ""))
+    all_effects = tuple(dict.fromkeys([*(str(e).lower() for e in speaker_effects if e), *inline_effects]))
     cleaned = strip_notes(cleaned)
 
     def _replace_pause(match: re.Match[str]) -> str:
         try:
             sec = float(match.group(1))
         except ValueError:
-            return " "
+            return _smart_gap(match)
         if sec >= MIN_ZONOS3_PAUSE_SECONDS:
             formatted = f"{sec:.2f}".rstrip("0").rstrip(".")
             return f" [pause:{formatted}] "
-        return " "
+        return _smart_gap(match)
 
     cleaned = _PAUSE_RE.sub(_replace_pause, cleaned)
     cleaned = _ZONOS3_PAUSE_RE.sub(_replace_pause, cleaned)
 
+    has_explicit_delivery = any(
+        _is_delivery_cue_tag(m.group(0)) for m in _BRACKET_TAG_RE.finditer(cleaned)
+    ) or bool(re.search(r"<(?:whisper|soft|forceful|fast|slow)>", cleaned, re.IGNORECASE))
+
+    def _replace_scoped_pair(match: re.Match[str]) -> str:
+        tag = match.group(1).lower()
+        inner = match.group(2).strip()
+        if not inner:
+            return _smart_gap(match)
+        if tag in ("emphasis", "stress") and has_explicit_delivery:
+            return inner
+        cue = _SCOPED_OPEN_MAP.get(tag)
+        return f" {cue} {inner}" if cue else inner
+
+    cleaned = _SCOPED_PAIR_RE.sub(_replace_scoped_pair, cleaned)
+
     def _replace_scoped_open(match: re.Match[str]) -> str:
         tag = match.group(1).lower()
+        if tag in ("emphasis", "stress") and has_explicit_delivery:
+            return _smart_gap(match)
         cue = _SCOPED_OPEN_MAP.get(tag)
-        return f" {cue} " if cue else " "
+        return f" {cue} " if cue else _smart_gap(match)
 
     cleaned = _SCOPED_OPEN_RE.sub(_replace_scoped_open, cleaned)
-    cleaned = _SCOPED_CLOSE_RE.sub(" ", cleaned)
-    cleaned = _GENERIC_XML_RE.sub(" ", cleaned)
+    cleaned = _SCOPED_CLOSE_RE.sub(_smart_gap, cleaned)
+    cleaned = _GENERIC_XML_RE.sub(_smart_gap, cleaned)
     cleaned = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", cleaned)
+    cleaned = re.sub(r"([，。；：！？、])\s+(?=[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af])", r"\1", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
     cleaned = drop_enclosing_quote(cleaned)
+    cleaned = _hoist_sentence_cues(cleaned)
+
+    if all_effects:
+        current_cues = [m.group(0) for m in _BRACKET_TAG_RE.finditer(cleaned) if _is_delivery_cue_tag(m.group(0))]
+        acting_cue = _effect_acting_cue(all_effects, current_cues)
+        if acting_cue and cleaned:
+            cleaned = f"{acting_cue} {cleaned}"
+
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
     return cleaned or strip_notes(str(raw_text or "")).strip()
+
+
+def zonos3_line_instructions(adapted_text: str) -> str:
+    """Build `<system>` `instructions` for one cloned ZONOS3-Small turn from its adapted cues.
+
+    - Plain lines without cues keep `ZONOS3_STUDIO_INSTRUCTION` verbatim (preserving existing
+      saved-take keys and clean close-mic studio quality).
+    - Single-emotion lines opening with a delivery `[cue]` mirror that cue in `<system>`
+      (matching official Zyphra Studio `dialogue.ts` / `grid.ts` / `director.ts` per-line
+      `instructions`) paired with `"Clean, full-bandwidth studio recording."` instead of
+      `"Close-miked delivery..."` (which otherwise dampens shouting, projection, and excitement).
+    - Multi-cue or mid-line shifting lines prime expressive cue-following without locking the
+      entire turn to only one half of the shift.
+    """
+    from h3_app.audio.serving import ZONOS3_STUDIO_INSTRUCTION, ensure_zonos3_studio_instruction
+
+    text = str(adapted_text or "").strip()
+    tags = [m for m in _BRACKET_TAG_RE.finditer(text)]
+    delivery_matches = [m for m in tags if _is_delivery_cue_tag(m.group(0))]
+    audible_matches = [m for m in tags if _is_audible_event_tag(m.group(0))]
+
+    if not delivery_matches and not audible_matches:
+        return ZONOS3_STUDIO_INSTRUCTION
+
+    unique_cues: list[str] = []
+    for m in delivery_matches:
+        inner = " ".join(m.group(0)[1:-1].split()).strip()
+        if inner and inner.casefold() not in {c.casefold() for c in unique_cues}:
+            unique_cues.append(inner)
+
+    if len(unique_cues) == 1:
+        first_m = delivery_matches[0]
+        opens_turn = not _has_spoken_chars(text[: first_m.start()])
+        if opens_turn:
+            cue = unique_cues[0]
+            sentence = cue[:1].upper() + cue[1:]
+            if sentence[-1:] not in ".!?。！？":
+                sentence += "."
+            # If the cue already names an acoustic space, respect it; else add clean studio acoustics
+            # without "Close-miked delivery" fighting high-energy/projected acting.
+            if ensure_zonos3_studio_instruction(cue) == cue:
+                return sentence
+            return f"{sentence} {ZONOS3_CLEAN_STUDIO_ACOUSTICS}"
+
+    if unique_cues:
+        return f"Expressive performance following inline delivery cues. {ZONOS3_CLEAN_STUDIO_ACOUSTICS}"
+    return f"Natural expressive performance. {ZONOS3_CLEAN_STUDIO_ACOUSTICS}"
 
 
 def has_zonos3_pause_tags(text: str) -> bool:
@@ -332,6 +639,7 @@ __all__ = [
     "DESCRIPTIVE_DIARIZED_ASR_PROMPT",
     "MIN_ZONOS3_PAUSE_SECONDS",
     "ParsedTranscriptTurn",
+    "ZONOS3_CLEAN_STUDIO_ACOUSTICS",
     "adapt_drama3_text_for_zonos3",
     "build_zonos3_segments",
     "detect_speech_language",
@@ -342,4 +650,5 @@ __all__ = [
     "parse_zonos3_transcript",
     "strip_speech_tags",
     "trim_repetition_loop",
+    "zonos3_line_instructions",
 ]

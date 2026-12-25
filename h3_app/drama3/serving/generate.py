@@ -508,7 +508,11 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         shared_s2pro_server,
     )
     from h3_app.audio.tts import ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3, normalize_speech_engine
-    from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3, has_zonos3_pause_tags
+    from h3_app.audio.zonos3_script import (
+        adapt_drama3_text_for_zonos3,
+        has_zonos3_pause_tags,
+        zonos3_line_instructions,
+    )
 
     resolved_tts_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
     using_zonos3 = resolved_tts_engine == ENGINE_ZONOS3
@@ -621,13 +625,14 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     def chunk_synth_text(chunk: Chunk) -> str:
         if not using_zonos3:
             return chunk.text
-        return adapt_drama3_text_for_zonos3(chunk.text)
+        return adapt_drama3_text_for_zonos3(chunk.text, speaker_effects=chunk.speaker_effects)
 
     def chunk_sampling(chunk: Chunk) -> dict:
         if not using_zonos3:
             return sampling
-        from h3_app.audio.serving import ZONOS3_STUDIO_INSTRUCTION, zonos3_sampling_params
+        from h3_app.audio.serving import zonos3_sampling_params
 
+        synth_text = chunk_synth_text(chunk)
         return zonos3_sampling_params(
             uses_vllm_omni=bool(getattr(server, "uses_vllm_omni", False)),
             temperature=float(request.temperature),
@@ -635,11 +640,11 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             top_k=int(request.top_k),
             cloned=True,
             map_preset=True,
-            instructions=ZONOS3_STUDIO_INSTRUCTION,
+            instructions=zonos3_line_instructions(synth_text),
             reference_cfg=zonos3_ref_cfg,
             instruction_cfg=zonos3_inst_cfg,
             tag_cfg=zonos3_tag_cfg,
-            pauses=has_zonos3_pause_tags(chunk_synth_text(chunk)),
+            pauses=has_zonos3_pause_tags(synth_text),
         )
 
     def budget(chunk: Chunk) -> int:

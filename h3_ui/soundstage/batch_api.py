@@ -69,7 +69,13 @@ class BatchApiHandlers:
                         results[i] = result
                 else:
                     settings = (engine, 0.75, 0.69, 80, 8192)
-                    for update in self._batch_references(group, settings, parallel=16):
+                    item_langs = {
+                        i: str(items[i].get("language") or language or "Auto")
+                        for i in group
+                        if str(items[i].get("language") or language or "Auto").strip().lower() != "auto"
+                    }
+                    batch_kwargs = {"languages": item_langs} if (engine == design.ENGINE_ZONOS3 and item_langs) else {}
+                    for update in self._batch_references(group, settings, parallel=16, **batch_kwargs):
                         if isinstance(update, design.DesignResult):
                             results[update.key] = (update.audio, update.transcript, update.error)
             except H3Error as exc:

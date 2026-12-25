@@ -117,29 +117,51 @@ def generate_zonos3_references(
     top_k: int = -1,
     guidance_scale: float = 1.0,
     parallel: int = 1,
+    languages: dict | str | None = None,
+    candidates_per_voice: int = 1,
     free_gpu,
     hf_token=None,
 ):
     """Design ``{key: (description, preview)}`` with ZONOS3-Small; yield status updates and one ``DesignResult`` each.
 
     Prepares the configured ZONOS3-Small backend once, then synthesizes takes concurrently up to
-    ``parallel``. Failures stay per voice.
+    ``parallel``. When ``candidates_per_voice > 1``, generates multiple seeded variations per
+    speaker in parallel and picks the cleanest, highest-fidelity studio take (`Best of N` via
+    Zyphra Studio's `Heard as` ASR check + Studio SNR + optional Gemini Decision). Failures stay
+    per voice.
     """
     from pathlib import Path
+    import secrets
     from h3_app.audio import pcm as audio_pcm
-    from h3_app.audio.serving import ensure_zonos3_studio_instruction, zonos3_sampling_params
+    from h3_app.audio import voice_design as audio_vd
+    from h3_app.audio.serving import (
+        format_zonos3_voice_design_instructions,
+        normalize_zonos3_language,
+        zonos3_sampling_params,
+    )
     from h3_app.audio.tts import Zonos3LineSpeaker
     from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3, strip_speech_tags
 
-    validated: dict[object, tuple[str, str, str]] = {}
+    n_cand = max(1, min(4, int(candidates_per_voice or 1)))
+    validated: dict[object, tuple[str, str, str, str, str]] = {}
     for key, (description, text) in briefs.items():
         try:
+            raw_lang = (
+                languages.get(key, "Auto")
+                if isinstance(languages, dict)
+                else (str(languages) if languages else "Auto")
+            )
             desc, preview, _lang = validate_inputs(description, text, "Auto")
             adapted_preview = adapt_drama3_text_for_zonos3(" ".join(preview.split()))
             clean_preview = strip_speech_tags(adapted_preview) or adapted_preview
             if not clean_preview:
                 raise H3Error("Add preview speech text for ZONOS3-Small voice design.")
-            validated[key] = (ensure_zonos3_studio_instruction(desc), adapted_preview, clean_preview)
+            formatted_desc = format_zonos3_voice_design_instructions(
+                desc,
+                preview_text=clean_preview,
+                language=str(raw_lang or ""),
+            )
+            validated[key] = (raw_lang, desc, formatted_desc, adapted_preview, clean_preview)
         except H3Error as exc:
             yield DesignResult(key, None, "", str(exc))
     if not validated:
@@ -153,8 +175,15 @@ def generate_zonos3_references(
 
     folder = Path(runtime.output_dir) / "drama3_voices"
     folder.mkdir(parents=True, exist_ok=True)
-    lines = [(key, adapted, None, "") for key, (_desc, adapted, _clean) in validated.items()]
-    line_instructions = {key: desc for key, (desc, _adapted, _clean) in validated.items()}
+    shared_lang = ""
+    distinct_langs = {
+        normalize_zonos3_language(v[0])
+        for v in validated.values()
+        if normalize_zonos3_language(v[0])
+    }
+    if len(distinct_langs) == 1:
+        shared_lang = next(iter(distinct_langs))
+
     sampling = zonos3_sampling_params(
         uses_vllm_omni=bool(getattr(speaker.server, "uses_vllm_omni", False)),
         temperature=float(temperature),
@@ -162,31 +191,130 @@ def generate_zonos3_references(
         top_k=int(top_k),
         cloned=False,
         map_preset=True,
+        language=shared_lang,
         instruction_cfg=max(1.0, min(5.0, float(guidance_scale))),
     )
 
     total = len(validated)
     done = 0
-    yield GenerationUpdate(None, f"Designing {total} voice(s) on {speaker.label}…")
+    if n_cand == 1:
+        lines = [(key, v[3], None, "") for key, v in validated.items()]
+        line_instructions = {key: v[2] for key, v in validated.items()}
+        yield GenerationUpdate(None, f"Designing {total} voice(s) on {speaker.label}…")
+        for batch in speaker.speak(
+            lines,
+            sampling=sampling,
+            parallel=max(1, int(parallel or 1)),
+            thread_prefix="zonos3-voice",
+            voice_design=True,
+            keep_going=True,
+            line_instructions=line_instructions,
+        ):
+            for spoken in batch:
+                done += 1
+                transcript = validated[spoken.key][4]
+                if spoken.samples.size > 0 and not spoken.problem:
+                    conditioned = audio_vd.condition_designed_voice_samples(spoken.samples, spoken.rate)
+                    target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
+                    audio_pcm.write_wav(conditioned, spoken.rate, target)
+                    yield DesignResult(spoken.key, str(target), transcript)
+                else:
+                    yield DesignResult(spoken.key, None, transcript, spoken.problem or "No audio generated.")
+            if batch:
+                yield GenerationUpdate(None, f"Designed {done}/{total} voice(s) on {speaker.label}.")
+        return
+
+    # Multi-candidate Best-of-N audition per speaker (parallel seeded variations + Heard-as ASR check)
+    cand_lines: list[tuple[tuple[object, int], str, None, str]] = []
+    cand_instructions: dict[tuple[object, int], str] = {}
+    cand_seeds: dict[tuple[object, int], int] = {}
+    for key, (_raw_lang, _raw_desc, formatted_desc, adapted, _clean) in validated.items():
+        for c_idx in range(n_cand):
+            ck = (key, c_idx)
+            cand_lines.append((ck, adapted, None, ""))
+            cand_instructions[ck] = formatted_desc
+            cand_seeds[ck] = secrets.randbelow(2**31 - 10) + 1
+
+    collected: dict[object, list[tuple[int, object]]] = {key: [] for key in validated}
+    eff_parallel = max(n_cand, int(parallel or 1))
+    yield GenerationUpdate(
+        None, f"Auditioning {total} voice(s) ({n_cand} variations each) on {speaker.label}…"
+    )
     for batch in speaker.speak(
-        lines,
+        cand_lines,
         sampling=sampling,
-        parallel=max(1, int(parallel or 1)),
+        parallel=eff_parallel,
         thread_prefix="zonos3-voice",
         voice_design=True,
         keep_going=True,
-        line_instructions=line_instructions,
+        line_instructions=cand_instructions,
+        line_seeds=cand_seeds,
     ):
+        newly_finished = False
         for spoken in batch:
+            v_key, c_idx = spoken.key
+            collected[v_key].append((c_idx, spoken))
+            if len(collected[v_key]) < n_cand:
+                continue
             done += 1
-            transcript = validated[spoken.key][2]
-            if spoken.samples.size > 0 and not spoken.problem:
-                target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
-                audio_pcm.write_wav(spoken.samples, spoken.rate, target)
-                yield DesignResult(spoken.key, str(target), transcript)
+            newly_finished = True
+            raw_lang, raw_desc, _fmt_desc, _adapted, transcript = validated[v_key]
+            ordered = sorted(collected[v_key], key=lambda item: item[0])
+            cands: list[audio_vd.VoiceDesignCandidate] = []
+            waves: dict[int, tuple] = {}
+            errors: list[str] = []
+            for idx_pos, (orig_c_idx, sp) in enumerate(ordered):
+                seed_val = cand_seeds[(v_key, orig_c_idx)]
+                if sp.samples.size > 0 and not sp.problem:
+                    conditioned = audio_vd.condition_designed_voice_samples(sp.samples, sp.rate)
+                    target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
+                    audio_pcm.write_wav(conditioned, sp.rate, target)
+                    waves[idx_pos] = (conditioned, sp.rate)
+                    cands.append(
+                        audio_vd.VoiceDesignCandidate(target, transcript, seed_val, ENGINE_ZONOS3)
+                    )
+                else:
+                    err_msg = sp.problem or "No audio generated."
+                    errors.append(err_msg)
+                    cands.append(
+                        audio_vd.VoiceDesignCandidate(None, transcript, seed_val, ENGINE_ZONOS3, err_msg)
+                    )
+
+            scored_cands, best_idx = audio_vd.score_zonos3_voice_candidates(
+                cands,
+                waves,
+                clean_transcript=transcript,
+                server=speaker.server,
+            )
+            valid_scored = [c for c in scored_cands if c.audio_path is not None]
+            if not valid_scored:
+                yield DesignResult(v_key, None, transcript, errors[0] if errors else "No audio generated.")
+                continue
+
+            winner = (
+                scored_cands[best_idx]
+                if best_idx is not None and scored_cands[best_idx].audio_path is not None
+                else valid_scored[0]
+            )
+            if len(valid_scored) > 1:
+                # Re-order so the local Heard-as / Studio-SNR winner is first (fallback when Gemini Decision is off)
+                ordered_valid = [winner, *(c for c in valid_scored if c is not winner)]
+                chosen, _verdict = pick_best_design_result(
+                    [DesignResult(v_key, str(c.audio_path), c.transcript) for c in ordered_valid],
+                    description=raw_desc,
+                    preview_text=transcript,
+                    language=str(raw_lang or ""),
+                )
+                winner_path = Path(chosen.audio)
             else:
-                yield DesignResult(spoken.key, None, transcript, spoken.problem or "No audio generated.")
-        if batch:
+                winner_path = Path(winner.audio_path)
+
+            for c in scored_cands:
+                if c.audio_path is not None and Path(c.audio_path) != winner_path:
+                    Path(c.audio_path).unlink(missing_ok=True)
+
+            yield DesignResult(v_key, str(winner_path), transcript)
+        if newly_finished:
             yield GenerationUpdate(None, f"Designed {done}/{total} voice(s) on {speaker.label}.")
 
 

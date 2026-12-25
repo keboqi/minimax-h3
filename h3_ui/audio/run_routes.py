@@ -226,6 +226,14 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     )
                     if vd_qc is not None:
                         rec_idx = next((idx for idx, c in valid_with_idx if c is chosen_cand), None)
+                    else:
+                        scored_valid = [
+                            (idx, float(c.quality_score))
+                            for idx, c in valid_with_idx
+                            if c.quality_score is not None
+                        ]
+                        if scored_valid:
+                            rec_idx = max(scored_valid, key=lambda item: item[1])[0]
                 run.payload = {
                     "candidates": [
                         {
@@ -235,10 +243,14 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                             "seed": c.seed,
                             "engine": c.engine,
                             "error": c.error,
+                            **({"heard_text": c.heard_text} if c.heard_text else {}),
+                            **({"asr_similarity": c.asr_similarity} if c.asr_similarity is not None else {}),
+                            **({"quality_score": c.quality_score} if c.quality_score is not None else {}),
                         }
                         for c in candidates
                     ],
-                    **({"recommended_index": rec_idx, "decision_qc": vd_qc} if vd_qc else {}),
+                    **({"recommended_index": rec_idx} if rec_idx is not None else {}),
+                    **({"decision_qc": vd_qc} if vd_qc else {}),
                 }
                 ok_count = sum(1 for c in candidates if c.audio_path is not None)
                 run.status = f"Audition ready ({ok_count}/{len(candidates)} candidate takes)"

@@ -1415,15 +1415,33 @@
         count: Number($("vd-count").value || 2),
       });
       await pollRun("voice_design", run.id, (res) => {
-        const firstOk = (res.candidates || []).find((c) => c.audio_url);
-        if (firstOk) {
-          setStageAudio(firstOk.audio_url, firstOk.engine, [], {title: "Candidate 1", pathHint: firstOk.audio_path, mode: runMode});
+        const cands = res.candidates || [];
+        const recIdx = typeof res.recommended_index === "number" && cands[res.recommended_index]?.audio_url
+          ? res.recommended_index
+          : cands.findIndex((c) => c.audio_url);
+        if (recIdx >= 0 && cands[recIdx]) {
+          const picked = cands[recIdx];
+          setStageAudio(picked.audio_url, picked.engine, [], {
+            title: `Candidate ${recIdx + 1}`,
+            pathHint: picked.audio_path,
+            mode: runMode,
+          });
         }
         const box = $("vd-candidates");
-        box.replaceChildren(...(res.candidates || []).map((c, idx) => h("div", {class: "take-card"},
-          h("div", {class: "row between"},
-            h("strong", {text: `Candidate ${idx + 1}`}),
-            h("span", {class: "badge soft", text: c.engine}),
+        box.replaceChildren(...cands.map((c, idx) => h("div", {class: "take-card"},
+          h("div", {class: "row between wrap gap-xs"},
+            h("div", {class: "row gap-xs"},
+              h("strong", {text: `Candidate ${idx + 1}`}),
+              idx === res.recommended_index && cands.filter((x) => x.audio_url).length > 1
+                ? h("span", {class: "badge", text: "Best match"})
+                : null,
+            ),
+            h("div", {class: "row gap-xs"},
+              typeof c.asr_similarity === "number"
+                ? h("span", {class: "badge soft mono", text: `${Math.round(c.asr_similarity * 100)}% script`})
+                : null,
+              h("span", {class: "badge soft", text: c.engine}),
+            ),
           ),
           c.error
             ? h("span", {class: "small muted", text: c.error})
@@ -1905,9 +1923,9 @@
       api.post("/state", {voice_design: {group: boot.state.voice_design.group}}).catch(() => {});
     });
 
-    // Voice Design trait chips
+    // Voice Design trait chips & official Zyphra ZONOS3-Small starter presets
     $("vd-trait-chips").replaceChildren(...[
-      "Warm baritone", "Bilingual EN/ZH", "Close studio mic", "Measured pace", "Subtle rasp",
+      "Warm chest baritone", "Crisp Standard Mandarin", "Close-miked dry studio", "Measured narrative pace", "Velvety breathy alto", "Subtle rasp",
     ].map((trait) => h("button", {
       type: "button",
       class: "chip-btn",
@@ -1918,6 +1936,43 @@
         box.value = cur ? `${cur}, ${trait.toLowerCase()}.` : `${trait}.`;
       },
     })));
+    const vdStartersBox = $("vd-starters");
+    if (vdStartersBox) {
+      const VD_STARTERS = [
+        {
+          label: "Zyphra Demo · Whispering ASMR Explorer",
+          description: "Whispering, close to the mic ASMR speaker",
+          preview: "[soft inhale] The map ends here. [pause:0.5] Beyond that ridge, we're going to have to find our own way.",
+        },
+        {
+          label: "Zyphra HF · Calm Low-Pitched Narrator",
+          description: "Create a voice: a calm, low-pitched male narrator with warm chest resonance, smooth diction, and unhurried pacing.",
+          preview: "Good evening. Tonight we look at the stars above the quiet desert, where the horizon stretches for a hundred miles without a single city light.",
+        },
+        {
+          label: "Atlas Studio · Crisp Standard Mandarin Narrator",
+          description: "Create a calm, composed adult female narrator speaking crisp Standard Mandarin in a smooth mid-register with unhurried audiobook pacing.",
+          preview: "夜幕降临，城市的灯火逐渐亮起。微风吹过安静的街道，远处偶尔传来几声清脆的车铃，一切都显得格外平和。",
+        },
+        {
+          label: "Atlas Studio · Lively Conversational Host",
+          description: "Create a young adult podcast host in their late twenties, bright clear midrange voice, candid conversational energy, crisp articulation.",
+          preview: "Welcome back to Night Signal! Today we are tracing how undersea fiber cables quietly carry almost every message across the ocean floor.",
+        },
+      ];
+      vdStartersBox.replaceChildren(...VD_STARTERS.map((preset) => h("button", {
+        type: "button",
+        class: "btn quiet compact",
+        style: "text-align:left;justify-content:flex-start;",
+        text: preset.label,
+        onclick: () => {
+          $("vd-description").value = preset.description;
+          $("vd-preview-text").value = preset.preview;
+          const details = $("vd-starter-details");
+          if (details) details.open = false;
+        },
+      })));
+    }
 
     // Voice & Sound Library Modal triggers
     const openLibraryHub = (initialTab = "voices") => {

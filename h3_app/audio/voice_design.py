@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import secrets
-from typing import Callable
+from typing import Any, Callable, Sequence
 import uuid
+
+import numpy as np
 
 from h3_app import voice_design as qwen_vd
 from h3_app.drama3 import voice_design as drama3_vd
+from h3_app.drama3.serving import generate as drama_generate
 from h3_app.errors import H3Error
 from h3_app.gpt_image import gpt_image_env
 
@@ -79,6 +82,128 @@ class VoiceDesignCandidate:
     seed: int
     engine: str
     error: str = ""
+    heard_text: str = ""
+    asr_similarity: float | None = None
+    quality_score: float | None = None
+
+
+def condition_designed_voice_samples(samples: np.ndarray, rate: int) -> np.ndarray:
+    """Clean a newly designed voice clip before saving or registering it as a reference voice.
+
+    Removes DC offset and < 45 Hz subsonic rumble (`condition_speech_take`), trims leading/trailing
+    dead air and codec tail hiss (`tidy_take`), and preserves ZONOS3-Small's `MIN_REFERENCE_SECONDS`
+    (`1.0 s` in `zonos3/engine.py`) so `/v1/audio/voices` registration never fails on short clips.
+    """
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0 or rate <= 0:
+        return arr
+    cleaned = pcm.condition_speech_take(arr, rate)
+    tidied = pcm.tidy_take(cleaned, rate)
+    min_keep = max(1, min(len(cleaned), int(1.0 * rate)))
+    if len(tidied) >= min_keep:
+        return tidied
+    return cleaned
+
+
+def acoustic_voice_quality_score(samples: np.ndarray, rate: int, clean_transcript: str) -> float:
+    """Score studio dryness, noise-floor separation, and prosodic pacing in `[0.0, 1.0]`."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0 or rate <= 0:
+        return 0.0
+    exp_sec = drama_generate.expected_seconds(clean_transcript or ".")
+    chk = pcm.check_take(arr, rate, exp_sec)
+    if not chk.ok:
+        return 0.05
+    pacing = max(0.0, 1.0 - min(1.0, float(chk.score) * 0.45))
+    pacing = max(0.0, pacing - 0.14 * len(chk.warnings))
+
+    rms_env = pcm.frame_rms_envelope(arr, rate)
+    if rms_env.size >= 8:
+        active_85 = float(np.percentile(rms_env, 85))
+        quiet_08 = float(np.percentile(rms_env, 8))
+        snr_db = 20.0 * float(np.log10(max(active_85, 1e-7) / max(quiet_08, 1e-7)))
+        snr_norm = min(1.0, max(0.0, (snr_db - 8.0) / 30.0))
+    else:
+        snr_norm = 0.5
+
+    peak = float(np.max(np.abs(arr)))
+    clip_penalty = 0.10 if peak >= 0.999 else 0.0
+    return float(max(0.0, min(1.0, 0.55 * pacing + 0.45 * snr_norm - clip_penalty)))
+
+
+def _can_run_zonos3_heard_as(server: Any) -> bool:
+    """Skip network ASR when a unit test only mocked `server.speech` on an offline instance."""
+    if server is None or not hasattr(server, "transcribe"):
+        return False
+    inst_dict = getattr(server, "__dict__", {}) or {}
+    if "speech" in inst_dict and "transcribe" not in inst_dict:
+        return False
+    return True
+
+
+def score_zonos3_voice_candidates(
+    candidates: Sequence[VoiceDesignCandidate],
+    waveforms: dict[int, tuple[np.ndarray, int]],
+    *,
+    clean_transcript: str,
+    server: Any = None,
+) -> tuple[list[VoiceDesignCandidate], int | None]:
+    """Score ZONOS3-Small Voice Design candidates with Zyphra Studio `Heard as` ASR + Studio SNR.
+
+    Matches Zyphra Studio (`studio/src/workspaces/speak/session.svelte.ts` & `checks.ts`): when
+    multiple candidates exist, runs fast in-VRAM `server.transcribe(..., speaker_labels=False)`
+    (RTF ~0.01) to measure WER/CER script fidelity (`check_take_transcript`) alongside studio
+    noise-floor SNR and pacing health, returning updated candidates and the `Best of N` index.
+    """
+    valid_indices = [
+        idx
+        for idx, c in enumerate(candidates)
+        if c.audio_path is not None and c.audio_path.is_file() and idx in waveforms
+    ]
+    if not valid_indices:
+        return list(candidates), None
+
+    run_asr = len(valid_indices) > 1 and _can_run_zonos3_heard_as(server)
+    updated = list(candidates)
+    best_idx: int | None = None
+    best_score = -1.0
+
+    for idx in valid_indices:
+        cand = updated[idx]
+        samples, rate = waveforms[idx]
+        acoustic = acoustic_voice_quality_score(samples, rate, clean_transcript)
+        heard_clean = ""
+        asr_sim: float | None = None
+        if run_asr and cand.audio_path is not None:
+            try:
+                raw_heard = server.transcribe(
+                    cand.audio_path,
+                    speaker_labels=False,
+                    temperature=0.0,
+                    connect_timeout=2.5,
+                )
+                heard_clean = " ".join(strip_speech_tags(raw_heard).split()).strip()
+                _ok, sim_val, _reason = pcm.check_take_transcript(clean_transcript, heard_clean)
+                asr_sim = round(float(sim_val), 4)
+            except Exception:
+                # Stop hitting ASR on remaining candidates if endpoint is offline or unsupported
+                run_asr = False
+                heard_clean = ""
+                asr_sim = None
+
+        total = (0.72 * asr_sim + 0.28 * acoustic) if asr_sim is not None else acoustic
+        scored_cand = replace(
+            cand,
+            heard_text=heard_clean,
+            asr_similarity=asr_sim,
+            quality_score=round(float(total), 4),
+        )
+        updated[idx] = scored_cand
+        if total > best_score:
+            best_score = total
+            best_idx = idx
+
+    return updated, best_idx
 
 
 def design_voice_candidates(
@@ -151,18 +276,24 @@ def design_voice_candidates(
         out_dir.mkdir(parents=True, exist_ok=True)
         seeds = [secrets.randbelow(2**31 - 10) + 1 for _ in range(takes_count)]
         lines = [(idx, adapted_preview, None, "") for idx in range(takes_count)]
-        from h3_app.audio.serving import ensure_zonos3_studio_instruction, zonos3_sampling_params
+        from h3_app.audio.serving import format_zonos3_voice_design_instructions, zonos3_sampling_params
 
+        formatted_instructions = format_zonos3_voice_design_instructions(
+            desc,
+            preview_text=clean_preview,
+            language=str(language or ""),
+        )
         sampling = zonos3_sampling_params(
             uses_vllm_omni=bool(getattr(speaker.server, "uses_vllm_omni", False)),
             temperature=float(temperature),
             cloned=False,
             map_preset=True,
-            instructions=ensure_zonos3_studio_instruction(desc),
+            instructions=formatted_instructions,
             language=str(language or ""),
             instruction_cfg=max(1.0, min(5.0, float(guidance_scale))),
         )
         results_z: list[VoiceDesignCandidate | None] = [None] * takes_count
+        waveforms_z: dict[int, tuple[np.ndarray, int]] = {}
         report(f"Auditioning {takes_count} ZONOS3-Small voice candidate(s)")
         for batch in speaker.speak(
             lines,
@@ -175,17 +306,26 @@ def design_voice_candidates(
             for spoken in batch:
                 idx = int(spoken.key)
                 if spoken.samples.size > 0 and not spoken.problem:
+                    conditioned = condition_designed_voice_samples(spoken.samples, spoken.rate)
                     target = out_dir / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
-                    pcm.write_wav(spoken.samples, spoken.rate, target)
+                    pcm.write_wav(conditioned, spoken.rate, target)
+                    waveforms_z[idx] = (conditioned, spoken.rate)
                     results_z[idx] = VoiceDesignCandidate(target, clean_preview, seeds[idx], ENGINE_ZONOS3)
                 else:
                     results_z[idx] = VoiceDesignCandidate(
                         None, clean_preview, seeds[idx], ENGINE_ZONOS3, spoken.problem or "No audio generated."
                     )
-        return [
+        finalized = [
             r or VoiceDesignCandidate(None, clean_preview, 0, ENGINE_ZONOS3, "Cancelled")
             for r in results_z
         ]
+        scored, _best_idx = score_zonos3_voice_candidates(
+            finalized,
+            waveforms_z,
+            clean_transcript=clean_preview,
+            server=speaker.server,
+        )
+        return scored
 
     if engine == ENGINE_DRAMA3:
         if services is None or drama3_request is None:

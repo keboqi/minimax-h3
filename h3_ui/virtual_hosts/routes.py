@@ -307,18 +307,25 @@ def install_avatar_routes(
             if set_run_progress:
                 set_run_progress(active_run.id, stage=f"Generating voice ({engine})…", percent=20)
             yield f"Generating default voice for '{host['name']}' with {engine}…"
+            cand_count = 2 if str(engine or "").lower().startswith("zonos") else 1
             candidates = shared_vd.design_voice_candidates(
                 description,
                 preview_text,
                 rt,
                 engine=engine,
                 language=language,
-                count=1,
+                count=cand_count,
                 free_gpu=_free_gpu,
                 hf_token=_hf_token(),
                 report=lambda msg: set_run_progress(active_run.id, stage=msg, percent=55) if set_run_progress else None,
             )
-            best = next((c for c in candidates if c.audio_path and c.audio_path.is_file()), None)
+            valid = [c for c in candidates if c.audio_path and c.audio_path.is_file()]
+            scored_valid = [c for c in valid if getattr(c, "quality_score", None) is not None]
+            best = (
+                max(scored_valid, key=lambda c: float(c.quality_score))
+                if scored_valid
+                else (valid[0] if valid else None)
+            )
             if best is None or best.audio_path is None:
                 err = next((c.error for c in candidates if c.error), "Voice generation produced no audio.")
                 raise H3Error(err)

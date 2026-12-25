@@ -26,8 +26,10 @@ from .serving import (
     BACKEND_REMOTE,
     BACKEND_ZONOS3_SERVE,
     S2ProSettings,
+    ZONOS3_STUDIO_INSTRUCTION,
     Zonos3ServingSettings,
     clamp_s2pro_top_k,
+    format_zonos3_voice_design_instructions,
     load_zonos3_settings,
     resolve_zonos3_server,
     shared_s2pro_server,
@@ -38,6 +40,7 @@ from .zonos3_script import (
     adapt_drama3_text_for_zonos3,
     has_zonos3_pause_tags,
     strip_speech_tags,
+    zonos3_line_instructions,
 )
 
 ENGINE_ZONOS3 = "zonos3_small"
@@ -134,6 +137,12 @@ class Zonos3LineSpeaker:
                 per_line_sampling["seed"] = line_seeds[key]
             if line_instructions and key in line_instructions and line_instructions[key]:
                 per_line_sampling["instructions"] = line_instructions[key]
+            elif (
+                not voice_design
+                and reference is not None
+                and per_line_sampling.get("instructions") == ZONOS3_STUDIO_INSTRUCTION
+            ):
+                per_line_sampling["instructions"] = zonos3_line_instructions(clean_text)
             # Native voice design can stop after one codec frame. Repeating a seeded
             # payload repeats that failure. Change only the direction on retry.
             retry = None
@@ -395,6 +404,15 @@ def synthesize_single_speech(
         if resolved_engine == ENGINE_ZONOS3:
             formatted_text = adapt_drama3_text_for_zonos3(cleaned_input)
             spoken_clean = strip_speech_tags(formatted_text)
+            effective_instructions = (
+                format_zonos3_voice_design_instructions(
+                    instructions,
+                    preview_text=spoken_clean,
+                    language=language,
+                )
+                if staged_ref is None and str(instructions or "").strip()
+                else instructions
+            )
             sampling = zonos3_sampling_params(
                 uses_vllm_omni=bool(getattr(speaker.server, "uses_vllm_omni", False)),
                 temperature=float(temperature),
@@ -402,7 +420,7 @@ def synthesize_single_speech(
                 top_k=int(top_k),
                 repetition_penalty=float(repetition_penalty),
                 cloned=staged_ref is not None,
-                instructions=instructions,
+                instructions=effective_instructions,
                 seed=int(seed) if int(seed) >= 0 else None,
                 language=language,
                 reference_cfg=float(reference_cfg),

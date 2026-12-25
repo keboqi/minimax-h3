@@ -893,10 +893,11 @@ def design_and_save_preset(
 
     resolved_lang = voice_design_language_for_text(preview_text, language)
     use_decision = podcast_decision.available()
+    is_zonos = str(engine or "").lower().startswith("zonos")
     eff_count = (
         max(1, min(4, int(candidate_count)))
         if candidate_count is not None
-        else (podcast_decision.VOICE_CANDIDATE_COUNT if use_decision else 1)
+        else (podcast_decision.VOICE_CANDIDATE_COUNT if use_decision else (2 if is_zonos else 1))
     )
     try:
         candidates = shared_voice_design.design_voice_candidates(
@@ -914,7 +915,8 @@ def design_and_save_preset(
         if not valid:
             err = next((c.error for c in candidates if c.error), "Voice Design returned no audio.")
             raise H3Error(err)
-        best = valid[0]
+        scored_valid = [c for c in valid if getattr(c, "quality_score", None) is not None]
+        best = max(scored_valid, key=lambda c: float(c.quality_score)) if scored_valid else valid[0]
         if len(valid) > 1 and use_decision:
             report(f"Scoring {len(valid)} voice candidates for {name} with Gemini Decision…")
             best, verdict = podcast_decision.pick_best_voice_candidate(
