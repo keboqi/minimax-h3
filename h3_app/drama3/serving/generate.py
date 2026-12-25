@@ -145,12 +145,16 @@ class Attempt:
 
 
 def best_take(server, *, text: str, reference: Path | None, transcript: str | None, max_new_tokens: int,
-              sampling: dict, attempts: int, stopped: threading.Event) -> Attempt:
+              sampling: dict, attempts: int, stopped: threading.Event,
+              retry_sampling: dict | None = None, min_duration_ratio: float = 0.0) -> Attempt:
     """Generate up to ``attempts`` takes of one line; the first that passes its check, else the best."""
     best = None
     failed_attempts: list[Attempt] = []
     expected_source = re.sub(r"\([^()]{1,40}\)", " ", text)
+    expected = expected_seconds(expected_source)
     for number in range(1, attempts + 1):
+        if number > 1 and retry_sampling is not None:
+            sampling = retry_sampling
         payload = server.payload(text=text, reference=reference, transcript=transcript,
                                  max_new_tokens=max_new_tokens, sampling=sampling)
         try:
@@ -167,8 +171,9 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
             raise
         samples, rate = audio.decode_wav(wav)
         fps = float(getattr(server, "frames_per_second", FRAMES_PER_SECOND) or FRAMES_PER_SECOND)
-        check = audio.check_take(samples, rate, expected_seconds(expected_source),
-                                 max_seconds=max_new_tokens / fps)
+        check = audio.check_take(samples, rate, expected, max_seconds=max_new_tokens / fps)
+        if check.ok and expected >= 3.0 and check.seconds < expected * min_duration_ratio:
+            check = replace(check, ok=False, reason=f"preview ended early ({check.seconds:.1f}s for ~{expected:.1f}s of text)")
         attempt = Attempt(wav, samples, rate, check, number)
         if check.ok:
             return attempt

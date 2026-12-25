@@ -89,7 +89,7 @@ def design_voice_candidates(
     engine: str = ENGINE_ZONOS3,
     language: str = "Auto",
     count: int = 2,
-    guidance_scale: float = 2.0,
+    guidance_scale: float = 1.0,
     temperature: float = 0.75,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
@@ -170,6 +170,7 @@ def design_voice_candidates(
             parallel=takes_count,
             keep_going=True,
             line_seeds=dict(enumerate(seeds)),
+            voice_design=True,
         ):
             for spoken in batch:
                 idx = int(spoken.key)

@@ -23,6 +23,7 @@ from h3_app import voice_design as qwen_voice_design
 
 from . import pcm
 from .serving import (
+    BACKEND_ZONOS3_SERVE,
     S2ProSettings,
     Zonos3ServingSettings,
     clamp_s2pro_top_k,
@@ -108,6 +109,7 @@ class Zonos3LineSpeaker:
         sampling: dict[str, Any],
         parallel: int,
         thread_prefix: str = "zonos3-lines",
+        voice_design: bool = False,
         keep_going: bool = False,
         line_instructions: dict[Any, str] | None = None,
         line_seeds: dict[Any, int] | None = None,
@@ -131,6 +133,15 @@ class Zonos3LineSpeaker:
                 per_line_sampling["seed"] = line_seeds[key]
             if line_instructions and key in line_instructions and line_instructions[key]:
                 per_line_sampling["instructions"] = line_instructions[key]
+            # Native voice design can stop after one codec frame. Repeating a seeded
+            # payload repeats that failure. Change only the direction on retry.
+            retry = None
+            if (voice_design and per_line_sampling.get("instructions")
+                    and self.settings.backend == BACKEND_ZONOS3_SERVE
+                    and not getattr(self.server, "uses_vllm_omni", False)):
+                retry = per_line_sampling.copy()
+                retry.pop("instruction_cfg", None)
+                retry["instructions"] = "Read the full text aloud. " + retry["instructions"]
             try:
                 attempt = drama_generate.best_take(
                     self.server,
@@ -141,6 +152,8 @@ class Zonos3LineSpeaker:
                     sampling=per_line_sampling,
                     attempts=2,
                     stopped=stopped,
+                    retry_sampling=retry,
+                    min_duration_ratio=0.45 if retry else 0.0,
                 )
             except (SpeechRequestError, ValueError) as exc:
                 if not keep_going or (isinstance(exc, SpeechRequestError) and not exc.rejected_line):
@@ -154,6 +167,9 @@ class Zonos3LineSpeaker:
                     no_audio=isinstance(exc, SpeechRequestError) and exc.no_audio,
                 )
             problem = "" if attempt.check.ok else attempt.check.reason
+            if problem == "no speech" and retry is not None:
+                problem = ("no speech after two voice design attempts "
+                           f"({attempt.check.voiced_seconds:.2f}s active in {attempt.check.seconds:.2f}s of audio).")
             return SpokenLine(key, attempt.wav, attempt.samples, attempt.rate, problem)
 
         pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=thread_prefix)

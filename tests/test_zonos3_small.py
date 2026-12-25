@@ -65,6 +65,71 @@ def _fake_runtime(tmp_path: Path):
     )
 
 
+@pytest.fixture
+def native_design_server(tmp_path, monkeypatch):
+    rt = _fake_runtime(tmp_path)
+    settings = Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, url="http://localhost:8098")
+    server = Zonos3Server(rt, settings)
+    monkeypatch.setattr(audio_tts, "load_zonos3_settings", lambda: settings)
+    monkeypatch.setattr(audio_tts, "resolve_zonos3_server", lambda *_: server)
+    monkeypatch.setattr(server, "ensure_ready", lambda *args, **kwargs: None)
+    return rt, server
+
+
+@pytest.mark.parametrize("page", ["soundstage", "audio"])
+def test_native_design_retries_silent_or_truncated_mandarin(tmp_path, monkeypatch, page, native_design_server):
+    from h3_app.audio import pcm
+    from h3_app.drama3 import voice_design
+
+    rt, server = native_design_server
+    text = "天刚蒙蒙亮，小镇上的早点铺就开门了。店主把刚刚蒸好的包子摆在门口，招呼来来往往的客人。远处传来了清脆的自行车铃声。"
+    desc = "A warm low-mid register and clear standard Mandarin. Clean, dry studio recording."
+    silent = pcm.encode_wav(np.zeros(2940, np.float32), 44100)
+    short = _write_test_wav(tmp_path / "partial.wav", seconds=3.5).read_bytes()
+    complete = _write_test_wav(tmp_path / "full.wav", seconds=12).read_bytes()
+    calls = []
+
+    def speech(payload):
+        calls.append(payload)
+        if payload["instructions"].startswith("Read the full text aloud. "):
+            return complete
+        return silent if page == "soundstage" else short
+
+    monkeypatch.setattr(server, "speech", speech)
+    if page == "soundstage":
+        updates = voice_design.generate_zonos3_references({0: (desc, text)}, rt, free_gpu=lambda: None)
+        result, = [u for u in updates if isinstance(u, voice_design.DesignResult)]
+        assert Path(result.audio).is_file() and result.transcript == text
+    else:
+        results = audio_vd.design_voice_candidates(desc, text, rt, count=2, free_gpu=lambda: None)
+        assert len(results) == 2
+        assert all(c.audio_path.is_file() and c.transcript == text for c in results)
+        for c in results:
+            assert sum(p["seed"] == c.seed for p in calls) == 2
+    assert len(calls) == (2 if page == "soundstage" else 4)
+    assert calls[0]["instructions"] == desc
+    assert all(p["input"] == text and p["instructions"].endswith(desc) for p in calls)
+    assert all("instruction_cfg" not in p for p in calls)
+
+
+def test_native_design_rejects_persistent_silence(monkeypatch, native_design_server):
+    from h3_app.audio import pcm
+    from h3_app.drama3 import voice_design
+
+    rt, server = native_design_server
+    calls = []
+    silent = pcm.encode_wav(np.zeros(2940, np.float32), 44100)
+    monkeypatch.setattr(server, "speech", lambda payload: calls.append(payload) or silent)
+    updates = voice_design.generate_zonos3_references(
+        {0: ("Warm narrator.", "We reached the station before sunset.")},
+        rt, guidance_scale=2.0, free_gpu=lambda: None)
+    result, = [u for u in updates if isinstance(u, voice_design.DesignResult)]
+    assert len(calls) == 2
+    assert calls[0]["instruction_cfg"] == 2.0 and "instruction_cfg" not in calls[1]
+    assert not result.audio and "no speech" in result.error and "0.07s" in result.error
+    assert not list(rt.output_dir.rglob("*.wav"))
+
+
 def test_drama3_to_zonos3_auto_adaptation():
     raw = (
         "<phone_call> We thought the signal faded, [hushed, uneasy] "

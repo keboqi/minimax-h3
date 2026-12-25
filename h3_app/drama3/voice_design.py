@@ -115,7 +115,7 @@ def generate_zonos3_references(
     temperature: float = 1.0,
     top_p: float = 1.0,
     top_k: int = -1,
-    guidance_scale: float = 2.0,
+    guidance_scale: float = 1.0,
     parallel: int = 1,
     free_gpu,
     hf_token=None,
@@ -173,6 +173,7 @@ def generate_zonos3_references(
         sampling=sampling,
         parallel=max(1, int(parallel or 1)),
         thread_prefix="zonos3-voice",
+        voice_design=True,
         keep_going=True,
         line_instructions=line_instructions,
     ):
