@@ -623,10 +623,14 @@
               <span class="small muted" id="tr-mai-hint" hidden></span>
             </div>
             <div class="stack tight" id="tr-zonos3-options" hidden>
-              <div class="grid-two">
+              <div class="grid-three">
                 <label class="check-row">
                   <span>Speaker separation</span>
                   <input type="checkbox" id="tr-zonos3-speakers" checked>
+                </label>
+                <label class="check-row" title="Official ZONOS3-Small marks timed [pause:x] gaps on single-stream transcripts (mutually exclusive with Speaker separation)">
+                  <span>Timed [pause:x] marks</span>
+                  <input type="checkbox" id="tr-zonos3-pauses">
                 </label>
                 <label class="check-row">
                   <span>Include audio/delivery [tags] (for regenerate)</span>
@@ -637,6 +641,17 @@
                 <span class="small muted">Single-call translate to (optional · 195 languages)</span>
                 <input type="text" id="tr-zonos3-translate" class="field" placeholder="Leave blank for original language, or e.g. English, Chinese, Japanese, French">
               </label>
+              <details class="stack tight" id="tr-zonos3-adv-box">
+                <summary class="small muted">Context &amp; custom instructions (optional)</summary>
+                <label class="stack tight">
+                  <span class="small muted">Context (words just before this recording)</span>
+                  <input type="text" id="tr-zonos3-context" class="field" placeholder="Optional earlier words or domain terms…">
+                </label>
+                <label class="stack tight">
+                  <span class="small muted">Transcription instructions</span>
+                  <input type="text" id="tr-zonos3-instructions" class="field" placeholder="Optional, e.g. spell product names as written, mark language switches">
+                </label>
+              </details>
               <details class="stack tight" id="tr-zonos3-qa-box">
                 <summary class="small strong">Freeform Audio QA / Analysis (ZONOS3-Small Omni)</summary>
                 <div class="chip-row" id="tr-zonos3-qa-presets"></div>

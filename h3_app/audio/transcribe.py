@@ -229,7 +229,8 @@ def _attach_segment_words(
 
 _TR_LINE_PREFIX_RE = re.compile(
     r"^\s*(?:(\d+)\s*[.)、．:：\-]\s*)?"
-    r"(?:\[\s*(?:speaker|说话人|話者)\s*[:\s]*\d+\s*(?::[^\]]*)?\]\s*|(?:speaker|说话人|話者)\s*\d+\s*[:：]\s*)?",
+    r"(?:\[\s*(?:backchannel\s*:\s*)?(?:speaker|说话人|話者)\s*[:\s]*\d+\s*(?::[^\]]*)?\]\s*|"
+    r"(?:speaker|说话人|話者)\s*\d+\s*[:：]\s*)?",
     re.IGNORECASE,
 )
 
@@ -404,8 +405,10 @@ def transcribe_audio(
     gemini_transcribe_tier: str = "free",
     api_key: str = "",
     zonos3_speaker_labels: bool = True,
+    zonos3_pauses: bool = False,
     zonos3_audio_tags: bool = False,
     zonos3_translate_to: str = "",
+    zonos3_context: str = "",
     zonos3_instructions: str = "",
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
@@ -474,6 +477,7 @@ def transcribe_audio(
                 ParsedTranscriptTurn,
                 build_zonos3_segments,
                 format_turns_as_drama3_script,
+                infer_transcript_language,
                 parse_zonos3_transcript,
                 strip_speech_tags,
                 trim_repetition_loop,
@@ -487,13 +491,24 @@ def transcribe_audio(
 
             target_lang = str(zonos3_translate_to or "").strip()
             custom_inst = str(zonos3_instructions or "").strip()
+            context_prompt = str(zonos3_context or "").strip()
             use_tags = bool(zonos3_audio_tags)
             use_speakers = bool(zonos3_speaker_labels)
-            include_tags = use_tags or bool(custom_inst)
+            # Official `zonos3/prompt.py`: `pauses` and `speaker_labels` are mutually exclusive
+            use_pauses = bool(zonos3_pauses) and not use_speakers
+            include_tags = use_tags or use_pauses or bool(custom_inst)
 
             # Fast direct speech->text translation ONLY when word timestamps, speaker separation,
-            # and [tags] are all disabled (otherwise we need the original-language turns first).
-            if target_lang and not use_speakers and not use_tags and not custom_inst and not align_words:
+            # pause marks, context, and [tags] are all disabled (otherwise we need original-language turns first).
+            if (
+                target_lang
+                and not use_speakers
+                and not use_tags
+                and not use_pauses
+                and not custom_inst
+                and not context_prompt
+                and not align_words
+            ):
                 report(f"Translating speech to {target_lang} with ZONOS3-Small ({server.label})")
                 translated = server.translate(asr_input, language=target_lang, temperature=0.0)
                 seg = {
@@ -531,12 +546,15 @@ def transcribe_audio(
             report(
                 f"Transcribing with ZONOS3-Small ({server.label}"
                 f"{' · speaker separation' if use_speakers else ''}"
+                f"{' · pause marks' if use_pauses else ''}"
                 f"{' · audio tags' if use_tags else ''})"
             )
             raw_transcript = server.transcribe(
                 asr_input,
                 speaker_labels=use_speakers,
+                pauses=use_pauses,
                 instructions=instructions,
+                prompt=context_prompt,
                 temperature=0.0,
             )
             raw_transcript = trim_repetition_loop(raw_transcript)
@@ -544,7 +562,7 @@ def transcribe_audio(
                 src_turns = parse_zonos3_transcript(raw_transcript)
             else:
                 cleaned_no_spk = re.sub(
-                    r"[\[\u27e8]\s*speaker\s*[:\s]\s*\d+(?:\s*:[^\]\u27e9]*)?[\]\u27e9]",
+                    r"[\[\u27e8]\s*(?:backchannel\s*:\s*)?speaker\s*[:\s]\s*\d{1,2}(?:\s*:[^\]\u27e9]*)?[\]\u27e9]",
                     " ",
                     raw_transcript,
                     flags=re.IGNORECASE,
@@ -564,6 +582,11 @@ def transcribe_audio(
                     if cleaned_no_spk
                     else []
                 )
+
+            detected_src_lang = infer_transcript_language(
+                " ".join(t.plain_text for t in src_turns if t.plain_text),
+                raw_lang,
+            )
 
             # Step 2: Run optional translation NOW while ZONOS3-Small is still warm in VRAM
             # (before forced alignment, which may evict ZONOS3-Small to make VRAM room for Qwen3-ForcedAligner).
@@ -594,13 +617,14 @@ def transcribe_audio(
                         from .align import align_audio_words
 
                         plain_lines = [t.plain_text for _, t in alignable]
+                        align_lang = raw_lang or detected_src_lang
                         report("Aligning word-level timestamps")
                         try:
                             aligned_res = align_audio_words(
                                 asr_input,
                                 plain_lines,
                                 runtime,
-                                language=raw_lang,
+                                language=align_lang,
                                 refine_boundaries=bool(refine_boundaries),
                                 free_gpu=free_gpu,
                                 hf_token=hf_token,
@@ -613,7 +637,7 @@ def transcribe_audio(
                                 asr_input,
                                 plain_lines,
                                 runtime,
-                                language=raw_lang,
+                                language=align_lang,
                                 refine_boundaries=False,
                                 free_gpu=free_gpu,
                                 hf_token=hf_token,
@@ -694,7 +718,7 @@ def transcribe_audio(
             regen_script = format_turns_as_drama3_script(src_turns, include_tags=True)
             return TranscriptionResult(
                 text=source_script,
-                language=raw_lang,
+                language=raw_lang or detected_src_lang,
                 segments=segments,
                 words=aligned_words,
                 engine=ASR_ZONOS3,
@@ -894,13 +918,55 @@ def transcribe_reference_clip(
     audio_path: str | Path,
     runtime,
     *,
+    prefer_zonos3: bool = False,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
 ) -> str:
-    """Fast verbatim reference clip transcription using the shared Qwen3-ASR worker."""
+    """Fast verbatim reference clip transcription (uses ZONOS3-Small directly when active or preferred).
+
+    Matches official Zyphra Studio (`NewVoiceDialog.svelte` & `seed-voices.mjs`): when cloning on
+    ZONOS3-Small (or when `Zonos3Server` is already warm in VRAM), transcribes with `speaker_labels=False`
+    on the same server (~80 ms, RTF 0.010, zero VRAM eviction) and strips control tags.
+    """
+    src = Path(audio_path)
+    if not src.is_file():
+        raise H3Error(f"Reference audio clip not found: {src}")
+    report_fn = report or (lambda _m: None)
+    use_zonos = bool(prefer_zonos3)
+    server = None
+    try:
+        from h3_app.audio.serving import resolve_zonos3_server
+
+        server = resolve_zonos3_server(runtime)
+        if not use_zonos and server.running():
+            use_zonos = True
+    except Exception:
+        server = None
+        use_zonos = False
+
+    if use_zonos and server is not None:
+        from h3_app.audio.zonos3_script import strip_speech_tags, trim_repetition_loop
+
+        server.ensure_ready(free_gpu, progress=report_fn, hf_token=hf_token)
+        with tempfile.TemporaryDirectory(prefix="zonos3-ref-asr-") as tmp:
+            wav_path = pcm.extract_mono_wav(src, Path(tmp) / "ref_44k.wav", sample_rate=44100)
+            report_fn(f"Transcribing reference clip with ZONOS3-Small ({server.label})…")
+            raw = server.transcribe(wav_path, speaker_labels=False, pauses=False, temperature=0.0)
+        cleaned = strip_speech_tags(trim_repetition_loop(raw))
+        cleaned = re.sub(
+            r"[\[\u27e8]\s*(?:backchannel\s*:\s*)?speaker\s*[:\s]\s*\d{1,2}(?:\s*:[^\]\u27e9]*)?[\]\u27e9]",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = " ".join(cleaned.split()).strip()
+        if not cleaned:
+            raise H3Error("No speech was detected in the reference audio clip.")
+        return cleaned
+
     result = transcribe_audio(
-        audio_path,
+        src,
         runtime,
         engine=ASR_QWEN3,
         align_words=False,

@@ -83,6 +83,7 @@ ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION = (
     f"{ZONOS3_STUDIO_INSTRUCTION} Dry acoustics with no background noise or room reverb."
 )
 # Official Zyphra ZONOS3-Small ASR / translation system instructions (`zonos3/prompt.py`)
+ZONOS3_ASR_INSTRUCTION_TOKENS = 256
 ZONOS3_SPEAKER_LABEL_INSTRUCTION = "Label each speaker turn as [speaker:k]."
 ZONOS3_TRANSLATE_INSTRUCTION = "Translate the speech into {language}."
 ZONOS3_EARLIER_INSTRUCTION = "Earlier in this recording: \u201c{context}\u201d"
@@ -1826,43 +1827,119 @@ if marker not in txt:
         return out
 
     @staticmethod
-    def _recent_context_tail(text: str, max_chars: int = 420) -> str:
-        """Keep the trailing words of earlier windows within ZONOS3-Small's 256-token ASR instruction budget."""
-        cleaned = " ".join(str(text or "").split()).strip()
-        if len(cleaned) <= max_chars:
+    def _probe_audio_duration(path: Path) -> float:
+        """Return audio duration in seconds across WAV and compressed formats without failing on mocks."""
+        import wave
+
+        if path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(path), "rb") as wf:
+                    sr = wf.getframerate()
+                    if sr > 0:
+                        return wf.getnframes() / float(sr)
+            except Exception:
+                pass
+        try:
+            from h3_app.audio import pcm as audio_pcm
+
+            samples = audio_pcm.load_audio_file(path, 16000, stereo=False)
+            if samples.size > 0:
+                return float(len(samples)) / 16000.0
+        except Exception:
+            pass
+        return 0.0
+
+    def _estimate_text_tokens(self, text: str) -> int:
+        """Estimate SuperBPE token count conservatively so `<system><asr>` never exceeds 256 tokens."""
+        s = str(text or "")
+        if not s:
+            return 0
+        tok_entry = self._get_local_bpe_tokenizer()
+        if tok_entry is not None:
+            tk, _offset = tok_entry
+            try:
+                return len(tk.encode(s, add_special_tokens=False).ids)
+            except Exception:
+                pass
+        # SuperBPE (~40,960 vocab): ~1 token per 3.5 ASCII chars, ~1.25 tokens per CJK/non-ASCII char
+        ascii_chars = sum(1 for ch in s if ord(ch) < 128)
+        wide_chars = len(s) - ascii_chars
+        return int(ascii_chars // 3 + wide_chars * 1.35 + 3)
+
+    def _cap_asr_instructions(self, instructions: str, *, speaker_labels: bool) -> str:
+        """Bound custom ASR instructions within official `zonos3/prompt.py` `INSTRUCTION_TOKENS = 256`."""
+        cleaned = " ".join(str(instructions or "").split()).strip()
+        if not cleaned:
+            return ""
+        reserved = (self._estimate_text_tokens(" " + ZONOS3_SPEAKER_LABEL_INSTRUCTION) if speaker_labels else 0) + 16
+        budget = max(32, ZONOS3_ASR_INSTRUCTION_TOKENS - reserved)
+        if self._estimate_text_tokens(" " + cleaned) <= budget:
             return cleaned
-        tail = cleaned[-max_chars:]
-        if " " in tail:
-            tail = tail.split(" ", 1)[1]
-        return tail.strip()
+        lo, hi = 0, len(cleaned)
+        best = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = cleaned[:mid].rstrip()
+            if self._estimate_text_tokens(" " + cand) <= budget:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    def _recent_context_tail(self, text: str, *, used_tokens: int = 0) -> str:
+        """Match official `zonos3/prompt.py` `_recent_words`: longest trailing plain context fitting `INSTRUCTION_TOKENS`."""
+        from h3_app.audio.zonos3_script import strip_speech_tags
+
+        plain = strip_speech_tags(str(text or ""))
+        cleaned = " ".join(plain.split()).strip()
+        if not cleaned:
+            return ""
+        wrapper_tokens = self._estimate_text_tokens(" " + ZONOS3_EARLIER_INSTRUCTION.format(context=""))
+        budget = ZONOS3_ASR_INSTRUCTION_TOKENS - int(used_tokens) - wrapper_tokens - 6
+        if budget < 8:
+            return ""
+        # Bound initial candidate window tightly before binary searching word/CJK boundaries
+        if len(cleaned) > budget * 4:
+            cleaned = cleaned[-(budget * 4) :]
+            if " " in cleaned and ord(cleaned[0]) < 128:
+                cleaned = cleaned.split(" ", 1)[1]
+        if self._estimate_text_tokens(cleaned) <= budget:
+            return cleaned
+        cuts = [
+            i
+            for i in range(len(cleaned))
+            if not cleaned[i].isspace()
+            and (i == 0 or cleaned[i - 1].isspace() or ord(cleaned[i]) >= 0x3000 or ord(cleaned[i - 1]) >= 0x3000)
+        ]
+        lo, hi = 0, len(cuts)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._estimate_text_tokens(cleaned[cuts[mid] :]) <= budget:
+                hi = mid
+            else:
+                lo = mid + 1
+        return cleaned[cuts[lo] :].strip() if lo < len(cuts) else ""
 
     def _transcribe_vllm_windowed(
         self,
         path: Path,
         *,
+        duration: float,
         speaker_labels: bool,
         pauses: bool,
         instructions: str,
         prompt: str,
         temperature: float,
+        connect_timeout: float | None = None,
     ) -> str | None:
         """Window recordings > 300 s on vLLM-Omni (matching `zonos3/engine.py` `_transcribe_long`).
 
         Returns ``None`` when the clip fits in a single <= 300 s window.
         """
         import tempfile
-        import wave
         from h3_app.audio import pcm as audio_pcm
 
-        duration = 0.0
-        if path.suffix.lower() == ".wav":
-            try:
-                with wave.open(str(path), "rb") as wf:
-                    sr = wf.getframerate()
-                    if sr > 0:
-                        duration = wf.getnframes() / float(sr)
-            except Exception:
-                duration = 0.0
         if duration <= ZONOS3_TRANSCRIBE_WINDOW_SECONDS:
             return None
 
@@ -1870,6 +1947,13 @@ if marker not in txt:
         windows = self._split_asr_windows(samples, ZONOS3_AUDIO_RATE)
         if len(windows) <= 1:
             return None
+
+        base_parts: list[str] = []
+        if speaker_labels:
+            base_parts.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
+        if instructions.strip():
+            base_parts.append(instructions.strip())
+        base_tokens = sum(self._estimate_text_tokens(" " + p) for p in base_parts)
 
         pieces: list[str] = []
         context_so_far = str(prompt or "").strip()
@@ -1879,12 +1963,8 @@ if marker not in txt:
                 check_cancelled()
                 chunk_wav = tmp_dir / f"win_{idx:03d}.wav"
                 audio_pcm.write_wav(samples[a:b], ZONOS3_AUDIO_RATE, chunk_wav)
-                sys_parts: list[str] = []
-                if speaker_labels:
-                    sys_parts.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
-                if instructions.strip():
-                    sys_parts.append(instructions.strip())
-                tail_ctx = self._recent_context_tail(context_so_far)
+                sys_parts = list(base_parts)
+                tail_ctx = self._recent_context_tail(context_so_far, used_tokens=base_tokens)
                 if tail_ctx:
                     sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=tail_ctx))
                 part = _normalize_vllm_asr_specials(
@@ -1897,6 +1977,7 @@ if marker not in txt:
                         task="asr",
                         pauses=pauses,
                         skip_special_tokens=False,
+                        connect_timeout=connect_timeout,
                     )
                 )
                 if part:
@@ -1916,32 +1997,28 @@ if marker not in txt:
         connect_timeout: float | None = None,
     ) -> str:
         """Transcribe audio via `/v1/audio/transcriptions` (`zonos3-serve`) or `/v1/chat/completions` (`vllm_omni`)."""
+        from h3_app.audio.zonos3_script import trim_repetition_loop
+
         path = Path(audio_path)
         if not path.is_file():
             raise H3Error(f"Audio file not found: {path}")
         if speaker_labels and pauses:
-            pauses = False  # ZONOS3-Small rejects both simultaneously
+            pauses = False  # Official `zonos3/prompt.py`: `pauses` and `speaker_labels` cannot be combined
+        capped_instructions = self._cap_asr_instructions(instructions, speaker_labels=speaker_labels)
         if self.uses_vllm_omni:
+            duration = self._probe_audio_duration(path)
             windowed = self._transcribe_vllm_windowed(
                 path,
+                duration=duration,
                 speaker_labels=speaker_labels,
                 pauses=pauses,
-                instructions=instructions,
+                instructions=capped_instructions,
                 prompt=prompt,
                 temperature=temperature,
+                connect_timeout=connect_timeout,
             )
             if windowed is not None:
-                return windowed
-            duration = 0.0
-            if path.suffix.lower() == ".wav":
-                try:
-                    import wave
-
-                    with wave.open(str(path), "rb") as wf:
-                        if wf.getframerate() > 0:
-                            duration = wf.getnframes() / float(wf.getframerate())
-                except Exception:
-                    duration = 0.0
+                return trim_repetition_loop(windowed)
             # Match official `zonos3/prompt.py` `asr()`: all instructions (speaker labels,
             # custom instructions, earlier context) go in the system turn; the user turn
             # carries only the audio (`<system><asr>[<pauses>] ... <user><audio> ctx`).
@@ -1950,23 +2027,24 @@ if marker not in txt:
             sys_parts: list[str] = []
             if speaker_labels:
                 sys_parts.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
-            if instructions.strip():
-                sys_parts.append(instructions.strip())
-            tail_ctx = self._recent_context_tail(prompt)
+            if capped_instructions:
+                sys_parts.append(capped_instructions)
+            base_tokens = sum(self._estimate_text_tokens(" " + p) for p in sys_parts)
+            tail_ctx = self._recent_context_tail(prompt, used_tokens=base_tokens)
             if tail_ctx:
                 sys_parts.append(ZONOS3_EARLIER_INSTRUCTION.format(context=tail_ctx))
             raw_out = self.chat_audio(
                 path,
                 "",
                 system=" ".join(sys_parts),
-                max_tokens=_asr_max_tokens(duration or 30.0, descriptive=bool(instructions.strip())),
+                max_tokens=_asr_max_tokens(duration or 30.0, descriptive=bool(capped_instructions)),
                 temperature=temperature,
                 task="asr",
                 pauses=pauses,
                 skip_special_tokens=False,
                 connect_timeout=connect_timeout,
             )
-            return _normalize_vllm_asr_specials(raw_out)
+            return trim_repetition_loop(_normalize_vllm_asr_specials(raw_out))
         data: dict[str, Any] = {
             "model": self.effective_model_id,
             "temperature": str(float(temperature)),
@@ -1975,10 +2053,16 @@ if marker not in txt:
             data["speaker_labels"] = "true"
         elif pauses:
             data["pauses"] = "true"
-        if instructions.strip():
-            data["instructions"] = instructions.strip()
+        if capped_instructions:
+            data["instructions"] = capped_instructions
         if prompt.strip():
-            data["prompt"] = prompt.strip()
+            base_tokens = (
+                (self._estimate_text_tokens(" " + ZONOS3_SPEAKER_LABEL_INSTRUCTION) if speaker_labels else 0)
+                + (self._estimate_text_tokens(" " + capped_instructions) if capped_instructions else 0)
+            )
+            capped_prompt = self._recent_context_tail(prompt, used_tokens=base_tokens)
+            if capped_prompt:
+                data["prompt"] = capped_prompt
 
         read_timeout = max(300.0, float(getattr(self.runtime, "generation_timeout", 600.0)))
         req_timeout: float | tuple[float, float] = (
@@ -1999,36 +2083,35 @@ if marker not in txt:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "json" in ctype:
                 payload = resp.json()
-                return str(payload.get("text") or "").strip()
-            return resp.text.strip()
+                return trim_repetition_loop(str(payload.get("text") or "").strip())
+            return trim_repetition_loop(resp.text.strip())
         except requests.RequestException as exc:
             raise H3Error(f"ZONOS3-Small transcription error: {exc}") from exc
         finally:
             self._end_request()
 
-    def translate(
+    def _translate_single_window(
         self,
-        audio_path: Path | str,
+        path: Path,
         *,
-        language: str = "English",
-        temperature: float = 0.0,
+        target: str,
+        duration: float,
+        temperature: float,
     ) -> str:
-        """Translate speech into any of 195 languages via `/v1/audio/translations` or `/v1/chat/completions`."""
-        path = Path(audio_path)
-        if not path.is_file():
-            raise H3Error(f"Audio file not found: {path}")
-        target = str(language or "English").strip() or "English"
+        from h3_app.audio.zonos3_script import trim_repetition_loop
+
         if self.uses_vllm_omni:
             # Match official `zonos3/prompt.py` `translate()`: `task="asr"` with system
-            # instruction `"Translate the speech into {language}."` and an audio-only user turn.
-            return self.chat_audio(
+            # instruction `"Translate the speech into {language}."` and duration-scaled `max_tokens`.
+            raw = self.chat_audio(
                 path,
                 "",
                 system=ZONOS3_TRANSLATE_INSTRUCTION.format(language=target),
-                max_tokens=8192,
+                max_tokens=_asr_max_tokens(duration or 30.0, descriptive=False),
                 temperature=temperature,
                 task="asr",
             )
+            return trim_repetition_loop(raw)
         data: dict[str, Any] = {
             "model": self.effective_model_id,
             "language": target,
@@ -2049,12 +2132,55 @@ if marker not in txt:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "json" in ctype:
                 payload = resp.json()
-                return str(payload.get("text") or "").strip()
-            return resp.text.strip()
+                return trim_repetition_loop(str(payload.get("text") or "").strip())
+            return trim_repetition_loop(resp.text.strip())
         except requests.RequestException as exc:
             raise H3Error(f"ZONOS3-Small translation error: {exc}") from exc
         finally:
             self._end_request()
+
+    def translate(
+        self,
+        audio_path: Path | str,
+        *,
+        language: str = "English",
+        temperature: float = 0.0,
+    ) -> str:
+        """Translate speech into any of 195 languages via `/v1/audio/translations` or `/v1/chat/completions`.
+
+        Automatically windows recordings > 300 s (matching ZONOS3-Small's 300 s ASR training window,
+        since upstream `zonos3/engine.py:translate` does not window long recordings).
+        """
+        import tempfile
+        from h3_app.audio import pcm as audio_pcm
+
+        path = Path(audio_path)
+        if not path.is_file():
+            raise H3Error(f"Audio file not found: {path}")
+        target = str(language or "English").strip() or "English"
+        duration = self._probe_audio_duration(path)
+        if duration > ZONOS3_TRANSCRIBE_WINDOW_SECONDS:
+            samples = audio_pcm.load_audio_file(path, ZONOS3_AUDIO_RATE, stereo=False)
+            windows = self._split_asr_windows(samples, ZONOS3_AUDIO_RATE)
+            if len(windows) > 1:
+                pieces: list[str] = []
+                with tempfile.TemporaryDirectory(prefix="zonos3-tr-win-") as tmp:
+                    tmp_dir = Path(tmp)
+                    for idx, (a, b) in enumerate(windows):
+                        check_cancelled()
+                        chunk_wav = tmp_dir / f"tr_win_{idx:03d}.wav"
+                        audio_pcm.write_wav(samples[a:b], ZONOS3_AUDIO_RATE, chunk_wav)
+                        win_dur = (b - a) / float(ZONOS3_AUDIO_RATE)
+                        part = self._translate_single_window(
+                            chunk_wav,
+                            target=target,
+                            duration=win_dur,
+                            temperature=temperature,
+                        )
+                        if part:
+                            pieces.append(part)
+                return " ".join(pieces).strip()
+        return self._translate_single_window(path, target=target, duration=duration, temperature=temperature)
 
     def _get_local_bpe_tokenizer(self) -> tuple[Any, int] | None:
         """Load an already-materialized local `tokenizer.json` for lossless `token_ids` decoding (never downloads)."""

@@ -83,11 +83,12 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                 elif ref_path:
                     ref_path = str(pages.require_media(owner, ref_path))
                     voice_label = Path(ref_path).stem[:24]
-                if ref_path and not ref_transcript and resolved_engine != audio_tts.ENGINE_ZONOS3:
+                if ref_path and not ref_transcript:
                     run.status = "Transcribing reference clip…"
                     ref_transcript = audio_transcribe.transcribe_reference_clip(
                         ref_path,
                         runtime,
+                        prefer_zonos3=(resolved_engine == audio_tts.ENGINE_ZONOS3),
                         free_gpu=pages.services.free_gpu,
                         hf_token=pages.services.hf_token(),
                         report=lambda m: setattr(run, "status", m),
@@ -370,8 +371,10 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         gemini_transcribe_tier=gemini_transcribe_tier,
                         api_key=api_key,
                         zonos3_speaker_labels=bool(body.get("zonos3_speaker_labels", True)),
+                        zonos3_pauses=bool(body.get("zonos3_pauses", False)),
                         zonos3_audio_tags=bool(body.get("zonos3_audio_tags", False)),
                         zonos3_translate_to=str(body.get("zonos3_translate_to") or ""),
+                        zonos3_context=str(body.get("zonos3_context") or ""),
                         zonos3_instructions=str(body.get("zonos3_instructions") or ""),
                         free_gpu=pages.services.free_gpu,
                         hf_token=pages.services.hf_token(),
@@ -451,13 +454,18 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
 
         def work(_run: Run):
             with _claim_audio_job(owner, "zonos3_small", run):
+                qa_temp = (
+                    float(body["temperature"])
+                    if body.get("temperature") not in (None, "")
+                    else 0.0
+                )
                 res = audio_transcribe.analyze_audio_zonos3(
                     src_str,
                     question,
                     runtime,
                     system=str(body.get("system") or ""),
-                    max_tokens=int(body.get("max_tokens") or 2048),
-                    temperature=float(body.get("temperature") or 0.2),
+                    max_tokens=int(body.get("max_tokens") or 4096),
+                    temperature=qa_temp,
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
@@ -669,6 +677,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
             "voice_design": "drama3_voice",
             "sfx": "drama3_sound",
             "transcribe": "dubbing_analyze",
+            "analyze": "zonos3_small",
             "align": "dubbing_words",
             "translate": "dubbing_translate",
             "music_duck": "audio_music_duck",

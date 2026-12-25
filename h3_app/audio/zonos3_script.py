@@ -102,11 +102,11 @@ _QUOTE_PAIRS: dict[str, str] = {
 _GENERIC_XML_RE = re.compile(r"<[^>\r\n]+>")
 _BRACKET_TAG_RE = re.compile(r"\[[^\[\]\r\n]+\]")
 _SPEAKER_HEADER_RE = re.compile(
-    r"^\[(?:speaker\s*[:\s]\s*(\d+)(?:\s*:\s*([^\]]+))?)\]$",
+    r"^\[(?:(?:backchannel\s*:\s*)?speaker\s*[:\s]\s*(\d{1,2})(?:\s*:\s*([^\]]+))?)\]$",
     re.IGNORECASE,
 )
 _INLINE_SPEAKER_RE = re.compile(
-    r"[\[\u27e8](?:speaker\s*[:\s]\s*(\d+)(?:\s*:\s*([^\]\u27e9]+))?)[\]\u27e9]",
+    r"[\[\u27e8](?:(?:backchannel\s*:\s*)?speaker\s*[:\s]\s*(\d{1,2})(?:\s*:\s*([^\]\u27e9]+))?)[\]\u27e9]",
     re.IGNORECASE,
 )
 _REPEAT_LOOP_RE = re.compile(r"(.{4,120}?)(?:\s*\1){4,}", re.DOTALL)
@@ -134,17 +134,50 @@ def detect_speech_language(text: str, language_hint: str = "") -> str:
     return "zh" if len(_CJK_RE.findall(str(text or ""))) >= 2 else "en"
 
 
+def infer_transcript_language(text: str, language_hint: str = "") -> str:
+    """Infer spoken language name from transcript script when `language_hint` is empty/Auto."""
+    hint = str(language_hint or "").strip()
+    if hint and hint.lower() != "auto":
+        return hint
+    sample = strip_speech_tags(str(text or ""))
+    if not sample:
+        return ""
+    if re.search(r"[\u3040-\u30ff]", sample):
+        return "Japanese"
+    if re.search(r"[\uac00-\ud7af]", sample):
+        return "Korean"
+    if len(_CJK_RE.findall(sample)) >= 1:
+        return "Chinese"
+    if re.search(r"[\u0400-\u04ff]", sample):
+        return "Russian"
+    if re.search(r"[\u0600-\u06ff]", sample):
+        return "Arabic"
+    if re.search(r"[\u0900-\u097f]", sample):
+        return "Hindi"
+    if re.search(r"[\u0e00-\u0e7f]", sample):
+        return "Thai"
+    if re.search(r"[A-Za-z]{2,}", sample):
+        return "English"
+    return ""
+
+
 def strip_speech_tags(text: str) -> str:
     """Remove bracketed `[...]` tags, Drama 3 XML/pause tags, and `{pronunciation}` notes."""
     # speaker_effects itself imports audio.pcm during package initialization.
     from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
     cleaned, _effects = extract_speaker_effects(str(text or ""))
     cleaned = strip_notes(cleaned)
-    cleaned = _PAUSE_RE.sub(" ", cleaned)
-    cleaned = _SCOPED_OPEN_RE.sub(" ", cleaned)
-    cleaned = _SCOPED_CLOSE_RE.sub(" ", cleaned)
-    cleaned = _GENERIC_XML_RE.sub(" ", cleaned)
-    cleaned = _BRACKET_TAG_RE.sub(" ", cleaned)
+    cleaned = _PAUSE_RE.sub(_smart_gap, cleaned)
+    cleaned = _SCOPED_OPEN_RE.sub(_smart_gap, cleaned)
+    cleaned = _SCOPED_CLOSE_RE.sub(_smart_gap, cleaned)
+    cleaned = _GENERIC_XML_RE.sub(_smart_gap, cleaned)
+    cleaned = _BRACKET_TAG_RE.sub(_smart_gap, cleaned)
+    cleaned = re.sub(
+        r"(?<=[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef])[ \t]+"
+        r"(?=[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef])",
+        "",
+        cleaned,
+    )
     cleaned = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", cleaned)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
@@ -554,6 +587,27 @@ def parse_zonos3_transcript(raw_text: str) -> list[ParsedTranscriptTurn]:
 
     turns: list[ParsedTranscriptTurn] = []
     traits: dict[int, str] = {}
+    leading_prefix = ""
+    if matches[0].start() > 0:
+        head = " ".join(text[: matches[0].start()].split()).strip()
+        if head:
+            head_plain = strip_speech_tags(head)
+            if head_plain:
+                # Spoken words before the first `[speaker:k]` tag (e.g. continuation window):
+                # keep them as an initial `speaker1` turn instead of dropping them.
+                turns.append(
+                    ParsedTranscriptTurn(
+                        speaker_index=1,
+                        speaker="speaker1",
+                        speaker_trait="",
+                        tagged_text=head,
+                        plain_text=head_plain,
+                    )
+                )
+            else:
+                # Opening scene/music/delivery `[tags]` before `[speaker:1]`: attach to first turn.
+                leading_prefix = head
+
     for idx, match in enumerate(matches):
         spk_num = int(match.group(1))
         trait = " ".join(str(match.group(2) or "").split()).strip()
@@ -562,6 +616,9 @@ def parse_zonos3_transcript(raw_text: str) -> list[ParsedTranscriptTurn]:
         start = match.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
         body = " ".join(text[start:end].split()).strip()
+        if leading_prefix:
+            body = f"{leading_prefix} {body}".strip() if body else leading_prefix
+            leading_prefix = ""
         if not body:
             continue
         plain = strip_speech_tags(body)
@@ -647,6 +704,7 @@ __all__ = [
     "format_turns_as_drama3_script",
     "format_turns_as_zonos3_multispeaker",
     "has_zonos3_pause_tags",
+    "infer_transcript_language",
     "parse_zonos3_transcript",
     "strip_speech_tags",
     "trim_repetition_loop",

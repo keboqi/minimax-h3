@@ -471,6 +471,70 @@ def analysis_requires_gpu(values) -> bool:
     return translate and values[8] != TRANSLATOR_GEMINI
 
 
+def _split_zonos3_dubbing_turn(start_t: float, end_t: float, text: str) -> list[dict[str, Any]]:
+    """Split a speaker turn into sentence-sized dubbing cues before forced word alignment.
+
+    Unlike `tools_worker.proportional_lines` (which re-merges consecutive sentences up to 90 chars,
+    lumping 3–5 CJK sentences / ~20 s into one cue), this keeps one sentence per dubbing cue
+    (merging only <= 3-char lead-in interjections like "あ。" or "Oh." and splitting unpunctuated
+    run-on clauses at commas past 42 CJK chars or 95 Latin chars).
+    """
+    raw = " ".join(str(text or "").split()).strip()
+    if not raw:
+        return []
+    is_cjk = bool(tools_worker.CJK.search(raw))
+    max_clause_chars = 42 if is_cjk else 95
+
+    raw_sentences = [
+        part.strip()
+        for part in re.split(r"(?<=[.!?;。！？；…])\s*", raw)
+        if part.strip()
+    ]
+    pieces: list[str] = []
+    for sent in raw_sentences:
+        if len(sent) <= max_clause_chars:
+            pieces.append(sent)
+            continue
+        sub_clauses = [p.strip() for p in re.split(r"(?<=[,，、])\s*", sent) if p.strip()]
+        buf = ""
+        for sub in sub_clauses:
+            candidate = tools_worker.join_words([buf, sub]) if buf else sub
+            if buf and len(candidate) > max_clause_chars:
+                pieces.append(buf)
+                buf = sub
+            else:
+                buf = candidate
+        if buf:
+            pieces.append(buf)
+
+    merged: list[str] = []
+    carry = ""
+    for piece in pieces:
+        if carry:
+            piece = tools_worker.join_words([carry, piece])
+            carry = ""
+        stripped_punct = re.sub(r"[\s,.!?;:，。、！？；：…]+", "", piece)
+        if len(stripped_punct) <= (2 if is_cjk else 3):
+            carry = piece
+        else:
+            merged.append(piece)
+    if carry:
+        if merged:
+            merged[-1] = tools_worker.join_words([merged[-1], carry])
+        else:
+            merged.append(carry)
+
+    total_w = sum(max(1, len(g)) for g in merged) or 1
+    out: list[dict[str, Any]] = []
+    cursor = float(start_t)
+    span = max(0.0, float(end_t) - float(start_t))
+    for idx, group in enumerate(merged):
+        stop = float(end_t) if idx == len(merged) - 1 else min(float(end_t), cursor + span * max(1, len(group)) / total_w)
+        out.append({"start": round(cursor, 3), "end": round(stop, 3), "text": group})
+        cursor = stop
+    return out
+
+
 def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[str | Analysis]:
     if request.pipeline not in PIPELINES:
         raise H3Error(f"Unknown transcription pipeline: {request.pipeline}")
@@ -554,13 +618,10 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             spk = str(seg.get("speaker") or "speaker1").strip() or "speaker1"
             start_t = float(seg.get("start", 0.0))
             end_t = float(seg.get("end", 0.0))
-            # Split long multi-sentence speaker turns at sentence ends so Dubbing gets
-            # subtitle-sized cues, then run forced alignment for exact per-line timestamps.
-            parts = (
-                [{"start": start_t, "end": end_t, "text": clean_src}]
-                if (end_t - start_t <= tools_worker.MAX_LINE_SECONDS and len(clean_src) <= tools_worker.MAX_LINE_CHARS)
-                else tools_worker.proportional_lines(start_t, end_t, clean_src)
-            )
+            # Split multi-sentence speaker turns at sentence boundaries so Dubbing gets
+            # natural 1-sentence cues (even in CJK where 90 chars spans 3–5 sentences),
+            # then run forced alignment for exact per-line timestamps.
+            parts = _split_zonos3_dubbing_turn(start_t, end_t, clean_src)
             for part in parts:
                 part_text = str(part.get("text") or "").strip()
                 if not part_text:

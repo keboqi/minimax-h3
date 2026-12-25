@@ -1860,3 +1860,288 @@ def test_zonos3_voice_design_reference_conditioning_and_best_of_n_heard_as(tmp_p
     assert cands[1].asr_similarity is not None and cands[0].asr_similarity is not None
     assert cands[1].asr_similarity > cands[0].asr_similarity
     assert cands[1].quality_score > cands[0].quality_score
+
+
+def test_zonos3_transcript_backchannels_leading_text_cjk_stripping_and_dubbing_split():
+    from h3_app.audio.zonos3_script import (
+        infer_transcript_language,
+        parse_zonos3_transcript,
+        strip_speech_tags,
+    )
+    from h3_app.dubbing.pipeline import _split_zonos3_dubbing_turn
+
+    # 1. CJK tag stripping closes inter-character gaps without splitting words with ASCII spaces
+    assert strip_speech_tags("外国人の方を [俏皮的强调] 怖いなって [pause:0.5] 思う？") == "外国人の方を怖いなって思う？"
+    assert strip_speech_tags("We leave [pause:0.5] at dawn.") == "We leave at dawn."
+
+    # 2. `[backchannel:speaker:k]` opens a separate speaker turn (matching Studio `transcript.ts`)
+    bc_turns = parse_zonos3_transcript("[speaker:1] Yes, we did. [backchannel:speaker:2] Right. [speaker:1] Let's go.")
+    assert [(t.speaker, t.plain_text) for t in bc_turns] == [
+        ("speaker1", "Yes, we did."),
+        ("speaker2", "Right."),
+        ("speaker1", "Let's go."),
+    ]
+
+    # 3. Leading opening `[tags]` before `[speaker:1]` attach to turn 1 instead of being dropped
+    tagged_lead = parse_zonos3_transcript("[dramatic orchestral music] [Speaker 1: male] [loud] Honey! [Speaker 2: female] What?")
+    assert len(tagged_lead) == 2
+    assert "[dramatic orchestral music]" in tagged_lead[0].tagged_text
+    assert tagged_lead[0].plain_text == "Honey!"
+    assert tagged_lead[1].plain_text == "What?"
+
+    # 4. Leading spoken words before `[speaker:2]` (e.g. continuation window) are preserved as `speaker1`
+    spoken_lead = parse_zonos3_transcript("そうですね、確かに。 [speaker:2] なるほど！")
+    assert [(t.speaker, t.plain_text) for t in spoken_lead] == [
+        ("speaker1", "そうですね、確かに。"),
+        ("speaker2", "なるほど！"),
+    ]
+
+    # 5. Language inference from script when `Spoken language` is Auto-detect
+    assert infer_transcript_language("日本に海外の方たちが来てる") == "Japanese"
+    assert infer_transcript_language("오늘 아침에는 시간이 충분합니다") == "Korean"
+    assert infer_transcript_language("今天的路很安静，我们可以慢慢走") == "Chinese"
+    assert infer_transcript_language("The road ahead was quiet") == "English"
+
+    # 6. Dubbing turn splitter separates multi-sentence CJK turns (even < 90 chars) into 1-sentence cues
+    ja_monologue = (
+        "あ、そうですね。日本に海外の方たちがたくさん来てるじゃないですか。"
+        "で、その中で外国人の方を怖いなって思うことってありますか？たまにあります。"
+    )
+    split_cues = _split_zonos3_dubbing_turn(0.0, 14.0, ja_monologue)
+    assert [c["text"] for c in split_cues] == [
+        "あ、そうですね。",
+        "日本に海外の方たちがたくさん来てるじゃないですか。",
+        "で、その中で外国人の方を怖いなって思うことってありますか？",
+        "たまにあります。",
+    ]
+    assert all(len(c["text"]) <= 45 for c in split_cues)
+    assert split_cues[0]["start"] == 0.0 and split_cues[-1]["end"] == 14.0
+    # Tiny <=2-character interjections merge cleanly into the next sentence
+    merged_interjection = _split_zonos3_dubbing_turn(0.0, 4.0, "あ。そうですね。")
+    assert merged_interjection == [{"start": 0.0, "end": 4.0, "text": "あ。そうですね。"}]
+
+
+def test_zonos3_asr_256_token_budget_long_translate_pauses_and_ref_asr(tmp_path: Path, monkeypatch):
+    from h3_app.audio import transcribe as audio_transcribe
+    from h3_app.audio.serving.zonos3_client import ZONOS3_ASR_INSTRUCTION_TOKENS
+
+    rt = _fake_runtime(tmp_path)
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+
+    # 1. CJK context + descriptive tags never exceeds `ZONOS3_ASR_INSTRUCTION_TOKENS = 256`
+    long_cjk_ctx = " ".join(
+        f"[speaker:1] [thoughtful, measured pace] なんか、自分たちが日本人だから、文化の違いを感じることもありますよね（第{i}回）。"
+        for i in range(20)
+    )
+    used = srv._estimate_text_tokens(" Label each speaker turn as [speaker:k].") + srv._estimate_text_tokens(
+        " Transcribe every word in the original language and wrap delivery, emotion, breaths, and background sounds in [square brackets]."
+    )
+    tail = srv._recent_context_tail(long_cjk_ctx, used_tokens=used)
+    assert tail
+    assert "[speaker:" not in tail and "[thoughtful" not in tail
+    total_est = used + srv._estimate_text_tokens(f" Earlier in this recording: \u201c{tail}\u201d")
+    assert total_est <= ZONOS3_ASR_INSTRUCTION_TOKENS
+
+    # Huge user instructions are safely capped below 256 tokens
+    huge_inst = "Spell domain terms carefully. " * 80
+    capped = srv._cap_asr_instructions(huge_inst, speaker_labels=True)
+    assert srv._estimate_text_tokens(" " + capped) < ZONOS3_ASR_INSTRUCTION_TOKENS - 15
+
+    # 2. `server.translate` windows > 300 s audio and scales `max_tokens` by window duration (not 8192)
+    long_wav = _write_test_wav(tmp_path / "long_speech.wav", seconds=340.0, rate=16000)
+    chat_calls: list[dict] = []
+
+    class _FakeChatResp:
+        status_code = 200
+        text = ""
+
+        def __init__(self, idx: int):
+            self._idx = idx
+
+        def json(self):
+            return {"choices": [{"message": {"content": f"Window {self._idx} translated."}}]}
+
+    def fake_post(url, *, json=None, **_kwargs):
+        assert url.endswith("/v1/chat/completions")
+        chat_calls.append(json)
+        return _FakeChatResp(len(chat_calls))
+
+    monkeypatch.setattr(srv._session, "post", fake_post)
+    tr_out = srv.translate(long_wav, language="Chinese", temperature=0.0)
+    assert tr_out == "Window 1 translated. Window 2 translated."
+    assert len(chat_calls) == 2
+    assert all(c["max_tokens"] <= 4096 for c in chat_calls)
+    assert chat_calls[1]["max_tokens"] < chat_calls[0]["max_tokens"]
+
+    # 3. `transcribe_audio` with `zonos3_pauses=True` & `zonos3_speaker_labels=False` preserves `[pause:x]`
+    #    in transcript text while stripping it for forced word alignment, and auto-detects language!
+    short_wav = _write_test_wav(tmp_path / "short.wav", seconds=3.0, rate=16000)
+    monkeypatch.setattr(srv, "ensure_ready", lambda *_a, **_k: None)
+    monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda *_a, **_k: srv)
+
+    seen_asr_kwargs: dict = {}
+
+    def fake_srv_transcribe(path, **kwargs):
+        seen_asr_kwargs.update(kwargs)
+        return "今朝は静かです。[pause:0.65] 地図を見ましょう。"
+
+    monkeypatch.setattr(srv, "transcribe", fake_srv_transcribe)
+    aligned_inputs: list = []
+
+    def fake_align(audio_p, lines, runtime, **kwargs):
+        aligned_inputs.append((lines, kwargs.get("language")))
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            lines=[{"start": 0.1, "end": 2.8, "text": lines[0], "words": [{"text": "今朝", "start": 0.1, "end": 0.5}]}],
+            words=[{"text": "今朝", "start": 0.1, "end": 0.5}],
+        )
+
+    monkeypatch.setattr("h3_app.audio.align.align_audio_words", fake_align)
+    res_pauses = audio_transcribe.transcribe_audio(
+        short_wav,
+        rt,
+        engine=audio_transcribe.ASR_ZONOS3,
+        language="",
+        align_words=True,
+        zonos3_speaker_labels=False,
+        zonos3_pauses=True,
+        zonos3_context="前の会話の続き",
+        free_gpu=lambda: None,
+    )
+    assert seen_asr_kwargs["speaker_labels"] is False
+    assert seen_asr_kwargs["pauses"] is True
+    assert seen_asr_kwargs["prompt"] == "前の会話の続き"
+    assert "[pause:0.65]" in res_pauses.text
+    assert res_pauses.language == "Japanese"
+    assert aligned_inputs == [(["今朝は静かです。地図を見ましょう。"], "Japanese")]
+
+    # 4. `transcribe_reference_clip(..., prefer_zonos3=True)` uses ZONOS3-Small directly without Qwen3-ASR
+    monkeypatch.setattr(
+        "h3_app.dubbing.tools.run",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not invoke dub_tools Qwen3-ASR")),
+    )
+    ref_text = audio_transcribe.transcribe_reference_clip(
+        short_wav,
+        rt,
+        prefer_zonos3=True,
+        free_gpu=lambda: None,
+    )
+    assert ref_text == "今朝は静かです。地図を見ましょう。"
+
+    # 5. `/audio/api/analyze` defaults to greedy `temperature=0.0`, `max_tokens=4096`, and supports `/interrupt`,
+    #    and `/audio/api/transcribe` wires `zonos3_pauses`, `zonos3_context`, and `zonos3_instructions`.
+    import threading
+    import time
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from h3_app.jobs import JOBS
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.audio import AudioPageServices, AudioPageState, install_audio_page
+
+    prev_store = JOBS.store
+    store = WorkspaceStore(tmp_path / "ws_routes")
+    JOBS.store = store
+    try:
+        interrupt_families: list[str] = []
+        app = FastAPI()
+        install_owner_cookie(app, store)
+        pages = AudioPageState(AudioPageServices(
+            root=lambda: tmp_path / "audio_state",
+            runtime=lambda: rt,
+            free_gpu=lambda: None,
+            interrupt=lambda _sess, *, family, job_id: (interrupt_families.append(family), "Interrupted.")[1],
+        ))
+        install_audio_page(app, pages=pages)
+        client = TestClient(app)
+
+        html = client.get("/audio/").text
+        for elem_id in ("tr-zonos3-pauses", "tr-zonos3-context", "tr-zonos3-instructions"):
+            assert elem_id in html
+
+        analyze_calls: list[dict] = []
+        hold_analyze = threading.Event()
+        entered_analyze = threading.Event()
+
+        def fake_chat_audio(audio_p, prompt, **kwargs):
+            analyze_calls.append({"audio": str(audio_p), "prompt": prompt, **kwargs})
+            entered_analyze.set()
+            hold_analyze.wait(timeout=2.0)
+            return "Two speakers in a quiet room."
+
+        monkeypatch.setattr(srv, "chat_audio", fake_chat_audio)
+        public_wav = _write_test_wav(Path(rt.output_dir) / "qa_short.wav", seconds=2.0, rate=16000)
+        resp = client.post(
+            "/audio/api/analyze",
+            json={"source_path": str(public_wav), "question": "Describe the acoustics."},
+        )
+        assert resp.status_code == 200
+        run_id = resp.json()["run"]["id"]
+        assert entered_analyze.wait(timeout=2.0)
+        # Verify `/interrupt` resolves `"analyze" -> "zonos3_small"` without KeyError while active
+        stop_resp = client.post(f"/audio/api/runs/analyze/{run_id}/interrupt")
+        assert stop_resp.status_code == 200
+        assert "zonos3_small" in interrupt_families
+        hold_analyze.set()
+        for _ in range(50):
+            poll = client.get(f"/audio/api/runs/analyze/{run_id}").json()["run"]
+            if poll["done"]:
+                break
+            time.sleep(0.02)
+        assert len(analyze_calls) == 1
+        assert analyze_calls[0]["temperature"] == 0.0
+        assert analyze_calls[0]["max_tokens"] == 4096
+
+        # Also verify completed run payload when un-interrupted
+        resp2 = client.post(
+            "/audio/api/analyze",
+            json={"source_path": str(public_wav), "question": "Describe the speakers."},
+        )
+        assert resp2.status_code == 200
+        run_id2 = resp2.json()["run"]["id"]
+        for _ in range(50):
+            poll = client.get(f"/audio/api/runs/analyze/{run_id2}").json()["run"]
+            if poll["done"]:
+                assert poll.get("error") is None
+                assert poll["payload"]["answer"] == "Two speakers in a quiet room."
+                break
+            time.sleep(0.02)
+
+        route_tr_kwargs: dict = {}
+
+        def fake_route_transcribe(audio_p, _rt, **kwargs):
+            route_tr_kwargs.update(kwargs)
+            return audio_transcribe.TranscriptionResult(
+                text="テスト [pause:0.5] 成功",
+                language="Japanese",
+                segments=[{"start": 0.0, "end": 1.0, "text": "テスト [pause:0.5] 成功", "speaker": ""}],
+                words=[],
+                engine="zonos3_small",
+            )
+
+        monkeypatch.setattr("h3_app.audio.transcribe.transcribe_audio", fake_route_transcribe)
+        tr_resp = client.post(
+            "/audio/api/transcribe",
+            json={
+                "source_path": str(public_wav),
+                "engine": "zonos3_small",
+                "zonos3_speaker_labels": False,
+                "zonos3_pauses": True,
+                "zonos3_context": "用語集: ZONOS3",
+                "zonos3_instructions": "Spell ZONOS3 in uppercase.",
+            },
+        )
+        assert tr_resp.status_code == 200
+        tr_id = tr_resp.json()["run"]["id"]
+        for _ in range(50):
+            poll = client.get(f"/audio/api/runs/transcribe/{tr_id}").json()["run"]
+            if poll["done"]:
+                assert poll.get("error") is None
+                break
+            time.sleep(0.02)
+        assert route_tr_kwargs["zonos3_speaker_labels"] is False
+        assert route_tr_kwargs["zonos3_pauses"] is True
+        assert route_tr_kwargs["zonos3_context"] == "用語集: ZONOS3"
+        assert route_tr_kwargs["zonos3_instructions"] == "Spell ZONOS3 in uppercase."
+    finally:
+        JOBS.store = prev_store

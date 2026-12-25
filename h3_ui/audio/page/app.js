@@ -1563,8 +1563,11 @@
         transcript_mode: $("tr-transcript-mode")?.value || "verbatim",
         use_vad: $("tr-cohere-vad") ? $("tr-cohere-vad").checked : true,
         zonos3_speaker_labels: $("tr-zonos3-speakers") ? $("tr-zonos3-speakers").checked : true,
+        zonos3_pauses: $("tr-zonos3-pauses") ? $("tr-zonos3-pauses").checked : false,
         zonos3_audio_tags: $("tr-zonos3-tags") ? $("tr-zonos3-tags").checked : false,
         zonos3_translate_to: $("tr-zonos3-translate") ? $("tr-zonos3-translate").value.trim() : "",
+        zonos3_context: $("tr-zonos3-context") ? $("tr-zonos3-context").value.trim() : "",
+        zonos3_instructions: $("tr-zonos3-instructions") ? $("tr-zonos3-instructions").value.trim() : "",
         refine_boundaries: !$("tr-align-words").disabled && $("tr-align-words").checked
           && ($("tr-cohere-refine") ? $("tr-cohere-refine").checked : true),
         diarize_speakers: Boolean($("tr-diarize-speakers")?.checked),
@@ -2016,6 +2019,15 @@
     $("btn-vd-manage-voices").addEventListener("click", () => openLibraryHub("voices"));
     $("btn-sfx-open-library").addEventListener("click", () => openLibraryHub("sounds"));
     $("btn-open-library-hub").addEventListener("click", () => openLibraryHub("voices"));
+
+    // Official ZONOS3-Small rule (`zonos3/prompt.py` & Studio `TranscribeTab.svelte`):
+    // `speaker_labels` and `pauses` are mutually exclusive.
+    $("tr-zonos3-speakers")?.addEventListener("change", (ev) => {
+      if (ev.target.checked && $("tr-zonos3-pauses")) $("tr-zonos3-pauses").checked = false;
+    });
+    $("tr-zonos3-pauses")?.addEventListener("change", (ev) => {
+      if (ev.target.checked && $("tr-zonos3-speakers")) $("tr-zonos3-speakers").checked = false;
+    });
 
     // ZONOS3-Small Freeform Audio QA / Analysis presets & trigger
     const qaPresetsBox = $("tr-zonos3-qa-presets");
