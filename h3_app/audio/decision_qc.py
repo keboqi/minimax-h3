@@ -186,7 +186,11 @@ def pick_best_voice_candidate(
             tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-audio-vd-")))
             raw_items: list[Any] = [
                 decisions.text(
-                    "Voice Design audition: evaluate synthetic voice candidates.\n"
+                    "Voice Design audition: evaluate dry, close-miked, full-bandwidth studio voice reference candidates.\n"
+                    "IMPORTANT: Every reference MUST be clean, direct, unfiltered, full-bandwidth close-mic studio speech "
+                    "with steady vocal projection across the entire clip. Reject muffled, narrow-band, radio/telephone-"
+                    "filtered, reverberant, noisy, or fading-volume takes even if the character role is a dispatch officer, "
+                    "sailor, or AI (spatial and device effects are applied later in mixing).\n"
                     f"Target voice description: {description[:800]}\n"
                     + (f"Preview text spoken: {preview_text[:500]}\n" if preview_text else "")
                     + (f"Target language: {language}\n" if language and language.lower() != "auto" else "")
@@ -197,7 +201,7 @@ def pick_best_voice_candidate(
             for i, cand in enumerate(valid, start=1):
                 src_path = _media_path_of(cand)
                 assert src_path is not None
-                compact = write_compact_audio(src_path, tmp_dir / f"cand_{i}.mp3")
+                compact = write_compact_audio(src_path, tmp_dir / f"cand_{i}.mp3", bitrate="96k")
                 raw_items.append(decisions.text(f"Candidate {i} audio:"))
                 raw_items.append(decisions.media_spec(compact))
                 questions[f"match_{i}"] = decisions.score(
@@ -205,15 +209,15 @@ def pick_best_voice_candidate(
                     VOICE_MATCH_LEVELS,
                 )
                 questions[f"speech_{i}"] = decisions.score(
-                    f"How clean, natural, and artifact-free is Candidate {i}'s spoken delivery?",
+                    f"How clear, crisp, full-bandwidth, steady-volume, and artifact-free is Candidate {i}'s studio delivery?",
                     VOICE_SPEECH_LEVELS,
                 )
                 questions[f"clean_{i}"] = decisions.yes_no(
-                    f"Is Candidate {i} clean dry studio speech in the target language with no background noise, music, garbling, or cutoff?",
-                    yes="Clean dry studio speech matching language and text.",
-                    no="Noisy, clipped, garbled, wrong language, or contains music/cutoff.",
+                    f"Is Candidate {i} crisp, unfiltered, close-miked dry studio speech in the target language with steady volume and no muffled/radio filtering, noise, music, reverb, garbling, or cutoff?",
+                    yes="Crisp full-bandwidth dry studio speech with steady volume matching language and text.",
+                    no="Muffled, narrow-band/radio-filtered, fluctuating volume, noisy, reverberant, garbled, or contains music/cutoff.",
                 )
-                choice_opts[f"candidate_{i}"] = f"Candidate {i} is the cleanest and best match."
+                choice_opts[f"candidate_{i}"] = f"Candidate {i} is the clearest, steadiest studio reference and best match."
 
             questions["best"] = decisions.choice(
                 "Which candidate is the overall best studio voice reference?",
@@ -223,6 +227,12 @@ def pick_best_voice_candidate(
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
             answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
             best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
+
+            local_qs: list[float | None] = []
+            for cand in valid:
+                raw_q = cand.get("quality_score") if isinstance(cand, Mapping) else getattr(cand, "quality_score", None)
+                local_qs.append(float(raw_q) if raw_q is not None else None)
+            best_local_q = max((q for q in local_qs if q is not None), default=None)
 
             scored: list[tuple[float, int, dict[str, Any]]] = []
             for idx, _cand in enumerate(valid):
@@ -234,14 +244,23 @@ def pick_best_voice_candidate(
                 s_val = float(s_pct) if s_pct is not None else 50.0
                 c_val = float(clean_p * 100.0) if clean_p is not None else 50.0
                 bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"candidate_{i}" else 0.0
-                total = 0.40 * m_val + 0.40 * s_val + 0.20 * c_val + bonus
+                gemini_total = 0.36 * m_val + 0.42 * s_val + 0.22 * c_val + bonus
+                local_q = local_qs[idx]
+                if local_q is not None:
+                    local_pct = max(0.0, min(100.0, local_q * 100.0))
+                    # Penalize candidates that failed local full-bandwidth / SNR / Heard-as ASR checks
+                    defect_penalty = 18.0 if (best_local_q is not None and best_local_q - local_q > 0.18) else 0.0
+                    total = 0.74 * gemini_total + 0.26 * local_pct - defect_penalty
+                else:
+                    total = gemini_total
                 meta = {
                     "candidate_index": i,
-                    "score": int(round(min(100.0, total))),
+                    "score": int(round(max(0.0, min(100.0, total)))),
                     "match": m_pct,
                     "speech": s_pct,
                     "clean": round(clean_p * 100) if clean_p is not None else None,
                     "chosen_best": best_choice == f"candidate_{i}",
+                    **({"local_quality": round(local_q, 4)} if local_q is not None else {}),
                 }
                 scored.append((total, idx, meta))
 

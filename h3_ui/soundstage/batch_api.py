@@ -74,7 +74,11 @@ class BatchApiHandlers:
                         for i in group
                         if str(items[i].get("language") or language or "Auto").strip().lower() != "auto"
                     }
-                    batch_kwargs = {"languages": item_langs} if (engine == design.ENGINE_ZONOS3 and item_langs) else {}
+                    batch_kwargs = {}
+                    if engine == design.ENGINE_ZONOS3:
+                        batch_kwargs["candidates_per_voice"] = 3 if len(group) <= 6 else 2
+                        if item_langs:
+                            batch_kwargs["languages"] = item_langs
                     for update in self._batch_references(group, settings, parallel=16, **batch_kwargs):
                         if isinstance(update, design.DesignResult):
                             results[update.key] = (update.audio, update.transcript, update.error)

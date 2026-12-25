@@ -84,9 +84,9 @@ class VoiceHandlers:
                 for update in self._batch_references(
                     {0: (description, preview_text)},
                     settings,
-                    parallel=2,
+                    parallel=3,
                     languages={0: language},
-                    candidates_per_voice=2,
+                    candidates_per_voice=3,
                 ):
                     if isinstance(update, voice_design.DesignResult):
                         if not update.audio:
@@ -241,7 +241,7 @@ class VoiceHandlers:
             if engine == voice_design.ENGINE_DRAMA3
             else {
                 "languages": {speaker: lang for speaker, _desc, _prev, lang in targets},
-                "candidates_per_voice": 2,
+                "candidates_per_voice": 3 if len(targets) <= 6 else 2,
             }
         )
         for speaker in briefs:

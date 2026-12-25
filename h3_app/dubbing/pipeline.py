@@ -2011,11 +2011,10 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     from .enhance import clean_drama3_text
 
     if is_zonos3:
-        from h3_app.audio.serving import ZONOS3_STUDIO_INSTRUCTION, zonos3_sampling_params
+        from h3_app.audio.serving import zonos3_sampling_params
         from h3_app.audio.zonos3_script import (
             adapt_drama3_text_for_zonos3,
             has_zonos3_pause_tags,
-            zonos3_line_instructions,
         )
 
         sampling = zonos3_sampling_params(
@@ -2025,7 +2024,6 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
             top_k=top_k,
             cloned=True,
             map_preset=True,
-            instructions=ZONOS3_STUDIO_INSTRUCTION,
         )
     elif is_s2pro:
         sampling.update(temperature=min(1.5, temperature), top_k=clamp_s2pro_top_k(top_k))
@@ -2054,11 +2052,8 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         line_sampling = sampling
         if is_zonos3:
             adapted_text = adapt_drama3_text_for_zonos3(text)
-            line_sampling = {
-                **sampling,
-                "instructions": zonos3_line_instructions(adapted_text),
-                **({"pauses": True} if has_zonos3_pause_tags(adapted_text) else {}),
-            }
+            if has_zonos3_pause_tags(adapted_text):
+                line_sampling = {**sampling, "pauses": True}
         budget = speaker.budget(text)
         content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=text,
                                       reference=reference.stem, transcript=line.transcript,

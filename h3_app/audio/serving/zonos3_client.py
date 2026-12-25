@@ -78,10 +78,8 @@ ZONOS3_DEFAULT_TEMPERATURE = 0.75
 ZONOS3_DEFAULT_TOP_P = 0.69
 ZONOS3_DEFAULT_TOP_K = 80
 ZONOS3_DEFAULT_REPETITION_PENALTY = 2.4
-ZONOS3_STUDIO_INSTRUCTION = "Close-miked delivery at full bandwidth in a professional recording studio."
-ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION = (
-    f"{ZONOS3_STUDIO_INSTRUCTION} Dry acoustics with no background noise or room reverb."
-)
+ZONOS3_STUDIO_INSTRUCTION = ""
+ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION = ""
 # Official Zyphra ZONOS3-Small ASR / translation system instructions (`zonos3/prompt.py`)
 ZONOS3_ASR_INSTRUCTION_TOKENS = 256
 ZONOS3_SPEAKER_LABEL_INSTRUCTION = "Label each speaker turn as [speaker:k]."
@@ -137,8 +135,17 @@ _ENV_ACOUSTIC_RE = re.compile(
     r"(录音棚|无噪音|贴麦|近麦|干声|混响|回声|电话|对讲机|背景音|环境音|街头|户外)",
     re.IGNORECASE,
 )
-_QWEN_CLEAN_STUDIO_SUFFIX_RE = re.compile(
-    r"(?:^|(?<=[.!?。！？])\s*)clean\s+studio\s+recording\.?\s*$",
+_GENERIC_CLEAN_STUDIO_SUFFIX_RE = re.compile(
+    r"(?:^|(?<=[.!?。！？])\s*)"
+    r"(?:clean(?:,?\s+dry)?|dry)\s+studio\s+"
+    r"(?:recording|speech|voice|audio|delivery|acoustics?)"
+    r"(?:,?\s*(?:with\s+)?(?:no|without|zero)\s+[^.!?。！？]{1,80})?"
+    r"[.!?。！？]?\s*$",
+    re.IGNORECASE,
+)
+_QWEN_CLEAN_STUDIO_SUFFIX_RE = _GENERIC_CLEAN_STUDIO_SUFFIX_RE
+_FULL_BANDWIDTH_CLOSE_MIC_RE = re.compile(
+    r"(?=.*\bclose[- ]?(?:to\s+the\s+)?mi(?:c|k\w*)\b)(?=.*\bfull[- ]?bandwidth\b)",
     re.IGNORECASE,
 )
 _QWEN_VOICE_HEADER_RE = re.compile(
@@ -242,26 +249,8 @@ def _infer_spoken_language_label(preview_text: str, language: str) -> str:
 
 
 def ensure_zonos3_studio_instruction(description: str) -> str:
-    """Append Zyphra's official clean-studio recording instruction when a voice design brief omits acoustics.
-
-    Upgrades Qwen-style generic trailing `"Clean studio recording."` boilerplate to Zyphra's full
-    close-miked, full-bandwidth, dry, zero-noise studio anchor (`ZONOS3-Omni-Atlas` + Zyphra blog)
-    while leaving explicit dry-studio or intentional room/device/ambience briefs untouched.
-    """
-    cleaned = " ".join(str(description or "").split()).strip()
-    if not cleaned:
-        return ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
-    stripped_qwen = _QWEN_CLEAN_STUDIO_SUFFIX_RE.sub("", cleaned).strip()
-    if stripped_qwen != cleaned:
-        if not stripped_qwen:
-            return ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
-        if _ENV_ACOUSTIC_RE.search(stripped_qwen):
-            return cleaned
-        cleaned = stripped_qwen
-    elif _ENV_ACOUSTIC_RE.search(cleaned):
-        return cleaned
-    sep = " " if cleaned[-1] in ".!?。！？" else ". "
-    return f"{cleaned}{sep}{ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION}"
+    """Return a Voice Design description with normalized whitespace, strictly as written."""
+    return " ".join(str(description or "").split()).strip()
 
 
 def format_zonos3_voice_design_instructions(
@@ -270,38 +259,9 @@ def format_zonos3_voice_design_instructions(
     preview_text: str = "",
     language: str = "",
 ) -> str:
-    """Format a Voice Design brief to match ZONOS3-Small's `ZONOS3-Omni-Atlas` training prompts.
-
-    1. Converts Qwen-style `"A female voice: ..."` headers into `"Create a female voice, ..."`
-       (matching HF `Zyphra/ZONOS3-Small` and `ZONOS3-Omni-Atlas` `voice_prompts`).
-    2. Grounds cross-lingual spoken language inside `instructions` when `description` is written in
-       English without naming the target language/accent (since ZONOS3-Small's `language` API field
-       only runs `zyphra_textnorm` and adds zero prompt tokens).
-    3. Ensures full close-miked, full-bandwidth, dry, zero-noise studio acoustics unless an
-       intentional environment/device was requested.
-    """
-    cleaned = " ".join(str(description or "").split()).strip()
-    if not cleaned:
-        return ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
-
-    stripped = _QWEN_CLEAN_STUDIO_SUFFIX_RE.sub("", cleaned).strip() or cleaned
-    m = _QWEN_VOICE_HEADER_RE.match(stripped)
-    if m:
-        head = m.group(1)
-        head_lower = head[0].lower() + head[1:]
-        tail = stripped[m.end() :].lstrip()
-        if tail:
-            stripped = f"Create {head_lower}, {tail}"
-        else:
-            stripped = f"Create {head_lower}."
-
-    if not _VOICE_DESC_LANG_OR_ACCENT_RE.search(stripped):
-        spoken_lang = _infer_spoken_language_label(preview_text, language)
-        if spoken_lang:
-            sep = " " if stripped[-1] in ".!?。！？" else ". "
-            stripped = f"{stripped}{sep}Speaking {spoken_lang}."
-
-    return ensure_zonos3_studio_instruction(stripped)
+    """Return the caller's Voice Design `instructions` strictly as written (no synthetic prompt rewriting)."""
+    del preview_text, language
+    return " ".join(str(description or "").split()).strip()
 
 
 def zonos3_preset_sampling(

@@ -652,7 +652,6 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             top_k=int(request.top_k),
             cloned=True,
             map_preset=True,
-            instructions=zonos3_line_instructions(synth_text),
             reference_cfg=zonos3_ref_cfg,
             instruction_cfg=zonos3_inst_cfg,
             tag_cfg=zonos3_tag_cfg,

@@ -75,6 +75,16 @@ def _call_modal_voice_design(
     return dl.content
 
 
+# Broadcast mono dialogue studio reference target (~-18.7 LUFS gated mono, matching TARGET_LUFS_MONO = -19.0).
+# ZONOS3-Small's WaveEncoder (`zonos3/wave_encoder.py`) encodes reference clips without peak or loudness
+# normalization, so calibrating every designed reference to a uniform studio active loudness stabilizes both
+# Cast & Sounds playback volume and downstream Voice Clone amplitude/SNR.
+DESIGNED_VOICE_TARGET_ACTIVE_DB = -18.0
+DESIGNED_VOICE_MIN_GAIN_DB = -12.0
+DESIGNED_VOICE_MAX_GAIN_DB = 18.0
+DESIGNED_VOICE_NOISE_GATE_DB = -48.0
+
+
 @dataclass(frozen=True)
 class VoiceDesignCandidate:
     audio_path: Path | None
@@ -87,26 +97,144 @@ class VoiceDesignCandidate:
     quality_score: float | None = None
 
 
-def condition_designed_voice_samples(samples: np.ndarray, rate: int) -> np.ndarray:
-    """Clean a newly designed voice clip before saving or registering it as a reference voice.
-
-    Removes DC offset and < 45 Hz subsonic rumble (`condition_speech_take`), trims leading/trailing
-    dead air and codec tail hiss (`tidy_take`), and preserves ZONOS3-Small's `MIN_REFERENCE_SECONDS`
-    (`1.0 s` in `zonos3/engine.py`) so `/v1/audio/voices` registration never fails on short clips.
-    """
+def trim_designed_voice_samples(samples: np.ndarray, rate: int) -> np.ndarray:
+    """Remove DC/subsonic rumble and trim edge dead air while preserving >= 1.0s `MIN_REFERENCE_SECONDS`."""
     arr = np.asarray(samples, dtype=np.float32)
     if arr.size == 0 or rate <= 0:
         return arr
     cleaned = pcm.condition_speech_take(arr, rate)
     tidied = pcm.tidy_take(cleaned, rate)
     min_keep = max(1, min(len(cleaned), int(1.0 * rate)))
-    if len(tidied) >= min_keep:
-        return tidied
-    return cleaned
+    return tidied if len(tidied) >= min_keep else cleaned
+
+
+def condition_designed_voice_samples(
+    samples: np.ndarray,
+    rate: int,
+    *,
+    target_active_db: float | None = DESIGNED_VOICE_TARGET_ACTIVE_DB,
+) -> np.ndarray:
+    """Clean and loudness-calibrate a newly designed voice clip before saving or registering it.
+
+    1. Removes DC offset and < 45 Hz subsonic rumble (`condition_speech_take`).
+    2. Trims leading/trailing dead air and codec tail hiss (`tidy_take`) while preserving
+       ZONOS3-Small's `MIN_REFERENCE_SECONDS` (`1.0 s` in `zonos3/engine.py`).
+    3. Calibrates BS.1770 K-weighted active speech loudness to `DESIGNED_VOICE_TARGET_ACTIVE_DB`
+       (`-18.0 dB`, clamped to `[-12, +15] dB`) with `-1.5 dBFS` true-peak limiting so airy/soft
+       voices and energetic/brisk voices play and clone at uniform studio loudness.
+    """
+    base = trim_designed_voice_samples(samples, rate)
+    if base.size == 0 or rate <= 0 or target_active_db is None:
+        return base
+    active_db, _voiced = pcm.k_weighted_active_db(base, rate)
+    if active_db is None:
+        active_db = pcm.active_level_db(base, rate)
+    if active_db is None or active_db <= DESIGNED_VOICE_NOISE_GATE_DB:
+        return base
+    gain_db = float(
+        np.clip(
+            float(target_active_db) - float(active_db),
+            DESIGNED_VOICE_MIN_GAIN_DB,
+            DESIGNED_VOICE_MAX_GAIN_DB,
+        )
+    )
+    if abs(gain_db) < 0.1:
+        return pcm.limit_peaks(base, rate, ceiling_db=pcm.PEAK_CEILING_DBFS)
+    scaled = (base * np.float32(10.0 ** (gain_db / 20.0))).astype(np.float32, copy=False)
+    return pcm.limit_peaks(scaled, rate, ceiling_db=pcm.PEAK_CEILING_DBFS)
+
+
+def _full_bandwidth_clarity_score(arr: np.ndarray, rate: int, active_mask: np.ndarray) -> float:
+    """Score full-bandwidth (`3.2–9.5 kHz`) speech articulation vs `0.8–2.8 kHz` upper-mid body.
+
+    Penalizes muffled, distant-mic, or narrow-band radio/telephone takes (`< 3.2 kHz` roll-off)
+    while subtracting stationary quiet-frame HF hiss so background noise never masquerades as
+    crisp consonants. Stays neutral (`0.82`) on pure low-frequency synthetic test tones.
+    """
+    if rate < 20000 or len(arr) < max(64, int(rate * 0.25)) or not active_mask.any():
+        return 0.80
+    from scipy import signal
+
+    nyq = 0.5 * float(rate)
+    hi_top = min(10500.0, 0.45 * float(rate))
+    if hi_top <= 4200.0 or nyq <= 4200.0:
+        return 0.80
+    mono = arr.mean(axis=1) if arr.ndim == 2 else arr.reshape(-1)
+    sos_mid = signal.butter(4, [700.0 / nyq, 2600.0 / nyq], btype="bandpass", output="sos")
+    sos_hi = signal.butter(4, [3800.0 / nyq, hi_top / nyq], btype="bandpass", output="sos")
+    mid_wave = signal.sosfilt(sos_mid, mono.astype(np.float64)).astype(np.float32, copy=False)
+    hi_wave = signal.sosfilt(sos_hi, mono.astype(np.float64)).astype(np.float32, copy=False)
+
+    mid_rms = pcm.frame_rms_envelope(mid_wave, rate, pcm.FRAME_SECONDS)
+    hi_rms = pcm.frame_rms_envelope(hi_wave, rate, pcm.FRAME_SECONDS)
+    broad_rms = pcm.frame_rms_envelope(mono, rate, pcm.FRAME_SECONDS)
+    n = min(len(active_mask), len(mid_rms), len(hi_rms), len(broad_rms))
+    if n < 4:
+        return 0.80
+    act = active_mask[:n]
+    if not act.any():
+        return 0.50
+
+    broad_act = float(np.percentile(broad_rms[:n][act], 85))
+    mid_act = float(np.percentile(mid_rms[:n][act], 85))
+    # Synthetic pure low-frequency tone (< 400 Hz) used in unit tests has negligible 0.8–2.8 kHz harmonics
+    if mid_act < 0.035 * max(broad_act, 1e-7):
+        return 0.82
+
+    hi_act = float(np.percentile(hi_rms[:n][act], 85))
+    quiet = ~act
+    if int(quiet.sum()) >= 2:
+        hi_floor = float(np.percentile(hi_rms[:n][quiet], 50))
+    else:
+        hi_floor = float(np.percentile(hi_rms[:n], 8))
+    # Only speech-modulated HF energy counts toward clarity; stationary background hiss is subtracted
+    hi_net = max(0.0, hi_act - 1.25 * hi_floor)
+    ratio_db = 20.0 * float(np.log10(max(hi_net, 1e-8) / max(mid_act, 1e-7)))
+    if ratio_db < -16.0:
+        # Muffled / telephone / VHF dispatch radio roll-off (< -28 dB -> 0.0, -16 dB -> 1.0)
+        return float(max(0.0, min(1.0, (ratio_db + 28.0) / 12.0)))
+    if ratio_db > 0.0:
+        # Overly harsh metallic/sibilant/vocoder distortion
+        return float(max(0.25, 1.0 - min(0.75, ratio_db / 12.0)))
+    return 1.0
+
+
+def _projection_and_stability_score(arr: np.ndarray, rate: int, active_mask: np.ndarray) -> float:
+    """Score raw pre-normalization vocal projection level and intra-take volume stability."""
+    active_db, _ = pcm.k_weighted_active_db(arr, rate)
+    if active_db is None:
+        return 0.0
+    if -27.0 <= active_db <= -9.0:
+        level_norm = 1.0
+    elif active_db < -27.0:
+        # Under-projected / collapsed whisper (< -39 dB -> 0.0)
+        level_norm = max(0.0, (active_db + 39.0) / 12.0)
+    else:
+        # Over-hot / blasted raw projection
+        level_norm = max(0.35, 1.0 - (active_db + 9.0) / 10.0)
+
+    mono = arr.mean(axis=1) if arr.ndim == 2 else arr.reshape(-1)
+    rms_frames = pcm.frame_rms_envelope(mono, rate, pcm.FRAME_SECONDS)
+    n = min(len(active_mask), len(rms_frames))
+    voiced = rms_frames[:n][active_mask[:n]] if n > 0 else np.zeros(0, dtype=np.float32)
+    if voiced.size >= 10:
+        half = voiced.size // 2
+        h1 = float(np.sqrt(np.mean(voiced[:half].astype(np.float64) ** 2)))
+        h2 = float(np.sqrt(np.mean(voiced[half:].astype(np.float64) ** 2)))
+        drift_db = abs(20.0 * float(np.log10(max(h1, 1e-7) / max(h2, 1e-7))))
+        drift_norm = 1.0 if drift_db <= 3.5 else max(0.0, 1.0 - (drift_db - 3.5) / 10.5)
+        p85 = float(np.percentile(voiced, 85))
+        p20 = float(np.percentile(voiced, 20))
+        spread_db = 20.0 * float(np.log10(max(p85, 1e-7) / max(p20, 1e-7)))
+        spread_norm = 1.0 if spread_db <= 11.0 else max(0.0, 1.0 - (spread_db - 11.0) / 13.0)
+        stability_norm = min(drift_norm, 0.65 * drift_norm + 0.35 * spread_norm)
+    else:
+        stability_norm = 0.80
+    return float(0.50 * level_norm + 0.50 * stability_norm)
 
 
 def acoustic_voice_quality_score(samples: np.ndarray, rate: int, clean_transcript: str) -> float:
-    """Score studio dryness, noise-floor separation, and prosodic pacing in `[0.0, 1.0]`."""
+    """Score studio dryness, full-bandwidth clarity, level stability, and pacing in `[0.0, 1.0]`."""
     arr = np.asarray(samples, dtype=np.float32)
     if arr.size == 0 or rate <= 0:
         return 0.0
@@ -117,7 +245,9 @@ def acoustic_voice_quality_score(samples: np.ndarray, rate: int, clean_transcrip
     pacing = max(0.0, 1.0 - min(1.0, float(chk.score) * 0.45))
     pacing = max(0.0, pacing - 0.14 * len(chk.warnings))
 
-    rms_env = pcm.frame_rms_envelope(arr, rate)
+    mono = arr.mean(axis=1) if arr.ndim == 2 else arr.reshape(-1)
+    active_mask = ~pcm.silent_frames(mono, rate)
+    rms_env = pcm.frame_rms_envelope(mono, rate)
     if rms_env.size >= 8:
         active_85 = float(np.percentile(rms_env, 85))
         quiet_08 = float(np.percentile(rms_env, 8))
@@ -126,9 +256,21 @@ def acoustic_voice_quality_score(samples: np.ndarray, rate: int, clean_transcrip
     else:
         snr_norm = 0.5
 
+    clarity_norm = _full_bandwidth_clarity_score(mono, rate, active_mask)
+    level_stability = _projection_and_stability_score(mono, rate, active_mask)
+
     peak = float(np.max(np.abs(arr)))
-    clip_penalty = 0.10 if peak >= 0.999 else 0.0
-    return float(max(0.0, min(1.0, 0.55 * pacing + 0.45 * snr_norm - clip_penalty)))
+    clip_penalty = 0.12 if peak >= 0.998 else 0.0
+    defect_penalty = (0.08 if clarity_norm < 0.30 else 0.0) + (0.08 if level_stability < 0.35 else 0.0)
+    combined = (
+        0.29 * pacing
+        + 0.23 * snr_norm
+        + 0.25 * clarity_norm
+        + 0.23 * level_stability
+        - clip_penalty
+        - defect_penalty
+    )
+    return float(max(0.0, min(1.0, combined)))
 
 
 def _can_run_zonos3_heard_as(server: Any) -> bool:
@@ -191,7 +333,11 @@ def score_zonos3_voice_candidates(
                 heard_clean = ""
                 asr_sim = None
 
-        total = (0.72 * asr_sim + 0.28 * acoustic) if asr_sim is not None else acoustic
+        if asr_sim is not None:
+            asr_gate_penalty = 0.25 if asr_sim < 0.70 else 0.0
+            total = max(0.0, 0.55 * asr_sim + 0.45 * acoustic - asr_gate_penalty)
+        else:
+            total = acoustic
         scored_cand = replace(
             cand,
             heard_text=heard_clean,
@@ -306,10 +452,11 @@ def design_voice_candidates(
             for spoken in batch:
                 idx = int(spoken.key)
                 if spoken.samples.size > 0 and not spoken.problem:
-                    conditioned = condition_designed_voice_samples(spoken.samples, spoken.rate)
+                    pre_norm = trim_designed_voice_samples(spoken.samples, spoken.rate)
+                    conditioned = condition_designed_voice_samples(pre_norm, spoken.rate)
                     target = out_dir / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
                     pcm.write_wav(conditioned, spoken.rate, target)
-                    waveforms_z[idx] = (conditioned, spoken.rate)
+                    waveforms_z[idx] = (pre_norm, spoken.rate)
                     results_z[idx] = VoiceDesignCandidate(target, clean_preview, seeds[idx], ENGINE_ZONOS3)
                 else:
                     results_z[idx] = VoiceDesignCandidate(

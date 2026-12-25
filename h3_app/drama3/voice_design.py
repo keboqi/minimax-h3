@@ -68,6 +68,7 @@ class DesignResult:
     audio: str | None
     transcript: str
     error: str = ""
+    quality_score: float | None = None
 
 
 def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, hf_token=None):
@@ -266,10 +267,11 @@ def generate_zonos3_references(
             for idx_pos, (orig_c_idx, sp) in enumerate(ordered):
                 seed_val = cand_seeds[(v_key, orig_c_idx)]
                 if sp.samples.size > 0 and not sp.problem:
-                    conditioned = audio_vd.condition_designed_voice_samples(sp.samples, sp.rate)
+                    pre_norm = audio_vd.trim_designed_voice_samples(sp.samples, sp.rate)
+                    conditioned = audio_vd.condition_designed_voice_samples(pre_norm, sp.rate)
                     target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
                     audio_pcm.write_wav(conditioned, sp.rate, target)
-                    waves[idx_pos] = (conditioned, sp.rate)
+                    waves[idx_pos] = (pre_norm, sp.rate)
                     cands.append(
                         audio_vd.VoiceDesignCandidate(target, transcript, seed_val, ENGINE_ZONOS3)
                     )
@@ -300,7 +302,10 @@ def generate_zonos3_references(
                 # Re-order so the local Heard-as / Studio-SNR winner is first (fallback when Gemini Decision is off)
                 ordered_valid = [winner, *(c for c in valid_scored if c is not winner)]
                 chosen, _verdict = pick_best_design_result(
-                    [DesignResult(v_key, str(c.audio_path), c.transcript) for c in ordered_valid],
+                    [
+                        DesignResult(v_key, str(c.audio_path), c.transcript, quality_score=c.quality_score)
+                        for c in ordered_valid
+                    ],
                     description=raw_desc,
                     preview_text=transcript,
                     language=str(raw_lang or ""),

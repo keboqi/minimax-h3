@@ -137,21 +137,15 @@ class Zonos3LineSpeaker:
                 per_line_sampling["seed"] = line_seeds[key]
             if line_instructions and key in line_instructions and line_instructions[key]:
                 per_line_sampling["instructions"] = line_instructions[key]
-            elif (
-                not voice_design
-                and reference is not None
-                and per_line_sampling.get("instructions") == ZONOS3_STUDIO_INSTRUCTION
-            ):
-                per_line_sampling["instructions"] = zonos3_line_instructions(clean_text)
             # Voice design (no reference voice) on ZONOS3-Small can occasionally emit EOA early
-            # on a given seed across both `zonos3-serve` and `vLLM-Omni`. Change the direction on
-            # retry (keeping the caller's `seed` provenance intact) and reject takes < 45% duration.
+            # on a given seed across both `zonos3-serve` and `vLLM-Omni`. Retry with a rotated
+            # seed (and without `instruction_cfg > 1`) while keeping `instructions` untouched.
             retry = None
             if voice_design and per_line_sampling.get("instructions"):
                 retry = per_line_sampling.copy()
                 retry.pop("instruction_cfg", None)
-                if not str(retry["instructions"]).startswith("Read the full text aloud."):
-                    retry["instructions"] = "Read the full text aloud. " + str(retry["instructions"])
+                if retry.get("seed") is not None:
+                    retry["seed"] = (int(retry["seed"]) + 7919) & 0x7FFFFFFF
             try:
                 attempt = drama_generate.best_take(
                     self.server,

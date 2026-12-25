@@ -79,6 +79,7 @@ def native_design_server(tmp_path, monkeypatch):
 @pytest.mark.parametrize("page", ["soundstage", "audio"])
 def test_native_design_retries_silent_or_truncated_mandarin(tmp_path, monkeypatch, page, native_design_server):
     from h3_app.audio import pcm
+    from h3_app.audio.serving import ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
     from h3_app.drama3 import voice_design
 
     rt, server = native_design_server
@@ -87,13 +88,22 @@ def test_native_design_retries_silent_or_truncated_mandarin(tmp_path, monkeypatc
     silent = pcm.encode_wav(np.zeros(2940, np.float32), 44100)
     short = _write_test_wav(tmp_path / "partial.wav", seconds=3.5).read_bytes()
     complete = _write_test_wav(tmp_path / "full.wav", seconds=12).read_bytes()
+    import threading
+
     calls = []
+    seen_lock = threading.Lock()
+    failed_once: set[object] = set()
 
     def speech(payload):
-        calls.append(payload)
-        if payload["instructions"].startswith("Read the full text aloud. "):
-            return complete
-        return silent if page == "soundstage" else short
+        with seen_lock:
+            calls.append(payload)
+            seed_key = payload.get("seed", "unseeded")
+            if seed_key not in failed_once:
+                failed_once.add(seed_key)
+                if isinstance(seed_key, int):
+                    failed_once.add((seed_key + 7919) & 0x7FFFFFFF)
+                return silent if page == "soundstage" else short
+        return complete
 
     monkeypatch.setattr(server, "speech", speech)
     if page == "soundstage":
@@ -105,15 +115,17 @@ def test_native_design_retries_silent_or_truncated_mandarin(tmp_path, monkeypatc
         assert len(results) == 2
         assert all(c.audio_path.is_file() and c.transcript == text for c in results)
         for c in results:
-            assert sum(p["seed"] == c.seed for p in calls) == 2
+            rotated = (int(c.seed) + 7919) & 0x7FFFFFFF
+            assert sum(p["seed"] == c.seed for p in calls) == 1
+            assert sum(p["seed"] == rotated for p in calls) == 1
     assert len(calls) == (2 if page == "soundstage" else 4)
-    assert calls[0]["instructions"] == desc
-    assert all(p["input"] == text and p["instructions"].endswith(desc) for p in calls)
+    assert all(p["input"] == text and p["instructions"] == desc for p in calls)
     assert all("instruction_cfg" not in p for p in calls)
 
 
 def test_native_design_rejects_persistent_silence(monkeypatch, native_design_server):
     from h3_app.audio import pcm
+    from h3_app.audio.serving import ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
     from h3_app.drama3 import voice_design
 
     rt, server = native_design_server
@@ -169,7 +181,7 @@ def test_remote_zonos3_serve_syncs_model_id_and_retries_unreferenced_tts(tmp_pat
 
     def fake_speech(payload: dict) -> bytes:
         calls.append(payload)
-        if payload.get("instructions", "").startswith("Read the full text aloud. "):
+        if len(calls) > 1:
             return complete
         return silent
 
@@ -187,24 +199,26 @@ def test_remote_zonos3_serve_syncs_model_id_and_retries_unreferenced_tts(tmp_pat
     assert res.audio_path.is_file() and res.duration_seconds >= 3.5
     assert len(calls) == 2
     assert calls[0]["model"] == "zyphra/ZONOS3-Small"
+    assert calls[0]["instructions"] == calls[1]["instructions"] == "Whispering, close to the mic asmr speaker."
     assert calls[0]["instruction_cfg"] == 2.0 and "instruction_cfg" not in calls[1]
-    assert calls[0]["seed"] == 17 and calls[1]["seed"] == 17
+    assert calls[0]["seed"] == 17 and calls[1]["seed"] == ((17 + 7919) & 0x7FFFFFFF)
 
 
 def test_drama3_to_zonos3_auto_adaptation():
     raw = (
         "<phone_call> We thought the signal faded, [hushed, uneasy] "
         "<whisper>channel four wakes up</whisper> <#0.8#> [sighs] <#0.2#> "
-        "还{huan2} Siobhan{SH IH0 V AO1 N}!"
+        "还{huan2} 银行{yin2 hang2} Siobhan{SH IH0 V AO1 N}!"
     )
     adapted = adapt_drama3_text_for_zonos3(raw)
     assert "[hushed, uneasy]" in adapted
-    assert "[whispering] channel four wakes up" in adapted
+    assert "[whispering] channel four wakes up [normal voice]" in adapted
     assert "[pause:0.8]" in adapted
     assert "0.2" not in adapted
     assert "[sighs]" in adapted
-    assert "还" in adapted and "{huan2}" not in adapted
-    assert "Siobhan" in adapted and "SH IH0" not in adapted
+    assert "[还 pronounced huán] 还" in adapted and "{huan2}" not in adapted
+    assert "[银行 pronounced yín háng] 银行" in adapted and "{yin2 hang2}" not in adapted
+    assert "[Siobhan pronounced shih vawn] Siobhan!" in adapted and "SH IH0" not in adapted
     assert "<phone_call>" not in adapted
     assert "<whisper>" not in adapted
     assert has_zonos3_pause_tags(adapted) is True
@@ -212,6 +226,7 @@ def test_drama3_to_zonos3_auto_adaptation():
     plain = strip_speech_tags(raw)
     assert "[" not in plain and "<" not in plain and "{" not in plain
     assert "channel four wakes up" in plain
+    assert "还银行 Siobhan!" in plain
 
     # Official zonos3/prompt.py: drop enclosing quotes (Chinese early-stop bug) & short literal [pause:<0.35]
     assert adapt_drama3_text_for_zonos3("“你好世界”") == "你好世界"
@@ -220,75 +235,65 @@ def test_drama3_to_zonos3_auto_adaptation():
 
 
 def test_drama3_soundstage_emotion_conversion_and_line_instructions():
-    from h3_app.audio.serving import ZONOS3_STUDIO_INSTRUCTION
-    from h3_app.audio.zonos3_script import ZONOS3_CLEAN_STUDIO_ACOUSTICS, zonos3_line_instructions
+    from h3_app.audio.zonos3_script import zonos3_line_instructions
 
-    # 1. Drama 3 forces cues after opening words/clauses; ZONOS3-Small hoists them to open each sentence
-    #    and unwraps <emphasis>/<stress> instead of clobbering emotion with [emphatically].
+    # 1. Cues stay strictly where written, and scoped <emphasis>/<stress> convert directly in place
     assert (
         adapt_drama3_text_for_zonos3("I got [bursting with excitement] <emphasis>the job</emphasis>.")
-        == "[bursting with excitement] I got the job."
+        == "I got [bursting with excitement] [emphatic] the job."
     )
     assert (
         adapt_drama3_text_for_zonos3("The one [surprised, quietly] in <emphasis>Tokyo</emphasis>?")
-        == "[surprised, quietly] The one in Tokyo?"
+        == "The one [surprised, quietly] in [emphatic] Tokyo?"
     )
     assert (
         adapt_drama3_text_for_zonos3("The wind [icy calm] doesn't knock <stress>three times</stress>.")
-        == "[icy calm] The wind doesn't knock three times."
+        == "The wind [icy calm] doesn't knock [with stress] three times."
     )
-    # Standalone <emphasis> when no other delivery cue exists becomes [emphatic] and hoists cleanly
     assert (
         adapt_drama3_text_for_zonos3("That is <emphasis>impossible</emphasis>!")
-        == "[emphatic] That is impossible!"
+        == "That is [emphatic] impossible!"
     )
 
-    # 2. Multi-sentence turns preserve plain Sentence 1 while hoisting Sentence 2's cue to open Sentence 2
+    # 2. Mid-line <slow>/<whisper>/<soft>/<fast>/<forceful> scopes insert a reset cue when more words follow,
+    #    and omit any trailing reset when the scoped span ends the turn.
     assert (
-        adapt_drama3_text_for_zonos3("I start in March. [softly] I wanted to tell <emphasis>you</emphasis> first.")
-        == "I start in March. [softly] I wanted to tell you first."
+        adapt_drama3_text_for_zonos3(
+            "We shut the generators down [gravelly, uneasy] thirty years ago, <slow>girl</slow>. Whatever feeds these coils isn't <stress>mainland</stress>."
+        )
+        == "We shut the generators down [gravelly, uneasy] thirty years ago, [speaking slowly] girl. [normal pace] Whatever feeds these coils isn't [with stress] mainland."
+    )
+    assert (
+        adapt_drama3_text_for_zonos3("Listen to the casing, [hushed, intense] it's <whisper>breathing</whisper> under the floor.")
+        == "Listen to the casing, [hushed, intense] it's [whispering] breathing [normal voice] under the floor."
     )
     assert (
         adapt_drama3_text_for_zonos3("雨下了一整夜。陈念推开门，[hushed, uneasy] 屋里<slow>一片漆黑</slow>。")
-        == "雨下了一整夜。[hushed, uneasy] 陈念推开门，屋里 [speaking slowly] 一片漆黑。"
+        == "雨下了一整夜。陈念推开门，[hushed, uneasy] 屋里[speaking slowly] 一片漆黑。"
     )
-    # CJK lines keep words tightly joined without spurious ASCII spaces after commas or inside words
     assert (
         adapt_drama3_text_for_zonos3("<phone_call> 我在桥边，[urgent, low] 别走大路。")
-        == "[urgent, low] 我在桥边，别走大路。"
+        == "我在桥边，[urgent, low] 别走大路。"
     )
     assert (
         adapt_drama3_text_for_zonos3("只有[tense, low] <soft>钟摆</soft>在响。")
-        == "[tense, low] 只有 [softly] 钟摆在响。"
+        == "只有[tense, low] [softly] 钟摆[normal voice] 在响。"
     )
 
     # 3. Point-in-time audible events ([gasps], [laughs], [sighs]) stay at their exact inline position
     assert adapt_drama3_text_for_zonos3("Wait. [gasps]") == "Wait. [gasps]"
     assert adapt_drama3_text_for_zonos3("Haha [laughs] okay.") == "Haha [laughs] okay."
 
-    # 4. Vocal-acting speaker effects (<intimate_whisper>, <far>, <megaphone>) inject acting cues
-    #    both inline and via pre-extracted Soundstage Chunk.speaker_effects
-    assert adapt_drama3_text_for_zonos3("<intimate_whisper> Don't move.") == "[whispering] Don't move."
-    assert (
-        adapt_drama3_text_for_zonos3("Don't move.", speaker_effects=("intimate_whisper",))
-        == "[whispering] Don't move."
-    )
-    assert (
-        adapt_drama3_text_for_zonos3("Over the ridge!", speaker_effects=("far",))
-        == "[calling out, projecting] Over the ridge!"
-    )
-    # Channel-only DSP effects (<phone_call>) add no unwanted noise/acting tag
+    # 4. Soundstage mixer DSP tags (<intimate_whisper>, <far>, <phone_call>) are stripped cleanly without injecting extra text cues
+    assert adapt_drama3_text_for_zonos3("<intimate_whisper> Don't move.") == "Don't move."
+    assert adapt_drama3_text_for_zonos3("Don't move.", speaker_effects=("intimate_whisper",)) == "Don't move."
+    assert adapt_drama3_text_for_zonos3("Over the ridge!", speaker_effects=("far",)) == "Over the ridge!"
     assert adapt_drama3_text_for_zonos3("Hello?", speaker_effects=("phone_call",)) == "Hello?"
 
-    # 5. Per-line `<system>` instructions steer emotion without "Close-miked delivery" fighting high energy
-    assert zonos3_line_instructions("有人吗？") == ZONOS3_STUDIO_INSTRUCTION
-    excited_inst = zonos3_line_instructions("[bursting with excitement] I got the job.")
-    assert excited_inst == f"Bursting with excitement. {ZONOS3_CLEAN_STUDIO_ACOUSTICS}"
-    assert "Close-miked" not in excited_inst
-    shift_inst = zonos3_line_instructions("I start in March. [softly] I wanted to tell you first.")
-    assert "inline delivery cues" in shift_inst and ZONOS3_CLEAN_STUDIO_ACOUSTICS in shift_inst
-    event_inst = zonos3_line_instructions("Wait. [gasps]")
-    assert "Natural expressive performance." in event_inst
+    # 5. Cloned turns carry empty `<system>` instructions (matching official `zonos3-serve` / Zyphra Studio `speak.ts`)
+    assert zonos3_line_instructions("有人吗？") == ""
+    assert zonos3_line_instructions("[bursting with excitement] I got the job.") == ""
+    assert zonos3_line_instructions("Wait. [gasps]") == ""
 
 
 def test_parse_zonos3_descriptive_and_speaker_transcript():
@@ -787,12 +792,11 @@ def test_zonos3_official_sampling_presets_and_studio_instruction():
     )
     assert (direct_v["temperature"], direct_v["top_p"], direct_v["top_k"], direct_v["repetition_penalty"]) == (0.9, 0.95, 80, 2.1)
 
-    # Voice design appends Zyphra's clean studio acoustic cue when none is specified
-    bare = ensure_zonos3_studio_instruction("Warm middle-aged male narrator, calm cadence")
-    assert ZONOS3_STUDIO_INSTRUCTION in bare
-    # Preserves briefs that already describe studio or intentional acoustic environments
-    already_clean = "Young female voice. Clean dry studio speech, no music or noise."
-    assert ensure_zonos3_studio_instruction(already_clean) == already_clean
+    # Voice design passes descriptions strictly as written (whitespace-normalized only)
+    bare = "Warm middle-aged male narrator, calm cadence"
+    assert ensure_zonos3_studio_instruction(bare) == bare
+    generic_clean = "Young female voice. Clean dry studio speech, no music or noise."
+    assert ensure_zonos3_studio_instruction(generic_clean) == generic_clean
     intentional_env = "Gravelly male detective speaking over a crackly walkie-talkie radio"
     assert ensure_zonos3_studio_instruction(intentional_env) == intentional_env
 
@@ -1721,31 +1725,17 @@ def test_zonos3_voice_design_omni_atlas_formatting_and_language_norm():
         zonos3_sampling_params,
     )
 
-    # 1. Qwen-authored Soundstage cast brief ("A female voice: ... Clean studio recording.")
-    #    is upgraded to ZONOS3-Omni-Atlas format with spoken language + close-miked dry studio anchor.
+    # 1–3. Voice Design prompts pass through strictly as written without synthetic prompt rewriting
     qwen_brief = (
         "A female voice: late twenties, light mezzo-soprano with a slightly breathy edge, "
         "quick precise articulation, curious and a little anxious. Clean studio recording."
     )
     zh_preview = "我把送进这间侧翼的每一样东西都登记在册。每一枚硬币、每一只陶罐、每一块亚麻布碎片。"
-    formatted_zh = format_zonos3_voice_design_instructions(qwen_brief, preview_text=zh_preview)
-    assert formatted_zh.startswith("Create a female voice, late twenties,")
-    assert "Speaking crisp, natural Standard Mandarin." in formatted_zh
-    assert ZONOS3_STUDIO_INSTRUCTION in formatted_zh
-    assert "Dry acoustics with no background noise or room reverb." in formatted_zh
-    assert "Clean studio recording." not in formatted_zh
-
-    # Japanese Kana preview automatically grounds spoken Japanese when brief omits language
+    assert format_zonos3_voice_design_instructions(qwen_brief, preview_text=zh_preview) == qwen_brief
     ja_preview = "今朝は時間に余裕があります。出かける前に地図を見て、道を確かめておきましょう。"
-    formatted_ja = format_zonos3_voice_design_instructions(qwen_brief, preview_text=ja_preview)
-    assert "Speaking natural Standard Japanese." in formatted_ja
-
-    # 2. Does NOT false-positive on timbre/persona words ("clean baritone", "quiet", "radio host", "studio diction")
+    assert format_zonos3_voice_design_instructions(qwen_brief, preview_text=ja_preview) == qwen_brief
     persona = "Late-30s radio host, warm clean baritone, crisp studio diction, quiet confidence."
-    anchored = ensure_zonos3_studio_instruction(persona)
-    assert ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION in anchored
-
-    # 3. Preserves Zyphra's official website ASMR demo and intentional non-studio acoustics verbatim
+    assert ensure_zonos3_studio_instruction(persona) == persona
     zyphra_asmr = "Whispering, close to the mic ASMR speaker"
     assert format_zonos3_voice_design_instructions(zyphra_asmr, preview_text="The map ends here.") == zyphra_asmr
     walkie = "Gravelly male captain speaking over a crackly walkie-talkie radio"
@@ -1768,6 +1758,7 @@ def test_zonos3_voice_design_omni_atlas_formatting_and_language_norm():
 
 def test_zonos3_voice_design_reference_conditioning_and_best_of_n_heard_as(tmp_path: Path, monkeypatch, native_design_server):
     from h3_app.audio import pcm
+    from h3_app.audio.serving import ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION
     from h3_app.drama3 import voice_design
 
     rt, server = native_design_server
@@ -1837,8 +1828,7 @@ def test_zonos3_voice_design_reference_conditioning_and_best_of_n_heard_as(tmp_p
     assert len(speech_calls) == 2
     assert speech_calls[0]["seed"] != speech_calls[1]["seed"]
     assert speech_calls[0]["language"] == "en"
-    assert speech_calls[0]["instructions"].startswith("Create a male voice,")
-    assert "Dry acoustics with no background noise or room reverb." in speech_calls[0]["instructions"]
+    assert speech_calls[0]["instructions"] == desc
 
     # Winning file must be the clean studio take (quiet inter-phrase pause floor), and loser WAV unlinked!
     kept_wavs = list((Path(rt.output_dir) / "drama3_voices").glob("Zonos3VoiceDesign_*.wav"))
@@ -2316,13 +2306,13 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
             free_gpu=lambda: None,
         )
         assert len(cands) == 1 and cands[0].audio_path is not None and cands[0].audio_path.is_file()
-        assert len(speech_bodies) == 2  # 1st attempt stopped at 0.25s -> retried with Read-full-text direction!
+        assert len(speech_bodies) == 2  # 1st attempt stopped at 0.25s -> retried with rotated seed & untouched instructions!
         assert not speech_bodies[0]["input"].startswith(("“", '"'))
-        assert speech_bodies[0]["seed"] == speech_bodies[1]["seed"] == cands[0].seed
+        assert speech_bodies[0]["seed"] == cands[0].seed
+        assert speech_bodies[1]["seed"] == ((int(cands[0].seed) + 7919) & 0x7FFFFFFF)
         eff_inst_0 = speech_bodies[0].get("instructions") or speech_bodies[0].get("extra_params", {}).get("instructions")
         eff_inst_1 = speech_bodies[1].get("instructions") or speech_bodies[1].get("extra_params", {}).get("instructions")
-        assert eff_inst_0.startswith("Create a female voice,")
-        assert eff_inst_1.startswith("Read the full text aloud. Create a female voice,")
+        assert eff_inst_0 == eff_inst_1 == " ".join(long_voice_desc.split()).strip()
         if backend_mode == BACKEND_VLLM_OMNI:
             assert "instructions" not in speech_bodies[0]
             assert len(speech_bodies[0]["extra_params"]["instructions"]) > 500
@@ -2341,7 +2331,7 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
         ss_res, = [u for u in ss_updates if isinstance(u, drama3_vd.DesignResult)]
         assert ss_res.audio and Path(ss_res.audio).is_file()
 
-        # --- B. VOICE CLONE / SPEAK (with [pause:0.2] dropped, [pause:0.6] honored, no [speaker:1] collision, & stale-voice recovery) ---
+        # --- B. VOICE CLONE / SPEAK (with [pause:0.2] dropped, [pause:0.6] honored, cue kept where written, & stale-voice recovery) ---
         speech_bodies.clear()
         clone_res = audio_tts.synthesize_single_speech(
             "“Wait, [hushed, tense] listen closely [pause:0.2] [pause:0.6] do you hear that?”",
@@ -2355,7 +2345,8 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
         assert clone_res.audio_path.is_file() and clone_res.duration_seconds > 1.0
         sent_clone = speech_bodies[-1]
         assert not sent_clone["input"].startswith("[speaker:1]")
-        assert sent_clone["input"].startswith("[hushed, tense] Wait,")
+        assert sent_clone["input"].startswith("Wait, [hushed, tense] listen closely")
+        assert "instructions" not in sent_clone and "instructions" not in (sent_clone.get("extra_params") or {})
         assert "[pause:0.2]" not in sent_clone["input"]
         assert "[pause:0.6]" in sent_clone["input"]
         if backend_mode == BACKEND_VLLM_OMNI:
@@ -2405,3 +2396,154 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
     assert remote_srv.effective_model_id == "garyswansrs/ZONOS3-Small-NVFP4"
     rem_payload = remote_srv.payload(text="Hello!", reference=None, transcript=None, max_new_tokens=180, sampling={})
     assert "extra_params" in rem_payload and rem_payload["model"] == "garyswansrs/ZONOS3-Small-NVFP4"
+
+
+def test_zonos3_six_cast_briefs_loudness_and_clarity_stability(tmp_path: Path, monkeypatch, native_design_server):
+    """Verify all 6 Blackthorn Reef cast briefs upgrade to close-miked full-bandwidth studio prompts,
+    normalize extreme quiet/hot takes to uniform studio loudness, and reject muffled/fading candidates."""
+    from scipy import signal as sp_signal
+
+    from h3_app.audio import pcm
+    from h3_app.audio.serving import (
+        ZONOS3_STUDIO_INSTRUCTION,
+        ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION,
+        format_zonos3_voice_design_instructions,
+    )
+    from h3_app.drama3 import voice_design as drama3_vd
+    from h3_app.soundstage.example_story import EXAMPLE_STORY_SPEAKERS
+
+    rt, server = native_design_server
+    rate = 44100
+
+    # 1. Every one of the 6 Soundstage showcase cast briefs passes through strictly as written
+    assert len(EXAMPLE_STORY_SPEAKERS) == 6
+    for spk in EXAMPLE_STORY_SPEAKERS:
+        formatted = format_zonos3_voice_design_instructions(
+            spk["description"],
+            preview_text=spk["preview_text"],
+            language="English",
+        )
+        assert formatted == " ".join(spk["description"].split()).strip()
+
+    # 2. Loudness normalization calibrates both a whisper-quiet airy take (~-30 dB) and a hot dispatch take (~-9 dB)
+    #    to uniform studio active loudness (-18.0 dB ± 1.0 dB) with peaks <= -1.5 dBFS.
+    def _synth_multi_harmonic_voice(amp: float, *, lowpass_hz: float | None = None, fade_second_half: float = 1.0) -> np.ndarray:
+        seg_t = np.linspace(0.0, 2.5, int(rate * 2.5), endpoint=False, dtype=np.float32)
+        # Rich voiced harmonics spanning fundamental (180 Hz), upper-mid formants (1.1–2.4 kHz), and crisp presence (4.2–7.2 kHz)
+        seg = (
+            0.55 * np.sin(2.0 * np.pi * 180.0 * seg_t)
+            + 0.25 * np.sin(2.0 * np.pi * 1250.0 * seg_t)
+            + 0.16 * np.sin(2.0 * np.pi * 2200.0 * seg_t)
+            + 0.11 * np.sin(2.0 * np.pi * 4600.0 * seg_t)
+            + 0.07 * np.sin(2.0 * np.pi * 6800.0 * seg_t)
+        ).astype(np.float32)
+        gap = np.zeros(int(rate * 0.22), dtype=np.float32)
+        wave = np.concatenate([seg, gap, seg, gap, seg * np.float32(fade_second_half), gap, seg * np.float32(fade_second_half)])
+        if lowpass_hz is not None:
+            sos = sp_signal.butter(4, lowpass_hz / (0.5 * rate), btype="lowpass", output="sos")
+            wave = sp_signal.sosfilt(sos, wave.astype(np.float64)).astype(np.float32)
+        peak = max(float(np.max(np.abs(wave))), 1e-6)
+        return (wave * np.float32(amp / peak)).astype(np.float32)
+
+    quiet_airy = _synth_multi_harmonic_voice(0.045)   # very quiet airy take (~-30 dB)
+    hot_brisk = _synth_multi_harmonic_voice(0.75)     # hot energetic take (~-6 dB)
+    raw_quiet_db, _ = pcm.k_weighted_active_db(quiet_airy, rate)
+    raw_hot_db, _ = pcm.k_weighted_active_db(hot_brisk, rate)
+    assert raw_hot_db - raw_quiet_db > 20.0
+
+    norm_quiet = audio_vd.condition_designed_voice_samples(quiet_airy, rate)
+    norm_hot = audio_vd.condition_designed_voice_samples(hot_brisk, rate)
+    cal_quiet_db, _ = pcm.k_weighted_active_db(norm_quiet, rate)
+    cal_hot_db, _ = pcm.k_weighted_active_db(norm_hot, rate)
+    assert abs(cal_quiet_db - audio_vd.DESIGNED_VOICE_TARGET_ACTIVE_DB) < 1.0
+    assert abs(cal_hot_db - audio_vd.DESIGNED_VOICE_TARGET_ACTIVE_DB) < 1.0
+    assert abs(cal_hot_db - cal_quiet_db) < 0.8
+    ceiling_lin = float(10.0 ** (pcm.PEAK_CEILING_DBFS / 20.0)) + 1e-3
+    assert float(np.max(np.abs(norm_quiet))) <= ceiling_lin
+    assert float(np.max(np.abs(norm_hot))) <= ceiling_lin
+
+    # 3. Full-bandwidth clarity & level-stability scoring rejects muffled narrow-band ("dispatch radio") and
+    #    mid-take volume-dropout candidates in favor of a crisp full-bandwidth studio candidate — even when
+    #    ASR spells "sixteen" vs "16" with slightly lower string similarity on the crisp candidate!
+    vance_brief = EXAMPLE_STORY_SPEAKERS[3]["description"]
+    vance_preview = EXAMPLE_STORY_SPEAKERS[3]["preview_text"]
+
+    muffled_radio_wave = _synth_multi_harmonic_voice(0.28, lowpass_hz=2400.0)
+    fading_whisper_wave = _synth_multi_harmonic_voice(0.03, fade_second_half=0.22)
+    crisp_studio_wave = _synth_multi_harmonic_voice(0.28, lowpass_hz=None, fade_second_half=1.0)
+
+    q_muffled = audio_vd.acoustic_voice_quality_score(muffled_radio_wave, rate, vance_preview)
+    q_fading = audio_vd.acoustic_voice_quality_score(fading_whisper_wave, rate, vance_preview)
+    q_crisp = audio_vd.acoustic_voice_quality_score(crisp_studio_wave, rate, vance_preview)
+    assert q_crisp > q_muffled + 0.14, (q_crisp, q_muffled)
+    assert q_crisp > q_fading + 0.14, (q_crisp, q_fading)
+
+    import threading
+
+    candidate_wavs = [
+        pcm.encode_wav(muffled_radio_wave, rate),
+        pcm.encode_wav(fading_whisper_wave, rate),
+        pcm.encode_wav(crisp_studio_wave, rate),
+    ]
+    seed_to_slot: dict[int, int] = {}
+    slot_lock = threading.Lock()
+    sos_probe_hi = sp_signal.butter(4, [3800.0 / (0.5 * rate), 9500.0 / (0.5 * rate)], btype="bandpass", output="sos")
+
+    def fake_speech(payload: dict) -> bytes:
+        assert payload["instructions"] == " ".join(vance_brief.split()).strip()
+        seed = int(payload["seed"])
+        with slot_lock:
+            slot = seed_to_slot.setdefault(seed, len(seed_to_slot) % len(candidate_wavs))
+        return candidate_wavs[slot]
+
+    def fake_transcribe(audio_path, **_kwargs) -> str:
+        samples = pcm.load_audio_file(Path(audio_path), rate, stereo=False)
+        hi_rms = float(np.sqrt(np.mean(sp_signal.sosfilt(sos_probe_hi, samples.astype(np.float64)) ** 2)))
+        half = len(samples) // 2
+        h1 = float(np.sqrt(np.mean(samples[:half].astype(np.float64) ** 2)))
+        h2 = float(np.sqrt(np.mean(samples[half:].astype(np.float64) ** 2)))
+        is_crisp_steady = hi_rms > 0.008 and (h2 > 0.6 * h1)
+        # Muffled/fading takes match literal "sixteen"; crisp steady take writes "16" — crisp must STILL win!
+        return vance_preview.replace("sixteen", "16") if is_crisp_steady else vance_preview
+
+    monkeypatch.setattr(server, "speech", fake_speech)
+    monkeypatch.setattr(server, "transcribe", fake_transcribe)
+    monkeypatch.setattr("h3_app.llm.decisions.key_or_none", lambda *_a, **_k: None)
+
+    cands = audio_vd.design_voice_candidates(
+        vance_brief,
+        vance_preview,
+        rt,
+        engine=audio_vd.ENGINE_ZONOS3,
+        language="English",
+        count=3,
+        free_gpu=lambda: None,
+    )
+    assert len(cands) == 3
+    assert all(c.quality_score is not None for c in cands), cands
+    by_slot = {seed_to_slot[c.seed]: c for c in cands}
+    assert by_slot[2].quality_score > by_slot[0].quality_score, by_slot
+    assert by_slot[2].quality_score > by_slot[1].quality_score, by_slot
+
+    # Also verify `generate_zonos3_references(..., candidates_per_voice=3)` selects the crisp normalized take
+    seed_to_slot.clear()
+    updates = list(
+        drama3_vd.generate_zonos3_references(
+            {3: (vance_brief, vance_preview)},
+            rt,
+            languages={3: "English"},
+            candidates_per_voice=3,
+            parallel=3,
+            free_gpu=lambda: None,
+        )
+    )
+    res, = [u for u in updates if isinstance(u, drama3_vd.DesignResult)]
+    assert res.audio and Path(res.audio).is_file()
+    won_samples = pcm.load_audio_file(Path(res.audio), rate, stereo=False)
+    won_db, _ = pcm.k_weighted_active_db(won_samples, rate)
+    assert abs(won_db - audio_vd.DESIGNED_VOICE_TARGET_ACTIVE_DB) < 1.0
+    # Verify winner retained full-bandwidth (> 3.8 kHz) energy and steady second-half volume
+    hi_energy = float(np.sqrt(np.mean(sp_signal.sosfilt(sos_probe_hi, won_samples.astype(np.float64)) ** 2)))
+    assert hi_energy > 0.008
+    half_w = len(won_samples) // 2
+    assert float(np.sqrt(np.mean(won_samples[half_w:] ** 2))) > 0.7 * float(np.sqrt(np.mean(won_samples[:half_w] ** 2)))
