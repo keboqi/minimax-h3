@@ -15,6 +15,8 @@ from pathlib import Path
 import gradio as gr
 
 from h3_app.errors import H3Error
+from h3_app.audio.tts import ENGINE_ZONOS3
+from h3_app.soundstage.speech_service import DEFAULT_SPEECH_ENGINE
 
 from .library_api import _export
 
@@ -33,7 +35,8 @@ class BatchApiHandlers:
     """Batch voice design, batch sounds, batch renders and preload, for clients that cannot drive the page."""
 
     def generate_soundstage_voices_batch(self, briefs, language="Auto"):
-        """Design many Qwen VoiceDesign references in one job.
+        """Design a batch with ZONOS3-Small by default. Set a brief's voice_engine to
+        "Qwen3-TTS VoiceDesign" or "Drama 3" to select a different generator.
 
         ``briefs`` is a JSON list of ``{"name", "description", "preview_text"[, "language"]}``.
         Returns the clips (in the order of the successful entries) and a listing with one
@@ -43,22 +46,41 @@ class BatchApiHandlers:
         from h3_app import voice_design
         from h3_models import resolve_hf_token
 
+        from h3_app.drama3 import voice_design as design
+
         items = _items(briefs, "briefs")
-        language = language or "Auto"
-        try:
-            results = voice_design.generate_references(
-                [(item.get("description"), item.get("preview_text"), item.get("language") or language)
-                 for item in items],
-                self._runtime_config(), free_gpu=self.free_comfy_vram, hf_token=resolve_hf_token())
-        except H3Error as exc:
-            raise gr.Error(str(exc)) from exc
+        results = [(None, "", "No audio returned.") for _ in items]
+        groups = {}
+        for index, item in enumerate(items):
+            engine = item.get("voice_engine") or design.ENGINE_ZONOS3
+            if engine == ENGINE_ZONOS3:
+                engine = design.ENGINE_ZONOS3
+            if engine not in design.VOICE_DESIGN_ENGINES:
+                results[index] = (None, "", f"Unknown voice engine: {engine}")
+                continue
+            groups.setdefault(engine, {})[index] = (item.get("description"), item.get("preview_text"))
+        for engine, group in groups.items():
+            try:
+                if engine == design.ENGINE_QWEN:
+                    generated = voice_design.generate_references(
+                        [(*brief, items[i].get("language") or language or "Auto") for i, brief in group.items()],
+                        self._runtime_config(), free_gpu=self.free_comfy_vram, hf_token=resolve_hf_token())
+                    for i, result in zip(group, generated):
+                        results[i] = result
+                else:
+                    settings = (engine, 0.75, 0.69, 80, 8192)
+                    for update in self._batch_references(group, settings, parallel=16):
+                        if isinstance(update, design.DesignResult):
+                            results[update.key] = (update.audio, update.transcript, update.error)
+            except H3Error as exc:
+                raise gr.Error(str(exc)) from exc
         files, listing = [], []
         for item, (audio, transcript, error) in zip(items, results):
             name = str(item.get("name") or f"voice_{len(listing)}")
             entry = {"name": name, "ok": audio is not None, "file": None, "transcript": transcript, "error": error}
             if audio is not None:
                 entry["file"] = len(files)
-                files.append(_export(audio, name))
+                files.append(_export(Path(audio), name))
             listing.append(entry)
         return files, listing
 
@@ -131,7 +153,7 @@ class BatchApiHandlers:
             float(item.get("top_p", 0.9)), int(item.get("top_k", 0)), int(item.get("max_frames", 8192)),
             int(item.get("parallel", 16)), int(item.get("retries", 0)), tuple(sorted(names)),
             script_mode=str(item.get("script_mode") or "Basic"), sounds=tuple(sounds),
-            title=clean_title(item.get("title")))
+            title=clean_title(item.get("title")), tts_engine=item.get("tts_engine") or DEFAULT_SPEECH_ENGINE)
 
     def _render_batch_job(self, request, listing, label):
         """Run one render, yielding ``(listing, status)`` progress; returns (result path, final status)."""

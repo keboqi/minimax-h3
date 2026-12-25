@@ -46,6 +46,18 @@ class SoundstageBatchApiTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_voice_batch_defaults_to_zonos3_and_keeps_input_order(self):
+        from h3_app.drama3 import voice_design
+        clip = self.root / "voice.wav"
+        clip.write_bytes(b"RIFF")
+        updates = [voice_design.DesignResult(1, str(clip), "Second."),
+                   voice_design.DesignResult(0, None, "", "Missing brief")]
+        with patch.object(self.handlers, "_batch_references", return_value=updates) as generate:
+            files, listing = self.handlers.generate_soundstage_voices_batch([{}, {"preview_text": "Second."}])
+        self.assertEqual(generate.call_args.args[1][0], voice_design.ENGINE_ZONOS3)
+        self.assertEqual([row["file"] for row in listing], [None, 0])
+        self.assertEqual(len(files), 1)
+
     def test_voices_share_one_worker_request_and_failures_stay_with_their_item(self):
         calls = []
         briefs = [
@@ -55,6 +67,8 @@ class SoundstageBatchApiTests(unittest.TestCase):
         ]
         with patch("h3_app.audio_tools.run", _fake_worker(calls)), \
                 patch("h3_models.resolve_hf_token", return_value=None):
+            for brief in briefs:
+                brief["voice_engine"] = "Qwen3-TTS VoiceDesign"
             files, listing = self.handlers.generate_soundstage_voices_batch(json.dumps(briefs, ensure_ascii=False))
         self.assertEqual(calls, [("voice_design", 2)])  # the invalid brief never reaches the GPU
         self.assertEqual([entry["ok"] for entry in listing], [True, False, False])
@@ -121,6 +135,8 @@ class SoundstageBatchApiTests(unittest.TestCase):
         briefs = [{"name": "a", "description": "A voice.", "preview_text": "One."},
                   {"name": "b", "description": "A voice.", "preview_text": "Two."}]
         with patch("h3_app.audio_tools.run", run), patch("h3_models.resolve_hf_token", return_value=None):
+            for brief in briefs:
+                brief["voice_engine"] = "Qwen3-TTS VoiceDesign"
             files, listing = self.handlers.generate_soundstage_voices_batch(json.dumps(briefs), None)
         self.assertEqual(seen, ["Auto", "Auto"])
         self.assertEqual([entry["ok"] for entry in listing], [True, False])
@@ -189,6 +205,7 @@ class SoundstageBatchApiTests(unittest.TestCase):
         self.assertIn("nobody", listing[2]["error"])
         # ch01 ran twice (the second time regenerating only its failed take); ch02 once; ch03 never.
         self.assertEqual([request.title for request in requests], ["第一章", "第一章", "第二章"])
+        self.assertTrue(all(request.tts_engine == "zonos3_small" for request in requests))
         self.assertEqual(requests[1].regenerate, ("b" * 32,))
         self.assertEqual(requests[0].voice_names, ((0, "narrator"), (1, "林夕")))
         self.assertEqual([voice[2] for voice in requests[0].voices], ["故事从这里开始。", "你好，今天天气不错。"])

@@ -1426,7 +1426,7 @@ class ReviewFixTests(Workspace):
 
         def synthesize(fresh=False):
             planned = pipeline._plan(session, [0], pipeline.VOICE_LINE, self.runtime)
-            list(pipeline._synthesize(planned, pipeline.DubRequest(session.id, regenerate=(0,) if fresh else ()),
+            list(pipeline._synthesize(planned, pipeline.DubRequest(session.id, tts_engine="drama3", regenerate=(0,) if fresh else ()),
                                       session, runtime=self.runtime, free_gpu=lambda: None))
             return planned[0]
 
@@ -2115,6 +2115,7 @@ class DubRenderTests(Workspace):
             return [{"start": 0.2, "end": 2.6, "speaker": "S01", "text": "First line here."},
                     {"start": 2.8, "end": 3.6, "speaker": "S02", "text": "Second."}]
 
+        settings.setdefault("pipeline", pipeline.PIPELINE_LOCAL)
         settings.setdefault("diarize_speakers", False)
         request = pipeline.AnalyzeRequest(str(video), target_language="French", separate=separate, **settings)
         with patch.object(pipeline.tools, "run", side_effect=fake_tools), \

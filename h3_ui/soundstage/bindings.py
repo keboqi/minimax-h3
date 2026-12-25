@@ -11,7 +11,7 @@ from typing import Callable
 
 import gradio as gr
 
-from h3_app.drama3.voice_design import ENGINE_QWEN
+from h3_app.drama3.voice_design import ENGINE_ZONOS3
 from h3_app.jobs import JobCancelled
 
 from ..job_bindings import GPU_QUEUE, bind_gpu_action, bind_prompt_action, owned_generation
@@ -138,7 +138,7 @@ def _bind_batch_api(actions):
         briefs = gr.Textbox(label="Voice briefs (JSON list)")
         language = gr.Textbox(label="Default preview language", value="Auto")
         sound_items = gr.Textbox(label="Sounds (JSON list)")
-        engine = gr.Textbox(label="Voice engine", value=ENGINE_QWEN)
+        engine = gr.Textbox(label="Voice engine", value=ENGINE_ZONOS3)
         mode = gr.Textbox(label="Script mode", value="Advanced (sound enhanced)")
         clips = gr.File(label="Clips", file_count="multiple", type="filepath")
         listing = gr.JSON(label="Listing")

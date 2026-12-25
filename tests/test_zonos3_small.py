@@ -234,7 +234,39 @@ def test_zonos3_vllm_omni_reuses_shared_vllm_omni_venv(tmp_path: Path, monkeypat
     assert called["kwargs"]["fingerprint"] == h3_requirements.vllm_omni_fingerprint()
 
 
-def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, monkeypatch):
+def test_native_is_the_configured_default_before_gpu_detection(monkeypatch):
+    from h3_app.audio.serving import config
+
+    for key in ("H3_ZONOS3_URL", "ZYPHRA_API_URL", "H3_ZONOS3_BACKEND", "H3_ZONOS3_PRECISION", "H3_ZONOS3_MODEL_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: None)
+    cfg = config.default_zonos3_settings()
+    assert (cfg.backend, cfg.precision, cfg.native_artifact) == (
+        BACKEND_ZONOS3_SERVE, PRECISION_NVFP4, "Zyphra/ZONOS3-Small",
+    )
+    monkeypatch.setenv("H3_ZONOS3_BACKEND", "vllm_omni")
+    assert config.default_zonos3_settings().backend == BACKEND_VLLM_OMNI
+
+
+def test_zonos3_native_sm120_selection(monkeypatch):
+    from h3_app.audio.serving import config
+
+    monkeypatch.setattr(config.sys, "platform", "linux")
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: None)
+    assert config.recommended_local_backend() == BACKEND_ZONOS3_SERVE
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: (12, 0))
+    assert config.recommended_local_backend() == BACKEND_ZONOS3_SERVE
+    assert config.recommended_local_backend(PRECISION_Q8) == BACKEND_VLLM_OMNI
+    assert config.recommended_local_backend(devices="0,1") == BACKEND_VLLM_OMNI
+    settings = Zonos3ServingSettings(model_id=config.DEFAULT_ZONOS3_NVFP4_MODEL_ID)
+    assert settings.native_artifact == config.DEFAULT_ZONOS3_MODEL_ID
+    assert settings.resolved_vllm_model_id == config.DEFAULT_ZONOS3_NVFP4_MODEL_ID
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: (8, 0))
+    assert config.recommended_local_backend() == BACKEND_VLLM_OMNI
+
+
+@pytest.mark.parametrize("cap", [(9, 0), (12, 0)])
+def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, monkeypatch, cap):
     rt = _fake_runtime(tmp_path)
     srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
     persisted = []
@@ -254,7 +286,7 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
 
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (9, 0))
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: cap)
     monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304, ""))
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
@@ -264,13 +296,21 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
     srv.ensure_ready(lambda: None, evict=False)
     assert persisted == [True]
     assert "--precision" in launched["cmd"] and "nvfp4" in launched["cmd"]
-    assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir)
+    cmd = launched["cmd"]
+    assert cmd[cmd.index("--artifact") + 1] == "Zyphra/ZONOS3-Small"
+    if cap == (12, 0):
+        assert Path(cmd[1]).name == "zonos3_sm120.py"
+        assert Path(cmd[1]).is_file()
+        assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir / "sm120")
+    else:
+        assert cmd[1:3] == ["-m", "zonos3.serve"]
+        assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir)
     srv.process = None
 
 
-def test_zonos3_auto_switches_to_vllm_omni_on_rtx_pro_6000_blackwell(tmp_path: Path, monkeypatch):
+def test_zonos3_explicit_vllm_on_rtx_pro_6000_blackwell(tmp_path: Path, monkeypatch):
     rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4))
     launched = {}
 
     class _FakeProc:
@@ -454,10 +494,10 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
     assert srv.frames_per_second == 15.0
 
-    # Pre-ensure_ready() on Linux non-Hopper GPUs resolves uses_vllm_omni=True immediately
+    # SM120 only has native support for NVFP4.
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (12, 0))
-    auto_srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
+    auto_srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_Q8))
     assert auto_srv.uses_vllm_omni is True
     assert auto_srv.take_engine_id == "vllm_omni:zonos3_small"
 

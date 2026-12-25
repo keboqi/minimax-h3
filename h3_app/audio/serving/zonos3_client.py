@@ -1,7 +1,7 @@
 """OpenAI-compatible client & managed local server for Zyphra ZONOS3-Small.
 
 Supports three deployment modes:
-1. Managed local `zonos3-serve` (CuTe DSL `sm_90a`, Linux H100/H200, `nvfp4` / `q8` / `bf16`)
+1. Managed local `zonos3-serve` (Linux Hopper CuTe DSL or SM120 CuTe DSL + Triton NVFP4)
    with persistent CuTe kernel cache (`QUACK_CACHE_DIR`) and voice registration cache.
 2. SGLang-Omni (`sgl-omni serve --model-path Zyphra/ZONOS3-Small`) via OpenAI-compatible HTTP.
 3. Any remote `zonos3-serve` endpoint or Zyphra Inference Cloud API (`Authorization: Bearer`).
@@ -61,6 +61,7 @@ from .config import (
     Zonos3ServingSettings,
     detect_gpu_compute_cap,
     load_zonos3_settings,
+    supports_sm120_native,
 )
 
 COEXISTING_FAMILIES = frozenset({
@@ -547,6 +548,8 @@ class Zonos3Server:
     def effective_model_id(self) -> str:
         if self.uses_vllm_omni:
             return ZONOS3_HF_REPO
+        if not self.settings.is_remote:
+            return self.settings.native_artifact
         return self.settings.model_id
 
     @property
@@ -1127,12 +1130,11 @@ if marker not in txt:
         if self.settings.backend == BACKEND_VLLM_OMNI:
             return BACKEND_VLLM_OMNI
         cap = detect_gpu_compute_cap()
+        if supports_sm120_native(cap, self.settings.precision, self.settings.devices):
+            return BACKEND_ZONOS3_SERVE
         if cap is not None and cap != (9, 0):
-            mode_label = "1-GPU NVFP4A16" if self.settings.precision == "nvfp4" else "1-GPU INT8"
-            progress(
-                f"Detected sm_{cap[0]}{cap[1]} GPU (non-Hopper); "
-                f"using vLLM-Omni ({mode_label}) instead of Hopper-only zonos3-serve…"
-            )
+            progress(f"Using vLLM-Omni for sm_{cap[0]}{cap[1]} with {self.settings.precision} "
+                     f"on devices {self.settings.devices}.")
             return BACKEND_VLLM_OMNI
         return BACKEND_ZONOS3_SERVE
 
@@ -1256,13 +1258,15 @@ if marker not in txt:
                 log_path = self.data_dir / "zonos3_vllm_omni.log"
             else:
                 python = self._ensure_venv(_emit)
-                model_artifact = self.settings.model_id or ZONOS3_HF_REPO
-                if model_artifact.lower() == ZONOS3_HF_REPO.lower():
-                    model_artifact = ZONOS3_HF_REPO
+                model_artifact = self.settings.native_artifact
+                entry = ["-m", "zonos3.serve"]
+                if supports_sm120_native(detect_gpu_compute_cap(), self.settings.precision, self.settings.devices):
+                    entry = [str(Path(__file__).with_name("zonos3_sm120.py").resolve())]
+                    env["QUACK_CACHE_DIR"] = str(self.cute_cache_dir / "sm120")
+                    env["TRITON_CACHE_DIR"] = str(self.cache_dir / "triton-sm120")
                 cmd = [
                     str(python),
-                    "-m",
-                    "zonos3.serve",
+                    *entry,
                     "--artifact",
                     model_artifact,
                     "--precision",
@@ -1280,7 +1284,7 @@ if marker not in txt:
                     "--kv-pages",
                     str(self.settings.kv_pages),
                     "--model-id",
-                    self.settings.model_id,
+                    model_artifact,
                 ]
                 log_path = self.data_dir / "zonos3_serve.log"
                 _emit(

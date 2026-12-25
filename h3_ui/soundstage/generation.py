@@ -8,6 +8,7 @@ import gradio as gr
 
 from h3_app.prompt_writers import soundstage as soundstage_writer
 from h3_app.errors import H3Error
+from h3_app.soundstage.speech_service import DEFAULT_SPEECH_ENGINE
 from h3_app.generation import requests as generation_requests
 from h3_app.jobs import JobCancelled
 
@@ -65,7 +66,7 @@ class GenerationHandlers:
         return tuple(sounds)
 
     def generate_soundstage(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
-                        tts_engine="drama3", writer_config=None, zonos3_reference_cfg=1.0,
+                        tts_engine=DEFAULT_SPEECH_ENGINE, writer_config=None, zonos3_reference_cfg=1.0,
                         zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=()):
         """Inputs: text, then (voice, audio, transcript) per speaker slot, then settings and sound slots.
 
@@ -79,7 +80,7 @@ class GenerationHandlers:
         )
 
     def regenerate_soundstage_line(self, line, *values, progress=gr.Progress(track_tqdm=False), publish=True,
-                               tts_engine="drama3", writer_config=None, zonos3_reference_cfg=1.0,
+                               tts_engine=DEFAULT_SPEECH_ENGINE, writer_config=None, zonos3_reference_cfg=1.0,
                                zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=()):
         """Generate one or more lines' takes again (``line`` is a take key or list of keys), then remix."""
         if isinstance(line, (list, tuple, set)):
@@ -97,7 +98,7 @@ class GenerationHandlers:
         )
 
     def remix_soundstage(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
-                     tts_engine="drama3", writer_config=None, zonos3_reference_cfg=1.0,
+                     tts_engine=DEFAULT_SPEECH_ENGINE, writer_config=None, zonos3_reference_cfg=1.0,
                      zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=()):
         """Rebuild the mix from saved takes, with the current sounds and effects; nothing is generated."""
         yield from self._soundstage_job(

@@ -418,9 +418,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
 
     def voice_settings(data: dict) -> list:
         """The Cast's voice generator with the speech sampling, as the tab's voice tries use them."""
-        from h3_app.drama3.voice_design import ENGINE_QWEN
-
-        return [data.get("voice_engine") or ENGINE_QWEN,
+        return [cast_settings(data)["voice_engine"],
                 *(speech_value(data, key) for key in ("temperature", "top_p", "top_k", "max_frames", "parallel"))]
 
     def auto_running(owner, name) -> str | None:
@@ -986,7 +984,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         # The page publishes after both speech and music have finished. Scripted callers
         # keep the generation handler's normal project publication.
         callback = callbacks[action]
-        chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or ENGINE_DRAMA3)
+        chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or ENGINE_ZONOS3)
         raw_writer = (body or {}).get("writer") if isinstance(body, dict) else None
         raw_ref_cfg = (body or {}).get("zonos3_reference_cfg") if isinstance(body, dict) else None
         raw_inst_cfg = (body or {}).get("zonos3_instruction_cfg") if isinstance(body, dict) else None
@@ -1006,8 +1004,6 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
 
         @wraps(callback)
         def render(*values):
-            if chosen_tts_engine == ENGINE_DRAMA3:
-                return callback(*values, publish=False)
             return callback(
                 *values,
                 publish=False,

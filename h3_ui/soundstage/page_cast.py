@@ -19,7 +19,7 @@ from fastapi import Body, FastAPI, File, Request, UploadFile
 
 from h3_app.soundstage.slots import sound_slot_count
 from h3_app.catalog import AUDIO_EXTENSIONS
-from h3_app.drama3.voice_design import ENGINE_QWEN, VOICE_DESIGN_ENGINES
+from h3_app.drama3.voice_design import ENGINE_QWEN, ENGINE_ZONOS3, VOICE_DESIGN_ENGINES
 from h3_app.errors import H3Error
 from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
 from h3_app.voice_design import LANGUAGES
@@ -59,7 +59,7 @@ SOUND_FIELDS = {"save_name": str, "description": str, "duration": int}
 SOUND_RANGES = {"duration": (1, 47)}
 CAST_SETTINGS = {"voice_engine": str, "asr_model": str, "skip_existing": bool, "skip_existing_sounds": bool,
                  "speaker_group": str}
-CAST_DEFAULTS = {"voice_engine": ENGINE_QWEN, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
+CAST_DEFAULTS = {"voice_engine": ENGINE_ZONOS3, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
                  "skip_existing_sounds": True, "speaker_group": "Global"}
 # What a cast run makes: one voice, all voices, one sound, one transcript, or everything missing.
 VOICE, VOICES, SOUND, TRANSCRIBE, PREPARE = "voice", "voices", "sound", "transcribe", "prepare"
@@ -210,7 +210,8 @@ def cast_settings(data: dict) -> dict:
 
 
 def boot_payload() -> dict:
-    return {"voice_engines": list(VOICE_DESIGN_ENGINES), "qwen_engine": ENGINE_QWEN, "languages": list(LANGUAGES),
+    return {"default_voice_engine": CAST_DEFAULTS["voice_engine"],
+            "voice_engines": list(VOICE_DESIGN_ENGINES), "qwen_engine": ENGINE_QWEN, "languages": list(LANGUAGES),
             "asr_models": list(DRAMA3_ASR_CHOICES), "slots": {"voices": SOUNDSTAGE_VOICE_SLOTS, "sounds": None}}
 
 

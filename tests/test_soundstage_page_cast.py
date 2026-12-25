@@ -97,7 +97,7 @@ class CastFixture(unittest.TestCase):
         updates[0:2] = [str(write_wav(self.made / "rain.wav")), "Sound generated."]
         yield (*updates, "Generated 1 of 1 sound clips.")
 
-    def fake_speak(self, *values, publish):
+    def fake_speak(self, *values, publish, **options):
         """Report a rendered mix so the page can publish it."""
         from h3_app.soundstage.results import SOUNDSTAGE_FAMILY
         from h3_app.generation.results import GenerationUpdate
@@ -381,7 +381,7 @@ class SoundstagePageCastTests(CastFixture):
         run = self.wait()
         self.assertIsNone(run["error"])
         self.assertEqual(run["slots"]["voice:0"], "Voice generated.")
-        self.assertEqual(self.calls[-1], ("voice", "A bright vendor.", "Fresh plums!", "Auto", "Qwen3-TTS VoiceDesign"))
+        self.assertEqual(self.calls[-1], ("voice", "A bright vendor.", "Fresh plums!", "Auto", "ZONOS3-Small"))
         mia = self.ok(self.client.get(f"{API}/project", params=NAME))["speakers"][0]
         self.assertEqual((mia["ready"], mia["source"], mia["transcript"]), (True, "clip", "Fresh plums!"))
         saved, _ = self.store.soundstage_project("Night Market")
@@ -416,7 +416,7 @@ class SoundstagePageCastTests(CastFixture):
         self.assertEqual((project["speakers"][0]["ready"], project["speakers"][0]["transcript"]), (True, "Hello there."))
         self.assertTrue(project["sounds"][0]["ready"])
         voices = self.calls[-1][1]
-        self.assertEqual(voices[0], "Qwen3-TTS VoiceDesign")  # The project's voice generator.
+        self.assertEqual(voices[0], "ZONOS3-Small")  # The project's voice generator.
 
     def test_one_cast_run_at_a_time_and_no_gpu_no_run(self):
         self.assertIn("Unknown", self.client.post(f"{API}/project/make", params=NAME, json={"target": "all"}).json()["error"])
@@ -717,7 +717,7 @@ class SoundstagePageLibraryTests(CastFixture):
                 break
             time.sleep(0.02)
         self.assertIsNone(run["error"])
-        self.assertEqual(self.calls[-1], ("takes", key, 2, "Qwen3-TTS VoiceDesign"))
+        self.assertEqual(self.calls[-1], ("takes", key, 2, "ZONOS3-Small"))
         self.assertEqual(len([take for take in run["takes"] if take]), 2)
         self.assertEqual(self.client.get(run["takes"][1]).status_code, 200)
         kept = self.ok(self.client.post(f"{API}/library/speaker/use-take", json={"run": run["id"], "index": 1, "project": "Night Market"}))

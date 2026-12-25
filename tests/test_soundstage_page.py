@@ -63,13 +63,14 @@ class SoundstagePageTests(unittest.TestCase):
         result = str(self.result or self.mix())
         yield GenerationUpdate(result, "Done.")
 
-    def generate(self, *values, publish):
+    def generate(self, *values, publish, **options):
+        self.speech_engine = options["tts_engine"]
         yield from self._speak("generate", values)
 
-    def remix(self, *values, publish):
+    def remix(self, *values, publish, **options):
         yield from self._speak("remix", values)
 
-    def regenerate(self, line, *values, publish):
+    def regenerate(self, line, *values, publish, **options):
         yield from self._speak("regenerate", (line, *values))
 
     def write_music(self, prompt, *values, **options):
@@ -106,7 +107,7 @@ class SoundstagePageTests(unittest.TestCase):
 
     def save_project(self, name="Night Market", generated=True, **fields):
         data = {"text": "Mia: Leo! You kept the stall open?\nLeo: Someone has to.", "title": "Night Market",
-                "script_mode": "Advanced", "temperature": 2.0, "top_p": 1.0, "top_k": 30,
+                "script_mode": "Advanced", "tts_engine": "drama3", "temperature": 2.0, "top_p": 1.0, "top_k": 30,
                 "shown_slots": 2, "voice_0_save_name": "Mia", "voice_0_audio": "mia.wav",
                 "voice_0_transcript": "Hello there.", "voice_1_save_name": "Leo", **fields}
         self.store.save_soundstage_project(name, data)
@@ -530,6 +531,16 @@ class SoundstagePageTests(unittest.TestCase):
         self.assertEqual((data["temperature"], data["word_timing"]), (0.7, False))
         self.assertEqual(data["voice_0_save_name"], "Mia")  # Everything else is kept.
 
+    def test_new_project_uses_zonos3_for_voice_design_and_speech(self):
+        self.save_project(generated=False, tts_engine=None, temperature=None, top_p=None, top_k=None)
+        project = self.ok(self.client.get(f"{API}/project", params={"name": "Night Market"}))
+        self.assertEqual(project["cast_settings"]["voice_engine"], "ZONOS3-Small")
+        self.assertEqual(project["settings"]["tts_engine"], "zonos3_small")
+        self.assertEqual(project["settings"]["preset"], "Natural")
+        self.ok(self.client.post(f"{API}/speak", params={"name": "Night Market"}, json={"action": "generate"}))
+        self.assertIsNone(self.wait()["error"])
+        self.assertEqual(self.speech_engine, "zonos3_small")
+
     def test_speaking_runs_the_saved_project_as_a_job(self):
         self.save_project()
         run = self.ok(self.client.post(f"{API}/speak", params={"name": "Night Market"},
@@ -538,6 +549,7 @@ class SoundstagePageTests(unittest.TestCase):
         run = self.wait()
         self.assertIsNone(run["error"])
         self.assertEqual(run["status"], "Done.")
+        self.assertEqual(self.speech_engine, "drama3")
         kind, values = self.calls[-1]
         self.assertEqual((kind, values[0], values[-1]), ("generate", self.store.soundstage_project("Night Market")[0]["text"],
                                                          "Night Market"))
@@ -561,7 +573,7 @@ class SoundstagePageTests(unittest.TestCase):
     def test_a_failed_run_reports_why(self):
         self.save_project()
 
-        def failing(*values, publish):
+        def failing(*values, publish, **options):
             yield GenerationUpdate(None, "Error: Speaker 1 has no voice.\n\nTimings")
 
         app = FastAPI()

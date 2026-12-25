@@ -48,7 +48,7 @@ class VoiceHandlers:
             return gr.skip(), f"Transcription failed: {exc}"
         return transcript, "Transcribed with Qwen3-ASR. Check names and punctuation before generating."
 
-    def generate_soundstage_voice(self, description, preview_text, language, engine="Qwen3-TTS VoiceDesign",
+    def generate_soundstage_voice(self, description, preview_text, language, engine=voice_design.ENGINE_ZONOS3,
                               temperature=1.0, top_p=0.9, top_k=0, max_frames=8192):
         """A generated reference and its synthesis text always update the same slot together.
 
@@ -257,7 +257,7 @@ class VoiceHandlers:
                 updates[3 * speaker + 2] = f"Voice generation failed: {exc}"
             yield frame(f"Voice generation failed: {exc}")
 
-    def generate_soundstage_voice_takes(self, key, count, description, transcript, engine="Qwen3-TTS VoiceDesign",
+    def generate_soundstage_voice_takes(self, key, count, description, transcript, engine=voice_design.ENGINE_ZONOS3,
                                     temperature=1.0, top_p=0.9, top_k=0, max_frames=8192, parallel=16):
         """Design up to four new voices for a saved speaker without replacing its clip.
 

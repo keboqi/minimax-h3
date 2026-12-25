@@ -8,7 +8,7 @@ Groups (``--groups``, comma separated):
   qwen_image  Qwen Image 2.1 tab's default preset
   haru        Podcast (Haru): vLLM-Omni (haru_vllm) environment and Haru checkpoint
   zonos3      ZONOS3-Small: shared vLLM-Omni (RTX PRO 6000 / Blackwell / Ampere) or
-              native zonos3-serve (H100/H200) environment and ZONOS3-Small checkpoint
+              native zonos3-serve (H100/H200 or RTX PRO 6000 NVFP4) environment and ZONOS3-Small checkpoint
   basalt      Local LLM (Basalt): Basalt binary + server venv and selected Qwen4 NVFP4 pack
 
 Every step is optional: a failure is reported and the step that needs the model
@@ -279,7 +279,7 @@ def prepare_zonos3_env(runtime, log_path: Path) -> None:
         log("ZONOS3-Small: preparing shared vLLM-Omni environment")
         server._ensure_vllm_venv(log)
     else:
-        log("ZONOS3-Small: preparing native zonos3-serve (Hopper CuTe DSL) environment")
+        log("ZONOS3-Small: preparing native zonos3-serve (CuTe DSL) environment")
         server._ensure_venv(log)
 
 
@@ -287,7 +287,6 @@ def prepare_zonos3_checkpoint(runtime) -> None:
     from h3_app.audio.serving.config import BACKEND_VLLM_OMNI
     from h3_app.audio.serving.zonos3_client import Zonos3Server, ensure_zonos3_vllm_weights_local
     from h3_models import resolve_hf_token
-    from h3_requirements import ZONOS3_HF_REPO
 
     server = Zonos3Server(runtime)
     if server.settings.is_remote:
@@ -308,10 +307,20 @@ def prepare_zonos3_checkpoint(runtime) -> None:
         from huggingface_hub import snapshot_download
 
         precision = server.settings.precision
-        log(f"ZONOS3-Small ({ZONOS3_HF_REPO}, precision={precision}) checkpoint for zonos3-serve: checking")
+        artifact = server.settings.native_artifact
+        if Path(artifact).is_dir():
+            log(f"ZONOS3-Small: using local native artifact {artifact}")
+            return
+        log(f"ZONOS3-Small ({artifact}, precision={precision}) checkpoint for zonos3-serve: checking")
         snapshot_download(
-            repo_id=ZONOS3_HF_REPO,
-            ignore_patterns=["model-*.safetensors", "gguf/*", "assets/*"],
+            repo_id=artifact,
+            allow_patterns=[
+                f"zonos3/{name}" for name in (
+                    "config.json", "tokenizer.json", "manifest.json", "lm_dense.safetensors",
+                    f"lm_experts_{precision}.safetensors", "refcomp.safetensors", "wave_encoder.safetensors",
+                    "codec_decoder.safetensors", "codec_encoder.safetensors", "teacher.safetensors",
+                )
+            ],
             token=token or None,
         )
 
@@ -386,7 +395,9 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
 
         z_cfg = load_zonos3_settings()
         if not z_cfg.is_remote:
-            uses_shared_vllm = z_cfg.backend == BACKEND_VLLM_OMNI or recommended_local_backend() == BACKEND_VLLM_OMNI
+            uses_shared_vllm = BACKEND_VLLM_OMNI in (
+                z_cfg.backend, recommended_local_backend(z_cfg.precision, z_cfg.devices),
+            )
             if not (uses_shared_vllm and shared_vllm_omni_queued):
                 z_log = log_dir / f"zonos3_{time.strftime('%Y%m%d-%H%M%S')}.log"
                 env_label = "vLLM-Omni (ZONOS3-Small) environment" if uses_shared_vllm else "ZONOS3-Small (zonos3-serve) environment"

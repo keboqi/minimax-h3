@@ -310,6 +310,7 @@ def install_dubbing_page(
             "pipelines": [{"key": key, "label": label, "desc": desc, "cloud": key in pipeline.CLOUD_PIPELINES}
                           for key, label, desc in TRANSCRIPTIONS
                           if pipeline_enabled(key)],
+            "default_pipeline": pipeline.DEFAULT_TRANSCRIPTION if gpu else None,
             "moss_pipeline": pipeline.PIPELINE_MOSS,
             "cohere_pipeline": pipeline.PIPELINE_COHERE,
             "diarization_pipelines": [pipeline.PIPELINE_LOCAL, pipeline.PIPELINE_COHERE],
@@ -343,7 +344,7 @@ def install_dubbing_page(
                 {"key": "s2_pro", "label": "S2 Pro"},
                 {"key": "zonos3_small", "label": "ZONOS3-Small"},
             ],
-            "default_tts_engine": "drama3",
+            "default_tts_engine": pipeline.DEFAULT_TTS_ENGINE,
             "enhance_targets": [
                 {"key": "drama3", "label": "Drama 3 / ZONOS3-Small"},
             ],

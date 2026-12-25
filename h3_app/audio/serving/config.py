@@ -17,7 +17,7 @@ BACKEND_SGLANG_OMNI = "sglang_omni"
 BACKEND_REMOTE = "remote"
 BACKENDS = (BACKEND_ZONOS3_SERVE, BACKEND_VLLM_OMNI, BACKEND_SGLANG_OMNI, BACKEND_REMOTE)
 BACKEND_CHOICES = (
-    ("Native zonos3-serve (CuTe DSL · H100 / H200)", BACKEND_ZONOS3_SERVE),
+    ("Native zonos3-serve (CuTe DSL · H100 / H200 / RTX PRO 6000 NVFP4)", BACKEND_ZONOS3_SERVE),
     ("vLLM-Omni (1-GPU NVFP4A16 · RTX PRO 6000 / Blackwell / A100)", BACKEND_VLLM_OMNI),
     ("SGLang-Omni (OpenAI-compatible endpoint)", BACKEND_SGLANG_OMNI),
     ("Remote URL / Zyphra Cloud API", BACKEND_REMOTE),
@@ -39,7 +39,7 @@ DEFAULT_ZONOS3_MODEL_ID = "Zyphra/ZONOS3-Small"
 DEFAULT_ZONOS3_NVFP4_MODEL_ID = "garyswansrs/ZONOS3-Small-NVFP4"
 MODEL_CHOICES = (
     ("garyswansrs/ZONOS3-Small-NVFP4 (Pre-quantized NVFP4A16 · 38 GB · 1-GPU)", DEFAULT_ZONOS3_NVFP4_MODEL_ID),
-    ("Zyphra/ZONOS3-Small (Official · 122 GB BF16 / Hopper zonos3-serve)", DEFAULT_ZONOS3_MODEL_ID),
+    ("Zyphra/ZONOS3-Small (Official · native NVFP4 / Q8 / BF16)", DEFAULT_ZONOS3_MODEL_ID),
 )
 DEFAULT_ZONOS3_MAX_STREAMS = 16
 DEFAULT_ZONOS3_KV_PAGES = 1024
@@ -72,16 +72,19 @@ def detect_gpu_compute_cap(*, refresh: bool = False) -> tuple[int, int] | None:
 
 
 def is_hopper_gpu(*, refresh: bool = False) -> bool:
-    """True when GPU 0 is NVIDIA Hopper (``sm_90`` — H100 / H200), required by native ``zonos3-serve``."""
+    """True when GPU 0 is NVIDIA Hopper (``sm_90`` — H100 / H200)."""
     return detect_gpu_compute_cap(refresh=refresh) == (9, 0)
 
 
-def recommended_local_backend() -> str:
-    """Return ``zonos3_serve`` on Linux Hopper (H100/H200), ``vllm_omni`` on other Linux GPUs, else ``remote``."""
+def supports_sm120_native(cap: tuple[int, int] | None, precision: str, devices: str) -> bool:
+    return cap == (12, 0) and precision == PRECISION_NVFP4 and "," not in devices
+
+
+def recommended_local_backend(precision: str = PRECISION_NVFP4, devices: str = "0") -> str:
     if not sys.platform.startswith("linux"):
         return BACKEND_REMOTE
     cap = detect_gpu_compute_cap()
-    if cap == (9, 0):
+    if cap is None or cap == (9, 0) or supports_sm120_native(cap, precision, devices):
         return BACKEND_ZONOS3_SERVE
     return BACKEND_VLLM_OMNI
 
@@ -109,6 +112,14 @@ class Zonos3ServingSettings:
         return f"zonos3-serve ({self.precision})"
 
     @property
+    def native_artifact(self) -> str:
+        # The saved vLLM preset can survive switching backends in the audio panel.
+        raw = self.model_id.strip()
+        if not raw or raw.lower() in {DEFAULT_ZONOS3_MODEL_ID.lower(), DEFAULT_ZONOS3_NVFP4_MODEL_ID.lower()}:
+            return DEFAULT_ZONOS3_MODEL_ID
+        return raw
+
+    @property
     def resolved_vllm_model_id(self) -> str:
         """Checkpoint repo/path used by vLLM-Omni (auto-selects pre-quantized NVFP4A16 for nvfp4)."""
         raw = str(self.model_id or "").strip()
@@ -122,7 +133,7 @@ class Zonos3ServingSettings:
     def active_model_label(self) -> str:
         repo = self.model_id or DEFAULT_ZONOS3_MODEL_ID
         if self.backend == BACKEND_ZONOS3_SERVE:
-            return f"{repo} ({self.precision})"
+            return f"{self.native_artifact} ({self.precision})"
         if self.backend == BACKEND_VLLM_OMNI:
             vllm_repo = self.resolved_vllm_model_id
             mode = (
@@ -175,14 +186,18 @@ def default_zonos3_settings() -> Zonos3ServingSettings:
     env = os.environ
     url = str(env.get("H3_ZONOS3_URL") or env.get("ZYPHRA_API_URL") or "").strip()
     api_key = str(env.get("H3_ZONOS3_API_KEY") or env.get("ZYPHRA_API_KEY") or "").strip()
-    default_backend = BACKEND_REMOTE if url else recommended_local_backend()
+    precision = _normalize_precision(env.get("H3_ZONOS3_PRECISION") or PRECISION_NVFP4)
+    devices = str(env.get("H3_ZONOS3_DEVICES") or "0").strip() or "0"
+    # Keep the configured default stable even when setup runs before the GPU is visible.
+    # The managed launcher resolves hardware-specific fallbacks at startup.
+    default_backend = BACKEND_REMOTE if url else BACKEND_ZONOS3_SERVE
     return Zonos3ServingSettings(
         backend=_normalize_backend(env.get("H3_ZONOS3_BACKEND") or default_backend),
-        precision=_normalize_precision(env.get("H3_ZONOS3_PRECISION") or PRECISION_NVFP4),
+        precision=precision,
         url=url,
         port=_clamp_int(env.get("H3_ZONOS3_PORT"), DEFAULT_ZONOS3_PORT, 1024, 65535),
         api_key=api_key,
-        devices=str(env.get("H3_ZONOS3_DEVICES") or "0").strip() or "0",
+        devices=devices,
         max_streams=_clamp_int(env.get("H3_ZONOS3_MAX_STREAMS"), DEFAULT_ZONOS3_MAX_STREAMS, 1, 64),
         kv_pages=_clamp_int(env.get("H3_ZONOS3_KV_PAGES"), DEFAULT_ZONOS3_KV_PAGES, 128, 8192),
         model_id=str(env.get("H3_ZONOS3_MODEL_ID") or DEFAULT_ZONOS3_MODEL_ID).strip() or DEFAULT_ZONOS3_MODEL_ID,

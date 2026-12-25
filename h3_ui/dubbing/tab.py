@@ -41,7 +41,7 @@ def bind_dubbing_api(actions, *, gpu=True):
             gr.Dropdown([], value=None, label="Video or audio in Media", allow_custom_value=True),
             gr.Checkbox(True, label="Separate vocals from the background"),
             gr.Dropdown(list(pipeline.SEPARATOR_MODELS), value="Balanced (BS-Roformer)", label="Separation model"),
-            gr.Textbox(pipeline.PIPELINE_LOCAL, label="Transcription"),
+            gr.Textbox(pipeline.DEFAULT_TRANSCRIPTION, label="Transcription"),
             gr.Dropdown(list(pipeline.SOURCE_LANGUAGES), value="Auto-detect", label="Spoken language"),
             gr.Dropdown([pipeline.SAME_LANGUAGE, *pipeline.TARGET_LANGUAGES], value="English", label="Dub into",
                         allow_custom_value=True),
@@ -85,6 +85,6 @@ def bind_dubbing_api(actions, *, gpu=True):
     bind_gpu_action(gr.Button(visible=False).click, owned_generation(analyze, FAMILY_ANALYZE),
                     inputs=analyze_inputs, outputs=analyze_outputs, api_name="dub_analyze_source",
                     show_progress="hidden")
-    generate = partial(actions.generate_dub, tts_engine="drama3")
+    generate = partial(actions.generate_dub, tts_engine=pipeline.DEFAULT_TTS_ENGINE)
     bind_gpu_action(gr.Button(visible=False).click, owned_generation(generate, FAMILY_DUB),
                     inputs=dub_inputs, outputs=dub_outputs, api_name="dub_generate", show_progress="hidden")

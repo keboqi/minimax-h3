@@ -81,7 +81,7 @@ function defaults(boot) {
   const local = (key, cloud) => (hasLocalTools ? key : cloud);
   return {
     source_language: "Auto-detect", target_language: "English", style: boot.default_style, notes: "",
-    pipeline: local(boot.pipelines[0].key, boot.pipelines.find((p) => p.cloud)?.key),
+    pipeline: local(boot.default_pipeline || boot.pipelines[0].key, boot.pipelines.find((p) => p.cloud)?.key),
     moss_backend: boot.moss_backends[0].key,
     moss_model: boot.default_moss_model,
     cohere_transcript_mode: boot.default_cohere_transcript_mode || "verbatim",
@@ -105,7 +105,7 @@ function defaults(boot) {
     enhance_refine: false,
     manual_lines_mode: "translate",
     manual_drama3_tags: false,
-    voice_mode: boot.voice_modes[0], preset: "Balance", tts_engine: boot.default_tts_engine || "drama3",
+    voice_mode: boot.voice_modes[0], preset: "Balance", tts_engine: boot.default_tts_engine || "zonos3_small",
     timing: boot.timings[0].key, max_speed: 1.35,
     speech_volume: 100, background_volume: 100, keep_original: true, regenerate: "", parallel: 16,
     word_timing: true, fallback_failed_takes: false, fill_empty_with_original: true, denoise_references: false,

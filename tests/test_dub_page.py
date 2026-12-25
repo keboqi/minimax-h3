@@ -618,6 +618,14 @@ class WorkshopPageTests(PageTests):
 class StudioPageTests(PageTests):
     gpu = True
 
+    def test_default_transcription_and_dub_use_zonos3(self):
+        boot = self.client.get(f"{API}/boot").json()
+        self.assertEqual(boot["default_pipeline"], pipeline.PIPELINE_ZONOS3)
+        self.assertIn(boot["default_pipeline"], [p["key"] for p in boot["pipelines"]])
+        self.assertEqual(boot["default_tts_engine"], "zonos3_small")
+        self.assertEqual(pipeline.AnalyzeRequest("input.wav").pipeline, pipeline.PIPELINE_ZONOS3)
+        self.assertEqual(pipeline.DubRequest("session").tts_engine, "zonos3_small")
+
     def test_overlap_reference_mode_follows_the_session_transcriber(self):
         rows = [{"start": 0, "end": 3, "speaker": "speaker1", "source": "Hello there."}]
         for transcriber, supported in ((pipeline.PIPELINE_NEMOTRON, True), (pipeline.PIPELINE_GEMINI, True),

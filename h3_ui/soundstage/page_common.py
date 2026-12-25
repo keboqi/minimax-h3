@@ -11,6 +11,7 @@ from pydantic import ConfigDict, ValidationError, create_model
 
 from h3_app.burned_subtitles import word_pieces
 from h3_app.errors import H3Error
+from h3_app.soundstage.speech_service import DEFAULT_SPEECH_ENGINE
 
 from ..page_routes import (
     IMMUTABLE_MEDIA_CACHE as IMMUTABLE_MEDIA_CACHE,
@@ -42,9 +43,9 @@ def check_proposal(proposal: dict, expected) -> None:
 
 # The Speak step's defaults, for a project saved before a field existed.
 SPEECH_DEFAULTS = {
-    "temperature": 2.0, "top_p": 1.0, "top_k": 30, "max_frames": 8192, "parallel": 16, "retries": 0,
+    "temperature": 0.75, "top_p": 0.69, "top_k": 80, "max_frames": 8192, "parallel": 16, "retries": 0,
     "word_timing": True, "script_mode": "Basic", "text": "", "title": "",
-    "tts_engine": "drama3",
+    "tts_engine": DEFAULT_SPEECH_ENGINE,
     "zonos3_reference_cfg": 1.0,
     "zonos3_instruction_cfg": 1.0,
     "zonos3_tag_cfg": 1.0,

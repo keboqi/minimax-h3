@@ -145,6 +145,8 @@ from .voices import (
 )
 # Transcriptions that need no GPU on this server, so Workshop can run them.
 CLOUD_PIPELINES = frozenset({PIPELINE_GEMINI, PIPELINE_GEMINI_TRANSCRIBE, PIPELINE_MAI, PIPELINE_MANUAL})
+DEFAULT_TRANSCRIPTION = PIPELINE_ZONOS3
+DEFAULT_TTS_ENGINE = "zonos3_small"
 TRANSLATOR_HYMT = "Hy-MT 1.8B (local)"
 TRANSLATOR_GEMINI = "Gemini"
 TRANSLATORS = (TRANSLATOR_HYMT, TRANSLATOR_GEMINI)
@@ -177,7 +179,7 @@ SEPARATE_LATER = "separate_later"
 @dataclass(frozen=True)
 class AnalyzeRequest:
     source: str
-    pipeline: str = PIPELINE_LOCAL
+    pipeline: str = DEFAULT_TRANSCRIPTION
     target_language: str = "English"
     source_language: str = "Auto-detect"
     translate: bool = True
@@ -240,7 +242,7 @@ class DubRequest:
     regenerate: tuple[int, ...] = ()
     # Time every subtitle word with Qwen3's aligner; unchanged lines reuse their takes and timing.
     word_timing: bool = True
-    tts_engine: str = "drama3"
+    tts_engine: str = DEFAULT_TTS_ENGINE
     # When True, lines whose takes fail checks keep their original voice instead of aborting the dub.
     fallback_failed_takes: bool = False
     # When True (and vocals are separated), fill empty gaps between lines with the original vocal stem.

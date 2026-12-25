@@ -168,10 +168,11 @@ VLLM_OMNI_VERSION = "0.35.0"
 VLLM_OMNI_REPO = "https://github.com/Ryu1845/vllm-omni.git"
 VLLM_OMNI_REF = "202ca42eb2ed6974eb50b78df77175dafb09ab36"
 # ZONOS3-Small (Apache 2.0):
-# - Native CuTe DSL (sm_90a) server for Hopper (H100 / H200) — isolated because Zyphra's
-#   pyproject pins huggingface-hub<1.0 and cuda-bindings<13 (cu128).
-# - Non-Hopper GPUs (RTX PRO 6000 / Blackwell / A100) reuse the shared `vllm-omni` venv above.
+# The SM120 adapter depends on the native engine's internal kernel interfaces.
 ZONOS3_REPO = "https://github.com/Zyphra/ZONOS3-Small.git"
+ZONOS3_REF = "afdf4d000d1423b11fca777fa0a9ed2958ef740c"
+ZONOS3_TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+ZONOS3_TORCH = "torch==2.11.0+cu128"
 ZONOS3_HF_REPO = "Zyphra/ZONOS3-Small"
 ZONOS3_PYTHON = "3.12"
 ZONOS3_READY_MARKER = "h3-zonos3-ready.txt"
@@ -1009,9 +1010,9 @@ def zonos3_fingerprint() -> str:
 
     pins = "|".join((
         ZONOS3_PYTHON,
-        ZONOS3_REPO,
+        ZONOS3_REPO, ZONOS3_REF, ZONOS3_TORCH,
         ZONOS3_HF_REPO,
-        TORCH_INDEX,
+        ZONOS3_TORCH_INDEX,
         ZONOS3_SMOKE,
     ))
     return hashlib.sha256(pins.encode("utf-8")).hexdigest()
@@ -1022,19 +1023,19 @@ def zonos3_install_commands(
     uv: str | list[str] = "uv",
 ) -> list[list[str]]:
     """Install commands for the isolated native `zonos3-serve` environment."""
-    pkg = f"zonos3[server] @ git+{ZONOS3_REPO}"
+    pkg = f"zonos3[server] @ git+{ZONOS3_REPO}@{ZONOS3_REF}"
     if venv is None:
         return [
-            ["pip", "install", "--extra-index-url", TORCH_INDEX, pkg],
+            ["pip", "install", "--extra-index-url", ZONOS3_TORCH_INDEX, ZONOS3_TORCH, pkg],
             ["python", "-c", ZONOS3_SMOKE],
         ]
     base = venv if isinstance(venv, PurePath) else Path(venv)
     python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv_cmd = [uv] if isinstance(uv, str) else list(uv)
     return [
-        [*uv_cmd, "venv", "--python", ZONOS3_PYTHON, "--seed", str(base)],
-        [*uv_cmd, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", pkg],
+        [*uv_cmd, "venv", "--managed-python", "--python", ZONOS3_PYTHON, "--seed", str(base)],
+        [*uv_cmd, "pip", "install", "--python", python, "--extra-index-url", ZONOS3_TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", ZONOS3_TORCH, pkg],
         [python, "-c", ZONOS3_SMOKE],
     ]
 

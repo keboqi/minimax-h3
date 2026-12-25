@@ -135,7 +135,7 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             raise H3Error("Upload a video or audio file, or pick one from Media.")
         project = projects.analysis_target(runtime(), body.get("project"), source)
         values = [source, None, bool(body.get("separate", True)),
-                  body.get("separator_model") or DEFAULT_SEPARATOR, body.get("pipeline") or pipeline.PIPELINE_LOCAL,
+                  body.get("separator_model") or DEFAULT_SEPARATOR, body.get("pipeline") or pipeline.DEFAULT_TRANSCRIPTION,
                   body.get("source_language") or "Auto-detect", body.get("target_language") or "",
                   bool(body.get("translate", True)), body.get("translator") or pipeline.TRANSLATOR_HYMT,
                   bool(body.get("aligner", True)), float(body.get("merge_gap", 0.35)),
@@ -286,7 +286,7 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         values = [session_id, ",".join(str(index + 1) for index in sorted(set(indices))), *dub_settings(body)]
         denoise_refs = bool(body.get("denoise_references", False))
         if body.get("tts_engine") or denoise_refs:
-            values.append(str(body.get("tts_engine") or "drama3"))
+            values.append(str(body.get("tts_engine") or pipeline.DEFAULT_TTS_ENGINE))
         if denoise_refs:
             values.append(True)
         return start(request, LINES, session_id, "take" if fresh else "preview", callback, values,
@@ -299,7 +299,7 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         fill_gaps = bool(body.get("fill_empty_with_original", True))
         denoise_refs = bool(body.get("denoise_references", False))
         if body.get("tts_engine") or body.get("fallback_failed_takes") or not fill_gaps or denoise_refs:
-            inputs.append(str(body.get("tts_engine") or "drama3"))
+            inputs.append(str(body.get("tts_engine") or pipeline.DEFAULT_TTS_ENGINE))
         if body.get("fallback_failed_takes") or not fill_gaps or denoise_refs:
             inputs.append(bool(body.get("fallback_failed_takes", False)))
         if not fill_gaps or denoise_refs:

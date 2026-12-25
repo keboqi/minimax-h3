@@ -241,7 +241,7 @@ class DubbingHandlers:
                     separate_overlaps=False, match_voices=False):
         return presenters.plan_steps(
             separate=bool(separate), separator_model=str(separator_model or ""), reuse=bool(reuse),
-            transcription=str(transcription or pipeline.PIPELINE_LOCAL), translate=bool(translate),
+            transcription=str(transcription or pipeline.DEFAULT_TRANSCRIPTION), translate=bool(translate),
             translator=str(translator or pipeline.TRANSLATOR_HYMT),
             target_language=str(target_language or "").strip(), cloud_only=not self._has_local_dub_tools(),
             drama3_tags=bool(drama3_tags), diarize_speakers=bool(diarize_speakers),
@@ -1132,7 +1132,7 @@ class DubbingHandlers:
     # -- Generation ---------------------------------------------------------
 
     def _dub_request(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume=100,
-                     background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine="drama3",
+                     background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine=pipeline.DEFAULT_TTS_ENGINE,
                      fallback_failed_takes=False, fill_empty_with_original=True, denoise_references=False):
         session = sessions.load(self._runtime(), session_id)
         fresh = tuple(segment_tools.parse_line_numbers(regenerate, len(session.segments)))
@@ -1140,13 +1140,13 @@ class DubbingHandlers:
             session_id, voice_mode=voice_mode, preset=preset, timing=timing, parallel=int(parallel),
             max_speed=float(max_speed), speech_volume=float(speech_volume),
             background_volume=float(background_volume), keep_original_track=bool(keep_original),
-            regenerate=fresh, word_timing=bool(word_timing), tts_engine=str(tts_engine or "drama3"),
+            regenerate=fresh, word_timing=bool(word_timing), tts_engine=str(tts_engine or pipeline.DEFAULT_TTS_ENGINE),
             fallback_failed_takes=bool(fallback_failed_takes),
             fill_empty_with_original=bool(fill_empty_with_original),
             denoise_references=bool(denoise_references))
 
     def _preview(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, *, fresh: bool,
-                 tts_engine="drama3", denoise_references=False):
+                 tts_engine=pipeline.DEFAULT_TTS_ENGINE, denoise_references=False):
         # Remove the previous player's audio immediately, including on failure.
         yield None, "Generating a fresh translated preview…" if fresh else "Preparing a saved translated take…"
         try:
@@ -1186,19 +1186,19 @@ class DubbingHandlers:
             return gr.skip(), self._failed(exc)
 
     def preview_line(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel,
-                     tts_engine="drama3", denoise_references=False):
+                     tts_engine=pipeline.DEFAULT_TTS_ENGINE, denoise_references=False):
         """Preview the selected line's fitted audio from its saved take; only a line without one is voiced."""
         yield from self._preview(session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel,
                                  fresh=False, tts_engine=tts_engine, denoise_references=denoise_references)
 
     def preview_new_take(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel,
-                         tts_engine="drama3", denoise_references=False):
+                         tts_engine=pipeline.DEFAULT_TTS_ENGINE, denoise_references=False):
         """Generate fresh takes of every listed line and preview the first; the dub uses the saved takes."""
         yield from self._preview(session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel,
                                  fresh=True, tts_engine=tts_engine, denoise_references=denoise_references)
 
     def generate_dub(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume, background_volume,
-                     keep_original, regenerate, word_timing=True, tts_engine="drama3", fallback_failed_takes=False,
+                     keep_original, regenerate, word_timing=True, tts_engine=pipeline.DEFAULT_TTS_ENGINE, fallback_failed_takes=False,
                      fill_empty_with_original=True, denoise_references=False):
         """Outputs: player, files, status, and a frozen export source for this result."""
         yield (gr.update(value="", visible=False), gr.update(value=None, visible=False), None, None,

@@ -737,7 +737,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         from h3_app.generation.results import GenerationUpdate
         from h3_ui.soundstage.controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS
 
-        def speak(*values, publish):
+        def speak(*values, publish, **options):
             yield GenerationUpdate(str(self.mix), "Done.")
 
         def prepare(*values):
@@ -779,7 +779,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         write_snapshot(updated_mix, {"family": SOUNDSTAGE_FAMILY, "settings": {"duration": 6,
             "chunks": [dict(name="Mia", text="Fresh plums!", start=0, end=4)]}})
 
-        def speak(*values, publish):
+        def speak(*values, publish, **options):
             yield GenerationUpdate(str(updated_mix), "Done.")
 
         client = self.auto_client(speak)
@@ -901,7 +901,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
             yield (*[gr.skip()] * (3 * SOUNDSTAGE_VOICE_SLOTS), "Ready.",
                    *[gr.skip()] * (2 * SOUNDSTAGE_SOUND_SLOTS), "Ready.", "Ready.")
 
-        def speak(*values, publish):
+        def speak(*values, publish, **options):
             speaking.set()
             yield GenerationUpdate(str(self.mix), "Done.")
 
@@ -981,7 +981,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
             release.wait(5)
             yield gr.skip(), "Stopped."
 
-        def speak(*values, publish):
+        def speak(*values, publish, **options):
             speaking.set()
             release.wait(5)
             yield GenerationUpdate(str(self.mix), "Stopped.")
@@ -1013,7 +1013,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
             data.update(prepared=True, auto_illustrate=True, video_limit=64)
         order = []
 
-        def speak(*values, publish):
+        def speak(*values, publish, **options):
             yield GenerationUpdate(str(self.mix), "Done.")
             order.append("speech finished")
 
