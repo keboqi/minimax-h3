@@ -208,22 +208,106 @@ EDGE_BELOW_PEAK_DB = 42.0
 EDGE_FADE_SECONDS = 0.02
 
 
-def tidy_take(samples: np.ndarray, rate: int) -> np.ndarray:
-    """Trim edge silence, keeping soft breaths at the edges, and shorten long silences inside the take."""
-    if silent_frames(samples, rate).all():
-        return samples[:0]
-    silent = silent_frames(samples, rate, EDGE_BELOW_PEAK_DB)
+def tidy_take(samples: np.ndarray, rate: int, *, shorten_internal_pauses: bool = True) -> np.ndarray:
+    """Trim edge silence (even over slight background noise), keep soft breaths on clean takes, and shorten long internal silences."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0 or rate <= 0:
+        return arr[:0]
+    mono = arr.mean(axis=1) if arr.ndim == 2 else arr.reshape(-1)
+    if silent_frames(mono, rate).all():
+        return arr[:0]
+
     size = max(1, int(rate * FRAME_SECONDS))
-    voiced = np.flatnonzero(~silent)
+    frame_count = len(mono) // size
     pad = int(EDGE_PAD_SECONDS / FRAME_SECONDS)
-    first, last = max(0, voiced[0] - pad), min(len(silent), voiced[-1] + 1 + pad)
-    end_sample = len(samples) if last >= len(silent) else last * size
-    trimmed = np.array(samples[first * size:end_sample], dtype=np.float32)
+
+    if frame_count >= 8:
+        raw_frames = mono[: frame_count * size].reshape(frame_count, size).astype(np.float64)
+        raw_rms = np.sqrt(np.mean(raw_frames ** 2, axis=1))
+        peak_rms = float(raw_rms.max())
+        classic_edge_thresh = max(
+            10.0 ** (-75.0 / 20.0),
+            min(10.0 ** (SILENCE_DBFS / 20.0), peak_rms * (10.0 ** (-EDGE_BELOW_PEAK_DB / 20.0))),
+        )
+
+        det = mono
+        if rate >= 16000 and len(mono) > 64:
+            from scipy import signal
+
+            nyq = 0.5 * float(rate)
+            hi_cut = min(6500.0, 0.45 * float(rate))
+            if hi_cut > 300.0 and nyq > hi_cut:
+                sos = signal.butter(2, [100.0 / nyq, hi_cut / nyq], btype="bandpass", output="sos")
+                det = signal.sosfilt(sos, mono.astype(np.float64)).astype(np.float32, copy=False)
+
+        det_frames = det[: frame_count * size].reshape(frame_count, size).astype(np.float64)
+        det_rms = np.sqrt(np.mean(det_frames ** 2, axis=1))
+        speech_ref = float(np.percentile(det_rms, 92))
+        windows = np.lib.stride_tricks.sliding_window_view(det_rms, 4)
+        win_val = np.sort(windows, axis=1)[:, 2]
+        noise_floor = float(np.percentile(win_val, 2))
+
+        if (
+            speech_ref > 1e-7
+            and 0.0 < noise_floor < speech_ref * 0.30
+            and (noise_floor * 2.4) > classic_edge_thresh
+        ):
+            rel_thresh = max(classic_edge_thresh, speech_ref * (10.0 ** (-28.0 / 20.0)))
+            noise_thresh = min(speech_ref * 0.32, noise_floor * 2.4)
+            edge_thresh = max(rel_thresh, noise_thresh)
+            active = det_rms >= edge_thresh
+            if active.any():
+                # Reject isolated <35 ms codec pops/clicks at clip boundaries (even across 2 frames)
+                if int(active.sum()) >= 4 and frame_count >= 5:
+                    window_hits = np.convolve(active.astype(np.int32), np.ones(5, dtype=np.int32), mode="same")
+                    sustained = active & (window_hits >= 3)
+                    if not sustained.any():
+                        sustained = active & (window_hits >= 2)
+                    voiced_idx = np.flatnonzero(sustained) if sustained.any() else np.flatnonzero(active)
+                elif int(active.sum()) >= 2 and frame_count >= 5:
+                    window_hits = np.convolve(active.astype(np.int32), np.ones(5, dtype=np.int32), mode="same")
+                    sustained = active & (window_hits >= 2)
+                    voiced_idx = np.flatnonzero(sustained) if sustained.any() else np.flatnonzero(active)
+                else:
+                    voiced_idx = np.flatnonzero(active)
+
+                first_f, last_f = int(voiced_idx[0]), int(voiced_idx[-1])
+                soft_onset_thresh = max(
+                    classic_edge_thresh,
+                    noise_floor * 1.65,
+                    speech_ref * (10.0 ** (-34.0 / 20.0)),
+                )
+                for _ in range(2):
+                    if first_f > 0 and det_rms[first_f - 1] >= soft_onset_thresh:
+                        first_f -= 1
+                    if last_f + 1 < frame_count and det_rms[last_f + 1] >= soft_onset_thresh:
+                        last_f += 1
+
+                start_f = max(0, first_f - pad)
+                end_f = min(frame_count, last_f + 1 + pad)
+                end_sample = len(arr) if end_f >= frame_count else end_f * size
+                trimmed = np.array(arr[start_f * size:end_sample], dtype=np.float32, copy=True)
+                trimmed = apply_edge_fade(trimmed, rate, EDGE_FADE_SECONDS)
+                if not shorten_internal_pauses:
+                    return trimmed
+                interior_silent = ~(det_rms[start_f:end_f] >= soft_onset_thresh)
+                return _shorten_pause_mask(
+                    trimmed, rate, interior_silent, longer_than=MAX_INTERNAL_GAP, keep=KEPT_GAP
+                )
+
+    silent = silent_frames(mono, rate, EDGE_BELOW_PEAK_DB)
+    voiced = np.flatnonzero(~silent)
+    first, last = max(0, int(voiced[0]) - pad), min(len(silent), int(voiced[-1]) + 1 + pad)
+    end_sample = len(arr) if last >= len(silent) else last * size
+    trimmed = np.array(arr[first * size:end_sample], dtype=np.float32)
     fade = min(int(EDGE_FADE_SECONDS * rate), len(trimmed) // 4)
     if fade > 0:
         ramp = np.sin(np.linspace(0.0, np.pi / 2, fade, dtype=np.float32)) ** 2
-        trimmed[:fade] *= ramp
-        trimmed[-fade:] *= ramp[::-1]
+        shape = ramp if trimmed.ndim == 1 else ramp[:, None]
+        trimmed[:fade] *= shape
+        trimmed[-fade:] *= shape[::-1]
+    if not shorten_internal_pauses:
+        return trimmed
     return shorten_pauses(trimmed, rate, longer_than=MAX_INTERNAL_GAP, keep=KEPT_GAP)
 
 
@@ -323,14 +407,17 @@ def apply_edge_fade(
     return out
 
 
-def shorten_pauses(samples: np.ndarray, rate: int, *, longer_than: float, keep: float) -> np.ndarray:
-    """Shorten every silence inside the take longer than ``longer_than`` seconds to ``keep`` seconds.
-
-    Silence at either edge is not a pause and is left as it is. Interior cuts are equal-power
-    crossfaded across surplus pause samples so breath/room-tone seams never click while preserving
-    exact output sample count.
-    """
-    silent = silent_frames(samples, rate)
+def _shorten_pause_mask(
+    samples: np.ndarray,
+    rate: int,
+    silent: np.ndarray,
+    *,
+    longer_than: float,
+    keep: float,
+) -> np.ndarray:
+    """Shorten interior spans of ``silent`` longer than ``longer_than`` seconds to ``keep`` seconds."""
+    if not silent.size or silent.all() or not silent.any():
+        return samples
     size = max(1, int(rate * FRAME_SECONDS))
     keep_frames = int(round(keep / FRAME_SECONDS))
     pieces: list[np.ndarray] = []
@@ -352,7 +439,19 @@ def shorten_pauses(samples: np.ndarray, rate: int, *, longer_than: float, keep: 
             pieces.append(piece)
             cursor = end - (keep_frames - half)
     pieces.append(samples[cursor * size:])
-    return np.concatenate(pieces)
+    return np.concatenate(pieces) if len(pieces) > 1 else samples
+
+
+def shorten_pauses(samples: np.ndarray, rate: int, *, longer_than: float, keep: float) -> np.ndarray:
+    """Shorten every silence inside the take longer than ``longer_than`` seconds to ``keep`` seconds.
+
+    Silence at either edge is not a pause and is left as it is. Interior cuts are equal-power
+    crossfaded across surplus pause samples so breath/room-tone seams never click while preserving
+    exact output sample count.
+    """
+    mono = samples.mean(axis=1) if samples.ndim == 2 else samples
+    silent = silent_frames(mono, rate)
+    return _shorten_pause_mask(samples, rate, silent, longer_than=longer_than, keep=keep)
 
 _silent_frames = silent_frames
 _runs = frame_runs

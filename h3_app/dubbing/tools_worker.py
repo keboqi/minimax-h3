@@ -39,7 +39,8 @@ SEPARATOR_MODELS = {
     "Quality (Mel-Band-Roformer)": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
 }
 VOICE_ISOLATOR_MODEL = "Speech Denoise (Inworld Voice Isolator)"
-VOICE_ISOLATOR_REPO = "inworld/voice-isolator"
+VOICE_ISOLATOR_REPO = "inworld/voice-isolator-v1.5"
+VOICE_ISOLATOR_FALLBACK_REPO = "inworld/voice-isolator"
 VOICE_ISOLATOR_RATE = 48000
 ASR_RATE = 16000
 # ForcedAligner predicts on an 80 ms grid; equal adjacent boundaries are valid.
@@ -421,12 +422,21 @@ class Worker:
                 self.unload(name)
             torch = self.torch()
             precision = "bf16" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "fp32"
-            isolator = voice_isolation.VoiceIsolator(
-                VOICE_ISOLATOR_REPO,
-                device=self.device(),
-                precision=precision,
-                mode="offline",
-            )
+            try:
+                isolator = voice_isolation.VoiceIsolator(
+                    VOICE_ISOLATOR_REPO,
+                    device=self.device(),
+                    precision=precision,
+                    mode="offline",
+                )
+            except (ValueError, RuntimeError):
+                # Fallback only if a pre-baked container still carries inworld-voice-isolation 1.0.0
+                isolator = voice_isolation.VoiceIsolator(
+                    VOICE_ISOLATOR_FALLBACK_REPO,
+                    device=self.device(),
+                    precision=precision,
+                    mode="offline",
+                )
             self.models[key] = isolator
         return isolator
 
@@ -521,12 +531,14 @@ class Worker:
             if not np.isfinite(arr).all() or float(arr.std()) < 1e-5:
                 outputs.append(None)
                 continue
+            raw_out_sr = item.get("output_sample_rate")
+            out_rate = int(raw_out_sr) if raw_out_sr else VOICE_ISOLATOR_RATE
             if sample_rate != VOICE_ISOLATOR_RATE:
                 wav = voice_isolation.resample(wav, sample_rate, VOICE_ISOLATOR_RATE)
                 sample_rate = VOICE_ISOLATOR_RATE
-            voice = isolator.isolate(wav, sample_rate, output_sample_rate=sample_rate)
+            voice = isolator.isolate(wav, sample_rate, output_sample_rate=out_rate)
             voice = voice.to(dtype=wav.dtype, device=wav.device)
-            self._save_isolated_audio(voice_isolation, dst, voice, sample_rate)
+            self._save_isolated_audio(voice_isolation, dst, voice, out_rate)
             outputs.append(str(dst))
         return {"outputs": outputs}
 

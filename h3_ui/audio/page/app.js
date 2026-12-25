@@ -1413,6 +1413,7 @@
         description: $("vd-description").value,
         preview_text: $("vd-preview-text").value,
         count: Number($("vd-count").value || 2),
+        isolate_voice: Boolean($("vd-isolate-voice")?.checked),
       });
       await pollRun("voice_design", run.id, (res) => {
         const cands = res.candidates || [];
@@ -1925,6 +1926,13 @@
       boot.state.voice_design.group = $("vd-group").value || "";
       api.post("/state", {voice_design: {group: boot.state.voice_design.group}}).catch(() => {});
     });
+    if ($("vd-isolate-voice")) {
+      $("vd-isolate-voice").checked = Boolean(boot.state.voice_design?.isolate_voice);
+      $("vd-isolate-voice").addEventListener("change", () => {
+        boot.state.voice_design.isolate_voice = Boolean($("vd-isolate-voice").checked);
+        api.post("/state", {voice_design: {isolate_voice: boot.state.voice_design.isolate_voice}}).catch(() => {});
+      });
+    }
 
     // Voice Design trait chips & official Zyphra ZONOS3-Small starter presets
     $("vd-trait-chips").replaceChildren(...[

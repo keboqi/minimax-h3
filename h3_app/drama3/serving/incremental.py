@@ -75,7 +75,13 @@ def migrate_lines(previous_result, root, wanted, references, sampling, budget, *
             logging.warning("Cannot split older Drama 3 take %s; missing lines will be generated: %s",
                             chunk["take"], exc)
             continue
-        tidied = audio.tidy_take(samples, rate)
+        from h3_app.audio.zonos3_script import has_zonos3_pause_tags
+
+        tidied = audio.tidy_take(
+            samples,
+            rate,
+            shorten_internal_pauses=not has_zonos3_pause_tags(str(chunk.get("text", ""))),
+        )
         for key, (start, end) in zip(entries, bounds, strict=True):
             if key in missing and 0 <= start < end <= len(tidied):
                 takes.save_take(root, key, audio.encode_wav(tidied[start:end], rate))

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass, replace
 from pathlib import Path
 import secrets
-from typing import Any, Callable, Sequence
+import tempfile
+from typing import Any, Callable, Iterator, Sequence
 import uuid
 
 import numpy as np
@@ -83,6 +86,27 @@ DESIGNED_VOICE_TARGET_ACTIVE_DB = -18.0
 DESIGNED_VOICE_MIN_GAIN_DB = -12.0
 DESIGNED_VOICE_MAX_GAIN_DB = 18.0
 DESIGNED_VOICE_NOISE_GATE_DB = -48.0
+DESIGNED_VOICE_EDGE_PAD_SECONDS = 0.06
+
+_ISOLATE_DESIGNED_VOICE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "h3_isolate_designed_voice",
+    default=False,
+)
+
+
+@contextmanager
+def voice_isolation_context(enabled: bool = True) -> Iterator[None]:
+    """Enable optional `inworld/voice-isolator-v1.5` post-cleaning for Voice Design runs in this context."""
+    token = _ISOLATE_DESIGNED_VOICE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _ISOLATE_DESIGNED_VOICE.reset(token)
+
+
+def should_isolate_designed_voice(explicit: bool | None = None) -> bool:
+    """Resolve whether Voice Design outputs should be denoised with `inworld/voice-isolator-v1.5`."""
+    return bool(_ISOLATE_DESIGNED_VOICE.get() if explicit is None else (explicit or _ISOLATE_DESIGNED_VOICE.get()))
 
 
 @dataclass(frozen=True)
@@ -97,15 +121,139 @@ class VoiceDesignCandidate:
     quality_score: float | None = None
 
 
+def _shorten_noisy_internal_pauses(
+    samples: np.ndarray,
+    rate: int,
+    silent_mask: np.ndarray,
+    *,
+    longer_than: float = pcm.MAX_INTERNAL_GAP,
+    keep: float = pcm.KEPT_GAP,
+) -> np.ndarray:
+    """Shorten internal non-speech spans > `longer_than` seconds using a noise-floor-aware silence mask."""
+    if not silent_mask.size or silent_mask.all() or not silent_mask.any():
+        return samples
+    size = max(1, int(rate * pcm.FRAME_SECONDS))
+    keep_frames = int(round(keep / pcm.FRAME_SECONDS))
+    pieces: list[np.ndarray] = []
+    cursor = 0
+    max_xfade = max(0, int(round(0.012 * rate)))
+    for start, end in pcm.frame_runs(silent_mask):
+        if start > 0 and end < len(silent_mask) and (end - start) * pcm.FRAME_SECONDS > longer_than:
+            half = keep_frames // 2
+            left_end = (start + half) * size
+            right_start = (end - (keep_frames - half)) * size
+            piece = np.array(samples[cursor * size : left_end], dtype=np.float32, copy=True)
+            xfade = min(max_xfade, len(piece), half * size, right_start - left_end)
+            if xfade > 0:
+                theta = np.linspace(0.0, np.pi / 2, xfade, dtype=np.float32)
+                fade_out = np.cos(theta) if piece.ndim == 1 else np.cos(theta)[:, None]
+                fade_in = np.sin(theta) if piece.ndim == 1 else np.sin(theta)[:, None]
+                tail_src = np.asarray(samples[right_start - xfade : right_start], dtype=np.float32)
+                piece[-xfade:] = piece[-xfade:] * fade_out + tail_src * fade_in
+            pieces.append(piece)
+            cursor = end - (keep_frames - half)
+    pieces.append(samples[cursor * size :])
+    return np.concatenate(pieces) if len(pieces) > 1 else samples
+
+
 def trim_designed_voice_samples(samples: np.ndarray, rate: int) -> np.ndarray:
-    """Remove DC/subsonic rumble and trim edge dead air while preserving >= 1.0s `MIN_REFERENCE_SECONDS`."""
+    """Remove DC/subsonic rumble and auto-trim beginning/ending silence even over slight background noise.
+
+    Plain `pcm.tidy_take` uses a `-45 dBFS` / `42 dB below peak` threshold, which refuses to trim
+    leading or trailing dead air whenever a Voice Design model emits slight `-32` to `-44 dBFS`
+    room tone or codec hiss. Here we detect active speech in the `100–6500 Hz` vocal band relative
+    to BOTH the 92nd-percentile speech level and the ambient 10th-percentile noise floor, reject
+    isolated `< 40 ms` edge clicks, keep a natural `60 ms` studio margin with a `20 ms` cosine fade,
+    and pad with clean digital zeros only when needed to satisfy `MIN_REFERENCE_SECONDS` (`1.0 s`).
+    """
     arr = np.asarray(samples, dtype=np.float32)
     if arr.size == 0 or rate <= 0:
         return arr
     cleaned = pcm.condition_speech_take(arr, rate)
-    tidied = pcm.tidy_take(cleaned, rate)
-    min_keep = max(1, min(len(cleaned), int(1.0 * rate)))
-    return tidied if len(tidied) >= min_keep else cleaned
+    mono = cleaned.mean(axis=1) if cleaned.ndim == 2 else cleaned.reshape(-1)
+    if pcm.silent_frames(mono, rate).all():
+        return cleaned[:0]
+
+    size = max(1, int(rate * pcm.FRAME_SECONDS))
+    frame_count = len(mono) // size
+    if frame_count < 6:
+        tidied = pcm.tidy_take(cleaned, rate)
+        return tidied if len(tidied) > 0 else cleaned
+
+    det = mono
+    if rate >= 16000 and len(mono) > 64:
+        from scipy import signal
+
+        nyq = 0.5 * float(rate)
+        hi_cut = min(6500.0, 0.45 * float(rate))
+        if hi_cut > 300.0 and nyq > hi_cut:
+            sos = signal.butter(2, [100.0 / nyq, hi_cut / nyq], btype="bandpass", output="sos")
+            det = signal.sosfilt(sos, mono.astype(np.float64)).astype(np.float32, copy=False)
+
+    frames = det[: frame_count * size].reshape(frame_count, size).astype(np.float64)
+    det_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    speech_ref = float(np.percentile(det_rms, 92))
+    if speech_ref <= 1e-7:
+        return cleaned[:0]
+
+    noise_floor = float(np.percentile(det_rms, 10)) if frame_count >= 25 else 0.0
+    rel_thresh = max(10.0 ** (-48.0 / 20.0), speech_ref * (10.0 ** (-28.0 / 20.0)))
+    if 0.0 < noise_floor < speech_ref * 0.30:
+        noise_thresh = min(speech_ref * 0.32, noise_floor * 2.4)
+    else:
+        noise_thresh = 0.0
+    edge_thresh = max(rel_thresh, noise_thresh)
+
+    active = det_rms >= edge_thresh
+    if not active.any():
+        tidied = pcm.tidy_take(cleaned, rate)
+        return tidied if len(tidied) > 0 else cleaned
+
+    # Reject isolated <35 ms codec pops/clicks at clip boundaries (even across 2 frames)
+    if int(active.sum()) >= 4 and frame_count >= 5:
+        window_hits = np.convolve(active.astype(np.int32), np.ones(5, dtype=np.int32), mode="same")
+        sustained = active & (window_hits >= 3)
+        if not sustained.any():
+            sustained = active & (window_hits >= 2)
+        voiced_idx = np.flatnonzero(sustained) if sustained.any() else np.flatnonzero(active)
+    elif int(active.sum()) >= 2 and frame_count >= 5:
+        window_hits = np.convolve(active.astype(np.int32), np.ones(5, dtype=np.int32), mode="same")
+        sustained = active & (window_hits >= 2)
+        voiced_idx = np.flatnonzero(sustained) if sustained.any() else np.flatnonzero(active)
+    else:
+        voiced_idx = np.flatnonzero(active)
+
+    first_f, last_f = int(voiced_idx[0]), int(voiced_idx[-1])
+    # Extend up to 2 adjacent frames (40 ms) for soft leading/trailing fricatives right on the word edge
+    soft_onset_thresh = max(
+        10.0 ** (-52.0 / 20.0),
+        noise_floor * 1.65 if noise_thresh > 0.0 else 0.0,
+        speech_ref * (10.0 ** (-34.0 / 20.0)),
+    )
+    for _ in range(2):
+        if first_f > 0 and det_rms[first_f - 1] >= soft_onset_thresh:
+            first_f -= 1
+        if last_f + 1 < frame_count and det_rms[last_f + 1] >= soft_onset_thresh:
+            last_f += 1
+
+    pad_frames = max(1, int(round(DESIGNED_VOICE_EDGE_PAD_SECONDS / pcm.FRAME_SECONDS)))
+    start_f = max(0, first_f - pad_frames)
+    end_f = min(frame_count, last_f + 1 + pad_frames)
+    end_sample = len(cleaned) if end_f >= frame_count else end_f * size
+    trimmed = np.array(cleaned[start_f * size : end_sample], dtype=np.float32, copy=True)
+    trimmed = pcm.apply_edge_fade(trimmed, rate, pcm.EDGE_FADE_SECONDS)
+
+    interior_silent = ~(det_rms[start_f:end_f] >= soft_onset_thresh)
+    trimmed = _shorten_noisy_internal_pauses(trimmed, rate, interior_silent)
+
+    min_keep = int(round(1.02 * rate))
+    if 0 < len(trimmed) < int(1.0 * rate) and len(cleaned) >= int(1.0 * rate):
+        deficit = min_keep - len(trimmed)
+        left_pad = deficit // 2
+        right_pad = deficit - left_pad
+        pad_shape = ((left_pad, right_pad), (0, 0)) if trimmed.ndim == 2 else (left_pad, right_pad)
+        trimmed = np.pad(trimmed, pad_shape, mode="constant").astype(np.float32, copy=False)
+    return trimmed
 
 
 def condition_designed_voice_samples(
@@ -142,6 +290,96 @@ def condition_designed_voice_samples(
         return pcm.limit_peaks(base, rate, ceiling_db=pcm.PEAK_CEILING_DBFS)
     scaled = (base * np.float32(10.0 ** (gain_db / 20.0))).astype(np.float32, copy=False)
     return pcm.limit_peaks(scaled, rate, ceiling_db=pcm.PEAK_CEILING_DBFS)
+
+
+def condition_designed_voice_file(path: Path | str, *, default_rate: int = 44100) -> Path:
+    """Trim leading/trailing silence and loudness-calibrate an existing Voice Design audio file in place."""
+    target = Path(path)
+    if not target.is_file():
+        return target
+    try:
+        rate = pcm._probe_wav_rate(target) or int(default_rate)
+        samples = pcm.load_audio_file(target, rate, stereo=False)
+    except (ValueError, H3Error, OSError):
+        return target
+    if samples.size == 0:
+        return target
+    conditioned = condition_designed_voice_samples(samples, rate)
+    if conditioned.size == 0:
+        return target
+    out_wav = target if target.suffix.lower() == ".wav" else target.with_suffix(".wav")
+    pcm.write_wav(conditioned, rate, out_wav)
+    if out_wav != target:
+        target.unlink(missing_ok=True)
+    return out_wav
+
+
+def isolate_designed_voice_files(
+    paths: Sequence[Path | str],
+    runtime,
+    *,
+    free_gpu: Callable[[], None],
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[Path, Path]:
+    """Clean designed voice clips in one batch with `inworld/voice-isolator-v1.5`, then re-trim & level.
+
+    Runs Inworld Voice Isolator v1.5 at 48 kHz in the shared `dub_tools` resident worker, outputs at
+    each clip's native sample rate, and re-applies `condition_designed_voice_samples` so any leading
+    or trailing silence exposed once background noise is removed gets trimmed away cleanly.
+    """
+    from h3_app.dubbing import tools as dub_tools
+
+    valid_paths = [Path(p) for p in paths if p and Path(p).is_file()]
+    if not valid_paths:
+        return {}
+    report(f"Cleaning {len(valid_paths)} designed voice clip(s) with Inworld Voice Isolator v1.5…")
+    updated: dict[Path, Path] = {p: p for p in valid_paths}
+    with tempfile.TemporaryDirectory(prefix="h3-vd-isolate-") as tmp:
+        tmp_dir = Path(tmp)
+        clips_payload: list[dict[str, Any]] = []
+        staged_rates: list[tuple[Path, Path, int]] = []
+        for idx, src in enumerate(valid_paths):
+            rate = pcm._probe_wav_rate(src) or 44100
+            tmp_out = tmp_dir / f"isolated_{idx:02d}.wav"
+            clips_payload.append({
+                "input": str(src),
+                "output": str(tmp_out),
+                "output_sample_rate": int(rate),
+            })
+            staged_rates.append((src, tmp_out, int(rate)))
+
+        reply = dub_tools.run(
+            "isolate_voice",
+            {"clips": clips_payload},
+            runtime,
+            free_gpu=free_gpu,
+            hf_token=hf_token,
+            report=report,
+        )
+        outputs = reply.get("outputs") if isinstance(reply, dict) else None
+        for idx, (src, tmp_out, rate) in enumerate(staged_rates):
+            ok_out = (
+                isinstance(outputs, list)
+                and idx < len(outputs)
+                and outputs[idx]
+                and tmp_out.is_file()
+                and tmp_out.stat().st_size > 44
+            )
+            if not ok_out:
+                continue
+            iso_samples = pcm.load_audio_file(tmp_out, rate, stereo=False)
+            if iso_samples.size == 0:
+                continue
+            conditioned = condition_designed_voice_samples(iso_samples, rate)
+            if conditioned.size == 0:
+                continue
+            dst = src if src.suffix.lower() == ".wav" else src.with_suffix(".wav")
+            pcm.write_wav(conditioned, rate, dst)
+            if dst != src:
+                src.unlink(missing_ok=True)
+            updated[src] = dst
+    return updated
 
 
 def _full_bandwidth_clarity_score(arr: np.ndarray, rate: int, active_mask: np.ndarray) -> float:
@@ -362,6 +600,7 @@ def design_voice_candidates(
     count: int = 2,
     guidance_scale: float = 1.0,
     temperature: float = 0.75,
+    isolate_voice: bool | None = None,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     services=None,
@@ -376,6 +615,25 @@ def design_voice_candidates(
     if not text or len(text) > 1000:
         raise H3Error("Add 1–1000 characters of preview speech.")
     takes_count = max(1, min(4, int(count or 1)))
+    run_isolate = should_isolate_designed_voice(isolate_voice)
+
+    def _finalize_candidates(cands: list[VoiceDesignCandidate]) -> list[VoiceDesignCandidate]:
+        if not run_isolate:
+            return cands
+        ready_paths = [c.audio_path for c in cands if c.audio_path is not None and c.audio_path.is_file()]
+        if not ready_paths:
+            return cands
+        remapped = isolate_designed_voice_files(
+            ready_paths,
+            runtime,
+            free_gpu=free_gpu,
+            hf_token=hf_token,
+            report=report,
+        )
+        return [
+            replace(c, audio_path=remapped.get(c.audio_path, c.audio_path)) if c.audio_path is not None else c
+            for c in cands
+        ]
 
     if engine == ENGINE_MODAL or str(engine).lower().startswith("modal"):
         base_url = modal_tts_url()
@@ -405,10 +663,11 @@ def design_voice_candidates(
                     ext = ".mp3"
                 target = out_dir / f"ModalVoiceDesign_{uuid.uuid4().hex}{ext}"
                 target.write_bytes(raw_audio)
+                target = condition_designed_voice_file(target)
                 results.append(VoiceDesignCandidate(target, text, seed, ENGINE_MODAL))
             except Exception as exc:
                 results.append(VoiceDesignCandidate(None, text, seed, ENGINE_MODAL, str(exc)))
-        return results
+        return _finalize_candidates(results)
 
     if engine == ENGINE_ZONOS3 or str(engine).lower().startswith("zonos"):
         adapted_preview = adapt_drama3_text_for_zonos3(text)
@@ -472,7 +731,7 @@ def design_voice_candidates(
             clean_transcript=clean_preview,
             server=speaker.server,
         )
-        return scored
+        return _finalize_candidates(scored)
 
     if engine == ENGINE_DRAMA3:
         if services is None or drama3_request is None:
@@ -480,7 +739,7 @@ def design_voice_candidates(
         briefs = {idx: (desc, text) for idx in range(takes_count)}
         drama_out: dict[int, VoiceDesignCandidate] = {}
         for update in drama3_vd.generate_drama3_references(
-            briefs, drama3_request, runtime, services, free_gpu=free_gpu, hf_token=hf_token
+            briefs, drama3_request, runtime, services, free_gpu=free_gpu, hf_token=hf_token, isolate_voice=False
         ):
             if isinstance(update, drama3_vd.DesignResult):
                 idx = int(update.key)
@@ -493,10 +752,10 @@ def design_voice_candidates(
                 )
             elif getattr(update, "status", ""):
                 report(str(update.status))
-        return [
+        return _finalize_candidates([
             drama_out.get(i, VoiceDesignCandidate(None, text, i + 1, ENGINE_DRAMA3, "No audio"))
             for i in range(takes_count)
-        ]
+        ])
 
     # Default / Qwen3-TTS VoiceDesign in audio-tools-venv
     qwen_lang = language if language in qwen_vd.LANGUAGES else "Auto"
@@ -506,8 +765,9 @@ def design_voice_candidates(
         runtime,
         free_gpu=free_gpu,
         hf_token=hf_token,
+        isolate_voice=False,
     )
-    return [
+    return _finalize_candidates([
         VoiceDesignCandidate(path, transcript, i + 1, ENGINE_QWEN, err)
         for i, (path, transcript, err) in enumerate(raw_results)
-    ]
+    ])

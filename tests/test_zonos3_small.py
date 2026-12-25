@@ -2547,3 +2547,212 @@ def test_zonos3_six_cast_briefs_loudness_and_clarity_stability(tmp_path: Path, m
     assert hi_energy > 0.008
     half_w = len(won_samples) // 2
     assert float(np.sqrt(np.mean(won_samples[half_w:] ** 2))) > 0.7 * float(np.sqrt(np.mean(won_samples[:half_w] ** 2)))
+
+
+def test_voice_design_auto_edge_trim_over_background_noise_and_optional_voice_isolator_v15(
+    tmp_path: Path, monkeypatch, native_design_server
+):
+    """Verify Voice Design automatically trims long beginning/ending silence even over slight
+    background noise, and optionally cleans residual noise via `inworld/voice-isolator-v1.5`."""
+    from h3_app.audio import pcm
+    from h3_app.drama3 import voice_design as drama3_vd
+    from h3_app.dubbing import tools as dub_tools, tools_worker
+    from h3_requirements import DUB_TOOLS_REQUIREMENTS
+
+    rt, server = native_design_server
+    rate = 44100
+
+    # 1. Verify Voice Isolator worker is upgraded to `inworld/voice-isolator-v1.5` (v1.5.0)
+    assert tools_worker.VOICE_ISOLATOR_REPO == "inworld/voice-isolator-v1.5"
+    assert any("inworld-voice-isolation==1.5.0" in req for req in DUB_TOOLS_REQUIREMENTS)
+
+    # 2. Auto-trim long beginning/ending silence even when slight (-36 dBFS) background hiss + edge click exist
+    rng = np.random.default_rng(123)
+    lead_sec, speech_sec, tail_sec = 1.4, 2.2, 1.9
+    t_sp = np.linspace(0.0, speech_sec, int(rate * speech_sec), endpoint=False, dtype=np.float32)
+    clean_speech = (
+        0.22 * np.sin(2.0 * np.pi * 195.0 * t_sp)
+        + 0.09 * np.sin(2.0 * np.pi * 1350.0 * t_sp)
+        + 0.05 * np.sin(2.0 * np.pi * 4200.0 * t_sp)
+    ).astype(np.float32)
+    # Pause inside speech so inter-phrase noise floor is measurable during optional Voice Isolator cleaning
+    clean_speech[int(rate * 1.0) : int(rate * 1.25)] = 0.0
+
+    total_len = int(rate * (lead_sec + speech_sec + tail_sec))
+    bg_hiss = (0.015 * rng.standard_normal(total_len)).astype(np.float32)  # ~-36.5 dBFS continuous background noise
+    raw_noisy = bg_hiss.copy()
+    sp_start = int(rate * lead_sec)
+    raw_noisy[sp_start : sp_start + len(clean_speech)] += clean_speech
+    # Add an isolated 15 ms codec pop near t=0.08 s — must NOT prevent leading silence trimming!
+    raw_noisy[int(rate * 0.08) : int(rate * 0.095)] += np.float32(0.18)
+
+    # Fixed `-45 dBFS / -42 dB` threshold alone (`silent_frames(..., EDGE_BELOW_PEAK_DB)`) sees zero silent frames,
+    # whereas upgraded `pcm.tidy_take` and `condition_designed_voice_samples` BOTH auto-trim the noisy edges + click!
+    assert not pcm.silent_frames(raw_noisy, rate, pcm.EDGE_BELOW_PEAK_DB).any()
+    tidied_dur = len(pcm.tidy_take(raw_noisy, rate)) / float(rate)
+    assert 2.15 <= tidied_dur <= 2.60, f"Expected ~2.36s tidied clip, got {tidied_dur:.2f}s"
+
+    # `condition_designed_voice_samples` auto-trims BOTH the 1.4s leading hiss+click AND 1.9s trailing hiss!
+    auto_trimmed = audio_vd.condition_designed_voice_samples(raw_noisy, rate)
+    trimmed_dur = len(auto_trimmed) / float(rate)
+    assert 2.15 <= trimmed_dur <= 2.55, f"Expected ~2.32s trimmed clip, got {trimmed_dur:.2f}s"
+
+    # 3. Optional `isolate_voice` (`inworld/voice-isolator-v1.5`): OFF by default, ON when requested
+    raw_wav_bytes = pcm.encode_wav(raw_noisy, rate)
+    monkeypatch.setattr(server, "speech", lambda _payload: raw_wav_bytes)
+    monkeypatch.setattr("h3_app.llm.decisions.key_or_none", lambda *_a, **_k: None)
+
+    isolate_calls: list[dict] = []
+
+    def fake_dub_tools_run(op: str, payload: dict, *_args, **_kwargs) -> dict:
+        assert op == "isolate_voice"
+        isolate_calls.append(payload)
+        outs: list[str] = []
+        for item in payload["clips"]:
+            assert item.get("output_sample_rate") == rate
+            src_wave = pcm.load_audio_file(Path(item["input"]), rate, stereo=False)
+            # Simulate Inworld Voice Isolator v1.5 suppressing the stationary background hiss floor
+            env = pcm.frame_rms_envelope(src_wave, rate, 0.02)
+            sample_env = np.repeat(env, max(1, int(rate * 0.02)))[: len(src_wave)]
+            if len(sample_env) < len(src_wave):
+                sample_env = np.pad(sample_env, (0, len(src_wave) - len(sample_env)), mode="edge")
+            mask = np.where(sample_env > 0.05, 1.0, 0.02).astype(np.float32)
+            cleaned = (src_wave * mask).astype(np.float32)
+            dst = Path(item["output"])
+            pcm.write_wav(cleaned, rate, dst)
+            outs.append(str(dst))
+        return {"outputs": outs}
+
+    monkeypatch.setattr(dub_tools, "run", fake_dub_tools_run)
+
+    preview_short = "We checked the harbour tide log twice this morning."
+    desc_short = "A female voice: clear mezzo-soprano, natural pace."
+
+    # Default (`isolate_voice=False`): auto-trims edges, does NOT invoke Voice Isolator
+    cands_default = audio_vd.design_voice_candidates(
+        desc_short,
+        preview_short,
+        rt,
+        engine=audio_vd.ENGINE_ZONOS3,
+        count=1,
+        isolate_voice=False,
+        free_gpu=lambda: None,
+    )
+    assert len(isolate_calls) == 0
+    default_wave = pcm.load_audio_file(cands_default[0].audio_path, rate, stereo=False)
+    assert 2.15 <= (len(default_wave) / rate) <= 2.55
+
+    # Explicit (`isolate_voice=True`) in Audio Studio: runs batched Voice Isolator v1.5 + re-trims + levels to -18 dB
+    cands_clean = audio_vd.design_voice_candidates(
+        desc_short,
+        preview_short,
+        rt,
+        engine=audio_vd.ENGINE_ZONOS3,
+        count=2,
+        isolate_voice=True,
+        free_gpu=lambda: None,
+    )
+    assert len(isolate_calls) == 1
+    assert len(isolate_calls[0]["clips"]) == 2  # batched into a single worker call!
+    clean_wave = pcm.load_audio_file(cands_clean[0].audio_path, rate, stereo=False)
+    default_floor = float(np.percentile(pcm.frame_rms_envelope(default_wave, rate), 10))
+    clean_floor = float(np.percentile(pcm.frame_rms_envelope(clean_wave, rate), 10))
+    assert clean_floor < default_floor * 0.15, (clean_floor, default_floor)
+    clean_db, _ = pcm.k_weighted_active_db(clean_wave, rate)
+    assert abs(clean_db - audio_vd.DESIGNED_VOICE_TARGET_ACTIVE_DB) < 1.0
+
+    # Soundstage `voice_isolation_context(True)` cleans cast voices automatically when toggled in Cast & Sounds
+    isolate_calls.clear()
+    with audio_vd.voice_isolation_context(True):
+        ss_updates = list(
+            drama3_vd.generate_zonos3_references(
+                {0: (desc_short, preview_short), 1: (desc_short, preview_short)},
+                rt,
+                candidates_per_voice=1,
+                parallel=2,
+                free_gpu=lambda: None,
+            )
+        )
+    ss_results = [u for u in ss_updates if isinstance(u, drama3_vd.DesignResult)]
+    assert len(ss_results) == 2 and all(r.audio and Path(r.audio).is_file() for r in ss_results)
+    assert len(isolate_calls) == 1 and len(isolate_calls[0]["clips"]) == 2
+
+
+def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_and_preserves_explicit_pause_tags(
+    tmp_path: Path, monkeypatch, native_design_server
+) -> None:
+    """Clone Voice in `/audio/#tts`, Soundstage, and Dubbing trims noisy leading/trailing dead air while preserving explicit `[pause:x]` tags."""
+    from types import SimpleNamespace
+    from h3_app.audio import pcm, tts as audio_tts
+    from h3_app.drama3.serving import renderer as ss_renderer
+
+    rt, server = native_design_server
+    rate = 44100
+    ref_wav = tmp_path / "ref_voice.wav"
+    t_ref = np.linspace(0.0, 2.0, int(rate * 2.0), endpoint=False, dtype=np.float32)
+    pcm.write_wav((0.18 * np.sin(2.0 * np.pi * 210.0 * t_ref)).astype(np.float32), rate, ref_wav)
+
+    # Build a synthetic cloned utterance:
+    # 1.25s leading -36.5 dBFS hiss (+ boundary-straddling 18ms click at t=0.073..0.091s)
+    # + 0.90s phrase A + 1.60s mid-line pause (with -36.5 dBFS hiss) + 0.90s phrase B
+    # + 1.65s trailing -36.5 dBFS hiss => raw total = 6.30s
+    rng = np.random.default_rng(99)
+    lead_s, phrase_s, mid_gap_s, tail_s = 1.25, 0.90, 1.60, 1.65
+    total_s = lead_s + phrase_s + mid_gap_s + phrase_s + tail_s
+    raw = (0.015 * rng.standard_normal(int(rate * total_s))).astype(np.float32)
+    # Boundary-straddling 18 ms pop crossing frame boundary at 0.080 s
+    raw[int(rate * 0.073) : int(rate * 0.091)] += np.float32(0.20)
+
+    t_ph = np.linspace(0.0, phrase_s, int(rate * phrase_s), endpoint=False, dtype=np.float32)
+    env = (0.65 + 0.35 * np.sin(2.0 * np.pi * 3.8 * t_ph)).astype(np.float32)
+    phrase_wave = (
+        env
+        * (
+            0.22 * np.sin(2.0 * np.pi * 220.0 * t_ph)
+            + 0.10 * np.sin(2.0 * np.pi * 1100.0 * t_ph)
+            + 0.05 * np.sin(2.0 * np.pi * 3600.0 * t_ph)
+        )
+    ).astype(np.float32)
+    a_start = int(rate * lead_s)
+    b_start = int(rate * (lead_s + phrase_s + mid_gap_s))
+    raw[a_start : a_start + len(phrase_wave)] += phrase_wave
+    raw[b_start : b_start + len(phrase_wave)] += phrase_wave
+    raw_bytes = pcm.encode_wav(raw, rate)
+    monkeypatch.setattr(server, "speech", lambda _payload: raw_bytes)
+
+    # 1. `/audio/#tts` Clone Voice WITHOUT explicit `[pause:x]`:
+    #    auto-trims 1.25s leading hiss+click AND 1.65s trailing hiss, AND shortens 1.60s accidental gap -> 0.50s (~2.46s total)
+    res_plain = audio_tts.synthesize_single_speech(
+        "Hold the lantern steady, the fog is rolling past the pier.",
+        rt,
+        engine=audio_tts.ENGINE_ZONOS3,
+        reference_audio=ref_wav,
+        reference_transcript="Reference voice sample.",
+        free_gpu=lambda: None,
+    )
+    assert res_plain.audio_path.is_file()
+    assert 2.25 <= res_plain.duration_seconds <= 2.75, f"Expected ~2.46s trimmed clip, got {res_plain.duration_seconds}s"
+
+    # 2. `/audio/#tts` Clone Voice WITH explicit `[pause:1.6]`:
+    #    still auto-trims 1.25s leading hiss+click AND 1.65s trailing hiss, while PRESERVING the intentional 1.60s mid-line pause (~3.56s total)
+    res_paused = audio_tts.synthesize_single_speech(
+        "Hold the lantern steady. [pause:1.6] The fog is rolling past the pier.",
+        rt,
+        engine=audio_tts.ENGINE_ZONOS3,
+        reference_audio=ref_wav,
+        reference_transcript="Reference voice sample.",
+        free_gpu=lambda: None,
+    )
+    assert res_paused.audio_path.is_file()
+    assert 3.30 <= res_paused.duration_seconds <= 3.85, f"Expected ~3.56s with preserved [pause:1.6], got {res_paused.duration_seconds}s"
+
+    # 3. Soundstage `tidied_take_samples` matches the exact same edge-trim + explicit `[pause:x]` preservation
+    take_plain = SimpleNamespace(samples=raw, rate=rate, chunk=SimpleNamespace(text="Hold the lantern steady."))
+    take_paused = SimpleNamespace(
+        samples=raw, rate=rate, chunk=SimpleNamespace(text="Hold the lantern steady. [pause:1.6] Move now.")
+    )
+    ss_plain_dur = len(ss_renderer.tidied_take_samples(take_plain)) / float(rate)
+    ss_paused_dur = len(ss_renderer.tidied_take_samples(take_paused)) / float(rate)
+    assert 2.25 <= ss_plain_dur <= 2.75
+    assert 3.30 <= ss_paused_dur <= 3.85
+

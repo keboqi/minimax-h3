@@ -58,9 +58,9 @@ VOICE_FIELDS = {"save_name": str, "description": str, "preview_text": str, "lang
 SOUND_FIELDS = {"save_name": str, "description": str, "duration": int}
 SOUND_RANGES = {"duration": (1, 47)}
 CAST_SETTINGS = {"voice_engine": str, "asr_model": str, "skip_existing": bool, "skip_existing_sounds": bool,
-                 "speaker_group": str}
+                 "speaker_group": str, "isolate_voices": bool}
 CAST_DEFAULTS = {"voice_engine": ENGINE_ZONOS3, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
-                 "skip_existing_sounds": True, "speaker_group": "Global"}
+                 "skip_existing_sounds": True, "speaker_group": "Global", "isolate_voices": False}
 # What a cast run makes: one voice, all voices, one sound, one transcript, or everything missing.
 VOICE, VOICES, SOUND, TRANSCRIBE, PREPARE = "voice", "voices", "sound", "transcribe", "prepare"
 
@@ -846,12 +846,16 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
 
     def execute(run, owner: str, session, name: str, target: str, slot, family: str, callback, values, *, expected=None) -> None:
         """Run one cast job to its end on the usual job path, writing each frame into the project."""
+        from h3_app.audio.voice_design import voice_isolation_context
+
         expected = expected if expected is not None else store.soundstage_project(name)[0]
         versions = expected.get("_slot_versions") or {}
         run.expected_slots = {key: (versions.get(key, 0), contents)
                               for key, contents in slot_contents(expected).items()}
-        for update in run_job(run, owner, session, family, values, owned_generation(callback, family)):
-            apply_outputs(run, name, target, slot, update if isinstance(update, (list, tuple)) else (update,))
+        clean_voices = target in (VOICE, VOICES, PREPARE) and bool(_setting(expected, "isolate_voices"))
+        with voice_isolation_context(clean_voices):
+            for update in run_job(run, owner, session, family, values, owned_generation(callback, family)):
+                apply_outputs(run, name, target, slot, update if isinstance(update, (list, tuple)) else (update,))
         if run.error is None:
             failed = [note for key, note in run.slots.items() if "-clip:" not in key and "failed" in note]
             if target in (VOICE, SOUND) and failed:

@@ -700,7 +700,7 @@ DUB_TOOLS_REQUIREMENTS = (
     "audio-separator==0.48.0",
     # audio-separator imports audioread but no longer gets it: librosa 0.11 made it optional.
     "audioread==3.1.0",
-    "inworld-voice-isolation==1.0.0",
+    "inworld-voice-isolation==1.5.0",
     "onnxruntime>=1.17",
     f"torch=={TORCH_VERSION}",
     f"torchaudio=={TORCHAUDIO_VERSION}",

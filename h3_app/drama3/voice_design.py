@@ -45,12 +45,14 @@ def _sampling(request) -> dict:
     return {"temperature": float(request.temperature), "top_p": float(request.top_p), "top_k": int(request.top_k)}
 
 
-def generate_drama3_reference(description, text, request, runtime, services, *, free_gpu, hf_token=None):
+def generate_drama3_reference(description, text, request, runtime, services, *, free_gpu, hf_token=None,
+                              isolate_voice: bool | None = None):
     """Yield status updates, then a final update whose output is the clip path.
 
     ``request`` is the tab's ``Drama3Request`` (sampling and frame cap); its text and
     voices are ignored. Raises ``H3Error`` on failure.
     """
+    from h3_app.audio import voice_design as audio_vd
     from h3_app.drama3.serving.generate import design_voice_served
 
     script = design_script(description, text)
@@ -59,6 +61,11 @@ def generate_drama3_reference(description, text, request, runtime, services, *, 
     services.models.unload_prompt_rewriter()
     yield from design_voice_served(script, target, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
                                    sampling=_sampling(request), max_frames=int(request.max_frames))
+    target = audio_vd.condition_designed_voice_file(target)
+    if audio_vd.should_isolate_designed_voice(isolate_voice):
+        yield GenerationUpdate(None, "Cleaning designed voice with Inworld Voice Isolator v1.5…")
+        remapped = audio_vd.isolate_designed_voice_files([target], runtime, free_gpu=free_gpu, hf_token=hf_token)
+        target = remapped.get(target, target)
     yield GenerationUpdate(str(target), transcript)
 
 
@@ -71,11 +78,13 @@ class DesignResult:
     quality_score: float | None = None
 
 
-def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, hf_token=None):
+def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, hf_token=None,
+                               isolate_voice: bool | None = None):
     """Design ``{key: (description, preview)}``; yield status updates and one ``DesignResult`` each.
 
     SGLang-Omni sends the takes concurrently, up to ``request.parallel``. Failures stay per voice.
     """
+    from h3_app.audio import voice_design as audio_vd
     from h3_app.drama3.serving.generate import DesignedVoice, design_voices_served
 
     scripts = {}
@@ -90,15 +99,30 @@ def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, 
     takes = {key: (script, folder / f"Drama3VoiceDesign_{uuid.uuid4().hex}.wav")
              for key, (script, _transcript) in scripts.items()}
     services.models.unload_prompt_rewriter()
+    run_isolate = audio_vd.should_isolate_designed_voice(isolate_voice)
+    ready_results: list[tuple[object, Path, str]] = []
     for update in design_voices_served(takes, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
                                        sampling=_sampling(request), max_frames=int(request.max_frames),
                                        parallel=int(request.parallel)):
         if isinstance(update, DesignedVoice):
             transcript = scripts[update.key][1]
-            yield (DesignResult(update.key, str(takes[update.key][1]), transcript) if update.error is None
-                   else DesignResult(update.key, None, transcript, str(update.error)))
+            if update.error is not None:
+                yield DesignResult(update.key, None, transcript, str(update.error))
+            else:
+                conditioned_path = audio_vd.condition_designed_voice_file(takes[update.key][1])
+                if run_isolate:
+                    ready_results.append((update.key, conditioned_path, transcript))
+                else:
+                    yield DesignResult(update.key, str(conditioned_path), transcript)
         else:
             yield update
+    if run_isolate and ready_results:
+        yield GenerationUpdate(None, f"Cleaning {len(ready_results)} designed voice(s) with Inworld Voice Isolator v1.5…")
+        remapped = audio_vd.isolate_designed_voice_files(
+            [p for _, p, _ in ready_results], runtime, free_gpu=free_gpu, hf_token=hf_token
+        )
+        for k, p, tr in ready_results:
+            yield DesignResult(k, str(remapped.get(p, p)), tr)
 
 
 def _zonos3_design_temperature(temperature: float) -> float:
@@ -120,6 +144,7 @@ def generate_zonos3_references(
     parallel: int = 1,
     languages: dict | str | None = None,
     candidates_per_voice: int = 1,
+    isolate_voice: bool | None = None,
     free_gpu,
     hf_token=None,
 ):
@@ -198,6 +223,8 @@ def generate_zonos3_references(
 
     total = len(validated)
     done = 0
+    run_isolate = audio_vd.should_isolate_designed_voice(isolate_voice)
+    pending_isolation: list[tuple[object, Path, str]] = []
     if n_cand == 1:
         lines = [(key, v[3], None, "") for key, v in validated.items()]
         line_instructions = {key: v[2] for key, v in validated.items()}
@@ -218,11 +245,23 @@ def generate_zonos3_references(
                     conditioned = audio_vd.condition_designed_voice_samples(spoken.samples, spoken.rate)
                     target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
                     audio_pcm.write_wav(conditioned, spoken.rate, target)
-                    yield DesignResult(spoken.key, str(target), transcript)
+                    if run_isolate:
+                        pending_isolation.append((spoken.key, target, transcript))
+                    else:
+                        yield DesignResult(spoken.key, str(target), transcript)
                 else:
                     yield DesignResult(spoken.key, None, transcript, spoken.problem or "No audio generated.")
             if batch:
                 yield GenerationUpdate(None, f"Designed {done}/{total} voice(s) on {speaker.label}.")
+        if run_isolate and pending_isolation:
+            yield GenerationUpdate(
+                None, f"Cleaning {len(pending_isolation)} designed voice(s) with Inworld Voice Isolator v1.5…"
+            )
+            remapped = audio_vd.isolate_designed_voice_files(
+                [p for _, p, _ in pending_isolation], runtime, free_gpu=free_gpu, hf_token=hf_token
+            )
+            for k, p, tr in pending_isolation:
+                yield DesignResult(k, str(remapped.get(p, p)), tr)
         return
 
     # Multi-candidate Best-of-N audition per speaker (parallel seeded variations + Heard-as ASR check)
@@ -318,9 +357,21 @@ def generate_zonos3_references(
                 if c.audio_path is not None and Path(c.audio_path) != winner_path:
                     Path(c.audio_path).unlink(missing_ok=True)
 
-            yield DesignResult(v_key, str(winner_path), transcript)
+            if run_isolate:
+                pending_isolation.append((v_key, winner_path, transcript))
+            else:
+                yield DesignResult(v_key, str(winner_path), transcript)
         if newly_finished:
             yield GenerationUpdate(None, f"Designed {done}/{total} voice(s) on {speaker.label}.")
+    if run_isolate and pending_isolation:
+        yield GenerationUpdate(
+            None, f"Cleaning {len(pending_isolation)} designed voice(s) with Inworld Voice Isolator v1.5…"
+        )
+        remapped = audio_vd.isolate_designed_voice_files(
+            [p for _, p, _ in pending_isolation], runtime, free_gpu=free_gpu, hf_token=hf_token
+        )
+        for k, p, tr in pending_isolation:
+            yield DesignResult(k, str(remapped.get(p, p)), tr)
 
 
 def pick_best_design_result(

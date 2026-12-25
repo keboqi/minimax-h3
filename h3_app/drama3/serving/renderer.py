@@ -57,7 +57,14 @@ def tidied_take_samples(take) -> np.ndarray:
     cached = getattr(take, "_tidied_samples", None)
     if cached is not None and getattr(take, "_tidied_source_id", None) == id(take.samples):
         return cached
-    tidied = audio.tidy_take(take.samples, take.rate)
+    from h3_app.audio.zonos3_script import has_zonos3_pause_tags
+
+    chunk_text = getattr(getattr(take, "chunk", None), "text", "") or ""
+    tidied = audio.tidy_take(
+        take.samples,
+        take.rate,
+        shorten_internal_pauses=not has_zonos3_pause_tags(chunk_text),
+    )
     try:
         take._tidied_samples = tidied
         take._tidied_source_id = id(take.samples)

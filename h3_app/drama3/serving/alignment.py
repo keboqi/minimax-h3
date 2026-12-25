@@ -36,8 +36,17 @@ def _validate(lines, bounds, words, duration):
     return checked
 
 
-def take_audio_digest(samples, rate, *, tidied=None):
-    prepared = audio.tidy_take(samples, rate) if tidied is None else tidied
+def take_audio_digest(samples, rate, *, tidied=None, text: str = ""):
+    if tidied is None:
+        from h3_app.audio.zonos3_script import has_zonos3_pause_tags
+
+        prepared = audio.tidy_take(
+            samples,
+            rate,
+            shorten_internal_pauses=not has_zonos3_pause_tags(text),
+        )
+    else:
+        prepared = tidied
     return hashlib.sha256(audio.encode_wav(prepared, rate)).hexdigest()
 
 
@@ -290,7 +299,7 @@ def repair_result(path, runtime, *, free_gpu, hf_token=None):
             if saved is None:
                 raise ValueError("saved take is missing; generate speech again")
             samples, rate = saved
-            if take_audio_digest(samples, rate) != placement["audio"]:
+            if take_audio_digest(samples, rate, text=str(chunk.get("text", ""))) != placement["audio"]:
                 raise ValueError("saved take changed since this result; remix first")
             take = SimpleNamespace(samples=samples, rate=rate, chunk=SimpleNamespace(
                 lines=tuple(line["text"] for line in lines), text=chunk["text"]))

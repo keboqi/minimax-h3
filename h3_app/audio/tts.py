@@ -380,6 +380,9 @@ def synthesize_single_speech(
             desc, plain_spoken, qwen_lang, runtime, free_gpu=free_gpu, hf_token=hf_token
         )
         samples = pcm.load_audio_file(clip_path, 24000, stereo=False)
+        tidied_qwen = pcm.tidy_take(samples, 24000)
+        if tidied_qwen.size > 0:
+            samples = tidied_qwen
         pcm.write_wav(samples, 24000, target)
         clip_path.unlink(missing_ok=True)
         backend_label = "Qwen3-TTS 1.7B"
@@ -478,10 +481,21 @@ def synthesize_single_speech(
             if spoken_result is None or spoken_result.samples.size == 0:
                 raise H3Error(f"{speaker.label} produced no audio.")
             rate = spoken_result.rate
+            has_explicit_pause = has_zonos3_pause_tags(chunk_text)
+            raw_chunk = np.asarray(spoken_result.samples, dtype=np.float32)
+            tidied_chunk = pcm.tidy_take(
+                raw_chunk,
+                rate,
+                shorten_internal_pauses=not has_explicit_pause,
+            )
+            conditioned_chunk = pcm.condition_speech_take(
+                tidied_chunk if tidied_chunk.size > 0 else raw_chunk,
+                rate,
+            )
             if chunk_waves and rate > 0:
                 # Official Zyphra Studio `speak.ts` `READ_GAP_S = 0.3` between chunks
                 chunk_waves.append(np.zeros(int(round(0.3 * rate)), dtype=np.float32))
-            chunk_waves.append(np.asarray(spoken_result.samples, dtype=np.float32))
+            chunk_waves.append(conditioned_chunk)
 
         samples = chunk_waves[0] if len(chunk_waves) == 1 else np.concatenate(chunk_waves)
         pcm.write_wav(samples, rate, target)

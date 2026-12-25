@@ -185,6 +185,7 @@ class AudioPageState(OwnerPageState):
                 "language": "Auto",
                 "count": 2,
                 "group": "",
+                "isolate_voice": False,
             },
             "music": {
                 "speech_path": "",

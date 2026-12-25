@@ -210,6 +210,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     language=str(body.get("language") or "Auto"),
                     count=count,
                     guidance_scale=float(body.get("guidance_scale") or 1.0),
+                    isolate_voice=bool(body.get("isolate_voice")),
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
