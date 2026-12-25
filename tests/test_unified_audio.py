@@ -510,11 +510,18 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             install_audio_page(app, pages=state)
             client = TestClient(app)
 
-            # Frontend polling must check !run.active rather than an absent run.done field.
+            # Frontend polling must check !run.active rather than an absent run.done field,
+            # and every backend RUN_KINDS entry must have a label in runLabels.
             js_res = client.get("/audio/app.js")
             self.assertEqual(js_res.status_code, 200)
             self.assertIn("if (!run.active)", js_res.text)
             self.assertNotIn("if (run.done)", js_res.text)
+            import re
+            from h3_ui.audio.page import RUN_KINDS
+            m = re.search(r"const runLabels\s*=\s*\{([^}]*)\}", js_res.text, re.S)
+            self.assertIsNotNone(m, "runLabels map missing from /audio/app.js")
+            for kind in RUN_KINDS:
+                self.assertRegex(m.group(1), rf"\b{re.escape(kind)}\s*:", f"runLabels missing {kind!r}")
 
             # Fake ZONOS3-Small server producing a valid 1-second 24 kHz tone.
             tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 440, 24000, dtype=np.float32))).astype(np.float32)

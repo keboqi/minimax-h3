@@ -1279,7 +1279,7 @@
   const runLabels = {
     tts: "speech synthesis", voice_design: "voice design", sfx: "Stable Audio generation",
     music_duck: "dialogue mix", transcribe: "transcription", align: "word alignment",
-    translate: "translation",
+    translate: "translation", analyze: "audio analysis",
   };
   const PRIMARY_BUSY_LABELS = {
     tts: "Synthesizing…", voice_design: "Designing…", sfx: "Generating…",
@@ -1304,7 +1304,7 @@
   }
   const pollRun = async (kind, runId, onDone) => {
     const endpoint = "/runs/" + kind + "/" + runId;
-    const label = runLabels[kind];
+    const label = runLabels[kind] || kind || "task";
     const status = h("span", {role: "status", text: "Queued · " + label});
     const cancel = h("button", {
       type: "button", class: "btn compact", text: "Cancel " + label,
@@ -2055,14 +2055,19 @@
       const statusEl = $("tr-zonos3-qa-status");
       const answerEl = $("tr-zonos3-qa-answer");
       if (statusEl) statusEl.textContent = "Analyzing with ZONOS3-Small…";
-      const {run} = await api.post("/analyze", {source_path: srcPath, question});
-      await pollRun("analyze", run.id, (res) => {
-        if (statusEl) statusEl.textContent = `Done (${res.backend_label || "ZONOS3-Small"})`;
-        if (answerEl) {
-          answerEl.textContent = res.answer || "(No response)";
-          answerEl.hidden = false;
-        }
-      });
+      try {
+        const {run} = await api.post("/analyze", {source_path: srcPath, question});
+        await pollRun("analyze", run.id, (res) => {
+          if (statusEl) statusEl.textContent = `Done (${res.backend_label || "ZONOS3-Small"})`;
+          if (answerEl) {
+            answerEl.textContent = res.answer || "(No response)";
+            answerEl.hidden = false;
+          }
+        });
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "";
+        throw err;
+      }
     }));
 
     // Clone Audio Media & Upload Pickers
@@ -2573,6 +2578,16 @@
       if (!run.active) continue;
       const initialClip = analysisClip;
       guard(() => pollRun(run.kind, run.id, async (result) => {
+        if (run.kind === "analyze") {
+          const statusEl = $("tr-zonos3-qa-status");
+          const answerEl = $("tr-zonos3-qa-answer");
+          if (statusEl) statusEl.textContent = `Done (${result.backend_label || "ZONOS3-Small"})`;
+          if (answerEl) {
+            answerEl.textContent = result.answer || "(No response)";
+            answerEl.hidden = false;
+          }
+          return;
+        }
         if (run.kind in analysis) {
           if (analysisClip === initialClip && !initialClip.path) {
             setAnalyzeClip({path: result.source_path, url: result.source_url});
