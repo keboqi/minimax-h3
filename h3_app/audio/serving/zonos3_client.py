@@ -475,6 +475,7 @@ class Zonos3Server:
         else:
             self._active_backend = self.settings.backend
         self._vllm_model_dir: Path | None = None
+        self._remote_model_id: str | None = None
         self._vllm_audio_rep_penalty_patched: bool = True
         self._local_bpe_tokenizer: tuple[Any, int] | None = None
         self._local_bpe_tokenizer_checked: bool = False
@@ -550,7 +551,7 @@ class Zonos3Server:
             return ZONOS3_HF_REPO
         if not self.settings.is_remote:
             return self.settings.native_artifact
-        return self.settings.model_id
+        return self._remote_model_id or self.settings.model_id
 
     @property
     def base_url(self) -> str:
@@ -616,6 +617,19 @@ class Zonos3Server:
             return resp2.status_code == 200
         except requests.RequestException:
             return False
+
+    def _sync_remote_model_id(self) -> None:
+        """Align `effective_model_id` with a remote `zonos3-serve`'s `/v1/models` (e.g. default `zyphra/ZONOS3-Small`)."""
+        try:
+            resp = self._session.get(f"{self.base_url}/v1/models", headers=self._auth_headers(), timeout=3.0)
+            if resp.status_code != 200:
+                return
+            entries = resp.json().get("data") or []
+            ids = [str(item["id"]).strip() for item in entries if isinstance(item, dict) and str(item.get("id") or "").strip()]
+            if ids and self.settings.model_id not in ids:
+                self._remote_model_id = ids[0]
+        except (requests.RequestException, ValueError, TypeError):
+            pass
 
     def running(self) -> bool:
         return self.process is not None and self.process.poll() is None
@@ -1158,6 +1172,7 @@ if marker not in txt:
                 progress(f"Checking ZONOS3-Small endpoint ({self.base_url})")
                 if not self.healthy():
                     raise H3Error(f"ZONOS3-Small endpoint is not reachable at {self.base_url}.")
+                self._sync_remote_model_id()
                 return
 
             if is_cpu_only():

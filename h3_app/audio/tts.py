@@ -23,6 +23,7 @@ from h3_app import voice_design as qwen_voice_design
 
 from . import pcm
 from .serving import (
+    BACKEND_REMOTE,
     BACKEND_ZONOS3_SERVE,
     S2ProSettings,
     Zonos3ServingSettings,
@@ -137,7 +138,7 @@ class Zonos3LineSpeaker:
             # payload repeats that failure. Change only the direction on retry.
             retry = None
             if (voice_design and per_line_sampling.get("instructions")
-                    and self.settings.backend == BACKEND_ZONOS3_SERVE
+                    and self.settings.backend in (BACKEND_ZONOS3_SERVE, BACKEND_REMOTE)
                     and not getattr(self.server, "uses_vllm_omni", False)):
                 retry = per_line_sampling.copy()
                 retry.pop("instruction_cfg", None)
@@ -442,6 +443,7 @@ def synthesize_single_speech(
             sampling=sampling,
             parallel=1,
             keep_going=False,
+            **({"voice_design": True} if resolved_engine == ENGINE_ZONOS3 and staged_ref is None else {}),
         ):
             for item in batch:
                 spoken_result = item

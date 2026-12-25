@@ -130,6 +130,67 @@ def test_native_design_rejects_persistent_silence(monkeypatch, native_design_ser
     assert not list(rt.output_dir.rglob("*.wav"))
 
 
+def test_remote_zonos3_serve_syncs_model_id_and_retries_unreferenced_tts(tmp_path: Path, monkeypatch):
+    from h3_app.audio import pcm
+
+    rt = _fake_runtime(tmp_path)
+    settings = Zonos3ServingSettings(
+        backend=BACKEND_REMOTE,
+        url="http://remote-zonos:8000",
+        model_id="garyswansrs/ZONOS3-Small-NVFP4",
+    )
+    server = Zonos3Server(rt, settings)
+
+    class _FakeGetResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url: str, **_kwargs):
+        if url.endswith("/health"):
+            return _FakeGetResp(200, {"status": "ok"})
+        if url.endswith("/v1/models"):
+            return _FakeGetResp(200, {"object": "list", "data": [{"id": "zyphra/ZONOS3-Small"}]})
+        raise AssertionError(f"unexpected GET {url}")
+
+    monkeypatch.setattr(server._session, "get", fake_get)
+    server.ensure_ready(lambda: None)
+    # Upstream standalone `zonos3-serve` defaults `--model-id` to lowercase `zyphra/ZONOS3-Small`
+    assert server.effective_model_id == "zyphra/ZONOS3-Small"
+
+    monkeypatch.setattr(audio_tts, "load_zonos3_settings", lambda: settings)
+    monkeypatch.setattr(audio_tts, "resolve_zonos3_server", lambda *_: server)
+    silent = pcm.encode_wav(np.zeros(2940, np.float32), 44100)
+    complete = _write_test_wav(tmp_path / "remote_full.wav", seconds=4.0, rate=44100).read_bytes()
+    calls: list[dict] = []
+
+    def fake_speech(payload: dict) -> bytes:
+        calls.append(payload)
+        if payload.get("instructions", "").startswith("Read the full text aloud. "):
+            return complete
+        return silent
+
+    monkeypatch.setattr(server, "speech", fake_speech)
+    res = audio_tts.synthesize_single_speech(
+        "The map ends here, beyond that ridge we find our own way.",
+        rt,
+        engine=audio_tts.ENGINE_ZONOS3,
+        instructions="Whispering, close to the mic asmr speaker.",
+        instruction_cfg=2.0,
+        seed=17,
+        align_output=False,
+        free_gpu=lambda: None,
+    )
+    assert res.audio_path.is_file() and res.duration_seconds >= 3.5
+    assert len(calls) == 2
+    assert calls[0]["model"] == "zyphra/ZONOS3-Small"
+    assert calls[0]["instruction_cfg"] == 2.0 and "instruction_cfg" not in calls[1]
+    assert calls[0]["seed"] == 17 and calls[1]["seed"] == 17
+
+
 def test_drama3_to_zonos3_auto_adaptation():
     raw = (
         "<phone_call> We thought the signal faded, [hushed, uneasy] "
