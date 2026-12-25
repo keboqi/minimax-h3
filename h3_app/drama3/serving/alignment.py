@@ -12,6 +12,99 @@ from . import audio
 from .planner import spoken_text
 from .cue_timing import shifted_time
 
+TRAILING_VOICE_MARGIN_SECONDS = 0.20
+TRAILING_VOICE_PROBE_SECONDS = 0.12
+TRAILING_VOICE_CUT_WINDOW_SECONDS = 0.08
+
+
+def _has_trailing_audible_event(text: str) -> bool:
+    """True when ``text`` places an audible non-speech event (e.g. ``[gasps]``, ``[laughs]``) after the last word."""
+    import re
+    from h3_app.audio.zonos3_script import _AUDIBLE_EVENT_KEYS, _BRACKET_TAG_RE
+    from .planner import _outside_markup
+
+    raw = str(text or "")
+    spoken = [idx for idx, ch in _outside_markup(raw) if ch.isalnum()]
+    if not spoken:
+        return True
+    tail = raw[spoken[-1] + 1 :]
+    for tag in _BRACKET_TAG_RE.findall(tail):
+        tokens = re.findall(r"[a-z]+", tag[1:-1].casefold())
+        if tokens and ("".join(tokens) in _AUDIBLE_EVENT_KEYS or any(tok in _AUDIBLE_EVENT_KEYS for tok in tokens)):
+            return True
+    return False
+
+
+def trim_trailing_voice_after_alignment(take, bounds, words, root=None):
+    """Trim unaligned trailing speech/random voice after the final aligned word on tidied takes."""
+    import numpy as np
+    from h3_app.audio.zonos3_script import has_zonos3_pause_tags
+    from .renderer import tidied_take_samples
+
+    text = str(getattr(getattr(take, "chunk", None), "text", "") or "")
+    flat = [word for line in (words or ()) for word in line]
+    if not flat or _has_trailing_audible_event(text):
+        return bounds, words, False
+    _last_text, last_start, last_end = flat[-1]
+    last_start, last_end = float(last_start), float(last_end)
+    samples = tidied_take_samples(take)
+    rate = int(take.rate)
+    if rate <= 0 or not len(samples) or last_end <= last_start:
+        return bounds, words, False
+    duration = len(samples) / rate
+    if duration - last_end <= TRAILING_VOICE_MARGIN_SECONDS:
+        return bounds, words, False
+    probe_idx = min(len(samples), int(round((last_end + TRAILING_VOICE_PROBE_SECONDS) * rate)))
+    tail = samples[probe_idx:]
+    if not len(tail) or float(np.max(np.abs(tail))) < 0.015 or audio.silent_frames(tail, rate).all():
+        return bounds, words, False
+
+    lo = min(len(samples), max(1, int(round(last_end * rate))))
+    hi = min(len(samples), max(lo + 1, int(round((last_end + TRAILING_VOICE_CUT_WINDOW_SECONDS) * rate))))
+    win = max(1, int(round(0.010 * rate)))
+    step = max(1, int(round(0.002 * rate)))
+    best_idx = min(
+        range(lo, hi + 1, step),
+        key=lambda idx: float(np.mean(np.square(samples[max(0, idx - win // 2) : min(len(samples), idx + win // 2)]))),
+    )
+    trimmed = np.array(samples[:best_idx], dtype=np.float32, copy=True)
+    fade = min(int(round(audio.EDGE_FADE_SECONDS * rate)), len(trimmed))
+    if fade > 0:
+        trimmed[-fade:] *= np.cos(np.linspace(0.0, np.pi / 2.0, fade, dtype=np.float32))
+    pad = np.zeros(int(round(audio.EDGE_PAD_SECONDS * rate)), dtype=np.float32)
+    new_wav = audio.encode_wav(np.concatenate([trimmed, pad]), rate)
+    new_samples, _ = audio.decode_wav(new_wav)
+    new_tidied = audio.tidy_take(
+        new_samples,
+        rate,
+        shorten_internal_pauses=not has_zonos3_pause_tags(text),
+    )
+    new_dur = len(new_tidied) / rate
+    lines = [spoken_text(line) for line in getattr(take.chunk, "lines", None) or (text,)]
+    raw_words = [[{"text": w, "start": min(a, new_dur), "end": min(b, new_dur)} for w, a, b in line] for line in words]
+    raw_bounds = [(line[0]["start"], line[-1]["end"]) for line in raw_words]
+    try:
+        checked = _validate(lines, raw_bounds, raw_words, new_dur)
+    except ValueError:
+        return bounds, words, False
+
+    take.samples = new_samples
+    take.wav = new_wav
+    take._tidied_samples = new_tidied
+    take._tidied_source_id = id(new_samples)
+    if root is not None:
+        new_t_wav = audio.encode_wav(new_tidied, rate)
+        digest = hashlib.sha256(new_t_wav + json.dumps(lines, ensure_ascii=False).encode()).hexdigest()
+        cache = Path(root) / f"{digest}.alignment.json"
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"bounds": raw_bounds, "words": checked}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+    new_sample_bounds = [(round(a * rate), min(len(new_tidied), round(b * rate))) for a, b in raw_bounds]
+    new_timed = [[(str(w["text"]), float(w["start"]), min(new_dur, float(w["end"]))) for w in line] for line in checked]
+    return new_sample_bounds, new_timed, True
+
 
 def _validate(lines, bounds, words, duration):
     from h3_app.dubbing.tools_worker import ALIGNMENT_TIME_TOLERANCE, aligned_line_words

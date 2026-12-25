@@ -348,6 +348,82 @@ class AlignmentTests(unittest.TestCase):
         generate._render_ast(tree, {id(speech): [chunk]}, {0: take}, {}, 2000, words=words)
         self.assertEqual(words[0], [[("Hello", 200, 1600)]])
 
+    def test_trim_trailing_voice_after_alignment_cuts_random_tail_and_preserves_saved_alignment(self):
+        from h3_app.drama3.serving.alignment import (
+            saved_alignment,
+            take_audio_digest,
+            trim_trailing_voice_after_alignment,
+        )
+        from h3_app.drama3.serving import audio, renderer
+
+        rate = 16000
+        t_speech = np.linspace(0.0, 0.48, int(0.48 * rate), endpoint=False, dtype=np.float32)
+        real_speech = 0.25 * np.sin(2.0 * np.pi * 220.0 * t_speech)
+        gap = np.zeros(int(0.04 * rate), dtype=np.float32)
+        t_tail = np.linspace(0.0, 2.50, int(2.50 * rate), endpoint=False, dtype=np.float32)
+        random_tail = 0.30 * np.sin(2.0 * np.pi * 380.0 * t_tail)
+        pad = np.zeros(int(0.08 * rate), dtype=np.float32)
+        raw = np.concatenate([pad, real_speech, gap, random_tail, pad])
+
+        chunk = Chunk(0, "Speaker 0", "你好啊！", (), ("你好啊！",))
+        take = generate.Take(chunk, raw, rate, 1, None, audio.encode_wav(raw, rate))
+        words = [[("你", 0.08, 0.24), ("好", 0.24, 0.40), ("啊", 0.40, 0.56)]]
+        bounds = [(int(0.08 * rate), int(0.56 * rate))]
+
+        with tempfile.TemporaryDirectory() as root:
+            new_bounds, new_words, did_trim = trim_trailing_voice_after_alignment(take, bounds, words, root=root)
+            self.assertTrue(did_trim)
+            tidied = renderer.tidied_take_samples(take)
+            self.assertLess(len(tidied) / rate, 0.80)
+            self.assertEqual([w[0] for w in new_words[0]], ["你", "好", "啊"])
+            # Reloading from saved WAV on remix matches saved_alignment digest without re-running GPU aligner
+            reloaded_samples, reloaded_rate = audio.decode_wav(take.wav)
+            reloaded_take = generate.Take(chunk, reloaded_samples, reloaded_rate, 0, None, take.wav)
+            saved_chunk = {
+                "text": chunk.text,
+                "subtitle_timing": "aligned",
+                "alignment": {
+                    "start": 0.0,
+                    "scale": 1.0,
+                    "holds": [],
+                    "audio": take_audio_digest(take.samples, take.rate, tidied=tidied),
+                },
+                "lines": [{
+                    "text": "你好啊！",
+                    "start": new_bounds[0][0] / rate,
+                    "end": new_bounds[0][1] / rate,
+                    "words": [{"text": w, "start": a, "end": b} for w, a, b in new_words[0]],
+                }],
+            }
+            recovered = saved_alignment(reloaded_take, saved_chunk)
+            self.assertIsNotNone(recovered)
+            self.assertEqual([w[0] for w in recovered[1][0]], ["你", "好", "啊"])
+
+    def test_trim_trailing_voice_after_alignment_preserves_trailing_audible_tags_and_clean_takes(self):
+        from h3_app.drama3.serving.alignment import trim_trailing_voice_after_alignment
+        from h3_app.drama3.serving import audio
+
+        rate = 16000
+        active = 0.25 * np.sin(2.0 * np.pi * 240.0 * np.linspace(0.0, 1.4, int(1.4 * rate), dtype=np.float32))
+        # Trailing audible non-speech events ([gasps], [soft laugh]) must not be cut off after the final spoken word
+        for tagged_text in ("Wait. [gasps]", "Wait. [soft laugh]"):
+            chunk = Chunk(0, "Speaker 0", tagged_text, (), (tagged_text,))
+            take = generate.Take(chunk, active.copy(), rate, 1, None, audio.encode_wav(active, rate))
+            _b, _w, did_trim = trim_trailing_voice_after_alignment(
+                take, [(int(0.08 * rate), int(0.48 * rate))], [[("Wait", 0.08, 0.48)]]
+            )
+            self.assertFalse(did_trim, msg=tagged_text)
+
+        # Normal clean take ending within <= 0.20s of last_word_end is untouched
+        short = 0.25 * np.sin(2.0 * np.pi * 240.0 * np.linspace(0.0, 0.56, int(0.56 * rate), dtype=np.float32))
+        clean_raw = np.concatenate([np.zeros(int(0.08 * rate), np.float32), short, np.zeros(int(0.08 * rate), np.float32)])
+        clean_chunk = Chunk(0, "Speaker 0", "你好啊", (), ("你好啊",))
+        clean_take = generate.Take(clean_chunk, clean_raw, rate, 1, None, audio.encode_wav(clean_raw, rate))
+        _b, _w, did_trim = trim_trailing_voice_after_alignment(
+            clean_take, [(int(0.08 * rate), int(0.64 * rate))], [[("你", 0.08, 0.24), ("好", 0.24, 0.44), ("啊", 0.44, 0.64)]]
+        )
+        self.assertFalse(did_trim)
+
 
 class WordSpanTests(unittest.TestCase):
     def test_words_take_their_trailing_punctuation(self):

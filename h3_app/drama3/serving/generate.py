@@ -820,14 +820,32 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                                else "Aligning subtitle lines to generated speech…")
         try:
             cache_only = remix_only and is_cpu_only()
+
+            def _apply_aligned_timing(take: Take, bounds, words) -> None:
+                if using_zonos3 and not cache_only:
+                    bounds, words, trimmed = alignment_mod.trim_trailing_voice_after_alignment(
+                        take, bounds, words, root=store
+                    )
+                    if trimmed:
+                        if take.check is not None:
+                            take.check = audio.check_take(
+                                take.samples, take.rate, expected_seconds(take.chunk.text),
+                                max_seconds=budget(take.chunk) / server_fps,
+                            )
+                        try:
+                            take_store.save_take(store, keys[take.chunk.index], take.wav)
+                        except OSError:
+                            pass
+                take.line_bounds = bounds
+                take.line_words = words if word_timing or take.chunk.index in cued_take_indices else None
+
             if cache_only or (alignment_mod.align_take is alignment_mod._default_align_take and len(aligned) > 1):
                 batch_results = alignment_mod.align_takes(
                     aligned, store, runtime, free_gpu=free_gpu, hf_token=hf_token, cache_only=cache_only
                 )
                 for take, (bounds, words, err) in zip(aligned, batch_results):
                     if err is None and bounds is not None:
-                        take.line_bounds = bounds
-                        take.line_words = words if word_timing or take.chunk.index in cued_take_indices else None
+                        _apply_aligned_timing(take, bounds, words)
                     elif word_timing or len(take.chunk.lines) > 1 or take.chunk.index in cued_take_indices:
                         alignment_notes.append(f"chunk {take.chunk.index + 1}: {err}")
             else:
@@ -836,10 +854,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                     if job is not None:
                         job.check()
                     try:
-                        take.line_bounds, words = alignment_mod.align_take(
+                        bounds, words = alignment_mod.align_take(
                             take, store, runtime, free_gpu=free_gpu, hf_token=hf_token
                         )
-                        take.line_words = words if word_timing or take.chunk.index in cued_take_indices else None
+                        _apply_aligned_timing(take, bounds, words)
                     except Exception as exc:
                         if job is not None:
                             job.check()
