@@ -61,6 +61,20 @@ def _path(root: Path, key: str) -> Path:
     return root / f"{key}.wav"
 
 
+def trimmed_key(key: str, samples: np.ndarray, rate: int) -> str:
+    """Tie a trimmed derivative to the exact generation, including forced regenerations."""
+    digest = hashlib.sha256(np.ascontiguousarray(samples)).hexdigest()
+    return f"{key}.trim-v1-{rate}-{digest}"
+
+
+def load_render_take(root: Path, key: str) -> tuple[np.ndarray, int] | None:
+    """Reuse a trim only if its source still matches the current take."""
+    source = load_take(root, key)
+    if source is None:
+        return None
+    return load_take(root, trimmed_key(key, *source)) or source
+
+
 def load_take(root: Path, key: str) -> tuple[np.ndarray, int] | None:
     """A saved take, or None when it is missing or unreadable (an unreadable file is removed)."""
     path = _path(root, key)

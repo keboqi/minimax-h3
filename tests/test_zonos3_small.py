@@ -442,7 +442,7 @@ def test_native_is_the_configured_default_before_gpu_detection(monkeypatch):
 
     for key in ("H3_ZONOS3_URL", "ZYPHRA_API_URL", "H3_ZONOS3_BACKEND", "H3_ZONOS3_PRECISION", "H3_ZONOS3_MODEL_ID"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: None)
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": None)
     cfg = config.default_zonos3_settings()
     assert (cfg.backend, cfg.precision, cfg.native_artifact) == (
         BACKEND_ZONOS3_SERVE, PRECISION_NVFP4, "Zyphra/ZONOS3-Small",
@@ -455,21 +455,24 @@ def test_zonos3_native_sm120_selection(monkeypatch):
     from h3_app.audio.serving import config
 
     monkeypatch.setattr(config.sys, "platform", "linux")
-    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: None)
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": None)
     assert config.recommended_local_backend() == BACKEND_ZONOS3_SERVE
-    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: (12, 0))
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": (12, 0))
     assert config.recommended_local_backend() == BACKEND_ZONOS3_SERVE
     assert config.recommended_local_backend(PRECISION_Q8) == BACKEND_VLLM_OMNI
     assert config.recommended_local_backend(devices="0,1") == BACKEND_VLLM_OMNI
     settings = Zonos3ServingSettings(model_id=config.DEFAULT_ZONOS3_NVFP4_MODEL_ID)
     assert settings.native_artifact == config.DEFAULT_ZONOS3_MODEL_ID
     assert settings.resolved_vllm_model_id == config.DEFAULT_ZONOS3_NVFP4_MODEL_ID
-    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda: (8, 0))
+    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": (8, 0))
     assert config.recommended_local_backend() == BACKEND_VLLM_OMNI
 
 
 @pytest.mark.parametrize("cap", [(9, 0), (12, 0)])
-def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, monkeypatch, cap):
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, monkeypatch, cap, fail_first):
+    monkeypatch.setenv("H3_ZONOS3_FAST_STARTUP", "1")
+    attempts = []
     rt = _fake_runtime(tmp_path)
     srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
     persisted = []
@@ -485,11 +488,14 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
     def fake_popen(cmd, **kwargs):
         launched["cmd"] = cmd
         launched["env"] = kwargs.get("env") or {}
+        attempts.append((cmd[1], launched["env"]["H3_ZONOS3_FAST_STARTUP"]))
+        if fail_first and len(attempts) == 1:
+            return SimpleNamespace(poll=lambda: 1, returncode=1)
         return _FakeProc()
 
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: cap)
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": cap)
     monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304, ""))
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
@@ -497,6 +503,8 @@ def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, mo
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: persisted.append(True))
 
     srv.ensure_ready(lambda: None, evict=False)
+    modes = ["1", "0"] if fail_first else ["1"]
+    assert attempts == [(launched["cmd"][1], mode) for mode in modes]
     assert persisted == [True]
     assert "--precision" in launched["cmd"] and "nvfp4" in launched["cmd"]
     cmd = launched["cmd"]
@@ -541,7 +549,7 @@ def test_zonos3_explicit_vllm_on_rtx_pro_6000_blackwell(tmp_path: Path, monkeypa
 
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (12, 0))
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": (12, 0))
     monkeypatch.setattr(srv, "_ensure_vllm_venv", lambda _p: tmp_path / "vllm-venv" / "bin" / "python")
     monkeypatch.setattr(
         "h3_app.audio.serving.zonos3_client.ensure_zonos3_vllm_weights_local",
@@ -580,22 +588,107 @@ def test_zonos3_explicit_vllm_on_rtx_pro_6000_blackwell(tmp_path: Path, monkeypa
     srv.process = None
 
 
-def test_cleanup_zonos3_hf_history_removes_stale_hub_and_xet_caches(tmp_path: Path, monkeypatch):
-    from h3_app.audio.serving.zonos3_client import cleanup_zonos3_hf_history
+def test_zonos3_download_preserves_shared_caches_and_other_models(tmp_path, monkeypatch):
+    import sys
+    from h3_app.audio.serving import zonos3_client as client
 
-    hf_home = tmp_path / "hf_home"
-    stale_repo = hf_home / "hub" / "models--Zyphra--ZONOS3-Small"
-    stale_xet = hf_home / "xet"
-    stale_repo.mkdir(parents=True)
-    stale_xet.mkdir(parents=True)
-    (stale_repo / "dummy.safetensors").write_bytes(b"123")
-    (stale_xet / "chunk").write_bytes(b"456")
+    home = tmp_path / "home"
+    hf = home / ".cache" / "huggingface"
+    root = tmp_path / "models"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("HF_HOME", str(hf))
+    monkeypatch.setenv("H3_ZONOS3_MODELS", str(root))
+    for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        monkeypatch.setenv(key, str(hf / "hub"))
+    protected = [
+        hf / "hub/models--Zyphra--ZONOS3-Small/native",
+        hf / "hub/.locks/models--Zyphra--ZONOS3-Small/download.lock",
+        hf / "xet/chunk", root / "other-model/weights",
+    ]
+    for path in protected:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
 
-    monkeypatch.setenv("HF_HOME", str(hf_home))
-    removed = cleanup_zonos3_hf_history("Zyphra/ZONOS3-Small")
-    assert removed >= 2
-    assert not stale_repo.exists()
-    assert not stale_xet.exists()
+    def download(local_dir, cache_dir, **kwargs):
+        Path(cache_dir).mkdir()
+        (Path(local_dir) / ".cache").mkdir()
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=download))
+    model, codec = client.ensure_zonos3_vllm_weights_local(
+        _fake_runtime(tmp_path), "test/ZONOS3-Small-NVFP4", hf_token="test", ram=False,
+    )
+    assert all(path.read_bytes() == b"keep" for path in protected)
+    for folder in (model, codec):
+        assert not (folder / ".hf_cache").exists()
+        assert not (folder / ".cache").exists()
+
+
+def test_selected_gpu_capability_and_mask(monkeypatch):
+    from h3_app.audio.serving import config
+
+    monkeypatch.setattr(config, "_COMPUTE_CAP_CACHE", {})
+    calls = []
+
+    def probe(cmd, *, env, **kwargs):
+        ids = env["CUDA_VISIBLE_DEVICES"]
+        calls.append(ids)
+        return {"2": "9.0", "3": "12.0", "2,3": "9.0\n12.0"}[ids]
+
+    monkeypatch.setattr(config.subprocess, "check_output", probe)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert config.detect_gpu_compute_cap("1") == (12, 0)
+    assert config.detect_gpu_compute_cap("0") == (9, 0)
+    assert config.detect_gpu_compute_cap("1") == (12, 0)
+    assert config.detect_gpu_compute_cap("0,1") != (9, 0)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,2")
+    assert config.detect_gpu_compute_cap("1") == (9, 0)
+    assert calls == ["3", "2", "2,3", "2"]
+    with pytest.raises(H3Error):
+        config.visible_device_ids("2")
+
+
+def test_native_bulk_loader_orders_streams_and_drains_on_error(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import struct
+    import sys
+    from unittest.mock import MagicMock
+    from h3_app.audio.serving.zonos3_native import PinnedGpuBulkLoader
+
+    header = json.dumps({"weight": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]}}).encode()
+    path = tmp_path / "weights.safetensors"
+    path.write_bytes(struct.pack("<Q", len(header)) + header + b"ab")
+    events = []
+    torch = MagicMock()
+    torch.device.return_value.type = "cuda"
+    torch.cuda.device.return_value = nullcontext()
+    torch.cuda.current_stream.return_value = "allocation"
+    stream = torch.cuda.Stream.return_value
+    stream.wait_stream.side_effect = lambda source: events.append(("wait", source))
+    stream.synchronize.side_effect = lambda: events.append("drained")
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    loader = PinnedGpuBulkLoader(chunk_bytes=1, readers=1, slots=1)
+    loader._pool.shutdown()
+    loader._pool = MagicMock()
+    loader._pool.submit.return_value.result.side_effect = [None, IOError("read failed")]
+    torch.cuda.Event.return_value.record.side_effect = lambda _: events.append("copied")
+    with pytest.raises(IOError, match="read failed"):
+        loader.load_tensors_to_device(path, "cuda:0")
+    assert events == [("wait", "allocation"), "copied", "drained"]
+
+
+def test_native_revision_guard(monkeypatch):
+    from importlib import metadata
+    from h3_app.audio.serving import zonos3_native as native
+
+    from h3_requirements import ZONOS3_REF
+
+    assert native.FAST_STARTUP_REF == ZONOS3_REF
+    dist = SimpleNamespace(read_text=lambda _: json.dumps({"vcs_info": {"commit_id": "tested"}}))
+    monkeypatch.setattr(metadata, "distribution", lambda _: dist)
+    assert native._matches_native_revision("tested")
+    assert not native._matches_native_revision("different")
+    dist.read_text = lambda _: None
+    assert not native._matches_native_revision("tested")
 
 
 def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypatch):
@@ -705,7 +798,7 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
 
     # SM120 only has native support for NVFP4.
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (12, 0))
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": (12, 0))
     auto_srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_Q8))
     assert auto_srv.uses_vllm_omni is True
     assert auto_srv.take_engine_id == "vllm_omni:zonos3_small"
@@ -2781,6 +2874,7 @@ def test_zonos3_native_cached_snapshot_resolution_hot_manifest_and_bulk_windowin
     snap_zonos = repo_dir / "snapshots" / rev / "zonos3"
     snap_zonos.mkdir(parents=True)
 
+    monkeypatch.setattr(zonos3_native, "_hf_hub_dirs", lambda: [hub_root])
     monkeypatch.setenv("HF_HUB_CACHE", str(hub_root))
     monkeypatch.setenv("ZONOS3_CACHE", str(tmp_path / "zonos_cache"))
 
@@ -2800,6 +2894,10 @@ def test_zonos3_native_cached_snapshot_resolution_hot_manifest_and_bulk_windowin
     assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "q8") is None
     assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4", revision="custom-branch") is None
 
+    (repo_dir / "refs" / "main").write_text("incomplete", encoding="utf-8")
+    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small") is None
+    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", allow_stale=True) == resolved
+
     # 3. Ephemeral `/tmp` `HF_HOME` routes missing native cache downloads to persistent `cache_dir / "hf_hub"`
     rt = _fake_runtime(tmp_path)
     srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_Q8))
@@ -2817,7 +2915,7 @@ def test_zonos3_native_cached_snapshot_resolution_hot_manifest_and_bulk_windowin
     monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda: (9, 0))
+    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": (9, 0))
     monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (70000, 81920, ""))
     monkeypatch.setattr(

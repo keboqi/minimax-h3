@@ -44,30 +44,64 @@ MODEL_CHOICES = (
 DEFAULT_ZONOS3_MAX_STREAMS = 16
 DEFAULT_ZONOS3_KV_PAGES = 1024
 
-_COMPUTE_CAP_CACHE: tuple[bool, tuple[int, int] | None] = (False, None)
+_COMPUTE_CAP_CACHE: dict[tuple[str, str | None, str | None], tuple[int, int]] = {}
 
 
-def detect_gpu_compute_cap(*, refresh: bool = False) -> tuple[int, int] | None:
-    """Return ``(major, minor)`` CUDA compute capability for GPU 0 via ``nvidia-smi``, or ``None``."""
-    global _COMPUTE_CAP_CACHE
-    checked, cached = _COMPUTE_CAP_CACHE
-    if checked and not refresh:
-        return cached
-    detected: tuple[int, int] | None = None
+def visible_device_ids(devices: str) -> str:
+    """Compose logical device selection with the visibility mask inherited by the worker."""
+    selected = [part.strip() for part in devices.split(",")]
+    mask = os.getenv("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return ",".join(selected)
+    visible = [part.strip() for part in mask.split(",")]
+    if any(not i.isdecimal() or int(i) >= len(visible) or visible[int(i)] in ("", "-1") for i in selected):
+        raise H3Error(f"ZONOS3-Small devices {devices!r} are unavailable under CUDA_VISIBLE_DEVICES={mask!r}.")
+    return ",".join(visible[int(i)] for i in selected)
+
+
+def detect_gpu_compute_cap(devices: str = "0", *, refresh: bool = False) -> tuple[int, int] | None:
+    """Probe the selected devices in CUDA order without initializing CUDA in the app process."""
+    ids = visible_device_ids(devices)
+    key = (ids, os.getenv("CUDA_VISIBLE_DEVICES"), os.getenv("CUDA_DEVICE_ORDER"))
+    if not refresh and key in _COMPUTE_CAP_CACHE:
+        return _COMPUTE_CAP_CACHE[key]
+    _COMPUTE_CAP_CACHE.pop(key, None)
+    # CUDA ordinals can differ from nvidia-smi indices, even without a visibility mask.
+    probe = """
+import ctypes as c
+import sys
+cuda = c.CDLL("libcuda.so.1")
+if cuda.cuInit(0):
+    sys.exit(1)
+for ordinal in range(int(sys.argv[1])):
+    dev, major, minor = c.c_int(), c.c_int(), c.c_int()
+    if cuda.cuDeviceGet(c.byref(dev), ordinal) or cuda.cuDeviceComputeCapability(c.byref(major), c.byref(minor), dev):
+        sys.exit(1)
+    print(f"{major.value}.{minor.value}")
+"""
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", "0"],
-            text=True,
-            timeout=5,
-            stderr=subprocess.DEVNULL,
-        ).strip().splitlines()
-        if out:
-            parts = out[0].strip().split(".")
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                detected = (int(parts[0]), int(parts[1]))
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        detected = None
-    _COMPUTE_CAP_CACHE = (True, detected)
+            [sys.executable, "-c", probe, str(len(ids.split(",")))],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ids},
+            text=True, timeout=5, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", ids],
+                text=True, timeout=5, stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+    try:
+        caps = [tuple(map(int, line.strip().split("."))) for line in out.splitlines()]
+    except ValueError:
+        return None
+    if len(caps) != len(ids.split(",")) or any(len(cap) != 2 for cap in caps):
+        return None
+    # A native multi-device worker requires Hopper on every selected device.
+    detected = next((cap for cap in caps if cap != (9, 0)), caps[0])
+    _COMPUTE_CAP_CACHE[key] = detected
     return detected
 
 
@@ -83,7 +117,7 @@ def supports_sm120_native(cap: tuple[int, int] | None, precision: str, devices: 
 def recommended_local_backend(precision: str = PRECISION_NVFP4, devices: str = "0") -> str:
     if not sys.platform.startswith("linux"):
         return BACKEND_REMOTE
-    cap = detect_gpu_compute_cap()
+    cap = detect_gpu_compute_cap(devices)
     if cap is None or cap == (9, 0) or supports_sm120_native(cap, precision, devices):
         return BACKEND_ZONOS3_SERVE
     return BACKEND_VLLM_OMNI

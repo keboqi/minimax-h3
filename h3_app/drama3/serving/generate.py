@@ -691,7 +691,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     for chunk in chunks:
         if chunk.index in forced_indices:
             continue
-        saved = take_store.load_take(store, keys[chunk.index])
+        saved = take_store.load_render_take(store, keys[chunk.index])
         if saved is not None:
             try:
                 check = audio.check_take(*saved, expected_seconds(chunk.text),
@@ -823,6 +823,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
 
             def _apply_aligned_timing(take: Take, bounds, words) -> None:
                 if using_zonos3 and not cache_only:
+                    derived = take_store.trimmed_key(keys[take.chunk.index], take.samples, take.rate)
                     bounds, words, trimmed = alignment_mod.trim_trailing_voice_after_alignment(
                         take, bounds, words, root=store
                     )
@@ -833,7 +834,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                                 max_seconds=budget(take.chunk) / server_fps,
                             )
                         try:
-                            take_store.save_take(store, keys[take.chunk.index], take.wav)
+                            take_store.save_take(store, derived, take.wav)
                         except OSError:
                             pass
                 take.line_bounds = bounds

@@ -60,6 +60,7 @@ from .config import (
     PRECISION_BF16,
     Zonos3ServingSettings,
     detect_gpu_compute_cap,
+    visible_device_ids,
     load_zonos3_settings,
     supports_sm120_native,
 )
@@ -385,81 +386,6 @@ def zonos3_models_root(runtime) -> Path:
     return runtime.comfy_dir / "models" / "zonos3_serving"
 
 
-def _hf_cache_roots() -> list[Path]:
-    roots: list[Path] = []
-    for env_key in ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE"):
-        raw = os.getenv(env_key, "").strip()
-        if raw:
-            p = Path(raw).expanduser()
-            if p not in roots:
-                roots.append(p)
-    default_hf = Path.home() / ".cache" / "huggingface"
-    if default_hf not in roots:
-        roots.append(default_hf)
-    return roots
-
-
-def cleanup_zonos3_hf_history(repo_id: str, *, log: Callable[[str], None] = lambda _m: None) -> int:
-    """Remove stacked/stale Hugging Face Hub & Xet cache entries for ZONOS3-Small to reclaim disk."""
-    repo_slug_lower = ("models--" + str(repo_id or ZONOS3_HF_REPO).strip().replace("/", "--")).lower()
-    removed = 0
-    targets: list[Path] = []
-    for base in _hf_cache_roots():
-        for hub_dir in (base / "hub", base):
-            if hub_dir.is_dir():
-                try:
-                    for entry in hub_dir.iterdir():
-                        low = entry.name.lower()
-                        if low == repo_slug_lower or ("zonos3" in low and low.startswith("models--")):
-                            if entry not in targets:
-                                targets.append(entry)
-                except OSError:
-                    pass
-            locks_dir = hub_dir / ".locks"
-            if locks_dir.is_dir():
-                try:
-                    for entry in locks_dir.iterdir():
-                        low = entry.name.lower()
-                        if low == repo_slug_lower or "zonos3" in low:
-                            if entry not in targets:
-                                targets.append(entry)
-                except OSError:
-                    pass
-        xet_dir = base / "xet"
-        if xet_dir.exists() and xet_dir not in targets:
-            targets.append(xet_dir)
-    for target in targets:
-        if target.exists():
-            try:
-                shutil.rmtree(target, ignore_errors=True)
-                removed += 1
-                log(f"Cleaned stale cache: {target}")
-            except OSError:
-                pass
-    return removed
-
-
-def _prune_outdated_zonos3_models(root: Path, keep_names: set[str], *, log: Callable[[str], None]) -> None:
-    """Remove outdated/previous ZONOS3-Small checkpoint directories under `root` so old models never stack."""
-    if not root.is_dir():
-        return
-    for entry in root.iterdir():
-        if entry.name.startswith(".") or entry.name in keep_names:
-            continue
-        if entry.is_dir() or entry.is_symlink():
-            try:
-                if entry.is_symlink():
-                    target = entry.resolve()
-                    entry.unlink(missing_ok=True)
-                    if target.is_dir() and "/dev/shm/" in target.as_posix():
-                        shutil.rmtree(target, ignore_errors=True)
-                else:
-                    shutil.rmtree(entry, ignore_errors=True)
-                log(f"Removed outdated ZONOS3 model directory: {entry}")
-            except OSError:
-                pass
-
-
 def _ensure_zac1_teacher_config(codec_dir: Path) -> None:
     """Ensure `Zyphra/ZAC-1-hf/config.json` exposes `teacher` (aliased from `semantic_model_config`)
     for `vllm_omni.model_executor.models.zonos3_small.codec_encoder`."""
@@ -487,7 +413,7 @@ def ensure_zonos3_vllm_weights_local(
 ) -> tuple[Path, Path]:
     """Download only the needed HF safetensors + ZAC-1 codec into local/RAM storage for vLLM-Omni.
 
-    Cleans stale HF Hub / Xet history caches first so repeated runs never stack >200 GB on disk,
+    Only cleans the temporary download caches inside the selected model directory,
     skips unused `gguf/`, `lm/`, and `autoencoder/` subdirs from `Zyphra/ZONOS3-Small`, and routes
     into `/dev/shm` RAM disk on Colab when space permits.
     """
@@ -541,14 +467,11 @@ def ensure_zonos3_vllm_weights_local(
         return candidate_local.resolve(), codec_dir.resolve()
 
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_or_path).strip("_") or "zonos3_small"
-    _prune_outdated_zonos3_models(root, {"zac1_hf", slug}, log=_report)
     model_dir = root / slug
     model_marker = model_dir / ZONOS3_COMPLETE_MARKER
     if not model_marker.is_file():
         with worker_env.setup_lock(root / f".{slug}.lock"):
             if not model_marker.is_file():
-                # Clear stacked HF Hub / Xet history downloads first to reclaim disk space.
-                cleanup_zonos3_hf_history(repo_or_path, log=_report)
                 shutil.rmtree(model_dir / ".cache", ignore_errors=True)
                 shutil.rmtree(model_dir / ".hf_cache", ignore_errors=True)
                 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
@@ -576,8 +499,6 @@ def ensure_zonos3_vllm_weights_local(
                         shutil.rmtree(model_cache, ignore_errors=True)
                         shutil.rmtree(model_dir / ".cache", ignore_errors=True)
                     model_marker.write_text(f"{repo_or_path}\n", encoding="utf-8")
-                # Drop Xet chunk cache after weights are materialized into local_dir so disk isn't doubled.
-                cleanup_zonos3_hf_history(repo_or_path, log=_report)
                 _report(f"ZONOS3-Small weights ready at {model_dir} ({_vram_disk_summary(root)})")
 
     # Ensure `wave_encoder.safetensors` is present if declared in `config.json` (protects 3rd-party
@@ -1372,7 +1293,7 @@ if marker not in txt:
     def _effective_local_backend(self, progress: Callable[[str], None]) -> str:
         if self.settings.backend == BACKEND_VLLM_OMNI:
             return BACKEND_VLLM_OMNI
-        cap = detect_gpu_compute_cap()
+        cap = detect_gpu_compute_cap(self.settings.devices)
         if supports_sm120_native(cap, self.settings.precision, self.settings.devices):
             return BACKEND_ZONOS3_SERVE
         if cap is not None and cap != (9, 0):
@@ -1475,7 +1396,7 @@ if marker not in txt:
             vllm_prequant = False
             vllm_stage_init_timeout = max(300, int(os.getenv("H3_ZONOS3_STAGE_INIT_TIMEOUT", "1800") or "1800"))
             vllm_overrides: dict[str, Any] = {}
-            max_attempts = 2 if target_backend == BACKEND_VLLM_OMNI else 1
+            max_attempts = 2
 
             if target_backend == BACKEND_VLLM_OMNI:
                 vllm_python = self._ensure_vllm_venv(_emit)
@@ -1499,7 +1420,7 @@ if marker not in txt:
                 env["VLLM_CACHE_ROOT"] = str(self.cache_dir / "vllm")
                 env["FLASHINFER_WORKSPACE_BASE"] = str(self.cache_dir / "flashinfer")
                 if self.settings.devices:
-                    env["CUDA_VISIBLE_DEVICES"] = str(self.settings.devices)
+                    env["CUDA_VISIBLE_DEVICES"] = visible_device_ids(self.settings.devices)
                 if not self._vllm_mps_requested():
                     env.pop("CUDA_MPS_PIPE_DIRECTORY", None)
                     env.pop("CUDA_MPS_LOG_DIRECTORY", None)
@@ -1508,11 +1429,14 @@ if marker not in txt:
                     self._ensure_vllm_prequant_backbone_patch(vllm_python, _emit)
                 log_path = self.data_dir / "zonos3_vllm_omni.log"
             else:
-                from .zonos3_native import resolve_cached_native_dir
+                from .zonos3_native import fast_startup_enabled, resolve_cached_native_dir
 
                 python = self._ensure_venv(_emit)
+
+                if not fast_startup_enabled(env):
+                    max_attempts = 1
                 model_artifact = self.settings.native_artifact
-                cap = detect_gpu_compute_cap()
+                cap = detect_gpu_compute_cap(self.settings.devices)
                 is_sm120 = supports_sm120_native(cap, self.settings.precision, self.settings.devices)
                 entry_script = "zonos3_sm120.py" if is_sm120 else "zonos3_native.py"
                 entry = [str(Path(__file__).with_name(entry_script).resolve())]
@@ -1655,6 +1579,13 @@ if marker not in txt:
                                 tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1600:]
                             except OSError:
                                 pass
+                        if target_backend == BACKEND_ZONOS3_SERVE and attempt + 1 < max_attempts:
+                            _emit(f"Native startup exited ({self.process.returncode}). Retrying once "
+                                  "with upstream loading and warmup.")
+                            env = {**env, "H3_ZONOS3_FAST_STARTUP": "0"}
+                            self.process = None
+                            retry_needed = True
+                            break
                         if target_backend == BACKEND_VLLM_OMNI and attempt + 1 < max_attempts:
                             current_moe = str(
                                 vllm_overrides.get("moe_backend_override")

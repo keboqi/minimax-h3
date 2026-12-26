@@ -46,6 +46,8 @@ EXPERT_FILE_BY_PRECISION: dict[str, str] = {
     "bf16": "lm_experts_bf16.safetensors",
     "nvfp4": "lm_experts_nvfp4.safetensors",
 }
+# Revalidate the patched internals before extending support to another upstream revision.
+FAST_STARTUP_REF = "afdf4d000d1423b11fca777fa0a9ed2958ef740c"
 HOT_FILES_MANIFEST = "hot_files.json"
 
 
@@ -93,6 +95,7 @@ def resolve_cached_native_dir(
     revision: str | None = None,
     *,
     extra_roots: tuple[Path, ...] = (),
+    allow_stale: bool = False,
 ) -> Path | None:
     """Resolve a complete local `zonos3/` native artifact directory without importing `huggingface_hub`."""
     raw = str(artifact or "").strip()
@@ -133,6 +136,12 @@ def resolve_cached_native_dir(
                         candidates.append(repo_dir / "snapshots" / sha / "zonos3")
                 except OSError:
                     pass
+                if candidates and is_complete_native_dir(candidates[0], precision):
+                    return candidates[0].resolve()
+                if not allow_stale:
+                    return None
+            elif not allow_stale:
+                continue
             snaps = repo_dir / "snapshots"
             if snaps.is_dir():
                 try:
@@ -635,6 +644,10 @@ class PinnedGpuBulkLoader:
                 out[name] = t
 
         windows = self.coalesce_windows([(e[0], e[1], e[2]) for e in entries], self.chunk_bytes)
+        copy_stream = torch.cuda.Stream(dev) if is_cuda else None
+        if copy_stream is not None:
+            # The allocator can recycle storage still in use on the allocating stream.
+            copy_stream.wait_stream(torch.cuda.current_stream(dev))
         fd = os.open(rp, os.O_RDONLY)
         if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
             try:
@@ -642,7 +655,6 @@ class PinnedGpuBulkLoader:
             except OSError:
                 pass
 
-        copy_stream = torch.cuda.Stream(dev) if is_cuda else None
         events: list[Any] = [None] * self.slots
         in_flight: collections.deque[
             tuple[int, int, list[tuple[str, int, int, int]], concurrent.futures.Future]
@@ -691,6 +703,7 @@ class PinnedGpuBulkLoader:
                 _drain_oldest()
             if copy_stream is not None:
                 copy_stream.synchronize()
+                copy_stream = None
             if dtype_map:
                 with ctx:
                     for _off, _nbytes, name, src_dt, _shape, dst_dt in entries:
@@ -699,6 +712,9 @@ class PinnedGpuBulkLoader:
         finally:
             concurrent.futures.wait([f for *_, f in in_flight])
             os.close(fd)
+            if copy_stream is not None:
+                # A read/copy failed with DMA still using the pinned ring.
+                copy_stream.synchronize()
         return out, metadata
 
 
@@ -1334,11 +1350,29 @@ def install_fast_startup(
     return phase_durations
 
 
+def fast_startup_enabled(env) -> bool:
+    return env.get("H3_ZONOS3_FAST_STARTUP", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _matches_native_revision(expected: str) -> bool:
+    """Check the installed VCS commit recorded by pip/uv before replacing upstream internals."""
+    from importlib import metadata
+
+    try:
+        source = json.loads(metadata.distribution("zonos3").read_text("direct_url.json") or "{}")
+        return bool(expected) and source.get("vcs_info", {}).get("commit_id") == expected
+    except (metadata.PackageNotFoundError, OSError, ValueError, AttributeError):
+        return False
+
+
 def main(argv: list[str] | None = None, *, require_sm120: bool = False) -> None:
     t_boot = time.monotonic()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     verbose_timing = os.environ.get("H3_ZONOS3_TIMING", "").strip() == "1"
-    fast_enabled = os.environ.get("H3_ZONOS3_FAST_STARTUP", "1").strip().lower() not in {"0", "false", "no", "off"}
+    fast_enabled = fast_startup_enabled(os.environ)
+    if fast_enabled and not _matches_native_revision(FAST_STARTUP_REF):
+        print("[zonos3-native] Unverified upstream revision. Using upstream loading and warmup.", flush=True)
+        fast_enabled = False
 
     def _stamp(msg: str) -> None:
         if verbose_timing:
@@ -1354,6 +1388,7 @@ def main(argv: list[str] | None = None, *, require_sm120: bool = False) -> None:
     prefetcher: ColdRebootPrefetcher | None = None
     page_cached = False
     if local_dir is not None:
+        print(f"[zonos3-native] Using cached artifact {local_dir}", flush=True)
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         exp_file = local_dir / EXPERT_FILE_BY_PRECISION.get(early_precision, "lm_dense.safetensors")
         page_cached = is_file_page_cached(exp_file)

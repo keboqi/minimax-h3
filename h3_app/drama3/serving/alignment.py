@@ -61,12 +61,16 @@ def trim_trailing_voice_after_alignment(take, bounds, words, root=None):
 
     lo = min(len(samples), max(1, int(round(last_end * rate))))
     hi = min(len(samples), max(lo + 1, int(round((last_end + TRAILING_VOICE_CUT_WINDOW_SECONDS) * rate))))
-    win = max(1, int(round(0.010 * rate)))
-    step = max(1, int(round(0.002 * rate)))
-    best_idx = min(
-        range(lo, hi + 1, step),
-        key=lambda idx: float(np.mean(np.square(samples[max(0, idx - win // 2) : min(len(samples), idx + win // 2)]))),
-    )
+    # A sustained vowel or a late consonant may extend past the alignment.
+    # Only cut in a quiet gap of at least 30 ms before the next audible event.
+    frame = max(1, round(rate * 0.005))
+    window = samples[lo:hi]
+    frames = window[:len(window) // frame * frame].reshape(-1, frame)
+    quiet = np.mean(frames.astype(np.float64) ** 2, axis=1) < 10 ** (audio.SILENCE_DBFS / 10)
+    gap = next(((a, b) for a, b in audio.frame_runs(quiet) if (b - a) * frame >= round(0.030 * rate)), None)
+    if gap is None:
+        return bounds, words, False
+    best_idx = lo + (gap[0] + gap[1]) * frame // 2
     trimmed = np.array(samples[:best_idx], dtype=np.float32, copy=True)
     fade = min(int(round(audio.EDGE_FADE_SECONDS * rate)), len(trimmed))
     if fade > 0:
@@ -79,6 +83,10 @@ def trim_trailing_voice_after_alignment(take, bounds, words, root=None):
         rate,
         shorten_internal_pauses=not has_zonos3_pause_tags(text),
     )
+    # Retidying can shift the leading edge or shorten an internal pause. Never
+    # reuse timestamps unless the aligned prefix survives PCM quantization.
+    if len(new_tidied) < lo or not np.allclose(new_tidied[:lo], samples[:lo], atol=2 / 32768, rtol=0):
+        return bounds, words, False
     new_dur = len(new_tidied) / rate
     lines = [spoken_text(line) for line in getattr(take.chunk, "lines", None) or (text,)]
     raw_words = [[{"text": w, "start": min(a, new_dur), "end": min(b, new_dur)} for w, a, b in line] for line in words]
@@ -388,7 +396,7 @@ def repair_result(path, runtime, *, free_gpu, hf_token=None):
             placement = chunk.get("alignment")
             if not placement:
                 raise ValueError("Remix once with saved takes to enable repair for this older result")
-            saved = takes.load_take(root, str(chunk.get("take", "")))
+            saved = takes.load_render_take(root, str(chunk.get("take", "")))
             if saved is None:
                 raise ValueError("saved take is missing; generate speech again")
             samples, rate = saved

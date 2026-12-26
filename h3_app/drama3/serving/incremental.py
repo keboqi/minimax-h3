@@ -59,7 +59,7 @@ def migrate_lines(previous_result, root, wanted, references, sampling, budget, *
         missing = [key for key in entries if key in wanted and not (root / f"{key}.wav").is_file()]
         if not missing:
             continue
-        saved = takes.load_take(root, chunk["take"])
+        saved = takes.load_render_take(root, chunk["take"])
         if saved is None:
             continue
         samples, rate = saved

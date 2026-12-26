@@ -111,7 +111,8 @@ class AlignmentTests(unittest.TestCase):
         model.forced_aligner.align.return_value = [[SimpleNamespace(text="Yes", start_time=.2, end_time=.8)]]
         with patch.object(worker, "_asr", return_value=model):
             self.assertEqual(worker.handle({"op": "align_lines", "audio": "take.wav", "lines": ["Yes!"]}),
-                             {"bounds": [(.2, .8)], "words": [[{"text": "Yes", "start": .2, "end": .8}]]})
+                             {"bounds": [(.2, .8)], "words": [[{"text": "Yes", "start": .2, "end": .8}]],
+                              "language": "English"})
         self.assertEqual(model.forced_aligner.align.call_args.kwargs["text"], "Yes!")
 
     def test_cache_tracks_audio_and_line_boundaries(self):
@@ -347,6 +348,29 @@ class AlignmentTests(unittest.TestCase):
         words = {}
         generate._render_ast(tree, {id(speech): [chunk]}, {0: take}, {}, 2000, words=words)
         self.assertEqual(words[0], [[("Hello", 200, 1600)]])
+
+    def test_zonos3_preserves_sustained_final_vowel_and_original_take(self):
+        from h3_app.drama3.serving import alignment, audio, takes
+
+        rate = 16000
+        raw = (0.22 * np.sin(2 * np.pi * 220 * np.arange(rate) / rate)).astype(np.float32)
+        chunk = Chunk(0, "Speaker 0", "Hello", (), ("Hello",))
+        take = generate.Take(chunk, raw, rate, 1, None, audio.encode_wav(raw, rate))
+        _, _, trimmed = alignment.trim_trailing_voice_after_alignment(
+            take, [(0, rate // 2)], [[("Hello", 0.0, 0.50)]],
+        )
+        self.assertFalse(trimmed)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            takes.save_take(root, "key", take.wav)
+            original = takes.load_take(root, "key")
+            derived = takes.trimmed_key("key", *original)
+            takes.save_take(root, derived, audio.encode_wav(raw[:rate // 2], rate))
+            self.assertEqual(len(takes.load_take(root, "key")[0]), rate)
+            self.assertEqual(len(takes.load_render_take(root, "key")[0]), rate // 2)
+            takes.save_take(root, "key", audio.encode_wav(-raw, rate))
+            self.assertEqual(len(takes.load_render_take(root, "key")[0]), rate)
+            self.assertNotEqual(takes.trimmed_key("key", -original[0], rate), derived)
 
     def test_trim_trailing_voice_after_alignment_cuts_random_tail_and_preserves_saved_alignment(self):
         from h3_app.drama3.serving.alignment import (
