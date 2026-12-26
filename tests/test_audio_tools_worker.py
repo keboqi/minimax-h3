@@ -319,6 +319,340 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(second["model_path"], str(model_dir / worker_module.T5GEMMA_SUBFOLDER))
         self.assertEqual(patched["model"]["pretransform"], {"pretransform_ckpt_path": str(model_dir / "vae.ckpt")})
 
+    def test_pure_filesystem_voice_design_snapshot_resolution_skips_hub_import(self):
+        cache = worker_module.voice_design_cache(self.root)
+        self.assertIsNone(worker_module.resolve_voice_design_snapshot(cache))
+
+        repo = cache / "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+        rev = "5ecdb67327fd37bb2e042aab12ff7391903235d3"
+        snap = repo / "snapshots" / rev
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text(rev, encoding="utf-8")
+        (snap / "speech_tokenizer").mkdir(parents=True)
+        for rel in ("config.json", "model.safetensors", "speech_tokenizer/config.json"):
+            (snap / rel).write_text("{}", encoding="utf-8")
+        # Incomplete until speech_tokenizer/model.safetensors exists.
+        self.assertIsNone(worker_module.resolve_voice_design_snapshot(cache))
+        (snap / "speech_tokenizer" / "model.safetensors").write_text("x", encoding="utf-8")
+        self.assertEqual(worker_module.resolve_voice_design_snapshot(cache), snap.resolve())
+
+        # Worker.load_voice_design uses the resolved local directory without calling huggingface_hub.snapshot_download.
+        model = Mock()
+        qwen = SimpleNamespace(Qwen3TTSModel=Mock())
+        qwen.Qwen3TTSModel.from_pretrained.return_value = model
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+            bfloat16="bf16",
+            float16="fp16",
+            inference_mode=nullcontext,
+        )
+        hub = SimpleNamespace(snapshot_download=Mock(side_effect=AssertionError("should not call snapshot_download")))
+        worker = worker_module.Worker(self.root)
+        with patch.dict(
+            sys.modules,
+            {"qwen_tts": qwen, "torch": fake_torch, "huggingface_hub": hub, "flash_attn": None},
+        ), patch("builtins.print"):
+            worker.load_voice_design()
+        hub.snapshot_download.assert_not_called()
+        qwen.Qwen3TTSModel.from_pretrained.assert_called_once_with(
+            str(snap.resolve()), device_map="cuda:0", dtype="bf16", attn_implementation="sdpa"
+        )
+
+    def test_parallel_pipelined_writes_preserve_order_and_per_item_errors(self):
+        from h3_app.audio_serving import serve_batches
+
+        items = [{"id": i, "bad_write": i == 5} for i in range(10)]
+        infer_batches = []
+
+        def infer(batch):
+            infer_batches.append([row["id"] for row in batch])
+            return [f"out-{row['id']}" for row in batch]
+
+        def write(item, result):
+            if item["bad_write"]:
+                raise ValueError("corrupt pcm")
+            return result
+
+        with patch("traceback.print_exc"):
+            reply = serve_batches(
+                items,
+                plan=lambda row: ("g", 4, row["id"]),
+                infer=infer,
+                write=write,
+                keep_going=True,
+                write_workers=4,
+            )
+        self.assertEqual(infer_batches, [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]])
+        self.assertEqual(
+            reply["outputs"],
+            [None if i == 5 else f"out-{i}" for i in range(10)],
+        )
+        self.assertIn("corrupt pcm", reply["errors"][5])
+        self.assertTrue(all(reply["errors"][i] == "" for i in range(10) if i != 5))
+
+    def test_concurrent_callers_coalesce_into_shared_gpu_batches_with_isolated_errors(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        from h3_app import audio_tools
+        from h3_app.config import RuntimeConfig
+        from h3_app.jobs import CURRENT_JOB, JobCancelled
+
+        runtime = RuntimeConfig(self.root, "http://x", self.root / "ComfyUI", self.root / "m.json", self.root / "out")
+        gate = threading.Event()
+        first_entered = threading.Event()
+        seen_requests = []
+
+        class CoalescingFakeWorker:
+            label = "Audio Tools"
+            log_path = self.root / "worker.log"
+            loaded = {"voice_design"}
+
+            def running(self):
+                return True
+
+            def stop(self):
+                pass
+
+            def request(self, payload, timeout, report=None):
+                seen_requests.append(payload)
+                if len(seen_requests) == 1:
+                    first_entered.set()
+                    gate.wait(timeout=5.0)
+                if "items" in payload:
+                    outs, errs = [], []
+                    for item in payload["items"]:
+                        if item.get("text") == "FAIL":
+                            outs.append(None)
+                            errs.append("RuntimeError: bad clip")
+                        else:
+                            outs.append(item["output"])
+                            errs.append("")
+                    return {"ok": True, "loaded": ["voice_design"], "outputs": outs, "errors": errs}
+                return {"ok": True, "loaded": ["voice_design"], "outputs": [payload["output"]]}
+
+        fake_worker = CoalescingFakeWorker()
+
+        with (
+            patch("h3_app.audio_tools.supports_local_gpu", return_value=True),
+            patch("h3_app.audio_tools._worker_for", return_value=fake_worker),
+            patch("h3_app.gpu_runtime.persist_caches"),
+            patch.dict(os.environ, {"H3_QWEN_VOICE_BATCH_SIZE": "16", "H3_AUDIO_COALESCE_MS": "0"}),
+        ):
+            audio_tools.stop()
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                # Thread 0 occupies the GPU while threads 1..4 arrive concurrently (single-item + multi-item + failing single-item).
+                f0 = pool.submit(
+                    audio_tools.run,
+                    "voice_design",
+                    {"text": "warmup", "description": "warm", "language": "English", "output": "w0.wav"},
+                    runtime,
+                    free_gpu=lambda: None,
+                )
+                self.assertTrue(first_entered.wait(timeout=5.0))
+
+                f1 = pool.submit(
+                    audio_tools.run,
+                    "voice_design",
+                    {"text": "hello", "description": "bright", "language": "English", "output": "c1.wav"},
+                    runtime,
+                    free_gpu=lambda: None,
+                )
+                f2 = pool.submit(
+                    audio_tools.run,
+                    "voice_design",
+                    {
+                        "items": [
+                            {"text": "two-a", "description": "calm", "language": "English", "output": "c2a.wav"},
+                            {"text": "two-b", "description": "calm", "language": "English", "output": "c2b.wav"},
+                        ]
+                    },
+                    runtime,
+                    free_gpu=lambda: None,
+                )
+                f3 = pool.submit(
+                    audio_tools.run,
+                    "voice_design",
+                    {"text": "FAIL", "description": "broken", "language": "English", "output": "c3.wav"},
+                    runtime,
+                    free_gpu=lambda: None,
+                )
+
+                # Also verify a queued caller whose job cancels before dispatch exits cleanly without killing peers!
+                cancelled_ev = threading.Event()
+
+                class _FakeJob:
+                    cancelled = cancelled_ev
+
+                    def check(self):
+                        if self.cancelled.is_set():
+                            raise JobCancelled("caller cancelled")
+
+                def _cancelled_caller():
+                    tok = CURRENT_JOB.set(_FakeJob())
+                    try:
+                        return audio_tools.run(
+                            "voice_design",
+                            {"text": "bye", "description": "soft", "language": "English", "output": "c4.wav"},
+                            runtime,
+                            free_gpu=lambda: None,
+                        )
+                    finally:
+                        CURRENT_JOB.reset(tok)
+
+                f4 = pool.submit(_cancelled_caller)
+                time.sleep(0.03)
+                cancelled_ev.set()
+                with self.assertRaises(JobCancelled):
+                    f4.result(timeout=5.0)
+
+                gate.set()
+                self.assertEqual(f0.result(timeout=5.0)["outputs"], ["w0.wav"])
+                self.assertEqual(f1.result(timeout=5.0)["outputs"], ["c1.wav"])
+                r2 = f2.result(timeout=5.0)
+                self.assertEqual(r2["outputs"], ["c2a.wav", "c2b.wav"])
+                self.assertEqual(r2["errors"], ["", ""])
+                with self.assertRaises(audio_tools.RequestFailed):
+                    f3.result(timeout=5.0)
+
+        # Request 1 was warmup; Request 2 coalesced f1 (1 item) + f2 (2 items) + f3 (1 item) = 4 items into ONE GPU batch!
+        self.assertEqual(len(seen_requests), 2)
+        self.assertEqual(len(seen_requests[1]["items"]), 4)
+        self.assertTrue(seen_requests[1]["keep_going"])
+
+    @unittest.skipIf(torch is None, "torch is needed")
+    def test_direct_safetensors_loader_streams_multi_window_and_casts_dtypes_accurately(self):
+        from h3_app.audio_serving import DirectSafetensorsLoader
+
+        try:
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("safetensors is needed")
+
+        src = {
+            "model.big": torch.linspace(-2.5, 2.5, steps=600_000, dtype=torch.float32).reshape(600, 1000),
+            "pretransform.model.decoder.w": torch.arange(1024, dtype=torch.float32).reshape(32, 32) / 32.0,
+            "pretransform.model.encoder.unused": torch.ones((64, 64), dtype=torch.float32),
+            "tokens": torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+        }
+        st_path = self.root / "test_weights.safetensors"
+        save_file(src, str(st_path))
+
+        # Use a 1 MiB chunk size so model.big (2.4 MB) spans 3 coalesced read windows.
+        with DirectSafetensorsLoader(device="cpu", chunk_bytes=1 << 20, readers=3, slots=4) as loader:
+            loaded = loader.load_tensors(
+                st_path,
+                keep=lambda name: not name.startswith("pretransform.model.encoder."),
+                dtype_for=lambda name, dt: (
+                    torch.bfloat16 if (name.startswith("model.") and dt.is_floating_point) else dt
+                ),
+            )
+        self.assertNotIn("pretransform.model.encoder.unused", loaded)
+        self.assertEqual(loaded["model.big"].dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(loaded["model.big"], src["model.big"].to(torch.bfloat16)))
+        self.assertEqual(loaded["pretransform.model.decoder.w"].dtype, torch.float32)
+        self.assertTrue(torch.equal(loaded["pretransform.model.decoder.w"], src["pretransform.model.decoder.w"]))
+        self.assertTrue(torch.equal(loaded["tokens"], src["tokens"]))
+
+    @unittest.skipIf(torch is None, "torch is needed")
+    def test_stable_audio_prompt_conditioner_deduplicates_identical_prompts_and_restores_tf32(self):
+        calls = []
+
+        class FakePromptCond:
+            def forward(self, inputs, device):
+                calls.append(list(inputs))
+                n = len(inputs)
+                emb = torch.stack([torch.full((4, 8), float(len(s))) for s in inputs], dim=0)
+                mask = torch.ones((n, 4), dtype=torch.bool)
+                return emb, mask
+
+        cond = SimpleNamespace(conditioners={"prompt": FakePromptCond()})
+        worker_module._wrap_stable_audio_conditioner(cond)
+        prompt_cond = cond.conditioners["prompt"]
+
+        # 4 takes of "rain" + 2 takes of "thunder storm" -> only 2 unique prompts encoded!
+        emb, mask = prompt_cond.forward(["rain", "rain", "thunder storm", "rain"], "cuda:0")
+        self.assertEqual(calls, [["rain", "thunder storm"]])
+        self.assertEqual(tuple(emb.shape), (4, 4, 8))
+        self.assertEqual([float(emb[i, 0, 0]) for i in range(4)], [4.0, 4.0, 13.0, 4.0])
+        self.assertEqual(tuple(mask.shape), (4, 4))
+
+        # Repeat call hits LRU cache with 0 new encoder forwards.
+        emb2, _ = prompt_cond.forward(["rain"], "cuda:0")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(float(emb2[0, 0, 0]), 4.0)
+
+    def test_configure_stable_audio_attention_disables_flash_and_flex_compile_when_off(self):
+        fake_tf = SimpleNamespace(
+            flash_attn_func=object(),
+            flash_attn_kvpacked_func=object(),
+            flash_attn_varlen_func=object(),
+            flex_attention_compiled=object(),
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "stable_audio_tools": types.ModuleType("stable_audio_tools"),
+                "stable_audio_tools.models": types.ModuleType("stable_audio_tools.models"),
+                "stable_audio_tools.models.transformer": fake_tf,
+            },
+        ):
+            worker_module._configure_stable_audio_attention(False)
+        self.assertIsNone(fake_tf.flash_attn_func)
+        self.assertIsNone(fake_tf.flash_attn_kvpacked_func)
+        self.assertIsNone(fake_tf.flash_attn_varlen_func)
+        self.assertIsNone(fake_tf.flex_attention_compiled)
+
+    @unittest.skipIf(torch is None, "torch is needed")
+    def test_qwen_fast_subtalker_matches_upstream_greedy_generation_bit_for_bit(self):
+        worker_module._install_lazy_qwen_core()
+        try:
+            import qwen_tts  # noqa: F401
+            from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSTalkerConfig
+            from qwen_tts.core.models.modeling_qwen3_tts import (
+                Qwen3TTSTalkerCodePredictorModelForConditionalGeneration,
+            )
+        except ImportError:
+            self.skipTest("qwen_tts is only installed in audio-tools-venv")
+
+        tcfg = Qwen3TTSTalkerConfig(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            num_code_groups=16,
+            vocab_size=256,
+            code_predictor_config={
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 5,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "num_code_groups": 16,
+                "vocab_size": 128,
+                "layer_types": ["full_attention"] * 5,
+            },
+        )
+        torch.manual_seed(7)
+        cp = Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(
+            config=tcfg.code_predictor_config, talker_config=tcfg
+        ).eval()
+        inp = torch.randn(6, 2, 128)
+        with torch.inference_mode():
+            expected = cp.generate(
+                inputs_embeds=inp,
+                max_new_tokens=15,
+                do_sample=False,
+                output_hidden_states=True,
+                return_dict_in_generate=True,
+            ).sequences
+            actual = worker_module._fast_subtalker_predict(cp, inp, do_sample=False)
+        self.assertTrue(torch.equal(expected, actual))
+
 
 if __name__ == "__main__":
     unittest.main()

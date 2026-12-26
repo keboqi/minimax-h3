@@ -81,10 +81,23 @@ class ResidentWorker(_ResidentWorker):
 
 
 _SLOT = WorkerSlot()
+_REAL_RESIDENT_WORKER = ResidentWorker
+_BATCHER = None
+
+
+def _batcher():
+    global _BATCHER
+    if _BATCHER is None:
+        from h3_app.audio_serving import ConcurrentBatcher
+
+        _BATCHER = ConcurrentBatcher()
+    return _BATCHER
 
 
 def stop() -> bool:
     """Exit the resident worker; process exit returns all of its VRAM. True if one was running."""
+    if _BATCHER is not None:
+        _BATCHER.reset()
     return _SLOT.stop()
 
 
@@ -142,17 +155,30 @@ def _worker_for(model: str, runtime, *, free_gpu, hf_token: str | None, evict: b
 
 
 def run(model: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = None) -> dict:
-    """Send one request to the resident worker, starting it and fetching weights as needed."""
+    """Send one request to the resident worker, coalescing concurrent callers into shared GPU batches."""
     if not supports_local_gpu(model):
         raise H3Error(CPU_ONLY_MESSAGE)
-    from h3_app.jobs import JOBS
+    from h3_app.jobs import CURRENT_JOB, JOBS, check_cancelled
     from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
 
     register_local_gpu_worker("audio_tools", stop)
     JOBS.add_gpu_claim_hook(release_for_job)
-    with _SLOT.lock:
-        worker = _worker_for(model, runtime, free_gpu=free_gpu, hf_token=hf_token)
-        reply = _SLOT.request(worker, {"op": model, **payload}, runtime.generation_timeout)
+    reply = _batcher().submit(
+        model,
+        payload,
+        runtime,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        slot_lock=_SLOT.lock,
+        acquire_worker=_worker_for,
+        send_request=_SLOT.request,
+        make_request_failed=lambda worker, err: RequestFailed(
+            f"{getattr(worker, 'label', LABEL)} failed: {err}. See {getattr(worker, 'log_path', 'worker log')}."
+        ),
+        check_cancelled=check_cancelled,
+        current_job_getter=CURRENT_JOB.get,
+        is_real_worker=lambda worker: isinstance(worker, _REAL_RESIDENT_WORKER),
+    )
     persist_caches()  # Commit the clip when running on Modal's volume.
     return reply
 

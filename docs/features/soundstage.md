@@ -707,18 +707,23 @@ without enough free VRAM stop the worker. A slot's
 are written under `ComfyUI/output/drama3_voices` and `ComfyUI/output/soundstage_sounds`;
 worker and setup logs under `ComfyUI/output/audio_tools`.
 
-The worker reads checkpoint files into the OS cache while importing the model
-libraries. Podcast Studio keeps the worker loaded between Stable Audio music jobs.
-Within one request, VoiceDesign groups similar transcript lengths and Stable Audio
-groups compatible sampler settings by duration. Both default to four clips per
+The worker warms cold runtime libraries and checkpoint files in parallel (`mincore`
+skipping cached pages on warm Linux restarts), constructs both models on `meta` without
+CPU random initialization, and streams `safetensors` weights straight into GPU memory via
+pinned-memory async DMA. Podcast Studio keeps the worker loaded between Stable Audio
+music jobs. Concurrent requests arriving while the worker starts or runs coalesce
+automatically into shared GPU batches, and WAV encoding runs in parallel overlapped with
+subsequent GPU batches. Within a batch, VoiceDesign groups similar transcript lengths
+with a static-KV fused sub-talker loop and Stable Audio deduplicates prompt conditioning
+and groups compatible sampler settings by duration. Both default to four clips per
 batch in Local Studio and 16 in full GPU Studio (server, Modal, and Colab).
 Long music beds use smaller batches locally, and explicit Stable Audio seeds run
 individually. A failed batch splits into smaller groups before reporting individual
 errors. Results stay in request order.
 
 Set `H3_QWEN_VOICE_BATCH_SIZE` or `H3_STABLE_AUDIO_BATCH_SIZE` before launching
-the worker to tune each limit. Use `1` for sequential inference on smaller GPUs.
-Batching can change random samples and does not combine separate requests.
+the worker to tune each limit (`H3_AUDIO_COALESCE_MS` tunes the warm micro-batching
+window, default `2`). Use `1` for sequential inference on smaller GPUs.
 
 Drama 3 generates parallel, speaker-based chunks on SGLang-Omni. It has no
 per-request seed. SGLang uses an isolated environment, stays loaded

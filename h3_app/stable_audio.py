@@ -150,3 +150,6 @@ def generate_sound_reference(
         hf_token=hf_token,
     )
     return paths[0]
+
+
+_default_generate_sound_reference = generate_sound_reference

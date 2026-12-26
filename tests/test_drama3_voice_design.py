@@ -119,7 +119,22 @@ class VoiceDesignTests(unittest.TestCase):
                 self.assertIn("--no-deps", commands[2])
                 url, digest = FLASH_ATTN_WHEELS[wheel]
                 self.assertIn(f"flash-attn @ {url}#sha256={digest}", commands[2])
+                self.assertIn("--compile-bytecode", commands[1])
+                self.assertIn("--compile-bytecode", commands[2])
                 self.assertEqual(commands[-1][0], expected)
+
+    def test_single_soundstage_voice_qwen_handler_resolves_generate_reference(self):
+        from h3_ui.application import soundstage_handlers
+
+        clip = self.root / "designed.wav"
+        clip.write_bytes(b"RIFF" + b"x" * 80)
+        with (
+            patch.object(soundstage_handlers, "_runtime_config", return_value=self.runtime),
+            patch.object(voice_design, "generate_reference", return_value=(clip, "Hello there.")) as gen_ref,
+        ):
+            frames = list(soundstage_handlers.generate_soundstage_voice("Warm voice", "Hello there.", "English"))
+        gen_ref.assert_called_once()
+        self.assertEqual(frames[-1][0], str(clip))
 
     def test_generated_reference_uses_the_exact_synthesis_text_and_keeps_drama3_loaded(self):
         requests = []

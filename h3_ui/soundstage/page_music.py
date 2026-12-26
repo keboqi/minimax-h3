@@ -285,16 +285,38 @@ def generate_track(
     saved_preset_name = ""
     soundtrack: dict = {}
     try:
-        for number in range(1, count + 1):
+        if (
+            chosen_model == "stable_audio"
+            and count > 1
+            and runtime is not None
+            and stable_audio.generate_sound_reference is stable_audio._default_generate_sound_reference
+        ):
             if run.stop_requested:
                 run.status = "Interrupted."
                 return None
-            run.status = f"Generating {model_label} take {number}/{count}…"
-            path = render_take()
-            if path is not None and path.is_file():
-                # A backend can reuse its output filename on the next call.
-                paths.append(clips / f"music_{uuid4().hex}{path.suffix}")
-                copyfile(path, paths[-1])
+            run.status = f"Generating {count} {model_label} takes in parallel…"
+            tok = hf_token() if callable(hf_token) else hf_token
+            batch_paths = stable_audio.generate_sound_references(
+                [(caption, duration_s)] * count,
+                runtime,
+                free_gpu=free_gpu or (lambda: None),
+                hf_token=tok,
+            )
+            for path in batch_paths:
+                if path is not None and path.is_file():
+                    paths.append(clips / f"music_{uuid4().hex}{path.suffix}")
+                    copyfile(path, paths[-1])
+        else:
+            for number in range(1, count + 1):
+                if run.stop_requested:
+                    run.status = "Interrupted."
+                    return None
+                run.status = f"Generating {model_label} take {number}/{count}…"
+                path = render_take()
+                if path is not None and path.is_file():
+                    # A backend can reuse its output filename on the next call.
+                    paths.append(clips / f"music_{uuid4().hex}{path.suffix}")
+                    copyfile(path, paths[-1])
         if run.stop_requested:
             run.status = "Interrupted."
             return None

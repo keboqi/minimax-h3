@@ -54,7 +54,7 @@ class VoiceHandlers:
 
         Drama 3 designs on SGLang-Omni with the tab's sampling; Qwen uses its isolated runtime.
         """
-        from h3_app.voice_design import generate_references
+        from h3_app.voice_design import generate_reference
 
         try:
             if engine == voice_design.ENGINE_QWEN:

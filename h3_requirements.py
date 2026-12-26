@@ -704,9 +704,9 @@ def audio_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -
     return [
         [*uv, "venv", "--python", AUDIO_TOOLS_PYTHON, "--seed", str(base)],
         # Use the index URL: older uv releases do not recognize --torch-backend=cu130.
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+        [*uv, "pip", "install", "--python", python, "--compile-bytecode", "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", *AUDIO_TOOLS_REQUIREMENTS],
-        [*uv, "pip", "install", "--python", python, "--no-deps",
+        [*uv, "pip", "install", "--python", python, "--compile-bytecode", "--no-deps",
          f"git+{STABLE_AUDIO_TOOLS_REPO}@{STABLE_AUDIO_TOOLS_REF}",
          flash_attn_wheel(windows),
          LIP_SYNC_MEDIAPIPE_REQUIREMENT],
