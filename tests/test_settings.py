@@ -86,9 +86,10 @@ class SettingsTests(unittest.TestCase):
                     "use_trt_vae": True,
                 }
                 _, applied = transition_modes(None, values, "preset")
-                self.assertEqual(applied["use_int8_vae"], preset == "Balanced")
+                self.assertFalse(applied["use_int8_vae"])
+                self.assertEqual(applied["use_crisp_vae"], preset == "Balanced")
                 self.assertFalse(applied["use_lynnreal_vae"])
-                self.assertEqual(applied["video_encoder"], "LightVAE Lite" if preset in {"Singularity", "Fast"} else "Original")
+                self.assertEqual(applied["video_encoder"], "LightVAE Lite" if preset in {"Balanced", "Singularity", "Fast"} else "Original")
                 self.assertEqual(applied["lightvae_decoder"], "none")
                 self.assertEqual(applied["use_sol_vae"], preset in {"Singularity", "Fast"})
                 self.assertFalse(applied["use_trt_vae"])

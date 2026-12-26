@@ -79,7 +79,7 @@ class SamplingSettings:
     attention_mode: str = "SLA"
     sla_preset: str = "Balanced"
     latent_upscale_refine_steps: int = 2
-    text_encoder: str = "INT8 ConvRot"
+    text_encoder: str = default_text_encoder()
     stage_model_offload: bool = default_stage_model_offload()
     encoder_small_input: bool = False
 
@@ -94,7 +94,7 @@ PRESETS = {
         auto_megapixels="2 MP",
         turbo_variant=LIGHTX2V_FUSION_8STEP_FULL,
         sla_preset="Balanced",
-        text_encoder="INT8 ConvRot",
+        text_encoder=default_text_encoder(),
     ),
     "Quality": SamplingSettings(
         steps=20,
@@ -754,13 +754,14 @@ def resolve_settings(
 
 def preset_vae_settings(preset: str) -> dict[str, Any]:
     decoder = {
+        "Balanced": VideoDecoder.CRISP_INT8,
         "Quality": VideoDecoder.STANDARD,
         "Singularity": VideoDecoder.SOL_INT8,
         "10Eros": VideoDecoder.SOL_INT8,
         "Fast": VideoDecoder.SOL_INT8,
-    }.get(preset, VideoDecoder.OFFICIAL_INT8)
+    }.get(preset, VideoDecoder.CRISP_INT8)
     return {
-        "video_encoder": "LightVAE Lite" if preset in {"Singularity", "Fast"} else "Original",
+        "video_encoder": "LightVAE Lite" if preset in {"Balanced", "Singularity", "Fast"} else "Original",
         **decoder.workflow_flags(),
     }
 

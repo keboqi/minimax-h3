@@ -194,7 +194,7 @@ print(json.dumps(dict(
             self.assertEqual(data['model_profile'], "Original" if b300 else "Quality")
             self.assertEqual(data['postprocess'], "None")
             self.assertEqual(data['recavsr'], "ReCaVSR 4x (BF16)" if b300 else "ReCaVSR 4x")
-            self.assertEqual(data['encoder'], "BF16" if b300 else "INT8 ConvRot")
+            self.assertEqual(data['encoder'], "BF16" if b300 else encoder)
             self.assertEqual(data['preset'], encoder)
             self.assertEqual(data['offload'], offload)
             self.assertEqual(data['preset_offload'], offload)
@@ -217,10 +217,14 @@ print(json.dumps(dict(
             self.assertEqual(data['zonos3_precision'], "nvfp4")
             self.assertEqual(data['qwen_preset'], "Normal" if b300 else "Fast")
             self.assertEqual(data['qwen_model'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
-            expected_te_key = "text_encoder_bf16" if b300 else "text_encoder_int8"
+            expected_te_key = "text_encoder_bf16" if b300 else ("text_encoder_int8" if use_int8 else "text_encoder")
             for keys in (data['preload'], data['prepare']):
                 self.assertIn(expected_te_key, keys)
-                self.assertNotIn("text_encoder", keys)
+            if not b300:
+                self.assertIn("video_vae_crisp_int8", data['prepare'])
+                self.assertIn("lightvae_encoder", data['prepare'])
+            else:
+                self.assertNotIn("lightvae_encoder", data['prepare'])
             if profile != 'default':
                 self.assertEqual(data['attention'], ["PyTorch", "SLA", "Auto"])
 

@@ -1221,7 +1221,7 @@ class UiContractTests(unittest.TestCase):
         controls = {c.get("props", {}).get("label"): c for c in self.config["components"]}
         encoder = controls["Video encoder"]
         decoder = controls["Video decoder"]
-        self.assertEqual(encoder["props"]["value"], "Original")
+        self.assertEqual(encoder["props"]["value"], "LightVAE Lite")
         self.assertEqual([c[1] for c in encoder["props"]["choices"]], ["Original", "LightVAE Lite"])
         self.assertEqual([c[1] for c in decoder["props"]["choices"]], [d.value for d in VideoDecoder])
         session = self.restored_session()
@@ -1235,7 +1235,7 @@ class UiContractTests(unittest.TestCase):
         selected = session.memory["values"]
         self.assertEqual(selected["video_encoder"], "LightVAE Lite")
         self.assertEqual(selected["lightvae_decoder"], "int8")
-        self.assertFalse(any(selected[k] for k in ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae")))
+        self.assertFalse(any(selected[k] for k in ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "use_crisp_vae")))
         self.assertEqual(session.preferences["values"]["h3.video_encoder"], "LightVAE Lite")
         self.assertEqual(session.preferences["values"]["h3.lightvae_decoder"], "int8")
         # Selecting an existing decoder must leave the encoder preference alone.
@@ -1252,12 +1252,13 @@ class UiContractTests(unittest.TestCase):
         controls = {
             c.get("props", {}).get("label"): c for c in self.config["components"]
         }
-        self.assertTrue(controls["INT8 ConvRot video VAE"]["props"]["value"])
+        self.assertFalse(controls["INT8 ConvRot video VAE"]["props"]["value"])
+        self.assertTrue(controls["CrispVAE INT8 video decoder"]["props"]["value"])
         self.assertFalse(controls["LynnReal Light INT8 video VAE"]["props"]["value"])
-        self.assertEqual(controls["Video encoder"]["props"]["value"], "Original")
-        self.assertEqual(controls["Video decoder"]["props"]["value"], "Official INT8")
+        self.assertEqual(controls["Video encoder"]["props"]["value"], "LightVAE Lite")
+        self.assertEqual(controls["Video decoder"]["props"]["value"], "CrispVAE INT8")
         summary = next(c for c in self.config["components"] if "h3-settings-summary" in c.get("props", {}).get("elem_classes", []))
-        self.assertIn("Official INT8", summary["props"]["value"])
+        self.assertIn("CrispVAE INT8", summary["props"]["value"])
         self.assertNotIn("Original FP16", summary["props"]["value"])
         preset = controls["Recipe"]
         int8 = controls["INT8 ConvRot video VAE"]
@@ -1288,9 +1289,10 @@ class UiContractTests(unittest.TestCase):
             self.assertEqual(selected["model_profile"], expected_profile)
             self.assertEqual(selected["lightvae_decoder"], "none")
             self.assertEqual(selected["use_sol_vae"], expected_sol)
+            self.assertEqual(selected["use_crisp_vae"], recipe == "Balanced")
             self.assertEqual(
                 selected["video_encoder"],
-                "LightVAE Lite" if recipe in {"Fast", "Singularity"} else "Original",
+                "LightVAE Lite" if recipe in {"Balanced", "Fast", "Singularity"} else "Original",
             )
             self.assertFalse(selected["use_lynnreal_vae"])
 
@@ -2290,7 +2292,7 @@ class UiContractTests(unittest.TestCase):
         self.assertLessEqual(
             set(changed_tabs), {label for label, _ in h3_ui.h3.view.SETTINGS_TABS}
         )
-        self.assertIn("INT8 ConvRot → BF16 · Memory &amp; decoding", summary)
+        self.assertIn("NVFP4 / AWQ → BF16 · Memory &amp; decoding", summary)
 
     def test_scoped_setup_css_contract(self) -> None:
         for rule in (

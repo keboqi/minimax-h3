@@ -87,9 +87,10 @@ def h3_model_keys() -> tuple[str, ...]:
         use_trt_vae=defaults.use_trt_vae, use_int8_vae=defaults.use_int8_vae,
         use_lynnreal_vae=defaults.use_lynnreal_vae, use_sol_vae=defaults.use_sol_vae,
         use_crisp_vae=defaults.use_crisp_vae,
+        video_encoder=defaults.video_encoder,
         lightvae_decoder=defaults.lightvae_decoder,
     )
-    keys.extend(decoders.decoder_model_keys)
+    keys.extend(decoders.optional_model_keys)
     if decoders.video_decoder in {"official", "lightvae_lite", "lightvae_int8"} or defaults.finishing.face_refine:
         keys.append("video_vae")
     turbo = TURBO_SETTINGS.get(defaults.sampling.turbo_variant)

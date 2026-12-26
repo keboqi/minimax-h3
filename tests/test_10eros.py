@@ -163,14 +163,15 @@ class TenErosTests(unittest.TestCase):
         self.assertEqual(GenerationRequest().preset, "Balanced")
         self.assertEqual(GenerationRequest().model_profile, "Quality")
         self.assertEqual(UI_DEFAULTS["model_profile"], "Quality")
-        self.assertEqual(UI_DEFAULTS["text_encoder"], "INT8 ConvRot")
+        self.assertEqual(UI_DEFAULTS["text_encoder"], "NVFP4 / AWQ")
         self.assertEqual(UI_DEFAULTS["turbo_variant"], LIGHTX2V_FUSION_8STEP_FULL)
         self.assertEqual(DEFAULT_TURBO, LIGHTX2V_FUSION_8STEP_FULL)
         self.assertEqual(UI_DEFAULTS["steps"], 8)
         self.assertEqual(UI_DEFAULTS["sla_preset"], "Balanced")
-        self.assertTrue(UI_DEFAULTS["use_int8_vae"])
+        self.assertFalse(UI_DEFAULTS["use_int8_vae"])
+        self.assertTrue(UI_DEFAULTS["use_crisp_vae"])
         self.assertFalse(UI_DEFAULTS["use_sol_vae"])
-        self.assertEqual(UI_DEFAULTS["video_encoder"], "Original")
+        self.assertEqual(UI_DEFAULTS["video_encoder"], "LightVAE Lite")
 
         expected_profiles = {
             "Balanced": "Quality",

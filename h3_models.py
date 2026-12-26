@@ -1738,7 +1738,8 @@ def validate_config_files(
     """Return missing/invalid files from the startup preload inventory.
 
     The default Balanced UI preset preloads the Quality FL2VA checkpoint and
-    the official INT8 ConvRot text encoder. Do not validate every file named in
+    the default H3 text encoder (NVFP4 / AWQ on Blackwell GPUs, INT8 ConvRot
+    elsewhere, or BF16 on B300). Do not validate every file named in
     the complete catalog here, or Modal will fail startup before the on-demand
     downloader can run.
     """
@@ -1918,7 +1919,7 @@ def selftest() -> None:
     missing = validate_config_files(Path(tempfile.mkdtemp()), cfg)
     assert "diffusion_models/" + cfg["profiles"]["quality"]["fl2va"] in missing
     assert "speed_fl2va" not in PRELOAD_MODEL_KEYS
-    preload_encoder = "text_encoder_int8"
+    preload_encoder = DEFAULT_H3_TEXT_ENCODER_KEY
     assert "text_encoders/" + MODEL_SPECS[preload_encoder].local_name in missing
     assert "text_encoders/" + MODEL_SPECS["text_encoder_bf16"].local_name not in missing
     assert "diffusion_models/" + cfg["profiles"]["speed"]["ref2va"] not in missing
@@ -1964,9 +1965,7 @@ def selftest() -> None:
     assert cfg["profiles"]["original"]["fl2va"] == (
         "minimax_h3_fl2va_pruned_bf16.safetensors"
     )
-    assert cfg["text_encoder"] == (
-        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
-    )
+    assert cfg["text_encoder"] == MODEL_SPECS[preload_encoder].local_name
     assert cfg["text_encoders"] == {
         "NVFP4 / AWQ": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         "INT8 ConvRot": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",

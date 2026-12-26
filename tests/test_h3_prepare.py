@@ -50,8 +50,9 @@ class GroupTests(unittest.TestCase):
             [(_, prepare)] = h3_prepare.plan(h3_prepare.DEFAULT_GROUPS, None, Path(directory), others=False)
             prepare()
         sync.assert_called_once_with((
-            "quality_fl2va", "text_encoder_int8", "audio_vae", "video_vae_int8",
-            "turbo_fusion_8step_full_lora", "semantic_bridge_v1", "h3_latent_upscaler_3d_fp32",
+            "quality_fl2va", "text_encoder", "audio_vae", "video_vae_crisp_int8",
+            "lightvae_encoder", "turbo_fusion_8step_full_lora", "semantic_bridge_v1",
+            "h3_latent_upscaler_3d_fp32",
         ), None)
 
     def test_plan_shares_one_download_and_adds_drama3_steps(self):

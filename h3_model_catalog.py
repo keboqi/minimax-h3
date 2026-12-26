@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from h3_gpu import is_b300
+from h3_gpu import default_text_encoder, is_b300
 
 
 MODEL_REPO = "lilcheaty/MiniMax-H3-NVFP4"
@@ -1550,7 +1550,11 @@ H3_TEXT_ENCODER_CHOICES = {
     "BF16": "text_encoder_bf16",
     **QWEN35_H3_ENCODERS,
 }
-DEFAULT_H3_TEXT_ENCODER_KEY = "text_encoder_bf16" if is_b300() else "text_encoder_int8"
+DEFAULT_H3_TEXT_ENCODER_KEY = (
+    "text_encoder_bf16"
+    if is_b300()
+    else H3_TEXT_ENCODER_CHOICES[default_text_encoder()]
+)
 H3_OPTIONAL_TEXT_ENCODER_KEYS = tuple(H3_TEXT_ENCODER_CHOICES.values())
 LTX25_MODEL_CHOICES = {
     "INT8 ConvRot": "ltx25_distilled_int8",
