@@ -1411,6 +1411,44 @@ class ReviewFixTests(Workspace):
             self.assertIn("no translated audio returned", presenters.inspector_heading(latest, 0))
             updates.close()
 
+    def test_dub_auditions_score_reuse_and_switch(self):
+        from unittest.mock import MagicMock
+        from h3_app.drama3.serving import server, speech, audio
+        from h3_app.dubbing import auditions
+
+        session = self.session_with_vocals([{"start": 0, "end": 2.5, "source": "Source", "translation": "Hello there."}])
+        fake = MagicMock()
+        fake.payload.side_effect = server.SglangOmniServer(None).payload
+        wave = (.2 * np.sin(np.arange(pipeline.RATE * 2) / 20)).astype(np.float32)
+        fake.speech.return_value = audio.encode_wav(wave, pipeline.RATE)
+        def synthesize(fresh=False):
+            planned = pipeline._plan(session, [0], pipeline.VOICE_LINE, self.runtime)
+            request = pipeline.DubRequest(session.id, speech_takes=3, tts_engine="drama3", regenerate=(0,) if fresh else ())
+            list(pipeline._synthesize(planned, request, session, runtime=self.runtime, free_gpu=lambda: None))
+            return planned[0].key
+
+        verdict = {"winner_index": 2, "all": [{"take_index": i, "score": 70 + i, "breakdown": {"bonus": 0}}
+                                              for i in range(3)]}
+        with (patch.dict(os.environ, {"H3_DRAMA3_SGLANG_DATA": str(self.root / "data")}),
+              patch.object(speech, "shared_server", return_value=fake),
+              patch.object(speech.LineSpeaker, "ready", return_value=()),
+              patch.object(speech, "persist_caches"), patch.object(pipeline.tools, "stop"),
+              patch("h3_app.audio.decision_qc.evaluate_speech_takes_batch", return_value=verdict) as score):
+            winner = synthesize()
+            self.assertEqual(fake.speech.call_count, 3)
+            score.assert_called_once()
+            self.assertEqual(score.call_args.kwargs["target_seconds"], 2.5)
+            rows = session.data["dub_auditions"][0]["rows"]
+            self.assertEqual(rows[2]["id"], winner)
+            self.assertEqual(rows[2]["score"], 72)
+            self.assertEqual(rows[0]["breakdown"]["bonus"], 0)
+            sessions.modify(session, lambda latest: auditions.select(latest, 0, rows[0]["id"], self.runtime))
+            self.assertEqual(synthesize(), rows[0]["id"])
+            self.assertEqual(fake.speech.call_count, 3)
+            synthesize(True)
+            self.assertEqual(fake.speech.call_count, 6)
+            self.assertEqual(len(session.data["dub_auditions"][0]["rows"]), 6)
+
     def test_chinese_translation_reaches_tts_and_fresh_requests_bypass_cached_take(self):
         from unittest.mock import MagicMock
         from h3_app.drama3.serving import server, speech, audio

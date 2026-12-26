@@ -101,7 +101,10 @@ class AudioDecisionQCTests(unittest.TestCase):
                 self.assertEqual(winner, self.c1)
                 self.assertIsNotNone(meta["all"][0]["score"])
                 self.assertNotIn("best", decide.call_args.args[0])
-            self.assertEqual(decide.call_count, 2)
+            speech = decision_qc.evaluate_speech_takes_batch([self.c1], text="Hello", score_single=True)
+            self.assertEqual(speech["winner_index"], 0)
+            self.assertNotIn("best", decide.call_args.args[0])
+            self.assertEqual(decide.call_count, 3)
 
     def test_background_takes_scored_in_one_decision(self):
         from h3_app.audio import decision_qc
@@ -115,6 +118,53 @@ class AudioDecisionQCTests(unittest.TestCase):
         decide.assert_called_once()
         self.assertEqual(winner, self.c2)
         self.assertEqual(meta["variations_evaluated"], 2)
+
+    def test_take_breakdowns_and_loop_join(self):
+        from h3_app.audio import decision_qc, pcm
+
+        rate = 24000
+        samples = np.linspace(-0.25, 0.25, rate, dtype=np.float32)
+        pcm.write_wav(samples, rate, self.c1)
+        pcm.write_wav(np.tile(samples, 2), rate, self.c2)
+        seen_join = []
+
+        def media(path):
+            if Path(path).name.startswith("join_"):
+                seen_join.append(pcm.load_audio_file(path, rate))
+            return decisions.text("sample")
+
+        answers = {"match_1": _score(3), "match_2": _score(3), "timing_1": _score(2), "timing_2": _score(4),
+                   "loop_1": _score(4), "loop_2": _score(1), "identity_1": _score(3), "identity_0": _score(4),
+                   "transcription_0": _score(3), "transcription_1": _score(2), "text_0": _score(4)}
+        with (patch.object(decisions, "key_or_none", return_value="key"),
+              patch.object(decision_qc, "write_compact_audio", side_effect=lambda path, *a, **kw: path),
+              patch.object(decision_qc, "encode_compact_array", return_value=self.c1),
+              patch.object(decisions, "media_spec", side_effect=media),
+              patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("audio")]),
+              patch.object(decisions, "decide", return_value=answers) as decide):
+            _, voice = decision_qc.pick_best_voice_candidate(
+                [self.c1], description="Warm", preview_text="Hello", score_single=True)
+            self.assertEqual(voice["winner"]["identity"], 75)
+            self.assertEqual(voice["winner"]["transcription"], 50)
+            winner, sfx = decision_qc.pick_best_sfx_take([self.c1, self.c2], prompt="Bell", duration_seconds=2)
+            self.assertEqual(winner, self.c2)
+            self.assertEqual([r["duration_fit"] for r in sfx["all"]], [100, 50])
+            self.assertEqual(sfx["winner"]["timing"], 100)
+            winner, music = decision_qc.pick_best_sfx_take([self.c1, self.c2], prompt="Piano", music=True)
+            self.assertEqual(winner, self.c1)
+            self.assertEqual(music["winner"]["loop"], 100)
+            self.assertEqual(len(seen_join), 2)
+            self.assertGreater(seen_join[0][rate - 1], .24)
+            self.assertLess(seen_join[0][rate], -.24)
+            speech = decision_qc.evaluate_speech_takes_batch([(samples, rate)], text="Hello", voice_ref=self.c1,
+                                                              score_single=True, target_seconds=2)
+            row = speech["winner"]
+            self.assertEqual((row["identity"], row["transcription"]), (100, 75))
+            metrics = {part["label"]: part["score"] for part in row["breakdown"]["metrics"]}
+            self.assertEqual(metrics["Dub timing fit"], 50)
+            self.assertIn("identity_0", decide.call_args.args[0])
+            self.assertIn("transcription_0", decide.call_args.args[0])
+            self.assertEqual(decide.call_count, 4)
 
     def test_sfx_batch_audit_bgm_and_speech_batch(self):
         from h3_app.audio import decision_qc, music as audio_music

@@ -211,6 +211,50 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
     return best
 
 
+def _rank_performances(performances: list[Take], reference: Path, direction: str):
+    """Compare one line in a single Decision call. Never prefer a failed take to a usable one."""
+    from h3_app.audio import decision_qc
+
+    verdict = decision_qc.evaluate_speech_takes_batch(
+        [(take.samples, take.rate) for take in performances],
+        text=spoken_text(performances[0].chunk.text), direction=direction,
+        voice_ref=reference, score_single=True,
+    )
+    scores = {row["take_index"]: row for row in (verdict or {}).get("all", ())}
+    usable = [i for i, take in enumerate(performances) if take.check.ok]
+    if verdict and verdict["winner_index"] in usable:
+        selected = verdict["winner_index"]
+    elif usable:
+        selected = max(usable, key=lambda i: scores.get(i, {}).get("score", -1))
+    else:
+        selected = min(range(len(performances)), key=lambda i: performances[i].check.score)
+    return selected, scores
+
+
+def _speech_history(keys, previous, pick):
+    """Resolve project-specific choices without overwriting shared content-keyed WAVs."""
+    history = {}
+    applied = False
+    for index, base in keys.items():
+        chunk = previous.get(index, {})
+        if chunk.get("base_take") != base:
+            continue
+        rows = [row for row in chunk.get("auditions", ()) if re.fullmatch(r"ss[0-9a-f]{32}", row.get("id", ""))]
+        current = chunk.get("take")
+        if not any(row["id"] == current for row in rows):
+            continue
+        if pick and pick[0] == current:
+            if not any(row["id"] == pick[1] and row["ok"] for row in rows):
+                raise H3Error("Choose a usable take from this line.")
+            current = pick[1]
+            applied = True
+        keys[index] = current
+        history[index] = rows
+    if pick and not applied:
+        raise H3Error("That line changed. Generate speech before switching takes.")
+    return history
+
+
 # (resolved path, size, mtime_ns) -> content digest, so unchanged clips are not re-hashed every job.
 _REFERENCE_DIGESTS: dict[tuple[str, int, int], str] = {}
 _REFERENCE_DIGESTS_LOCK = threading.Lock()
@@ -706,6 +750,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         from .incremental import migrate_lines
         migrate_lines(request.previous_result, store, set(keys.values()), references, sampling, budget,
                       runtime=runtime, free_gpu=free_gpu, hf_token=hf_token, engine=engine_id)
+    base_keys = keys.copy()
+    speech_takes = max(0, min(3, int(getattr(request, "speech_takes", 0))))
+    count = max(1, speech_takes)
+    history = _speech_history(keys, matched_prev, getattr(request, "speech_pick", None))
     forced_indices: set[int] = {
         chunk.index for chunk in chunks if keys[chunk.index] in forced
     }
@@ -716,6 +764,9 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     server_fps = float(getattr(server, "frames_per_second", FRAMES_PER_SECOND) or FRAMES_PER_SECOND)
     for chunk in chunks:
         if chunk.index in forced_indices:
+            continue
+        if count > 1 and not remix_only and chunk.index not in history and chunk.index not in matched_prev:
+            # A new project requesting an audition should not silently inherit another project's single take.
             continue
         saved = take_store.load_render_take(store, keys[chunk.index])
         if saved is not None:
@@ -768,7 +819,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         else:
             yield from _ready_backend(cfg, settings, server, label, free_gpu, hf_token)
         # The server stays loaded after the job; release_all() frees it for other engines.
-        total = len(pending_chunks)
+        total = len(pending_chunks) * count
         done_count = 0
         workers = _worker_count(request.parallel, total, server)
         pool_prefix = "zonos3-small" if using_zonos3 else (
@@ -779,10 +830,12 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             )
         )
         mode_note = " (sequential)" if workers == 1 and getattr(server, "max_workers", 16) == 1 else ""
-        with _request_pool(workers, pool_prefix) as (pool, stopped):
+        with _request_pool(workers, pool_prefix) as (pool, stopped), _request_pool(
+                min(4, len(pending_chunks)), "speech-decision") as (judges, _):
+            groups = {}
             pending = {
-                pool.submit(contextvars.copy_context().run, synthesize, chunk, stopped): chunk
-                for chunk in pending_chunks
+                pool.submit(contextvars.copy_context().run, synthesize, chunk, stopped): (chunk, position)
+                for chunk in pending_chunks for position in range(count)
             }
             while pending:
                 done, _ = wait(pending, timeout=HEARTBEAT_SECONDS, return_when=FIRST_COMPLETED)
@@ -792,17 +845,46 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                         future.cancel()
                     job.check()
                 for future in done:
-                    chunk = pending.pop(future)
-                    take = takes[chunk.index] = future.result()
+                    chunk, position = pending.pop(future)
+                    idx = chunk.index
+                    if position is None:
+                        selected, scores = future.result()
+                        candidates = groups.pop(idx)
+                        batch = uuid.uuid4().hex
+                        rows = []
+                        for i, candidate in enumerate(candidates):
+                            key = "ss" + uuid.uuid4().hex
+                            take_store.save_take(store, key, candidate.wav)
+                            rows.append({"id": key, "number": i + 1, "batch": batch, "auto": i == selected,
+                                         "ok": candidate.check.ok, "score": scores.get(i, {}).get("score"),
+                                         "breakdown": scores.get(i, {}).get("breakdown")})
+                        keys[idx] = rows[selected]["id"]
+                        history[idx] = rows + history.get(idx, [])
+                        takes[idx] = candidates[selected]
+                        continue
+                    take = future.result()
                     done_count += 1
+                    if speech_takes:
+                        candidates = groups.setdefault(idx, [None] * count)
+                        candidates[position] = take
+                        if all(candidates):
+                            task = judges.submit(contextvars.copy_context().run, _rank_performances,
+                                                 candidates, references[chunk.speaker][0], chunk_synth_text(chunk))
+                            pending[task] = (chunk, None)
+                        continue
+                    takes[idx] = take
                     if take.check is None or take.check.ok:
                         try:
-                            take_store.save_take(store, keys[chunk.index], take.wav)
+                            take_store.save_take(store, keys[idx], take.wav)
                         except OSError as exc:  # a full disk must not fail the job
-                            yield GenerationUpdate(None, f"Could not save take {chunk.index + 1}: {exc}")
+                            yield GenerationUpdate(None, f"Could not save take {idx + 1}: {exc}")
                 progress((done_count, total), desc=f"Generating speech{mode_note}")
-                yield GenerationUpdate(None, f"Generating speech on {label}{mode_note}: {done_count}/{total} chunks "
-                                             f"({time.monotonic() - started:.0f}s)")
+                if pending and done_count == total:
+                    yield GenerationUpdate(None, f"Google Decision · Scoring {len(pending)} remaining line(s)…")
+                else:
+                    unit = "takes" if count > 1 else "chunks"
+                    yield GenerationUpdate(None, f"Generating speech on {label}{mode_note}: {done_count}/{total} {unit} "
+                                                 f"({time.monotonic() - started:.0f}s)")
 
     ordered = [takes[chunk.index] for chunk in chunks]
     alignment_notes = []
@@ -971,6 +1053,8 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             "word_timing": word_timing,
             "chunks": [{"speaker": t.chunk.speaker, "name": t.chunk.speaker,
                         "text": t.chunk.text, "take": keys[t.chunk.index], "reused": t.attempts == 0,
+                        **({"base_take": base_keys[t.chunk.index], "auditions": history[t.chunk.index]}
+                           if t.chunk.index in history else {}),
                         "attempts": t.attempts,
                         "speaker_effects": list(t.chunk.speaker_effects),
                         **({"pan": round(placements[t.chunk.index], 3)} if t.chunk.index in placements else {}),

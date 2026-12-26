@@ -68,6 +68,7 @@ class SoundstagePageTests(unittest.TestCase):
         yield from self._speak("generate", values)
 
     def remix(self, *values, publish, **options):
+        self.remix_options = options
         yield from self._speak("remix", values)
 
     def regenerate(self, line, *values, publish, **options):
@@ -553,6 +554,30 @@ class SoundstagePageTests(unittest.TestCase):
         kind, values = self.calls[-1]
         self.assertEqual((kind, values[0], values[-1]), ("generate", self.store.soundstage_project("Night Market")[0]["text"],
                                                          "Night Market"))
+
+    def test_speech_take_preview_and_remix_are_scoped_to_the_line(self):
+        from h3_app.soundstage.results import result_settings
+
+        self.save_project()
+        params = {"name": "Night Market"}
+        key = "ss" + "e" * 32
+        (self.takes / f"{key}.wav").write_bytes(b"RIFFalternate")
+        settings = result_settings(self.result)
+        settings["chunks"][0]["auditions"] = [
+            {"id": key, "number": 2, "batch": "one", "auto": False, "score": 81, "ok": True}]
+        write_snapshot(self.result, {"family": SOUNDSTAGE_FAMILY, "settings": settings})
+        self.ok(self.client.patch(f"{API}/project/settings", params=params, json={"speech_takes": 9}))
+        project = self.ok(self.client.get(f"{API}/project", params=params))
+        self.assertEqual(project["settings"]["speech_takes"], 3)
+        self.assertEqual(project["result"]["takes"][0]["auditions"][0]["score"], 81)
+        self.assertEqual(self.client.get(f"{API}/take", params={**params, "key": key}).content, b"RIFFalternate")
+        body = {"action": "remix", "line": TAKE_LEO, "speech_pick": key}
+        self.assertIn("error", self.client.post(f"{API}/speak", params=params, json=body).json())
+        body["line"] = TAKE_MIA
+        self.ok(self.client.post(f"{API}/speak", params=params, json=body))
+        self.assertIsNone(self.wait()["error"])
+        self.assertEqual(self.remix_options["speech_pick"], (TAKE_MIA, key))
+        self.assertEqual(self.remix_options["speech_takes"], 3)
 
     def test_regenerate_needs_a_take_of_this_mix_and_remix_needs_a_mix(self):
         self.save_project()

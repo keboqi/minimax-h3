@@ -124,6 +124,7 @@ test("renderLines includes start-end timestamps formatted like illustrate", () =
       return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
     };
     const state = {
+      boot: {gpu: false},
       filter: "all",
       picked: 0,
       project: {
@@ -165,6 +166,7 @@ test("clicking a timed word selects its line and seeks to the word timestamp", (
     const picked = [];
     const sought = [];
     const state = {
+      boot: {gpu: false},
       filter: "all", picked: 0,
       project: {
         result: {
@@ -236,6 +238,7 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
       tag, ...attrs, dataset,
       children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
       addEventListener() {},
+      append(...children) { this.children.push(...children); },
       setAttribute(k, v) { this[k] = v; },
       replaceChildren(...nodes) { this.children = nodes; },
       querySelectorAll() { return []; },
@@ -549,6 +552,7 @@ test("fullscreen moves compact timeline into player-head before rate button and 
       children: [],
       parentElement: null,
       addEventListener() {},
+      append(...children) { this.children.push(...children); },
       setAttribute(k, v) { this[k] = String(v); },
       replaceChildren(...nodes) {
         this.children = nodes;
@@ -785,6 +789,7 @@ test("Stage layout toggle defaults to split, switches to stack/theater, persists
       classList: makeClassList(),
       children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
       addEventListener() {},
+      append(...children) { this.children.push(...children); },
       setAttribute(k, v) { this[k] = String(v); },
       replaceChildren(...nodes) { this.children = nodes; },
       querySelectorAll(sel) {
@@ -820,6 +825,7 @@ test("Stage layout toggle defaults to split, switches to stack/theater, persists
   };
   const mixVideo = {hidden: false};
   globalThis.document = {
+    createElement: (tag) => h(tag),
     fullscreenEnabled: false,
     fullscreenElement: null,
     body: {append() {}},

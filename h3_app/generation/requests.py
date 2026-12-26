@@ -137,6 +137,10 @@ class Drama3Request:
     zonos3_tag_cfg: float = 1.0
     # Optional (speaker number, voice description) cast hints for ZONOS3-Small Voice Direction.
     voice_descriptions: tuple[tuple[int, str], ...] = ()
+    # Soundstage page auditions. Zero keeps legacy scripted callers on the single-take cache.
+    speech_takes: int = 0
+    speech_pick: tuple[str, str] | None = None
+
 
 
 

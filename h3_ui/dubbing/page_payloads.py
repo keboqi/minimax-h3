@@ -42,7 +42,7 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "translate", "translator",
                 "gemini_model", "gemini_transcribe_tier", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
-                "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
+                "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "speech_takes", "word_timing",
                 "fill_empty_with_original", "denoise_references", "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand",
                 "shorten_lines", "readings", "drama3_tags", "enhance_target", "enhance_refine")
 TRANSCRIPTIONS = (

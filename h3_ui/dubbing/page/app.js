@@ -107,7 +107,7 @@ function defaults(boot) {
     manual_drama3_tags: false,
     voice_mode: boot.voice_modes[0], preset: "Balance", tts_engine: boot.default_tts_engine || "drama3",
     timing: boot.timings[0].key, max_speed: 1.35,
-    speech_volume: 100, background_volume: 100, keep_original: true, regenerate: "", parallel: 16,
+    speech_volume: 100, background_volume: 100, keep_original: true, regenerate: "", parallel: 16, speech_takes: 1,
     word_timing: true, fallback_failed_takes: false, fill_empty_with_original: false, denoise_references: false,
     rewrite: false, rewrite_style: boot.default_rewrite_style, rewrite_by_hand: false,
     // Auto-detect combine confirms neighbouring lines by context with Gemini Decision.

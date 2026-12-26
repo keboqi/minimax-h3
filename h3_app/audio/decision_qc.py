@@ -78,6 +78,72 @@ TTS_EXPRESSION_LEVELS = (
 )
 
 
+IDENTITY_LEVELS = (
+    "Clearly different speakers.", "Frequent changes in vocal identity.",
+    "Recognizable but with obvious drift.", "Consistent identity with slight drift.",
+    "One unmistakably consistent speaker, even when delivery changes.",
+)
+TRANSCRIPTION_LEVELS = (
+    "Wrong or mostly missing words.", "Many omissions, substitutions or invented words.",
+    "Several errors change the meaning.", "Only a minor discrepancy.",
+    "All words, names and numbers spoken accurately in order, without repetitions or additions.",
+)
+TIMING_LEVELS = (
+    "Event missing or cut off.", "Bad onset, long dead air or abrupt cutoff.",
+    "Usable but awkwardly timed.", "Good onset and mostly natural decay.",
+    "Precise onset, event pacing and complete decay for the requested cue.",
+)
+LOOP_LEVELS = (
+    "Severe break or click.", "Obvious rhythmic, tonal or level discontinuity.",
+    "Noticeable seam.", "Minor change but smooth enough to repeat.",
+    "Continuous beat, harmony, ambience and level with no audible seam.",
+)
+
+
+def _delivery_questions(questions, index, label, *, reference, script):
+    target = "match the supplied reference speaker and remain consistent" if reference else "remain consistent throughout"
+    questions[f"identity_{index}"] = decisions.score(
+        f"Does the speaker in {label} {target}? Judge timbre, accent and vocal identity independently of emotion.",
+        IDENTITY_LEVELS)
+    if script:
+        questions[f"transcription_{index}"] = decisions.score(
+            f"Transcribe {label} by ear and compare word for word to the requested spoken text. "
+            "Ignore punctuation and unspoken stage directions. Check names, numbers, omissions and extra words.",
+            TRANSCRIPTION_LEVELS)
+
+
+def _weighted(metrics, bonus, penalty=0):
+    """Normalize available measurements and retain the inputs used to compute the total."""
+    available = [(label, value, weight) for label, value, weight in metrics if value is not None]
+    weight_sum = sum(weight for _, _, weight in available)
+    parts = [{"label": label, "score": round(value, 1), "weight": round(100 * weight / weight_sum, 1)}
+             for label, value, weight in available]
+    total = sum(value * weight for _, value, weight in available) / weight_sum if weight_sum else 0
+    return total + bonus + penalty, {"metrics": parts, "bonus": round(bonus, 1), "penalty": penalty}
+
+
+def _cue_measurements(path, *, music, seconds, folder, index, items):
+    """Measure the uncompressed length and present an actual end-to-start join for loops."""
+    if not music and not seconds:
+        return None
+    try:
+        rate = 24000
+        samples = pcm.load_audio_file(path, rate)
+        if not len(samples):
+            return None
+        if music:
+            edge = min(len(samples), rate * 4)
+            seam = pcm.write_wav(np.concatenate((samples[-edge:], samples[:edge])), rate, folder / f"join_{index}.wav")
+            items.extend([decisions.text(f"Variation {index} loop join, boundary at the midpoint:"),
+                          decisions.media_spec(seam)])
+        elif float(seconds) > 0:
+            error = abs(len(samples) / rate - float(seconds)) / float(seconds)
+            return round(100 * max(0, 1 - error))
+    except (H3Error, OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def _score_pct(answer: Mapping[str, Any] | None) -> int | None:
     return decisions.score_pct(answer)
 
@@ -209,6 +275,7 @@ def pick_best_voice_candidate(
                     f"How faithfully does Candidate {i} match the target voice description (gender, age, pitch, timbre, energy)?",
                     VOICE_MATCH_LEVELS,
                 )
+                _delivery_questions(questions, i, f"Candidate {i}", reference=False, script=preview_text)
                 questions[f"speech_{i}"] = decisions.score(
                     f"How clear, crisp, full-bandwidth, steady-volume, and artifact-free is Candidate {i}'s studio delivery?",
                     VOICE_SPEECH_LEVELS,
@@ -242,11 +309,13 @@ def pick_best_voice_candidate(
                 m_pct = _score_pct(answers.get(f"match_{i}"))
                 s_pct = _score_pct(answers.get(f"speech_{i}"))
                 clean_p = decisions.yes_probability(answers.get(f"clean_{i}"))
-                m_val = float(m_pct) if m_pct is not None else 50.0
-                s_val = float(s_pct) if s_pct is not None else 50.0
-                c_val = float(clean_p * 100.0) if clean_p is not None else 50.0
                 bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"candidate_{i}" else 0.0
-                gemini_total = 0.36 * m_val + 0.42 * s_val + 0.22 * c_val + bonus
+                identity = _score_pct(answers.get(f"identity_{i}"))
+                transcription = _score_pct(answers.get(f"transcription_{i}"))
+                gemini_total, breakdown = _weighted([
+                    ("Voice match", m_pct, 25), ("Voice identity consistency", identity, 20),
+                    ("Transcription accuracy", transcription, 15), ("Delivery", s_pct, 25),
+                    ("Cleanliness", clean_p * 100 if clean_p is not None else None, 15)], bonus)
                 local_q = local_qs[idx]
                 if local_q is not None:
                     local_pct = max(0.0, min(100.0, local_q * 100.0))
@@ -256,7 +325,8 @@ def pick_best_voice_candidate(
                 else:
                     total = gemini_total
                 meta = {
-                    "candidate_index": i,
+                    "candidate_index": i, "breakdown": breakdown,
+                    "identity": identity, "transcription": transcription,
                     "score": int(round(max(0.0, min(100.0, total)))),
                     "match": m_pct,
                     "speech": s_pct,
@@ -289,6 +359,7 @@ def pick_best_sfx_take(
     context: str = "",
     role_note: str = "",
     music: bool = False,
+    duration_seconds: float | None = None,
     score_single: bool = False,
     api_key: str = "",
     key: str = "",
@@ -321,12 +392,22 @@ def pick_best_sfx_take(
             raw_items: list[Any] = [decisions.text("\n".join(header_parts))]
             questions: dict[str, dict[str, Any]] = {}
             choice_opts: dict[str, str] = {}
+            durations = {}
             for i, take in enumerate(valid, start=1):
                 src_path = _media_path_of(take)
                 assert src_path is not None
                 compact = write_compact_audio(src_path, tmp_dir / f"sfx_{i}.mp3")
                 raw_items.append(decisions.text(f"{label} Variation {i}:"))
                 raw_items.append(decisions.media_spec(compact))
+                durations[i] = _cue_measurements(src_path, music=music, seconds=duration_seconds,
+                                                 folder=tmp_dir, index=i, items=raw_items)
+                if music:
+                    questions[f"loop_{i}"] = decisions.score(
+                        f"How smoothly does Variation {i} repeat from its end back to its beginning?", LOOP_LEVELS)
+                elif duration_seconds:
+                    questions[f"timing_{i}"] = decisions.score(
+                        f"Does Variation {i} time its onset, events and decay well within {duration_seconds} seconds? "
+                        "Respect intentional pauses in the prompt.", TIMING_LEVELS)
                 questions[f"match_{i}"] = decisions.score(
                     f"How cleanly and accurately does {label} Variation {i} match the target {label} prompt?",
                     BGM_MOOD_LEVELS if music else SFX_MATCH_LEVELS,
@@ -355,16 +436,25 @@ def pick_best_sfx_take(
                 m_pct = _score_pct(answers.get(f"match_{i}"))
                 clean_p = decisions.yes_probability(answers.get(f"no_vocals_{i}"))
                 no_vocal_probs.append(clean_p)
-                m_val = float(m_pct) if m_pct is not None else 50.0
-                c_val = float(clean_p * 100.0) if clean_p is not None else 50.0
                 vocal_penalty = -35.0 if (clean_p is not None and clean_p < 0.5) else 0.0
                 bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"var_{i}" else 0.0
-                total = 0.55 * m_val + 0.45 * c_val + bonus + vocal_penalty
+                timing = _score_pct(answers.get(f"timing_{i}"))
+                loop = _score_pct(answers.get(f"loop_{i}"))
+                metrics = [("Musical fit" if music else "Prompt match", m_pct, 45),
+                           ("Cleanliness", clean_p * 100 if clean_p is not None else None, 25)]
+                if music:
+                    metrics.append(("Loop seamlessness", loop, 30))
+                elif duration_seconds:
+                    metrics.extend([("Duration fit", durations[i], 10), ("Cue timing", timing, 20)])
+                else:
+                    metrics = [("Prompt match", m_pct, 55), ("Cleanliness", clean_p * 100 if clean_p is not None else None, 45)]
+                total, breakdown = _weighted(metrics, bonus, vocal_penalty)
                 scored.append((
                     total,
                     idx,
                     {
-                        "variation": i,
+                        "variation": i, "breakdown": breakdown,
+                        "duration_fit": durations[i], "timing": timing, "loop": loop,
                         "score": int(round(max(0.0, min(100.0, total)))),
                         "match": m_pct,
                         "clean": round(clean_p * 100) if clean_p is not None else None,
@@ -512,12 +602,14 @@ def evaluate_speech_takes_batch(
     takes: Sequence[Any],
     *,
     text: str,
+    score_single: bool = False,
+    target_seconds: float | None = None,
     direction: str = "",
     voice_ref: str | Path | None = None,
     api_key: str = "",
     key: str = "",
 ) -> dict[str, Any] | None:
-    """Rank 2+ speech synthesis takes in ONE Decision call for text fidelity, expression & clean audio."""
+    """Score speech synthesis takes in one Decision call for text fidelity, expression & clean audio."""
     def _is_waveform_tuple(item: Any) -> bool:
         return (
             isinstance(item, tuple)
@@ -537,7 +629,7 @@ def evaluate_speech_takes_batch(
             p = _media_path_of(item)
             if p is not None:
                 valid.append((idx, item, p))
-    if resolved_key is None or len(valid) < 2:
+    if resolved_key is None or len(valid) < (1 if score_single else 2):
         return None
 
     try:
@@ -568,12 +660,14 @@ def evaluate_speech_takes_batch(
                     resolved_paths.append(str(p))
                 raw_items.append(decisions.text(f"Take {pos + 1}:"))
                 raw_items.append(decisions.media_spec(compact))
+                _delivery_questions(questions, pos, f"Take {pos + 1}",
+                                    reference=bool(voice_ref and Path(voice_ref).is_file()), script=text)
                 questions[f"text_{pos}"] = decisions.score(
-                    f"How accurately and intelligibly does Take {pos + 1} speak the Script text?",
-                    TTS_FIDELITY_LEVELS,
+                    f"How clear and intelligible is the articulation of Take {pos + 1}, independent of word choice?",
+                    VOICE_SPEECH_LEVELS,
                 )
                 questions[f"expr_{pos}"] = decisions.score(
-                    f"How natural, expressive, and faithful to the direction/voice reference is Take {pos + 1}?",
+                    f"How natural, expressive, and faithful to the acting direction is Take {pos + 1}?",
                     TTS_EXPRESSION_LEVELS,
                 )
                 questions[f"clean_{pos}"] = decisions.yes_no(
@@ -583,7 +677,8 @@ def evaluate_speech_takes_batch(
                 )
                 choice_opts[f"take_{pos}"] = f"Take {pos + 1} is the strongest overall performance."
 
-            questions["best"] = decisions.choice("Which TTS take is best overall?", choice_opts)
+            if len(valid) > 1:
+                questions["best"] = decisions.choice("Which TTS take is best overall?", choice_opts)
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
             answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
             best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
@@ -593,17 +688,23 @@ def evaluate_speech_takes_batch(
                 t_pct = _score_pct(answers.get(f"text_{pos}"))
                 e_pct = _score_pct(answers.get(f"expr_{pos}"))
                 clean_p = decisions.yes_probability(answers.get(f"clean_{pos}"))
-                t_val = float(t_pct) if t_pct is not None else 50.0
-                e_val = float(e_pct) if e_pct is not None else 50.0
-                c_val = float(clean_p * 100.0) if clean_p is not None else 50.0
                 bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"take_{pos}" else 0.0
-                total = 0.40 * t_val + 0.35 * e_val + 0.25 * c_val + bonus
+                identity = _score_pct(answers.get(f"identity_{pos}"))
+                transcription = _score_pct(answers.get(f"transcription_{pos}"))
+                metrics = [("Transcription accuracy", transcription, 30), ("Voice identity consistency", identity, 25),
+                           ("Expression", e_pct, 20), ("Intelligibility", t_pct, 10),
+                           ("Cleanliness", clean_p * 100 if clean_p is not None else None, 15)]
+                if target_seconds and target_seconds > 0 and p is None:
+                    seconds = len(_item[0]) / _item[1]
+                    metrics.append(("Dub timing fit", 100 * max(0, 1 - abs(seconds / target_seconds - 1)), 15))
+                total, breakdown = _weighted(metrics, bonus)
                 scored.append((
                     total,
                     orig_idx,
                     pos,
                     {
-                        "take_index": orig_idx,
+                        "take_index": orig_idx, "breakdown": breakdown,
+                        "identity": identity, "transcription": transcription,
                         "path": resolved_paths[pos],
                         "score": int(round(min(100.0, total))),
                         "text_fidelity": t_pct,

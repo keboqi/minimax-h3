@@ -330,6 +330,10 @@ def _session_active_drama3_take_keys(
             current_marks.add(mark)
             speakerless_marks.add((mark[0], mark[2]))
 
+    for entry in sess_data.get("dub_auditions") or ():
+        if _take_mark_tuple(entry) in current_marks:
+            protected.update(row["id"] for row in entry.get("rows", ()) if row.get("id"))
+
     raw_line_entries = sess_data.get("line_take_keys")
     has_line_entries = False
     if isinstance(raw_line_entries, list):

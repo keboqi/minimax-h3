@@ -478,9 +478,9 @@ export function startWorkspace() {
   }
 
   const repairWords = () => startRun("/words", () => ({}), renderWordRepair);
-  const speak = (action, line, lines = null) => startRun(
+  const speak = (action, line, lines = null, speechPick = null) => startRun(
     "/speak",
-    () => ({action, line, ...(lines ? {lines} : {}), writer: writerService()}),
+    () => ({action, line, ...(lines ? {lines} : {}), ...(speechPick ? {speech_pick: speechPick} : {}), writer: writerService()}),
     () => { renderInspector(); renderFilters(); },
   );
 

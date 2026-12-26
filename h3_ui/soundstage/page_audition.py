@@ -15,7 +15,7 @@ def take_count(data, kind):
     return max(1, min(3, int(data.get(f"{kind}_takes") or 1)))
 
 
-def select_take(paths, *, description, preview=None, language="", music=False):
+def select_take(paths, *, description, preview=None, language="", music=False, duration=None):
     from h3_app.audio import decision_qc
 
     if preview is not None:
@@ -23,24 +23,24 @@ def select_take(paths, *, description, preview=None, language="", music=False):
             paths, description=description, preview_text=preview, language=language, score_single=True)
     else:
         winner, verdict = decision_qc.pick_best_sfx_take(
-            paths, prompt=description, music=music, score_single=True,
+            paths, prompt=description, music=music, score_single=True, duration_seconds=duration,
             role_note="Instrumental underscore. Favor a seamless loop that supports dialogue." if music else "")
     index = paths.index(winner)
-    scores = [None] * len(paths)
+    scores = [{} for _ in paths]
     if not verdict:
         return index, scores, "Google Decision unavailable. Used the first usable take."
     # Decision returns a ranked list. Map back to generation order, including ties.
     field = "candidate_index" if preview is not None else "variation"
     for row in verdict.get("all", []):
-        scores[row[field] - 1] = row["score"]
-    scores[index] = verdict["winner"]["score"]
-    return index, scores, f"Google Decision picked take {index + 1} of {len(paths)} ({scores[index]}/100)."
+        scores[row[field] - 1] = {"score": row["score"], "breakdown": row.get("breakdown")}
+    scores[index]["score"] = verdict["winner"]["score"]
+    return index, scores, f"Google Decision picked take {index + 1} of {len(paths)} ({scores[index]['score']}/100)."
 
 
 def take_records(paths, scores, index, *, transcripts=None, **metadata):
     batch = uuid4().hex
     return tuple({
-        "id": uuid4().hex, "batch": batch, "number": i + 1, "score": scores[i],
+        "id": uuid4().hex, "batch": batch, "number": i + 1, "score": scores[i].get("score"), "breakdown": scores[i].get("breakdown"),
         "auto": i == index, "audio": str(path), **metadata,
         **({"transcript": transcripts[i]} if transcripts is not None else {}),
     } for i, path in enumerate(paths))
@@ -53,7 +53,8 @@ def cast_winner(takes, data):
     index, scores, note = select_take(
         paths, description=data.get(f"{prefix}_description") or "",
         preview=(data.get(f"{prefix}_preview_text") or "") if kind == "voice" else None,
-        language=data.get(f"{prefix}_language") or "Auto")
+        language=data.get(f"{prefix}_language") or "Auto",
+        duration=(data.get(f"{prefix}_duration") or 5) if kind == "sound" else None)
     transcripts = None
     if kind == "voice":
         transcripts = [str(t.transcript or "") if t.transcript is not SKIP else "" for t in takes]
@@ -64,6 +65,7 @@ def cast_winner(takes, data):
 def public_takes(data, prefix, active):
     current = data.get(f"{prefix}_take_id")
     return [{**{key: row[key] for key in ("id", "batch", "number", "score", "auto")},
+             "breakdown": row.get("breakdown"),
              "active": row["id"] == current and bool(active) and row["audio"] == active}
             for row in data.get(f"{prefix}_auditions", [])]
 

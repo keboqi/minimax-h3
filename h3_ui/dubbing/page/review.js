@@ -598,6 +598,31 @@ function fit(line) {
     </div>`;
 }
 
+function takeHistory(app, line) {
+  if (!line.auditions?.length) return "";
+  const batches = [...new Set(line.auditions.map((row) => row.batch))];
+  return `<details class="dub-auditions">
+    <summary>Generated takes (${line.auditions.length}) · Google Decision</summary>
+    <p class="small muted">Preview the raw voice. Use take selects it for the next dub with these voice settings.</p>
+    ${line.auditions.map((row) => {
+      const src = api.url("line-take", {session: app.session.id, line: app.focus, id: row.id, v: row.id});
+      const title = `Batch ${batches.length - batches.indexOf(row.batch)} · Take ${row.number}`;
+      const breakdown = row.breakdown;
+      return `<div class="dub-performance ${row.active ? "active" : ""}">
+        <div class="row row-wrap"><strong>${esc(title)}</strong>
+          <span class="mono">${row.score == null ? "Unscored" : esc(row.score) + "/100"}</span>
+          ${row.auto ? '<span class="small muted">Auto pick</span>' : ""}
+          <button type="button" class="btn btn-small" data-action="use-take" data-id="${esc(row.id)}"
+            ${row.active ? "disabled" : 'data-busy="lines"'}>${row.active ? "Active" : "Use take"}</button></div>
+        ${breakdown?.metrics?.length ? `<details class="small"><summary>Score breakdown</summary>
+          ${breakdown.metrics.map((m) => `<div>${esc(m.label)} · ${esc(m.score)}/100 · ${esc(m.weight)}%</div>`).join("")}
+          ${breakdown.bonus ? `<div>Preference bonus +${esc(breakdown.bonus)} pts</div>` : ""}
+        </details>` : ""}
+        <audio controls preload="none" aria-label="Preview ${esc(title)}" src="${esc(src)}"></audio>
+      </div>`;
+    }).join("")}</details>`;
+}
+
 function inspector(app) {
   const lines = app.session.board.lines;
   const line = lines[app.focus];
@@ -647,6 +672,7 @@ function inspector(app) {
         <button type="button" role="tab" class="inspector-tab" data-action="inspector-tab" data-tab="enhance" aria-selected="${tab === "enhance"}">Speech Tags${hasEnhance ? '<span class="tab-dot" aria-hidden="true"></span>' : ""}</button>
       </div>
       <div class="card-body stack-14" data-inspector="${app.focus}">
+        ${takeHistory(app, line)}
         ${line.problem ? `<div class="alert alert-fail" role="alert"><strong>Take failed, so the original voice was kept.</strong>
           ${esc(line.problem)} Use New take, then dub again.</div>` : ""}
         ${line.check ? `<div class="alert alert-warn" role="status">${esc(line.check)} Edit the line or translate it again; editing clears this.</div>` : ""}
@@ -1541,6 +1567,13 @@ function mountReviewEnhancements(app) {
 }
 
 export function bindReview(app) {
+  document.getElementById("screen").addEventListener("play", (event) => {
+    if (event.target.matches(".dub-performance audio")) {
+      for (const other of document.querySelectorAll(".inspector audio")) {
+        if (other !== event.target && !other.paused) other.pause();
+      }
+    }
+  }, true);
   window.H3AudioKit?.onLibraryChanged?.(async () => {
     if (app.sessionId && app.screen === "review") {
       try { await app.refresh({includePlayer: false}); } catch (_) { /* ignore */ }
@@ -1779,6 +1812,22 @@ export function bindReview(app) {
       app.focus = app.originalLine;
       if (prevFocus !== app.focus) patchFocus(app, prevFocus, app.focus);
       document.querySelector('[data-player="original"]')?.play().catch(() => {});
+    } else if (action === "use-take") {
+      const session = app.session.id;
+      const line = app.focus;
+      try {
+        await app.flushEdits();
+        const data = await api.post("line-take", {session, line, id: target.dataset.id});
+        if (app.session?.id !== session) return;
+        app.previewRun = null;
+        app.setSession(data.session, {focus: line, keepSettings: true});
+        app.render();
+        const history = document.querySelector(".dub-auditions");
+        if (history) history.open = true;
+        toast("Take selected. Generate the dub to apply it to the output.");
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
     } else if (action === "preview" || action === "take") {
       const s = app.settings;
       const targetLine = lineNumbers(app)[0];
@@ -1787,7 +1836,7 @@ export function bindReview(app) {
       app.startRun("preview", {session: app.session.id, line: targetLine, fresh: action === "take",
         ...(action === "take" ? {lines: lineNumbers(app)} : {}),
         voice_mode: s.voice_mode, preset: s.preset, timing: s.timing, max_speed: s.max_speed,
-        parallel: s.parallel, tts_engine: s.tts_engine || app.boot.default_tts_engine || "drama3",
+        parallel: s.parallel, speech_takes: Number(s.speech_takes || 1), tts_engine: s.tts_engine || app.boot.default_tts_engine || "drama3",
         denoise_references: !!s.denoise_references});
     } else if (action === "translate") {
       app.startRun("translate", translateBody(app, [...app.picks]));

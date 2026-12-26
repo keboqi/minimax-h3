@@ -927,6 +927,44 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(fake.speech.call_count, 1)
         self.assertIn("Audio advisories (takes kept)", updates[-1].status)
         self.assertTrue(snapshot.call_args.args[1]["settings"]["chunks"][0]["warnings"])
+    def test_speech_auditions_rank_reuse_and_switch_without_generation(self):
+        from dataclasses import replace
+        from h3_app.soundstage.results import take_keys
+
+        request = self.request("Alice: Hello.\nAlice: Another line.", speech_takes=3, word_timing=False)
+        verdict = {"winner_index": 1, "all": [{"take_index": i, "score": score}
+                                              for i, score in ((1, 94), (2, 80), (0, 72))]}
+        with patch("h3_app.audio.decision_qc.evaluate_speech_takes_batch", return_value=verdict) as score:
+            fake, _, snapshot = self.run_route(request, lambda _: float_wav(tone(1.0)))
+            self.assertEqual(fake.speech.call_count, 6)
+            self.assertEqual(score.call_count, 2)
+            self.assertTrue(all(len(call.args[0]) == 3 for call in score.call_args_list))
+        settings = snapshot.call_args.args[1]["settings"]
+        self.assertEqual(len(take_keys(settings)), 6)
+        first, second = settings["chunks"]
+        rows = first["auditions"]
+        self.assertEqual([row["score"] for row in rows], [72, 94, 80])
+        self.assertTrue(rows[1]["auto"])
+        self.assertEqual(first["take"], rows[1]["id"])
+        switch = replace(request, remix_only=True, speech_pick=(first["take"], rows[0]["id"]))
+        with patch.object(generate, "result_settings", return_value=settings):
+            fake, _, snapshot = self.run_route(switch, AssertionError("Remix should never synthesize"))
+            fake.speech.assert_not_called()
+            with self.assertRaises(H3Error):
+                self.run_route(replace(switch, speech_pick=(first["take"], second["take"])), None)
+        remixed = snapshot.call_args.args[1]["settings"]
+        self.assertEqual(remixed["chunks"][0]["take"], rows[0]["id"])
+        self.assertEqual(remixed["chunks"][1]["take"], second["take"])
+        self.assertEqual(take_keys(remixed), take_keys(settings))
+        with (patch.object(generate, "result_settings", return_value=remixed),
+              patch("h3_app.audio.decision_qc.evaluate_speech_takes_batch", return_value=None)):
+            fake, _, snapshot = self.run_route(replace(request, regenerate=(rows[0]["id"],)), lambda _: float_wav(tone(1.0)))
+        self.assertEqual(fake.speech.call_count, 3)
+        latest = snapshot.call_args.args[1]["settings"]["chunks"][0]
+        self.assertEqual(len(latest["auditions"]), 6)
+        self.assertEqual(latest["take"], latest["auditions"][0]["id"])
+        self.assertIsNone(latest["auditions"][0]["score"])
+
     def test_default_retries_still_check_takes_and_retry_clear_failures_once(self):
         request = Drama3Request("Hello.", voices=((0, self.clips[0], "Reference 0."),))
         self.assertEqual(request.retries, 0)

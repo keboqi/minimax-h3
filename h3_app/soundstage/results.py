@@ -34,8 +34,12 @@ def result_settings(path: str | Path | None) -> dict:
 
 def take_keys(settings: dict) -> set[str]:
     """A take can be played many times but only needs one file."""
-    return {str(chunk["take"]) for chunk in settings.get("chunks") or ()
-            if isinstance(chunk, dict) and chunk.get("take")}
+    keys = set()
+    for chunk in settings.get("chunks") or ():
+        if isinstance(chunk, dict) and chunk.get("take"):
+            keys.add(str(chunk["take"]))
+            keys.update(row["id"] for row in chunk.get("auditions", ()) if row.get("id"))
+    return keys
 
 
 def music_mix_filename(source: Path, mtime_ns: int, mix_id: str) -> str:

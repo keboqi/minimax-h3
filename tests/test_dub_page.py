@@ -660,7 +660,7 @@ class StudioPageTests(PageTests):
                 self.assertEqual(response.status_code, 200)
                 self.wait("export", created.id)
                 export.assert_called_once_with({"video": str(video), "subtitles": str(subtitles),
-                                                "mode": "both", "lip_sync": lip_sync})
+                                                "mode": "both", "lip_sync": lip_sync, "subtitle_options": None})
 
     def test_analysis_page_offers_and_forwards_moss_backend_and_model(self):
         boot = self.client.get(f"{API}/boot").json()
@@ -685,6 +685,25 @@ class StudioPageTests(PageTests):
         created = self.session([{"start": 0, "end": 1, "speaker": "speaker1", "source": "Hi", "translation": "Salut"}])
         self.assertIn("Workshop", self.client.post(f"{API}/share", json={"session": created.id}).json()["error"])
         self.assertTrue(self.client.get(f"{API}/boot").json()["gpu"])
+
+    def test_dub_take_history_routes(self):
+        from h3_app.drama3.serving.takes import takes_root
+
+        line = {"start": 0, "end": 1, "speaker": "A", "source": "A", "translation": "Hello"}
+        rows = [{"id": "ss" + c * 32, "number": i + 1, "score": 90 - i, "batch": "one", "auto": i == 0}
+                for i, c in enumerate("ab")]
+        session = self.session([line, {**line, "start": 2, "end": 3}], dub_auditions=[
+            {**line, "rows": rows, "active": rows[0]["id"], "base": "old"}])
+        root = takes_root(self.runtime)
+        root.mkdir(parents=True, exist_ok=True)
+        params = {"session": session.id, "line": 0, "id": rows[1]["id"]}
+        (root / (rows[1]["id"] + ".wav")).write_bytes(b"RIFFsecond")
+        self.assertEqual(self.client.get(f"{API}/line-take", params=params).content, b"RIFFsecond")
+        self.assertEqual(self.client.get(f"{API}/line-take", params={**params, "line": 1}).status_code, 404)
+        data = self.client.post(f"{API}/line-take", json=params).json()
+        history = data["session"]["board"]["lines"][0]["auditions"]
+        self.assertTrue(history[0]["auto"] and history[1]["active"])
+        self.assertIn("error", self.client.post(f"{API}/dub", json={"session": session.id, "speech_takes": 4}).json())
 
     def test_preview_needs_a_line_of_the_session(self):
         created = self.session([{"start": 0, "end": 1, "speaker": "speaker1", "source": "Hi", "translation": "Salut"}])

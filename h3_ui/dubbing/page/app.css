@@ -893,3 +893,9 @@ li.active .h3-word:not(.spoken) { color: var(--muted); }
   .inspector-tab { min-height: 44px; }
   .output-primary-grid, .output-secondary-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+.dub-auditions summary { cursor: pointer; padding: 6px 0; }
+.dub-performance { padding: 9px; border: 1px solid var(--line); border-radius: 8px; margin: 6px 0; }
+.dub-performance.active { border-color: var(--accent); }
+.dub-performance .row { gap: 8px; }
+.dub-performance audio { display: block; width: 100%; height: 34px; margin-top: 6px; }

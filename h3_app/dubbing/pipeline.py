@@ -250,6 +250,7 @@ class DubRequest:
     # When True, denoise extracted speaker reference clips with Inworld Voice Isolator before TTS cloning
     # while leaving the stereo backing track and original vocals untouched.
     denoise_references: bool = False
+    speech_takes: int = 0
 
 
 @dataclass
@@ -292,6 +293,7 @@ class _Line:
     note: str = ""
     speed: float = 1.0
     timing_problem: str = ""  # Smart timing still found it too long; it is marked for review
+    audition: dict | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -2009,6 +2011,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     speaker = create_line_speaker(runtime, resolved_tts) if (is_zonos3 or is_s2pro) else LineSpeaker(runtime)
     serving = getattr(speaker, "settings" if (is_zonos3 or is_s2pro) else "global_settings", None)
     from .enhance import clean_drama3_text
+    from . import auditions
 
     if is_zonos3:
         from h3_app.audio.serving import zonos3_sampling_params
@@ -2033,6 +2036,9 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     store = take_store.takes_root(runtime)
     forced = set(request.regenerate)
     previous_problems = take_problems(session)
+    count = max(1, min(3, int(request.speech_takes)))
+    histories = auditions.histories(session)
+    groups = {}
     occurrences: dict[str, int] = {}
     staged: dict[Path, Path] = {}
     pending = []
@@ -2064,18 +2070,27 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         line.key = take_store.occurrence_key(content, occurrence)
         # Failed takes from older versions must not be replayed indefinitely.
         previous_problem = previous_problems.get(line.index)
-        saved = None if line.index in forced or previous_problem else take_store.load_take(store, line.key)
+        entry = histories.get(take_mark(line.segment), {})
+        cached = line.key
+        if entry.get("base") == line.key and re.fullmatch(r"ss[0-9a-f]{32}", entry.get("active", "")):
+            cached = entry["active"]
+        elif count > 1:
+            cached = None
+        saved = None if not cached or line.index in forced or previous_problem else take_store.load_take(store, cached)
         if saved is not None:
             try:
                 check = audio.check_take(saved[0], saved[1], expected_seconds(text),
                                          max_seconds=budget / speaker_fps)
                 if check.ok:
+                    line.key = cached
                     line.take = _resample(audio.tidy_take(*saved), saved[1], RATE)
             except ValueError:
                 pass
         if line.take is None:
             pending.append(line)
-            speech_inputs.append((line, text, reference, line.transcript))
+            for position in range(count):
+                key = (line, position) if count > 1 else line
+                speech_inputs.append((key, text, reference, line.transcript))
     reused = len(planned) - len(pending)
     if not pending:
         _record_line_take_keys(session, planned)
@@ -2093,7 +2108,15 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
                                    thread_prefix="dub-sglang", keep_going=True)) as batches:
             for batch in batches:
                 for spoken in batch:
-                    line = spoken.key
+                    line, position = spoken.key if count > 1 else (spoken.key, 0)
+                    if request.speech_takes:
+                        group = groups.setdefault(line.index, [None] * count)
+                        group[position] = spoken
+                        if any(item is None for item in group):
+                            continue
+                        check_cancelled()
+                        spoken = auditions.rank(line, groups.pop(line.index), line_texts[line.index], store,
+                                                histories.get(take_mark(line.segment), {}))
                     problem = spoken.problem
                     if spoken.no_audio:
                         problem = KEPT_ORIGINAL
@@ -2116,6 +2139,8 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
                         continue
                     line.take = _resample(audio.tidy_take(spoken.samples, spoken.rate), spoken.rate, RATE)
                     line.note = ""
+                    if line.audition:
+                        continue
                     try:
                         take_store.save_take(store, line.key, spoken.wav)
                     except OSError as exc:  # a full disk must not fail the dub
@@ -2199,6 +2224,10 @@ def _drama3_fallback_retries(
         if not inputs:
             return
         yield label
+        from . import auditions
+
+        history = auditions.histories(session)
+        prompts = {line.index: text for line, text, _, _ in inputs}
         cleared: dict[int, tuple[dict, str]] = {}
         try:
             with closing(speaker.speak(inputs, sampling=sampling, parallel=request.parallel,
@@ -2211,7 +2240,11 @@ def _drama3_fallback_retries(
                         line.take = _resample(audio.tidy_take(spoken.samples, spoken.rate), spoken.rate, RATE)
                         line.note = ""
                         try:
-                            take_store.save_take(store, line.key, spoken.wav)
+                            if request.speech_takes:
+                                auditions.rank(line, [spoken], prompts[line.index], store,
+                                               history.get(take_mark(line.segment), {}))
+                            else:
+                                take_store.save_take(store, line.key, spoken.wav)
                         except OSError as exc:
                             line.note = f"take not saved: {exc}"
                         cleared[line.index] = (line.segment, "")
@@ -2275,6 +2308,14 @@ def _record_line_take_keys(session: sessions.Session, planned: list[_Line]) -> N
                 marks[mark] = line.key
             else:
                 marks.pop(mark, None)
+        if any(line.audition for line in planned):
+            from .auditions import histories
+
+            history = histories(latest)
+            for line in planned:
+                if line.audition:
+                    history[take_mark(line.segment)] = line.audition
+            latest.data["dub_auditions"] = [entry for mark, entry in history.items() if mark in current]
         _save_marks(latest, LINE_TAKE_KEYS, marks)
 
     sessions.modify(session, change)

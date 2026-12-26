@@ -112,6 +112,9 @@ def _build_board_and_readiness(
     display = str if plain_text else escape
     counts = Counter(s["speaker"] for s in lines)
     index = {speaker: number for number, speaker in enumerate(counts)}
+    from h3_app.dubbing.auditions import histories
+
+    history = histories(session)
     failed = pipeline.take_problems(session)
     rushed = pipeline.timing_problems(session)
     checks = review_checks.translation_checks(session)
@@ -124,6 +127,7 @@ def _build_board_and_readiness(
     for number, line in enumerate(lines):
         dub = bool(line.get("dub", True))
         translation = line["translation"]
+        entry = history.get(pipeline.take_mark(line), {})
         flags = []
         speed: float | None = None
         if not dub:
@@ -159,6 +163,7 @@ def _build_board_and_readiness(
             "speaker": spk_idx, "label": display(speaker_label(spk)),
             "tone": spk_idx % TONES, "source": display(line["source"]),
             "translation": display(translation), "dub": dub, "flags": flags,
+            "auditions": [{**row, "active": row["id"] == entry["active"]} for row in entry.get("rows", ())],
             "drama3_text": display(line.get("drama3_text", "")),
             "voice": line_voice,
             "voice_label": display(voice_label),

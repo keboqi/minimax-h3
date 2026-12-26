@@ -808,6 +808,31 @@ def install_dubbing_page(
             unversioned_cache="private, max-age=3600",
         )
 
+    @app.get(f"{API}/line-take", include_in_schema=False)
+    def dub_take_audio(session: str, line: int, id: str, request: Request):
+        from h3_app.dubbing import auditions
+
+        with found():
+            owner_of(request)
+            _, path = auditions.find(load(session), line, id, runtime())
+            return file_response(str(path), request=request, version=id)
+
+    @app.post(f"{API}/line-take", include_in_schema=False)
+    @guarded
+    def choose_dub_take(request: Request, body: dict = Body(...)):
+        from h3_app.dubbing import auditions
+
+        owner = owner_of(request)
+        line = body.get("line")
+        if type(line) is not int:
+            raise H3Error("Choose a line first.")
+        with admission_lock:
+            session = load(body.get("session"))
+            if runs[AUTO].active(owner, SOURCE_KEY) or any(runs[k].active(owner, session.id) for k in (DUB, LINES)):
+                raise H3Error("Wait for the active dubbing job before switching takes.")
+            sessions.modify(session, lambda latest: auditions.select(latest, line, str(body.get("id") or ""), runtime()))
+        return session_answer(request, session.id, loaded=session)
+
     @app.get(f"{API}/line-voice", include_in_schema=False)
     def line_voice_sample(session: str, line: int, request: Request):
         with found():

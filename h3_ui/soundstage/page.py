@@ -107,13 +107,13 @@ EXTRA_STATIC = {
 }
 GENERATE, REMIX, REGENERATE = "generate", "remix", "regenerate"
 SETTING_FIELDS = {"temperature": float, "top_p": float, "top_k": int, "word_timing": bool, "parallel": int,
-                  "retries": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool,
+                  "retries": int, "speech_takes": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool,
                   "auto_vfx_layers": bool,
                   "tts_engine": str, "zonos3_reference_cfg": float, "zonos3_instruction_cfg": float,
                   "zonos3_tag_cfg": float}
 # The Speak step's slider ranges, which the page draws and saved values are kept inside.
 SETTING_RANGES = {"temperature": (0.0, 2.0, 0.05), "top_p": (0.05, 1.0, 0.05), "top_k": (0, 4096, 1),
-                  "parallel": (1, 32, 1), "retries": (0, 4, 1), "max_frames": (1, 8192, 1),
+                  "parallel": (1, 32, 1), "retries": (0, 4, 1), "speech_takes": (1, 3, 1), "max_frames": (1, 8192, 1),
                   "zonos3_reference_cfg": (1.0, 5.0, 0.25), "zonos3_instruction_cfg": (1.0, 5.0, 0.25),
                   "zonos3_tag_cfg": (1.0, 5.0, 0.25)}
 SETTING_CHOICES = {
@@ -199,6 +199,8 @@ def result_payload(path: str | Path | None, settings: dict | None = None) -> dic
         if not chunk.get("take"):
             continue
         takes.append({"key": chunk["take"], "number": len(takes) + 1,
+                      "auditions": [{**row, "active": row["id"] == chunk["take"]}
+                                    for row in chunk.get("auditions", ())],
                       "speaker": str(chunk.get("name") or f"Speaker {chunk.get('speaker', 0)}"),
                       "text": clean_line(chunk.get("text", "")), "seconds": chunk.get("seconds"),
                       "status": _take_status(chunk), "warnings": list(chunk.get("warnings") or []),
@@ -952,7 +954,8 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         """Speak, remix or regenerate a line from the project as it is saved now."""
         data, previous_result = project(name)
         start_script_rev = int(data.get("_script_rev") or 0)
-        soundtrack = desired_music(data) if action != REGENERATE else applied_music(data)
+        pick = (body or {}).get("speech_pick") if action == REMIX else None
+        soundtrack = applied_music(data) if action == REGENERATE or pick else desired_music(data)
         if action != REGENERATE and needs_music_clip(clips, soundtrack):
             chosen = require_music((body or {}).get("model") or data.get("music_model") or audio_music.MUSIC_MODEL_MUSIC3)
             run.stage, run.job_id = "music", None
@@ -1015,6 +1018,8 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 zonos3_instruction_cfg=inst_cfg,
                 zonos3_tag_cfg=tag_cfg,
                 voice_descriptions=voice_descriptions,
+                speech_takes=speech_value(data, "speech_takes"),
+                speech_pick=(line, pick) if pick else None,
             )
 
         family = "drama3_remix" if action == REMIX else "drama3"
@@ -1074,7 +1079,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         _, result = project(name)
         regen_target: Any = body.get("line")
         if action == REGENERATE:
-            valid = set(take_keys(result_settings(result)))
+            valid = {c["take"] for c in result_settings(result).get("chunks", []) if c.get("take")}
             raw_lines = body.get("lines")
             if isinstance(raw_lines, list) and raw_lines:
                 picked_keys = list(dict.fromkeys(str(k) for k in raw_lines if str(k) in valid))
@@ -1085,6 +1090,11 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 raise H3Error("Choose a line of this mix first.")
         elif action == REMIX and result is None:
             raise H3Error("Speak the project once before remixing it.")
+        elif action == REMIX and body.get("speech_pick"):
+            if not any(c.get("take") == regen_target and any(
+                row.get("id") == body["speech_pick"] and row.get("ok", True)
+                for row in c.get("auditions", ())) for c in result_settings(result).get("chunks", [])):
+                raise H3Error("Choose a usable take from the current line.")
         session = session_of(request)
         runs.start(SpeakRun(owner, name, RUN_KIND, task=REMIX if action == REMIX else "speak"),
                    lambda run: speak_job(run, owner, session, name, action, regen_target, body))

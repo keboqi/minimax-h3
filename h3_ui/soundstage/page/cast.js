@@ -802,6 +802,16 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
   return {castRunning, castJob, slotNote, slotWorking, speakerLines, missingItems, pickSlot, ensurePick, renderCast, renderCastLists, field, renderSlotEditor, noteBox, sourceSwitch, voiceEditor, soundEditor, renderGeneratorSettings, renderCastActions};
 }
 
+function scoreDetails(h, breakdown) {
+  if (!breakdown?.metrics?.length) return null;
+  return h("details", {class: "take-breakdown"},
+    h("summary", {}, "Score breakdown"),
+    breakdown.metrics.map(({label, score, weight}) =>
+      h("div", {}, h("span", {}, label), h("span", {class: "num"}, `${score}/100 · ${weight}%`))),
+    breakdown.bonus ? h("div", {}, "Preference bonus", `+${breakdown.bonus} pts`) : null,
+    breakdown.penalty ? h("div", {}, "Artifact penalty", `${breakdown.penalty} pts`) : null);
+}
+
 export function takePicker(h, takes, {url, pick, busy}) {
   if (!takes?.length) return null;
   const batches = new Map();
@@ -810,7 +820,7 @@ export function takePicker(h, takes, {url, pick, busy}) {
     batches.get(row.batch).push(row);
   }
   function play(event) {
-    for (const audio of document.querySelectorAll("#screen-cast audio")) {
+    for (const audio of document.querySelectorAll("#screen-cast audio, #screen-mix audio, .cast-takes audio")) {
       if (audio !== event.target && !audio.paused) audio.pause();
     }
   }
@@ -825,9 +835,10 @@ export function takePicker(h, takes, {url, pick, busy}) {
             h("strong", {}, title),
             h("span", {class: "num"}, row.score == null ? "Unscored" : `${row.score}/100`),
             row.auto ? h("span", {class: "muted small"}, "Auto pick") : null,
-            h("button", {type: "button", class: "btn btn-small", disabled: busy || row.active,
+            h("button", {type: "button", class: "btn btn-small", disabled: busy || row.active || row.ok === false,
               "aria-label": `${row.active ? "Active" : "Use"} batch ${batches.size - i} take ${row.number}`,
-              onclick: () => pick(row.id)}, row.active ? "Active" : "Use take")),
+              onclick: () => pick(row.id)}, row.active ? "Active" : row.ok === false ? "Failed check" : "Use take")),
+          scoreDetails(h, row.breakdown),
           h("audio", {controls: true, preload: "none", src: url(row.id), onplay: play,
             "aria-label": `Preview batch ${batches.size - i} take ${row.number}`}));
       }))));

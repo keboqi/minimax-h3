@@ -67,7 +67,7 @@ class GenerationHandlers:
 
     def generate_soundstage(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
                         tts_engine=DEFAULT_SPEECH_ENGINE, writer_config=None, zonos3_reference_cfg=1.0,
-                        zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=()):
+                        zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=(), speech_takes=0, speech_pick=None):
         """Inputs: text, then (voice, audio, transcript) per speaker slot, then settings and sound slots.
 
         The parameter list is generated from the slot count; see ``_soundstage_signature``.
@@ -77,11 +77,12 @@ class GenerationHandlers:
             values, progress, publish=publish, tts_engine=tts_engine, writer_config=writer_config,
             zonos3_reference_cfg=zonos3_reference_cfg, zonos3_instruction_cfg=zonos3_instruction_cfg,
             zonos3_tag_cfg=zonos3_tag_cfg, voice_descriptions=voice_descriptions,
+            speech_takes=speech_takes, speech_pick=speech_pick,
         )
 
     def regenerate_soundstage_line(self, line, *values, progress=gr.Progress(track_tqdm=False), publish=True,
                                tts_engine=DEFAULT_SPEECH_ENGINE, writer_config=None, zonos3_reference_cfg=1.0,
-                               zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=()):
+                               zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=(), speech_takes=0, speech_pick=None):
         """Generate one or more lines' takes again (``line`` is a take key or list of keys), then remix."""
         if isinstance(line, (list, tuple, set)):
             keys = tuple(dict.fromkeys(str(item).strip() for item in line if str(item or "").strip()))
@@ -95,17 +96,19 @@ class GenerationHandlers:
             tts_engine=tts_engine, writer_config=writer_config,
             zonos3_reference_cfg=zonos3_reference_cfg, zonos3_instruction_cfg=zonos3_instruction_cfg,
             zonos3_tag_cfg=zonos3_tag_cfg, voice_descriptions=voice_descriptions,
+            speech_takes=speech_takes, speech_pick=speech_pick,
         )
 
     def remix_soundstage(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
                      tts_engine=DEFAULT_SPEECH_ENGINE, writer_config=None, zonos3_reference_cfg=1.0,
-                     zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=()):
+                     zonos3_instruction_cfg=1.0, zonos3_tag_cfg=1.0, voice_descriptions=(), speech_takes=0, speech_pick=None):
         """Rebuild the mix from saved takes, with the current sounds and effects; nothing is generated."""
         yield from self._soundstage_job(
             values, progress, publish=publish, remix_only=True,
             tts_engine=tts_engine, writer_config=writer_config,
             zonos3_reference_cfg=zonos3_reference_cfg, zonos3_instruction_cfg=zonos3_instruction_cfg,
             zonos3_tag_cfg=zonos3_tag_cfg, voice_descriptions=voice_descriptions,
+            speech_takes=speech_takes, speech_pick=speech_pick,
         )
 
     def repair_soundstage_words(self, output):

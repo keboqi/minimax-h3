@@ -499,7 +499,7 @@ export function bindResult(app) {
       const failedNums = (session.result?.failed || []).join(", ");
       app.startRun("dub", {
         session: session.id, voice_mode: s.voice_mode, preset: s.preset, timing: s.timing,
-        max_speed: s.max_speed, parallel: s.parallel, speech_volume: s.speech_volume,
+        max_speed: s.max_speed, parallel: s.parallel, speech_takes: Number(s.speech_takes || 1), speech_volume: s.speech_volume,
         background_volume: s.background_volume, keep_original: s.keep_original,
         regenerate: failedNums, word_timing: s.word_timing, tts_engine: s.tts_engine || app.boot.default_tts_engine || "drama3",
         fallback_failed_takes: true,

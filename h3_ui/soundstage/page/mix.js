@@ -1,3 +1,4 @@
+import {takePicker} from "./cast.js";
 import {exportDropdown, exportStats} from "./export_settings.js";
 import {mixAudioUrl} from "./mix_audio.js";
 import {stageLayers} from "./stage.js";
@@ -2300,6 +2301,11 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         h("span", {class: "muted small num"}, take.seconds ? `${take.seconds} s` : ""),
         h("span", {class: `status status-${take.status}`}, STATUS_LABELS[take.status]))
         : h("p", {class: "muted small"}, "This line has no saved take."),
+      takePicker(h, take?.auditions, {
+        busy: isRunning(),
+        url: (id) => API + named(`/take?key=${encodeURIComponent(id)}&v=${encodeURIComponent(id)}`),
+        pick: (id) => speak("remix", take.key, null, id),
+      }),
       castRefBox,
       activeSoundsBox,
       take && take.text !== line.text ? h("p", {class: "muted small"}, `Spoken in one take with: “${take.text}”`) : null,
@@ -2309,7 +2315,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                      onclick: () => speak("regenerate", take.key)}, "Regenerate line"),
         h("button", {type: "button", class: "btn", onclick: () => seek(line.start, true)}, "Play in mix"),
         h("button", {type: "button", class: "btn", onclick: () => jumpToScript("line", state.picked)}, "View in Script")),
-      h("p", {class: "muted small"}, "Regenerate makes a new take of this line, then remixes.")].filter(Boolean));
+      h("p", {class: "muted small"}, "Regenerate creates a new batch for this line. Choosing a saved take remixes without generating speech.")].filter(Boolean));
   }
 
   function renderSettings() {
@@ -2388,7 +2394,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       ["top_p", "Top-p", isZonos3 ? "0.69 is recommended for ZONOS3-Small." : (isS2Pro ? "0.8 is recommended for S2 Pro." : "")],
       ["top_k", "Top-k", isZonos3 ? "80 is recommended for ZONOS3-Small." : (isS2Pro ? "1–30 for S2 Pro (30 recommended; 0 = uncapped)." : "0 keeps all candidates. Small caps can make speech stall at pauses.")],
       ["parallel", "Parallel requests", "Lines go out in parallel with their speaker's clip."],
-      ["retries", "Retries per chunk", "0 keeps the first take. Retries only near-silent audio."],
+      ["speech_takes", "Takes per line", "Generate 1–3 performances for each new or regenerated line. Google Decision scores them and picks the best usable take. Regenerate existing lines to get more takes."],
+      ["retries", "Retries per chunk", "Extra attempts for failed audio checks, separate from takes per line."],
       ["max_frames", "Maximum audio frames per take", "21.5 frames a second; 8192 is about 6.3 minutes. Only limits a take that runs on."],
     ];
     $("speech-settings").replaceChildren(

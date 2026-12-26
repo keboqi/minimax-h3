@@ -137,6 +137,26 @@ job. Each clip lands in its slot as soon as it is made; the cards say what each 
 for, and **Interrupt** stops the job. One such job runs per project at a time, and like speaking
 it carries on if the page is closed.
 
+### Take scoring
+
+Open **Score breakdown** to see the scores and weights used for a new take. The displayed
+total is rounded and limited to 0–100. Missing criteria are omitted and the remaining
+weights are normalized. Google Decision's overall preference adds 6–8 points when it
+selects a candidate. A likely vocal or artifact problem costs an effect or music clip
+35 points. Older batches keep the data originally saved for them.
+
+| Take | Criteria and default weights |
+| --- | --- |
+| Voice design | Voice match 25%, consistency across the clip 20%, transcription accuracy 15%, delivery 25%, cleanliness 15% |
+| Sound effect | Prompt match 45%, cleanliness 25%, duration fit 10%, onset and decay timing 20% |
+| Background music | Musical fit 45%, cleanliness 25%, loop seamlessness 30% |
+| Speech | Transcription accuracy 30%, reference voice consistency 25%, expression 20%, intelligibility 10%, cleanliness 15% |
+
+Transcription accuracy is Gemini's listening estimate of word-for-word agreement with
+the supplied script, including names and numbers. Sound effect duration uses the measured
+file length relative to the requested seconds. For a loop, Gemini hears an extra excerpt
+joining the track's end directly to its beginning.
+
 ### Mix & review
 
 The page opens a generated project here and shows:
@@ -148,7 +168,16 @@ The page opens a generated project here and shows:
   marked **New**, **Reused** or **Flagged** (a take that failed its check or has warnings). Filter
   them by mark; **Follow playback** keeps the spoken line in view.
 - **The picked line** beside them: its take before staging and effects, its warnings,
-  **Regenerate line** and **Play in mix**.
+  **Regenerate line** and **Play in mix**. **Generated takes** shows each batch and its
+  Google Decision scores. Preview the alternatives and choose **Use take** to remix with
+  a different reading. **Auto pick** marks the original choice and **Active** marks the
+  current one. Takes that failed the audio check can be previewed but cannot be selected.
+- **Takes per line** under **How it sounds → Speech settings** defaults to one. Choose up
+  to three performances for each new or regenerated line. Existing lines reuse their saved
+  audio until regenerated. With Google Decision configured, the script, voice reference
+  and performances are scored together per line for accuracy, expression and clean audio.
+  Without scoring, the first usable take is selected and scores show **Unscored**. Extra
+  takes increase generation cost. Retries for failed audio checks are separate.
 - **How it sounds**: the speech preset and word-by-word subtitles, saved with the project.
   **Speech settings** below them hold sliders for temperature, top-p, top-k, parallel
   requests, retries per chunk and maximum audio frames per take. Changing a sampling value makes

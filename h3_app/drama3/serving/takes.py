@@ -116,6 +116,9 @@ def prune(root: Path, *, now: float | None = None) -> None:
         return
     for entry in entries:
         try:
+            # Project auditions are retained until the project-aware history cleanup runs.
+            if entry.name.startswith("ss") and entry.suffix == ".wav":
+                continue
             if entry.is_file() and entry.stat().st_mtime < cutoff:
                 entry.unlink()
         except OSError:

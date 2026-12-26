@@ -3533,3 +3533,7 @@ button.chain-link:hover { border-color: var(--accent); color: var(--accent); bac
 .cast-take-heading button { margin-left: auto; }
 .cast-take audio { display: block; width: 100%; height: 34px; margin-top: 6px; }
 #music-takes { width: 100%; min-width: 0; }
+
+.take-breakdown { font-size: 12px; }
+.take-breakdown > div { display: flex; justify-content: space-between; gap: 6px; padding-block: 3px; }
+.take-breakdown .num { white-space: nowrap; }

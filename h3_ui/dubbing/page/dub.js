@@ -91,6 +91,9 @@ function settings(app) {
         <span class="muted small">Changes apply to the next dub. Unchanged lines keep their takes.</span></div>
       <div class="sec">
         <h3>Voices</h3>
+        ${slider("speech_takes", "Takes per line", 1, 3, 1, s.speech_takes || 1, "")}
+        <p class="muted small">Google Decision compares new takes with the translation and voice reference.
+          The best usable take is selected automatically. Preview or switch takes in Review lines.</p>
         <div class="row row-wrap gap-32">
           <div class="field">Clone from
             ${seg("voice_mode", voiceModes.map((mode) => [mode, mode === "One voice per speaker" ? "One per speaker" : mode]), s.voice_mode, {label: "Clone from"})}
@@ -292,7 +295,7 @@ export function bindDub(app) {
       app.go("review");
     } else if (action === "dub") {
       app.startRun("dub", {session: app.session.id, voice_mode: s.voice_mode, preset: s.preset, timing: selectedTiming(app),
-        max_speed: s.max_speed, parallel: s.parallel, speech_volume: s.speech_volume,
+        max_speed: s.max_speed, parallel: s.parallel, speech_takes: Number(s.speech_takes || 1), speech_volume: s.speech_volume,
         background_volume: s.background_volume, keep_original: s.keep_original, regenerate: s.regenerate,
         word_timing: s.word_timing, tts_engine: s.tts_engine || app.boot.default_tts_engine || "drama3",
         fallback_failed_takes: !!s.fallback_failed_takes,

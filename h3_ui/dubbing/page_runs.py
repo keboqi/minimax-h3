@@ -264,6 +264,12 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         return start(request, LINES, session_id, "enhance", handlers.enhance_lines, values, reader(2),
                      session_id=session_id)
 
+    def take_count(body):
+        count = body.get("speech_takes", 1)
+        if type(count) is not int or count not in (1, 2, 3):
+            raise H3Error("Choose 1, 2 or 3 takes per line.")
+        return count
+
     def dub_settings(body: dict) -> list:
         return [body.get("voice_mode") or pipeline.VOICE_LINE, body.get("preset") or "Balance",
                 body.get("timing") or pipeline.TIMING_SMART, float(body.get("max_speed", 1.35)),
@@ -285,9 +291,11 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         callback = handlers.preview_new_take if fresh else handlers.preview_line
         values = [session_id, ",".join(str(index + 1) for index in sorted(set(indices))), *dub_settings(body)]
         denoise_refs = bool(body.get("denoise_references", False))
-        if body.get("tts_engine") or denoise_refs:
+        if "speech_takes" in body:
+            values.extend([str(body.get("tts_engine") or pipeline.DEFAULT_TTS_ENGINE), denoise_refs, take_count(body)])
+        elif body.get("tts_engine") or denoise_refs:
             values.append(str(body.get("tts_engine") or pipeline.DEFAULT_TTS_ENGINE))
-        if denoise_refs:
+        if denoise_refs and "speech_takes" not in body:
             values.append(True)
         return start(request, LINES, session_id, "take" if fresh else "preview", callback, values,
                      reader(1, audio_index=0), session_id=session_id)
@@ -298,6 +306,9 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
         fill_gaps = bool(body.get("fill_empty_with_original", False))
         denoise_refs = bool(body.get("denoise_references", False))
+        if "speech_takes" in body:
+            return [*inputs, str(body.get("tts_engine") or pipeline.DEFAULT_TTS_ENGINE),
+                    bool(body.get("fallback_failed_takes")), fill_gaps, denoise_refs, take_count(body)]
         if body.get("tts_engine") or body.get("fallback_failed_takes") or fill_gaps or denoise_refs:
             inputs.append(str(body.get("tts_engine") or pipeline.DEFAULT_TTS_ENGINE))
         if body.get("fallback_failed_takes") or fill_gaps or denoise_refs:
