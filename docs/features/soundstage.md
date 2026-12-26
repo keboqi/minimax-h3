@@ -657,6 +657,19 @@ without enough free VRAM stop the worker. A slot's
 are written under `ComfyUI/output/drama3_voices` and `ComfyUI/output/soundstage_sounds`;
 worker and setup logs under `ComfyUI/output/audio_tools`.
 
+The worker reads checkpoint files into the OS cache while importing the model
+libraries. Podcast Studio keeps the worker loaded between Stable Audio music jobs.
+Within one request, VoiceDesign groups similar transcript lengths and Stable Audio
+groups compatible sampler settings by duration. Both default to four clips per
+batch in Local Studio and 16 in full GPU Studio (server, Modal, and Colab).
+Long music beds use smaller batches locally, and explicit Stable Audio seeds run
+individually. A failed batch splits into smaller groups before reporting individual
+errors. Results stay in request order.
+
+Set `H3_QWEN_VOICE_BATCH_SIZE` or `H3_STABLE_AUDIO_BATCH_SIZE` before launching
+the worker to tune each limit. Use `1` for sequential inference on smaller GPUs.
+Batching can change random samples and does not combine separate requests.
+
 Drama 3 generates parallel, speaker-based chunks on SGLang-Omni. It has no
 per-request seed. SGLang uses an isolated environment, stays loaded
 between TTS jobs, and sleeps or stops when another engine needs the GPU. Image jobs

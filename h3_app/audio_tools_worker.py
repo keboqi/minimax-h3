@@ -16,8 +16,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
-import traceback
 
 VOICE_DESIGN_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 STABLE_AUDIO_ID = "stabilityai/stable-audio-3-medium"
@@ -29,6 +29,9 @@ STABLE_AUDIO_FILES = ("model_config.json", "model.safetensors",
                       f"{T5GEMMA_SUBFOLDER}/config.json", f"{T5GEMMA_SUBFOLDER}/model.safetensors",
                       f"{T5GEMMA_SUBFOLDER}/tokenizer.json")
 MAX_SOUND_SECONDS = 47
+# Local GPUs get a decoded sample budget of two full-length beds including padding.
+PADDING_SECONDS = 6
+LOCAL_BATCH_SECONDS = 2 * (MAX_SOUND_SECONDS + PADDING_SECONDS)
 
 
 def voice_design_cache(models_dir: Path) -> Path:
@@ -171,53 +174,54 @@ class Worker:
     def load_voice_design(self):
         if self.voice_design is None:
             from huggingface_hub import snapshot_download
-            from qwen_tts import Qwen3TTSModel
+            from h3_app.audio_serving import read_ahead
 
-            self.torch()
             model_dir = snapshot_download(VOICE_DESIGN_ID, cache_dir=str(voice_design_cache(self.models_dir)),
                                           local_files_only=True)
+            with read_ahead(Path(model_dir).rglob("*.safetensors")):
+                from qwen_tts import Qwen3TTSModel
+
+                self.torch()
+                attention = "flash_attention_2" if self.flash_attention() else "sdpa"
             self.voice_design = Qwen3TTSModel.from_pretrained(
                 model_dir, device_map="cuda:0", dtype=self.dtype(),
-                attn_implementation="flash_attention_2" if self.flash_attention() else "sdpa",
+                attn_implementation=attention,
             )
         return self.voice_design
 
-    @staticmethod
-    def each_item(items, make, *, keep_going: bool) -> dict:
-        """Run ``make`` per item. With ``keep_going`` a failure stays with its item.
-
-        ``outputs[i]`` is the written file or None, and ``errors[i]`` explains a None.
-        """
-        outputs, errors = [], []
-        for item in items:
-            try:
-                outputs.append(make(item))
-                errors.append("")
-            except Exception as exc:
-                if not keep_going:
-                    raise
-                traceback.print_exc()
-                outputs.append(None)
-                errors.append(f"{type(exc).__name__}: {exc}")
-        return {"outputs": outputs, "errors": errors}
-
     def design_voice(self, request: dict) -> dict:
-        # A batch (``items``) designs a whole cast on the resident model; one bad brief never loses the rest.
-        if "items" in request:
-            return self.each_item(request["items"], self.design_one_voice, keep_going=True)
-        return {"outputs": [self.design_one_voice(request)]}
+        from h3_app.audio_serving import batch_limit, serve_batches
 
-    def design_one_voice(self, item: dict) -> str:
+        items = request.get("items", [request])
+        limit = batch_limit("H3_QWEN_VOICE_BATCH_SIZE")
+        if not items:
+            return {"outputs": [], "errors": []}
+        model = self.load_voice_design()
+
+        def infer(batch):
+            def field(key):
+                return batch[0][key] if len(batch) == 1 else [item[key] for item in batch]
+
+            with self.torch().inference_mode():
+                wavs, rate = model.generate_voice_design(
+                    text=field("text"), language=field("language"), instruct=field("description"),
+                    max_new_tokens=4096,
+                )
+                return [(wav, rate) for wav in wavs]
+
+        reply = serve_batches(
+            items, plan=lambda item: (None, limit, len(item["text"])),
+            infer=infer, write=self.write_voice, keep_going="items" in request,
+        )
+        return reply if "items" in request else {"outputs": reply["outputs"]}
+
+    @staticmethod
+    def write_voice(item, result):
         import numpy as np
         import soundfile as sf
 
-        model = self.load_voice_design()
-        with self.torch().inference_mode():
-            wavs, rate = model.generate_voice_design(
-                text=item["text"], language=item["language"], instruct=item["description"],
-                max_new_tokens=4096,
-            )
-        samples = np.asarray(wavs[0])
+        wav, rate = result
+        samples = np.asarray(wav)
         if not samples.size or not np.isfinite(samples).all():
             raise RuntimeError("Qwen VoiceDesign returned empty or invalid audio.")
         sf.write(item["output"], samples, rate, subtype="PCM_16")
@@ -225,12 +229,15 @@ class Worker:
 
     def load_stable_audio(self):
         if self.stable_audio is None:
-            from stable_audio_tools.models.factory import create_model_from_config
-            from stable_audio_tools.models.utils import copy_state_dict, load_ckpt_state_dict
+            from h3_app.audio_serving import read_ahead
 
-            torch = self.torch()
-            self.flash_attention()  # report a broken wheel; stable-audio-tools picks it up on import
             model_dir = stable_audio_dir(self.models_dir)
+            with read_ahead(model_dir.rglob("*.safetensors")):
+                from stable_audio_tools.models.factory import create_model_from_config
+                from stable_audio_tools.models.utils import copy_state_dict, load_ckpt_state_dict
+
+                torch = self.torch()
+                self.flash_attention()
             model_config = json.loads((model_dir / "model_config.json").read_text(encoding="utf-8"))
             model_config = patch_stable_audio_config(model_config, model_dir)
 
@@ -245,8 +252,8 @@ class Worker:
                 copy_state_dict(model, state_dict)
             del state_dict, ema_state
 
-            model.to(torch.device("cuda:0")).eval().requires_grad_(False)
-            model.to(self.dtype())
+            # Avoid staging the whole fp32 model in VRAM before casting it.
+            model.to(device=torch.device("cuda:0"), dtype=self.dtype()).eval().requires_grad_(False)
             if getattr(model, "pretransform", None) is not None and not getattr(model.pretransform, "enable_half", False):
                 model.pretransform.to(torch.float32)
             self.stable_audio = (model, int(model_config["sample_rate"]), int(model_config["sample_size"]))
@@ -255,35 +262,56 @@ class Worker:
     def generate_sounds(self, request: dict) -> dict:
         import numpy as np
         import soundfile as sf
+        from h3_app.audio_serving import batch_limit, serve_batches
+        from h3_gpu import has_full_studio
+
+        model, sample_rate, sample_size = self.load_stable_audio()
         from stable_audio_tools.inference.generation import generate_diffusion_cond_inpaint
 
         torch = self.torch()
-        model, sample_rate, sample_size = self.load_stable_audio()
+        limit = batch_limit("H3_STABLE_AUDIO_BATCH_SIZE")
+        full_studio = has_full_studio()
 
-        def one(item):
-            prompt = str(item["prompt"]).strip()
-            duration = max(1, min(int(item.get("duration", 5)), MAX_SOUND_SECONDS))
-            conditioning = [{"prompt": prompt, "seconds_start": 0, "seconds_total": duration}]
-            # Unknown keywords pass through **sampler_kwargs down to the transformer blocks,
-            # so only the function's own parameters and the sampler's go here.
+        def duration(item):
+            return max(1, min(int(item.get("duration", 5)), MAX_SOUND_SECONDS))
+
+        def plan(item):
+            seconds = duration(item)
+            key = (int(item.get("steps", 8)), float(item.get("cfg_scale", 1.0)))
+            # The sampler seeds the whole batch. Preserve explicit seeds as independent calls.
+            if int(item.get("seed", -1)) != -1:
+                return key, 1, seconds
+            if full_studio:
+                return key, limit, seconds
+            return key, min(limit, LOCAL_BATCH_SECONDS // (seconds + PADDING_SECONDS)), seconds
+
+        def infer(batch):
+            item = batch[0]
+            # Upstream's random seed uses np.random.randint(2**32 - 1), which
+            # exceeds the default int32 range on Windows with NumPy 1.x.
+            seed = int(item.get("seed", -1))
+            if seed == -1:
+                seed = secrets.randbelow(2**32 - 1)
+            conditioning = [{"prompt": str(row["prompt"]).strip(), "seconds_start": 0,
+                             "seconds_total": duration(row)} for row in batch]
             output = generate_diffusion_cond_inpaint(
-                model,
-                steps=int(item.get("steps", 8)),
-                cfg_scale=float(item.get("cfg_scale", 1.0)),
-                conditioning=conditioning,
-                sample_size=sample_size,
-                sigma_max=1.0,
-                sampler_type="pingpong",
-                device="cuda:0",
-                seed=int(item.get("seed", -1)),
-                apg_scale=1.0,
+                model, steps=int(item.get("steps", 8)), cfg_scale=float(item.get("cfg_scale", 1.0)),
+                conditioning=conditioning, batch_size=len(batch), sample_size=sample_size,
+                sigma_max=1.0, sampler_type="pingpong", device="cuda:0",
+                seed=seed, apg_scale=1.0,
             )
-            # Generation runs about six seconds past seconds_total; keep only the requested length.
-            output = output[..., : duration * sample_rate].squeeze(0).to(torch.float32)
-            peak = torch.max(torch.abs(output))
+            # Drop the shared padding before transferring the batch to the CPU.
+            if len(output) != len(batch):
+                raise RuntimeError("Stable Audio returned an unexpected batch size.")
+            end = max(row["seconds_total"] for row in conditioning) * sample_rate
+            return output[..., :end].float().cpu().numpy()
+
+        def write(item, result):
+            prompt = str(item["prompt"]).strip()
+            audio = result[..., :duration(item) * sample_rate]
+            peak = np.max(np.abs(audio), initial=0)
             if peak > 0:
-                output = output.div(peak).clamp(-1.0, 1.0)
-            audio = output.cpu().numpy()
+                audio = np.clip(audio / peak, -1.0, 1.0)
             # Channels-first (C, N) -> (N, C): Drama 3 mixes in stereo, so the model's
             # stereo image is kept; a mono result stays mono.
             audio = np.asarray(audio.T if audio.ndim == 2 else audio.reshape(-1), dtype=np.float32)
@@ -292,9 +320,9 @@ class Worker:
             sf.write(item["output"], audio, sample_rate, subtype="PCM_16")
             return item["output"]
 
-        # ``keep_going`` (the batch API) keeps a failed clip with its item; otherwise one failure fails the run.
         with torch.inference_mode():
-            return self.each_item(request["items"], one, keep_going=bool(request.get("keep_going")))
+            return serve_batches(request["items"], plan=plan, infer=infer, write=write,
+                                 keep_going=bool(request.get("keep_going")))
 
 
 def serve(models_dir: str, requests=None, replies=None) -> None:

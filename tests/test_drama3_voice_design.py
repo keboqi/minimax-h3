@@ -303,7 +303,7 @@ class ResidentAudioToolsTests(unittest.TestCase):
         with self.gpu(40000):
             audio_tools.run("voice_design", {}, self.runtime, free_gpu=Mock())
         worker = FakeResident.instances[0]
-        for family in ("drama3", "drama3_voice", "drama3_sound", "drama3_preload"):
+        for family in ("drama3", "drama3_voice", "drama3_sound", "drama3_preload", "podcast_music"):
             audio_tools.release_for_job(family)
             self.assertFalse(worker.stopped)
         audio_tools.release_for_job("h3")

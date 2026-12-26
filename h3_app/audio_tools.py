@@ -25,7 +25,7 @@ from h3_requirements import (
 
 LABEL = "Qwen VoiceDesign / Stable Audio"
 # Job families that share the GPU with the resident worker; any other GPU job stops it.
-COEXISTING_FAMILIES = {"drama3", "drama3_voice", "drama3_sound", "drama3_preload"}
+COEXISTING_FAMILIES = {"drama3", "drama3_voice", "drama3_sound", "drama3_preload", "podcast_music"}
 # Free VRAM (MiB) wanted before a model's first load: weights plus generation headroom.
 LOAD_HEADROOM_MIB = {"voice_design": 6 * 1024, "stable_audio": 8 * 1024}
 WORKER = Path(__file__).with_name("audio_tools_worker.py")

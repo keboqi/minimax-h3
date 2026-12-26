@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - the isolated runtime has both
     torch = None
 
 from h3_app import audio_tools_worker as worker_module
+from h3_app.audio_serving import batch_limit
 
 RATE = 1000
 PADDING_SECONDS = 6  # upstream adapts the generated length to seconds_total + 6 s
@@ -43,9 +44,11 @@ def generate_diffusion_cond_inpaint(
     unknown = set(sampler_kwargs) - SAMPLER_KWARGS
     if unknown:
         raise TypeError(f"TransformerBlock.forward() got an unexpected keyword argument {sorted(unknown)[0]!r}")
-    seconds = conditioning[0]["seconds_total"]
-    audio = torch.full((1, 2, (seconds + PADDING_SECONDS) * RATE), 0.25)
-    audio[..., seconds * RATE:] = 0.9  # louder padding must not survive or set the gain
+    assert len(conditioning) == batch_size
+    seconds = max(row["seconds_total"] for row in conditioning)
+    audio = torch.full((batch_size, 2, (seconds + PADDING_SECONDS) * RATE), 0.25)
+    for i, row in enumerate(conditioning):
+        audio[i, ..., row["seconds_total"] * RATE:] = 0.9
     return audio
 
 
@@ -80,6 +83,8 @@ class StableAudioWorkerTests(unittest.TestCase):
     def test_clips_are_cut_to_the_requested_duration_and_the_model_stays_loaded(self):
         loads = []
         modules = stable_audio_modules(lambda config: loads.append(config) or FakeModel())
+        generation = modules["stable_audio_tools.inference.generation"]
+        sampler = generation.generate_diffusion_cond_inpaint = Mock(wraps=generate_diffusion_cond_inpaint)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             model_dir = worker_module.stable_audio_dir(root)
@@ -87,7 +92,8 @@ class StableAudioWorkerTests(unittest.TestCase):
             (model_dir / "model_config.json").write_text(json.dumps({"sample_rate": RATE, "sample_size": 60 * RATE}))
             outputs = [root / "a.wav", root / "b.wav", root / "c.wav"]
             worker = worker_module.Worker(root)
-            with patch.dict(sys.modules, modules), \
+            with patch.dict(os.environ, {"H3_STABLE_AUDIO_BATCH_SIZE": "4"}), \
+                    patch.dict(sys.modules, modules), \
                     patch.object(worker, "flash_attention", return_value=False), \
                     patch("torch.cuda.is_available", return_value=True), \
                     patch("torch.cuda.is_bf16_supported", return_value=True):
@@ -98,6 +104,7 @@ class StableAudioWorkerTests(unittest.TestCase):
                 worker.handle({"op": "stable_audio", "items": [
                     {"prompt": "wind", "duration": 2, "output": str(outputs[2])},
                 ]})
+            self.assertEqual([call.kwargs["batch_size"] for call in sampler.call_args_list], [2, 1])
             self.assertEqual(len(loads), 1)
             self.assertEqual(worker.loaded, ["stable_audio"])
             for path, seconds in zip(outputs, (3, 1, 2)):
@@ -106,7 +113,51 @@ class StableAudioWorkerTests(unittest.TestCase):
                 self.assertAlmostEqual(float(np.max(np.abs(samples))), 1.0, places=3)  # normalized after the cut
 
 
+    def test_sampler_settings_seeds_and_long_clip_limit(self):
+        worker = worker_module.Worker(Path("."))
+        worker.stable_audio = (FakeModel(), RATE, 60 * RATE)
+        modules = stable_audio_modules(None)
+        modules["soundfile"] = Mock()
+        sampler = Mock(wraps=generate_diffusion_cond_inpaint)
+        modules["stable_audio_tools.inference.generation"].generate_diffusion_cond_inpaint = sampler
+        items = [dict(prompt=str(i), output=str(i), **opts) for i, opts in enumerate([
+            {}, {"seed": 15}, {"steps": 2}, {}, {"cfg_scale": 2}, *[{"duration": 47}] * 3])]
+        with patch.object(worker, "torch", return_value=torch), patch.dict(sys.modules, modules), \
+                patch.dict(os.environ, {"H3_LOCAL_STUDIO": "1"}, clear=True), \
+                patch("secrets.randbelow", return_value=42):
+            reply = worker.generate_sounds({"items": items})
+        self.assertEqual(reply["outputs"], [str(i) for i in range(len(items))])
+        self.assertEqual([(c.kwargs["batch_size"], c.kwargs["seed"]) for c in sampler.call_args_list],
+                         [(2, 42), (1, 15), (1, 42), (1, 42), (2, 42), (1, 42)])
+
+
+    def test_server_batches_sixteen_effects_or_music_beds(self):
+        worker = worker_module.Worker(Path("."))
+        worker.stable_audio = (FakeModel(), RATE, 60 * RATE)
+        modules = stable_audio_modules(None)
+        modules["soundfile"] = Mock()
+        sampler = Mock(wraps=generate_diffusion_cond_inpaint)
+        modules["stable_audio_tools.inference.generation"].generate_diffusion_cond_inpaint = sampler
+        with patch.object(worker, "torch", return_value=torch), patch.dict(sys.modules, modules), \
+                patch.dict(os.environ, {"H3_GPU_PROFILE": "default"}, clear=True):
+            for seconds in (5, 47):
+                items = [dict(prompt="test", output=str(i), duration=seconds) for i in range(17)]
+                worker.generate_sounds({"items": items})
+        self.assertEqual([c.kwargs["batch_size"] for c in sampler.call_args_list], [16, 1, 16, 1])
+
+
 class WorkerTests(unittest.TestCase):
+    def test_batch_defaults_and_overrides(self):
+        for name in ("H3_QWEN_VOICE_BATCH_SIZE", "H3_STABLE_AUDIO_BATCH_SIZE"):
+            for env, expected in (({"H3_LOCAL_STUDIO": "1"}, 4), ({"H3_GPU_PROFILE": "default"}, 16),
+                                  ({"H3_MODAL_GPU": "RTX-PRO-6000"}, 16), ({"COLAB_GPU": "1"}, 16)):
+                with self.subTest(name=name, env=env), patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(batch_limit(name), expected)
+                    os.environ[name] = "invalid"
+                    self.assertEqual(batch_limit(name), expected)
+                    os.environ[name] = "7"
+                    self.assertEqual(batch_limit(name), 7)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -141,28 +192,48 @@ class WorkerTests(unittest.TestCase):
     def test_voice_batch_keeps_each_failure_with_its_item(self):
         worker = worker_module.Worker(self.root)
 
-        def design(item):
-            if item["text"] == "bad":
+        def design(text, **kwargs):
+            texts = text if isinstance(text, list) else [text]
+            if "bad" in texts:
                 raise RuntimeError("empty audio")
-            return item["output"]
+            return [np.ones(20) for _ in texts], 24000
 
         items = [{"text": "ok", "output": "a.wav"}, {"text": "bad", "output": "b.wav"},
                  {"text": "ok", "output": "c.wav", "items": ["ignored"]}]
-        with patch.object(worker, "design_one_voice", side_effect=design), patch("traceback.print_exc"):
+        worker.voice_design = Mock()
+        worker.voice_design.generate_voice_design.side_effect = design
+        for item in items:
+            item.update(language="English", description="soft")
+        with patch.object(worker, "torch", return_value=SimpleNamespace(inference_mode=nullcontext)), \
+                patch.dict(sys.modules, {"soundfile": Mock()}), patch("traceback.print_exc"), \
+                patch.dict(os.environ, {"H3_QWEN_VOICE_BATCH_SIZE": "3"}):
             reply = worker.handle({"op": "voice_design", "items": items})
+            with self.assertRaisesRegex(RuntimeError, "empty audio"):
+                worker.design_voice(items[1])
+        first = worker.voice_design.generate_voice_design.call_args_list[0].kwargs
+        self.assertEqual(first["text"], ["ok", "ok", "bad"])
         self.assertEqual(reply["outputs"], ["a.wav", None, "c.wav"])
         self.assertEqual(reply["errors"][0], "")
         self.assertIn("empty audio", reply["errors"][1])
 
-    def test_each_item_raises_unless_asked_to_keep_going(self):
-        def make(item):
-            raise RuntimeError(item)
-
-        with self.assertRaises(RuntimeError):
-            worker_module.Worker.each_item(["x"], make, keep_going=False)
-        with patch("traceback.print_exc"):
-            self.assertEqual(worker_module.Worker.each_item(["x"], make, keep_going=True),
-                             {"outputs": [None], "errors": ["RuntimeError: x"]})
+    def test_bad_waveform_does_not_regenerate_or_reorder_other_voices(self):
+        worker = worker_module.Worker(self.root)
+        worker.voice_design = Mock()
+        generate = worker.voice_design.generate_voice_design
+        generate.return_value = ([np.array([np.nan]), np.ones(10)], 24000)
+        items = [dict(text=text, language="English", description=text, output=text + ".wav")
+                 for text in ("longer", "bad")]
+        sound = Mock()
+        with patch.object(worker, "torch", return_value=SimpleNamespace(inference_mode=nullcontext)), \
+                patch.dict(sys.modules, {"soundfile": sound}), patch("traceback.print_exc"), \
+                patch.dict(os.environ, {"H3_QWEN_VOICE_BATCH_SIZE": "2"}):
+            reply = worker.design_voice({"items": items})
+        generate.assert_called_once_with(text=["bad", "longer"], language=["English", "English"],
+                                         instruct=["bad", "longer"], max_new_tokens=4096)
+        self.assertEqual(reply["outputs"], ["longer.wav", None])
+        self.assertIn("invalid audio", reply["errors"][1])
+        sound.write.assert_called_once()
+        self.assertEqual(sound.write.call_args.args[0], "longer.wav")
 
     def test_load_request_preloads_the_named_model_without_generating(self):
         worker = worker_module.Worker(self.root)
