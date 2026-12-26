@@ -304,6 +304,7 @@ def ensure_model(settings: ServerSettings, *, token=None, log=print, ram: bool =
             finally:
                 cleanup_local_dir_hf_cache(target, prune_sibling_prefix=f"{pin.repo.replace('/', '--')}--")
             marker.write_text(pin.revision, encoding="utf-8")
+            persist_caches()
     return target
 
 

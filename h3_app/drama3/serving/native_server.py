@@ -42,6 +42,7 @@ from .server import (
     Drama3Checkpoint,
     FALLBACK_GPU_GIB,
     NO_AUDIO_FRAMES,
+    SNAPSHOT_CAPTURE,
     SglangOmniServer,
     SpeechRequestError,
 )
@@ -127,6 +128,7 @@ class NativeServerSettings:
     sleep_mode: str = "auto"
     image_room_gib: float = 48.0
     cuda_graphs: bool = True
+    cache_root: Path | None = None
 
     def __post_init__(self) -> None:
         if self.sleep_mode not in {"auto", "off"}:
@@ -150,6 +152,7 @@ class NativeServerSettings:
         if raw_ckpt not in NATIVE_CHECKPOINTS:
             raw_ckpt = "nvfp4"
         raw_graphs = env.get("H3_DRAMA3_NATIVE_CUDA_GRAPHS", "1").strip().lower()
+        raw_cache = env.get("H3_DRAMA3_CACHE", "").strip()
         return cls(
             script_dir=Path(runtime.script_dir),
             data_dir=Path(env.get("H3_DRAMA3_NATIVE_DATA") or env.get("H3_DRAMA3_SGLANG_DATA") or runtime.comfy_dir.parent / "drama3-serving"),
@@ -163,6 +166,7 @@ class NativeServerSettings:
             sleep_mode=env.get("H3_DRAMA3_NATIVE_SLEEP", "auto").strip().lower() or "auto",
             image_room_gib=float(env.get("H3_DRAMA3_IMAGE_ROOM_GIB", "48")),
             cuda_graphs=raw_graphs not in {"0", "false", "no", "off"},
+            cache_root=Path(raw_cache) if raw_cache else None,
         )
 
     @property
@@ -191,8 +195,14 @@ class NativeServerSettings:
 
     @property
     def cache_dir(self) -> Path:
+        """GPU-agnostic persistent cache root (`codec_folded_*.safetensors`, `ref_codes/`, `cuda-checkpoint/`)."""
+        return self.cache_root if self.cache_root is not None else (self.runtime_dir / "native-cache")
+
+    @property
+    def compile_cache_dir(self) -> Path:
+        """GPU-profile-isolated compile cache (`triton/`, `cuda/`, `torchinductor/`, `xdg/`, `drama3_hot_files.json`)."""
         profile = gpu_profile()
-        base = self.runtime_dir / "native-cache"
+        base = self.cache_dir
         return (base / profile) if profile != "default" else base
 
     def footprint_mib(self, total_mib: float | None = None) -> float:
@@ -235,20 +245,27 @@ class Drama3NativeServer(SglangOmniServer):
         return generate.stage_reference(str(path), self.settings.media_dir)
 
     def server_env(self) -> dict[str, str]:
-        cache = self.settings.cache_dir
+        shared_cache = self.settings.cache_dir
+        compile_cache = self.settings.compile_cache_dir
+        (shared_cache / "ref_codes").mkdir(parents=True, exist_ok=True)
         for sub in ("triton", "cuda", "torchinductor", "xdg"):
-            (cache / sub).mkdir(parents=True, exist_ok=True)
+            (compile_cache / sub).mkdir(parents=True, exist_ok=True)
         env = worker_env.worker_env()
+        # Modal's standalone Python names `clang` in sysconfig; ensure `CC=gcc` and host `CUDA_HOME` are visible for Triton JIT.
+        env.update(worker_env.compiler_env(env))
+        venv_hint = self._python_bin.parent.parent if (self._python_bin is not None and self._python_bin.parent.name == "bin") else None
+        env.update(worker_env.cuda_toolkit_env(env, venv=venv_hint))
         env.update(
             PYTHONNOUSERSITE="1",
             PYTHONUNBUFFERED="1",
             HF_HUB_OFFLINE="1",
-            H3_DRAMA3_CACHE=str(cache),
-            TRITON_CACHE_DIR=str(cache / "triton"),
-            CUDA_CACHE_PATH=str(cache / "cuda"),
+            H3_DRAMA3_CACHE=str(shared_cache),
+            H3_DRAMA3_COMPILE_CACHE=str(compile_cache),
+            TRITON_CACHE_DIR=str(compile_cache / "triton"),
+            CUDA_CACHE_PATH=str(compile_cache / "cuda"),
             CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
-            TORCHINDUCTOR_CACHE_DIR=str(cache / "torchinductor"),
-            XDG_CACHE_HOME=str(cache / "xdg"),
+            TORCHINDUCTOR_CACHE_DIR=str(compile_cache / "torchinductor"),
+            XDG_CACHE_HOME=str(compile_cache / "xdg"),
         )
         repo_root = str(self.settings.script_dir.resolve())
         existing_pp = env.get("PYTHONPATH", "").strip()
@@ -295,7 +312,7 @@ class Drama3NativeServer(SglangOmniServer):
         env = self.server_env()
         self._checkpoint_helper = None
         self._checkpoint_baseline = 0
-        if self.cuda_checkpoint and settings.sleep_mode == "auto" and not self._sleep_disabled:
+        if not SNAPSHOT_CAPTURE.is_set() and self.cuda_checkpoint and settings.sleep_mode == "auto" and not self._sleep_disabled:
             try:
                 helper, ipc = checkpoint.prepare_helper(settings.cache_dir)
                 self._checkpoint_baseline = checkpoint.device_memory()[0]

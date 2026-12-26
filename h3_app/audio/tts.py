@@ -541,6 +541,9 @@ def synthesize_single_speech(
                     pcm.write_wav(samples, rate, target)
                     report("Removed extra speech after the last scripted word")
 
+    from h3_app.gpu_runtime import persist_caches
+
+    persist_caches()
     duration = float(len(samples)) / float(rate) if rate > 0 else 0.0
     return SingleSpeechResult(
         audio_path=target,

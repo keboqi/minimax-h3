@@ -657,6 +657,8 @@ def build(revision: str) -> None:
                 "from depth_pro_2.model import PRESETS, DepthPro2, to_normalized_tensor; "
                 "import pillow_heif, timm; assert 'depthpro2-s' in PRESETS; "
                 "import tensorrt as trt; assert hasattr(trt, 'Builder'); "
+                "import pathlib, sysconfig, triton, safetensors, tokenizers, fastapi, uvicorn; "
+                "assert (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file(); "
                 "print(f'kornia={kornia.__version__} timm={timm.__version__} trt={trt.__version__}')"
             ),
         ],
@@ -941,6 +943,9 @@ def service_env() -> dict[str, str]:
             "H3_SGLANG_OMNI_VENV": SGLANG_OMNI_VENV.as_posix(),
             "H3_DRAMA3_SGLANG_VENV": SGLANG_OMNI_VENV.as_posix(),
             "H3_DRAMA3_SGLANG_DATA": DRAMA3_SGLANG_DATA.as_posix(),
+            "H3_DRAMA3_NATIVE_DATA": DRAMA3_SGLANG_DATA.as_posix(),
+            "H3_DRAMA3_MODELS": (MODELS / "drama3_serving").as_posix(),
+            "H3_DRAMA3_CACHE": (MODELS / "drama3_cache").as_posix(),
             "H3_AUDIO_TOOLS_VENV": AUDIO_TOOLS_VENV.as_posix(),
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
             "H3_MOSS_PYTHON_VENV": MOSS_PYTHON_VENV.as_posix(),

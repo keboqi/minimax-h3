@@ -693,6 +693,125 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
                 self.assertIs(srv, fake_native)
                 self.assertEqual(lbl, "drama3-serve")
 
+    def test_modal_persistent_volume_cache_tiering_compiler_env_and_snapshot_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vol = root / "modal_data"
+            runtime = SimpleNamespace(script_dir=root / "opt_h3", comfy_dir=root / "opt_h3" / "ComfyUI")
+            (runtime.script_dir).mkdir(parents=True, exist_ok=True)
+            modal_env = {
+                "H3_DRAMA3_NATIVE_DATA": str(vol / "drama3-serving"),
+                "H3_DRAMA3_MODELS": str(vol / "models" / "drama3_serving"),
+                "H3_DRAMA3_CACHE": str(vol / "models" / "drama3_cache"),
+                "H3_GPU_PROFILE": "h100",
+            }
+            with patch.dict(os.environ, modal_env, clear=True):
+                ns_h100 = native_server.NativeServerSettings.from_environment(runtime)
+                self.assertEqual(ns_h100.cache_dir, vol / "models" / "drama3_cache")
+                self.assertEqual(ns_h100.compile_cache_dir, vol / "models" / "drama3_cache" / "h100")
+                srv_h100 = native_server.Drama3NativeServer(ns_h100)
+                with patch.object(native_server.worker_env, "compiler_env", return_value={"CC": "gcc", "CXX": "g++"}):
+                    senv = srv_h100.server_env()
+                self.assertEqual(senv["CC"], "gcc")
+                self.assertEqual(senv["CXX"], "g++")
+                self.assertEqual(senv["H3_DRAMA3_CACHE"], str(vol / "models" / "drama3_cache"))
+                self.assertEqual(senv["H3_DRAMA3_COMPILE_CACHE"], str(vol / "models" / "drama3_cache" / "h100"))
+                self.assertEqual(senv["TRITON_CACHE_DIR"], str(vol / "models" / "drama3_cache" / "h100" / "triton"))
+                self.assertEqual(senv["CUDA_CACHE_PATH"], str(vol / "models" / "drama3_cache" / "h100" / "cuda"))
+                self.assertEqual(senv["TORCHINDUCTOR_CACHE_DIR"], str(vol / "models" / "drama3_cache" / "h100" / "torchinductor"))
+                self.assertEqual(senv["XDG_CACHE_HOME"], str(vol / "models" / "drama3_cache" / "h100" / "xdg"))
+                self.assertTrue((vol / "models" / "drama3_cache" / "ref_codes").is_dir())
+                # `--cache-dir` points at the GPU-agnostic root so `codec_folded_*.safetensors` & `ref_codes/` reuse across GPUs
+                cmd = srv_h100.command()
+                self.assertEqual(cmd[cmd.index("--cache-dir") + 1], str(vol / "models" / "drama3_cache"))
+
+            with patch.dict(os.environ, {**modal_env, "H3_GPU_PROFILE": "default"}, clear=True):
+                ns_def = native_server.NativeServerSettings.from_environment(runtime)
+                self.assertEqual(ns_def.cache_dir, ns_h100.cache_dir)
+                self.assertEqual(ns_def.compile_cache_dir, vol / "models" / "drama3_cache")
+
+            # Verify SNAPSHOT_CAPTURE skips `checkpoint.prepare_helper` during Modal snapshot capture
+            server.SNAPSHOT_CAPTURE.set()
+            try:
+                fake_popen = MagicMock()
+                with patch.object(native_server.checkpoint, "prepare_helper") as prep_mock, \
+                        patch.object(native_server.subprocess, "Popen", return_value=fake_popen):
+                    srv_h100._start()
+                    srv_h100.process = None
+                    if srv_h100._log is not None:
+                        srv_h100._log.close()
+                        srv_h100._log = None
+                prep_mock.assert_not_called()
+            finally:
+                server.SNAPSHOT_CAPTURE.clear()
+
+    def test_folded_codec_cache_is_mtime_and_path_independent_and_fuse_flock_safe(self):
+        import errno
+        import sys as _sys
+        from h3_app.drama3.serving.drama3_codec import ensure_folded_codec_safetensors
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dir_a = root / "mount_a"
+            dir_b = root / "mount_b"
+            cache_dir = root / "persistent_cache"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            raw = {
+                "conv.weight_g": torch.tensor([[[2.0]], [[4.0]]]),
+                "conv.weight_v": torch.tensor([[[1.0, 0.0]], [[0.0, 3.0]]]),
+            }
+            pth_a = dir_a / "codec.pth"
+            pth_b = dir_b / "codec.pth"
+            torch.save(raw, pth_a)
+            pth_b.write_bytes(pth_a.read_bytes())
+            os.utime(pth_b, (1_700_000_000, 1_700_000_000))
+
+            # Simulate Modal FUSE volume returning ENOSYS from `fcntl.flock`
+            fake_fcntl = SimpleNamespace(
+                LOCK_EX=2,
+                flock=MagicMock(side_effect=OSError(errno.ENOSYS, "Function not implemented")),
+            )
+            with patch.dict(_sys.modules, {"fcntl": fake_fcntl}), \
+                    patch("torch.load", wraps=torch.load) as load_spy:
+                folded_a = ensure_folded_codec_safetensors(pth_a, cache_dir)
+                self.assertEqual(load_spy.call_count, 1)
+                # Different mount directory AND shifted mtime must still hit the cached `.safetensors`!
+                folded_b = ensure_folded_codec_safetensors(pth_b, cache_dir)
+                self.assertEqual(folded_a, folded_b)
+                self.assertEqual(load_spy.call_count, 1)
+
+    def test_cold_prefetcher_skips_stale_python_manifest_and_ensure_model_commits_volume(self):
+        from h3_app.drama3.serving.drama3_native import Drama3ColdPrefetcher, HOT_FILES_MANIFEST
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt = _build_synthetic_nvfp4_checkpoint(root / "ckpt")
+            shared_cache = root / "drama3_cache"
+            compile_cache = shared_cache / "h100"
+            (shared_cache / "ref_codes").mkdir(parents=True)
+            compile_cache.mkdir(parents=True)
+            ref_pt = shared_cache / "ref_codes" / "voice1.pt"
+            ref_pt.write_bytes(b"pt")
+            stale_so = root / "stale_lib.so"
+            stale_so.write_bytes(b"so")
+            (compile_cache / HOT_FILES_MANIFEST).write_text(
+                json.dumps({"version": 1, "python": "/nonexistent/old/python", "files": [[str(stale_so), 2]]}),
+                encoding="utf-8",
+            )
+            pf = Drama3ColdPrefetcher(ckpt, shared_cache, compile_cache_dir=compile_cache, stage1_workers=2, stage2_workers=1)
+            pf.stop()
+            # Ensure `ensure_model` calls `persist_caches()` after writing `.h3-complete`
+            runtime = SimpleNamespace(script_dir=root, comfy_dir=root / "ComfyUI")
+            ns = native_server.NativeServerSettings.from_environment(runtime)
+            with patch("huggingface_hub.snapshot_download") as dl_mock, \
+                    patch("h3_models.hub_snapshot_bytes", return_value=1024), \
+                    patch.object(server, "persist_caches") as persist_spy:
+                dl_mock.side_effect = lambda repo, revision, local_dir, token=None: Path(local_dir).mkdir(parents=True, exist_ok=True)
+                target = server.ensure_model(ns, log=lambda _m: None)
+            self.assertTrue((target / ".h3-complete").is_file())
+            persist_spy.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

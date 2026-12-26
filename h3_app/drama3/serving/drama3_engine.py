@@ -962,7 +962,8 @@ class Drama3NativeEngine:
             else None
         )
 
-        bulk = Drama3BulkLoader(dev, chunk_bytes=16 << 20, readers=12, slots=12)
+        bulk_readers = min(12, max(6, os.cpu_count() or 8))
+        bulk = Drama3BulkLoader(dev, chunk_bytes=16 << 20, readers=bulk_readers, slots=bulk_readers)
         try:
             t_w0 = time.monotonic()
             eng._load_checkpoint_weights(mpath, bulk, stamp=stamp)

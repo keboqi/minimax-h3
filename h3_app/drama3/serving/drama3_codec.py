@@ -460,15 +460,30 @@ def _atomic_write_text(dest: Path, content: str) -> None:
                 pass
 
 
+def _codec_content_fingerprint(codec_pth: Path) -> tuple[str, str]:
+    """Fast (<0.2 ms) mtime- and mount-path-independent content fingerprint of `codec.pth`."""
+    sample_bytes = 64 << 10
+    size = codec_pth.stat().st_size
+    hasher = hashlib.sha256()
+    hasher.update(size.to_bytes(8, "little", signed=False))
+    with codec_pth.open("rb") as fp:
+        head = fp.read(sample_bytes)
+        hasher.update(head)
+        if size > sample_bytes:
+            fp.seek(max(0, size - sample_bytes))
+            hasher.update(fp.read(sample_bytes))
+    digest = hasher.hexdigest()
+    return digest[:12], f"v1-{size}-{digest[:24]}"
+
+
 def ensure_folded_codec_safetensors(codec_pth: Path, cache_dir: Path | None = None) -> Path:
-    """Fold `codec.pth` once and atomically cache `codec_folded.safetensors` for instant bulk loading."""
+    """Fold `codec.pth` once and atomically cache `codec_folded_<hash>.safetensors` on persistent storage."""
     from safetensors.torch import save_file
 
-    stat = codec_pth.stat()
-    fingerprint = f"{stat.st_size}-{int(stat.st_mtime)}"
+    short_digest, fingerprint = _codec_content_fingerprint(codec_pth)
     dest_dir = cache_dir if cache_dir is not None else codec_pth.parent
     dest_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"codec_folded_{hashlib.sha256(str(codec_pth.resolve()).encode()).hexdigest()[:12]}"
+    stem = f"codec_folded_{short_digest}"
     dest = dest_dir / f"{stem}.safetensors"
     marker = dest.with_suffix(".ready")
     if dest.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint:
@@ -481,7 +496,8 @@ def ensure_folded_codec_safetensors(codec_pth: Path, cache_dir: Path | None = No
             import fcntl
 
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        except ImportError:
+        except (ImportError, OSError):
+            # Modal FUSE / distributed volumes without flock support still get atomic mkstemp + os.replace below.
             pass
         if dest.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint:
             return dest

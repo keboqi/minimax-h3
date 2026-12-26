@@ -257,6 +257,10 @@ def save_hot_files_manifest(cache_root: Path | None) -> Path | None:
         return None
 
 
+def _default_stage1_workers() -> int:
+    return min(24, max(8, (os.cpu_count() or 8) * 2))
+
+
 class Drama3ColdPrefetcher:
     """Two-stage cold-disk prefetcher launched at `t = 0.000s` before `import torch`."""
 
@@ -265,9 +269,15 @@ class Drama3ColdPrefetcher:
         model_dir: Path,
         cache_dir: Path | None,
         *,
-        stage1_workers: int = 24,
+        compile_cache_dir: Path | None = None,
+        stage1_workers: int | None = None,
         stage2_workers: int = 8,
     ) -> None:
+        if stage1_workers is None:
+            stage1_workers = _default_stage1_workers()
+        if compile_cache_dir is None:
+            raw_cc = os.environ.get("H3_DRAMA3_COMPILE_CACHE", "").strip()
+            compile_cache_dir = Path(raw_cc).expanduser() if raw_cc else cache_dir
         self.stop_event = threading.Event()
         self.stage1_bytes = 0
         self.stage2_bytes = 0
@@ -286,18 +296,32 @@ class Drama3ColdPrefetcher:
                             seen.add(p)
                             hot_entries.append((p, -1))
 
-        if cache_dir is not None:
-            mpath = cache_dir / HOT_FILES_MANIFEST
-            if mpath.is_file():
-                try:
-                    data = json.loads(mpath.read_text(encoding="utf-8"))
-                    for item in data.get("files") or ():
-                        if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str):
-                            if item[0] not in seen:
-                                seen.add(item[0])
-                                hot_entries.append((item[0], int(item[1])))
-                except (OSError, ValueError, TypeError):
-                    pass
+        if cache_dir is not None and (cache_dir / "ref_codes").is_dir():
+            for ref_pt in sorted((cache_dir / "ref_codes").glob("*.pt")):
+                p = str(ref_pt)
+                if p not in seen:
+                    seen.add(p)
+                    hot_entries.append((p, -1))
+
+        for mdir in (compile_cache_dir, cache_dir):
+            if mdir is None:
+                continue
+            mpath = mdir / HOT_FILES_MANIFEST
+            if not mpath.is_file():
+                continue
+            try:
+                data = json.loads(mpath.read_text(encoding="utf-8"))
+                recorded_py = str(data.get("python") or "").strip()
+                if recorded_py and recorded_py != sys.executable:
+                    continue
+                for item in data.get("files") or ():
+                    if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str):
+                        if item[0] not in seen:
+                            seen.add(item[0])
+                            hot_entries.append((item[0], int(item[1])))
+                break
+            except (OSError, ValueError, TypeError):
+                pass
 
         hot_chunk = 8 << 20
         self._stage1_queue: collections.deque[tuple[str, int, int]] = collections.deque()
@@ -629,6 +653,8 @@ def main(argv: list[str] | None = None) -> None:
     early_model = _peek_cli_arg(raw_argv, "--model-path", DEFAULT_DRAMA3_NATIVE_MODEL)
     early_cache = _peek_cli_arg(raw_argv, "--cache-dir", os.environ.get("H3_DRAMA3_CACHE", ""))
     cache_dir = Path(early_cache).expanduser().resolve() if early_cache else None
+    raw_compile_cache = os.environ.get("H3_DRAMA3_COMPILE_CACHE", "").strip()
+    early_compile_cache = Path(raw_compile_cache).expanduser().resolve() if raw_compile_cache else cache_dir
 
     local_dir = resolve_cached_drama3_dir(early_model)
     prefetcher: Drama3ColdPrefetcher | None = None
@@ -639,7 +665,12 @@ def main(argv: list[str] | None = None) -> None:
         page_cached = is_file_page_cached(probe_shard)
         fast_enabled = os.environ.get("H3_DRAMA3_FAST_STARTUP", "1").strip().lower() not in {"0", "false", "no", "off"}
         if fast_enabled and not page_cached and sys.platform.startswith("linux"):
-            prefetcher = Drama3ColdPrefetcher(local_dir, cache_dir, stage1_workers=24, stage2_workers=8)
+            prefetcher = Drama3ColdPrefetcher(
+                local_dir,
+                cache_dir,
+                compile_cache_dir=early_compile_cache,
+                stage2_workers=8,
+            )
 
     try:
         import torch
@@ -693,12 +724,11 @@ def main(argv: list[str] | None = None) -> None:
             f"on http://{args.host}:{args.port}",
             flush=True,
         )
-        threading.Thread(
-            target=save_hot_files_manifest,
-            args=(args.cache_dir or cache_dir,),
-            name="drama3-hot-manifest",
-            daemon=True,
-        ).start()
+        effective_cache = args.cache_dir or cache_dir
+        effective_compile_cache = early_compile_cache or effective_cache
+        # Flush `drama3_hot_files.json` synchronously before opening `/health` so Modal's
+        # immediate post-health `persist_caches()` (`modal.Volume.commit()`) captures it cleanly.
+        save_hot_files_manifest(effective_compile_cache)
 
         app = build_drama3_app(
             engine,
