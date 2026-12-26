@@ -35,6 +35,7 @@ class SlotProgress:
     audio: Any = SKIP
     transcript: Any = SKIP
     status: Any = SKIP
+    takes: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,10 @@ class CastProgress:
         if target == "transcribe":
             transcript, status = items[:2]
             return cls((SlotProgress("voice", slot, transcript=transcript, status=status),))
+        if target == "sounds":
+            slots = [SlotProgress("sound", index, audio=items[2 * index], status=items[2 * index + 1])
+                     for index in range((len(items) - 1) // 2)]
+            return cls(tuple(slots), str(items[-1]) if items[-1] is not SKIP else None)
         if target == "voices":
             voices = items[:3 * SOUNDSTAGE_VOICE_SLOTS]
             slots = [SlotProgress("voice", index, *voices[3 * index:3 * index + 3])

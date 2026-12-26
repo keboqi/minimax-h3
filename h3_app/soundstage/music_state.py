@@ -49,6 +49,8 @@ def clear_project_music(data: dict) -> None:
     data.setdefault("music_enabled", bool(music_track(data)))
     data.pop(MUSIC_FIELD, None)
     data.pop(APPLIED_MUSIC, None)
+    data.pop("music_auditions", None)
+    data.pop("music_take_id", None)
 
 
 def music_clip(clips: Path, data: dict) -> Path | None:

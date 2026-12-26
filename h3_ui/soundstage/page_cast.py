@@ -32,6 +32,7 @@ from .controls import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
 from .page_common import (SKIP, PageRun, apply_fields, check_proposal, proposal_token,
                           file_response, file_version, found, run_job, speech_value)
 from .page_adapter import CastProgress
+from .page_audition import audition, cast_winner, find_take, public_takes, take_count
 from .page_store import edit_project, editing, slot_contents
 
 
@@ -59,11 +60,12 @@ VOICE_FIELDS = {"save_name": str, "description": str, "preview_text": str, "lang
 SOUND_FIELDS = {"save_name": str, "description": str, "duration": int}
 SOUND_RANGES = {"duration": (1, 47)}
 CAST_SETTINGS = {"voice_engine": str, "asr_model": str, "skip_existing": bool, "skip_existing_sounds": bool,
-                 "speaker_group": str, "isolate_voices": bool}
+                 "speaker_group": str, "isolate_voices": bool, "voice_takes": int, "sound_takes": int}
 CAST_DEFAULTS = {"voice_engine": ENGINE_QWEN, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
-                 "skip_existing_sounds": True, "speaker_group": "Global", "isolate_voices": False}
+                 "skip_existing_sounds": True, "speaker_group": "Global", "isolate_voices": False,
+                 "voice_takes": 1, "sound_takes": 1}
 # What a cast run makes: one voice, all voices, one sound, one transcript, or everything missing.
-VOICE, VOICES, SOUND, TRANSCRIBE, PREPARE = "voice", "voices", "sound", "transcribe", "prepare"
+VOICE, VOICES, SOUND, SOUNDS, TRANSCRIBE, PREPARE = "voice", "voices", "sound", "sounds", "transcribe", "prepare"
 
 
 @dataclass
@@ -149,6 +151,8 @@ def speakers_payload(name: str, data: dict, clip: Callable[[Any], str | None], r
         entry["name"] = entry["saved_name"] or entry["save_name"] or f"Speaker {slot}"
         entry["ready"] = bool(entry["clip"])
         entry["needs_transcript"] = bool(entry["clip"] and entry["source"] == "clip" and not entry["transcript"].strip())
+        entry["takes"] = public_takes(data, f"voice_{slot}",
+                                      data.get(f"voice_{slot}_audio") if entry["source"] == "clip" else None)
         entry["proposal"] = f"voice:{slot}" in (data.get("_cast_proposals") or {})
         speakers.append(entry)
     return speakers
@@ -201,6 +205,8 @@ def sounds_payload(name: str, data: dict, clip: Callable[[Any], str | None], run
             continue  # An empty slot is no sound yet, unless Add sound just opened it.
         entry["loop"] = loops.get(str(entry["name"]).casefold())
         entry["ready"] = bool(entry["clip"])
+        entry["takes"] = public_takes(data, f"sound_{slot}",
+                                      data.get(f"sound_{slot}_audio") if entry["source"] == "clip" else None)
         entry["proposal"] = f"sound:{slot}" in (data.get("_cast_proposals") or {})
         sounds.append(entry)
     return sounds
@@ -323,7 +329,8 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
 
         def change(data):
             group_before = _setting(data, "speaker_group")
-            apply_fields(data, body, CAST_SETTINGS, choices={"voice_engine": VOICE_DESIGN_ENGINES,
+            apply_fields(data, body, CAST_SETTINGS, choices={"voice_takes": (1, 2, 3), "sound_takes": (1, 2, 3),
+                                                            "voice_engine": VOICE_DESIGN_ENGINES,
                                                             "asr_model": DRAMA3_ASR_CHOICES})
             if _setting(data, "speaker_group") != group_before:
                 # A new group's saved voices fill the speakers that have none, as the tab matches them.
@@ -348,6 +355,8 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                          ranges=SOUND_RANGES if kind == "sound" else None,
                          choices={"language": LANGUAGES} if kind == "voice" else None)
             data.update({f"{prefix}_{key}": val for key, val in values.items()})
+            if "transcript" in values:
+                update_take_transcript(data, prefix)
             if body.get("source") == "upload":
                 data[f"{prefix}_preset"] = upload
             elif kind == "voice" and "avatar_id" in values and values["avatar_id"]:
@@ -478,6 +487,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             else:
                 data[f"{prefix}_audio"] = kept
             data[f"{prefix}_preset"] = upload
+            data.pop(f"{prefix}_take_id", None)
             if kind == "voice":
                 data[f"{prefix}_transcript"] = ""
 
@@ -723,6 +733,41 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         accepted = (Path(file).name,) if file else ()
         return file_response(file, request=request, version=file_version(file), accepted_versions=accepted)
 
+    def take_prefix(kind, slot, data):
+        if kind == "music" and slot == 0:
+            return "music"
+        if kind not in (VOICE, SOUND):
+            raise H3Error("Unknown take type.")
+        slot_of(kind, slot, data=data)
+        shown = "shown_slots" if kind == VOICE else "shown_sound_slots"
+        if slot >= int(data.get(shown) or 1):
+            raise H3Error("No such slot.")
+        return f"{kind}_{slot}"
+
+    @app.get(f"{api}/project/take/audio", include_in_schema=False)
+    def take_audio(name: str, kind: str, slot: int, id: str, request: Request):
+        with found():
+            owner_of(request)
+            data, _ = store.soundstage_project(name)
+            row = find_take(data, take_prefix(kind, slot, data), id, clips)
+            return file_response(clips / row["audio"], request=request, version=id)
+
+    @app.post(f"{api}/project/slot/take", include_in_schema=False)
+    @guarded
+    def pick_slot_take(name: str, kind: str, slot: int, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        if kind not in (VOICE, SOUND):
+            raise H3Error("Choose a voice or sound.")
+        with editing(store, name) as data:
+            prefix = take_prefix(kind, slot, data)
+            row = find_take(data, prefix, body.get("id"), clips)
+            data[f"{prefix}_audio"] = row["audio"]
+            data[f"{prefix}_preset"] = UPLOAD_VOICE if kind == VOICE else UPLOAD_SOUND
+            data[f"{prefix}_take_id"] = row["id"]
+            if kind == VOICE:
+                data[f"{prefix}_transcript"] = row["transcript"]
+        return payload(owner, name)
+
     # Making voices, sounds and transcripts ---------------------------------
     def voice_values(data: dict, *, skip_existing: bool | None = None,
                      selected_slots: set[int] | None = None) -> list[Any]:
@@ -740,13 +785,32 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                        data.get(f"voice_{slot}_language") or "Auto"]
         return values
 
-    def sound_values(data: dict) -> list[Any]:
-        values = [int(data.get("shown_sound_slots") or 1), bool(_setting(data, "skip_existing_sounds"))]
+    def sound_values(data: dict, selected_slots=None) -> list[Any]:
+        skip = selected_slots is not None or bool(_setting(data, "skip_existing_sounds"))
+        values = [int(data.get("shown_sound_slots") or 1), skip]
         for slot in range(sound_slot_count(data)):
-            values += [data.get(f"sound_{slot}_preset") or UPLOAD_SOUND, clip(data.get(f"sound_{slot}_audio")) is not None,
+            has_clip = (slot not in selected_slots if selected_slots is not None
+                        else clip(data.get(f"sound_{slot}_audio")) is not None)
+            values += [data.get(f"sound_{slot}_preset") or UPLOAD_SOUND, has_clip,
                        data.get(f"sound_{slot}_save_name") or "", data.get(f"sound_{slot}_description") or "",
                        data.get(f"sound_{slot}_duration") or 5]
         return values
+
+    def update_take_transcript(data, prefix):
+        current = data.get(f"{prefix}_take_id")
+        if current:
+            for row in data.get(f"{prefix}_auditions", []):
+                if row["id"] == current and row["audio"] == data.get(f"{prefix}_audio"):
+                    row["transcript"] = data[f"{prefix}_transcript"]
+                    break
+
+    def apply_clip_patch(data, prefix, patch):
+        history = f"{prefix}_auditions"
+        if history in patch:
+            patch = {**patch, history: patch[history] + data.get(history, [])}
+        data.update(patch)
+        if history not in patch and f"{prefix}_transcript" in patch:
+            update_take_transcript(data, prefix)
 
     def save_generated(run, name, kind, slot, patch):
         key = f"{kind}:{slot}"
@@ -756,14 +820,13 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 data.setdefault("_cast_proposals", {})[key] = {"id": uuid.uuid4().hex, "patch": patch}
                 run.error = "The slot changed while generating. The result is kept for review in Cast & sounds."
                 return
-            data.update(patch)
+            apply_clip_patch(data, f"{kind}_{slot}", patch)
         # editing() has now committed this snapshot and assigned its actual revision.
         version = (data.get("_slot_versions") or {}).get(key, 0)
         run.expected_slots[key] = (version, slot_contents(data).get(key))
 
-    def apply_outputs(run: CastRun, name: str, target: str, slot, update) -> None:
+    def apply_outputs(run: CastRun, name: str, target: str, progress: CastProgress, expected) -> None:
         """Apply named progress; the adapter owns Gradio's component layout."""
-        progress = CastProgress.read(target, slot, update)
         for item in progress.slots:
             key = f"{item.kind}:{item.slot}"
             if isinstance(item.audio, str) and item.audio:
@@ -771,15 +834,20 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 if run.slots.get(clip_key) != item.audio:
                     run.slots[clip_key] = item.audio
                     prefix, upload = slot_keys(item.kind, item.slot)
-                    patch = {f"{prefix}_audio": keep(item.audio), f"{prefix}_preset": upload}
-                    if item.kind == VOICE and item.transcript is not SKIP and item.transcript is not None:
-                        patch[f"{prefix}_transcript"] = str(item.transcript)
+                    if not item.takes:
+                        item, _ = cast_winner([item], expected)
+                    takes = [{**row, "audio": keep(row["audio"])} for row in item.takes]
+                    winner = next(row for row in takes if row["auto"])
+                    patch = {f"{prefix}_audio": winner["audio"], f"{prefix}_preset": upload,
+                             f"{prefix}_take_id": winner["id"], f"{prefix}_auditions": takes}
+                    if item.kind == VOICE:
+                        patch[f"{prefix}_transcript"] = winner["transcript"]
                     save_generated(run, name, item.kind, item.slot, patch)
             elif target == TRANSCRIBE and item.transcript is not SKIP and item.transcript is not None:
                 save_generated(run, name, "voice", item.slot, {f"voice_{item.slot}_transcript": str(item.transcript)})
             if item.status is not SKIP and item.status:
                 run.slots[key] = str(item.status)
-                if target not in (PREPARE, VOICES):
+                if target not in (PREPARE, VOICES, SOUNDS):
                     run.status = str(item.status)
         if progress.status:
             run.status = progress.status.split("\n\n")[0]
@@ -826,6 +894,20 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             return None, "drama3_voice", actions.generate_soundstage_voices, voice_values(
                 data, skip_existing=skip, selected_slots=selected_slots
             )
+        if target == SOUNDS:
+            if actions.generate_soundstage_sounds is None:
+                raise H3Error("Batch sound generation isn't available here.")
+            eligible = {sound["slot"] for sound in sounds_payload("", data, clip)
+                        if sound["source"] != "saved" and sound["description"].strip()}
+            if slots is not None:
+                if not isinstance(slots, list) or not slots or any(type(i) is not int for i in slots):
+                    raise H3Error("Choose one or more sounds first.")
+                if not set(slots) <= eligible:
+                    raise H3Error("Select described sounds that are not linked to the library.")
+                eligible = set(slots)
+            elif not regenerate_all or not eligible:
+                raise H3Error("Choose described sounds or regenerate all.")
+            return None, "drama3_sound", actions.generate_soundstage_sounds, sound_values(data, eligible)
         if target == SOUND:
             slot = slot_of("sound", slot, data=data)
             if not (data.get(f"sound_{slot}_description") or "").strip():
@@ -854,9 +936,27 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         run.expected_slots = {key: (versions.get(key, 0), contents)
                               for key, contents in slot_contents(expected).items()}
         clean_voices = target in (VOICE, VOICES, PREPARE) and bool(_setting(expected, "isolate_voices"))
+        counts = {
+            VOICE: take_count(expected, VOICE) if target in (VOICE, VOICES, PREPARE) else 1,
+            SOUND: take_count(expected, SOUND) if target in (SOUND, SOUNDS) or (
+                target == PREPARE and expected.get("script_mode") == DRAMA3_SCRIPT_ADVANCED) else 1,
+        }
+
+        def generate(number):
+            inputs = values
+            if target == PREPARE and number > min(counts.values()):
+                voices, sounds = voice_values(expected), sound_values(expected)
+                if number > counts[VOICE]:
+                    voices[6] = 0  # shown speakers
+                if number > counts[SOUND]:
+                    sounds[0] = 0
+                inputs = [expected.get("script_mode"), *voices, *sounds]
+            for update in run_job(run, owner, session, family, inputs, owned_generation(callback, family)):
+                yield CastProgress.read(target, slot, update if isinstance(update, (list, tuple)) else (update,))
+
         with voice_isolation_context(clean_voices):
-            for update in run_job(run, owner, session, family, values, owned_generation(callback, family)):
-                apply_outputs(run, name, target, slot, update if isinstance(update, (list, tuple)) else (update,))
+            for progress in audition(generate, counts, expected, run):
+                apply_outputs(run, name, target, progress, expected)
         if run.error is None:
             failed = [note for key, note in run.slots.items() if "-clip:" not in key and "failed" in note]
             if target in (VOICE, SOUND) and failed:
@@ -899,7 +999,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         can_sound = bool(gpu or supports_local_assist("stable_audio"))
         if target in (VOICE, VOICES):
             allowed = can_voice
-        elif target == SOUND:
+        elif target in (SOUND, SOUNDS):
             allowed = can_sound
         elif target == PREPARE:
             advanced = data.get("script_mode") == DRAMA3_SCRIPT_ADVANCED
@@ -986,7 +1086,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             check_proposal(proposal, body.get("id"))
             patch = proposal.get("patch", proposal)
             proposals.pop(f"{kind}:{slot}")
-            data.update(patch)
+            apply_clip_patch(data, f"{kind}_{slot}", patch)
         return payload(owner, name)
 
     @app.post(f"{api}/project/save-all", include_in_schema=False)

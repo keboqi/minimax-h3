@@ -23,6 +23,7 @@ from h3_app.soundstage.music_state import (
 
 from ..page_routes import owner_of
 from ..page_runs import guarded
+from .page_audition import find_take
 from .page_common import apply_fields
 from .page_music import attach_music_clip, publish_mix
 from .page_store import editing
@@ -53,6 +54,26 @@ def install_music_routes(
             publish_mix(store, name, result, soundtrack, clips, stopped=lambda: False)
         except H3Error:
             pass
+
+    @app.post(f"{api}/project/music/take", include_in_schema=False)
+    @guarded
+    def pick_music_take(name: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        with admission_lock:
+            if runs.active(owner, name) or (video_runs is not None and video_runs.active(owner, name)):
+                raise H3Error("Wait for the current run to finish.")
+            with editing(store, name) as data:
+                row = find_take(data, "music", body.get("id"), clips)
+                remember_applied_music(data)
+                data[MUSIC_FIELD] = row["audio"]
+                data["music_take_id"] = row["id"]
+                data["music_enabled"] = True
+                data["music_model"] = row["model"]
+                data["music_prompt"] = row["prompt"]
+                data.pop("music_preset", None)
+        data, result = project(name)
+        _sync_applied_music(name, data, result)
+        return payload(owner, name)
 
     @app.patch(f"{api}/project/music", include_in_schema=False)
     @guarded

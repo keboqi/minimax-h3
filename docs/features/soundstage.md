@@ -97,6 +97,20 @@ A card per speaker shows its color, how many lines it has, and whether its voice
 length and whether it has a clip. Click a card or a row to edit it on the right; edits save on
 their own. **Add speaker** and **Add sound** open a new slot.
 
+- **Regenerate selected** replaces the checked sound slots, including selections hidden by a
+  filter. **Regenerate all** covers every described sound across filters. Both skip linked library
+  sounds. Use **Regenerate track** separately for the background music.
+- **Generator settings** lets you choose 1, 2 or 3 takes per speaker and independently per sound
+  or background track. One is the default. When Google Gemini Decision is configured, Soundstage
+  sends the audio and brief for each speaker, sound or track for scoring, including single takes.
+  The highest scoring take becomes active. Without scoring, it uses the first usable take and
+  labels each take **Unscored**. Extra takes increase generation time and cost.
+- **Generated takes** keeps each batch in the project. Open a speaker or sound, or go to
+  **Background music**, to preview each take and see its score out of 100. **Use take** changes
+  the active clip and restores the matching voice transcript. For a linked library clip, this
+  switches the project to its own copy and leaves the library unchanged. **Auto pick** marks
+  the original choice in each batch. Select it again to switch back. Regenerating creates a
+  new batch and automatically applies its winner.
 - **A speaker's voice** comes from one of three places. **Describe** takes a voice description
   and the line it reads (and a language with Qwen3-TTS VoiceDesign), then **Generate voice**.
   **Upload clip** takes a few seconds of clean speech; a new clip needs its exact transcript, which

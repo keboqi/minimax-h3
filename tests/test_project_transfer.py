@@ -1506,6 +1506,7 @@ def test_soundstage_clip_collision_isolation_illustrated_video_and_pre1980_mtime
         clips_dir.mkdir(parents=True, exist_ok=True)
         clip_path = clips_dir / "shared.wav"
         clip_path.write_bytes(b"REMOTE-VOICE-BYTES")
+        (clips_dir / "alternate.wav").write_bytes(b"OTHER-TAKE")
         # Set pre-1980 mtime (epoch 1970) to ensure zip export never fails strict_timestamps.
         os.utime(clip_path, (0, 0))
 
@@ -1524,6 +1525,7 @@ def test_soundstage_clip_collision_isolation_illustrated_video_and_pre1980_mtime
         src_store.save_soundstage_project(
             "Ep",
             {"text": "[Host] Hi", "voice_0_preset": UPLOAD_VOICE, "voice_0_audio": "shared.wav",
+             "voice_0_auditions": [{"audio": "shared.wav"}, {"audio": "alternate.wav"}],
              "shown_sound_slots": 53, "sound_52_audio": "shared.wav"},
         )
         src_store.mark_soundstage_generated("Ep", str(mix_path))
@@ -1547,6 +1549,8 @@ def test_soundstage_clip_collision_isolation_illustrated_video_and_pre1980_mtime
         ep_payload, ep_result = dst_store.soundstage_project("Ep")
         assert ep_payload["voice_0_audio"] == "shared_imported.wav"
         assert ep_payload["sound_52_audio"] == "shared_imported.wav"
+        assert ep_payload["voice_0_auditions"][0]["audio"] == "shared_imported.wav"
+        assert (dst_clips / ep_payload["voice_0_auditions"][1]["audio"]).read_bytes() == b"OTHER-TAKE"
         assert (dst_clips / "shared_imported.wav").read_bytes() == b"REMOTE-VOICE-BYTES"
         exported_vid = latest_export(Path(ep_result))
         assert exported_vid is not None and exported_vid.read_bytes() == b"illustrated-mp4-bytes"

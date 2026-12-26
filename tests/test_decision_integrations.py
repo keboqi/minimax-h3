@@ -89,6 +89,33 @@ class AudioDecisionQCTests(unittest.TestCase):
             _, low_meta = decision_qc.pick_best_voice_candidate([self.c1, self.c2], description="Warm")
         self.assertTrue(low_meta["needs_reroll"])
 
+    def test_score_single_take_omits_comparison(self):
+        from h3_app.audio import decision_qc
+
+        with (patch.object(decisions, "key_or_none", return_value="k"),
+              patch.object(decision_qc, "write_compact_audio", side_effect=lambda path, *a, **kw: path),
+              patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("audio")]),
+              patch.object(decisions, "decide", return_value={"match_1": _score(4)}) as decide):
+            for picker in (decision_qc.pick_best_voice_candidate, decision_qc.pick_best_sfx_take):
+                winner, meta = picker([self.c1], description="Bright", score_single=True)
+                self.assertEqual(winner, self.c1)
+                self.assertIsNotNone(meta["all"][0]["score"])
+                self.assertNotIn("best", decide.call_args.args[0])
+            self.assertEqual(decide.call_count, 2)
+
+    def test_background_takes_scored_in_one_decision(self):
+        from h3_app.audio import decision_qc
+
+        answers = {"match_1": _score(1), "match_2": _score(4)}
+        with (patch.object(decisions, "key_or_none", return_value="k"),
+              patch.object(decision_qc, "write_compact_audio", side_effect=lambda path, *a: path),
+              patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("audio")]),
+              patch.object(decisions, "decide", return_value=answers) as decide):
+            winner, meta = decision_qc.pick_best_sfx_take([self.c1, self.c2], prompt="Calm piano", music=True)
+        decide.assert_called_once()
+        self.assertEqual(winner, self.c2)
+        self.assertEqual(meta["variations_evaluated"], 2)
+
     def test_sfx_batch_audit_bgm_and_speech_batch(self):
         from h3_app.audio import decision_qc, music as audio_music
 

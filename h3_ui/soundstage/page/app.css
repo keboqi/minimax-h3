@@ -829,6 +829,7 @@ button.step:hover { background: var(--surface); }
 .cast-card .inline-play { pointer-events: auto; z-index: 2; width: 32px; height: 32px; }
 .cast-card .cast-card-check { pointer-events: auto; position: relative; z-index: 2; flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .cast-card.is-checked { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
+#sound-batch-actions { padding: 0 12px 10px; }
 .batch-select-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .lines-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 14px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--raised) 55%, var(--surface)); }
 .lines-batch-bar[hidden] { display: none; }
@@ -2599,7 +2600,7 @@ button.chain-link:hover { border-color: var(--accent); color: var(--accent); bac
 #screen-cast[data-cast-layout="finetune"] .cast-rail-tabs {
   display: flex;
 }
-.music-card:has(#music-controls[hidden]):has(#background-music-status[hidden]):has(#remix-background-music[hidden]) .music-settings {
+.music-card:has(#music-takes[hidden]):has(#music-controls[hidden]):has(#background-music-status[hidden]):has(#remix-background-music[hidden]) .music-settings {
   display: none;
 }
 #screen-cast[data-cast-layout="overview"] .cast-audio-col > #cast-music-card {
@@ -3523,3 +3524,12 @@ button.chain-link:hover { border-color: var(--accent); color: var(--accent); bac
     grid-row: auto;
   }
 }
+
+.cast-takes { display: grid; gap: 8px; min-width: 0; font-size: 13px; }
+.cast-takes summary { cursor: pointer; padding: 5px 0; }
+.cast-take { padding: 8px; margin-top: 6px; border: 1px solid var(--line-soft); border-radius: 9px; }
+.cast-take[data-active="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.cast-take-heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cast-take-heading button { margin-left: auto; }
+.cast-take audio { display: block; width: 100%; height: 34px; margin-top: 6px; }
+#music-takes { width: 100%; min-width: 0; }

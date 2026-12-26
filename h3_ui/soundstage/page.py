@@ -53,6 +53,7 @@ from ..page_queue import WAITING
 from ..page_routes import install_static_page, owner_of, session_of
 from ..page_runs import Runs, guarded
 from .controls import DRAMA3_SAMPLING_PRESETS
+from .page_audition import public_takes
 from .page_cast import boot_payload as cast_boot_payload, cast_settings, install_cast_routes, sounds_payload, speakers_payload
 from .page_common import (
     IMMUTABLE_MEDIA_CACHE,
@@ -247,6 +248,7 @@ def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *,
         "result": mix,
         "background_music": bool(track),
         "background_music_file": track,
+        "music_takes": public_takes(data, "music", track),
         "music_model": music_model(data),
         "music_preset": str(data.get("music_preset") or ""),
         "music_prompt": str(data.get("music_prompt") or ""),

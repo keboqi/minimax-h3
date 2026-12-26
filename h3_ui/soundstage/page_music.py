@@ -38,6 +38,7 @@ from h3_app.soundstage.music_state import (
     remember_applied_music,
 )
 from h3_app.soundstage.results import music_mix_filename
+from .page_audition import select_take, take_count, take_records
 from .page_common import run_job, value, writer_service
 from .page_store import editing, project_lock
 
@@ -250,73 +251,63 @@ def generate_track(
             runtime=runtime,
         )
 
-    run.status = f"Waiting for {model_label}…"
-    path: Path | None = None
-    if chosen_model == MUSIC_MODEL_MUSIC3:
-        for update in run_job(run, owner, session, "music", music_values(caption, lyrics, duration=duration_s), generate, output_indices=(0,)):
-            status = value(update[1]) if len(update) > 1 else None
-            if isinstance(status, str):
-                run.status = status.splitlines()[0] if status else run.status
-                if status.startswith("Error:"):
-                    raise H3Error(run.status.removeprefix("Error:").strip())
-            output = value(update[0]) if update else None
-            if isinstance(output, (str, Path)):
-                path = Path(output)
-    elif chosen_model == MUSIC_MODEL_YUE2:
-        for update in run_job(run, owner, session, "yue2", yue2_job_values(caption, duration=duration_s, lyrics=lyrics), generate_yue2, output_indices=(0,)):
-            status = value(update[1]) if len(update) > 1 else None
-            if isinstance(status, str):
-                run.status = status.splitlines()[0] if status else run.status
-                if status.startswith("Error:"):
-                    raise H3Error(run.status.removeprefix("Error:").strip())
-            output = value(update[0]) if update else None
-            if isinstance(output, (str, Path)):
-                path = Path(output)
-    elif chosen_model == MUSIC_MODEL_ACE_MUSIC_FLASH:
-        for update in run_job(
-            run,
-            owner,
-            session,
-            "ace_music_flash",
-            ace_music_flash_job_values(caption, duration=duration_s, lyrics=lyrics),
-            generate_ace_music_flash,
-            output_indices=(0,),
-        ):
-            status = value(update[1]) if len(update) > 1 else None
-            if isinstance(status, str):
-                run.status = status.splitlines()[0] if status else run.status
-                if status.startswith("Error:"):
-                    raise H3Error(run.status.removeprefix("Error:").strip())
-            output = value(update[0]) if update else None
-            if isinstance(output, (str, Path)):
-                path = Path(output)
-    else:
-        if runtime is None:
-            raise H3Error("Stable Audio 3 Medium is unavailable here.")
-        run.status = f"Generating {duration_s}s underscore with Stable Audio 3 Medium…"
-        tok = hf_token() if callable(hf_token) else hf_token
-        path = stable_audio.generate_sound_reference(
-            caption,
-            duration_s,
-            runtime,
-            free_gpu=free_gpu or (lambda: None),
-            hf_token=tok,
-        )
+    def render_take():
+        if chosen_model == MUSIC_MODEL_MUSIC3:
+            family, build, callback = "music", music_values, generate
+        elif chosen_model == MUSIC_MODEL_YUE2:
+            family, build, callback = "yue2", yue2_job_values, generate_yue2
+        elif chosen_model == MUSIC_MODEL_ACE_MUSIC_FLASH:
+            family, build, callback = "ace_music_flash", ace_music_flash_job_values, generate_ace_music_flash
+        else:
+            if runtime is None:
+                raise H3Error("Stable Audio 3 Medium is unavailable here.")
+            tok = hf_token() if callable(hf_token) else hf_token
+            return stable_audio.generate_sound_reference(
+                caption, duration_s, runtime, free_gpu=free_gpu or (lambda: None), hf_token=tok)
 
-    if run.stop_requested:
-        run.status = "Interrupted."
-        return None
-    if path is None or not path.is_file():
-        raise H3Error(f"{model_label} returned no audio.")
+        path = None
+        values = build(caption, duration=duration_s, lyrics=lyrics)
+        for update in run_job(run, owner, session, family, values, callback, output_indices=(0,)):
+            status = value(update[1]) if len(update) > 1 else None
+            if isinstance(status, str) and status:
+                run.status = status.splitlines()[0]
+                if status.startswith("Error:"):
+                    raise H3Error(run.status.removeprefix("Error:").strip())
+            output = value(update[0]) if update else None
+            if isinstance(output, (str, Path)):
+                path = Path(output)
+        return path
 
-    run.status = "Adding the music to the project…"
+    count = take_count(data, "sound")
+    paths = []
     clips.mkdir(parents=True, exist_ok=True)
-    track = clips / f"music_{uuid4().hex}{path.suffix}"
     saved = False
     saved_preset_name = ""
     soundtrack: dict = {}
     try:
-        copyfile(path, track)
+        for number in range(1, count + 1):
+            if run.stop_requested:
+                run.status = "Interrupted."
+                return None
+            run.status = f"Generating {model_label} take {number}/{count}…"
+            path = render_take()
+            if path is not None and path.is_file():
+                # A backend can reuse its output filename on the next call.
+                paths.append(clips / f"music_{uuid4().hex}{path.suffix}")
+                copyfile(path, paths[-1])
+        if run.stop_requested:
+            run.status = "Interrupted."
+            return None
+        if not paths:
+            raise H3Error(f"{model_label} returned no audio.")
+        run.status = "Google Decision is scoring music takes…"
+        index, scores, note = select_take(paths, description=caption, music=True)
+        track = paths[index]
+        takes = take_records([path.name for path in paths], scores, index, model=chosen_model, prompt=caption[:2000])
+        if run.stop_requested:
+            run.status = "Interrupted."
+            return None
+        run.status = "Adding the music to the project…"
         if bool(body.get("save_to_library")) and runtime is not None:
             lib_name = str(body.get("save_name") or data.get("title") or name or "Background Music").strip()
             preset = bgm_store.save_background_music(
@@ -336,6 +327,8 @@ def generate_track(
             if any(project.get(key) != data.get(key) for key in ("text", "title", MUSIC_FIELD)):
                 raise H3Error("The script or music changed while generating. Try again for the current project.")
             remember_applied_music(project)
+            project["music_auditions"] = [*takes, *project.get("music_auditions", [])]
+            project["music_take_id"] = takes[index]["id"]
             project[MUSIC_FIELD] = track.name
             project["music_enabled"] = True
             project["music_model"] = chosen_model
@@ -348,12 +341,13 @@ def generate_track(
         saved = True
     finally:
         if not saved:
-            track.unlink(missing_ok=True)
+            for path in paths:
+                path.unlink(missing_ok=True)
     if result and Path(result).is_file() and soundtrack and not run.stop_requested:
         run.status = "Mixing background music into timeline…"
         try:
             publish_mix(store, name, result, soundtrack, clips, stopped=lambda: run.stop_requested)
         except H3Error:
             pass  # Track is saved; leave music_pending so the user can still Remix.
-    run.status = "Background music ready."
+    run.status = f"Background music ready. {note}" if count > 1 else "Background music ready."
     return track.name

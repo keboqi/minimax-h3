@@ -392,6 +392,8 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
             }
         )
 
+    for row in _audition_clips(payload):
+        row["audio"] = archive_clip(Path(row["audio"]).name)
     if payload.get("background_music"):
         payload["background_music"] = archive_clip(payload["background_music"])
     if isinstance(payload.get("applied_music"), dict) and payload["applied_music"].get("background_music"):
@@ -458,6 +460,14 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
     return project_id
 
 
+def _audition_clips(payload):
+    for key, rows in payload.items():
+        if key.endswith("_auditions") and isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get("audio"), str):
+                    yield row
+
+
 def _stage_soundstage_clips(
     tx: _StagingTransaction,
     src: _ArchiveSource,
@@ -506,6 +516,8 @@ def _stage_soundstage_clips(
         src.stage_entry(tx, arc_name, target, allow_in_place=False)
 
     if clip_renames:
+        for row in _audition_clips(payload):
+            row["audio"] = clip_renames.get(row["audio"], row["audio"])
         for slot in range(SOUNDSTAGE_VOICE_SLOTS):
             field_name = f"voice_{slot}_audio"
             val = payload.get(field_name)

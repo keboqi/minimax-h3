@@ -4,7 +4,7 @@ import {DEFAULT_DIALOGUE_STYLE, createDialogueStage, isNarratorSpeaker} from "./
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
 import {createJump} from "./jump.js";
-import {createCast} from "./cast.js";
+import {createCast, takePicker} from "./cast.js";
 import {createMix, lineTakes} from "./mix.js";
 import {exportStats} from "./export_settings.js";
 import {createVideo} from "./video.js";
@@ -608,9 +608,33 @@ export function startWorkspace() {
     }
   }
 
+  function renderTakes(kind, slot, takes) {
+    const music = kind === "music";
+    const query = `kind=${kind}&slot=${slot}`;
+    return takePicker(h, takes, {
+      busy: castRunning() || isRunning() || videoRunning(),
+      url: (id) => API + named(`/project/take/audio?${query}&id=${encodeURIComponent(id)}`),
+      pick: async (id) => {
+        const path = music ? "/project/music/take" : `/project/slot/take?${query}`;
+        const updated = await castCall(path, {method: "POST", body: {id}});
+        if (!updated || updated.name !== state.project?.name) return;
+        if (music) musicUpdated();
+        renderActions();
+      },
+    });
+  }
+
   function renderBackgroundMusic() {
     const project = state.project;
     const settings = project.music_settings;
+    const history = $("music-takes");
+    const key = JSON.stringify([project.name, project.music_takes, castRunning(), isRunning(), videoRunning()]);
+    if (history.dataset.key !== key) {
+      const picker = renderTakes("music", 0, project.music_takes);
+      history.replaceChildren(...(picker ? [picker] : []));
+      history.hidden = !picker;
+      history.dataset.key = key;
+    }
     const models = state.boot.music_models || [
       {id: "music", label: "MiniMax Music 3", available: Boolean(state.boot.background_music)},
       {id: "yue2", label: "YuE2", available: false},
@@ -2243,6 +2267,7 @@ export function startWorkspace() {
     saveSlot,
     reviewSlotProposal,
     saveCastSettings,
+    renderTakes,
     resizeSlots,
     deleteSlot,
     useSaved,
@@ -2370,6 +2395,7 @@ export function startWorkspace() {
       pulseElement(details);
       const selects = details.querySelectorAll("select");
       if (which === "voice" && selects[0]) selects[0].focus({preventScroll: true});
+      else if (which === "sfx") $("sound_takes")?.focus({preventScroll: true});
       else if (which === "asr" && selects[1]) selects[1].focus({preventScroll: true});
     }
   }

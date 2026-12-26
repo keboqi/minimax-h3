@@ -167,6 +167,7 @@ def pick_best_voice_candidate(
     description: str,
     preview_text: str = "",
     language: str = "",
+    score_single: bool = False,
     api_key: str = "",
     key: str = "",
 ) -> tuple[Any, dict[str, Any] | None]:
@@ -174,7 +175,7 @@ def pick_best_voice_candidate(
     valid = [c for c in candidates if _media_path_of(c) is not None]
     if not valid:
         raise H3Error("Voice Design returned no valid audio candidate.")
-    if len(valid) == 1:
+    if len(valid) == 1 and not score_single:
         return valid[0], None
 
     resolved_key = decisions.key_or_none(key or api_key)
@@ -219,10 +220,11 @@ def pick_best_voice_candidate(
                 )
                 choice_opts[f"candidate_{i}"] = f"Candidate {i} is the clearest, steadiest studio reference and best match."
 
-            questions["best"] = decisions.choice(
-                "Which candidate is the overall best studio voice reference?",
-                choice_opts,
-            )
+            if len(valid) > 1:
+                questions["best"] = decisions.choice(
+                    "Which candidate is the overall best studio voice reference?",
+                    choice_opts,
+                )
 
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
             answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
@@ -286,6 +288,8 @@ def pick_best_sfx_take(
     description: str = "",
     context: str = "",
     role_note: str = "",
+    music: bool = False,
+    score_single: bool = False,
     api_key: str = "",
     key: str = "",
 ) -> tuple[Any, dict[str, Any] | None]:
@@ -293,7 +297,7 @@ def pick_best_sfx_take(
     valid = [t for t in takes if _media_path_of(t) is not None]
     if not valid:
         raise H3Error("SFX generation returned no valid audio file.")
-    if len(valid) == 1:
+    if len(valid) == 1 and not score_single:
         return valid[0], None
 
     resolved_key = decisions.key_or_none(key or api_key)
@@ -301,14 +305,15 @@ def pick_best_sfx_take(
         return valid[0], None
 
     brief = (prompt or description).strip()
+    label = "background music" if music else "SFX"
     try:
         with ExitStack() as stack:
             tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-audio-sfx-")))
-            header_parts = ["Audition the generated sound effect takes."]
+            header_parts = [f"Audition the generated {label} takes."]
             if context:
                 header_parts.append(context.strip())
             if brief:
-                header_parts.append(f"Target SFX prompt: {brief[:600]}")
+                header_parts.append(f"Target {label} prompt: {brief[:600]}")
             if role_note:
                 header_parts.append(role_note.strip())
             else:
@@ -320,23 +325,24 @@ def pick_best_sfx_take(
                 src_path = _media_path_of(take)
                 assert src_path is not None
                 compact = write_compact_audio(src_path, tmp_dir / f"sfx_{i}.mp3")
-                raw_items.append(decisions.text(f"SFX Variation {i}:"))
+                raw_items.append(decisions.text(f"{label} Variation {i}:"))
                 raw_items.append(decisions.media_spec(compact))
                 questions[f"match_{i}"] = decisions.score(
-                    f"How cleanly and accurately does SFX Variation {i} match the target SFX prompt?",
-                    SFX_MATCH_LEVELS,
+                    f"How cleanly and accurately does {label} Variation {i} match the target {label} prompt?",
+                    BGM_MOOD_LEVELS if music else SFX_MATCH_LEVELS,
                 )
                 questions[f"no_vocals_{i}"] = decisions.yes_no(
-                    f"Is SFX Variation {i} completely free of unwanted speech, singing/vocals, harsh noise, or abrupt clipping?",
-                    yes="Clean instrumental/tonal SFX with zero speech, vocals, or harsh artifacts.",
+                    f"Is {label} Variation {i} completely free of unwanted speech, singing/vocals, harsh noise, or abrupt clipping?",
+                    yes=f"Clean instrumental/tonal {label} with zero speech, vocals, or harsh artifacts.",
                     no="Contains unwanted speech, vocalization, static, or harsh clipping.",
                 )
-                choice_opts[f"var_{i}"] = f"SFX Variation {i} is cleaner and best suited to the brief."
+                choice_opts[f"var_{i}"] = f"{label} Variation {i} is cleaner and best suited to the brief."
 
-            questions["best"] = decisions.choice(
-                "Which SFX variation is cleanest and best matches the target cue?",
-                choice_opts,
-            )
+            if len(valid) > 1:
+                questions["best"] = decisions.choice(
+                    f"Which {label} variation is cleanest and best matches the target cue?",
+                    choice_opts,
+                )
 
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
             answers = decisions.decide(questions, blocks, key=resolved_key, timeout=60)

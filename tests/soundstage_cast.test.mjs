@@ -1,0 +1,70 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createCast, takePicker} from "../h3_ui/soundstage/page/cast.js";
+
+test("Cast keeps checked sound slots across filters and sends numeric take counts", () => {
+  const state = {
+    boot: {stable_audio_gpu: true, slots: {voices: 0}, voice_engines: [], asr_models: []},
+    project: {name: "Market", speakers: [], script: {text: ""}, cast_settings: {}, sounds: [
+      {slot: 2, name: "Rain", description: "Heavy rain", ready: true, loop: true},
+      {slot: 4, name: "Bell", description: "Door bell", loop: false},
+      {slot: 7, name: "Wind", description: "Gusts", source: "saved"},
+    ]},
+  };
+  const nodes = new Map(), calls = [], settings = [];
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, {replaceChildren(...children) { this.children = children; }, querySelectorAll: () => []});
+    return nodes.get(id);
+  };
+  const controls = new Map();
+  const h = (tag, attrs, ...children) => {
+    const el = {...attrs, tag, children: children.flat()};
+    if (attrs.id || attrs["aria-label"]) controls.set(attrs.id || attrs["aria-label"], el);
+    return el;
+  };
+  const cast = createCast({
+    state, $, h, NAME: /never/, scriptSpeakers: () => [], autoRunning: () => false,
+    make: (...args) => calls.push(args), saveCastSettings: (body) => settings.push(body),
+  });
+  cast.renderCastLists();
+  assert.equal($("sound-batch-actions").children[0].disabled, true);
+  assert.equal(controls.has("Select Wind for regeneration"), false);
+  controls.get("Select Rain for regeneration").onchange({target: {checked: true}});
+  state.castSoundFilter = "shot";
+  cast.renderCastLists();
+  const [selected, all] = $("sound-batch-actions").children;
+  assert.equal(selected.disabled, false);
+  selected.onclick();
+  all.onclick();
+  assert.deepEqual(calls, [["sounds", null, {slots: [2]}], ["sounds", null, {regenerate_all: true}]]);
+  cast.renderGeneratorSettings();
+  for (const key of ["voice_takes", "sound_takes"]) {
+    const select = controls.get(key);
+    assert.deepEqual(select.children.map((option) => option.value), ["1", "2", "3"]);
+    assert.equal(select.children[0].selected, true);
+    select.onchange({target: {value: "3"}});
+  }
+  assert.deepEqual(settings, [{voice_takes: 3}, {sound_takes: 3}]);
+});
+
+test("Take history shows preview, score, automatic choice and manual selection separately", () => {
+  const nodes = [], picked = [];
+  function h(tag, attrs, ...children) {
+    const node = {tag, ...attrs, children: children.flat()};
+    nodes.push(node);
+    return node;
+  }
+  takePicker(h, [
+    {id: "a", batch: "new", number: 1, score: 0, active: true},
+    {id: "b", batch: "new", number: 2, score: 95, auto: true},
+    {id: "c", batch: "old", number: 1, score: null, auto: true},
+  ], {url: (id) => "/preview/" + id, pick: (id) => picked.push(id), busy: false});
+  const byTag = (tag) => nodes.filter((node) => node.tag === tag);
+  assert.deepEqual(byTag("details").map((node) => node.open), [true, false]);
+  assert.deepEqual(byTag("audio").map((node) => node.src), ["/preview/a", "/preview/b", "/preview/c"]);
+  assert.deepEqual(byTag("span").flatMap((node) => node.children),
+    ["0/100", "95/100", "Auto pick", "Unscored", "Auto pick"]);
+  assert.equal(byTag("button")[0].disabled, true);
+  byTag("button")[1].onclick();
+  assert.deepEqual(picked, ["b"]);
+});

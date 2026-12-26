@@ -441,6 +441,34 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
         ss_lib_after = self._ok(self.client.get("/soundstage/api/library/manage"))
         self.assertNotIn("Neon Rain v2", [m["name"] for m in ss_lib_after["music"]])
 
+    def test_soundstage_music_audition(self):
+        self.store.create_soundstage_project("Takes", {"text": "A quiet harbor.", "sound_takes": 2})
+        with (
+            patch("h3_app.audio.music.write_stable_audio_music_prompt", return_value=("Soft cello", "ok")),
+            patch("h3_app.stable_audio.generate_sound_reference", side_effect=[self.sa_out, self.ace_out]),
+            patch("h3_app.audio.decision_qc.pick_best_sfx_take",
+                  side_effect=lambda paths, **kw: (paths[1], {"winner": {"score": 89}, "all": [
+                      {"variation": 2, "score": 89}, {"variation": 1, "score": 55}]})) as pick,
+        ):
+            self._ok(self.client.post("/soundstage/api/project/music", params={"name": "Takes"},
+                                      json={"model": "stable_audio"}))
+            run = self._wait_soundstage_run("Takes")
+            self.assertIn("take 2 of 2", run["status"])
+            self.assertTrue(pick.call_args.kwargs["music"])
+            params = {"name": "Takes"}
+            project = self._ok(self.client.get("/soundstage/api/project", params=params))
+            first, second = project["music_takes"]
+            self.assertEqual([first["score"], second["score"]], [55, 89])
+            self.assertTrue(second["auto"] and second["active"])
+            preview = self.client.get("/soundstage/api/project/take/audio",
+                                      params={**params, "kind": "music", "slot": 0, "id": first["id"]})
+            self.assertEqual(preview.content, self.sa_out.read_bytes())
+            result = self._ok(self.client.post("/soundstage/api/project/music/take", params=params,
+                                               json={"id": first["id"]}))
+            self.assertTrue(result["music_takes"][0]["active"])
+            self.assertTrue(result["music_takes"][1]["auto"])
+            self.assertNotEqual(result["background_music_file"], project["background_music_file"])
+
     def test_soundstage_generate_with_yue2_and_stable_audio_and_save_preset(self):
         self.store.create_soundstage_project("Harbor Fog", {
             "title": "Harbor Fog",

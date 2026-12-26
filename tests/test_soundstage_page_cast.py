@@ -77,7 +77,8 @@ class CastFixture(unittest.TestCase):
     def fake_voice(self, description, preview, language, *settings):
         self.calls.append(("voice", description, preview, language, settings[0]))
         yield gr.skip(), gr.skip(), "Preparing Qwen VoiceDesign."
-        yield str(write_wav(self.made / "voice.wav")), gr.update(value=preview, interactive=True), "Voice generated."
+        transcript = next(self.transcripts) if hasattr(self, "transcripts") else preview
+        yield str(write_wav(self.made / "voice.wav")), gr.update(value=transcript, interactive=True), "Voice generated."
 
     def fake_sound(self, description, duration):
         self.calls.append(("sound", description, duration))
@@ -185,6 +186,102 @@ class SoundstagePageCastTests(CastFixture):
         self.assertEqual(saved["sound_0_audio"], "keep.wav")
         self.assertEqual(saved["sound_52_description"], "Footsteps on marble")
         self.assertEqual(saved["text"], script)
+
+    def test_sound_regeneration_selected_and_all(self):
+        script = '\n'.join(f'<sound name="fx{i}">Effect {i}</sound>' for i in range(3))
+        self.ok(self.client.patch(f"{API}/project/script", params=NAME, json={
+            "text": script, "script_mode": DRAMA3_SCRIPT_ADVANCED}))
+        self.ok(self.client.patch(f"{API}/project/cast-settings", params=NAME,
+                                  json={"sound_takes": 2, "skip_existing_sounds": False}))
+        for slots in ([], [99]):
+            self.assertIn("error", self.client.post(f"{API}/project/make", params=NAME,
+                                                    json={"target": "sounds", "slots": slots}).json())
+        first = write_wav(self.made / "first.wav")
+        second = write_wav(self.made / "second.wav", 0.8)
+        with (patch("h3_app.stable_audio.generate_sound_references",
+                    side_effect=[[first] * 3, [second] * 3, [first], [first]]) as make,
+              patch("h3_app.audio.decision_qc.pick_best_sfx_take",
+                    side_effect=lambda paths, **kw: (paths[1], {"winner": {"score": 92}})) as pick):
+            self.ok(self.client.post(f"{API}/project/make", params=NAME,
+                                     json={"target": "sounds", "regenerate_all": True}))
+            self.assertIsNone(self.wait()["error"])
+            before, _ = self.store.soundstage_project("Night Market")
+            self.assertEqual(pick.call_count, 3)
+            self.ok(self.client.post(f"{API}/project/make", params=NAME,
+                                     json={"target": "sounds", "slots": [1]}))
+            run = self.wait()
+            self.assertIsNone(run["error"])
+            self.assertIn("92/100", run["slots"]["sound:1"])
+            self.assertEqual([len(call.args[0]) for call in make.call_args_list], [3, 3, 1, 1])
+            self.assertEqual(pick.call_args.kwargs["prompt"], "Effect 1")
+            after, _ = self.store.soundstage_project("Night Market")
+            self.assertNotEqual(before["sound_1_audio"], after["sound_1_audio"])
+            for slot in (0, 2):
+                self.assertEqual(before[f"sound_{slot}_audio"], after[f"sound_{slot}_audio"])
+
+        sounds = self.ok(self.client.get(f"{API}/project", params=NAME))["sounds"]
+        self.assertEqual([len(item["takes"]) for item in sounds], [2, 4, 2])
+        params = {**NAME, "kind": "sound", "slot": 1}
+        older = sounds[1]["takes"][3]
+        preview = self.client.get(f"{API}/project/take/audio", params={**params, "id": older["id"]})
+        self.assertEqual(preview.content, second.read_bytes())
+        picked = self.ok(self.client.post(f"{API}/project/slot/take", params=params, json={"id": older["id"]}))
+        self.assertTrue(picked["sounds"][1]["takes"][3]["active"])
+        self.assertEqual(self.store.soundstage_project("Night Market")[0]["sound_1_audio"], before["sound_1_audio"])
+        self.assertIn("error", self.client.post(f"{API}/project/slot/take", params=params,
+                                                json={"id": sounds[0]["takes"][0]["id"]}).json())
+
+    def test_voice_audition_keeps_winning_transcript(self):
+        self.patch_slot("voice", 0, description="Bright", preview_text="Hello")
+        self.assertIn("error", self.client.patch(f"{API}/project/cast-settings", params=NAME,
+                                                 json={"voice_takes": 4}).json())
+        self.ok(self.client.patch(f"{API}/project/cast-settings", params=NAME, json={"voice_takes": 3}))
+        self.transcripts = iter(["one", "two", "three"])
+        with (patch("h3_app.audio.decision_qc.pick_best_voice_candidate",
+                    side_effect=lambda paths, **kw: (paths[1], {"winner": {"score": 85}, "all": [
+                        {"candidate_index": 2, "score": 85}, {"candidate_index": 3, "score": 70},
+                        {"candidate_index": 1, "score": 42}]})) as pick):
+            self.ok(self.client.post(f"{API}/project/make", params=NAME, json={"target": "voice", "slot": 0}))
+            run = self.wait()
+            self.assertIsNone(run["error"])
+            self.assertEqual(len(pick.call_args.args[0]), 3)
+            self.assertEqual(pick.call_args.kwargs["preview_text"], "Hello")
+            self.assertIn("take 2 of 3", run["slots"]["voice:0"])
+            saved, _ = self.store.soundstage_project("Night Market")
+            self.assertEqual(saved["voice_0_transcript"], "two")
+
+        takes = self.ok(self.client.get(f"{API}/project", params=NAME))["speakers"][0]["takes"]
+        self.assertEqual([row["score"] for row in takes], [42, 85, 70])
+        self.assertTrue(takes[1]["auto"] and takes[1]["active"])
+        params = {**NAME, "kind": "voice", "slot": 0}
+        self.patch_slot("voice", 0, transcript="Corrected two")
+        for index, transcript in ((2, "three"), (1, "Corrected two")):
+            self.ok(self.client.post(f"{API}/project/slot/take", params=params, json={"id": takes[index]["id"]}))
+            speaker = self.ok(self.client.get(f"{API}/project", params=NAME))["speakers"][0]
+            self.assertEqual(speaker["transcript"], transcript)
+            self.assertEqual([row["active"] for row in speaker["takes"]], [i == index for i in range(3)])
+            self.assertTrue(speaker["takes"][1]["auto"])
+
+    def test_prepare_independent_counts_and_missing_decision_key(self):
+        self.ok(self.client.patch(f"{API}/project/script", params=NAME, json={
+            "text": 'Mia: Hello!\n<sound name="rain">Soft rain</sound>',
+            "script_mode": DRAMA3_SCRIPT_ADVANCED}))
+        self.patch_slot("voice", 0, description="Bright", preview_text="Hello!")
+        self.ok(self.client.patch(f"{API}/project/cast-settings", params=NAME,
+                                  json={"voice_takes": 2, "sound_takes": 3}))
+        self.handlers.generate_soundstage_sounds = SoundstageHandlers.generate_soundstage_sounds.__get__(self.handlers)
+        clip = write_wav(self.made / "rain.wav")
+        with (patch("h3_app.stable_audio.generate_sound_references", return_value=[clip]) as make,
+              patch("h3_app.llm.decisions.key_or_none", return_value=None),
+              patch("h3_app.llm.decisions.decide") as decide):
+            self.ok(self.client.post(f"{API}/project/make", params=NAME, json={"target": "prepare"}))
+            run = self.wait()
+            self.assertIsNone(run["error"])
+            self.assertEqual(make.call_count, 3)
+            self.assertEqual([bool(args[6]) for key, args in self.calls if key == "voices"], [True, True, False])
+            decide.assert_not_called()
+            for key in ("voice:0", "sound:0"):
+                self.assertIn("first usable take", run["slots"][key])
 
     def test_dynamic_sound_batch_and_speech_inputs(self):
         from h3_app.soundstage.results import clips_dir

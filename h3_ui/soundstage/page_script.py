@@ -111,8 +111,8 @@ def clear_cast_clips(data: dict) -> None:
     sound of whoever the example puts there.
     """
     for slot in range(SOUNDSTAGE_VOICE_SLOTS):
-        data.pop(f"voice_{slot}_audio", None)
-        data.pop(f"voice_{slot}_transcript", None)
+        for field in ("audio", "transcript", "auditions", "take_id"):
+            data.pop(f"voice_{slot}_{field}", None)
     for key in list(data):
         if key.startswith("sound_") and key.split("_", 2)[1].isdecimal():
             del data[key]

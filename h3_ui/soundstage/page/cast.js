@@ -1,10 +1,11 @@
 import {clearDblClick, createPreviewPlayer, prefersReducedMotion} from "./layout.js";
 
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAddExistingCharacter = null, openAvatarCreator = null, setHostDefaultVoice = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, renderTakes, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAddExistingCharacter = null, openAvatarCreator = null, setHostDefaultVoice = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
   const preview = createPreviewPlayer(() => previewAudio);
   let slotTab = "source";
   const selectedVoiceSlots = new Set();
+  const selectedSoundSlots = new Set();
   let selectedVoiceProject = null;
   const wireLimit = () => (getCastLayout() === "finetune" ? 6 : 5);
   function toggleInlinePreview(event, url) {
@@ -51,7 +52,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     const run = state.castRun;
     if (!run?.active) return false;
     if (run.target === `${kind}:${slot}` || (kind === "voice" && run.target === `transcribe:${slot}`)) return true;
-    const isBatch = run.target === "prepare" || (kind === "voice" && run.target === "voices");
+    const isBatch = run.target === "prepare" || run.target === `${kind}s`;
     return isBatch && Boolean(slotNote(kind, slot)) && !/^(Voice generated|Sound generated|Skipped)/.test(slotNote(kind, slot));
   }
 
@@ -161,6 +162,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     const project = state.project;
     if (selectedVoiceProject !== project?.name) {
       selectedVoiceSlots.clear();
+      selectedSoundSlots.clear();
       selectedVoiceProject = project?.name || null;
     }
     const {tones, lines} = speakerLines();
@@ -328,6 +330,24 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     );
 
     const sounds = project.sounds;
+    const eligible = new Set(sounds.filter((sound) => sound.source !== "saved" && sound.description?.trim())
+      .map((sound) => sound.slot));
+    for (const slot of selectedSoundSlots) if (!eligible.has(slot)) selectedSoundSlots.delete(slot);
+    const busy = castRunning() || !(state.boot.gpu || state.boot.stable_audio_gpu);
+    const batch = $("sound-batch-actions");
+    if (batch) {
+      batch.hidden = !eligible.size;
+      batch.replaceChildren(
+        h("button", {type: "button", class: "btn btn-small btn-primary",
+          disabled: busy || !selectedSoundSlots.size,
+          onclick: () => make("sounds", null, {slots: [...selectedSoundSlots]})},
+        `Regenerate selected (${selectedSoundSlots.size})`),
+        h("button", {type: "button", class: "btn btn-small", disabled: busy || !eligible.size,
+          title: "Regenerate all described sounds across filters, excluding library sounds",
+          onclick: () => make("sounds", null, {regenerate_all: true})}, `Regenerate all (${eligible.size})`),
+        selectedSoundSlots.size ? h("button", {type: "button", class: "btn btn-small",
+          onclick: () => { selectedSoundSlots.clear(); renderCastLists(); }}, "Clear selection") : null);
+    }
     const soundFilter = state.castSoundFilter || "all";
     const filterEl = $("cast-sound-filter");
     if (filterEl) {
@@ -362,7 +382,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           const occ = soundOccurrences(sound.name);
           const occCount = occ.mixClips.length || occ.scriptLines.length;
           const onRowDblClick = (ev) => {
-            if (ev.target?.closest?.(".inline-play")) return;
+            if (ev.target?.closest?.(".inline-play, input")) return;
             clearDblClick(ev);
             pickSlot("sound", sound.slot);
             focusTimelineSound(sound.name);
@@ -376,6 +396,15 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             ondblclick: onRowDblClick,
           },
             h("td", {}, h("div", {class: "sound-name-cell"},
+              eligible.has(sound.slot) ? h("input", {
+                type: "checkbox", checked: selectedSoundSlots.has(sound.slot),
+                "aria-label": `Select ${sound.name} for regeneration`,
+                onchange: (event) => {
+                  if (event.target.checked) selectedSoundSlots.add(sound.slot);
+                  else selectedSoundSlots.delete(sound.slot);
+                  renderCastLists();
+                },
+              }) : null,
               sound.clip && previewAudio ? h("button", {
                 type: "button", class: `inline-play${isPlaying ? " is-playing" : ""}`,
                 title: isPlaying ? `Pause ${sound.name}` : `Play ${sound.name}`,
@@ -584,7 +613,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     } else if (speaker.missing) {
       primary.push(h("p", {class: "slot-note error"}, "Its saved voice is no longer in the library. Choose another or make a new one."));
     }
-    primary.push(noteBox("voice", slot));
+    primary.push(renderTakes("voice", slot, speaker.takes), noteBox("voice", slot));
     if (state.project.speakers.length > 1) {
       primary.push(removeSlotBtn("speaker", speaker.name,
         Boolean(speaker.clip || speaker.description || speaker.source === "saved"),
@@ -673,7 +702,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           : h("button", {type: "button", class: "btn btn-small", onclick: () => saveSlot("sound", slot, {source: "upload"}, {now: true})},
               "Stop using the saved sound")));
     }
-    primary.push(noteBox("sound", slot));
+    primary.push(renderTakes("sound", slot, sound.takes), noteBox("sound", slot));
     if (deleteSlot) {
       primary.push(removeSlotBtn("sound", sound.name || `Sound ${sound.slot + 1}`,
         Boolean(sound.clip || sound.description || sound.source === "saved"),
@@ -708,12 +737,17 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
   function renderGeneratorSettings() {
     const settings = state.project.cast_settings;
     const save = (key, parse = (event) => event.target.value) => (event) => saveCastSettings({[key]: parse(event)});
+    const takes = (key, label) => field(label, h("select", {id: key, onchange: save(key, (event) => Number(event.target.value))},
+      [1, 2, 3].map((n) => h("option", {value: String(n), selected: n === (settings[key] || 1)}, String(n)))));
     $("generator-settings").replaceChildren(
       field("Voice generator", h("select", {onchange: save("voice_engine")},
         state.boot.voice_engines.map((engine) => h("option", {selected: engine === settings.voice_engine}, engine)))),
       h("p", {class: "muted small"}, "Qwen3-TTS VoiceDesign designs sequentially from a description; Drama 3 (SGLang-Omni) and ZONOS3-Small (vLLM-Omni / zonos3-serve / Remote API) design multiple cast voices in parallel."),
       field("Transcript model", h("select", {onchange: save("asr_model")},
         state.boot.asr_models.map((model) => h("option", {selected: model === settings.asr_model}, model)))),
+      takes("voice_takes", "Voice design takes per speaker"),
+      takes("sound_takes", "Takes per sound or music track"),
+      h("p", {class: "muted small"}, "Google Decision scores each take. The best take is applied automatically, or the first usable take if scoring is unavailable. Preview and switch takes in the project at any time."),
       h("label", {class: "check"}, h("input", {type: "checkbox", checked: Boolean(settings.isolate_voices),
         onchange: save("isolate_voices", (event) => event.target.checked)}),
         "Clean generated voices with Inworld Voice Isolator v1.5"),
@@ -766,4 +800,35 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
   }
 
   return {castRunning, castJob, slotNote, slotWorking, speakerLines, missingItems, pickSlot, ensurePick, renderCast, renderCastLists, field, renderSlotEditor, noteBox, sourceSwitch, voiceEditor, soundEditor, renderGeneratorSettings, renderCastActions};
+}
+
+export function takePicker(h, takes, {url, pick, busy}) {
+  if (!takes?.length) return null;
+  const batches = new Map();
+  for (const row of takes) {
+    if (!batches.has(row.batch)) batches.set(row.batch, []);
+    batches.get(row.batch).push(row);
+  }
+  function play(event) {
+    for (const audio of document.querySelectorAll("#screen-cast audio")) {
+      if (audio !== event.target && !audio.paused) audio.pause();
+    }
+  }
+  return h("section", {class: "cast-takes", "aria-label": "Generated takes"},
+    h("strong", {}, "Generated takes · Google Decision"),
+    [...batches.values()].map((rows, i) => h("details", {open: i === 0 || rows.some((row) => row.active)},
+      h("summary", {}, `Batch ${batches.size - i}${i === 0 ? " · Latest" : ""} · ${rows.length} take${rows.length === 1 ? "" : "s"}`),
+      rows.map((row) => {
+        const title = `Take ${row.number}`;
+        return h("div", {class: "cast-take", "data-active": String(row.active)},
+          h("div", {class: "cast-take-heading"},
+            h("strong", {}, title),
+            h("span", {class: "num"}, row.score == null ? "Unscored" : `${row.score}/100`),
+            row.auto ? h("span", {class: "muted small"}, "Auto pick") : null,
+            h("button", {type: "button", class: "btn btn-small", disabled: busy || row.active,
+              "aria-label": `${row.active ? "Active" : "Use"} batch ${batches.size - i} take ${row.number}`,
+              onclick: () => pick(row.id)}, row.active ? "Active" : "Use take")),
+          h("audio", {controls: true, preload: "none", src: url(row.id), onplay: play,
+            "aria-label": `Preview batch ${batches.size - i} take ${row.number}`}));
+      }))));
 }
