@@ -1,0 +1,183 @@
+/* Prism Studio — Shared Typography Foundation
+ * Guided by https://cuvii.dev/notes/typography/
+ *
+ * Principles encoded here:
+ * - Metric-matched fallback (@font-face overrides) to eliminate FOUT/CLS shifts
+ * - Fine-grained 1px UI type scale (11 / 12 / 13 / 14 / 15px) + display steps
+ * - Size-tuned unitless line-height & optical letter-spacing (Inter -0.011em body,
+ *   tight display tracking, wide +0.085em all-caps tracking)
+ * - Disambiguated glyphs (Inter cv02/cv03/cv04/cv11 for I/l/1 legibility)
+ * - Balanced headings (text-wrap: balance) & runt-free prose (text-wrap: pretty)
+ * - Readable prose measure (48ch–62ch) & asymmetric heading spacing (closer below than above)
+ * - X-height-matched inline monospace/code (~0.88em) & tabular numerals for metrics
+ */
+
+/* Metric-matched fallback for Inter to prevent layout shift while Inter Variable loads. */
+@font-face {
+  font-family: "Inter Fallback";
+  src: local("Segoe UI"), local("Arial"), local("Helvetica Neue"), local("Roboto");
+  size-adjust: 107%;
+  ascent-override: 90%;
+  descent-override: 22%;
+  line-gap-override: 0%;
+}
+
+:root {
+  /* Typeface stacks */
+  --font-sans: "Inter", "Inter Variable", "Inter Fallback", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Fine-grained UI type scale (1px steps at the small end) */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 17px;
+  --text-xl: 21px;
+  --text-2xl: clamp(24px, 2.5vw, 32px);
+
+  /* Unitless leading (scales proportionally; prevents clipped descenders) */
+  --leading-display: 1.12;
+  --leading-heading: 1.24;
+  --leading-ui: 1.45;
+  --leading-body: 1.58;
+  --leading-prose: 1.66;
+
+  /* Size-tuned optical tracking */
+  --tracking-display: -0.028em;
+  --tracking-heading: -0.02em;
+  --tracking-subhead: -0.014em;
+  --tracking-body: -0.011em;
+  --tracking-caps: 0.085em;
+
+  /* Restrained weight scale (variable Inter supports intermediate optical weights) */
+  --weight-body: 400;
+  --weight-prose: 420;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 650;
+
+  /* Readable column measure (Butterick's 45–65ch rule) */
+  --measure-tight: 48ch;
+  --measure-prose: 62ch;
+
+  /* Proximity & asymmetric heading rhythm (closer to content below than above) */
+  --space-heading-above: 20px;
+  --space-heading-below: 6px;
+  --space-group-inner: 4px;
+  --space-group-outer: 18px;
+}
+
+:root[data-theme="dark"],
+.dark {
+  /* Slightly lighter optical rendering on dark surfaces for even typographic color */
+  --weight-body: 400;
+  --weight-prose: 420;
+}
+
+/* Base rendering & optical legibility */
+html {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  font-weight: var(--weight-body);
+  line-height: var(--leading-body);
+  letter-spacing: var(--tracking-body);
+  font-optical-sizing: auto;
+  /* Disambiguate I / l / 1 and numerals in Inter */
+  font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1;
+}
+
+/* Headings: balanced line breaks, tight leading & negative tracking, restrained weight */
+h1, h2, h3, h4 {
+  font-family: var(--font-display);
+  text-wrap: balance;
+  font-optical-sizing: auto;
+}
+
+h1 {
+  line-height: var(--leading-display);
+  letter-spacing: var(--tracking-display);
+  font-weight: var(--weight-bold);
+}
+
+h2 {
+  line-height: var(--leading-heading);
+  letter-spacing: var(--tracking-heading);
+  font-weight: var(--weight-semibold);
+}
+
+h3, h4 {
+  line-height: var(--leading-heading);
+  letter-spacing: var(--tracking-subhead);
+  font-weight: var(--weight-semibold);
+}
+
+/* Paragraphs & descriptions: eliminate single-word runts */
+p, li, dd, blockquote {
+  text-wrap: pretty;
+}
+
+/* Inline code & keyboard caps: step down x-height to balance with Inter */
+code, pre, kbd, .mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+code {
+  font-size: 0.88em;
+}
+
+kbd {
+  font-size: var(--text-2xs);
+  line-height: 1.4;
+}
+
+/* Tabular figures for live telemetry, timecodes, metrics & tables */
+.num,
+time,
+[data-metric],
+.h3-metric,
+.stat-val {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Controls: prevent clipped descenders in compact inputs & buttons */
+button, input, textarea, select {
+  font-family: inherit;
+  letter-spacing: inherit;
+}
+
+textarea {
+  line-height: var(--leading-prose);
+}
+
+/* Reusable typographic utilities for studio pages */
+.eyebrow,
+.kicker,
+.section-kicker {
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  line-height: 1.3;
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+}
+
+.prose-measure {
+  max-width: var(--measure-prose);
+  text-wrap: pretty;
+}
+
+.tight-measure {
+  max-width: var(--measure-tight);
+  text-wrap: pretty;
+}

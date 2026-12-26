@@ -26,7 +26,10 @@ html, body { margin: 0; }
 :root[data-framed] .app { min-height: 0; }
 body {
   background: var(--bg); color: var(--text);
-  font: 13.5px/1.45 "Inter", "Source Sans 3", "Source Sans Pro", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
+  font-size: var(--text-base, 14px);
+  line-height: var(--leading-body, 1.58);
+  letter-spacing: var(--tracking-body, -0.011em);
   -webkit-font-smoothing: antialiased;
 }
 button, input, textarea, select { font: inherit; color: inherit; }
@@ -34,10 +37,10 @@ button { cursor: pointer; }
 button:disabled, input:disabled { cursor: not-allowed; opacity: .55; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 h1, h2, h3, p { margin: 0; }
-h2 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
-h3 { font-size: 13px; font-weight: 700; }
+h2 { font-size: 16px; font-weight: 600; line-height: var(--leading-heading, 1.24); letter-spacing: var(--tracking-heading, -0.02em); }
+h3 { font-size: 14px; font-weight: 600; line-height: var(--leading-heading, 1.24); letter-spacing: var(--tracking-subhead, -0.014em); }
 a { color: var(--ink); }
-.mono, pre { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.mono, pre { font-family: var(--font-mono); font-size: var(--text-sm, 13px); font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); }
 .ink { color: var(--ink); }
 .small { font-size: 13px; }

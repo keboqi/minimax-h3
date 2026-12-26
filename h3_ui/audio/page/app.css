@@ -71,7 +71,10 @@ html[data-framed="true"] { overflow-y: hidden; }
 body {
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.45 "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
+  font-size: var(--text-base, 14px);
+  line-height: var(--leading-body, 1.58);
+  letter-spacing: var(--tracking-body, -0.011em);
   -webkit-font-smoothing: antialiased;
 }
 
@@ -101,7 +104,7 @@ html[data-framed="true"] .studio-shell { min-height: 0; }
   background: var(--accent); color: var(--accent-ink);
   display: inline-flex; align-items: center; justify-content: center;
 }
-.brand h1 { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+.brand h1 { font-size: 16px; font-weight: 650; line-height: 1.2; letter-spacing: var(--tracking-heading, -0.02em); }
 
 .mode-strip, .seg {
   display: inline-flex;

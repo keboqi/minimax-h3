@@ -135,6 +135,7 @@ COMMON_STATIC = Path(__file__).with_name("page_static")
 VIRTUAL_HOSTS_STATIC = Path(__file__).with_name("virtual_hosts")
 COMMON_STATIC_TYPES = {
     "theme.js": "application/javascript",
+    "typography.css": "text/css",
     "common.js": "application/javascript",
     "score_radar.css": "text/css",
     "audio_kit.js": "application/javascript",

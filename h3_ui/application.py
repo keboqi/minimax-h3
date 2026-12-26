@@ -301,7 +301,9 @@ def _runtime_config() -> RuntimeConfig:
 
 
 def build_server(demo: gr.Blocks, allowed_paths: list[str]) -> FastAPI:
-    theme = Path(__file__).with_name("page_static").joinpath("theme.js").read_text(encoding="utf-8")
+    page_static = Path(__file__).with_name("page_static")
+    theme = page_static.joinpath("theme.js").read_text(encoding="utf-8")
+    typography = page_static.joinpath("typography.css").read_text(encoding="utf-8")
     css = getattr(demo, "h3_css", None)
     if not isinstance(css, str):
         css = H3_SETUP_CSS
@@ -320,8 +322,12 @@ def build_server(demo: gr.Blocks, allowed_paths: list[str]) -> FastAPI:
             css,
             GALLERY_THUMBNAILS_DIR,
             initial_head=(
+                '<link rel="preconnect" href="https://fonts.googleapis.com">'
+                '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+                '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">'
                 '<style>html[data-theme="dark"],html[data-theme="dark"] body{background:#0e1013;color:#f2f4f8}'
                 'html[data-theme="light"],html[data-theme="light"] body{background:#dfe5e1;color:#202e2b}</style>'
+                f'<style data-typography>{typography}</style>'
                 f'<script data-studio>{theme}</script>'
             ),
         ),

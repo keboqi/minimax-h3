@@ -103,7 +103,10 @@ html, body { margin: 0; }
 body {
   background: var(--bg);
   color: var(--text);
-  font: 13.5px/1.45 "Inter", "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
+  font-size: var(--text-base, 14px);
+  line-height: var(--leading-body, 1.58);
+  letter-spacing: var(--tracking-body, -0.011em);
   -webkit-font-smoothing: antialiased;
 }
 button, input, textarea, select { font: inherit; color: inherit; }
@@ -111,9 +114,9 @@ button { cursor: pointer; transition: background-color 120ms ease, border-color 
 button:disabled { cursor: not-allowed; opacity: 0.48; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 h1, h2, h3, p { margin: 0; }
-.mono { font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-mono); font-size: var(--text-sm, 13px); font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); }
-.small { font-size: 12px; }
+.small { font-size: var(--text-xs, 12px); line-height: var(--leading-ui, 1.45); }
 
 /* Buttons */
 .btn {

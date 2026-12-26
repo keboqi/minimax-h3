@@ -62,14 +62,19 @@
 [hidden] { display: none !important; }
 body {
   margin: 0;
-  font: 13.5px/1.45 "Source Sans 3", "Source Sans Pro", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
+  font-size: var(--text-base, 14px);
+  line-height: var(--leading-body, 1.58);
+  letter-spacing: var(--tracking-body, -0.011em);
   background: var(--bg);
   color: var(--text);
   -webkit-font-smoothing: antialiased;
 }
 h1, h2, h3 {
-  font-family: "Space Grotesk", "Source Sans 3", system-ui, -apple-system, sans-serif;
-  letter-spacing: -0.015em;
+  font-family: var(--font-display);
+  letter-spacing: var(--tracking-heading, -0.02em);
+  line-height: var(--leading-heading, 1.24);
+  text-wrap: balance;
   margin: 0;
 }
 p { margin: 0; }
@@ -102,11 +107,11 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .topbar-divider { width: 1px; height: 26px; background: var(--border); flex: none; }
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand-copy { display: flex; flex-direction: column; gap: 1px; }
-.brand h1 { font-size: 16.5px; font-weight: 700; line-height: 1.2; }
+.brand h1 { font-size: 16px; font-weight: 650; line-height: 1.2; letter-spacing: -0.022em; }
 .brand-badge {
   width: 34px; height: 34px; border-radius: 9px;
   background: var(--soft); border: 1px solid var(--accent); color: var(--ink);
-  font-family: "Space Grotesk", system-ui, sans-serif; font-weight: 700; font-size: 13px;
+  font-family: var(--font-display); font-weight: 650; font-size: 12.5px; letter-spacing: -0.02em;
   display: grid; place-items: center; flex: none;
 }
 .project-select { max-width: 240px; }
