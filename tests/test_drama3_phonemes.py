@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from h3_app.drama3.phonemes import note_problems, strip_notes, to_phoneme_tags
+from h3_app.drama3.phonemes import normalize_trailing_colon, note_problems, strip_notes, to_phoneme_tags
 from h3_app.errors import H3Error
 
 TAG = "<|phoneme_start|>{}<|phoneme_end|>"
@@ -117,6 +117,54 @@ class PhonemeNoteTests(unittest.TestCase):
 
         self.assertEqual(insert_cue("Siobhan{SH IH0 V AO1 N} waited.", "[softly]"),
                          "Siobhan{SH IH0 V AO1 N} [softly] waited.")
+
+    def test_trailing_colon_normalizes_to_sentence_end_without_touching_interior_colons(self):
+        self.assertEqual(
+            normalize_trailing_colon("磁带里的声音顿了顿，语气变得轻快起来："),
+            "磁带里的声音顿了顿，语气变得轻快起来。",
+        )
+        self.assertEqual(
+            normalize_trailing_colon("<soft>磁带里的声音顿了顿，语气变得轻快起来：</soft>"),
+            "<soft>磁带里的声音顿了顿，语气变得轻快起来。</soft>",
+        )
+        self.assertEqual(
+            normalize_trailing_colon("磁带里的声音顿了顿，语气变得轻快起来： [sighs]"),
+            "磁带里的声音顿了顿，语气变得轻快起来。 [sighs]",
+        )
+        self.assertEqual(normalize_trailing_colon("She whispered:"), "She whispered.")
+        self.assertEqual(normalize_trailing_colon("Time is 12:30"), "Time is 12:30")
+        self.assertEqual(normalize_trailing_colon("<|speaker:0|> Hello."), "<|speaker:0|> Hello.")
+        self.assertEqual(normalize_trailing_colon("他说道：你好。"), "他说道：你好。")
+
+    def test_tts_payload_builders_normalize_trailing_colon(self):
+        from h3_app.audio.serving.s2pro import format_s2pro_text
+        from h3_app.audio.zonos3_script import prepare_zonos3_speech_text
+        from h3_app.drama3.serving.native_server import Drama3NativeServer, NativeServerSettings
+        from h3_app.drama3.serving.server import ServerSettings, SglangOmniServer
+        from h3_app.workflows.drama3 import build_drama3_comfy_graph
+        from pathlib import Path
+
+        line = "磁带里的声音顿了顿，语气变得轻快起来："
+        expected = "磁带里的声音顿了顿，语气变得轻快起来。"
+
+        native = Drama3NativeServer(NativeServerSettings(Path("."), Path("."), Path(".")))
+        self.assertEqual(
+            native.payload(text=line, reference=None, transcript=None, max_new_tokens=256, sampling={})["input"],
+            expected,
+        )
+        sglang = SglangOmniServer(ServerSettings(Path("."), Path("."), Path(".")))
+        self.assertEqual(
+            sglang.payload(text=line, reference=None, transcript=None, max_new_tokens=256, sampling={})["input"],
+            expected,
+        )
+        graph, _save = build_drama3_comfy_graph(
+            text=line, model_file="m", codec_file="c", seed=1,
+            temperature=1.0, top_p=0.9, top_k=0, max_frames=256,
+        )
+        gen_node = next(node for node in graph.values() if node["class_type"] == "Drama3Generate")
+        self.assertEqual(gen_node["inputs"]["text"], expected)
+        self.assertEqual(format_s2pro_text(line), expected)
+        self.assertEqual(prepare_zonos3_speech_text(line), expected)
 
 
 if __name__ == "__main__":

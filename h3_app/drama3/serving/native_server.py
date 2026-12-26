@@ -404,7 +404,7 @@ class Drama3NativeServer(SglangOmniServer):
         super().ensure_ready(free_gpu, progress, evict=evict)
 
     def payload(self, *, text, reference, transcript, max_new_tokens, sampling) -> dict:
-        from h3_app.drama3.phonemes import to_phoneme_tags
+        from h3_app.drama3.phonemes import normalize_trailing_colon, to_phoneme_tags
 
         params = dict(sampling or {})
         raw_seed = params.pop("seed", None)
@@ -413,7 +413,7 @@ class Drama3NativeServer(SglangOmniServer):
         references = [] if reference is None else [{"audio_path": str(Path(reference).resolve()), "text": transcript}]
         body: dict = {
             "model": self.settings.pin.repo,
-            "input": to_phoneme_tags(text),
+            "input": to_phoneme_tags(normalize_trailing_colon(text)),
             "response_format": "wav",
             "max_new_tokens": int(max_new_tokens),
             **params,

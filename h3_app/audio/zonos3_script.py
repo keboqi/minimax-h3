@@ -581,7 +581,9 @@ def prepare_zonos3_speech_text(
         m.group("k") and not m.group("bc") for m in _SPECIAL_SURFACE_STRICT_RE.finditer(text)
     ):
         text = _normalize_multispeaker_pause_turns(text)
-    return re.sub(r"[ \t]{2,}", " ", text).strip()
+    from h3_app.audio.phonemes import normalize_trailing_colon
+
+    return normalize_trailing_colon(re.sub(r"[ \t]{2,}", " ", text).strip())
 
 
 def split_zonos3_speech_chunks(text: str, max_chars: int = 3800) -> list[str]:

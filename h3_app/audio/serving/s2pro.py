@@ -27,7 +27,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from h3_app import gpu_runtime
-from h3_app.drama3.phonemes import to_phoneme_tags
+from h3_app.drama3.phonemes import normalize_trailing_colon, to_phoneme_tags
 from h3_app.drama3.serving import environment as sglang_env
 from h3_app.drama3.serving.server import (
     ANSI,
@@ -123,7 +123,7 @@ def format_s2pro_text(text: str) -> str:
     )
     converted = _SCOPED_CLOSE_RE.sub("", converted)
     converted = re.sub(r"[ \t]{2,}", " ", converted).strip()
-    return to_phoneme_tags(converted)
+    return to_phoneme_tags(normalize_trailing_colon(converted))
 
 
 @dataclass(frozen=True)

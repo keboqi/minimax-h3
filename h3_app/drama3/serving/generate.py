@@ -708,10 +708,14 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     zonos3_inst_cfg = float(getattr(request, "zonos3_instruction_cfg", 1.0))
     zonos3_tag_cfg = float(getattr(request, "zonos3_tag_cfg", 1.0))
 
+    from h3_app.drama3.phonemes import normalize_trailing_colon
+
     def chunk_synth_text(chunk: Chunk) -> str:
         if not using_zonos3:
-            return chunk.text
-        return adapt_drama3_text_for_zonos3(chunk.text, speaker_effects=chunk.speaker_effects)
+            return normalize_trailing_colon(chunk.text)
+        return normalize_trailing_colon(
+            adapt_drama3_text_for_zonos3(chunk.text, speaker_effects=chunk.speaker_effects)
+        )
 
     def chunk_sampling(chunk: Chunk) -> dict:
         if not using_zonos3:

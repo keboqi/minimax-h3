@@ -240,7 +240,7 @@ def build_drama3_comfy_graph(
     filename_prefix: str = ".processing/drama3_comfy/take",
 ) -> tuple[dict, str]:
     """Build a sequential single-chunk Drama 3 ComfyUI synthesis graph."""
-    from h3_app.drama3.phonemes import to_phoneme_tags
+    from h3_app.drama3.phonemes import normalize_trailing_colon, to_phoneme_tags
 
     g = Graph()
     model = g.add(
@@ -253,7 +253,7 @@ def build_drama3_comfy_graph(
         pin_experts=True,
     )
     codec = g.add("Drama3CodecLoader", codec_name=codec_file)
-    formatted_text = to_phoneme_tags(_as_speaker_0(text))
+    formatted_text = to_phoneme_tags(_as_speaker_0(normalize_trailing_colon(text)))
     generate_inputs = {
         "model": Graph.out(model),
         "text": formatted_text,

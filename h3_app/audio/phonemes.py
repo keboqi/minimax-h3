@@ -117,6 +117,27 @@ def keep_valid_notes(text: str) -> str:
     return kept + text[cursor:].replace("{", "").replace("}", "")
 
 
+_TRAILING_COLON_RE = re.compile(r"([:：])((?:\s|</[A-Za-z][\w-]*>|\[[^\[\]]*\])*)$")
+
+
+def normalize_trailing_colon(text: str) -> str:
+    """Replace a dangling trailing colon (``:`` / ``：``) with sentence-final punctuation.
+
+    Standalone quote lead-ins (e.g. ``磁带里的声音顿了顿，语气变得轻快起来：`` or
+    ``She whispered:``) are voiced without the following character's quote. Leaving
+    a dangling colon right before ``<|im_end|>`` causes autoregressive voice-cloning
+    models (Drama 3 / S2 Pro) to treat the line as an incomplete prompt header and
+    echo the reference clip instead of speaking the line.
+    """
+    raw = str(text or "")
+    if not raw or (":" not in raw and "：" not in raw):
+        return raw
+    return _TRAILING_COLON_RE.sub(
+        lambda m: ("。" if m.group(1) == "：" else ".") + m.group(2),
+        raw,
+    )
+
+
 def to_phoneme_tags(text: str) -> str:
     """Replace every noted character or English word with Fish Audio phoneme tags, for the Drama 3 request.
 
