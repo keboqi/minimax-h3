@@ -196,6 +196,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertEqual(len(boot["qwen_languages"]), 11)
             self.assertIn("Japanese", boot["qwen_languages"])
             self.assertIn("backend_choices", boot["drama3_serving"])
+            self.assertIn("native_models", boot["drama3_serving"])
             self.assertIn("sglang_models", boot["drama3_serving"])
             self.assertIn("comfy_models", boot["drama3_serving"])
             self.assertIn("experts_choices", boot["drama3_serving"])

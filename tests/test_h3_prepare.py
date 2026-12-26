@@ -60,8 +60,11 @@ class GroupTests(unittest.TestCase):
             self.assertEqual(len(labels), 1)
             self.assertTrue(labels[0].startswith("MiniMax H3 model files"))
             labels = [label for label, _ in h3_prepare.plan(("qwen_image", "drama3"), None, Path(directory))]
+            with patch.dict("os.environ", {"H3_DRAMA3_BACKEND": "sglang"}):
+                sglang_labels = [label for label, _ in h3_prepare.plan(("qwen_image", "drama3"), None, Path(directory))]
         self.assertTrue(labels[0].startswith("Qwen Image 2.1 + Drama 3 ASR model files"))
-        self.assertEqual(labels[1:], ["SGLang-Omni environment", "Drama 3 checkpoint"])
+        self.assertEqual(labels[1:], ["Drama 3 (drama3-serve) environment", "Drama 3 checkpoint"])
+        self.assertEqual(sglang_labels[1:], ["SGLang-Omni environment", "Drama 3 checkpoint"])
 
     def test_files_and_other_steps_can_run_apart(self):
         with TemporaryDirectory() as directory:
@@ -72,7 +75,7 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertTrue(files[0].endswith(")") and "model files" in files[0])
         self.assertEqual(rest, [
-            "SGLang-Omni environment",
+            "Drama 3 (drama3-serve) environment",
             "Drama 3 checkpoint",
             "vLLM-Omni (haru_vllm) environment",
             "Haru checkpoint",

@@ -23,7 +23,14 @@ from typing import Callable
 import requests
 from requests.adapters import HTTPAdapter
 
-from h3_requirements import DRAMA3_HF_REPO, DRAMA3_HF_REVISION, DRAMA3_INT4_HF_REPO, DRAMA3_INT4_HF_REVISION
+from h3_requirements import (
+    DRAMA3_HF_REPO,
+    DRAMA3_HF_REVISION,
+    DRAMA3_INT4_HF_REPO,
+    DRAMA3_INT4_HF_REVISION,
+    DRAMA3_NVFP4_HF_REPO,
+    DRAMA3_NVFP4_HF_REVISION,
+)
 
 from h3_app.errors import H3Error
 from h3_gpu import default_drama3_checkpoint, gpu_profile, is_a100
@@ -50,6 +57,7 @@ class Drama3Checkpoint:
 
 
 CHECKPOINTS = {
+    "nvfp4": Drama3Checkpoint(DRAMA3_NVFP4_HF_REPO, DRAMA3_NVFP4_HF_REVISION, 24.0, 23.8),
     "fp8": Drama3Checkpoint(DRAMA3_HF_REPO, DRAMA3_HF_REVISION, 41.5, 37.0),
     "int4": Drama3Checkpoint(DRAMA3_INT4_HF_REPO, DRAMA3_INT4_HF_REVISION, 24.0, 20.8),
 }
@@ -710,7 +718,7 @@ class SglangOmniServer:
     def command(self) -> list[str]:
         settings = self.settings
         memory = gpu_memory()
-        return [
+        cmd = [
             str(environment.executable(settings.venv, "sgl-omni")), "serve",
             "--model-path", str(settings.model_dir), "--host", "127.0.0.1", "--port", str(settings.port),
             "--tts_engine.gpu_memory_fraction", str(settings.engine_fraction(memory and memory[1])),
@@ -732,6 +740,9 @@ class SglangOmniServer:
             # and keep startup offline.
             "--vocoder.factory.codec_path", str(settings.model_dir / "codec.pth"),
         ]
+        if settings.checkpoint == "nvfp4":
+            cmd.extend(["--tts_engine.engine.moe_runner_backend", "marlin"])
+        return cmd
 
     def payload(self, *, text, reference, transcript, max_new_tokens, sampling) -> dict:
         # FishOmni rejects per-request seeds on SGLang-Omni's speech endpoint.
@@ -772,46 +783,68 @@ def release_for_job(family: str) -> None:
     """Other engines reclaim the GPU; ComfyUI TTS releases the server itself.
 
     Voice and sound design, Auto's preload and Dub & Translate share the GPU with a
-    loaded server while SGLang-Omni is the active Drama 3 backend; dubbing's
-    transcription tools release it only when VRAM is short. Image engines share it
-    while the rest of the GPU leaves them enough room.
+    loaded server while Native drama3-serve or SGLang-Omni is the active Drama 3
+    backend; dubbing's transcription tools release it only when VRAM is short.
+    Image engines share it while the rest of the GPU leaves them enough room.
     """
-    from .config import BACKEND_COMFYUI, load_drama3_settings
+    from .config import BACKEND_COMFYUI, BACKEND_DRAMA3_SERVE, BACKEND_SGLANG, load_drama3_settings
+    from . import native_server
 
     if family == "unload":
         stop_all()
     elif family in IMAGE_FAMILIES and image_room_beside_server():
         return
     elif family in {"drama3", "drama3_voice", "drama3_preload", "dubbing_lines", "dubbing"}:
-        if load_drama3_settings().backend == BACKEND_COMFYUI:
+        active_backend = load_drama3_settings().backend
+        if active_backend == BACKEND_COMFYUI:
             release_all()
+        elif active_backend == BACKEND_DRAMA3_SERVE:
+            with _SERVER_LOCK:
+                if _SERVER is not None:
+                    _SERVER.release()
+        elif active_backend == BACKEND_SGLANG:
+            native_server.release_native()
     elif family not in {"drama3_sound", "dubbing_analyze", "dubbing_words"}:
         release_all()
 
 
 def image_room_beside_server() -> bool:
+    from . import native_server
+
     with _SERVER_LOCK:
-        return _SERVER is not None and _SERVER.leaves_image_room()
+        if _SERVER is not None and _SERVER.leaves_image_room():
+            return True
+    return native_server.image_room_beside_native()
 
 
 def server_ready() -> bool:
-    """Whether the managed SGLang server is running, awake and healthy."""
+    """Whether the managed Native drama3-serve or SGLang server is running, awake and healthy."""
+    from . import native_server
+
     with _SERVER_LOCK:
-        return _SERVER is not None and _SERVER.running() and not _SERVER.sleeping and _SERVER.healthy()
+        if _SERVER is not None and _SERVER.running() and not _SERVER.sleeping and _SERVER.healthy():
+            return True
+    return native_server.native_server_ready()
 
 
 def release_all() -> None:
-    """Release the GPU held by the managed SGLang server."""
+    """Release the GPU held by any managed Drama 3 server (Native drama3-serve or SGLang)."""
+    from . import native_server
+
     with _SERVER_LOCK:
         if _SERVER is not None:
             _SERVER.release()
+    native_server.release_native()
 
 
 def stop_all() -> None:
     """Explicit unload/shutdown also discards sleeping CPU state."""
+    from . import native_server
+
     with _SERVER_LOCK:
         if _SERVER is not None:
             _SERVER.stop()
+    native_server.stop_native()
 
 
 gpu_runtime.register_vram_releaser(lambda: release_all())

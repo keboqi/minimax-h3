@@ -682,7 +682,10 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
     )
 
     return {
-        "drama3_sglang_checkpoint": _drama3_spec("fp8", "Drama 3 official FP8 checkpoint for SGLang-Omni"),
+        "drama3_nvfp4_checkpoint": _drama3_spec(
+            "nvfp4", "Drama 3 standalone NVFP4 checkpoint (default for Native drama3-serve & SGLang-Omni)",
+        ),
+        "drama3_sglang_checkpoint": _drama3_spec("fp8", "Drama 3 official FP8 checkpoint for SGLang-Omni / drama3-serve"),
         "drama3_sglang_int4": _drama3_spec(
             "int4", "Drama 3 official int4 checkpoint (H3_DRAMA3_SGLANG_CHECKPOINT=int4)",
         ),
@@ -1072,6 +1075,7 @@ def model_presets() -> dict[str, tuple[str, ...]]:
             *fibo, FIBO2_MODEL_CHOICES["Edit Turbo"][DEFAULT_FIBO2_PRECISION], FIBO2_TEXT_ENCODERS["edit"],
         ),
         "Ideogram 4.6 Dev defaults": ideogram46,
+        "Drama 3 NVFP4 checkpoint (default)": ("drama3_nvfp4_checkpoint",),
         "Drama 3 SGLang-Omni checkpoint": ("drama3_sglang_checkpoint",),
         "Drama 3 SGLang-Omni int4 checkpoint": ("drama3_sglang_int4",),
         "Drama 3 ComfyUI (FP8 + codec)": ("drama3_comfy_fp8", "drama3_comfy_codec"),

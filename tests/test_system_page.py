@@ -264,7 +264,7 @@ class SystemPageTests(unittest.TestCase):
             stop_all.assert_called_once()
             self.changed.assert_called_once()
 
-            # A100 refuses SGLang FP8 while preserving the prior ComfyUI settings.
+            # A100 refuses SGLang FP8 and Native FP8 while accepting Native NVFP4.
             with patch.dict(os.environ, {"H3_GPU_PROFILE": "a100"}):
                 err = self.ok(self.client.post(f"{API}/drama3", json={
                     "backend": "sglang",
@@ -273,6 +273,22 @@ class SystemPageTests(unittest.TestCase):
                 }))
                 self.assertIn("SM89+", err["error"])
                 self.assertEqual(err["drama3"]["backend"], "comfyui")
+
+                err_native = self.ok(self.client.post(f"{API}/drama3", json={
+                    "backend": "drama3_serve",
+                    "model": "fp8",
+                    "comfy_experts": "in VRAM",
+                }))
+                self.assertIn("SM89+", err_native["error"])
+
+                ok_native = self.ok(self.client.post(f"{API}/drama3", json={
+                    "backend": "drama3_serve",
+                    "model": "nvfp4",
+                    "comfy_experts": "in VRAM",
+                }))
+                self.assertIsNone(ok_native["error"])
+                self.assertEqual(ok_native["drama3"]["backend"], "drama3_serve")
+                self.assertEqual(ok_native["drama3"]["model"], "nvfp4")
 
     # 6. Global Session Gemini API key -----------------------------------------
     def test_session_gemini_key_is_memory_only_owner_isolated_and_propagated(self):

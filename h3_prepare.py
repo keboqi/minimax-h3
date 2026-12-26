@@ -177,13 +177,32 @@ def prepare_sglang(runtime, log_path: Path) -> None:
     environment.prepare(environment.default_venv(runtime.script_dir), run=run, log=log)
 
 
+def prepare_drama3_native_env(runtime) -> None:
+    from h3_app.drama3.serving.native_server import NativeServerSettings, resolve_drama3_native_python
+
+    if os.name != "posix":
+        raise RuntimeError("Native drama3-serve requires Linux")
+    settings = NativeServerSettings.from_environment(runtime)
+    if settings.endpoint_url:
+        log(f"Drama 3 (drama3-serve): using remote endpoint {settings.base_url if hasattr(settings, 'base_url') else settings.endpoint_url}")
+        return
+    py = resolve_drama3_native_python(runtime.script_dir, settings.data_dir, report=log)
+    log(f"Drama 3 (drama3-serve) runtime ready: {py}")
+
+
 def prepare_drama3_checkpoint(runtime) -> None:
+    from h3_app.drama3.serving.config import BACKEND_DRAMA3_SERVE, load_drama3_settings
+    from h3_app.drama3.serving.native_server import NativeServerSettings
     from h3_app.drama3.serving.server import ServerSettings, ensure_model
     from h3_models import resolve_hf_token
 
-    settings = ServerSettings.from_environment(runtime)
-    log(f"Drama 3 {settings.checkpoint} checkpoint: checking")
-    # With H3_RAM_MODELS_DIR set (Colab), the ~42 GB checkpoint goes to RAM while it has room.
+    cfg = load_drama3_settings()
+    if cfg.backend == BACKEND_DRAMA3_SERVE:
+        settings = NativeServerSettings.from_environment(runtime, checkpoint_override=cfg.native_checkpoint)
+    else:
+        settings = ServerSettings.from_environment(runtime)
+    log(f"Drama 3 {settings.checkpoint} checkpoint ({settings.pin.repo}): checking")
+    # With H3_RAM_MODELS_DIR set (Colab), the ~24–42 GB checkpoint goes to RAM while it has room.
     ensure_model(settings, token=resolve_hf_token(), log=log, ram=True)
 
 
@@ -376,9 +395,15 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
         steps.append((f"{' + '.join(labels)} model files ({len(unique)})",
                       lambda: sync_model_files(unique, runtime)))
     if "drama3" in groups and others:
-        from h3_app.drama3.serving.config import BACKEND_SGLANG, load_drama3_settings
+        from h3_app.drama3.serving.config import BACKEND_DRAMA3_SERVE, BACKEND_SGLANG, load_drama3_settings
 
-        if load_drama3_settings().backend == BACKEND_SGLANG:
+        drama_backend = load_drama3_settings().backend
+        if drama_backend == BACKEND_DRAMA3_SERVE:
+            steps += [
+                ("Drama 3 (drama3-serve) environment", lambda: prepare_drama3_native_env(runtime)),
+                ("Drama 3 checkpoint", lambda: prepare_drama3_checkpoint(runtime)),
+            ]
+        elif drama_backend == BACKEND_SGLANG:
             sglang_log = log_dir / f"sglang_{time.strftime('%Y%m%d-%H%M%S')}.log"
             steps += [
                 ("SGLang-Omni environment", lambda: prepare_sglang(runtime, sglang_log)),

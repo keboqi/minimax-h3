@@ -29,6 +29,7 @@ from h3_app.jobs import JOBS, JobCancelled
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES,
     BACKEND_COMFYUI,
+    BACKEND_DRAMA3_SERVE,
     BACKEND_SGLANG,
     COMFY_EXPERTS_CHOICES,
     apply_drama3_settings_update,
@@ -160,8 +161,12 @@ _VRAM_TOTAL_RE = re.compile(r"([\d.]+)\s*GiB VRAM")
 _PROFILE_RE = re.compile(r"^\*\*(.+?)\*\*\s*(?:[·|:]\s*)?(.*)$")
 _DRAMA3_ERROR_MARKER = "\n\n**Could not apply change:** "
 _BACKEND_DESC = {
+    BACKEND_DRAMA3_SERVE: (
+        "Fast start · Parallel",
+        "Native single-process CUDA/Triton server for Drama 3 NVFP4 with fast bulk loading, prefix caching, and parallel batching.",
+    ),
     BACKEND_SGLANG: ("Parallel", "Parallel batch generation across Soundstage, Voice Design, and Dubbing."),
-    BACKEND_COMFYUI: ("Fast start", "Sequential chunk generation with optional expert offloading to RAM."),
+    BACKEND_COMFYUI: ("RAM offload", "Sequential chunk generation with optional expert offloading to RAM."),
 }
 _REMOTE_THUMB_MAX_BYTES = 2 * 1024 * 1024
 _ALLOWED_THUMB_MIMES = frozenset({"image/webp", "image/jpeg", "image/png"})

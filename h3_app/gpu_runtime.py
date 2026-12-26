@@ -99,15 +99,18 @@ def register_local_gpu_worker(name: str, stopper: Callable[[], object]) -> None:
         _LOCAL_WORKERS[str(name)] = stopper
 
 
-def release_local_gpu_workers(*, keep: str = "") -> None:
+def release_local_gpu_workers(*, keep: str = "") -> bool:
     """Stop registered resident local-GPU workers except ``keep`` to reclaim VRAM on 12 GB cards."""
     with _RELEASERS_LOCK:
         items = [(name, fn) for name, fn in _LOCAL_WORKERS.items() if name != keep]
+    if not items:
+        return False
     for _name, stopper in items:
         try:
             stopper()
         except Exception:
             pass
+    return True
 
 
 def release_idle_servers() -> None:
@@ -129,10 +132,10 @@ def make_vram_room(
     memory = gpu_memory()
     if memory is None or memory[0] >= headroom_mib:
         return True
-    release_local_gpu_workers(keep=keep_worker)
-    memory = gpu_memory()
-    if memory is not None and memory[0] >= headroom_mib:
-        return True
+    if release_local_gpu_workers(keep=keep_worker):
+        memory = gpu_memory()
+        if memory is not None and memory[0] >= headroom_mib:
+            return True
     if free_gpu is not None:
         free_gpu()
     memory = gpu_memory()

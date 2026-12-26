@@ -214,7 +214,7 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("--prerelease=allow", commands[2])
         self.assertIn("--compile-bytecode", commands[2])
         self.assertIn("--torch-backend=cu130", commands[2])
-        self.assertTrue(commands[2][-1].startswith("sglang-omni[fishaudio] @ git+https://github.com/sgl-project/sglang-omni.git@9563428e"))
+        self.assertTrue(commands[2][-1].startswith("sglang-omni[fishaudio] @ git+https://github.com/sgl-project/sglang-omni.git@178efb5c"))
         self.assertEqual(environment.default_venv(Path("/app")), Path("/app/h3/sglang-omni-venv"))
     def test_readiness_requires_the_current_fingerprint(self):
         with tempfile.TemporaryDirectory() as root:
@@ -325,26 +325,31 @@ class ServerTests(unittest.TestCase):
         runtime = SimpleNamespace(script_dir=Path("/app"), comfy_dir=Path("/app/ComfyUI"))
         with patch.dict("os.environ", {"H3_DRAMA3_SGLANG_CHECKPOINT": "INT4"}, clear=True):
             int4 = server.ServerSettings.from_environment(runtime)
+        fp8 = self.settings_for(checkpoint="fp8")
         self.assertEqual(int4.checkpoint, "int4")
         self.assertIsNone(int4.engine_memory)
         self.assertEqual(int4.model_dir.name, "fishaudio--drama-3-int4--a6f588691a13")
-        self.assertEqual(self.settings.model_dir.name, "fishaudio--drama-3--78e5ab79e49a")
+        self.assertEqual(self.settings.model_dir.name, "dangvansam--drama-3-nvfp4--386b159c3aae")
+        self.assertEqual(fp8.model_dir.name, "fishaudio--drama-3--78e5ab79e49a")
         rtx_pro_6000 = 97887  # MiB, as nvidia-smi reports it
-        self.assertEqual(self.settings.engine_fraction(rtx_pro_6000), 0.513)  # (37 + 12) / 95.6 GiB
+        self.assertEqual(self.settings.engine_fraction(rtx_pro_6000), 0.375)  # (23.8 + 12) / 95.59 GiB
+        self.assertEqual(self.settings.engine_fraction(None), 0.374)  # (23.8 + 12) / 95.6 GiB
+        self.assertEqual(fp8.engine_fraction(rtx_pro_6000), 0.513)  # (37 + 12) / 95.6 GiB
         self.assertEqual(int4.engine_fraction(rtx_pro_6000), 0.343)  # (20.8 + 12) / 95.6 GiB
         self.assertEqual(int4.engine_fraction(None), 0.343)
         self.assertEqual(self.settings_for(engine_memory=0.6).engine_fraction(rtx_pro_6000), 0.6)
         self.assertEqual(self.settings.engine_fraction(24 * 1024), 0.9)  # never the whole GPU
-        with self.assertRaisesRegex(ValueError, "fp8, int4"):
-            self.settings_for(checkpoint="nvfp4")
+        with self.assertRaisesRegex(ValueError, "nvfp4, fp8, int4"):
+            self.settings_for(checkpoint="bf16")
 
     def test_free_vram_check_uses_the_checkpoint_engine_share(self):
         progress = MagicMock()
         with patch.object(server, "gpu_memory", return_value=(45 * 1024, 97887, "")):
-            # 32.8 GiB of engine plus 7.6 GiB of codec fit in 45 GiB; FP8's 56.7 GiB do not.
+            # NVFP4 (~43.4 GiB) and INT4 (~40.4 GiB) fit in 45 GiB; FP8's 56.7 GiB do not.
+            server.SglangOmniServer(self.settings).check_free_vram(progress, evict=False)
             server.SglangOmniServer(self.settings_for(checkpoint="int4")).check_free_vram(progress, evict=False)
             with self.assertRaisesRegex(H3Error, "needs about 56.7 GiB"):
-                server.SglangOmniServer(self.settings).check_free_vram(progress, evict=False)
+                server.SglangOmniServer(self.settings_for(checkpoint="fp8")).check_free_vram(progress, evict=False)
 
     def test_existing_pinned_checkpoint_is_reused_after_storage_rename(self):
         settings = self.settings_for(model_root=Path(self.temp.name) / "models" / "serving")
@@ -354,7 +359,7 @@ class ServerTests(unittest.TestCase):
         marker = previous / ".h3-complete"
         marker.write_text("stale", encoding="utf-8")
         self.assertEqual(settings.model_dir, target)
-        marker.write_text(server.DRAMA3_HF_REVISION, encoding="utf-8")
+        marker.write_text(settings.pin.revision, encoding="utf-8")
         self.assertEqual(settings.model_dir, previous)
         self.assertEqual(server.ensure_model(settings), previous)
 
@@ -448,7 +453,11 @@ class ServerTests(unittest.TestCase):
         instance = server.SglangOmniServer(settings)
         command = instance.command()
         self.assertEqual(command[1:3], ["serve", "--model-path"])
-        self.assertEqual(command[command.index("--tts_engine.gpu_memory_fraction") + 1], "0.513")
+        self.assertEqual(command[command.index("--tts_engine.gpu_memory_fraction") + 1], "0.374")
+        self.assertEqual(command[command.index("--tts_engine.engine.moe_runner_backend") + 1], "marlin")
+        fp8_command = server.SglangOmniServer(self.settings_for(port=8096, checkpoint="fp8")).command()
+        self.assertEqual(fp8_command[fp8_command.index("--tts_engine.gpu_memory_fraction") + 1], "0.513")
+        self.assertNotIn("--tts_engine.engine.moe_runner_backend", fp8_command)
         self.assertEqual(command[command.index("--vocoder.gpu_memory_fraction") + 1], "0.08")
         self.assertEqual(command[command.index("--tts_engine.factory.max_running_requests") + 1], "32")
         self.assertEqual(command[command.index("--tts_engine.engine.cuda_graph_backend_prefill") + 1], "breakable")
@@ -539,11 +548,13 @@ class ServerTests(unittest.TestCase):
             release_all.assert_called_once_with()
 
     def test_image_jobs_keep_an_awake_server_only_when_the_rest_of_the_gpu_fits_them(self):
+        nvfp4 = server.SglangOmniServer(self.settings)
         int4 = server.SglangOmniServer(self.settings_for(checkpoint="int4"))
-        fp8 = server.SglangOmniServer(self.settings)
-        for instance in (int4, fp8):
+        fp8 = server.SglangOmniServer(self.settings_for(checkpoint="fp8"))
+        for instance in (nvfp4, int4, fp8):
             instance.running = lambda: True
         with patch.object(server, "gpu_memory", return_value=(1024, 97887, "")):
+            self.assertTrue(nvfp4.leaves_image_room())  # about 50 GiB outside the server
             self.assertTrue(int4.leaves_image_room())  # about 53 GiB outside the server
             self.assertFalse(fp8.leaves_image_room())  # about 37 GiB
             demanding = server.SglangOmniServer(self.settings_for(checkpoint="int4", image_room_gib=60))
@@ -1754,7 +1765,7 @@ class A100StartupAndComfyGlobalTests(unittest.TestCase):
     def test_a100_prefill_graph_startup_timeout_and_fp8_guard(self):
         with patch.dict("os.environ", {"H3_GPU_PROFILE": "a100"}, clear=True):
             a100_settings = server.ServerSettings.from_environment(self.runtime)
-        self.assertEqual(a100_settings.checkpoint, "int4")
+        self.assertEqual(a100_settings.checkpoint, "nvfp4")
         self.assertEqual(a100_settings.prefill_cuda_graph, "disabled")
 
         instance = server.SglangOmniServer(a100_settings)
@@ -2026,9 +2037,10 @@ class A100StartupAndComfyGlobalTests(unittest.TestCase):
                 with patch.dict("os.environ", {}, clear=True):
                     self.assertEqual(server.ServerSettings.from_environment(self.runtime).checkpoint, "int4")
 
-            # A100 choices omit SGLang FP8 while keeping all 4 ComfyUI checkpoints.
+            # A100 choices omit FP8 while keeping NVFP4 (+ INT4 on SGLang) and all 4 ComfyUI checkpoints.
             with patch.dict("os.environ", {"H3_GPU_PROFILE": "a100"}):
-                self.assertEqual([v for _l, v in d3_config.sglang_model_choices()], ["int4"])
+                self.assertEqual([v for _l, v in d3_config.native_model_choices()], ["nvfp4"])
+                self.assertEqual([v for _l, v in d3_config.sglang_model_choices()], ["nvfp4", "int4"])
                 self.assertEqual(len(d3_config.comfy_model_choices()), 4)
                 with self.assertRaisesRegex(H3Error, "SM89\\+"):
                     d3_config.validate_drama3_settings(

@@ -105,13 +105,17 @@ class ModelManagerTests(unittest.TestCase):
                          audio_tools_worker.voice_design_cache(root))
         self.assertEqual(self.manager._path("stable_audio3_medium"),
                          audio_tools_worker.stable_audio_dir(root))
-        runtime = ServerSettings(venv=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
-                                 model_root=root / "drama3_serving")
-        self.assertEqual(self.manager._path("drama3_sglang_checkpoint"), runtime.model_dir)
+        nvfp4 = ServerSettings(venv=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
+                               model_root=root / "drama3_serving")
+        self.assertEqual(self.manager._path("drama3_nvfp4_checkpoint"), nvfp4.model_dir)
+        fp8 = ServerSettings(venv=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
+                             model_root=root / "drama3_serving", checkpoint="fp8")
+        self.assertEqual(self.manager._path("drama3_sglang_checkpoint"), fp8.model_dir)
         int4 = ServerSettings(venv=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
                               model_root=root / "drama3_serving", checkpoint="int4")
         self.assertEqual(self.manager._path("drama3_sglang_int4"), int4.model_dir)
         groups = catalog_groups()
+        self.assertIn("drama3_nvfp4_checkpoint", groups["Drama 3"])
         self.assertIn("drama3_sglang_checkpoint", groups["Drama 3"])
         self.assertEqual(groups[AUDIO_TOOLS_FAMILY], ("qwen_voice_design", "stable_audio3_medium"))
         self.assertFalse(SNAPSHOT_SPECS.keys() & MODEL_SPECS.keys())
@@ -135,6 +139,7 @@ class ModelManagerTests(unittest.TestCase):
         from h3_app.podcast import haru_serving
 
         core_snapshots = [
+            "drama3_nvfp4_checkpoint",
             "drama3_sglang_checkpoint",
             "drama3_sglang_int4",
             "qwen_voice_design",
@@ -158,7 +163,7 @@ class ModelManagerTests(unittest.TestCase):
         self.assertEqual([call.args for call in audio.call_args_list], [
             ("voice_design", str(self.manager.root)), ("stable_audio", str(self.manager.root)),
         ])
-        self.assertEqual([call.args[0].checkpoint for call in drama.call_args_list], ["fp8", "int4"])
+        self.assertEqual([call.args[0].checkpoint for call in drama.call_args_list], ["nvfp4", "fp8", "int4"])
         settings, = drama.call_args.args
         self.assertEqual(settings.model_root, self.manager.root / "drama3_serving")
         self.assertEqual(drama.call_args.kwargs["token"], "token")

@@ -144,11 +144,33 @@ DRAMA3_SGLANG_OMNI_REF = "178efb5ce091213cf11bd41a21aa1daebbe8876d"  # v0.3.0
 DRAMA3_HF_REPO = "fishaudio/drama-3"
 # October 29 FP8 repack; revision-specific directories invalidate older caches.
 DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
+# Default standalone NVFP4 (W4A16 ModelOpt) Drama 3 checkpoint (~23.8 GiB, 256 experts):
+# 24 GB download instead of 41.5 GB, ~17 GiB routed experts in VRAM instead of 32+ GiB.
+DRAMA3_NVFP4_HF_REPO = "dangvansam/drama-3-nvfp4"
+DRAMA3_NVFP4_HF_REVISION = "386b159c3aae0fe0626076b3cc60079d40ea60b7"
 # Opt-in official 4-bit GPTQ quantization (H3_DRAMA3_SGLANG_CHECKPOINT=int4): 24 GB to
 # download instead of 41.5 GB and 20.8 GiB of engine weights instead of 37 GiB, about
 # 8% slower per request at the same WER (SGLang-Omni's Drama 3 cookbook).
 DRAMA3_INT4_HF_REPO = "fishaudio/drama-3-int4"
 DRAMA3_INT4_HF_REVISION = "a6f588691a13b6607cb09f9800556487ab7aa0fe"
+DRAMA3_NATIVE_READY_MARKER = "h3-drama3-serve-ready.txt"
+DRAMA3_NATIVE_PYTHON = "3.12"
+DRAMA3_NATIVE_REQUIREMENTS = (
+    f"torch=={TORCH_VERSION}",
+    "safetensors>=0.8",
+    "tokenizers>=0.21",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    f"numpy=={NUMPY_VERSION}",
+    "huggingface-hub>=1.5,<2",
+    "hf-xet>=1.1",
+    "requests>=2.32",
+    "filelock>=3.13",
+)
+DRAMA3_NATIVE_SMOKE = (
+    "import torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy; "
+    "assert torch.version.cuda, 'drama3-serve installed CPU-only Torch'"
+)
 # Fish Audio S2-Pro (4.5B Dual-AR TTS): lightweight Drama 3-tag-compatible alternative
 # served through the shared SGLang-Omni environment (~9.1 GB weights).
 S2_PRO_HF_REPO = "fishaudio/s2-pro"
@@ -462,6 +484,28 @@ def drama3_sglang_install_commands(venv: str | Path, uv: str | list[str] = "uv")
          f"--torch-backend={DRAMA3_SGLANG_TORCH_BACKEND}", "--overrides", overrides,
          f"sglang-omni[fishaudio] @ git+{DRAMA3_SGLANG_OMNI_REPO}@{DRAMA3_SGLANG_OMNI_REF}"],
         [python, "-c", DRAMA3_SGLANG_SMOKE],
+    ]
+
+
+def drama3_native_fingerprint() -> str:
+    """Identifies a fallback standalone drama3-serve environment when host Python lacks CUDA Torch."""
+    import hashlib
+
+    pins = "|".join((DRAMA3_NATIVE_PYTHON, *DRAMA3_NATIVE_REQUIREMENTS, TORCH_INDEX, DRAMA3_NATIVE_SMOKE))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def drama3_native_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install steps for the lightweight Native drama3-serve fallback environment (Linux only)."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / "bin" / "python")
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", DRAMA3_NATIVE_PYTHON, "--seed", str(base)],
+        [*uv, "pip", "install", "--python", python, "--compile-bytecode",
+         "--extra-index-url", TORCH_INDEX, "--index-strategy", "unsafe-best-match",
+         *DRAMA3_NATIVE_REQUIREMENTS],
+        [python, "-c", DRAMA3_NATIVE_SMOKE],
     ]
 
 

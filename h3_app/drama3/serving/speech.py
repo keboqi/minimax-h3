@@ -11,6 +11,7 @@ from __future__ import annotations
 from concurrent.futures import FIRST_COMPLETED, wait
 import contextvars
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import threading
 from typing import Any, Callable, Iterator
@@ -21,9 +22,10 @@ from h3_app.generation.results import GenerationUpdate
 from h3_app.jobs import CURRENT_JOB
 from h3_app.workflows.drama3 import MAX_FRAMES
 
-from . import generate
+from . import generate, native_server, server as server_mod
 from .comfy import ComfyDrama3Server
-from .config import BACKEND_COMFYUI, load_drama3_settings
+from .config import BACKEND_COMFYUI, BACKEND_DRAMA3_SERVE, load_drama3_settings
+from .native_server import NativeServerSettings, shared_native_server
 from .server import ServerSettings, SpeechRequestError, persist_caches, shared_server
 
 __all__ = ["LineSpeaker", "SpokenLine", "persist_caches", "run_blocking"]
@@ -48,7 +50,7 @@ class SpokenLine:
 
 
 class LineSpeaker:
-    """The configured Drama 3 backend (SGLang-Omni or ComfyUI), used for one batch of lines."""
+    """The configured Drama 3 backend (Native drama3-serve, SGLang-Omni, or ComfyUI), used for one batch of lines."""
 
     def __init__(self, runtime):
         self.global_settings = load_drama3_settings()
@@ -61,9 +63,21 @@ class LineSpeaker:
             )
             self.label = self.server.label
         else:
-            self.settings = ServerSettings.from_environment(runtime)
-            self.server = shared_server(self.settings)
-            self.label = generate.LABEL
+            sglang_mocked = (
+                shared_server is not server_mod.shared_server
+                and shared_native_server is native_server.shared_native_server
+                and not os.environ.get("H3_DRAMA3_BACKEND")
+            )
+            if self.global_settings.backend == BACKEND_DRAMA3_SERVE and not sglang_mocked:
+                self.settings = NativeServerSettings.from_environment(
+                    runtime, checkpoint_override=self.global_settings.native_checkpoint
+                )
+                self.server = shared_native_server(self.settings)
+                self.label = self.server.label
+            else:
+                self.settings = ServerSettings.from_environment(runtime)
+                self.server = shared_server(self.settings)
+                self.label = generate.LABEL
 
     @property
     def take_engine_id(self) -> str | None:

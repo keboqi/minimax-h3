@@ -55,7 +55,8 @@ CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
     "kandinsky_imagesr_flash": CapabilitySpec(min_vram_mib=7 * 1024, label="Kandinsky ImageSR Flash"),
     "stable_audio": CapabilitySpec(min_vram_mib=8 * 1024, label="Stable Audio 3 Medium"),
     "unlimited_svg": CapabilitySpec(min_vram_mib=10 * 1024, label="Unlimited-SVG"),
-    # Linux SGLang-Omni / vLLM local servers (remote endpoint URLs remain available anywhere)
+    # Linux Native / SGLang-Omni / vLLM local servers (remote endpoint URLs remain available anywhere)
+    "drama3_serve": CapabilitySpec(min_vram_mib=26 * 1024, linux_only=True, label="Drama 3 (Native drama3-serve)"),
     "drama3_sglang": CapabilitySpec(min_vram_mib=16 * 1024, linux_only=True, label="Drama 3 (SGLang-Omni)"),
     "s2pro_local": CapabilitySpec(min_vram_mib=16 * 1024, linux_only=True, label="Fish S2 Pro (Local)"),
     "moss_asr": CapabilitySpec(min_vram_mib=18 * 1024, linux_only=True, label="MOSS ASR"),
@@ -275,9 +276,9 @@ def runtime_capabilities(
         "diarization": can("diarization"),
         "kandinsky_imagesr_flash": can("kandinsky_imagesr_flash"),
         "unlimited_svg": can("unlimited_svg"),
-        "tts_dub": can("drama3_sglang") or can("s2pro_local") or can("zonos3_small"),
+        "tts_dub": can("drama3_serve") or can("drama3_sglang") or can("s2pro_local") or can("zonos3_small"),
         "zonos3_small": can("zonos3_small"),
-        "drama3_local": can("drama3_sglang") or can("comfy"),
+        "drama3_local": can("drama3_serve") or can("drama3_sglang") or can("comfy"),
         "lip_sync": can("lip_sync"),
         "moss_asr": can("moss_asr"),
         "nemotron_asr": can("nemotron_asr"),
@@ -394,7 +395,7 @@ def default_flux3_model() -> str:
 
 
 def default_drama3_checkpoint() -> str:
-    return "int4" if gpu_profile() in {"l4", "l40s", "a100"} else "fp8"
+    return "nvfp4"
 
 
 def haru_max_context_tokens(

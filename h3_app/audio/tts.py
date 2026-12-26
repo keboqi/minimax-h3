@@ -447,8 +447,13 @@ def synthesize_single_speech(
                 "top_p": float(top_p),
                 "top_k": int(top_k),
             }
-            # ComfyUI Drama 3 accepts per-request seed; SGLang-Omni FishOmni rejects it.
-            if int(seed) >= 0 and getattr(speaker, "settings", None) is None:
+            # Native drama3-serve and ComfyUI Drama 3 accept per-request seed; SGLang-Omni FishOmni rejects it.
+            from h3_app.drama3.serving.native_server import NativeServerSettings
+
+            if int(seed) >= 0 and (
+                getattr(speaker, "settings", None) is None
+                or isinstance(getattr(speaker, "settings", None), NativeServerSettings)
+            ):
                 sampling["seed"] = int(seed)
 
         report(f"Generating speech with {speaker.label}")

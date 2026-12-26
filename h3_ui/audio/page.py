@@ -41,6 +41,7 @@ from h3_app.drama3.serving.config import (
     apply_drama3_settings_update,
     comfy_model_choices as drama3_comfy_model_choices,
     load_drama3_settings,
+    native_model_choices as drama3_native_model_choices,
     sglang_model_choices as drama3_sglang_model_choices,
 )
 from h3_app.errors import H3Error
@@ -393,6 +394,7 @@ class AudioPageState(OwnerPageState):
             "active_model_label": drama_cfg.active_model_label,
             "comfy_experts": drama_cfg.comfy_experts,
             "backend_choices": [{"label": lbl, "id": val} for lbl, val in DRAMA3_BACKEND_CHOICES],
+            "native_models": [{"label": lbl, "id": val} for lbl, val in drama3_native_model_choices()],
             "sglang_models": [{"label": lbl, "id": val} for lbl, val in drama3_sglang_model_choices()],
             "comfy_models": [{"label": lbl, "id": val} for lbl, val in drama3_comfy_model_choices()],
             "experts_choices": [{"label": lbl, "id": val} for lbl, val in DRAMA3_COMFY_EXPERTS_CHOICES],

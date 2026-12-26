@@ -485,6 +485,7 @@
       seg(
         $("drama3-backend-seg"),
         [
+          ["drama3-serve", "drama3_serve"],
           ["SGLang-Omni", "sglang"],
           ["ComfyUI", "comfyui"],
         ],
@@ -497,7 +498,8 @@
         }),
       );
       const isComfy = d.backend === "comfyui";
-      const models = isComfy ? (d.comfy_models || []) : (d.sglang_models || []);
+      const isNative = d.backend === "drama3_serve";
+      const models = isComfy ? (d.comfy_models || []) : (isNative ? (d.native_models || d.sglang_models || []) : (d.sglang_models || []));
       $("drama3-model-select").replaceChildren(...models.map((m) => h("option", {
         value: m.id, selected: m.id === d.model, text: m.label,
       })));
@@ -629,7 +631,7 @@
       const t = $("tts-drama3-temp").value || (eng === "s2_pro" ? "0.8" : "1.0");
       const p = $("tts-drama3-top-p").value || (eng === "s2_pro" ? "0.8" : "0.9");
       const k = $("tts-drama3-top-k").value || (eng === "s2_pro" ? "30" : "0");
-      const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui";
+      const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui" || boot?.drama3_serving?.backend === "drama3_serve";
       const s = Number($("tts-drama3-seed").value ?? -1);
       const base = preset || `${t} / ${p} / k${k}`;
       const seedPart = allowSeed && s >= 0 ? ` · Seed ${s}` : "";
@@ -650,7 +652,7 @@
     $("tts-qwen-params-note").hidden = !isQwen;
 
     if (isFish) {
-      const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui";
+      const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui" || boot?.drama3_serving?.backend === "drama3_serve";
       $("tts-drama3-seed-wrap").hidden = !allowSeed;
       $("tts-drama3-sglang-seed-note").hidden = allowSeed;
       seg(
@@ -1376,7 +1378,7 @@
         text: $("tts-text").value,
       };
       if (isFish) {
-        const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui";
+        const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui" || boot?.drama3_serving?.backend === "drama3_serve";
         payload.temperature = Number($("tts-drama3-temp").value === "" ? (eng === "s2_pro" ? 0.8 : 1.0) : $("tts-drama3-temp").value);
         payload.top_p = Number($("tts-drama3-top-p").value === "" ? (eng === "s2_pro" ? 0.8 : 0.9) : $("tts-drama3-top-p").value);
         payload.top_k = Number($("tts-drama3-top-k").value === "" ? (eng === "s2_pro" ? 30 : 0) : $("tts-drama3-top-k").value);
