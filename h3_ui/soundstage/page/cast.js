@@ -550,7 +550,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         qwen ? field("Language", h("select", {onchange: (event) => save({language: event.target.value})},
           state.boot.languages.map((language) => h("option", {selected: language === speaker.language}, language)))) : null,
         h("div", {class: "row-buttons"},
-          h("button", {type: "button", class: "btn btn-primary", "data-gpu": true, disabled: busy, onclick: () => make("voice", slot)},
+          h("button", {type: "button", class: "btn btn-primary", "data-gpu": "voice_design", disabled: busy, onclick: () => make("voice", slot)},
             working ? "Generating…" : speaker.source === "clip" ? "Generate a new voice" : "Generate voice")));
     } else if (chosen === "upload") {
       primary.push(h("div", {class: "row-buttons"},
@@ -653,7 +653,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         field("Length in seconds", h("input", {type: "number", min: 1, max: 47, value: sound.duration, disabled: sound.source === "saved",
           oninput: (event) => event.target.value && save({duration: Number(event.target.value)})})),
         h("div", {class: "row-buttons"},
-          h("button", {type: "button", class: "btn btn-primary", "data-gpu": true, disabled: busy, onclick: () => make("sound", slot)},
+          h("button", {type: "button", class: "btn btn-primary", "data-gpu": "stable_audio", disabled: busy, onclick: () => make("sound", slot)},
             working ? "Generating…" : sound.ready ? "Generate a new clip" : "Generate sound")));
     } else if (chosen === "upload") {
       primary.push(h("div", {class: "row-buttons"}, h("button", {type: "button", class: "btn", onclick: () => chooseClip("sound", slot)},

@@ -43,9 +43,18 @@ export function startWorkspace() {
   // -- Helpers ---------------------------------------------------------------
   const NO_GPU = "This needs the GPU: open the project in Studio to run it.";
 
+  function hasGpuCapability(cap) {
+    if (!state.boot) return true;
+    if (state.boot.gpu) return true;
+    if (cap === "voice_design") return Boolean(state.boot.voice_design_gpu);
+    if (cap === "stable_audio") return Boolean(state.boot.stable_audio_gpu);
+    if (cap === "align") return Boolean(state.boot.align_gpu);
+    return false;
+  }
+
   function h(tag, attrs = {}, ...children) {
     const element = document.createElement(tag);
-    if (attrs["data-gpu"] !== undefined && state.boot && !state.boot.gpu) {
+    if (attrs["data-gpu"] !== undefined && !hasGpuCapability(attrs["data-gpu"])) {
       attrs = {...attrs, disabled: true, title: NO_GPU};
     }
     for (const [key, value] of Object.entries(attrs)) {
@@ -439,7 +448,7 @@ export function startWorkspace() {
       h("span", {class: "muted small"}, "Times this mix's words from its saved takes, without speaking or remixing. "
         + "Lines already timed are kept; missing ones are tried again."),
       h("button", {type: "button", class: "btn btn-small", style: {alignSelf: "flex-start"},
-                   "data-gpu": true, disabled: isRunning() || !(state.boot.gpu || state.boot.align_gpu), onclick: repairWords},
+                   "data-gpu": "align", disabled: isRunning() || !(state.boot.gpu || state.boot.align_gpu), onclick: repairWords},
         aligning ? "Aligning…" : timed ? "Repair word timing" : "Time every word"));
   }
 
@@ -624,6 +633,7 @@ export function startWorkspace() {
       if (document.activeElement !== modelSel) modelSel.value = chosen;
     }
     const activeModel = models.find((m) => m.id === (modelSel?.value || project.music_model || "music")) || models[0];
+    const canMusic = Boolean(activeModel?.available && (state.boot.gpu || (activeModel.id === "stable_audio" && state.boot.stable_audio_gpu)));
     if (settings.music_enabled) {
       const volume = $("music-volume");
       const ducking = $("music-ducking");
@@ -646,7 +656,7 @@ export function startWorkspace() {
       if (genBtn) {
         const makingMusic = isRunning() && (state.run.task === "music" || state.run.stage === "music");
         genBtn.hidden = !state.boot.background_music && !activeModel?.available;
-        genBtn.disabled = !state.boot.gpu || !activeModel?.available || isRunning() || videoRunning();
+        genBtn.disabled = !canMusic || isRunning() || videoRunning();
         genBtn.textContent = makingMusic ? "Generating track…" : project.background_music ? "Generate new track" : "Generate track";
       }
       const upBtn = $("upload-background-music");
@@ -675,7 +685,7 @@ export function startWorkspace() {
       : project.result ? "Loops under the full timeline." : "Applied when you speak the project.";
     const remix = $("remix-background-music");
     remix.hidden = !project.music_pending;
-    remix.disabled = isRunning() || videoRunning() || (needsMusicGen && (!state.boot.gpu || !activeModel?.available));
+    remix.disabled = isRunning() || videoRunning() || (needsMusicGen && !canMusic);
     layout.renderCastOverview(project);
   }
 

@@ -182,7 +182,7 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
           + "The saved clip stays until you keep one."),
         h("div", {class: "row-buttons"}, count,
           working ? h("button", {type: "button", class: "btn btn-small", onclick: () => api("/library/takes/interrupt", {method: "POST", body: {run: takes.id}}).then((reply) => toast(reply.message), (error) => toast(error.message))}, "Interrupt")
-            : h("button", {type: "button", class: "btn btn-small", "data-gpu": true, onclick: () => tryVoices(picked, Number(count.value), description.value, transcript.value)},
+            : h("button", {type: "button", class: "btn btn-small", "data-gpu": "voice_design", onclick: () => tryVoices(picked, Number(count.value), description.value, transcript.value)},
                 "Generate new voices")),
         takes && takes.key === picked.key ? h("p", {class: `slot-note${takes.error ? " error" : ""}`}, takes.error || takes.status) : null,
         takes && takes.key === picked.key ? h("div", {class: "takes"}, takes.takes.map((url, index) => url ? h("div", {class: "take-row"},

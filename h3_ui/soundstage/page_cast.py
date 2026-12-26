@@ -23,6 +23,7 @@ from h3_app.drama3.voice_design import ENGINE_QWEN, ENGINE_ZONOS3, VOICE_DESIGN_
 from h3_app.errors import H3Error
 from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
 from h3_app.voice_design import LANGUAGES
+from h3_gpu import supports_local_assist
 from h3_models import DEFAULT_DRAMA3_ASR, DRAMA3_ASR_CHOICES
 
 from ..job_bindings import owned_generation
@@ -892,13 +893,41 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @guarded
     def make(name: str, request: Request, body: dict = Body(...)):
         """Make one speaker's voice, one sound, one transcript, or everything missing."""
-        if not gpu:
+        target = body.get("target")
+        data, _ = store.soundstage_project(name)
+        can_voice = bool(gpu or supports_local_assist("voice_design"))
+        can_sound = bool(gpu or supports_local_assist("stable_audio"))
+        if target in (VOICE, VOICES):
+            allowed = can_voice
+        elif target == SOUND:
+            allowed = can_sound
+        elif target == PREPARE:
+            advanced = data.get("script_mode") == DRAMA3_SCRIPT_ADVANCED
+            shown_voices = min(int(data.get("shown_slots") or 1), SOUNDSTAGE_VOICE_SLOTS)
+            skip_voices = bool(_setting(data, "skip_existing"))
+            needs_voice = any(
+                not _is_saved(data.get(f"voice_{idx}_preset"), UPLOAD_VOICE)
+                and not (skip_voices and clip(data.get(f"voice_{idx}_audio")) is not None)
+                and (data.get(f"voice_{idx}_description") or "").strip()
+                and (data.get(f"voice_{idx}_preview_text") or "").strip()
+                for idx in range(shown_voices)
+            )
+            shown_sounds = min(int(data.get("shown_sound_slots") or 1), sound_slot_count(data)) if advanced else 0
+            skip_sounds = bool(_setting(data, "skip_existing_sounds"))
+            needs_sound = advanced and any(
+                not _is_saved(data.get(f"sound_{idx}_preset"), UPLOAD_SOUND)
+                and not (skip_sounds and clip(data.get(f"sound_{idx}_audio")) is not None)
+                and (data.get(f"sound_{idx}_description") or "").strip()
+                for idx in range(shown_sounds)
+            )
+            allowed = (can_voice or can_sound) and (not needs_voice or can_voice) and (not needs_sound or can_sound)
+        else:
+            allowed = bool(gpu)
+        if not allowed:
             raise H3Error("Open Soundstage in Studio to make voices and sounds on the GPU.")
         owner = owner_of(request)
         if blocked is not None and (reason := blocked(owner, name)):
             raise H3Error(reason)
-        target = body.get("target")
-        data, _ = store.soundstage_project(name)
         slot, family, callback, values = job_for(
             data, target, body.get("slot"),
             regenerate_all=bool(body.get("regenerate_all")),

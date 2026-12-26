@@ -19,6 +19,7 @@ from fastapi import Body, FastAPI, File, Form, Request, UploadFile
 from h3_app.audio import background_music as bgm_store
 from h3_app.audio import preset_files
 from h3_app.errors import H3Error
+from h3_gpu import supports_local_assist
 
 from ..job_bindings import owned_generation
 from ..page_runs import Runs, guarded
@@ -224,7 +225,7 @@ def install_library_routes(app: FastAPI, actions, *, api: str, store, owner_of, 
     @guarded
     def try_voices(request: Request, body: dict = Body(...)):
         """Design one to four new voices for a saved speaker, without touching its clip."""
-        if not gpu:
+        if not (gpu or supports_local_assist("voice_design")):
             raise H3Error("Open Soundstage in Studio to make voices on the GPU.")
         owner = owner_of(request)
         key = str(body.get("key") or "")

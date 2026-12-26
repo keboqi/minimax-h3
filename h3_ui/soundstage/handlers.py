@@ -49,7 +49,8 @@ class SoundstageHandlers(GenerationHandlers, WriterHandlers, VoiceHandlers, Soun
 
     def free_comfy_vram(self):
         """Release ComfyUI's VRAM before SGLang-Omni, VoiceDesign or Stable Audio takes the GPU."""
-        self.services.free_gpu()
+        if self.services.free_gpu is not None:
+            self.services.free_gpu()
 
 
 # The bound instance; Gradio sees each handler's signature without it.

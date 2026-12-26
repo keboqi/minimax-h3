@@ -61,6 +61,7 @@ class CastFixture(unittest.TestCase):
                                       transcribe_soundstage_voice=self.fake_transcribe, generate_soundstage=self.fake_speak,
                                       repair_soundstage_words=self.fake_words,
                                       generate_soundstage_voice_takes=self.fake_takes)
+        self.actions = actions
         # Everything missing goes through the tab's prepare handler, which calls these.
         self.handlers.generate_soundstage_voices = self.fake_voices
         self.handlers.generate_soundstage_sounds = self.fake_sounds
@@ -428,6 +429,67 @@ class SoundstagePageCastTests(CastFixture):
         client = TestClient(app)
         client.get(f"{API}/boot")
         self.assertIn("Studio", client.post(f"{API}/project/make", params=NAME, json={"target": "prepare"}).json()["error"])
+
+    def test_local_studio_allows_voice_design_and_sfx_without_comfy(self):
+        env = {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "1"}
+        with patch.dict("os.environ", env, clear=False), \
+             patch("h3_gpu.detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)):
+            app = FastAPI()
+            install_owner_cookie(app, self.store)
+            install_soundstage_page(
+                app, self.actions,
+                store=self.store, output_dir=self.root / "outputs", takes_dir=lambda: self.root,
+                runtime_config=lambda: self.runtime, gpu=True,
+            )
+            client = TestClient(app)
+            boot = self.ok(client.get(f"{API}/boot"))
+            self.assertFalse(boot["gpu"])
+            self.assertTrue(boot["voice_design_gpu"])
+            self.assertTrue(boot["stable_audio_gpu"])
+            self.assertTrue(boot["align_gpu"])
+            stable_audio = next(m for m in boot["music_models"] if m["id"] == "stable_audio")
+            self.assertTrue(stable_audio["available"])
+
+            self.ok(client.patch(f"{API}/project/script", params=NAME, json={
+                "text": 'Mia: Plums!\n<sound name="rain" duration="8" loop="true">Steady rain on awnings</sound>',
+                "script_mode": DRAMA3_SCRIPT_ADVANCED,
+            }))
+            self.ok(client.patch(f"{API}/project/slot", params={**NAME, "kind": "voice", "slot": 0},
+                                 json={"save_name": "Mia", "description": "A bright vendor.", "preview_text": "Fresh plums!"}))
+
+            def wait_cast():
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    run = self.ok(client.get(f"{API}/project", params=NAME))["cast_run"]
+                    if run and not run["active"]:
+                        return run
+                    time.sleep(0.02)
+                self.fail("local studio cast run did not finish")
+
+            self.ok(client.post(f"{API}/project/make", params=NAME, json={"target": "voice", "slot": 0}))
+            self.assertIsNone(wait_cast()["error"])
+            self.ok(client.post(f"{API}/project/make", params=NAME, json={"target": "sound", "slot": 0}))
+            self.assertIsNone(wait_cast()["error"])
+
+            # Clear clips and verify batch prepare works too.
+            self.ok(client.delete(f"{API}/project/slot/clip", params={**NAME, "kind": "voice", "slot": 0}))
+            self.ok(client.delete(f"{API}/project/slot/clip", params={**NAME, "kind": "sound", "slot": 0}))
+            self.ok(client.post(f"{API}/project/make", params=NAME, json={"target": "prepare"}))
+            self.assertIsNone(wait_cast()["error"])
+
+            # ComfyUI-only transcribe stays blocked in Local Studio without ComfyUI.
+            refused = client.post(f"{API}/project/make", params=NAME, json={"target": "transcribe", "slot": 0})
+            self.assertEqual(refused.status_code, 400)
+            self.assertIn("Studio", refused.json()["error"])
+
+            # Library voice takes also work in Local Studio.
+            saved = self.ok(client.post(f"{API}/project/slot/save", params={**NAME, "kind": "voice", "slot": 0}, json={}))
+            key = saved["speakers"][0]["preset"]
+            takes_resp = self.ok(client.post(f"{API}/library/speaker/takes", json={
+                "key": key, "count": 1, "description": "Warm narrator.", "transcript": "Fresh plums!",
+                "project": "Night Market",
+            }))
+            self.assertTrue(takes_resp["takes_run"]["id"])
 
 
 class SoundstagePageAutoTests(CastFixture):
