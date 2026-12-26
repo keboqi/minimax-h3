@@ -166,6 +166,31 @@ class AudioDecisionQCTests(unittest.TestCase):
             self.assertIn("transcription_0", decide.call_args.args[0])
             self.assertEqual(decide.call_count, 4)
 
+    def test_same_speaker_lines_share_reference_but_rank_independently(self):
+        from h3_app.audio import decision_qc
+
+        takes = [(np.zeros(16000, dtype=np.float32), 16000)] * 3
+        lines = [(takes, "Hello", "warm"), (takes, "Goodbye", "quiet")]
+        answers = {}
+        for n in range(2):
+            for i in range(3):
+                for metric in ("text", "expr", "transcription", "identity"):
+                    answers[f"l{n}_{metric}_{i}"] = _score(4 if i == n else 1)
+                answers[f"l{n}_clean_{i}"] = {"type": "noul", "noul": 1}
+        with (patch.object(decisions, "key_or_none", return_value="k"),
+              patch.object(decision_qc, "write_compact_audio", return_value=self.c1) as reference,
+              patch.object(decisions, "decide", return_value=answers) as decide):
+            results = decision_qc.evaluate_speech_lines(lines, voice_ref=self.c1)
+        reference.assert_called_once()
+        decide.assert_called_once()
+        questions, blocks = decide.call_args.args
+        self.assertEqual(len(questions), 32)
+        self.assertEqual(sum(block["type"] == "audio" for block in blocks), 7)
+        self.assertEqual([result["winner_index"] for result in results], [0, 1])
+        for result in results:
+            self.assertEqual(len(result["all"]), 3)
+            self.assertEqual(len(result["winner"]["breakdown"]["metrics"]), 5)
+
     def test_sfx_batch_audit_bgm_and_speech_batch(self):
         from h3_app.audio import decision_qc, music as audio_music
 

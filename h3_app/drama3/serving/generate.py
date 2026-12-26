@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 import contextvars
@@ -211,15 +212,18 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
     return best
 
 
-def _rank_performances(performances: list[Take], reference: Path, direction: str):
-    """Compare one line in a single Decision call. Never prefer a failed take to a usable one."""
+def _rank_performances(groups: list[list[Take]], reference: Path, directions: list[str]):
     from h3_app.audio import decision_qc
 
-    verdict = decision_qc.evaluate_speech_takes_batch(
-        [(take.samples, take.rate) for take in performances],
-        text=spoken_text(performances[0].chunk.text), direction=direction,
-        voice_ref=reference, score_single=True,
-    )
+    lines = [([(take.samples, take.rate) for take in group],
+              spoken_text(group[0].chunk.text), direction)
+             for group, direction in zip(groups, directions, strict=True)]
+    verdicts = decision_qc.evaluate_speech_lines(lines, voice_ref=reference)
+    return [_select_performance(group, verdict) for group, verdict in zip(groups, verdicts, strict=True)]
+
+
+def _select_performance(performances: list[Take], verdict):
+    """Never prefer a failed take to a usable one."""
     scores = {row["take_index"]: row for row in (verdict or {}).get("all", ())}
     usable = [i for i, take in enumerate(performances) if take.check.ok]
     if verdict and verdict["winner_index"] in usable:
@@ -833,6 +837,21 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         with _request_pool(workers, pool_prefix) as (pool, stopped), _request_pool(
                 min(4, len(pending_chunks)), "speech-decision") as (judges, _):
             groups = {}
+            remaining = Counter(chunk.speaker for chunk in pending_chunks)
+            ready = {}
+            scored_count = 0
+
+            def preview_bytes(index):
+                # Allow for PCM fallback when the in-process MP3 encoder is unavailable.
+                return sum(min(len(t.samples), 45 * t.rate) * 2 for t in groups[index])
+
+            def submit_ready(speaker):
+                indices = ready.pop(speaker)
+                task = judges.submit(contextvars.copy_context().run, _rank_performances,
+                                     [groups[idx] for idx in indices], references[speaker][0],
+                                     [chunk_synth_text(groups[idx][0].chunk) for idx in indices])
+                pending[task] = (indices, None)
+
             pending = {
                 pool.submit(contextvars.copy_context().run, synthesize, chunk, stopped): (chunk, position)
                 for chunk in pending_chunks for position in range(count)
@@ -845,32 +864,41 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                         future.cancel()
                     job.check()
                 for future in done:
-                    chunk, position = pending.pop(future)
-                    idx = chunk.index
+                    item, position = pending.pop(future)
                     if position is None:
-                        selected, scores = future.result()
-                        candidates = groups.pop(idx)
-                        batch = uuid.uuid4().hex
-                        rows = []
-                        for i, candidate in enumerate(candidates):
-                            key = "ss" + uuid.uuid4().hex
-                            take_store.save_take(store, key, candidate.wav)
-                            rows.append({"id": key, "number": i + 1, "batch": batch, "auto": i == selected,
-                                         "ok": candidate.check.ok, "score": scores.get(i, {}).get("score"),
-                                         "breakdown": scores.get(i, {}).get("breakdown")})
-                        keys[idx] = rows[selected]["id"]
-                        history[idx] = rows + history.get(idx, [])
-                        takes[idx] = candidates[selected]
+                        for idx, (selected, scores) in zip(item, future.result(), strict=True):
+                            candidates = groups.pop(idx)
+                            batch = uuid.uuid4().hex
+                            rows = []
+                            for i, candidate in enumerate(candidates):
+                                key = "ss" + uuid.uuid4().hex
+                                take_store.save_take(store, key, candidate.wav)
+                                rows.append({"id": key, "number": i + 1, "batch": batch, "auto": i == selected,
+                                             "ok": candidate.check.ok, "score": scores.get(i, {}).get("score"),
+                                             "breakdown": scores.get(i, {}).get("breakdown")})
+                            keys[idx] = rows[selected]["id"]
+                            history[idx] = rows + history.get(idx, [])
+                            takes[idx] = candidates[selected]
+                            scored_count += 1
                         continue
+                    chunk = item
+                    idx = chunk.index
                     take = future.result()
                     done_count += 1
                     if speech_takes:
                         candidates = groups.setdefault(idx, [None] * count)
                         candidates[position] = take
                         if all(candidates):
-                            task = judges.submit(contextvars.copy_context().run, _rank_performances,
-                                                 candidates, references[chunk.speaker][0], chunk_synth_text(chunk))
-                            pending[task] = (chunk, None)
+                            speaker = chunk.speaker
+                            remaining[speaker] -= 1
+                            batch = ready.setdefault(speaker, [])
+                            # Bound both the number of audio blocks and the PCM upload size.
+                            if batch and sum(map(preview_bytes, batch)) + preview_bytes(idx) > 6 * 1024 * 1024:
+                                submit_ready(speaker)
+                                batch = ready.setdefault(speaker, [])
+                            batch.append(idx)
+                            if len(batch) >= 5 or not remaining[speaker]:
+                                submit_ready(speaker)
                         continue
                     takes[idx] = take
                     if take.check is None or take.check.ok:
@@ -880,7 +908,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                             yield GenerationUpdate(None, f"Could not save take {idx + 1}: {exc}")
                 progress((done_count, total), desc=f"Generating speech{mode_note}")
                 if pending and done_count == total:
-                    yield GenerationUpdate(None, f"Google Decision · Scoring {len(pending)} remaining line(s)…")
+                    yield GenerationUpdate(None, f"Google Decision · Scoring {len(pending_chunks) - scored_count} remaining line(s)…")
                 else:
                     unit = "takes" if count > 1 else "chunks"
                     yield GenerationUpdate(None, f"Generating speech on {label}{mode_note}: {done_count}/{total} {unit} "

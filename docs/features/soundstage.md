@@ -175,7 +175,9 @@ The page opens a generated project here and shows:
 - **Takes per line** under **How it sounds → Speech settings** defaults to one. Choose up
   to three performances for each new or regenerated line. Existing lines reuse their saved
   audio until regenerated. With Google Decision configured, the script, voice reference
-  and performances are scored together per line for accuracy, expression and clean audio.
+  and performances are scored together for accuracy, expression and clean audio.
+  Up to five lines from the same speaker share one scoring request while synthesis
+  continues. Longer clips can require smaller groups. Each line gets its own ranking.
   Without scoring, the first usable take is selected and scores show **Unscored**. Extra
   takes increase generation cost. Retries for failed audio checks are separate.
 - **How it sounds**: the speech preset and word-by-word subtitles, saved with the project.

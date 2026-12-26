@@ -681,46 +681,131 @@ def evaluate_speech_takes_batch(
                 questions["best"] = decisions.choice("Which TTS take is best overall?", choice_opts)
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
             answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
-            best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
-
-            scored: list[tuple[float, int, int, dict[str, Any]]] = []
-            for pos, (orig_idx, _item, p) in enumerate(valid):
-                t_pct = _score_pct(answers.get(f"text_{pos}"))
-                e_pct = _score_pct(answers.get(f"expr_{pos}"))
-                clean_p = decisions.yes_probability(answers.get(f"clean_{pos}"))
-                bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"take_{pos}" else 0.0
-                identity = _score_pct(answers.get(f"identity_{pos}"))
-                transcription = _score_pct(answers.get(f"transcription_{pos}"))
-                metrics = [("Transcription accuracy", transcription, 30), ("Voice identity consistency", identity, 25),
-                           ("Expression", e_pct, 20), ("Intelligibility", t_pct, 10),
-                           ("Cleanliness", clean_p * 100 if clean_p is not None else None, 15)]
-                if target_seconds and target_seconds > 0 and p is None:
-                    seconds = len(_item[0]) / _item[1]
-                    metrics.append(("Dub timing fit", 100 * max(0, 1 - abs(seconds / target_seconds - 1)), 15))
-                total, breakdown = _weighted(metrics, bonus)
-                scored.append((
-                    total,
-                    orig_idx,
-                    pos,
-                    {
-                        "take_index": orig_idx, "breakdown": breakdown,
-                        "identity": identity, "transcription": transcription,
-                        "path": resolved_paths[pos],
-                        "score": int(round(min(100.0, total))),
-                        "text_fidelity": t_pct,
-                        "expression": e_pct,
-                        "clean": round(clean_p * 100) if clean_p is not None else None,
-                    },
-                ))
-            scored.sort(key=lambda row: row[0], reverse=True)
-            _, win_orig_idx, _win_pos, win_meta = scored[0]
-            return {
-                "model": decisions.MODEL,
-                "winner_index": win_orig_idx,
-                "winner_path": win_meta["path"],
-                "winner": win_meta,
-                "all": [m for _, _, _, m in scored],
-            }
+            return _speech_verdict(valid, resolved_paths, answers, target_seconds)
     except Exception as exc:
         print(f"[audio:decision_qc] Speech take batch QC skipped ({exc})", flush=True)
         return None
+
+
+def _speech_verdict(valid, resolved_paths, answers, target_seconds=None):
+    best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
+
+    scored: list[tuple[float, int, int, dict[str, Any]]] = []
+    for pos, (orig_idx, _item, p) in enumerate(valid):
+        t_pct = _score_pct(answers.get(f"text_{pos}"))
+        e_pct = _score_pct(answers.get(f"expr_{pos}"))
+        clean_p = decisions.yes_probability(answers.get(f"clean_{pos}"))
+        bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"take_{pos}" else 0.0
+        identity = _score_pct(answers.get(f"identity_{pos}"))
+        transcription = _score_pct(answers.get(f"transcription_{pos}"))
+        metrics = [("Transcription accuracy", transcription, 30), ("Voice identity consistency", identity, 25),
+                   ("Expression", e_pct, 20), ("Intelligibility", t_pct, 10),
+                   ("Cleanliness", clean_p * 100 if clean_p is not None else None, 15)]
+        if target_seconds and target_seconds > 0 and p is None:
+            seconds = len(_item[0]) / _item[1]
+            metrics.append(("Dub timing fit", 100 * max(0, 1 - abs(seconds / target_seconds - 1)), 15))
+        total, breakdown = _weighted(metrics, bonus)
+        scored.append((
+            total,
+            orig_idx,
+            pos,
+            {
+                "take_index": orig_idx, "breakdown": breakdown,
+                "identity": identity, "transcription": transcription,
+                "path": resolved_paths[pos],
+                "score": int(round(min(100.0, total))),
+                "text_fidelity": t_pct,
+                "expression": e_pct,
+                "clean": round(clean_p * 100) if clean_p is not None else None,
+            },
+        ))
+    scored.sort(key=lambda row: row[0], reverse=True)
+    _, win_orig_idx, _win_pos, win_meta = scored[0]
+    return {
+        "model": decisions.MODEL,
+        "winner_index": win_orig_idx,
+        "winner_path": win_meta["path"],
+        "winner": win_meta,
+        "all": [m for _, _, _, m in scored],
+    }
+
+
+def _speech_preview(samples, rate, path):
+    """Encode short mono previews in-process, retaining WAV if PyAV lacks the MP3 encoder."""
+    try:
+        import av
+
+        with av.open(str(path), mode="w", format="mp3") as output:
+            stream = output.add_stream("libmp3lame", rate=24000)
+            stream.layout = "mono"
+            stream.bit_rate = 48000
+            frame = av.AudioFrame.from_ndarray(np.asarray(samples, dtype=np.float32).reshape(1, -1),
+                                               format="fltp", layout="mono")
+            frame.sample_rate = rate
+            output.mux(stream.encode(frame))
+            output.mux(stream.encode(None))
+        return path
+    except (ImportError, OSError, ValueError, RuntimeError, AttributeError):
+        return pcm.write_wav(samples, rate, path.with_suffix(".wav"))
+
+
+def evaluate_speech_lines(lines, *, voice_ref):
+    """Score a small same-speaker group, returning a separate verdict per line in input order."""
+    if len(lines) == 1:
+        takes, text, direction = lines[0]
+        return [evaluate_speech_takes_batch(takes, text=text, direction=direction,
+                                            voice_ref=voice_ref, score_single=True)]
+    key = decisions.key_or_none("")
+    if not key:
+        return [None] * len(lines)
+    try:
+        with ExitStack() as stack:
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-speech-lines-")))
+            # Give the detailed rubrics once, rather than repeating them for every take.
+            rubrics = {
+                "identity": ("Voice identity", IDENTITY_LEVELS),
+                "transcription": ("Word accuracy", TRANSCRIPTION_LEVELS),
+                "expr": ("Acting and expression", TTS_EXPRESSION_LEVELS),
+                "text": ("Intelligibility", VOICE_SPEECH_LEVELS),
+            }
+            header = [
+                "Judge each line independently against its own script and direction. Compare only takes of that line.",
+                "Transcribe by ear. Ignore punctuation and unspoken directions. Check names, numbers and omissions.",
+                "Judge speaker timbre and accent independently of emotion. Use the following levels from 1 to 5.",
+            ]
+            for label, levels in rubrics.values():
+                header.append(label + ": " + " ".join(f"{i}. {level}" for i, level in enumerate(levels, 1)))
+            items = [decisions.text("\n".join(header))]
+            if voice_ref and Path(voice_ref).is_file():
+                ref = write_compact_audio(Path(voice_ref), folder / "reference.mp3", max_seconds=10)
+                items.extend([decisions.text("Match this reference voice for every line:"), decisions.media_spec(ref)])
+            questions = {}
+            for n, (takes, text, direction) in enumerate(lines):
+                line = f"Line {n + 1}"
+                items.append(decisions.text(f"{line} script: {text[:1000]}\n{line} direction: {direction[:600]}"))
+                choices = {}
+                for i, (samples, rate) in enumerate(takes):
+                    label = f"{line} take {i + 1}"
+                    clip = samples[:45 * rate]
+                    path = _speech_preview(clip, rate, folder / f"{n}_{i}.mp3")
+                    items.extend([decisions.text(label), decisions.media_spec(path, duration_s=len(clip) / rate)])
+                    for metric, (name, levels) in rubrics.items():
+                        questions[f"l{n}_{metric}_{i}"] = decisions.score(
+                            f"{label}: {name} level?", [str(j + 1) for j in range(len(levels))])
+                    questions[f"l{n}_clean_{i}"] = decisions.yes_no(
+                        f"Is {label} free of glitches, clipping, dead air and cutoffs?")
+                    choices[f"take_{i}"] = label
+                if len(choices) > 1:
+                    questions[f"l{n}_best"] = decisions.choice(f"Which take of {line} is best overall?", choices)
+            blocks = decisions.prepare_input_blocks(items, key=key, stack=stack)
+            answers = decisions.decide(questions, blocks, key=key, timeout=90)
+            results = []
+            for n, (takes, text, direction) in enumerate(lines):
+                prefix = f"l{n}_"
+                local = {k[len(prefix):]: v for k, v in answers.items() if k.startswith(prefix)}
+                valid = [(i, take, None) for i, take in enumerate(takes)]
+                results.append(_speech_verdict(valid, [""] * len(takes), local) if local else None)
+            return results
+    except Exception as exc:
+        print(f"[audio:decision_qc] Speech group QC skipped ({exc})", flush=True)
+        return [None] * len(lines)

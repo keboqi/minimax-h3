@@ -927,6 +927,21 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(fake.speech.call_count, 1)
         self.assertIn("Audio advisories (takes kept)", updates[-1].status)
         self.assertTrue(snapshot.call_args.args[1]["settings"]["chunks"][0]["warnings"])
+    def test_speech_scoring_batches_by_speaker_and_flushes_partial_groups(self):
+        script = "\n".join(["Alice: Hello.", "<|speaker:1|> Welcome."] * 6)
+        request = self.request(script, speech_takes=3, word_timing=False)
+        wav = float_wav(tone(1.0))
+        with patch("h3_app.audio.decision_qc.evaluate_speech_lines",
+                   side_effect=lambda lines, **kw: [None] * len(lines)) as score:
+            fake, _, snapshot = self.run_route(request, lambda _: wav)
+        self.assertEqual(fake.speech.call_count, 36)
+        self.assertEqual(sorted(len(call.args[0]) for call in score.call_args_list), [1, 1, 5, 5])
+        for call in score.call_args_list:
+            self.assertEqual(len({line[1] for line in call.args[0]}), 1)
+        chunks = snapshot.call_args.args[1]["settings"]["chunks"]
+        self.assertEqual(len(chunks), 12)
+        self.assertTrue(all(len(chunk["auditions"]) == 3 for chunk in chunks))
+
     def test_speech_auditions_rank_reuse_and_switch_without_generation(self):
         from dataclasses import replace
         from h3_app.soundstage.results import take_keys
@@ -934,11 +949,11 @@ class GenerateTests(unittest.TestCase):
         request = self.request("Alice: Hello.\nAlice: Another line.", speech_takes=3, word_timing=False)
         verdict = {"winner_index": 1, "all": [{"take_index": i, "score": score}
                                               for i, score in ((1, 94), (2, 80), (0, 72))]}
-        with patch("h3_app.audio.decision_qc.evaluate_speech_takes_batch", return_value=verdict) as score:
+        with patch("h3_app.audio.decision_qc.evaluate_speech_lines", return_value=[verdict, verdict]) as score:
             fake, _, snapshot = self.run_route(request, lambda _: float_wav(tone(1.0)))
             self.assertEqual(fake.speech.call_count, 6)
-            self.assertEqual(score.call_count, 2)
-            self.assertTrue(all(len(call.args[0]) == 3 for call in score.call_args_list))
+            score.assert_called_once()
+            self.assertEqual([len(line[0]) for line in score.call_args.args[0]], [3, 3])
         settings = snapshot.call_args.args[1]["settings"]
         self.assertEqual(len(take_keys(settings)), 6)
         first, second = settings["chunks"]
