@@ -312,7 +312,7 @@ function transcription(app) {
         <label class="field inline">MOSS backend
           <select data-setting="moss_backend">${app.boot.moss_backends.map((b) => `
             <option value="${esc(b.key)}" ${b.key === selectedMossBackend(app) ? "selected" : ""}>${esc(b.label)}</option>`).join("")}</select>
-          <span class="muted small">Python runs one recording at a time without starting a server. Use it for short clips.</span>
+          <span class="muted small">Native moss-serve starts in seconds with low dynamic VRAM and concurrent batching; Python runs one recording without a server.</span>
         </label>` : ""}
       ${pipe === app.boot.mai_pipeline ? `
         <div class="sub">

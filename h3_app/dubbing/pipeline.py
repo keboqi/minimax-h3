@@ -889,7 +889,7 @@ def _transcript_key(request: AnalyzeRequest) -> str:
     if request.pipeline == PIPELINE_MOSS:
         settings.update(model=moss.resolve_model(request.moss_model).identity)
         backend = moss.resolve_backend(request.moss_backend)
-        if backend != moss.BACKEND_SGLANG:
+        if backend not in (moss.BACKEND_MOSS_SERVE, moss.BACKEND_SGLANG):
             settings["backend"] = backend
     elif request.pipeline == PIPELINE_ZONOS3:
         settings.update(

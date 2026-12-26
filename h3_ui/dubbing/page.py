@@ -329,7 +329,7 @@ def install_dubbing_page(
             "mai_configured": mai_transcribe.available(),
             "gemini_transcribe_pipeline": pipeline.PIPELINE_GEMINI_TRANSCRIBE,
             "gemini_transcribe": _gemini_transcribe_status(owner),
-            "moss_backends": [{"key": key, "label": "Python" if key == moss.BACKEND_PYTHON else "SGLang-Omni"}
+            "moss_backends": [{"key": key, "label": moss.BACKEND_LABELS[key]}
                               for key in moss.backends()],
             "moss_models": [{"key": key, "label": model.label} for key, model in moss.MODELS.items()],
             "default_moss_model": moss.DEFAULT_MODEL,

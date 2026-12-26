@@ -512,6 +512,38 @@ def drama3_native_install_commands(venv: str | Path, uv: str | list[str] = "uv")
     ]
 
 
+MOSS_NATIVE_READY_MARKER = "h3-moss-serve-ready.txt"
+MOSS_NATIVE_PYTHON = DRAMA3_NATIVE_PYTHON
+MOSS_NATIVE_REQUIREMENTS = DRAMA3_NATIVE_REQUIREMENTS
+MOSS_NATIVE_SMOKE = (
+    "import torch, safetensors, tokenizers, fastapi, uvicorn, numpy, requests, filelock; "
+    "assert torch.version.cuda, 'moss-serve installed CPU-only Torch'"
+)
+
+
+def moss_native_fingerprint() -> str:
+    """Identifies a fallback standalone moss-serve environment when host Python lacks CUDA Torch."""
+    import hashlib
+
+    pins = "|".join((MOSS_NATIVE_PYTHON, *MOSS_NATIVE_REQUIREMENTS, TORCH_INDEX, MOSS_NATIVE_SMOKE))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def moss_native_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install steps for the lightweight Native moss-serve fallback environment (Linux & Windows CUDA)."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    windows = isinstance(base, PureWindowsPath)
+    python = str(base / ("Scripts/python.exe" if windows else "bin/python"))
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--managed-python", "--python", MOSS_NATIVE_PYTHON, "--seed", str(base)],
+        [*uv, "pip", "install", "--python", python, "--compile-bytecode",
+         "--extra-index-url", TORCH_INDEX, "--index-strategy", "unsafe-best-match",
+         *MOSS_NATIVE_REQUIREMENTS],
+        [python, "-c", MOSS_NATIVE_SMOKE],
+    ]
+
+
 NEMOTRON_READY_MARKER = "h3-nemotron-ready.txt"
 NEMOTRON_PYTHON = "3.13"
 # NVIDIA's NVFP4 recipe installs NeMo Speech's locked vLLM stack (vLLM 0.32, CUDA 13) from main;

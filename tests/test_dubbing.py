@@ -420,22 +420,41 @@ class WorkerHelperTests(unittest.TestCase):
             stop.assert_called_once()
 
     def test_moss_sleeps_once_its_lines_are_back(self):
-        server = unittest.mock.Mock()
-        server.transcribe.return_value = {"segments": [{"start": 0.0, "end": 1.0, "text": "[S01]Hi"}]}
+        from h3_app.dubbing import moss_native_server
+
+        native_srv = unittest.mock.Mock()
+        native_srv.transcribe.return_value = {"segments": [{"start": 0.0, "end": 1.0, "text": "[S01]Hi"}]}
         runtime = runtime_for(Path("/tmp/h3"))
-        with patch.object(moss, "supported", return_value=True), patch.object(moss, "shared_server", return_value=server), \
-                patch.object(moss.environment, "prepare"), patch.object(moss, "ensure_model"), \
+        with patch.object(moss, "supported", return_value=True), \
+                patch.object(moss_native_server, "shared_native_server", return_value=native_srv), \
+                patch.object(moss, "ensure_model"), \
                 patch.object(moss, "_make_room"):
             lines = moss.transcribe(runtime, Path("speech.wav"), duration=10.0, free_gpu=lambda: None)
             self.assertEqual(lines, [{"start": 0.0, "end": 1.0, "speaker": "S01", "text": "Hi"}])
-            server.ensure_ready.assert_called_once()
-            server.release.assert_called_once()
-            server.transcribe.side_effect = H3Error("boom")
+            native_srv.ensure_ready.assert_called_once()
+            native_srv.release.assert_called_once()
+            native_srv.transcribe.side_effect = H3Error("boom")
             with self.assertRaises(H3Error):
                 moss.transcribe(runtime, Path("speech.wav"), duration=10.0, free_gpu=lambda: None)
-            self.assertEqual(server.release.call_count, 2)
+            self.assertEqual(native_srv.release.call_count, 2)
             with self.assertRaisesRegex(H3Error, "up to 90 minutes"):
                 moss.transcribe(runtime, Path("speech.wav"), duration=91 * 60.0, free_gpu=lambda: None)
+
+        # Explicit SGLang backend remains available on Linux and sleeps after returning lines.
+        sgl_srv = unittest.mock.Mock()
+        sgl_srv.transcribe.return_value = {"segments": [{"start": 0.5, "end": 1.5, "text": "[S02]Legacy"}]}
+        with patch.object(moss, "supported", return_value=True), \
+                patch.object(moss, "sglang_supported", return_value=True), \
+                patch.object(moss, "shared_server", return_value=sgl_srv), \
+                patch.object(moss.environment, "prepare"), \
+                patch.object(moss, "ensure_model"), \
+                patch.object(moss, "_make_room"):
+            sgl_lines = moss.transcribe(
+                runtime, Path("speech.wav"), duration=10.0, free_gpu=lambda: None, backend=moss.BACKEND_SGLANG
+            )
+            self.assertEqual(sgl_lines, [{"start": 0.5, "end": 1.5, "speaker": "S02", "text": "Legacy"}])
+            sgl_srv.ensure_ready.assert_called_once()
+            sgl_srv.release.assert_called_once()
 
     def test_moss_python_routes_and_preserves_timestamps_and_speakers(self):
         from h3_app.dubbing import moss_python
