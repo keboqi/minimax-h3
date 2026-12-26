@@ -309,15 +309,15 @@ class EngineOverloadedError(RuntimeError):
 
 
 class Drama3BulkLoader:
-    """Coalesced 16 MiB parallel safetensors loader into pinned ring -> async H2D GPU tensors."""
+    """Multi-shard concurrent safetensors loader: thread-local fds + shared pinned DMA ring + out-of-order H2D."""
 
     def __init__(
         self,
         device: torch.device,
         *,
         chunk_bytes: int = 16 << 20,
-        readers: int = 12,
-        slots: int = 12,
+        readers: int = 24,
+        slots: int = 24,
     ) -> None:
         self.device = torch.device(device)
         self.is_cuda = self.device.type == "cuda"
@@ -328,13 +328,25 @@ class Drama3BulkLoader:
         self._ring = torch.empty((slots, chunk_bytes), dtype=torch.uint8, pin_memory=self.is_cuda)
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=readers, thread_name_prefix="drama3-bulk")
         self._headers: dict[str, tuple[int, dict[str, Any], dict[str, str]]] = {}
-        self._open_fds: dict[str, int] = {}
+        self._hdr_lock = threading.Lock()
+        self._tls = threading.local()
+        self._fd_lock = threading.Lock()
+        self._all_fds: list[int] = []
+        self._free_slots: queue.Queue[int] = queue.Queue()
+        for s_idx in range(slots):
+            self._free_slots.put(s_idx)
+        self._slot_events: list[Any] = [None] * slots
+        self._cuda_lock = threading.Lock()
         self._copy_stream = torch.cuda.Stream(self.device) if self.is_cuda else None
 
     def _get_fd(self, rp: str) -> int:
         if not self._has_preadv:
             return -1
-        fd = self._open_fds.get(rp)
+        fd_map: dict[str, int] | None = getattr(self._tls, "fds", None)
+        if fd_map is None:
+            fd_map = {}
+            self._tls.fds = fd_map
+        fd = fd_map.get(rp)
         if fd is None:
             fd = os.open(rp, os.O_RDONLY)
             if self._has_fadvise:
@@ -342,25 +354,31 @@ class Drama3BulkLoader:
                     os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
                 except OSError:
                     pass
-            self._open_fds[rp] = fd
+            fd_map[rp] = fd
+            with self._fd_lock:
+                self._all_fds.append(fd)
         return fd
 
     def close(self) -> None:
         self._pool.shutdown(wait=True)
-        for fd in self._open_fds.values():
+        with self._fd_lock:
+            fds = list(self._all_fds)
+            self._all_fds.clear()
+        for fd in fds:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        self._open_fds.clear()
         if self._copy_stream is not None:
             self._copy_stream.synchronize()
             self._copy_stream = None
+        self._slot_events = [None] * self.slots
         self._ring = None
 
     def read_header(self, path: str | Path) -> tuple[int, dict[str, Any], dict[str, str]]:
         rp = os.path.realpath(path)
-        cached = self._headers.get(rp)
+        with self._hdr_lock:
+            cached = self._headers.get(rp)
         if cached is not None:
             return cached
         with open(rp, "rb") as fp:
@@ -368,8 +386,20 @@ class Drama3BulkLoader:
             header = json.loads(fp.read(hdr_len))
         meta: dict[str, str] = header.pop("__metadata__", {}) or {}
         info = (8 + hdr_len, header, meta)
-        self._headers[rp] = info
+        with self._hdr_lock:
+            self._headers[rp] = info
         return info
+
+    def preload_headers(self, paths: list[Path]) -> None:
+        """Warm all safetensors JSON headers concurrently in 1 network RTT across Modal FUSE."""
+        unique = list({os.path.realpath(p) for p in paths})
+        if len(unique) <= 1:
+            for p in unique:
+                self.read_header(p)
+            return
+        futs = [self._pool.submit(self.read_header, p) for p in unique]
+        for f in futs:
+            f.result()
 
     @staticmethod
     def coalesce_windows(
@@ -410,8 +440,9 @@ class Drama3BulkLoader:
             windows.append((cur_start, cur_end - cur_start, cur_slices))
         return windows
 
-    def _read_into_slot(self, rp: str, fd: int, slot_idx: int, file_off: int, nbytes: int) -> None:
+    def _read_into_slot(self, rp: str, slot_idx: int, file_off: int, nbytes: int) -> None:
         assert self._ring is not None
+        fd = self._get_fd(rp)
         if self._has_preadv and fd >= 0:
             ptr = self._ring[slot_idx].data_ptr()
             done = 0
@@ -436,6 +467,95 @@ class Drama3BulkLoader:
                     raise IOError(f"{rp}: short read at {file_off + done}")
                 done += got
 
+    def load_f32_scalars_cpu(self, path: str | Path, names: list[str]) -> dict[str, float]:
+        """Read 4-byte `F32` scalar tensors (e.g. 30,720 NVFP4 `weight_scale_2`) into a CPU dict in 1 coalesced read.
+
+        Eliminates 30,720 individual CUDA tensor allocations + 30,720 4-byte `cuMemcpyHtoDAsync` calls!
+        """
+        if not names:
+            return {}
+        rp = os.path.realpath(path)
+        base, header, _ = self.read_header(rp)
+        entries: list[tuple[int, str]] = []
+        for name in names:
+            v = header[name]
+            s0, s1 = v["data_offsets"]
+            if v["dtype"] != "F32" or (s1 - s0) != 4:
+                t_map, _ = self.load_tensors_to_device(rp, [name])
+                entries_fallback = float(t_map[name].float().reshape(()).item())
+                del t_map
+                out_fb = self.load_f32_scalars_cpu(rp, [n for n in names if n != name])
+                out_fb[name] = entries_fallback
+                return out_fb
+            entries.append((base + s0, name))
+        entries.sort(key=lambda item: item[0])
+        out: dict[str, float] = {}
+        windows = self.coalesce_windows([(off, 4, nm) for off, nm in entries], self.chunk_bytes)
+        fd = self._get_fd(rp)
+        for w_off, w_len, w_slices in windows:
+            buf = bytearray(w_len)
+            if self._has_preadv and fd >= 0:
+                mv = memoryview(buf)
+                done = 0
+                while done < w_len:
+                    got = os.preadv(fd, [mv[done:]], w_off + done)
+                    if got <= 0:
+                        raise IOError(f"{rp}: short scalar read at {w_off + done}")
+                    done += got
+            else:
+                with open(rp, "rb") as fp:
+                    fp.seek(w_off)
+                    fp.readinto(buf)
+            for nm, w_rel, _t_rel, _slen in w_slices:
+                (out[nm],) = struct.unpack_from("<f", buf, w_rel)
+        return out
+
+    def load_row_slices_2d(
+        self,
+        path: str | Path,
+        name: str,
+        row_spans: list[tuple[int, int]],
+        *,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Read only selected `[start_row, end_row)` slices of a 2D safetensors matrix directly to GPU.
+
+        Used to load only the `1 + 4,096` audio-head rows (`16.78 MiB`) of `lm_head.weight` (`1.033 GiB`),
+        skipping `1.016 GiB` (98.4%) of disk/Modal-FUSE network transfer and peak VRAM!
+        """
+        rp = os.path.realpath(path)
+        base, header, _ = self.read_header(rp)
+        v = header[name]
+        src_dt = _SAFETENSORS_DTYPES[v["dtype"]]
+        shape = tuple(v["shape"])
+        if len(shape) != 2:
+            t_map, _ = self.load_tensors_to_device(rp, [name])
+            full = t_map.pop(name)
+            parts = [full[r0:r1] for r0, r1 in row_spans]
+            out = torch.cat(parts, dim=0)
+            return out.to(out_dtype).contiguous() if out_dtype is not None else out.contiguous()
+        rows_total, cols = shape
+        elem_bytes = torch.empty((), dtype=src_dt).element_size()
+        row_bytes = cols * elem_bytes
+        s0, _s1 = v["data_offsets"]
+        tensor_abs = base + s0
+        total_rows = sum(r1 - r0 for r0, r1 in row_spans)
+        ctx = torch.cuda.device(self.device) if self.is_cuda else _NullCtx()
+        with ctx:
+            dst = torch.empty((total_rows, cols), dtype=src_dt, device=self.device)
+        cur_row = 0
+        for r0, r1 in row_spans:
+            if r0 < 0 or r1 > rows_total or r1 <= r0:
+                raise IndexError(f"{name}: invalid row slice [{r0}:{r1}] for shape {shape}")
+            cnt = r1 - r0
+            span_t = self.load_raw_span(rp, tensor_abs + r0 * row_bytes, cnt * row_bytes, (cnt, cols), src_dt)
+            dst[cur_row : cur_row + cnt].copy_(span_t)
+            del span_t
+            cur_row += cnt
+        if out_dtype is not None and dst.dtype != out_dtype:
+            dst = dst.to(out_dtype)
+        return dst.contiguous()
+
     def load_raw_span(
         self,
         path: str | Path,
@@ -444,57 +564,74 @@ class Drama3BulkLoader:
         shape: tuple[int, ...],
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Stream a single contiguous `[abs_offset, abs_offset + total_bytes)` span directly to GPU."""
+        """Thread-safe out-of-order DMA of `[abs_offset, abs_offset + total_bytes)` directly to GPU."""
         assert self._ring is not None
         rp = os.path.realpath(path)
-        ctx = torch.cuda.device(self.device) if self.is_cuda else _NullCtx()
-        with ctx:
+        copy_stream = self._copy_stream
+        if self.is_cuda and copy_stream is not None:
+            with self._cuda_lock, torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
+                dst = torch.empty(shape, dtype=dtype, device=self.device)
+        else:
             dst = torch.empty(shape, dtype=dtype, device=self.device)
         dst_bytes = dst.view(torch.uint8).reshape(-1)
         assert dst_bytes.numel() == total_bytes
 
-        copy_stream = self._copy_stream
-        if copy_stream is not None:
-            copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+        pending: dict[concurrent.futures.Future, tuple[int, int, int]] = {}
+        max_inflight = max(2, self.slots)
 
-        fd = self._get_fd(rp)
-        events: list[Any] = [None] * self.slots
-        in_flight: collections.deque[tuple[int, int, int, concurrent.futures.Future]] = collections.deque()
-
-        def _drain() -> None:
+        def _drain_completed(done_futs) -> None:
             assert self._ring is not None
-            s_idx, rel_off, slen, fut = in_flight.popleft()
-            fut.result()
-            slot_t = self._ring[s_idx]
-            if self.is_cuda and copy_stream is not None:
-                with torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
-                    dst_bytes[rel_off : rel_off + slen].copy_(slot_t[:slen], non_blocking=True)
-                    ev = torch.cuda.Event()
-                    ev.record(copy_stream)
-                    events[s_idx] = ev
-            else:
-                dst_bytes[rel_off : rel_off + slen].copy_(slot_t[:slen])
+            first_exc: BaseException | None = None
+            for fut in done_futs:
+                s_idx, rel_off, slen = pending.pop(fut)
+                try:
+                    fut.result()
+                    slot_t = self._ring[s_idx]
+                    if self.is_cuda and copy_stream is not None:
+                        with self._cuda_lock, torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
+                            dst_bytes[rel_off : rel_off + slen].copy_(slot_t[:slen], non_blocking=True)
+                            ev = torch.cuda.Event()
+                            ev.record(copy_stream)
+                            self._slot_events[s_idx] = ev
+                    else:
+                        dst_bytes[rel_off : rel_off + slen].copy_(slot_t[:slen])
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+                finally:
+                    self._free_slots.put(s_idx)
+            if first_exc is not None:
+                raise first_exc
 
+        done_ev = None
         try:
-            w_idx = 0
             for rel in range(0, total_bytes, self.chunk_bytes):
-                if len(in_flight) == self.slots:
-                    _drain()
-                s_idx = w_idx % self.slots
-                w_idx += 1
-                if events[s_idx] is not None:
-                    events[s_idx].synchronize()
+                while len(pending) >= max_inflight or (pending and self._free_slots.empty()):
+                    done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    _drain_completed(done)
+                s_idx = self._free_slots.get()
+                ev_prev = self._slot_events[s_idx]
+                if ev_prev is not None:
+                    ev_prev.synchronize()
+                    self._slot_events[s_idx] = None
                 slen = min(self.chunk_bytes, total_bytes - rel)
-                fut = self._pool.submit(self._read_into_slot, rp, fd, s_idx, abs_offset + rel, slen)
-                in_flight.append((s_idx, rel, slen, fut))
-            while in_flight:
-                _drain()
-            if copy_stream is not None:
-                torch.cuda.current_stream(self.device).wait_stream(copy_stream)
+                fut = self._pool.submit(self._read_into_slot, rp, s_idx, abs_offset + rel, slen)
+                pending[fut] = (s_idx, rel, slen)
+            while pending:
+                done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                _drain_completed(done)
+            if self.is_cuda and copy_stream is not None:
+                with self._cuda_lock, torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(copy_stream)
         finally:
-            concurrent.futures.wait([f for *_, f in in_flight])
-            if copy_stream is not None:
-                copy_stream.synchronize()
+            if pending:
+                done, _ = concurrent.futures.wait(pending)
+                for fut in done:
+                    s_idx, _, _ = pending.pop(fut)
+                    self._free_slots.put(s_idx)
+        if done_ev is not None:
+            done_ev.synchronize()
         return dst
 
     def load_tensors_to_device(
@@ -520,8 +657,17 @@ class Drama3BulkLoader:
 
         out: dict[str, torch.Tensor] = {}
         raw_gpu: dict[str, torch.Tensor] = {}
-        ctx = torch.cuda.device(self.device) if self.is_cuda else _NullCtx()
-        with ctx:
+        copy_stream = self._copy_stream
+        if self.is_cuda and copy_stream is not None:
+            with self._cuda_lock, torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
+                for _off, nbytes, name, src_dt, shape, dst_dt in entries:
+                    if nbytes == 0:
+                        out[name] = torch.empty(shape, dtype=dst_dt, device=self.device)
+                        continue
+                    t = torch.empty(shape, dtype=src_dt, device=self.device)
+                    raw_gpu[name] = t
+                    out[name] = t
+        else:
             for _off, nbytes, name, src_dt, shape, dst_dt in entries:
                 if nbytes == 0:
                     out[name] = torch.empty(shape, dtype=dst_dt, device=self.device)
@@ -531,53 +677,71 @@ class Drama3BulkLoader:
                 out[name] = t
 
         windows = self.coalesce_windows([(e[0], e[1], e[2]) for e in entries], self.chunk_bytes)
-        copy_stream = self._copy_stream
-        if copy_stream is not None:
-            copy_stream.wait_stream(torch.cuda.current_stream(self.device))
-        fd = self._get_fd(rp)
-        events: list[Any] = [None] * self.slots
-        in_flight: collections.deque[tuple[int, list[tuple[str, int, int, int]], concurrent.futures.Future]] = collections.deque()
+        pending: dict[concurrent.futures.Future, tuple[int, list[tuple[str, int, int, int]]]] = {}
+        max_inflight = max(2, self.slots)
 
-        def _drain() -> None:
+        def _drain_completed(done_futs) -> None:
             assert self._ring is not None
-            s_idx, slices, fut = in_flight.popleft()
-            fut.result()
-            slot_t = self._ring[s_idx]
-            if self.is_cuda and copy_stream is not None:
-                with torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
-                    for name, w_rel, t_rel, slen in slices:
-                        dst_b = raw_gpu[name].reshape(-1).view(torch.uint8)
-                        dst_b[t_rel : t_rel + slen].copy_(slot_t[w_rel : w_rel + slen], non_blocking=True)
-                    ev = torch.cuda.Event()
-                    ev.record(copy_stream)
-                    events[s_idx] = ev
-            else:
-                for name, w_rel, t_rel, slen in slices:
-                    dst_b = raw_gpu[name].reshape(-1).view(torch.uint8)
-                    dst_b[t_rel : t_rel + slen].copy_(slot_t[w_rel : w_rel + slen])
+            first_exc: BaseException | None = None
+            for fut in done_futs:
+                s_idx, slices = pending.pop(fut)
+                try:
+                    fut.result()
+                    slot_t = self._ring[s_idx]
+                    if self.is_cuda and copy_stream is not None:
+                        with self._cuda_lock, torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
+                            for name, w_rel, t_rel, slen in slices:
+                                dst_b = raw_gpu[name].reshape(-1).view(torch.uint8)
+                                dst_b[t_rel : t_rel + slen].copy_(slot_t[w_rel : w_rel + slen], non_blocking=True)
+                            ev = torch.cuda.Event()
+                            ev.record(copy_stream)
+                            self._slot_events[s_idx] = ev
+                    else:
+                        for name, w_rel, t_rel, slen in slices:
+                            dst_b = raw_gpu[name].reshape(-1).view(torch.uint8)
+                            dst_b[t_rel : t_rel + slen].copy_(slot_t[w_rel : w_rel + slen])
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+                finally:
+                    self._free_slots.put(s_idx)
+            if first_exc is not None:
+                raise first_exc
 
+        done_ev = None
         try:
-            for w_idx, (w_off, w_len, w_slices) in enumerate(windows):
-                if len(in_flight) == self.slots:
-                    _drain()
-                s_idx = w_idx % self.slots
-                if events[s_idx] is not None:
-                    events[s_idx].synchronize()
-                fut = self._pool.submit(self._read_into_slot, rp, fd, s_idx, w_off, w_len)
-                in_flight.append((s_idx, w_slices, fut))
-            while in_flight:
-                _drain()
-            if copy_stream is not None:
-                torch.cuda.current_stream(self.device).wait_stream(copy_stream)
-            if dtype_map:
-                with ctx:
-                    for _off, _nbytes, name, src_dt, _shape, dst_dt in entries:
-                        if dst_dt != src_dt and name in out:
-                            out[name] = out[name].to(dst_dt)
+            for w_off, w_len, w_slices in windows:
+                while len(pending) >= max_inflight or (pending and self._free_slots.empty()):
+                    done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    _drain_completed(done)
+                s_idx = self._free_slots.get()
+                ev_prev = self._slot_events[s_idx]
+                if ev_prev is not None:
+                    ev_prev.synchronize()
+                    self._slot_events[s_idx] = None
+                fut = self._pool.submit(self._read_into_slot, rp, s_idx, w_off, w_len)
+                pending[fut] = (s_idx, w_slices)
+            while pending:
+                done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                _drain_completed(done)
+            if self.is_cuda and copy_stream is not None:
+                with self._cuda_lock, torch.cuda.device(self.device), torch.cuda.stream(copy_stream):
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(copy_stream)
         finally:
-            concurrent.futures.wait([f for *_, f in in_flight])
-            if copy_stream is not None:
-                copy_stream.synchronize()
+            if pending:
+                done, _ = concurrent.futures.wait(pending)
+                for fut in done:
+                    s_idx, _ = pending.pop(fut)
+                    self._free_slots.put(s_idx)
+        if done_ev is not None:
+            done_ev.synchronize()
+        if dtype_map:
+            ctx = torch.cuda.device(self.device) if self.is_cuda else _NullCtx()
+            with ctx:
+                for _off, _nbytes, name, src_dt, _shape, dst_dt in entries:
+                    if dst_dt != src_dt and name in out:
+                        out[name] = out[name].to(dst_dt)
         return out, meta
 
 
@@ -935,11 +1099,12 @@ class Drama3NativeEngine:
         from tokenizers import Tokenizer
 
         mpath = Path(model_dir).resolve()
+        cpath = Path(cache_dir).resolve() if cache_dir is not None else None
         raw_cfg = json.loads((mpath / "config.json").read_text(encoding="utf-8"))
         cfg = Drama3EngineConfig.from_dict(raw_cfg)
         dev = torch.device(device)
         eng = cls(cfg, device=dev, dtype=torch.bfloat16, max_streams=max_streams, max_seq_len=max_seq_len)
-        eng.ref_cache = ReferenceCodesCache((cache_dir / "ref_codes") if cache_dir else None)
+        eng.ref_cache = ReferenceCodesCache((cpath / "ref_codes") if cpath is not None else None)
 
         def _load_tok(path_str: str):
             tok = Tokenizer.from_file(path_str)
@@ -957,13 +1122,15 @@ class Drama3NativeEngine:
         tok_fut = cpu_pool.submit(_load_tok, str(mpath / "tokenizer.json"))
         codec_pth = mpath / "codec.pth"
         codec_fut = (
-            cpu_pool.submit(_prep_codec, codec_pth, cache_dir)
+            cpu_pool.submit(_prep_codec, codec_pth, cpath)
             if (load_codec and codec_pth.is_file())
             else None
         )
 
-        bulk_readers = min(12, max(6, os.cpu_count() or 8))
-        bulk = Drama3BulkLoader(dev, chunk_bytes=16 << 20, readers=bulk_readers, slots=bulk_readers)
+        # Use 24 parallel FUSE/disk readers + 24 pinned 16 MiB DMA slots (384 MiB) across all shards
+        is_modal = bool(os.environ.get("H3_MODAL_COMMIT_VOLUME", "").strip())
+        bulk_readers = 24 if is_modal else min(24, max(8, (os.cpu_count() or 8) * 2))
+        bulk = Drama3BulkLoader(dev, chunk_bytes=16 << 20, readers=bulk_readers, slots=24)
         try:
             t_w0 = time.monotonic()
             eng._load_checkpoint_weights(mpath, bulk, stamp=stamp)
@@ -1001,25 +1168,53 @@ class Drama3NativeEngine:
             _, hdr, _ = bulk.read_header(single)
             weight_map = {k: "model.safetensors" for k in hdr}
 
-        # 1. Group all non-expert keys (+ tiny NVFP4 scalar weight_scale_2 keys) by shard
-        #    and stream them in one coalesced bulk pass per shard
+        all_shards = sorted({mpath / s for s in weight_map.values()})
+        bulk.preload_headers(all_shards)
+
+        # 1. Group non-expert keys and 4-byte NVFP4 `weight_scale_2` scalar keys separately by shard.
+        #    - Reading `weight_scale_2` directly into a CPU float dict eliminates 30,720 CUDA allocations!
+        #    - Slicing `lm_head.weight` directly on disk to `(eos_token_id, semantic_start..end)` skips
+        #      reading 1.016 GiB (98.4%) of unused text vocabulary rows over Modal FUSE!
         non_expert_by_shard: dict[str, list[str]] = collections.defaultdict(list)
+        g2_by_shard: dict[str, list[str]] = collections.defaultdict(list)
+        lm_head_shard: str | None = None
         for key, shard in weight_map.items():
-            if ".mlp.experts." not in key or key.endswith(".weight_scale_2"):
+            if key == "lm_head.weight":
+                lm_head_shard = shard
+            elif key.endswith(".weight_scale_2") and ".mlp.experts." in key:
+                g2_by_shard[shard].append(key)
+            elif ".mlp.experts." not in key:
                 non_expert_by_shard[shard].append(key)
 
-        dense: dict[str, torch.Tensor] = {}
-        for shard, keys in non_expert_by_shard.items():
-            loaded, _ = bulk.load_tensors_to_device(mpath / shard, keys)
-            # Slice lm_head immediately so the 1.03 GB full-vocab tensor is freed before the next shard loads!
-            if "lm_head.weight" in loaded:
-                lm_w = loaded.pop("lm_head.weight")
-                cand = self.candidate_ids.to(lm_w.device)
-                self.audio_head = lm_w.index_select(0, cand).to(self.dtype).contiguous()
-                del lm_w
-            dense.update(loaded)
-
         cfg = self.cfg
+
+        def _load_non_expert_shard(shard: str) -> tuple[dict[str, float], dict[str, torch.Tensor]]:
+            loc_g2 = bulk.load_f32_scalars_cpu(mpath / shard, g2_by_shard[shard]) if shard in g2_by_shard else {}
+            loc_dense, _ = bulk.load_tensors_to_device(mpath / shard, non_expert_by_shard[shard]) if shard in non_expert_by_shard else ({}, {})
+            return loc_g2, loc_dense
+
+        g2_scalars: dict[str, float] = {}
+        dense: dict[str, torch.Tensor] = {}
+        init_shards = sorted(set(non_expert_by_shard) | set(g2_by_shard))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(init_shards) + 1), thread_name_prefix="drama3-dense") as dpool:
+            lm_fut = (
+                dpool.submit(
+                    bulk.load_row_slices_2d,
+                    mpath / lm_head_shard,
+                    "lm_head.weight",
+                    [(cfg.eos_token_id, cfg.eos_token_id + 1), (cfg.semantic_start_id, cfg.semantic_start_id + cfg.codebook_size)],
+                    out_dtype=self.dtype,
+                )
+                if lm_head_shard is not None
+                else None
+            )
+            shard_futs = [dpool.submit(_load_non_expert_shard, s) for s in init_shards]
+            for sf in shard_futs:
+                sg2, sdense = sf.result()
+                g2_scalars.update(sg2)
+                dense.update(sdense)
+            if lm_fut is not None:
+                self.audio_head = lm_fut.result()
         self.embed_tokens = dense.pop("model.language_model.embed_tokens.weight").to(self.dtype).contiguous()
         self.final_norm = dense.pop("model.language_model.norm.weight").to(self.dtype).contiguous()
         if self.audio_head is None:
@@ -1107,9 +1302,16 @@ class Drama3NativeEngine:
                     shared_down_proj=shared_down,
                 )
 
-            self._load_layer_experts(mpath, bulk, weight_map, l_idx, lw, dense)
             self.backbone_layers.append(lw)
         dense.clear()
+
+        # 4. Stream MoE expert weights in strictly monotonic `(shard, file_offset)` order:
+        #    In safetensors shards, all layers' `weight_scale` blocks sit before all layers' `weight`
+        #    blocks (`[2.89..3.09 GB]` then `[3.09..4.70 GB]`). Loading all `weight_scale` slabs per shard
+        #    first and all `weight` slabs per shard second reads every 4.5 GB shard strictly forward
+        #    (`0 -> EOF`) with ZERO backward FUSE seeks and single-copy fused `[gate, up]` interleaving!
+        self._load_all_layers_experts_monotonic(mpath, bulk, weight_map, g2_scalars)
+        g2_scalars.clear()
 
     def _pop_tower_layer(self, dense: dict[str, torch.Tensor], pfx: str, emb_name: str) -> TowerLayerWeights:
         w1 = dense.pop(f"{pfx}.transformer_layer.feed_forward.w1.weight").to(self.dtype)
@@ -1132,15 +1334,15 @@ class Drama3NativeEngine:
             final_norm=dense.pop(f"{pfx}.final_layernorm.weight").to(self.dtype).contiguous(),
         )
 
-    def _try_load_contiguous_expert_slab(
+    def _probe_contiguous_expert_slab(
         self,
         mpath: Path,
         bulk: Drama3BulkLoader,
         weight_map: dict[str, str],
         keys_by_proj: dict[str, list[str]],
         expected_dtype: torch.dtype,
-    ) -> dict[str, torch.Tensor] | None:
-        """Fast path: load `3 * E` fixed-size expert tensors in ONE contiguous GPU DMA slab."""
+    ) -> tuple[Path, int, int, int, dict[str, list[int]], dict[str, tuple[int, ...]]] | None:
+        """Check whether `3 * E` expert tensors form one contiguous fixed-grid slab; return metadata without I/O."""
         all_keys = [k for klist in keys_by_proj.values() for k in klist]
         shards = {weight_map[k] for k in all_keys}
         if len(shards) != 1:
@@ -1160,35 +1362,153 @@ class Drama3NativeEngine:
         total_bytes = len(all_keys) * item_bytes
         if hi - lo != total_bytes:
             return None
-        # Verify every slice sits on an exact `item_bytes` grid offset from `lo`
         if any((hdr[k]["data_offsets"][0] - lo) % item_bytes != 0 for k in all_keys):
             return None
+        slots_by_proj = {
+            proj: [(hdr[k]["data_offsets"][0] - lo) // item_bytes for k in klist]
+            for proj, klist in keys_by_proj.items()
+        }
+        shapes_by_proj = {proj: tuple(hdr[klist[0]]["shape"]) for proj, klist in keys_by_proj.items()}
+        return (shard_path, base + lo, total_bytes, item_bytes // elem_size, slots_by_proj, shapes_by_proj)
 
-        elems_per_item = item_bytes // elem_size
-        slab = bulk.load_raw_span(shard_path, base + lo, total_bytes, (len(all_keys), elems_per_item), expected_dtype)
-        all_slot_indices: list[int] = []
-        proj_bounds: list[tuple[str, int, int, tuple[int, ...]]] = []
-        cur = 0
-        for proj, klist in keys_by_proj.items():
-            all_slot_indices.extend((hdr[k]["data_offsets"][0] - lo) // item_bytes for k in klist)
-            proj_bounds.append((proj, cur, cur + len(klist), tuple(hdr[klist[0]]["shape"])))
-            cur += len(klist)
-        idx_gpu = torch.tensor(all_slot_indices, dtype=torch.int64, device=self.device)
-        ordered = slab.index_select(0, idx_gpu)
+    def _materialize_interleaved_slab(
+        self,
+        info: tuple[Path, int, int, int, dict[str, list[int]], dict[str, tuple[int, ...]]],
+        bulk: Drama3BulkLoader,
+        expected_dtype: torch.dtype,
+        work_stream: Any = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """DMA one contiguous `3 * E` slab to GPU and produce `(w13_interleaved, w2)` in ONE `index_select` each.
+
+        Avoids the previous double-copy (`slab -> ordered` + `torch.stack((gate, up), dim=2).contiguous()`),
+        saving ~670 MiB of VRAM copy traffic per layer (~26.8 GiB across 40 layers)!
+        """
+        shard_path, abs_off, total_bytes, elems_per_item, slots_by_proj, shapes_by_proj = info
+        n_exp = len(slots_by_proj["gate_proj"])
+        inter, cols_13 = shapes_by_proj["gate_proj"]
+        d_rows, cols_2 = shapes_by_proj["down_proj"]
+
+        slab = bulk.load_raw_span(
+            shard_path,
+            abs_off,
+            total_bytes,
+            (3 * n_exp, elems_per_item),
+            expected_dtype,
+        )
+        ctx = _CudaStreamCtx(self.device, work_stream) if (self.device.type == "cuda" and work_stream is not None) else _NullCtx()
+        with ctx:
+            row_arange = torch.arange(inter, dtype=torch.int64, device=self.device)
+            g_slots = torch.tensor(slots_by_proj["gate_proj"], dtype=torch.int64, device=self.device)[:, None] * inter + row_arange[None, :]
+            u_slots = torch.tensor(slots_by_proj["up_proj"], dtype=torch.int64, device=self.device)[:, None] * inter + row_arange[None, :]
+            w13_row_idx = torch.stack((g_slots, u_slots), dim=2).reshape(-1)
+            w13 = slab.view(3 * n_exp * inter, cols_13).index_select(0, w13_row_idx).view(n_exp, 2 * inter, cols_13)
+
+            d_slots = torch.tensor(slots_by_proj["down_proj"], dtype=torch.int64, device=self.device)
+            w2 = slab.index_select(0, d_slots).view(n_exp, d_rows, cols_2)
+        if work_stream is not None:
+            work_stream.synchronize()
         del slab
-        result: dict[str, torch.Tensor] = {}
-        for proj, s0, s1, shape0 in proj_bounds:
-            result[proj] = ordered[s0:s1].view(s1 - s0, *shape0)
-        return result
+        return w13, w2
 
-    def _load_layer_experts(
+    def _load_all_layers_experts_monotonic(
+        self,
+        mpath: Path,
+        bulk: Drama3BulkLoader,
+        weight_map: dict[str, str],
+        g2_scalars: dict[str, float],
+    ) -> None:
+        cfg = self.cfg
+        n_exp = cfg.num_experts
+        if cfg.quant_kind == "nvfp4":
+            # Probe all 40 layers' contiguous `weight_scale` and `weight` slabs upfront (pure cached JSON header lookup)
+            tasks_by_shard: dict[str, list[tuple[int, str, Any, torch.dtype]]] = collections.defaultdict(list)
+            fallback_layers: list[int] = []
+            for l_idx, lw in enumerate(self.backbone_layers):
+                epfx = f"model.language_model.layers.{l_idx}.mlp.experts"
+                w_keys = {
+                    proj: [f"{epfx}.{e}.{proj}.weight" for e in range(n_exp)]
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                }
+                s_keys = {
+                    proj: [f"{epfx}.{e}.{proj}.weight_scale" for e in range(n_exp)]
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                }
+                w_info = self._probe_contiguous_expert_slab(mpath, bulk, weight_map, w_keys, torch.uint8)
+                s_info = self._probe_contiguous_expert_slab(mpath, bulk, weight_map, s_keys, torch.float8_e4m3fn)
+                if w_info is None or s_info is None:
+                    fallback_layers.append(l_idx)
+                    continue
+                tasks_by_shard[str(s_info[0])].append((s_info[1], "scale", (l_idx, s_info), torch.float8_e4m3fn))
+                tasks_by_shard[str(w_info[0])].append((w_info[1], "weight", (l_idx, w_info), torch.uint8))
+
+                # Bind `w13_global` `[E, 2]` and `w2_global` `[E]` directly from pre-unpacked CPU floats
+                g2_keys = [
+                    f"{epfx}.{e}.{proj}.weight_scale_2"
+                    for e in range(n_exp)
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                ]
+                if not all(k in g2_scalars for k in g2_keys):
+                    g2_scalars.update(self._load_f32_scalars_across_shards(mpath, bulk, weight_map, g2_keys))
+                w13_g = [[g2_scalars[f"{epfx}.{e}.gate_proj.weight_scale_2"], g2_scalars[f"{epfx}.{e}.up_proj.weight_scale_2"]] for e in range(n_exp)]
+                w2_g = [g2_scalars[f"{epfx}.{e}.down_proj.weight_scale_2"] for e in range(n_exp)]
+                lw.w13_global = torch.tensor(w13_g, dtype=torch.float32, device=self.device)
+                lw.w2_global = torch.tensor(w2_g, dtype=torch.float32, device=self.device)
+
+            # Stream up to 5 shards concurrently (each shard reads strictly forward `0 -> EOF`!)
+            # so Modal Volume FUSE pipelines across all backing shard objects simultaneously!
+            def _run_shard_tasks(shard_tasks: list[tuple[int, str, Any, torch.dtype]]) -> None:
+                shard_tasks.sort(key=lambda item: item[0])
+                w_stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+                for _off, kind, (l_idx, info), dt in shard_tasks:
+                    w13_t, w2_t = self._materialize_interleaved_slab(info, bulk, dt, work_stream=w_stream)
+                    lw = self.backbone_layers[l_idx]
+                    if kind == "scale":
+                        lw.w13_scale = w13_t
+                        lw.w2_scale = w2_t
+                    else:
+                        lw.w13_packed = w13_t
+                        lw.w2_packed = w2_t
+
+            if len(tasks_by_shard) > 1:
+                max_par = min(5, len(tasks_by_shard))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_par, thread_name_prefix="drama3-shard") as spool:
+                    sfuts = [spool.submit(_run_shard_tasks, stasks) for _s, stasks in sorted(tasks_by_shard.items())]
+                    for sf in sfuts:
+                        sf.result()
+            else:
+                for stasks in tasks_by_shard.values():
+                    _run_shard_tasks(stasks)
+
+            for l_idx in fallback_layers:
+                self._load_layer_experts_fallback(mpath, bulk, weight_map, l_idx, self.backbone_layers[l_idx], g2_scalars)
+            return
+
+        for l_idx, lw in enumerate(self.backbone_layers):
+            self._load_layer_experts_fallback(mpath, bulk, weight_map, l_idx, lw, g2_scalars)
+
+    @staticmethod
+    def _load_f32_scalars_across_shards(
+        mpath: Path,
+        bulk: Drama3BulkLoader,
+        weight_map: dict[str, str],
+        keys: list[str],
+    ) -> dict[str, float]:
+        by_shard: dict[str, list[str]] = collections.defaultdict(list)
+        for k in keys:
+            by_shard[weight_map[k]].append(k)
+        out: dict[str, float] = {}
+        for shard, skeys in by_shard.items():
+            out.update(bulk.load_f32_scalars_cpu(mpath / shard, skeys))
+        return out
+
+    def _load_layer_experts_fallback(
         self,
         mpath: Path,
         bulk: Drama3BulkLoader,
         weight_map: dict[str, str],
         layer_idx: int,
         lw: BackboneLayerWeights,
-        preloaded_scalars: dict[str, torch.Tensor] | None = None,
+        g2_scalars: dict[str, float] | None = None,
     ) -> None:
         cfg = self.cfg
         n_exp = cfg.num_experts
@@ -1210,40 +1530,23 @@ class Drama3NativeEngine:
                 for e in range(n_exp)
                 for proj in ("gate_proj", "up_proj", "down_proj")
             ]
-
-            w_slabs = self._try_load_contiguous_expert_slab(mpath, bulk, weight_map, w_keys, torch.uint8)
-            s_slabs = self._try_load_contiguous_expert_slab(mpath, bulk, weight_map, s_keys, torch.float8_e4m3fn)
-
-            if w_slabs is None or s_slabs is None:
-                fallback = self._load_keys_across_shards(
-                    mpath,
-                    bulk,
-                    weight_map,
-                    [*(k for kl in w_keys.values() for k in kl), *(k for kl in s_keys.values() for k in kl)],
-                )
-                w_slabs = {
-                    proj: torch.stack([fallback.pop(k) for k in w_keys[proj]], dim=0)
-                    for proj in ("gate_proj", "up_proj", "down_proj")
-                }
-                s_slabs = {
-                    proj: torch.stack([fallback.pop(k) for k in s_keys[proj]], dim=0)
-                    for proj in ("gate_proj", "up_proj", "down_proj")
-                }
-
-            if preloaded_scalars is not None and all(k in preloaded_scalars for k in g2_keys):
-                g2_src = preloaded_scalars
-                pop_g2 = True
-            else:
-                g2_src = self._load_keys_across_shards(mpath, bulk, weight_map, g2_keys)
-                pop_g2 = False
-            get_fn = g2_src.pop if pop_g2 else g2_src.__getitem__
-            gate_g2 = torch.stack([get_fn(f"{epfx}.{e}.gate_proj.weight_scale_2").float().reshape(()) for e in range(n_exp)])
-            up_g2 = torch.stack([get_fn(f"{epfx}.{e}.up_proj.weight_scale_2").float().reshape(()) for e in range(n_exp)])
-            down_g2 = torch.stack([get_fn(f"{epfx}.{e}.down_proj.weight_scale_2").float().reshape(()) for e in range(n_exp)])
-            if not pop_g2:
-                g2_src.clear()
-
-            # Interleave `[gate, up]` along output rows -> `[E, 2 * inter, hidden // 2]`
+            fallback = self._load_keys_across_shards(
+                mpath,
+                bulk,
+                weight_map,
+                [*(k for kl in w_keys.values() for k in kl), *(k for kl in s_keys.values() for k in kl)],
+            )
+            w_slabs = {
+                proj: torch.stack([fallback.pop(k) for k in w_keys[proj]], dim=0)
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            }
+            s_slabs = {
+                proj: torch.stack([fallback.pop(k) for k in s_keys[proj]], dim=0)
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            }
+            scalars = g2_scalars if (g2_scalars is not None and all(k in g2_scalars for k in g2_keys)) else self._load_f32_scalars_across_shards(mpath, bulk, weight_map, g2_keys)
+            w13_g = [[scalars[f"{epfx}.{e}.gate_proj.weight_scale_2"], scalars[f"{epfx}.{e}.up_proj.weight_scale_2"]] for e in range(n_exp)]
+            w2_g = [scalars[f"{epfx}.{e}.down_proj.weight_scale_2"] for e in range(n_exp)]
             lw.w13_packed = (
                 torch.stack((w_slabs["gate_proj"], w_slabs["up_proj"]), dim=2)
                 .reshape(n_exp, 2 * inter, hidden // 2)
@@ -1254,10 +1557,10 @@ class Drama3NativeEngine:
                 .reshape(n_exp, 2 * inter, hidden // 16)
                 .contiguous()
             )
-            lw.w13_global = torch.stack((gate_g2, up_g2), dim=-1).contiguous()
+            lw.w13_global = torch.tensor(w13_g, dtype=torch.float32, device=self.device)
             lw.w2_packed = w_slabs["down_proj"].contiguous()
             lw.w2_scale = s_slabs["down_proj"].contiguous()
-            lw.w2_global = down_g2.contiguous()
+            lw.w2_global = torch.tensor(w2_g, dtype=torch.float32, device=self.device)
             return
 
         if cfg.quant_kind == "fp8":
@@ -1270,8 +1573,10 @@ class Drama3NativeEngine:
                 for e in range(n_exp)
                 for proj in ("gate_proj", "up_proj", "down_proj")
             ]
-            w_slabs = self._try_load_contiguous_expert_slab(mpath, bulk, weight_map, w_keys, torch.float8_e4m3fn)
-            if w_slabs is None:
+            w_info = self._probe_contiguous_expert_slab(mpath, bulk, weight_map, w_keys, torch.float8_e4m3fn)
+            if w_info is not None:
+                lw.w13_packed, lw.w2_packed = self._materialize_interleaved_slab(w_info, bulk, torch.float8_e4m3fn)
+            else:
                 fallback = self._load_keys_across_shards(
                     mpath, bulk, weight_map, [k for kl in w_keys.values() for k in kl]
                 )
@@ -1279,12 +1584,13 @@ class Drama3NativeEngine:
                     proj: torch.stack([fallback.pop(k) for k in w_keys[proj]], dim=0)
                     for proj in ("gate_proj", "up_proj", "down_proj")
                 }
+                lw.w13_packed = (
+                    torch.stack((w_slabs["gate_proj"], w_slabs["up_proj"]), dim=2)
+                    .reshape(n_exp, 2 * inter, hidden)
+                    .contiguous()
+                )
+                lw.w2_packed = w_slabs["down_proj"].contiguous()
             s_map = self._load_keys_across_shards(mpath, bulk, weight_map, s_keys)
-            lw.w13_packed = (
-                torch.stack((w_slabs["gate_proj"], w_slabs["up_proj"]), dim=2)
-                .reshape(n_exp, 2 * inter, hidden)
-                .contiguous()
-            )
             lw.w13_scale = torch.stack(
                 [
                     torch.cat(
@@ -1298,7 +1604,6 @@ class Drama3NativeEngine:
                 ],
                 dim=0,
             ).contiguous()
-            lw.w2_packed = w_slabs["down_proj"].contiguous()
             lw.w2_scale = torch.stack(
                 [s_map[f"{epfx}.{e}.down_proj.weight_scale_inv"].float() for e in range(n_exp)],
                 dim=0,

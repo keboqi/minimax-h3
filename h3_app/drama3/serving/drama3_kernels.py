@@ -56,7 +56,8 @@ def gemma_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> 
         orig_shape = x.shape
         if x.ndim == 2:
             bsz, heads = orig_shape[0], 1
-            sx_b, sx_h = x.stride(0), 0
+            # Pass `sx_h = dim` (divisible by 16; multiplied by `h == 0`) to avoid a separate `sx_h == 0` compile
+            sx_b, sx_h = x.stride(0), dim
         else:
             bsz, heads = orig_shape[0], orig_shape[1]
             sx_b, sx_h = x.stride(0), x.stride(1)
@@ -70,7 +71,6 @@ def gemma_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> 
                 sx_b,
                 sx_h,
                 eps,
-                heads,
                 dim,
                 block_d,
             )
@@ -102,8 +102,8 @@ def rms_norm_gated(
         orig_shape = x.shape
         if x.ndim == 2:
             bsz, heads = orig_shape[0], 1
-            sx_b, sx_h = x.stride(0), 0
-            sg_b, sg_h = gate.stride(0), 0
+            sx_b, sx_h = x.stride(0), dim
+            sg_b, sg_h = gate.stride(0), dim
         else:
             bsz, heads = orig_shape[0], orig_shape[1]
             sx_b, sx_h = x.stride(0), x.stride(1)
@@ -121,7 +121,6 @@ def rms_norm_gated(
                 sg_b,
                 sg_h,
                 eps,
-                heads,
                 dim,
                 block_d,
             )
@@ -179,7 +178,6 @@ def apply_partial_rope(
                 x.stride(0),
                 x.stride(1),
                 cos.stride(0),
-                heads,
                 head_dim,
                 rotary_dim,
                 half,
@@ -636,20 +634,20 @@ if HAS_TRITON:
         sx_b,
         sx_h,
         eps,
-        H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         """Fused single-pass `(1.0 + weight) * rms_norm(x)` supporting strided 2D/3D views."""
         b = tl.program_id(1)
         h = tl.program_id(0)
+        num_h = tl.num_programs(0)
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
         x = tl.load(X + b * sx_b + h * sx_h + cols, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / float(D) + eps)
         y = x * inv_rms * (1.0 + w)
-        tl.store(Out + (b * H + h) * D + cols, y.to(Out.dtype.element_ty), mask=mask)
+        tl.store(Out + (b * num_h + h) * D + cols, y.to(Out.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _rms_norm_gated_kernel(
@@ -662,13 +660,13 @@ if HAS_TRITON:
         sg_b,
         sg_h,
         eps,
-        H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         """Fused single-pass `weight * rms_norm(x) * silu(gate)` supporting strided views."""
         b = tl.program_id(1)
         h = tl.program_id(0)
+        num_h = tl.num_programs(0)
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
         x = tl.load(X + b * sx_b + h * sx_h + cols, mask=mask, other=0.0).to(tl.float32)
@@ -677,7 +675,7 @@ if HAS_TRITON:
         inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / float(D) + eps)
         silu_g = g * tl.sigmoid(g)
         y = (x * inv_rms * w) * silu_g
-        tl.store(Out + (b * H + h) * D + cols, y.to(Out.dtype.element_ty), mask=mask)
+        tl.store(Out + (b * num_h + h) * D + cols, y.to(Out.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _partial_rope_kernel(
@@ -689,7 +687,6 @@ if HAS_TRITON:
         sx_b,
         sx_h,
         cos_row_stride,
-        H: tl.constexpr,
         D: tl.constexpr,
         ROT_DIM: tl.constexpr,
         HALF: tl.constexpr,
@@ -699,9 +696,10 @@ if HAS_TRITON:
         """Fused NeoX / interleaved partial RoPE + tail passthrough on strided `[B, H, D]`."""
         b = tl.program_id(1)
         h = tl.program_id(0)
+        num_h = tl.num_programs(0)
         pos = tl.load(Positions + b).to(tl.int64)
         x_base = X + b * sx_b + h * sx_h
-        out_base = Out + (b * H + h) * D
+        out_base = Out + (b * num_h + h) * D
         k = tl.arange(0, HALF)
         c = tl.load(Cos + pos * cos_row_stride + k).to(tl.float32)
         s = tl.load(Sin + pos * cos_row_stride + k).to(tl.float32)

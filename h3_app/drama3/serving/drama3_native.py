@@ -245,6 +245,10 @@ def save_hot_files_manifest(cache_root: Path | None) -> Path | None:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fp:
                 json.dump({"version": 1, "python": sys.executable, "files": files}, fp)
+            try:
+                os.chmod(tmp_name, 0o644)
+            except OSError:
+                pass
             os.replace(tmp_name, dest)
         finally:
             if os.path.exists(tmp_name):
@@ -257,12 +261,105 @@ def save_hot_files_manifest(cache_root: Path | None) -> Path | None:
         return None
 
 
+def _effective_cpu_count() -> int:
+    """Detect effective container vCPU quota (cgroup v2/v1) so `cpu=1` containers aren't oversubscribed."""
+    host = os.cpu_count() or 4
+    for quota_p, period_p in (
+        (Path("/sys/fs/cgroup/cpu.max"), None),
+        (Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"), Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")),
+    ):
+        try:
+            if period_p is None and quota_p.is_file():
+                parts = quota_p.read_text(encoding="utf-8").strip().split()
+                if len(parts) == 2 and parts[0] != "max":
+                    q, p = int(parts[0]), int(parts[1])
+                    if q > 0 and p > 0:
+                        return max(1, min(host, (q + p - 1) // p))
+            elif period_p is not None and quota_p.is_file() and period_p.is_file():
+                q = int(quota_p.read_text(encoding="utf-8").strip())
+                p = int(period_p.read_text(encoding="utf-8").strip())
+                if q > 0 and p > 0:
+                    return max(1, min(host, (q + p - 1) // p))
+        except (OSError, ValueError):
+            pass
+    return host
+
+
 def _default_stage1_workers() -> int:
-    return min(24, max(8, (os.cpu_count() or 8) * 2))
+    # Modal allows containers to burst CPU freely even when `cpu=1` soft reservation is set.
+    if os.environ.get("H3_MODAL_COMMIT_VOLUME", "").strip():
+        return 24
+    cpus = _effective_cpu_count()
+    return min(24, max(2, cpus * 2))
+
+
+def _discover_fallback_hot_files() -> list[str]:
+    """Discover hot runtime `.so`/`.pyc` files on first boot before `drama3_hot_files.json` exists.
+
+    Deliberately skips heavy unused libraries (`cudnn`, `cusolver`, `cufft`, `nccl` > 1.1 GiB)
+    so Stage-1 prefetching only warms libraries `drama3-serve` actually loads!
+    """
+    exe = Path(os.path.abspath(sys.executable))
+    roots = {exe.parent.parent / "lib"}
+    try:
+        roots.add(Path(sys.prefix) / "lib")
+    except OSError:
+        pass
+    hot_nv = ("cublas", "cuda_runtime", "cuda_nvrtc", "nvjitlink", "curand", "cuda_cupti")
+    candidates: list[str] = []
+    for lib_root in roots:
+        if not lib_root.is_dir():
+            continue
+        for sp in lib_root.glob("python*/site-packages"):
+            for sub in (
+                sp / "torch" / "lib",
+                sp / "triton",
+                sp / "safetensors",
+                sp / "tokenizers",
+                sp / "fastapi",
+                sp / "starlette",
+                sp / "uvicorn",
+                sp / "pydantic",
+                sp / "pydantic_core",
+            ):
+                if sub.is_dir():
+                    for root, _, names in os.walk(sub):
+                        for n in names:
+                            if n.endswith(("libtorch_cuda.so", "libtorch_cpu.so", "libtorch.so", "libtorch_python.so", "libc10.so", "libc10_cuda.so")) or (
+                                sub.name != "lib" and (n.endswith((".so", ".pyc")) or ".so." in n)
+                            ):
+                                candidates.append(os.path.join(root, n))
+            nv_dir = sp / "nvidia"
+            if nv_dir.is_dir():
+                for pkg in nv_dir.iterdir():
+                    if any(tok in pkg.name for tok in hot_nv):
+                        for root, _, names in os.walk(pkg):
+                            for n in names:
+                                if n.endswith(".so") or ".so." in n:
+                                    candidates.append(os.path.join(root, n))
+    return candidates
+
+
+def _is_runtime_page_cached() -> bool:
+    """Check in ~30 us whether `libtorch_cpu.so` is already resident (e.g. Modal ComfyUI snapshot restore)."""
+    exe = Path(os.path.abspath(sys.executable))
+    for lib_root in (exe.parent.parent / "lib", Path(sys.prefix) / "lib"):
+        if not lib_root.is_dir():
+            continue
+        for cand in lib_root.glob("python*/site-packages/torch/lib/libtorch_cpu.so"):
+            if cand.is_file():
+                return is_file_page_cached(cand)
+    return False
 
 
 class Drama3ColdPrefetcher:
-    """Two-stage cold-disk prefetcher launched at `t = 0.000s` before `import torch`."""
+    """Pre-import cache warmer for compiled Triton/CUDA kernels and hot runtime `.so`/`.pyc` files.
+
+    On Modal (`/data` Volume separate from container rootfs `/usr/local`), once Stage 1 finishes
+    warming runtime libraries, up to `stage2_workers` threads also pre-warm the front of each
+    safetensors shard on `/data` during `import torch`, stopping immediately (`wait=False`) as soon
+    as `Drama3NativeEngine.load()` begins multi-shard direct-to-VRAM streaming.
+    """
 
     def __init__(
         self,
@@ -283,6 +380,7 @@ class Drama3ColdPrefetcher:
         self.stage2_bytes = 0
         self._lock = threading.Lock()
         self._has_preadv = hasattr(os, "preadv")
+        is_modal = bool(os.environ.get("H3_MODAL_COMMIT_VOLUME", "").strip())
 
         hot_entries: list[tuple[str, int]] = []
         seen: set[str] = set()
@@ -303,25 +401,34 @@ class Drama3ColdPrefetcher:
                     seen.add(p)
                     hot_entries.append((p, -1))
 
-        for mdir in (compile_cache_dir, cache_dir):
-            if mdir is None:
-                continue
-            mpath = mdir / HOT_FILES_MANIFEST
-            if not mpath.is_file():
-                continue
-            try:
-                data = json.loads(mpath.read_text(encoding="utf-8"))
-                recorded_py = str(data.get("python") or "").strip()
-                if recorded_py and recorded_py != sys.executable:
+        loaded_manifest = False
+        runtime_cached = _is_runtime_page_cached()
+        if not runtime_cached and (is_modal or _effective_cpu_count() >= 4):
+            for mdir in (compile_cache_dir, cache_dir):
+                if mdir is None:
                     continue
-                for item in data.get("files") or ():
-                    if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str):
-                        if item[0] not in seen:
-                            seen.add(item[0])
-                            hot_entries.append((item[0], int(item[1])))
-                break
-            except (OSError, ValueError, TypeError):
-                pass
+                mpath = mdir / HOT_FILES_MANIFEST
+                if not mpath.is_file():
+                    continue
+                try:
+                    data = json.loads(mpath.read_text(encoding="utf-8"))
+                    recorded_py = str(data.get("python") or "").strip()
+                    if recorded_py and os.path.abspath(recorded_py) != os.path.abspath(sys.executable):
+                        continue
+                    for item in data.get("files") or ():
+                        if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str):
+                            if item[0] not in seen:
+                                seen.add(item[0])
+                                hot_entries.append((item[0], int(item[1])))
+                    loaded_manifest = True
+                    break
+                except (OSError, ValueError, TypeError):
+                    pass
+            if not loaded_manifest:
+                for p in _discover_fallback_hot_files():
+                    if p not in seen:
+                        seen.add(p)
+                        hot_entries.append((p, -1))
 
         hot_chunk = 8 << 20
         self._stage1_queue: collections.deque[tuple[str, int, int]] = collections.deque()
@@ -332,29 +439,39 @@ class Drama3ColdPrefetcher:
                 for off in range(0, sz, hot_chunk):
                     self._stage1_queue.append((p, off, min(hot_chunk, sz - off)))
 
-        weight_files: list[Path] = [model_dir / "config.json", model_dir / "tokenizer.json"]
-        if cache_dir is not None and cache_dir.is_dir():
-            weight_files.extend(sorted(cache_dir.glob("codec_folded_*.safetensors")))
-        if not any(p.name.startswith("codec_folded_") for p in weight_files):
-            weight_files.append(model_dir / "codec.pth")
-        weight_files.extend(sorted(model_dir.glob("model*.safetensors")))
-
-        weight_chunk = 16 << 20
         self._stage2_queue: collections.deque[tuple[str, int, int]] = collections.deque()
-        for wp in weight_files:
-            if not wp.is_file():
-                continue
-            rp = os.path.realpath(wp)
-            try:
-                sz = os.path.getsize(rp)
-            except OSError:
-                continue
-            for off in range(0, sz, weight_chunk):
-                self._stage2_queue.append((rp, off, min(weight_chunk, sz - off)))
+        # On Modal (`/data` FUSE separate from `/usr/local` rootfs), pre-warm the front of each `/data`
+        # shard once Stage 1 drains so `/data` FUSE connections & block caches are hot before `Engine.load`.
+        if is_modal and stage2_workers > 0 and model_dir.is_dir():
+            weight_chunk = 16 << 20
+            front_cap = 256 << 20
+            front_files: list[Path] = [model_dir / "config.json", model_dir / "tokenizer.json", model_dir / "model.safetensors.index.json"]
+            if cache_dir is not None and cache_dir.is_dir():
+                front_files.extend(sorted(cache_dir.glob("codec_folded_*.safetensors")))
+            front_files.extend(sorted(model_dir.glob("model*.safetensors")))
+            for wp in front_files:
+                if not wp.is_file():
+                    continue
+                rp = os.path.realpath(wp)
+                try:
+                    sz = min(os.path.getsize(rp), front_cap)
+                except OSError:
+                    continue
+                for off in range(0, sz, weight_chunk):
+                    self._stage2_queue.append((rp, off, min(weight_chunk, sz - off)))
 
-        self._stage2_slots = threading.Semaphore(stage2_workers)
-        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=stage1_workers, thread_name_prefix="drama3-ra")
-        self._futures = [self._pool.submit(self._worker, weight_chunk) for _ in range(stage1_workers)]
+        self._stage2_slots = threading.Semaphore(max(1, stage2_workers))
+        self._run_stage2 = bool(self._stage2_queue)
+        total_items = len(self._stage1_queue) + len(self._stage2_queue)
+        workers = min(stage1_workers, max(1, total_items))
+        if total_items > 0:
+            self._pool: concurrent.futures.ThreadPoolExecutor | None = concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="drama3-ra"
+            )
+            self._futures = [self._pool.submit(self._worker, 16 << 20) for _ in range(workers)]
+        else:
+            self._pool = None
+            self._futures = []
 
     def _worker(self, max_buf: int) -> None:
         if not self._has_preadv:
@@ -401,7 +518,7 @@ class Drama3ColdPrefetcher:
                 except OSError:
                     pass
 
-            if self.stop_event.is_set() or not self._stage2_slots.acquire(blocking=False):
+            if not self._run_stage2 or self.stop_event.is_set() or not self._stage2_slots.acquire(blocking=False):
                 return
             try:
                 while not self.stop_event.is_set():
@@ -429,7 +546,10 @@ class Drama3ColdPrefetcher:
         self.stop_event.set()
         self._stage1_queue.clear()
         self._stage2_queue.clear()
-        self._pool.shutdown(wait=True, cancel_futures=True)
+        if self._pool is not None:
+            # Never block engine weight loading waiting on background readahead RPCs.
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
         gib = float(1 << 30)
         return (self.stage1_bytes / gib, self.stage2_bytes / gib)
 

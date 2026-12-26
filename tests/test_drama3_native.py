@@ -812,6 +812,67 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
             self.assertTrue((target / ".h3-complete").is_file())
             persist_spy.assert_called_once()
 
+    def test_venv_symlink_preserved_modal_skips_checkpoint_helper_and_row_slice_loader(self):
+        from h3_app.drama3.serving.drama3_engine import Drama3BulkLoader
+        from safetensors.torch import save_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Verify `resolve_drama3_native_python` preserves venv symlinks (`abspath`, never `.resolve()`)
+            #    and places any Modal fallback venv under persistent `data_dir / "venv"`.
+            fake_exe = str(root / "venv" / "bin" / "python")
+            with patch.object(native_server, "is_cpu_only", return_value=False), \
+                    patch.object(native_server.sys, "platform", "linux"), \
+                    patch.object(native_server.sys, "executable", fake_exe), \
+                    patch.object(native_server, "_python_supports_drama3_native", return_value=True):
+                chosen = native_server.resolve_drama3_native_python(root / "opt_h3", root / "data_d3")
+                self.assertEqual(str(chosen), os.path.abspath(fake_exe))
+
+            with patch.dict(os.environ, {"H3_MODAL_COMMIT_VOLUME": "minimax-h3-data"}, clear=False), \
+                    patch.object(native_server, "is_cpu_only", return_value=False), \
+                    patch.object(native_server.sys, "platform", "linux"), \
+                    patch.object(native_server, "_python_supports_drama3_native", return_value=False), \
+                    patch.object(native_server.worker_env, "prepare_venv", return_value=root / "data_d3/venv/bin/python") as pv_mock:
+                native_server.resolve_drama3_native_python(root / "opt_h3", root / "data_d3")
+                self.assertEqual(pv_mock.call_args.args[0], Path(os.path.abspath(root / "data_d3" / "venv")))
+
+            # 2. Verify Modal containers skip `checkpoint.prepare_helper` even outside SNAPSHOT_CAPTURE
+            runtime = SimpleNamespace(script_dir=root / "opt_h3", comfy_dir=root / "opt_h3" / "ComfyUI")
+            (runtime.script_dir).mkdir(parents=True, exist_ok=True)
+            with patch.dict(os.environ, {"H3_MODAL_COMMIT_VOLUME": "minimax-h3-data"}, clear=False):
+                ns = native_server.NativeServerSettings.from_environment(runtime)
+                srv = native_server.Drama3NativeServer(ns)
+                with patch.object(native_server.checkpoint, "prepare_helper") as prep_mock, \
+                        patch.object(native_server.subprocess, "Popen", return_value=MagicMock()):
+                    srv._start()
+                    srv.process = None
+                    if srv._log is not None:
+                        srv._log.close()
+                        srv._log = None
+                prep_mock.assert_not_called()
+
+            # 3. Verify `load_row_slices_2d` & `load_f32_scalars_cpu` match exact tensor values
+            st_path = root / "slice_test.safetensors"
+            mat = torch.arange(100 * 16, dtype=torch.float32).reshape(100, 16).to(torch.bfloat16)
+            save_file(
+                {
+                    "lm_head.weight": mat,
+                    "s0": torch.tensor(1.25, dtype=torch.float32),
+                    "s1": torch.tensor(-3.5, dtype=torch.float32),
+                },
+                str(st_path),
+            )
+            bulk = Drama3BulkLoader(torch.device("cpu"), chunk_bytes=4096, readers=4, slots=4)
+            try:
+                scalars = bulk.load_f32_scalars_cpu(st_path, ["s1", "s0"])
+                self.assertAlmostEqual(scalars["s0"], 1.25, places=6)
+                self.assertAlmostEqual(scalars["s1"], -3.5, places=6)
+                sliced = bulk.load_row_slices_2d(st_path, "lm_head.weight", [(3, 4), (20, 36)], out_dtype=torch.bfloat16)
+                expected = torch.cat((mat[3:4], mat[20:36]), dim=0)
+                torch.testing.assert_close(sliced, expected)
+            finally:
+                bulk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

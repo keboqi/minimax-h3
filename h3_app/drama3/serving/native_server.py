@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass, field
+import importlib.util
 from pathlib import Path
 import os
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from typing import Callable
@@ -56,14 +58,38 @@ _PROBED_PYTHON_CACHE: dict[str, bool] = {}
 
 
 def _python_supports_drama3_native(python_bin: str | Path) -> bool:
-    key = str(Path(python_bin).resolve())
+    # Preserve venv symlinks (`.../venv/bin/python`) via `abspath` instead of `.resolve()`,
+    # because `.resolve()` dereferences into the base Python dir and loses `pyvenv.cfg` / `site-packages`!
+    key = os.path.abspath(os.fspath(python_bin))
     cached = _PROBED_PYTHON_CACHE.get(key)
     if cached is not None:
         return cached
+    is_current = key == os.path.abspath(sys.executable)
+    if is_current:
+        # Fast in-process check (<1 ms): avoids spawning a throwaway subprocess that cold-imports
+        # `torch + triton + fastapi + uvicorn` (6-10s on fresh Modal container filesystems) twice!
+        required = ("torch", "triton", "safetensors", "tokenizers", "fastapi", "uvicorn", "numpy")
+        has_headers = any(
+            bool(sysconfig.get_path(k)) and (Path(sysconfig.get_path(k)) / "Python.h").is_file()
+            for k in ("include", "platinclude")
+        )
+        has_pkgs = all(importlib.util.find_spec(mod) is not None for mod in required)
+        if has_headers and has_pkgs:
+            if "torch" in sys.modules:
+                ok = bool(getattr(sys.modules["torch"].version, "cuda", None))
+            else:
+                # Confirm CUDA build via `torch/version.py` without importing `libtorch_cuda.so` into Gradio
+                spec = importlib.util.find_spec("torch")
+                ver_file = Path(spec.origin).with_name("version.py") if (spec and spec.origin) else None
+                ok = bool(ver_file and ver_file.is_file() and "cuda = None" not in ver_file.read_text(encoding="utf-8", errors="ignore"))
+            if ok:
+                _PROBED_PYTHON_CACHE[key] = True
+                return True
+
     probe = (
         "import pathlib, sysconfig, torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy; "
         "assert bool(torch.version.cuda); "
-        "assert (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file()"
+        "assert any((pathlib.Path(sysconfig.get_path(k) or '') / 'Python.h').is_file() for k in ('include', 'platinclude'))"
     )
     try:
         subprocess.run(
@@ -90,12 +116,17 @@ def resolve_drama3_native_python(
     """Return the CUDA Python interpreter for `drama3-serve` (zero-install host reuse or fallback venv)."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
-    if os.name != "posix":
+    if not sys.platform.startswith("linux"):
         raise H3Error("Native drama3-serve requires Linux with an NVIDIA CUDA GPU.")
     explicit_venv = os.getenv("H3_DRAMA3_NATIVE_VENV", "").strip()
     if not explicit_venv and _python_supports_drama3_native(sys.executable):
-        return Path(sys.executable).resolve()
-    venv_dir = Path(explicit_venv).resolve() if explicit_venv else (Path(script_dir) / ".venvs" / "drama3-serve").resolve()
+        return Path(os.path.abspath(sys.executable))
+    if explicit_venv:
+        venv_dir = Path(os.path.abspath(explicit_venv))
+    elif os.getenv("H3_MODAL_COMMIT_VOLUME", "").strip():
+        venv_dir = Path(os.path.abspath(Path(data_dir) / "venv"))
+    else:
+        venv_dir = Path(os.path.abspath(Path(script_dir) / ".venvs" / "drama3-serve"))
     return worker_env.prepare_venv(
         venv_dir,
         data_dir / "native_install.log",
@@ -312,7 +343,14 @@ class Drama3NativeServer(SglangOmniServer):
         env = self.server_env()
         self._checkpoint_helper = None
         self._checkpoint_baseline = 0
-        if not SNAPSHOT_CAPTURE.is_set() and self.cuda_checkpoint and settings.sleep_mode == "auto" and not self._sleep_disabled:
+        is_modal_container = bool(os.getenv("H3_MODAL_COMMIT_VOLUME", "").strip())
+        if (
+            not SNAPSHOT_CAPTURE.is_set()
+            and not is_modal_container
+            and self.cuda_checkpoint
+            and settings.sleep_mode == "auto"
+            and not self._sleep_disabled
+        ):
             try:
                 helper, ipc = checkpoint.prepare_helper(settings.cache_dir)
                 self._checkpoint_baseline = checkpoint.device_memory()[0]

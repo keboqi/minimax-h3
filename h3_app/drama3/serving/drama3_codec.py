@@ -451,6 +451,10 @@ def _atomic_write_text(dest: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
             fp.write(content)
+        try:
+            os.chmod(tmp_name, 0o644)
+        except OSError:
+            pass
         os.replace(tmp_name, dest)
     finally:
         if os.path.exists(tmp_name):
@@ -510,6 +514,10 @@ def ensure_folded_codec_safetensors(codec_pth: Path, cache_dir: Path | None = No
         os.close(fd)
         try:
             save_file(folded, tmp_name)
+            try:
+                os.chmod(tmp_name, 0o644)
+            except OSError:
+                pass
             os.replace(tmp_name, dest)
             _atomic_write_text(marker, fingerprint + "\n")
         finally:
@@ -573,6 +581,10 @@ class ReferenceCodesCache:
                     fd, tmp = tempfile.mkstemp(dir=str(self.cache_dir), prefix=".ref_", suffix=".tmp")
                     os.close(fd)
                     torch.save(clean, tmp)
+                    try:
+                        os.chmod(tmp, 0o644)
+                    except OSError:
+                        pass
                     os.replace(tmp, dest)
                 except OSError:
                     pass
