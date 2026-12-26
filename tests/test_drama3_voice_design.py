@@ -268,6 +268,21 @@ class ResidentAudioToolsTests(unittest.TestCase):
         self.release_all.assert_not_called()
         self.assertEqual(audio_tools.loaded_models(), {"voice_design", "stable_audio"})
 
+    def test_tight_local_gpu_restarts_worker_to_swap_models_without_comfy(self):
+        from h3_ui import application
+
+        with patch.dict(os.environ, {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "1"}, clear=False), \
+                patch("h3_gpu.detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)), \
+                patch.object(application, "unload_prompt_rewriter") as unload_rewriter, \
+                self.gpu(11000, 6000, 6000):
+            audio_tools.run("voice_design", {"text": "Hi"}, self.runtime, free_gpu=application.free_comfy_vram)
+            audio_tools.run("stable_audio", {"items": []}, self.runtime, free_gpu=application.free_comfy_vram)
+        unload_rewriter.assert_called_once()
+        self.assertEqual(len(FakeResident.instances), 2)
+        self.assertTrue(FakeResident.instances[0].stopped)
+        self.assertFalse(FakeResident.instances[1].stopped)
+        self.assertEqual(audio_tools.loaded_models(), {"stable_audio"})
+
     def test_a_full_gpu_frees_comfyui_first_then_sleeps_sglang(self):
         free_gpu = Mock()
         with self.gpu(1000, 20000):

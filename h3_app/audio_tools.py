@@ -128,8 +128,16 @@ def _worker_for(model: str, runtime, *, free_gpu, hf_token: str | None, evict: b
                                       logs / f"worker_{time.strftime('%Y%m%d-%H%M%S')}.log")
     elif model not in worker.loaded:
         ensure_weights(model, runtime, worker.python, worker.log_path, hf_token=hf_token)
-        if not _make_room(model, free_gpu, evict=evict):
-            return None
+        if not _make_room(model, free_gpu, evict=False):
+            if not evict:
+                return None
+            from h3_app.gpu_runtime import release_idle_servers
+
+            release_idle_servers()
+            python = worker.python
+            _SLOT.stop()
+            _SLOT.worker = ResidentWorker(python, models_dir(runtime),
+                                          logs / f"worker_{time.strftime('%Y%m%d-%H%M%S')}.log")
     return _SLOT.worker
 
 

@@ -694,6 +694,9 @@ def free_comfy_vram(timeout: float = 60.0) -> None:
     /free only queues flags. Unchanged global free VRAM is not acknowledgement:
     wait for ComfyUI's own reported Torch allocation to clear instead.
     """
+    if not comfy_enabled():
+        unload_prompt_rewriter()
+        return
     _require_gpu()
     unload_prompt_rewriter()
     wait_for_comfy()
