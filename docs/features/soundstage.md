@@ -133,11 +133,16 @@ their own. **Add speaker** and **Add sound** open a new slot.
 
 The bar at the bottom counts what still needs making before speaking, by name, and **Make the
 missing** makes every missing voice, then (for an Advanced script) every missing sound, in one
-job. Each clip lands in its slot as soon as it is made; the cards say what each slot is waiting
+job. Each clip lands in its slot after scoring. The cards say what each slot is waiting
 for, and **Interrupt** stops the job. One such job runs per project at a time, and like speaking
 it carries on if the page is closed.
 
 ### Take scoring
+
+Voice Design and SFX each group up to five slots per Google Decision request.
+Up to four requests run concurrently as groups become ready. Each speaker or
+cue keeps its own brief and winner. Background music prepares the track previews
+and loop joins in parallel, then compares all takes of the track in one request.
 
 Open **Score breakdown** to see the scores and weights used for a new take. The displayed
 total is rounded and limited to 0–100. Missing criteria are omitted and the remaining

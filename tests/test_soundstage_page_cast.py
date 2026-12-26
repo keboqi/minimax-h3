@@ -169,6 +169,41 @@ class CastFixture(unittest.TestCase):
 
 
 class SoundstagePageCastTests(CastFixture):
+    def test_grouped_cast_scoring_keeps_each_brief_transcript_and_duration(self):
+        from h3_app.llm import decisions
+        from h3_ui.soundstage.page_adapter import CastProgress, SlotProgress
+        from h3_ui.soundstage.page_audition import audition
+
+        clips = [str(write_wav(self.made / f"take{i}.wav", i)) for i in (1, 2)]
+        run = SimpleNamespace(stop_requested=False, slots={})
+        data = {"sound_0_duration": 1, "sound_1_duration": 2,
+                "voice_0_preview_text": "Hello", "voice_1_preview_text": "Goodbye"}
+
+        def generate(number):
+            frame = CastProgress(tuple(SlotProgress(kind, i, clips[number - 1], f"{i}/{number}")
+                                       for kind in ("voice", "sound") for i in range(2)))
+            yield frame
+            yield frame
+
+        def score(questions, blocks, **kwargs):
+            return {key: {"type": "score", "score": 4 if key in ("s0_match_1", "s1_match_2") else 1,
+                          "legend": dict.fromkeys(range(5))}
+                    for key in questions if "_match_" in key}
+
+        with (patch.object(decisions, "key_or_none", return_value="key"),
+              patch.object(decisions, "decide", side_effect=score) as decide):
+            frames = list(audition(generate, {"voice": 2, "sound": 2}, data, run, batch=True))
+        self.assertEqual(decide.call_count, 2)
+        winners = [slot for frame in frames for slot in frame.slots]
+        self.assertEqual(len(winners), 4)
+        for item in winners:
+            self.assertEqual([row["auto"] for row in item.takes], [item.slot == 0, item.slot == 1])
+            if item.kind == "voice":
+                self.assertEqual(item.transcript, f"{item.slot}/{item.slot + 1}")
+            else:
+                metrics = item.takes[item.slot]["breakdown"]["metrics"]
+                self.assertEqual(next(m["score"] for m in metrics if m["label"] == "Duration fit"), 100)
+
     def test_legacy_sound_slots_expand_and_preserve_overrides_on_open(self):
         script = "\n".join(f'<sound name="fx{i}">Effect {i}</sound>' for i in range(53))
         with self.store.edit_soundstage_project("Night Market") as data:
@@ -200,13 +235,18 @@ class SoundstagePageCastTests(CastFixture):
         second = write_wav(self.made / "second.wav", 0.8)
         with (patch("h3_app.stable_audio.generate_sound_references",
                     side_effect=[[first] * 3, [second] * 3, [first], [first]]) as make,
+              patch("h3_app.audio.decision_qc.evaluate_cast_slots",
+                    side_effect=lambda slots, **kw: [(paths[1], {"winner": {"score": 92}})
+                                                     for paths, _ in slots]) as grouped,
               patch("h3_app.audio.decision_qc.pick_best_sfx_take",
                     side_effect=lambda paths, **kw: (paths[1], {"winner": {"score": 92}})) as pick):
             self.ok(self.client.post(f"{API}/project/make", params=NAME,
                                      json={"target": "sounds", "regenerate_all": True}))
             self.assertIsNone(self.wait()["error"])
             before, _ = self.store.soundstage_project("Night Market")
-            self.assertEqual(pick.call_count, 3)
+            grouped.assert_called_once()
+            self.assertEqual(len(grouped.call_args.args[0]), 3)
+            pick.assert_not_called()
             self.ok(self.client.post(f"{API}/project/make", params=NAME,
                                      json={"target": "sounds", "slots": [1]}))
             run = self.wait()

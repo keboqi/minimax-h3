@@ -6,7 +6,9 @@ key is active, pickers return the first valid candidate and audit helpers return
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import contextvars
 from pathlib import Path
 import shutil
 import tempfile
@@ -122,13 +124,14 @@ def _weighted(metrics, bonus, penalty=0):
     return total + bonus + penalty, {"metrics": parts, "bonus": round(bonus, 1), "penalty": penalty}
 
 
-def _cue_measurements(path, *, music, seconds, folder, index, items):
+def _cue_measurements(path, *, music, seconds, folder, index, items, samples=None):
     """Measure the uncompressed length and present an actual end-to-start join for loops."""
     if not music and not seconds:
         return None
     try:
         rate = 24000
-        samples = pcm.load_audio_file(path, rate)
+        if samples is None:
+            samples = pcm.load_audio_file(path, rate)
         if not len(samples):
             return None
         if music:
@@ -227,6 +230,21 @@ def encode_compact_array(
     return pcm.write_wav(arr, target_sr, wav_path)
 
 
+def _cast_preview(path, dest, *, voice=False, measure=False):
+    """Decode once for the preview and the duration or loop check. Keep original takes intact."""
+    if measure or path.suffix.lower() == ".wav":
+        try:
+            samples = pcm.load_audio_file(path, 24000)
+            if len(samples):
+                preview = _audio_preview(samples, 24000, dest, bit_rate=96000 if voice else 48000)
+                return preview, samples
+        except (ValueError, H3Error, RuntimeError, OSError):
+            pass
+    if voice:
+        return write_compact_audio(path, dest, bitrate="96k"), None
+    return write_compact_audio(path, dest), None
+
+
 def pick_best_voice_candidate(
     candidates: Sequence[Any],
     *,
@@ -268,7 +286,7 @@ def pick_best_voice_candidate(
             for i, cand in enumerate(valid, start=1):
                 src_path = _media_path_of(cand)
                 assert src_path is not None
-                compact = write_compact_audio(src_path, tmp_dir / f"cand_{i}.mp3", bitrate="96k")
+                compact, _ = _cast_preview(src_path, tmp_dir / f"cand_{i}.mp3", voice=True)
                 raw_items.append(decisions.text(f"Candidate {i} audio:"))
                 raw_items.append(decisions.media_spec(compact))
                 questions[f"match_{i}"] = decisions.score(
@@ -295,60 +313,64 @@ def pick_best_voice_candidate(
 
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
             answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
-            best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
-
-            local_qs: list[float | None] = []
-            for cand in valid:
-                raw_q = cand.get("quality_score") if isinstance(cand, Mapping) else getattr(cand, "quality_score", None)
-                local_qs.append(float(raw_q) if raw_q is not None else None)
-            best_local_q = max((q for q in local_qs if q is not None), default=None)
-
-            scored: list[tuple[float, int, dict[str, Any]]] = []
-            for idx, _cand in enumerate(valid):
-                i = idx + 1
-                m_pct = _score_pct(answers.get(f"match_{i}"))
-                s_pct = _score_pct(answers.get(f"speech_{i}"))
-                clean_p = decisions.yes_probability(answers.get(f"clean_{i}"))
-                bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"candidate_{i}" else 0.0
-                identity = _score_pct(answers.get(f"identity_{i}"))
-                transcription = _score_pct(answers.get(f"transcription_{i}"))
-                gemini_total, breakdown = _weighted([
-                    ("Voice match", m_pct, 25), ("Voice identity consistency", identity, 20),
-                    ("Transcription accuracy", transcription, 15), ("Delivery", s_pct, 25),
-                    ("Cleanliness", clean_p * 100 if clean_p is not None else None, 15)], bonus)
-                local_q = local_qs[idx]
-                if local_q is not None:
-                    local_pct = max(0.0, min(100.0, local_q * 100.0))
-                    # Penalize candidates that failed local full-bandwidth / SNR / Heard-as ASR checks
-                    defect_penalty = 18.0 if (best_local_q is not None and best_local_q - local_q > 0.18) else 0.0
-                    total = 0.74 * gemini_total + 0.26 * local_pct - defect_penalty
-                else:
-                    total = gemini_total
-                meta = {
-                    "candidate_index": i, "breakdown": breakdown,
-                    "identity": identity, "transcription": transcription,
-                    "score": int(round(max(0.0, min(100.0, total)))),
-                    "match": m_pct,
-                    "speech": s_pct,
-                    "clean": round(clean_p * 100) if clean_p is not None else None,
-                    "chosen_best": best_choice == f"candidate_{i}",
-                    **({"local_quality": round(local_q, 4)} if local_q is not None else {}),
-                }
-                scored.append((total, idx, meta))
-
-            scored.sort(key=lambda item: item[0], reverse=True)
-            _, win_idx, win_meta = scored[0]
-            needs_reroll = all(m["score"] < 50 for _, _, m in scored)
-            return valid[win_idx], {
-                "model": decisions.MODEL,
-                "candidates_evaluated": len(valid),
-                "winner": win_meta,
-                "needs_reroll": needs_reroll,
-                "all": [m for _, _, m in scored],
-            }
+            return _voice_verdict(valid, answers)
     except Exception as exc:
         print(f"[audio:decision_qc] Voice Design candidate picker skipped ({exc})", flush=True)
         return valid[0], None
+
+
+def _voice_verdict(valid, answers):
+    best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
+
+    local_qs: list[float | None] = []
+    for cand in valid:
+        raw_q = cand.get("quality_score") if isinstance(cand, Mapping) else getattr(cand, "quality_score", None)
+        local_qs.append(float(raw_q) if raw_q is not None else None)
+    best_local_q = max((q for q in local_qs if q is not None), default=None)
+
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, _cand in enumerate(valid):
+        i = idx + 1
+        m_pct = _score_pct(answers.get(f"match_{i}"))
+        s_pct = _score_pct(answers.get(f"speech_{i}"))
+        clean_p = decisions.yes_probability(answers.get(f"clean_{i}"))
+        bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"candidate_{i}" else 0.0
+        identity = _score_pct(answers.get(f"identity_{i}"))
+        transcription = _score_pct(answers.get(f"transcription_{i}"))
+        gemini_total, breakdown = _weighted([
+            ("Voice match", m_pct, 25), ("Voice identity consistency", identity, 20),
+            ("Transcription accuracy", transcription, 15), ("Delivery", s_pct, 25),
+            ("Cleanliness", clean_p * 100 if clean_p is not None else None, 15)], bonus)
+        local_q = local_qs[idx]
+        if local_q is not None:
+            local_pct = max(0.0, min(100.0, local_q * 100.0))
+            # Penalize candidates that failed local full-bandwidth / SNR / Heard-as ASR checks
+            defect_penalty = 18.0 if (best_local_q is not None and best_local_q - local_q > 0.18) else 0.0
+            total = 0.74 * gemini_total + 0.26 * local_pct - defect_penalty
+        else:
+            total = gemini_total
+        meta = {
+            "candidate_index": i, "breakdown": breakdown,
+            "identity": identity, "transcription": transcription,
+            "score": int(round(max(0.0, min(100.0, total)))),
+            "match": m_pct,
+            "speech": s_pct,
+            "clean": round(clean_p * 100) if clean_p is not None else None,
+            "chosen_best": best_choice == f"candidate_{i}",
+            **({"local_quality": round(local_q, 4)} if local_q is not None else {}),
+        }
+        scored.append((total, idx, meta))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    _, win_idx, win_meta = scored[0]
+    needs_reroll = all(m["score"] < 50 for _, _, m in scored)
+    return valid[win_idx], {
+        "model": decisions.MODEL,
+        "candidates_evaluated": len(valid),
+        "winner": win_meta,
+        "needs_reroll": needs_reroll,
+        "all": [m for _, _, m in scored],
+    }
 
 
 def pick_best_sfx_take(
@@ -393,14 +415,28 @@ def pick_best_sfx_take(
             questions: dict[str, dict[str, Any]] = {}
             choice_opts: dict[str, str] = {}
             durations = {}
-            for i, take in enumerate(valid, start=1):
+
+            def prepare(i, take):
                 src_path = _media_path_of(take)
                 assert src_path is not None
-                compact = write_compact_audio(src_path, tmp_dir / f"sfx_{i}.mp3")
-                raw_items.append(decisions.text(f"{label} Variation {i}:"))
-                raw_items.append(decisions.media_spec(compact))
-                durations[i] = _cue_measurements(src_path, music=music, seconds=duration_seconds,
-                                                 folder=tmp_dir, index=i, items=raw_items)
+                compact, samples = _cast_preview(src_path, tmp_dir / f"sfx_{i}.mp3",
+                                                 measure=bool(music or duration_seconds))
+                items = [decisions.text(f"{label} Variation {i}:"), decisions.media_spec(compact)]
+                duration = _cue_measurements(src_path, music=music, seconds=duration_seconds,
+                                             folder=tmp_dir, index=i, items=items, samples=samples)
+                return items, duration
+
+            if music and len(valid) > 1:
+                # Prepare full tracks and loop joins concurrently but always label them in take order.
+                with ThreadPoolExecutor(max_workers=min(3, len(valid)), thread_name_prefix="music-preview") as pool:
+                    tasks = [pool.submit(contextvars.copy_context().run, prepare, i, take)
+                             for i, take in enumerate(valid, 1)]
+                    previews = [task.result() for task in tasks]
+            else:
+                previews = [prepare(i, take) for i, take in enumerate(valid, 1)]
+            for i, (items, duration) in enumerate(previews, 1):
+                raw_items.extend(items)
+                durations[i] = duration
                 if music:
                     questions[f"loop_{i}"] = decisions.score(
                         f"How smoothly does Variation {i} repeat from its end back to its beginning?", LOOP_LEVELS)
@@ -427,54 +463,137 @@ def pick_best_sfx_take(
 
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
             answers = decisions.decide(questions, blocks, key=resolved_key, timeout=60)
-            best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
-
-            scored: list[tuple[float, int, dict[str, Any]]] = []
-            no_vocal_probs: list[float | None] = []
-            for idx, _take in enumerate(valid):
-                i = idx + 1
-                m_pct = _score_pct(answers.get(f"match_{i}"))
-                clean_p = decisions.yes_probability(answers.get(f"no_vocals_{i}"))
-                no_vocal_probs.append(clean_p)
-                vocal_penalty = -35.0 if (clean_p is not None and clean_p < 0.5) else 0.0
-                bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"var_{i}" else 0.0
-                timing = _score_pct(answers.get(f"timing_{i}"))
-                loop = _score_pct(answers.get(f"loop_{i}"))
-                metrics = [("Musical fit" if music else "Prompt match", m_pct, 45),
-                           ("Cleanliness", clean_p * 100 if clean_p is not None else None, 25)]
-                if music:
-                    metrics.append(("Loop seamlessness", loop, 30))
-                elif duration_seconds:
-                    metrics.extend([("Duration fit", durations[i], 10), ("Cue timing", timing, 20)])
-                else:
-                    metrics = [("Prompt match", m_pct, 55), ("Cleanliness", clean_p * 100 if clean_p is not None else None, 45)]
-                total, breakdown = _weighted(metrics, bonus, vocal_penalty)
-                scored.append((
-                    total,
-                    idx,
-                    {
-                        "variation": i, "breakdown": breakdown,
-                        "duration_fit": durations[i], "timing": timing, "loop": loop,
-                        "score": int(round(max(0.0, min(100.0, total)))),
-                        "match": m_pct,
-                        "clean": round(clean_p * 100) if clean_p is not None else None,
-                    },
-                ))
-
-            scored.sort(key=lambda item: item[0], reverse=True)
-            _, win_idx, win_meta = scored[0]
-            usable_probs = [p for p in no_vocal_probs if p is not None]
-            needs_reroll = bool(usable_probs) and all(p < 0.5 for p in usable_probs)
-            return valid[win_idx], {
-                "model": decisions.MODEL,
-                "variations_evaluated": len(valid),
-                "winner": win_meta,
-                "needs_reroll": needs_reroll,
-                "all": [m for _, _, m in scored],
-            }
+            return _sfx_verdict(valid, answers, music, duration_seconds, durations)
     except Exception as exc:
         print(f"[audio:decision_qc] SFX take picker skipped ({exc})", flush=True)
         return valid[0], None
+
+
+def _sfx_verdict(valid, answers, music, duration_seconds, durations):
+    best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
+
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    no_vocal_probs: list[float | None] = []
+    for idx, _take in enumerate(valid):
+        i = idx + 1
+        m_pct = _score_pct(answers.get(f"match_{i}"))
+        clean_p = decisions.yes_probability(answers.get(f"no_vocals_{i}"))
+        no_vocal_probs.append(clean_p)
+        vocal_penalty = -35.0 if (clean_p is not None and clean_p < 0.5) else 0.0
+        bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"var_{i}" else 0.0
+        timing = _score_pct(answers.get(f"timing_{i}"))
+        loop = _score_pct(answers.get(f"loop_{i}"))
+        metrics = [("Musical fit" if music else "Prompt match", m_pct, 45),
+                   ("Cleanliness", clean_p * 100 if clean_p is not None else None, 25)]
+        if music:
+            metrics.append(("Loop seamlessness", loop, 30))
+        elif duration_seconds:
+            metrics.extend([("Duration fit", durations[i], 10), ("Cue timing", timing, 20)])
+        else:
+            metrics = [("Prompt match", m_pct, 55), ("Cleanliness", clean_p * 100 if clean_p is not None else None, 45)]
+        total, breakdown = _weighted(metrics, bonus, vocal_penalty)
+        scored.append((
+            total,
+            idx,
+            {
+                "variation": i, "breakdown": breakdown,
+                "duration_fit": durations[i], "timing": timing, "loop": loop,
+                "score": int(round(max(0.0, min(100.0, total)))),
+                "match": m_pct,
+                "clean": round(clean_p * 100) if clean_p is not None else None,
+            },
+        ))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    _, win_idx, win_meta = scored[0]
+    usable_probs = [p for p in no_vocal_probs if p is not None]
+    needs_reroll = bool(usable_probs) and all(p < 0.5 for p in usable_probs)
+    return valid[win_idx], {
+        "model": decisions.MODEL,
+        "variations_evaluated": len(valid),
+        "winner": win_meta,
+        "needs_reroll": needs_reroll,
+        "all": [m for _, _, m in scored],
+    }
+
+
+def evaluate_cast_slots(slots, *, voice):
+    """Compare independent briefs in one request. Slot and take numbers are local to this batch."""
+    fallback = [(paths[0], None) for paths, _ in slots]
+    key = decisions.key_or_none("")
+    if not key:
+        return fallback
+    rubrics = {
+        "match": ("Voice match", VOICE_MATCH_LEVELS),
+        "identity": ("Voice identity consistency", IDENTITY_LEVELS),
+        "transcription": ("Word accuracy", TRANSCRIPTION_LEVELS),
+        "speech": ("Studio delivery", VOICE_SPEECH_LEVELS),
+    } if voice else {
+        "match": ("Prompt match", SFX_MATCH_LEVELS),
+        "timing": ("Cue timing", TIMING_LEVELS),
+    }
+    header = ["Each slot has its own brief. Judge and rank takes only within their slot.",
+              "Use these levels from 1 to 5 for each score."]
+    if voice:
+        header.extend([
+            "Require dry close-miked studio speech with steady volume, even for characters using a radio.",
+            "Judge identity throughout each take independently of emotion. Each speaker may sound different.",
+            "Transcribe by ear and check names, numbers, omissions and additions against the preview. "
+            "Ignore punctuation and unspoken stage directions.",
+        ])
+    for name, levels in rubrics.values():
+        header.append(name + ": " + " ".join(f"{j}. {level}" for j, level in enumerate(levels, 1)))
+    items = [decisions.text("\n".join(header))]
+    questions, durations = {}, {}
+    try:
+        with ExitStack() as stack:
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-cast-score-")))
+            for n, (paths, brief) in enumerate(slots):
+                slot = f"Slot {n + 1}"
+                target = f"{slot}: {brief['description'][:800]}"
+                if voice:
+                    target += f"\nLanguage: {brief['language']}\nPreview: {brief['preview'][:500]}"
+                else:
+                    target += f"\nDuration: {brief['duration']} seconds. Respect intentional pauses."
+                items.append(decisions.text(target))
+                choices = {}
+                durations[n] = {}
+                for i, path in enumerate(paths, 1):
+                    label = f"{slot} take {i}"
+                    preview, samples = _cast_preview(Path(path), folder / f"{n}_{i}.mp3",
+                                                     voice=voice, measure=not voice)
+                    seconds = len(samples) / 24000 if samples is not None else None
+                    items.extend([decisions.text(label), decisions.media_spec(preview, duration_s=seconds)])
+                    for metric, (name, levels) in rubrics.items():
+                        if metric == "transcription" and not brief["preview"]:
+                            continue
+                        questions[f"s{n}_{metric}_{i}"] = decisions.score(
+                            f"{label}: {name} level?", [str(j + 1) for j in range(len(levels))])
+                    if voice:
+                        questions[f"s{n}_clean_{i}"] = decisions.yes_no(
+                            f"Is {label} clean full-bandwidth speech in the target language with no filtering, "
+                            "fading, noise, reverb, music, garbling or cutoff?")
+                        choices[f"candidate_{i}"] = label
+                    else:
+                        durations[n][i] = _cue_measurements(Path(path), music=False, seconds=brief["duration"],
+                                                           folder=folder, index=i, items=items, samples=samples)
+                        questions[f"s{n}_no_vocals_{i}"] = decisions.yes_no(
+                            f"Is {label} free of unwanted speech, vocals, harsh noise and clipping?")
+                        choices[f"var_{i}"] = label
+                if len(choices) > 1:
+                    questions[f"s{n}_best"] = decisions.choice(
+                        f"Which take of {slot} is cleanest and best matches its brief?", choices)
+            blocks = decisions.prepare_input_blocks(items, key=key, stack=stack)
+            answers = decisions.decide(questions, blocks, key=key, timeout=90)
+            for n, (paths, brief) in enumerate(slots):
+                prefix = f"s{n}_"
+                local = {k[len(prefix):]: v for k, v in answers.items() if k.startswith(prefix)}
+                if local:
+                    fallback[n] = (_voice_verdict(paths, local) if voice else
+                                   _sfx_verdict(paths, local, False, brief["duration"], durations[n]))
+    except Exception as exc:
+        print(f"[audio:decision_qc] Cast group QC skipped ({exc})", flush=True)
+    return fallback
 
 
 def audit_sfx_clips(
@@ -730,7 +849,7 @@ def _speech_verdict(valid, resolved_paths, answers, target_seconds=None):
     }
 
 
-def _speech_preview(samples, rate, path):
+def _audio_preview(samples, rate, path, *, bit_rate=48000):
     """Encode short mono previews in-process, retaining WAV if PyAV lacks the MP3 encoder."""
     try:
         import av
@@ -738,7 +857,7 @@ def _speech_preview(samples, rate, path):
         with av.open(str(path), mode="w", format="mp3") as output:
             stream = output.add_stream("libmp3lame", rate=24000)
             stream.layout = "mono"
-            stream.bit_rate = 48000
+            stream.bit_rate = bit_rate
             frame = av.AudioFrame.from_ndarray(np.asarray(samples, dtype=np.float32).reshape(1, -1),
                                                format="fltp", layout="mono")
             frame.sample_rate = rate
@@ -788,7 +907,7 @@ def evaluate_speech_lines(lines, *, voice_ref=None, dub_targets=None):
                 if dub_targets is not None and path.suffix.lower() == ".wav":
                     try:
                         samples, rate = pcm.decode_wav(path.read_bytes())
-                        ref = _speech_preview(samples[:10 * rate], rate, dst)
+                        ref = _audio_preview(samples[:10 * rate], rate, dst)
                     except (OSError, ValueError, H3Error):
                         ref = write_compact_audio(path, dst, max_seconds=10)
                 else:
@@ -803,7 +922,7 @@ def evaluate_speech_lines(lines, *, voice_ref=None, dub_targets=None):
                 for i, (samples, rate) in enumerate(takes):
                     label = f"{line} take {i + 1}"
                     clip = samples[:45 * rate]
-                    path = _speech_preview(clip, rate, folder / f"{n}_{i}.mp3")
+                    path = _audio_preview(clip, rate, folder / f"{n}_{i}.mp3")
                     items.extend([decisions.text(label), decisions.media_spec(path, duration_s=len(clip) / rate)])
                     for metric, (name, levels) in rubrics.items():
                         questions[f"l{n}_{metric}_{i}"] = decisions.score(

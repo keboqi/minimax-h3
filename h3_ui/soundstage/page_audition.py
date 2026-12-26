@@ -1,4 +1,6 @@
 """Compare generated takes before publishing a single result per cast slot."""
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import contextvars
 from dataclasses import replace
 from pathlib import Path
 from shutil import copyfile
@@ -25,6 +27,10 @@ def select_take(paths, *, description, preview=None, language="", music=False, d
         winner, verdict = decision_qc.pick_best_sfx_take(
             paths, prompt=description, music=music, score_single=True, duration_seconds=duration,
             role_note="Instrumental underscore. Favor a seamless loop that supports dialogue." if music else "")
+    return _selection(paths, preview, winner, verdict)
+
+
+def _selection(paths, preview, winner, verdict):
     index = paths.index(winner)
     scores = [{} for _ in paths]
     if not verdict:
@@ -46,15 +52,31 @@ def take_records(paths, scores, index, *, transcripts=None, **metadata):
     } for i, path in enumerate(paths))
 
 
-def cast_winner(takes, data):
+def _brief(takes, data):
     kind, slot = takes[0].kind, takes[0].slot
     prefix = f"{kind}_{slot}"
+    return dict(description=data.get(f"{prefix}_description") or "",
+                preview=(data.get(f"{prefix}_preview_text") or "") if kind == "voice" else None,
+                language=data.get(f"{prefix}_language") or "Auto",
+                duration=(data.get(f"{prefix}_duration") or 5) if kind == "sound" else None)
+
+
+def _score_group(group, data):
+    from h3_app.audio import decision_qc
+
+    if len(group) == 1:
+        return [cast_winner(group[0], data)]
+    slots = [([take.audio for take in takes], _brief(takes, data)) for takes in group]
+    verdicts = decision_qc.evaluate_cast_slots(slots, voice=group[0][0].kind == "voice")
+    return [cast_winner(takes, data, result) for takes, result in zip(group, verdicts, strict=True)]
+
+
+def cast_winner(takes, data, result=None):
+    kind = takes[0].kind
     paths = [take.audio for take in takes]
-    index, scores, note = select_take(
-        paths, description=data.get(f"{prefix}_description") or "",
-        preview=(data.get(f"{prefix}_preview_text") or "") if kind == "voice" else None,
-        language=data.get(f"{prefix}_language") or "Auto",
-        duration=(data.get(f"{prefix}_duration") or 5) if kind == "sound" else None)
+    brief = _brief(takes, data)
+    index, scores, note = (select_take(paths, **brief) if result is None else
+                           _selection(paths, brief["preview"], *result))
     transcripts = None
     if kind == "voice":
         transcripts = [str(t.transcript or "") if t.transcript is not SKIP else "" for t in takes]
@@ -80,15 +102,43 @@ def find_take(data, prefix, take_id, clips):
     raise H3Error("This take is no longer available for this slot.")
 
 
-def audition(generate, counts, data, run):
+def audition(generate, counts, data, run, *, batch=False):
     total = max(counts.values())
-    if total == 1:
+    if total == 1 and not batch:
         yield from generate(1)
         return
 
     candidates = {}
     failures = {}
-    with TemporaryDirectory(prefix="soundstage-takes-") as folder:
+    ready, pending, queued = {}, set(), set()
+    summary = last_status = ""
+    finished = 0
+
+    def submit(kind):
+        group = ready.pop(kind)
+        pending.add(pool.submit(contextvars.copy_context().run, _score_group, group, data))
+
+    def queue(key):
+        kind, _ = key
+        queued.add(key)
+        group = ready.setdefault(kind, [])
+        group.append(candidates[key])
+        if len(group) == 5:
+            submit(kind)
+
+    def publish(done):
+        nonlocal summary, finished
+        for future in done:
+            pending.remove(future)
+            for winner, note in future.result():
+                if run.stop_requested:
+                    raise JobCancelled("Interrupted before saving.")
+                summary = f"{winner.kind.title()} generated. {note}"
+                finished += 1
+                yield CastProgress((replace(winner, status=summary),))
+
+    with TemporaryDirectory(prefix="soundstage-takes-") as folder, ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="cast-decision") as pool:
         for number in range(1, total + 1):
             # Gradio repeats earlier audio in later frames, often without its transcript.
             if run.stop_requested:
@@ -97,7 +147,7 @@ def audition(generate, counts, data, run):
             for frame in generate(number):
                 for item in frame.slots:
                     key = item.kind, item.slot
-                    if number > counts[item.kind]:
+                    if number > counts[item.kind] or key in queued:
                         continue
                     if item.status is not SKIP and item.status:
                         if "failed" in str(item.status).lower():
@@ -116,21 +166,29 @@ def audition(generate, counts, data, run):
                     dest = Path(folder) / f"{item.kind}_{item.slot}_{number}{source.suffix}"
                     copyfile(source, dest)
                     candidates.setdefault(key, []).append(replace(item, audio=str(dest)))
-                yield CastProgress((), f"Take {number}/{total} · {frame.status or 'Generating…'}")
+                    if number == counts[item.kind]:
+                        queue(key)
+                if frame.status:
+                    last_status = frame.status
+                yield CastProgress((), frame.status if total == 1 else
+                                   f"Take {number}/{total} · {frame.status or 'Generating…'}")
+                yield from publish([task for task in pending if task.done()])
 
-        summary = ""
-        for i, ((kind, slot), takes) in enumerate(candidates.items(), 1):
+        # Earlier takes remain usable when the last attempt for a slot failed.
+        for key in candidates:
+            if key not in queued:
+                queue(key)
+        for kind in list(ready):
+            submit(kind)
+        while pending:
             if run.stop_requested:
                 raise JobCancelled("Interrupted before scoring.")
-            yield CastProgress((), f"Google Decision · Scoring takes for {i}/{len(candidates)}…")
-            winner, note = cast_winner(takes, data)
-            if run.stop_requested:
-                raise JobCancelled("Interrupted before saving.")
-            summary = f"{kind.title()} generated. {note}".strip()
-            yield CastProgress((replace(winner, status=summary),))
+            yield CastProgress((), f"Google Decision · Scoring {len(candidates) - finished} remaining slot(s)…")
+            done, _ = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+            yield from publish(done)
         errors = tuple(item for key, item in failures.items() if key not in candidates)
         if len(candidates) != 1:
             summary = f"Generated {len(candidates)} clips."
         if errors:
             summary += f" {len(errors)} failed."
-        yield CastProgress(errors, summary)
+        yield CastProgress(errors, last_status if total == 1 and last_status else summary)

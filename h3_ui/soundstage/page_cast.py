@@ -955,7 +955,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 yield CastProgress.read(target, slot, update if isinstance(update, (list, tuple)) else (update,))
 
         with voice_isolation_context(clean_voices):
-            for progress in audition(generate, counts, expected, run):
+            for progress in audition(generate, counts, expected, run, batch=target in (VOICES, SOUNDS, PREPARE)):
                 apply_outputs(run, name, target, progress, expected)
         if run.error is None:
             failed = [note for key, note in run.slots.items() if "-clip:" not in key and "failed" in note]
