@@ -2,13 +2,60 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {createSaves} from "../h3_ui/soundstage/page/saves.js";
 import {createProjects} from "../h3_ui/soundstage/page/project.js";
-import {createApi, createPoller, StaleResponse} from "../h3_ui/soundstage/page/transport.js";
+import {createApi, createPoller, StaleResponse, submitAudioRun} from "../h3_ui/soundstage/page/transport.js";
 
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return {promise, resolve, reject};
 };
+
+test("audio starts show progress during saves, prevent double clicks and poll only after acceptance", async (t) => {
+  const frames = [];
+  globalThis.requestAnimationFrame = fn => frames.push(fn);
+  t.after(() => { delete globalThis.requestAnimationFrame; });
+  for (const key of ["castRun", "run"]) {
+    const state = {}, save = deferred(), post = deferred(), events = [];
+    const start = () => submitAudioRun({
+      state, key, flush: () => save.promise,
+      submit: () => { events.push("post"); return post.promise; },
+      render: () => events.push(state[key]?.starting ? "starting" : "ready"),
+      poll: () => events.push("poll"), failed: assert.fail,
+    });
+    const first = start();
+    await start();
+    frames.shift()();
+    assert.equal(state[key].active, true);
+    assert.deepEqual(events, ["starting"]);
+    save.resolve();
+    await Promise.resolve();
+    await start();
+    assert.deepEqual(events, ["starting", "post"]);
+    post.resolve({active: true});
+    await first;
+    assert.deepEqual(events, ["starting", "post", "poll", "ready"]);
+  }
+});
+
+test("audio start restores controls on failure and ignores a previous project's response", async (t) => {
+  globalThis.requestAnimationFrame = () => {};
+  t.after(() => { delete globalThis.requestAnimationFrame; });
+  const previous = {active: false}, state = {run: previous}, errors = [];
+  const start = submit => submitAudioRun({
+    state, key: "run", flush: async () => {}, submit, poll: assert.fail,
+    render: () => {}, failed: e => errors.push(e.message),
+  });
+  await start(async () => { throw new Error("offline"); });
+  assert.equal(state.run, previous);
+  assert.deepEqual(errors, ["offline"]);
+  const post = deferred();
+  const first = start(() => post.promise);
+  await Promise.resolve();
+  state.run = null;
+  post.resolve({active: true});
+  await first;
+  assert.equal(state.run, null);
+});
 
 test("flush waits for in-flight saves and drains edits in order", async () => {
   const first = deferred(), calls = [];

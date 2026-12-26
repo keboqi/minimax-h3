@@ -792,7 +792,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       detail.textContent += " · Make them when you open the project in Studio.";
     }
     make.textContent = `Make the missing ${total}`;
-    $("cast-interrupt").hidden = !state.castRun?.active;  // Auto has its own, in the top bar.
+    $("cast-interrupt").hidden = !state.castRun?.active || Boolean(state.castRun?.starting);  // Auto has its own, in the top bar.
     $("to-script").hidden = false;
     $("to-mix").hidden = false;
     $("to-mix").className = `btn${total || running ? "" : " btn-primary"}`;

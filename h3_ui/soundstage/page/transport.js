@@ -1,5 +1,32 @@
 export class StaleResponse extends Error {}
 
+// Reserve the controls before flushing edits. Only the server response can
+// start polling or enable Interrupt. A project switch replaces the reservation.
+export async function submitAudioRun({state, key, pending, flush, submit, render, poll, failed}) {
+  const previous = state[key];
+  if (previous?.active) return;
+  const starting = {...pending, active: true, starting: true, status: "Starting generation…"};
+  state[key] = starting;
+  let accepted;
+  try {
+    // Let a clean project dispatch its POST before rebuilding the editor.
+    requestAnimationFrame(() => { if (state[key] === starting) render(); });
+    await flush();
+    if (state[key] !== starting) return;
+    const run = await submit();
+    if (state[key] !== starting || !run) return;
+    accepted = run;
+  } catch (error) {
+    if (state[key] === starting) failed(error);
+  } finally {
+    if (state[key] === starting) {
+      state[key] = accepted || previous;
+      if (accepted) poll();
+      render();
+    }
+  }
+}
+
 async function readProgress(response, onProgress) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = "";

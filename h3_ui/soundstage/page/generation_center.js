@@ -156,9 +156,9 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       : runs.run.task === "words" ? "Timing words…"
       : (runs.run.task === "music" || runs.run.stage === "music") ? "Generating music…"
       : "Speaking mix…";
-    activeJob = {kind: "run", label, detail: runs.run.status || "Running…", canInterrupt: true};
+    activeJob = {kind: "run", label, detail: runs.run.status || "Running…", canInterrupt: !runs.run.starting};
   } else if (runs.castRun?.active) {
-    activeJob = {kind: "cast", label: "Generating cast assets…", detail: runs.castRun.status || "Running…", canInterrupt: true};
+    activeJob = {kind: "cast", label: "Generating cast assets…", detail: runs.castRun.status || "Running…", canInterrupt: !runs.castRun.starting};
   } else if (runs.videoRun?.active) {
     const label = VIDEO_KIND_LABELS[runs.videoRun.kind] || "Generating visuals…";
     activeJob = {kind: "video", label: `${label}…`, detail: runs.videoRun.status || "Running…", canInterrupt: true};

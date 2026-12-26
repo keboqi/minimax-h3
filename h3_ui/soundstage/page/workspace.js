@@ -13,7 +13,7 @@ import {createBatch} from "./batch.js";
 import {createGenerationCenter} from "./generation_center.js";
 import {createLayout, readPref, writePref} from "./layout.js";
 import {createProjects} from "./project.js";
-import {createApi, createPoller, interruptedRun, StaleResponse} from "./transport.js";
+import {createApi, createPoller, interruptedRun, submitAudioRun, StaleResponse} from "./transport.js";
 
 // The Soundstage page: a saved project's mix, its lines and takes, played and reviewed in the browser.
 // Playing, seeking and picking a line ask the server for nothing; speaking runs as a job the page polls.
@@ -453,35 +453,29 @@ export function startWorkspace() {
   }
 
   // Guard the save and POST as well as the running job against double clicks.
-  let startingRun = null;
-  async function startRun(path, makeBody, render) {
-    const owner = scope();
-    if (startingRun === owner || isRunning()) return;
-    startingRun = owner;
-    try {
-      await flushStage();
-      if (owner !== scope() || isRunning()) return;
-      const body = makeBody();
-      if (!body) return;
-      const {run} = await api(named(path), {method: "POST", body});
-      if (owner !== scope()) return;
-      state.run = run;
-      if (run?.auto) autoRevision = run.revision ?? 0;
-      poll();
-      renderActions();
-      render();
-    } catch (error) {
-      if (owner === scope()) toast(error.message);
-    } finally {
-      if (startingRun === owner) startingRun = null;
-    }
+  function startRun(path, makeBody, render, task = path.slice(1)) {
+    return submitAudioRun({
+      state, key: "run", pending: {task}, flush: flushStage,
+      submit: async () => {
+        const body = makeBody();
+        if (!body) return;
+        const {run} = await api(named(path), {method: "POST", body});
+        return run;
+      },
+      poll: () => {
+        if (state.run.auto) autoRevision = state.run.revision ?? 0;
+        poll();
+      },
+      render: () => { renderActions(); render(); },
+      failed: (error) => toast(error.message),
+    });
   }
 
   const repairWords = () => startRun("/words", () => ({}), renderWordRepair);
   const speak = (action, line, lines = null, speechPick = null) => startRun(
     "/speak",
     () => ({action, line, ...(lines ? {lines} : {}), ...(speechPick ? {speech_pick: speechPick} : {}), writer: writerService()}),
-    () => { renderInspector(); renderFilters(); },
+    () => { renderInspector(); renderFilters(); }, action,
   );
 
   const AUTO_STAGES = {script: "Script", cast: "Voices and sounds", music: "Background music", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating", vfx: "4B VFX", layers: "4C 2.5D Layers"};
@@ -527,7 +521,7 @@ export function startWorkspace() {
       if (videoRunning() || !state.boot.gpu) return;
       const model = $("music-model")?.value || state.project?.music_model || "music";
       return {writer: writerService(), model};
-    }, renderBackgroundMusic);
+    }, renderBackgroundMusic, "music");
   }
 
   async function uploadBackgroundMusic(file) {
@@ -823,7 +817,7 @@ export function startWorkspace() {
     $("remix").hidden = !result;
     $("send-to-avatar").hidden = !result;
     $("send-to-avatar").disabled = running || savingVideo || !result;
-    $("interrupt").hidden = !running;
+    $("interrupt").hidden = !running || Boolean(state.run?.starting);
     $("video-interrupt").hidden = !savingVideo;
     const regenerate = $("regenerate");
     if (regenerate) regenerate.disabled = running || !state.boot.gpu || !lineTakes(result)[state.picked];
@@ -1285,8 +1279,8 @@ export function startWorkspace() {
     const entry = state.boot.projects.find((item) => item.name === name);
     if (entry) entry.generated = Boolean(project.result);
     state.saving = saves.status(name);
-    state.run = project.run;
-    state.castRun = project.cast_run;
+    if (switched || !state.run?.starting) state.run = project.run;
+    if (switched || !state.castRun?.starting) state.castRun = project.cast_run;
     if (!keepPick || !project.result || state.picked >= project.result.lines.length) state.picked = 0;
     if (switched) {
       state.castPick = null;
@@ -1317,8 +1311,8 @@ export function startWorkspace() {
     }
     // A new mix replaces the estimate with its real timings, when it is of this script.
     if (changed) queueEstimate(0);
-    if (isRunning()) poll();
-    if (castRunning()) pollCast();
+    if (isRunning() && !state.run.starting) poll();
+    if (castRunning() && !state.castRun?.starting) pollCast();
     if (videoRunning()) pollVideo();
   }
 
@@ -1618,7 +1612,7 @@ export function startWorkspace() {
     if (!project) return;
     const {message, ...rest} = project;
     if (!reconcile(rest)) return;
-    if (project.cast_run !== undefined) state.castRun = project.cast_run;
+    if (!state.castRun?.starting && project.cast_run !== undefined) state.castRun = project.cast_run;
     renderSteps();
     renderAuto();
     if (state.screen === "cast") {
@@ -1732,20 +1726,26 @@ export function startWorkspace() {
     }
   }
 
-  async function make(target, slot, extra = null) {
+  function make(target, slot, extra = null) {
     if (castRunning()) return;
-    try {
-      await flushEdits();
-      const body = extra ? {target, slot, ...extra} : {target, slot};
-      const data = await api(named("/project/make"), {method: "POST", body});
-      state.castRun = data.cast_run;
-      renderCastLists();
-      renderSlotEditor(true);
-      renderCastActions();
-      pollCast();
-    } catch (error) {
-      toast(error.message);
-    }
+    return submitAudioRun({
+      state, key: "castRun", pending: {target: slot == null ? target : `${target}:${slot}`},
+      flush: flushEdits,
+      submit: async () => {
+        const body = {target, slot, ...extra};
+        const data = await api(named("/project/make"), {method: "POST", body});
+        return data.cast_run;
+      },
+      render: () => {
+        if (state.screen === "cast") {
+          renderCastLists();
+          renderSlotEditor(true);
+        }
+        renderActions();
+        renderAuto();
+      },
+      poll: pollCast, failed: (error) => toast(error.message),
+    });
   }
 
   async function interruptCast() {
