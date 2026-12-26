@@ -12,9 +12,7 @@ from . import audio
 from .planner import spoken_text
 from .cue_timing import shifted_time
 
-TRAILING_VOICE_MARGIN_SECONDS = 0.20
-TRAILING_VOICE_PROBE_SECONDS = 0.12
-TRAILING_VOICE_CUT_WINDOW_SECONDS = 0.08
+TRAILING_VOICE_CUT_WINDOW_SECONDS = 0.35
 
 
 def _has_trailing_audible_event(text: str) -> bool:
@@ -35,6 +33,62 @@ def _has_trailing_audible_event(text: str) -> bool:
     return False
 
 
+def _voice_gaps(samples, rate):
+    """Yield quiet intervals between distinct audible regions, in samples."""
+    import numpy as np
+
+    frame = max(1, round(rate * 0.005))
+    frames = samples[:len(samples) // frame * frame].reshape(-1, frame)
+    if len(frames) < 20:
+        return
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    # Allow low background noise, but require a clear dip relative to speech.
+    level = np.percentile(rms, 95)
+    threshold = min(level * 0.15, max(10 ** (audio.SILENCE_DBFS / 20), np.percentile(rms, 5) * 1.8))
+    active = rms > max(0.009, threshold * 2)
+    for a, b in audio.frame_runs(rms <= threshold):
+        if b - a < 4 or a < 12:
+            continue
+        # Reject edge padding, isolated clicks, and a sustained vowel decaying into noise.
+        if active[max(0, a - 60):a].sum() >= 8 and active[b:b + 60].sum() >= 12:
+            yield a * frame, b * frame
+
+
+def needs_short_clone_alignment(samples, rate, text):
+    """Only request extra timing for short clones with a plausible second utterance."""
+    from .planner import expected_seconds
+
+    return (rate > 0 and expected_seconds(text) <= 2.5 and not _has_trailing_audible_event(text)
+            and next(_voice_gaps(samples, rate), None) is not None)
+
+
+def trim_aligned_voice(samples, rate, text, last_start, last_end):
+    """Keep the complete aligned phrase and fade in the gap before stray speech."""
+    import numpy as np
+
+    if (rate <= 0 or not 0 <= last_start <= last_end < len(samples) / rate
+            or _has_trailing_audible_event(text)):
+        return None
+    end = round(last_end * rate)
+    # A point timestamp can mark the onset of the last word on very short clips.
+    if last_start == last_end:
+        end += round(0.06 * rate)
+    for start, stop in _voice_gaps(samples, rate):
+        if start > end + round(TRAILING_VOICE_CUT_WINDOW_SECONDS * rate):
+            break
+        start = max(start, end)
+        if stop - start < round(0.010 * rate):
+            continue
+        cut = min(stop, start + round(0.040 * rate))
+        trimmed = np.array(samples[:cut], dtype=np.float32, copy=True)
+        fade = min(round(audio.EDGE_FADE_SECONDS * rate), cut - start)
+        if fade:
+            trimmed[-fade:] *= np.cos(np.linspace(0, np.pi / 2, fade, dtype=np.float32))
+        pad = np.zeros(round(audio.EDGE_PAD_SECONDS * rate), dtype=np.float32)
+        return np.concatenate([trimmed, pad])
+    return None
+
+
 def trim_trailing_voice_after_alignment(take, bounds, words, root=None):
     """Trim unaligned trailing speech/random voice after the final aligned word on tidied takes."""
     import numpy as np
@@ -43,40 +97,16 @@ def trim_trailing_voice_after_alignment(take, bounds, words, root=None):
 
     text = str(getattr(getattr(take, "chunk", None), "text", "") or "")
     flat = [word for line in (words or ()) for word in line]
-    if not flat or _has_trailing_audible_event(text):
+    if not flat:
         return bounds, words, False
-    _last_text, last_start, last_end = flat[-1]
-    last_start, last_end = float(last_start), float(last_end)
+    _, last_start, last_end = flat[-1]
     samples = tidied_take_samples(take)
     rate = int(take.rate)
-    if rate <= 0 or not len(samples) or last_end <= last_start:
+    trimmed = trim_aligned_voice(samples, rate, text, float(last_start), float(last_end))
+    if trimmed is None:
         return bounds, words, False
-    duration = len(samples) / rate
-    if duration - last_end <= TRAILING_VOICE_MARGIN_SECONDS:
-        return bounds, words, False
-    probe_idx = min(len(samples), int(round((last_end + TRAILING_VOICE_PROBE_SECONDS) * rate)))
-    tail = samples[probe_idx:]
-    if not len(tail) or float(np.max(np.abs(tail))) < 0.015 or audio.silent_frames(tail, rate).all():
-        return bounds, words, False
-
-    lo = min(len(samples), max(1, int(round(last_end * rate))))
-    hi = min(len(samples), max(lo + 1, int(round((last_end + TRAILING_VOICE_CUT_WINDOW_SECONDS) * rate))))
-    # A sustained vowel or a late consonant may extend past the alignment.
-    # Only cut in a quiet gap of at least 30 ms before the next audible event.
-    frame = max(1, round(rate * 0.005))
-    window = samples[lo:hi]
-    frames = window[:len(window) // frame * frame].reshape(-1, frame)
-    quiet = np.mean(frames.astype(np.float64) ** 2, axis=1) < 10 ** (audio.SILENCE_DBFS / 10)
-    gap = next(((a, b) for a, b in audio.frame_runs(quiet) if (b - a) * frame >= round(0.030 * rate)), None)
-    if gap is None:
-        return bounds, words, False
-    best_idx = lo + (gap[0] + gap[1]) * frame // 2
-    trimmed = np.array(samples[:best_idx], dtype=np.float32, copy=True)
-    fade = min(int(round(audio.EDGE_FADE_SECONDS * rate)), len(trimmed))
-    if fade > 0:
-        trimmed[-fade:] *= np.cos(np.linspace(0.0, np.pi / 2.0, fade, dtype=np.float32))
-    pad = np.zeros(int(round(audio.EDGE_PAD_SECONDS * rate)), dtype=np.float32)
-    new_wav = audio.encode_wav(np.concatenate([trimmed, pad]), rate)
+    lo = round(float(last_end) * rate)
+    new_wav = audio.encode_wav(trimmed, rate)
     new_samples, _ = audio.decode_wav(new_wav)
     new_tidied = audio.tidy_take(
         new_samples,
@@ -85,7 +115,9 @@ def trim_trailing_voice_after_alignment(take, bounds, words, root=None):
     )
     # Retidying can shift the leading edge or shorten an internal pause. Never
     # reuse timestamps unless the aligned prefix survives PCM quantization.
-    if len(new_tidied) < lo or not np.allclose(new_tidied[:lo], samples[:lo], atol=2 / 32768, rtol=0):
+    # tidy_take reapplies its opening fade even if speech starts at sample zero.
+    head = min(round(audio.EDGE_FADE_SECONDS * rate), lo // 2)
+    if len(new_tidied) < lo or not np.allclose(new_tidied[head:lo], samples[head:lo], atol=2 / 32768, rtol=0):
         return bounds, words, False
     new_dur = len(new_tidied) / rate
     lines = [spoken_text(line) for line in getattr(take.chunk, "lines", None) or (text,)]

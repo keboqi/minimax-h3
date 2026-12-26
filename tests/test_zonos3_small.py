@@ -2777,6 +2777,45 @@ def test_voice_design_auto_edge_trim_over_background_noise_and_optional_voice_is
     assert len(isolate_calls) == 1 and len(isolate_calls[0]["clips"]) == 2
 
 
+@pytest.mark.parametrize("timestamps", [True, False])
+@pytest.mark.parametrize("gap,noise", [(0.025, 0.0), (0.13, 0.009)])
+def test_short_clone_trims_extra_voice_in_saved_wav(
+    tmp_path, monkeypatch, native_design_server, timestamps, gap, noise,
+):
+    from h3_app.audio import pcm, align
+
+    runtime, server = native_design_server
+    rate = 44100
+    ref = _write_test_wav(tmp_path / "ref.wav")
+    monkeypatch.setattr(server, "register_voice", lambda *_a, **_kw: "h3_test")
+    def tone(hz, seconds):
+        return 0.25 * np.sin(2 * np.pi * hz * np.arange(round(rate * seconds)) / rate)
+
+    phrase = tone(220, 0.42)
+    stray = tone(770, 0.68)
+    raw = np.concatenate([phrase, np.zeros(round(rate * gap)), stray])
+    raw += np.random.default_rng(88).normal(0, noise, len(raw))
+    monkeypatch.setattr(server, "speech", lambda payload: pcm.encode_wav(raw, rate))
+    # The aligner ends 120 ms before the sustained vowel actually finishes.
+    words = [{"text": "Hi", "start": 0.0, "end": 0.30}]
+    def align_clip(path, text, runtime, **kwargs):
+        assert kwargs["language"] == "English"
+        return align.WordAlignmentResult(len(raw) / rate, [], words)
+
+    monkeypatch.setattr(align, "align_audio_words", align_clip)
+    result = audio_tts.synthesize_single_speech(
+        "Hi!", runtime, reference_audio=ref, reference_transcript="Voice sample.",
+        language="en", align_output=timestamps, free_gpu=lambda: None,
+    )
+    samples, sr = pcm.decode_wav(result.audio_path.read_bytes())
+    assert sr == rate
+    assert 0.42 < result.duration_seconds < 0.56
+    assert result.duration_seconds == round(len(samples) / sr, 3)
+    assert result.words == (words if timestamps else [])
+    assert np.std(samples[int(0.35 * sr):int(0.41 * sr)]) > 0.1
+    assert np.max(np.abs(samples[int(0.47 * sr):])) < 0.001
+
+
 def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_and_preserves_explicit_pause_tags(
     tmp_path: Path, monkeypatch, native_design_server
 ) -> None:

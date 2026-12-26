@@ -819,9 +819,14 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         spoken = normalized(" ".join(spoken_text(chunk.text) for chunk in scene_chunks))
         if any(phrase in spoken for phrase in phrases):
             cued_take_indices.update(chunk.index for chunk in scene_chunks)
+    from .alignment import needs_short_clone_alignment
+
     aligned = ordered if word_timing else [
         take for take in ordered
         if take.chunk.index in cued_take_indices or len(take.chunk.lines) > 1
+        or (using_zonos3 and not remix_only and needs_short_clone_alignment(
+            renderer.tidied_take_samples(take), take.rate, take.chunk.text
+        ))
     ]
     if remix_only and aligned:
         from .alignment import saved_alignment

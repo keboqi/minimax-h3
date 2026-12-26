@@ -372,6 +372,21 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(len(takes.load_render_take(root, "key")[0]), rate)
             self.assertNotEqual(takes.trimmed_key("key", -original[0], rate), derived)
 
+    def test_short_clone_starting_on_first_sample_trims_after_late_gap(self):
+        from h3_app.drama3.serving import alignment, audio
+
+        rate = 16000
+        tone = np.sin(2 * np.pi * 240 * np.arange(rate) / rate).astype(np.float32) * 0.2
+        raw = np.concatenate([tone[:6400], np.zeros(640, np.float32), tone[:3200]])
+        chunk = Chunk(0, "Speaker 0", "Hi!", (), ("Hi!",))
+        take = generate.Take(chunk, raw, rate, 1, None, audio.encode_wav(raw, rate))
+        _, words, trimmed = alignment.trim_trailing_voice_after_alignment(
+            take, [(0, 4800)], [[("Hi", 0.0, 0.30)]],
+        )
+        self.assertTrue(trimmed)
+        self.assertEqual(words[0][0][2], 0.30)
+        self.assertTrue(0.40 < len(take.samples) / rate < 0.54)
+
     def test_trim_trailing_voice_after_alignment_cuts_random_tail_and_preserves_saved_alignment(self):
         from h3_app.drama3.serving.alignment import (
             saved_alignment,

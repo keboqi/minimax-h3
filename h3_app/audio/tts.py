@@ -18,7 +18,7 @@ from h3_app.drama3.serving.server import SpeechRequestError
 from h3_app.drama3.serving.speech import LineSpeaker as Drama3LineSpeaker, SpokenLine, run_blocking
 from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate
-from h3_app.jobs import CURRENT_JOB
+from h3_app.jobs import CURRENT_JOB, JobCancelled
 from h3_app import voice_design as qwen_voice_design
 
 from . import pcm
@@ -362,6 +362,7 @@ def synthesize_single_speech(
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"{resolved_engine}_{uuid.uuid4().hex[:12]}.wav"
 
+    staged_ref: Path | None = None
     if resolved_engine == ENGINE_QWEN3_TTS:
         desc = str(instructions or "Clear, natural studio voice with balanced pacing.").strip()
         lang_lookup = {item.lower(): item for item in qwen_voice_design.LANGUAGES}
@@ -394,7 +395,6 @@ def synthesize_single_speech(
             if getattr(update, "status", ""):
                 report(str(update.status))
 
-        staged_ref: Path | None = None
         if reference_audio and str(reference_audio).strip():
             staged_ref = speaker.reference(reference_audio)
 
@@ -507,22 +507,39 @@ def synthesize_single_speech(
         backend_label = speaker.label
 
     words: list[dict[str, Any]] = []
-    if align_output and spoken_clean.strip():
+    clone = resolved_engine == ENGINE_ZONOS3 and staged_ref is not None
+    if clone:
+        from h3_app.drama3.serving.alignment import needs_short_clone_alignment, trim_aligned_voice
+
+    if spoken_clean.strip() and (align_output or (clone and needs_short_clone_alignment(samples, rate, cleaned_input))):
         try:
             from .align import align_audio_words
+            from h3_app.dubbing.tools_worker import alignment_language
 
-            report("Aligning word-level timestamps")
+            report("Aligning word-level timestamps" if align_output else "Checking cloned speech for a stray ending")
             aligned = align_audio_words(
                 target,
                 spoken_clean,
                 runtime,
+                language=(alignment_language(language) or "") if clone else "",
                 free_gpu=free_gpu,
                 hf_token=hf_token,
                 report=report,
             )
-            words = aligned.words
-        except Exception:
-            words = []
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            report(f"Word alignment unavailable. Keeping generated audio unchanged ({exc})")
+        else:
+            if align_output:
+                words = aligned.words
+            if clone and aligned.words:
+                last = aligned.words[-1]
+                trimmed = trim_aligned_voice(samples, rate, cleaned_input, float(last["start"]), float(last["end"]))
+                if trimmed is not None:
+                    samples = trimmed
+                    pcm.write_wav(samples, rate, target)
+                    report("Removed extra speech after the last scripted word")
 
     duration = float(len(samples)) / float(rate) if rate > 0 else 0.0
     return SingleSpeechResult(
