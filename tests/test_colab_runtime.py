@@ -221,14 +221,14 @@ class ColabLauncherTests(unittest.TestCase):
             env.pop("H3_DRAMA3_SGLANG_CHECKPOINT", None)
             result = subprocess.run([str(bash), launcher.as_posix()], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), [shell_path(venv), "selected-venv", "unset", "fp8"])
+            self.assertEqual(result.stdout.splitlines(), [shell_path(venv), "selected-venv", "unset", "nvfp4"])
             chosen = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, H3_DRAMA3_SGLANG_CHECKPOINT="int4"),
                                     capture_output=True, text=True, check=True)
             self.assertEqual(chosen.stdout.splitlines()[-1], "int4")
             for gpu in ("NVIDIA A100-SXM4-40GB, 40960", "NVIDIA A100-SXM4-80GB, 81920", "NVIDIA A100 80GB PCIe, 81159"):
                 fallback = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, TEST_GPU=gpu),
                                           capture_output=True, text=True, check=True)
-                self.assertEqual(fallback.stdout.splitlines()[-1], "int4")
+                self.assertEqual(fallback.stdout.splitlines()[-1], "nvfp4")
                 override = subprocess.run([str(bash), launcher.as_posix()],
                                           env=dict(env, TEST_GPU=gpu, H3_DRAMA3_SGLANG_CHECKPOINT="fp8"),
                                           capture_output=True, text=True, check=True)
@@ -236,7 +236,7 @@ class ColabLauncherTests(unittest.TestCase):
             for gpu in ("NVIDIA H100 80GB HBM3, 81559", "NVIDIA H200 NVL, 143771", "NVIDIA B200, 183359", "NVIDIA B300, 294912"):
                 datacenter = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, TEST_GPU=gpu),
                                             capture_output=True, text=True, check=True)
-                self.assertEqual(datacenter.stdout.splitlines()[-1], "fp8")
+                self.assertEqual(datacenter.stdout.splitlines()[-1], "nvfp4")
                 old_driver = subprocess.run([str(bash), launcher.as_posix()],
                                             env=dict(env, TEST_GPU=gpu, TEST_DRIVER="550.54.15"),
                                             capture_output=True, text=True)
@@ -537,11 +537,61 @@ class CloudflareTests(unittest.TestCase):
             popen.assert_called_once()
             self.assertEqual(popen.call_args.kwargs["env"]["ENABLE_CLOUDFLARE_TUNNEL"], "false")
             self.assertEqual(popen.call_args.kwargs["env"]["GRADIO_SHARE"], "true")
+            self.assertNotIn("H3_DRAMA3_BACKEND", popen.call_args.kwargs["env"])
+            self.assertNotIn("H3_DRAMA3_NATIVE_CHECKPOINT", popen.call_args.kwargs["env"])
             self.assertNotIn("H3_DRAMA3_SGLANG_CHECKPOINT", popen.call_args.kwargs["env"])
             self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3")
             self.assertEqual(popen.call_args.kwargs["env"]["H3_PODCAST_HARU_MODEL"], "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
             self.assertEqual(popen.call_args.kwargs["env"]["H3_BASALT_MODEL"], "basalt_qwen4_35b_official")
             self.assertEqual(popen.call_args.kwargs["env"]["H3_APP"], "studio")
+
+    def test_notebook_prepare_drama3_native_and_backend_env(self):
+        launch_cell = cell_source("def run_colab_launcher(")
+        self.assertIn('DRAMA3_BACKEND = "auto"', launch_cell)
+        self.assertIn('"nvfp4"', launch_cell)
+        self.assertIn("PREPARE_DRAMA3 = False", launch_cell)
+        section6_md = cell_source("### 6. Launch MiniMax H3 Studio or Workshop")
+        self.assertIn("drama3-serve", section6_md)
+        self.assertIn("dangvansam/drama-3-nvfp4", section6_md)
+
+        def invoke(backend="auto", checkpoint="auto"):
+            run = load_function("run_colab_launcher", dict(
+                os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
+                ENABLE_CLOUDFLARE_TUNNEL=False, ENABLE_GRADIO_SHARE=True,
+                DRAMA3_BACKEND=backend, DRAMA3_CHECKPOINT=checkpoint,
+                HARU_CHECKPOINT="nvfp4", QWEN4_35B_CHECKPOINT="official",
+                PREPARE_MINIMAX_H3=True, PREPARE_DRAMA3=True, PREPARE_QWEN_IMAGE=False, PREPARE_HARU=False,
+                PREPARE_ZONOS3_SMALL=False, PREPARE_QWEN4_35B=False,
+            ))
+            proc = Mock(pid=12345, stdout=io.StringIO("[h3-run] MiniMax H3 is ready at http://127.0.0.1:7860\n"))
+            proc.poll.return_value = 0
+            proc.wait.return_value = 0
+            with (
+                patch.dict(os.environ, {"H3_DRAMA3_BACKEND": "stale", "H3_DRAMA3_NATIVE_CHECKPOINT": "stale", "H3_DRAMA3_SGLANG_CHECKPOINT": "stale"}, clear=False),
+                patch.object(subprocess, "Popen", return_value=proc) as popen,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                run("fixture.sh")
+            return popen.call_args.kwargs["env"]
+
+        auto_env = invoke("auto", "auto")
+        self.assertEqual(auto_env["H3_PREPARE_MODELS"], "h3,drama3")
+        self.assertNotIn("H3_DRAMA3_BACKEND", auto_env)
+        self.assertNotIn("H3_DRAMA3_NATIVE_CHECKPOINT", auto_env)
+        self.assertNotIn("H3_DRAMA3_SGLANG_CHECKPOINT", auto_env)
+
+        native_nvfp4 = invoke("drama3_serve", "nvfp4")
+        self.assertEqual(native_nvfp4["H3_DRAMA3_BACKEND"], "drama3_serve")
+        self.assertEqual(native_nvfp4["H3_DRAMA3_NATIVE_CHECKPOINT"], "nvfp4")
+        self.assertEqual(native_nvfp4["H3_DRAMA3_SGLANG_CHECKPOINT"], "nvfp4")
+
+        int4_auto = invoke("auto", "int4")
+        self.assertEqual(int4_auto["H3_DRAMA3_BACKEND"], "sglang")
+        self.assertEqual(int4_auto["H3_DRAMA3_SGLANG_CHECKPOINT"], "int4")
+        self.assertNotIn("H3_DRAMA3_NATIVE_CHECKPOINT", int4_auto)
+
+        with self.assertRaisesRegex(ValueError, "DRAMA3_CHECKPOINT='int4'"):
+            invoke("drama3_serve", "int4")
 
     def test_notebook_prepare_haru_and_4b_checkpoint_env(self):
         run = load_function("run_colab_launcher", dict(
