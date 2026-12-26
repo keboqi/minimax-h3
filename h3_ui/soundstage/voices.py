@@ -54,7 +54,7 @@ class VoiceHandlers:
 
         Drama 3 designs on SGLang-Omni with the tab's sampling; Qwen uses its isolated runtime.
         """
-        from h3_app.voice_design import generate_reference
+        from h3_app.voice_design import generate_references
 
         try:
             if engine == voice_design.ENGINE_QWEN:
@@ -116,8 +116,8 @@ class VoiceHandlers:
         Inputs: the voice-design settings, parallel requests, the shown slot count,
         whether to skip speakers that have a clip, then (preset, has_clip,
         description, preview_text, language) per slot. Outputs:
-        (audio, transcript, status) per slot, then the overall status. Drama 3 on
-        SGLang-Omni generates up to ``parallel`` voices at once; Qwen runs them in turn.
+        (audio, transcript, status) per slot, then the overall status. Drama 3,
+        ZONOS3-Small and Qwen3-TTS VoiceDesign all batch their briefs together.
         """
         from h3_ui.soundstage.controls import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE
 
@@ -156,6 +156,8 @@ class VoiceHandlers:
         failed = []
         if settings[0] in BATCH_ENGINES:
             yield from self._generate_cast_designs(targets, settings, parallel, updates, frame, failed)
+        elif settings[0] == voice_design.ENGINE_QWEN:
+            yield from self._generate_qwen_cast_designs(targets, updates, frame, failed)
         else:
             for index, (speaker, description, preview, language) in enumerate(targets, 1):
                 progress = f"Generating speaker voices: {index}/{len(targets)} (speaker {speaker})"
@@ -230,6 +232,33 @@ class VoiceHandlers:
             briefs, runtime, services, temperature=temperature, top_p=top_p, top_k=top_k,
             parallel=parallel, free_gpu=self.free_comfy_vram, hf_token=token, **zonos3_kwargs)
 
+    def _generate_qwen_cast_designs(self, targets, updates, frame, failed):
+        from h3_app.voice_design import generate_references
+
+        for speaker, _description, _preview, _language in targets:
+            updates[3 * speaker + 2] = "Waiting for Qwen3-TTS VoiceDesign…"
+        yield frame(f"Generating {len(targets)} speaker voice(s) in parallel with Qwen3-TTS VoiceDesign…")
+        briefs = [(description, preview, language) for _speaker, description, preview, language in targets]
+        try:
+            results = generate_references(briefs, self._runtime_config(), free_gpu=self.free_comfy_vram)
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            for speaker, _description, _preview, _language in targets:
+                failed.append(speaker)
+                updates[3 * speaker + 2] = f"Voice generation failed: {exc}"
+            yield frame(f"Voice generation failed: {exc}")
+            return
+        for (speaker, _description, _preview, _language), (audio, transcript, error) in zip(targets, results):
+            if audio and not error:
+                updates[3 * speaker:3 * speaker + 3] = [
+                    str(audio), gr.update(value=transcript, interactive=True), VOICE_READY,
+                ]
+            else:
+                failed.append(speaker)
+                updates[3 * speaker + 2] = f"Voice generation failed: {error or 'Qwen VoiceDesign returned no audio.'}"
+        yield frame(f"Designed {len(targets) - len(failed)}/{len(targets)} speaker voices with Qwen3-TTS VoiceDesign.")
+
     def _generate_cast_designs(self, targets, settings, parallel, updates, frame, failed):
         engine = settings[0]
         backend = _batch_backend(engine)
@@ -279,7 +308,7 @@ class VoiceHandlers:
         (saved with the chosen clip) and a status. Every frame resends every clip; see
         ``generate_soundstage_voices`` for why a skip after a clip breaks the next request.
         """
-        from h3_app.voice_design import generate_reference
+        from h3_app.voice_design import generate_references
 
         count = max(1, min(int(count or 1), MAX_TAKES))
         clips = [None] * MAX_TAKES
@@ -316,17 +345,15 @@ class VoiceHandlers:
                     else:
                         yield frame(result.status)
             elif engine == voice_design.ENGINE_QWEN:
-                for index in range(count):
-                    yield frame(f"Generating voice {index + 1}/{count} with Qwen VoiceDesign…")
-                    try:
-                        audio, brief["transcript"] = generate_reference(
-                            brief["description"], brief["transcript"], "Auto", self._runtime_config(),
-                            free_gpu=self.free_comfy_vram)
+                yield frame(f"Generating {count} new voice(s) in parallel with Qwen3-TTS VoiceDesign…")
+                briefs = [(brief["description"], brief["transcript"], "Auto")] * count
+                results = generate_references(briefs, self._runtime_config(), free_gpu=self.free_comfy_vram)
+                for index, (audio, transcript, error) in enumerate(results[:count]):
+                    if audio and not error:
                         clips[index] = str(audio)
-                    except JobCancelled:
-                        raise
-                    except Exception as exc:
-                        errors.append(str(exc))
+                        brief["transcript"] = transcript
+                    else:
+                        errors.append(error or "Qwen VoiceDesign returned no audio.")
             else:
                 raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or ZONOS3-Small to generate a voice.")
         except JobCancelled:

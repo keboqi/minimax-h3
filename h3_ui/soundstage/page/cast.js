@@ -213,7 +213,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     if (makeAllBtn) {
       const canVoice = Boolean(state.boot.gpu || state.boot.voice_design_gpu);
       const engine = project.cast_settings?.voice_engine || "";
-      const parallelCapable = engine === "Drama 3" || engine === "ZONOS3-Small";
+      const parallelCapable = engine === "Drama 3" || engine === "ZONOS3-Small" || engine === "Qwen3-TTS VoiceDesign";
       const hasPicked = selectedVoiceSlots.size > 0;
       const regenerateAll = !hasPicked && missingDescribed.length === 0;
       const count = hasPicked ? selectedVoiceSlots.size : (regenerateAll ? described.length : missingDescribed.length);

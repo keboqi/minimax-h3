@@ -420,32 +420,33 @@ class CastSlotTests(unittest.TestCase):
     def test_unchecked_skip_regenerates_speakers_that_already_have_a_clip(self):
         from h3_ui.application import soundstage_handlers
         from h3_ui.soundstage.controls import UPLOAD_VOICE
-        calls = []
+        seen = []
 
-        def single(description, *args):
-            calls.append(description)
-            yield "new.wav", {"__type__": "update", "value": "Hey."}, "Voice generated."
+        def batch(briefs, *args, **kwargs):
+            seen.append(briefs)
+            return [("new.wav", text, "") for _desc, text, _lang in briefs]
         settings = ("Qwen3-TTS VoiceDesign", 1.0, 0.9, 0, 8192)
         slots = [[UPLOAD_VOICE, False, "", "", "Auto"] for _ in range(16)]
         slots[0] = [UPLOAD_VOICE, True, "Deep", "Hey.", "Auto"]
         slots[1] = ["Saved Alice", True, "Bright", "Hi.", "Auto"]
-        with patch.object(soundstage_handlers, "generate_soundstage_voice", side_effect=single):
+        with patch.object(soundstage_handlers, "_runtime_config"), \
+                patch.object(voice_design, "generate_references", side_effect=batch):
             list(soundstage_handlers.generate_soundstage_voices(*settings, 8, 2, False, *[v for slot in slots for v in slot]))
-        self.assertEqual(calls, ["Deep"])  # saved speakers are never overwritten
+        self.assertEqual(seen, [[("Deep", "Hey.", "Auto")]])  # saved speakers are never overwritten
 
     def test_saved_speaker_tries_keep_the_saved_voice_selected(self):
         from h3_ui.application import soundstage_handlers
-        results = iter([("one.wav", "Hello."), H3Error("broken"), ("three.wav", "Hello.")])
+        seen = []
 
-        def design(*args, **kwargs):
-            result = next(results)
-            if isinstance(result, Exception):
-                raise result
-            return result
+        def batch(briefs, *args, **kwargs):
+            seen.append(briefs)
+            return [("one.wav", "Hello.", ""), (None, "Hello.", "broken"), ("three.wav", "Hello.", "")]
         with patch.object(soundstage_handlers, "_runtime_config"), \
-                patch.object(voice_design, "generate_reference", side_effect=design):
+                patch.object(voice_design, "generate_references", side_effect=batch):
             updates = list(soundstage_handlers.generate_soundstage_voice_takes(
                 "Story/Alice", 3, "Warm", "Hello.", "Qwen3-TTS VoiceDesign"))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0], [("Warm", "Hello.", "Auto")] * 3)
         *clips, choice, brief, status = updates[-1]
         self.assertEqual([clip["value"] for clip in clips], ["one.wav", None, "three.wav", None])
         self.assertEqual([clip["visible"] for clip in clips], [True, True, True, False])
@@ -489,15 +490,14 @@ class CastSlotTests(unittest.TestCase):
     def test_generate_all_fills_only_shown_upload_slots_with_a_brief_and_no_clip(self):
         from h3_ui.application import soundstage_handlers
         from h3_ui.soundstage.controls import UPLOAD_VOICE
-        calls = []
+        seen = []
 
-        def single(description, preview, language, *settings):
-            calls.append((description, preview, settings))
-            yield {"__type__": "update"}, {"__type__": "update"}, "Preparing"
-            if description == "Broken":
-                yield {"__type__": "update"}, {"__type__": "update"}, "Voice generation failed: no GPU"
-                return
-            yield f"{description}.wav", {"__type__": "update", "value": preview}, "Voice generated."
+        def batch(briefs, *args, **kwargs):
+            seen.append(briefs)
+            return [
+                (None, text, "no GPU") if desc == "Broken" else (f"{desc}.wav", text, "")
+                for desc, text, _lang in briefs
+            ]
         settings = ("Qwen3-TTS VoiceDesign", 1.0, 0.9, 0, 8192)
         slots = [[UPLOAD_VOICE, False, "", "", "Auto"] for _ in range(16)]
         slots[0] = [UPLOAD_VOICE, False, "Warm", "Hello there.", "Auto"]
@@ -505,10 +505,12 @@ class CastSlotTests(unittest.TestCase):
         slots[2] = [UPLOAD_VOICE, True, "Deep", "Hey.", "Auto"]
         slots[3] = [UPLOAD_VOICE, False, "Broken", "Oops.", "Auto"]
         slots[5] = [UPLOAD_VOICE, False, "Hidden", "Not shown.", "Auto"]
-        with patch.object(soundstage_handlers, "generate_soundstage_voice", side_effect=single):
+        with patch.object(soundstage_handlers, "_runtime_config"), \
+                patch.object(soundstage_handlers, "generate_soundstage_voice") as single, \
+                patch.object(voice_design, "generate_references", side_effect=batch):
             updates = list(soundstage_handlers.generate_soundstage_voices(*settings, 8, 4, True, *[v for slot in slots for v in slot]))
-        self.assertEqual([call[0] for call in calls], ["Warm", "Broken"])
-        self.assertEqual(calls[0][2], settings)
+        single.assert_not_called()
+        self.assertEqual(seen, [[("Warm", "Hello there.", "Auto"), ("Broken", "Oops.", "Auto")]])
         self.assertEqual(len(updates[-1]), 49)
         first = next(index for index, update in enumerate(updates) if update[0] == "Warm.wav")
         # A clip repeats in every later frame; a skip after it would corrupt the Audio in the browser.
