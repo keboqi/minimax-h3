@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable
 
 import requests
@@ -59,8 +60,9 @@ def _python_supports_drama3_native(python_bin: str | Path) -> bool:
     if cached is not None:
         return cached
     probe = (
-        "import torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy; "
-        "assert bool(torch.version.cuda)"
+        "import pathlib, sysconfig, torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy; "
+        "assert bool(torch.version.cuda); "
+        "assert (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file()"
     )
     try:
         subprocess.run(
@@ -208,12 +210,14 @@ class Drama3NativeServer(SglangOmniServer):
     cuda_workers = 1
     memory_settings = "H3_DRAMA3_NATIVE_CHECKPOINT / H3_DRAMA3_NATIVE_MAX_STREAMS"
     cuda_checkpoint = True
+    startup_poll_seconds = 0.15
 
     def __init__(self, settings: NativeServerSettings):
         super().__init__(settings)  # type: ignore[arg-type]
         self.settings: NativeServerSettings = settings
         self.max_workers = int(settings.max_seqs)
         self._python_bin: Path | None = None
+        self._atexit_registered = False
 
     @property
     def take_engine_id(self) -> str:
@@ -285,7 +289,7 @@ class Drama3NativeServer(SglangOmniServer):
         settings.media_dir.mkdir(parents=True, exist_ok=True)
         logs = settings.runtime_dir / "logs"
         logs.mkdir(parents=True, exist_ok=True)
-        self.log_path = logs / f"{self.log_name}-{os.getpid()}.log"
+        self.log_path = logs / f"{self.log_name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
         self._log = self.log_path.open("ab", buffering=0)
         command = self.command()
         env = self.server_env()
@@ -314,7 +318,9 @@ class Drama3NativeServer(SglangOmniServer):
             stderr=subprocess.STDOUT,
             start_new_session=(os.name == "posix"),
         )
-        atexit.register(self.stop)
+        if not self._atexit_registered:
+            atexit.register(self.stop)
+            self._atexit_registered = True
 
     def ensure_ready(
         self,

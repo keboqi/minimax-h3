@@ -51,6 +51,30 @@ def can_use_triton(tensor: torch.Tensor) -> bool:
 
 def gemma_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Zero-centered RMSNorm (`(1.0 + weight) * rms_norm(x)`), computed in FP32."""
+    dim = x.shape[-1]
+    if can_use_triton(x) and x.ndim in (2, 3) and x.stride(-1) == 1 and dim <= 4096:
+        orig_shape = x.shape
+        if x.ndim == 2:
+            bsz, heads = orig_shape[0], 1
+            sx_b, sx_h = x.stride(0), 0
+        else:
+            bsz, heads = orig_shape[0], orig_shape[1]
+            sx_b, sx_h = x.stride(0), x.stride(1)
+        out = torch.empty(orig_shape, dtype=x.dtype, device=x.device)
+        if bsz > 0 and heads > 0:
+            block_d = triton.next_power_of_2(dim)
+            _gemma_rms_norm_kernel[(heads, bsz)](
+                x,
+                weight,
+                out,
+                sx_b,
+                sx_h,
+                eps,
+                heads,
+                dim,
+                block_d,
+            )
+        return out
     xf = x.float()
     normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     return (normed * (1.0 + weight.float())).to(x.dtype)
@@ -61,12 +85,51 @@ def rms_norm_gated(
     gate: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Standard (non-zero-centered) RMSNorm multiplied by `silu(gate)` for GatedDeltaNet."""
+    target_dt = out_dtype if out_dtype is not None else x.dtype
+    dim = x.shape[-1]
+    if (
+        can_use_triton(x)
+        and x.ndim in (2, 3)
+        and gate.shape == x.shape
+        and x.stride(-1) == 1
+        and gate.stride(-1) == 1
+        and dim <= 4096
+    ):
+        orig_shape = x.shape
+        if x.ndim == 2:
+            bsz, heads = orig_shape[0], 1
+            sx_b, sx_h = x.stride(0), 0
+            sg_b, sg_h = gate.stride(0), 0
+        else:
+            bsz, heads = orig_shape[0], orig_shape[1]
+            sx_b, sx_h = x.stride(0), x.stride(1)
+            sg_b, sg_h = gate.stride(0), gate.stride(1)
+        out = torch.empty(orig_shape, dtype=target_dt, device=x.device)
+        if bsz > 0 and heads > 0:
+            block_d = triton.next_power_of_2(dim)
+            _rms_norm_gated_kernel[(heads, bsz)](
+                x,
+                gate,
+                weight,
+                out,
+                sx_b,
+                sx_h,
+                sg_b,
+                sg_h,
+                eps,
+                heads,
+                dim,
+                block_d,
+            )
+        return out
     xf = x.float()
     normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     out = (normed * weight.float()) * F.silu(gate.float())
-    return out.to(x.dtype)
+    return out.to(target_dt)
 
 
 def build_rope_cache(
@@ -93,6 +156,37 @@ def apply_partial_rope(
     interleaved: bool,
 ) -> torch.Tensor:
     """Apply partial RoPE to `x` `[rows, heads, head_dim]` at `positions` `[rows]`."""
+    if (
+        can_use_triton(x)
+        and x.ndim == 3
+        and x.stride(-1) == 1
+        and rotary_dim > 0
+        and (rotary_dim & (rotary_dim - 1)) == 0
+        and x.shape[-1] <= 1024
+    ):
+        bsz, heads, head_dim = x.shape
+        out = torch.empty((bsz, heads, head_dim), dtype=x.dtype, device=x.device)
+        if bsz > 0 and heads > 0:
+            half = rotary_dim // 2
+            tail_len = max(1, head_dim - rotary_dim)
+            tail_block = triton.next_power_of_2(tail_len)
+            _partial_rope_kernel[(heads, bsz)](
+                x,
+                cos,
+                sin,
+                positions,
+                out,
+                x.stride(0),
+                x.stride(1),
+                cos.stride(0),
+                heads,
+                head_dim,
+                rotary_dim,
+                half,
+                tail_block,
+                interleaved,
+            )
+        return out
     c = cos.index_select(0, positions).unsqueeze(1)  # [rows, 1, rotary_dim // 2]
     s = sin.index_select(0, positions).unsqueeze(1)
     rot = x[..., :rotary_dim].float()
@@ -534,6 +628,98 @@ if HAS_TRITON:
         out = tl.where(l_i > 0.0, acc / l_i, 0.0)
         tl.store(Out + q_off, out.to(Out.dtype.element_ty))
 
+    @triton.jit
+    def _gemma_rms_norm_kernel(
+        X,
+        Weight,
+        Out,
+        sx_b,
+        sx_h,
+        eps,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused single-pass `(1.0 + weight) * rms_norm(x)` supporting strided 2D/3D views."""
+        b = tl.program_id(1)
+        h = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_D)
+        mask = cols < D
+        x = tl.load(X + b * sx_b + h * sx_h + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / float(D) + eps)
+        y = x * inv_rms * (1.0 + w)
+        tl.store(Out + (b * H + h) * D + cols, y.to(Out.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _rms_norm_gated_kernel(
+        X,
+        Gate,
+        Weight,
+        Out,
+        sx_b,
+        sx_h,
+        sg_b,
+        sg_h,
+        eps,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused single-pass `weight * rms_norm(x) * silu(gate)` supporting strided views."""
+        b = tl.program_id(1)
+        h = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_D)
+        mask = cols < D
+        x = tl.load(X + b * sx_b + h * sx_h + cols, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(Gate + b * sg_b + h * sg_h + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / float(D) + eps)
+        silu_g = g * tl.sigmoid(g)
+        y = (x * inv_rms * w) * silu_g
+        tl.store(Out + (b * H + h) * D + cols, y.to(Out.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _partial_rope_kernel(
+        X,
+        Cos,
+        Sin,
+        Positions,
+        Out,
+        sx_b,
+        sx_h,
+        cos_row_stride,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        ROT_DIM: tl.constexpr,
+        HALF: tl.constexpr,
+        TAIL_BLOCK: tl.constexpr,
+        INTERLEAVED: tl.constexpr,
+    ):
+        """Fused NeoX / interleaved partial RoPE + tail passthrough on strided `[B, H, D]`."""
+        b = tl.program_id(1)
+        h = tl.program_id(0)
+        pos = tl.load(Positions + b).to(tl.int64)
+        x_base = X + b * sx_b + h * sx_h
+        out_base = Out + (b * H + h) * D
+        k = tl.arange(0, HALF)
+        c = tl.load(Cos + pos * cos_row_stride + k).to(tl.float32)
+        s = tl.load(Sin + pos * cos_row_stride + k).to(tl.float32)
+        if INTERLEAVED:
+            even = tl.load(x_base + 2 * k).to(tl.float32)
+            odd = tl.load(x_base + 2 * k + 1).to(tl.float32)
+            tl.store(out_base + 2 * k, (even * c - odd * s).to(Out.dtype.element_ty))
+            tl.store(out_base + 2 * k + 1, (odd * c + even * s).to(Out.dtype.element_ty))
+        else:
+            x1 = tl.load(x_base + k).to(tl.float32)
+            x2 = tl.load(x_base + HALF + k).to(tl.float32)
+            tl.store(out_base + k, (x1 * c - x2 * s).to(Out.dtype.element_ty))
+            tl.store(out_base + HALF + k, (x2 * c + x1 * s).to(Out.dtype.element_ty))
+        if D > ROT_DIM:
+            tail = ROT_DIM + tl.arange(0, TAIL_BLOCK)
+            tmask = tail < D
+            tl.store(out_base + tail, tl.load(x_base + tail, mask=tmask, other=0.0), mask=tmask)
+
 
 # ---------------------------------------------------------------------------
 # High-Level MoE, GatedDeltaNet, Attention, and Sampling Dispatchers
@@ -840,8 +1026,8 @@ def gdn_decode_step(
             head_dim,
             8,
         )
-        normed = rms_norm_gated(raw_out, z.reshape(bsz, num_value_heads, head_dim), norm_weight, eps=eps)
-        return normed.reshape(bsz, val_dim).to(qkv.dtype)
+        normed = rms_norm_gated(raw_out, z.reshape(bsz, num_value_heads, head_dim), norm_weight, eps=eps, out_dtype=qkv.dtype)
+        return normed.reshape(bsz, val_dim)
 
     # Pure-PyTorch reference fallback
     slots = slot_ids.long()
@@ -928,8 +1114,8 @@ def gdn_prefill_slot(
             head_dim,
             8,
         )
-        normed = rms_norm_gated(raw_out, z.view(seq_len, num_value_heads, head_dim), norm_weight, eps=eps)
-        return normed.reshape(seq_len, val_dim).to(qkv.dtype)
+        normed = rms_norm_gated(raw_out, z.reshape(seq_len, num_value_heads, head_dim), norm_weight, eps=eps, out_dtype=qkv.dtype)
+        return normed.reshape(seq_len, val_dim)
 
     # Pure-PyTorch chunk/step fallback
     q, k, v = mixed.split((key_dim, key_dim, val_dim), dim=-1)
@@ -1034,6 +1220,32 @@ def slot_gqa_decode(
 # ---------------------------------------------------------------------------
 
 
+_RANK_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+_RAS_CONST_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _cached_ranks(device: torch.device, vocab: int) -> torch.Tensor:
+    key = (device, vocab)
+    hit = _RANK_CACHE.get(key)
+    if hit is None:
+        hit = torch.arange(vocab, device=device, dtype=torch.int64).unsqueeze(0)
+        _RANK_CACHE[key] = hit
+    return hit
+
+
+def _cached_ras_consts(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    hit = _RAS_CONST_CACHE.get(device)
+    if hit is None:
+        hit = (
+            torch.tensor([RAS_TEMPERATURE], dtype=torch.float32, device=device),
+            torch.tensor([RAS_TOP_K], dtype=torch.int64, device=device),
+            torch.tensor([RAS_TOP_P], dtype=torch.float32, device=device),
+            torch.zeros((1, 1), dtype=torch.int64, device=device),
+        )
+        _RAS_CONST_CACHE[device] = hit
+    return hit
+
+
 def sample_top_k_top_p_gpu(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -1051,24 +1263,26 @@ def sample_top_k_top_p_gpu(
     - Acoustic codebook heads exclude the token crossing `top_p` (`keep_top_p_crossing_token=False`).
     - Rank 0 is always retained; `top_k <= 0` means uncapped.
     """
-    vocab = logits.shape[-1]
-    temp = temperature.float().clamp(min=MIN_TEMPERATURE).unsqueeze(-1)
+    bsz, vocab = logits.shape
+    temp_f = temperature.float()
+    temp = temp_f.clamp(min=MIN_TEMPERATURE).unsqueeze(-1)
     scaled = logits.float() / temp
     sorted_logits, sorted_ids = torch.sort(scaled, dim=-1, descending=True)
     cum_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
     dropped = cum_probs > top_p.float().unsqueeze(-1)
     if keep_top_p_crossing_token:
         dropped[:, 1:] = dropped[:, :-1].clone()
-    eff_k = torch.where(top_k > 0, top_k, torch.full_like(top_k, vocab))
-    ranks = torch.arange(vocab, device=logits.device).unsqueeze(0)
+    eff_k = torch.where(top_k > 0, top_k, vocab)
+    ranks = _cached_ranks(logits.device, vocab)
     dropped = dropped | (ranks >= eff_k.unsqueeze(-1))
     dropped[:, 0] = False
     probs = torch.softmax(sorted_logits.masked_fill(dropped, float("-inf")), dim=-1)
     noise = exp_noise if exp_noise is not None else torch.empty_like(probs).exponential_(1.0, generator=generator)
-    greedy = temperature.float() <= MIN_TEMPERATURE
+    greedy = temp_f <= MIN_TEMPERATURE
+    _, _, _, zero_idx = _cached_ras_consts(logits.device)
     choice = torch.where(
         greedy.unsqueeze(-1),
-        torch.zeros((logits.shape[0], 1), dtype=torch.int64, device=logits.device),
+        zero_idx.expand(bsz, 1),
         torch.argmax(probs / noise, dim=-1, keepdim=True),
     )
     return torch.gather(sorted_ids, -1, choice).squeeze(-1)
@@ -1089,8 +1303,7 @@ def sample_semantic_ras_gpu(
     ras_noise: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample `(main_tokens [B], code_0 [B], is_semantic [B])` with Drama 3's 16-frame RAS window."""
-    bsz = audio_logits.shape[0]
-    dev = audio_logits.device
+    ras_temp, ras_topk, ras_topp, _ = _cached_ras_consts(audio_logits.device)
     first_idx = sample_top_k_top_p_gpu(
         audio_logits,
         temperature,
@@ -1103,9 +1316,9 @@ def sample_semantic_ras_gpu(
     first_tokens = candidate_ids[first_idx]
     ras_idx = sample_top_k_top_p_gpu(
         audio_logits,
-        torch.full((bsz,), RAS_TEMPERATURE, dtype=torch.float32, device=dev),
-        torch.full((bsz,), RAS_TOP_K, dtype=torch.int64, device=dev),
-        torch.full((bsz,), RAS_TOP_P, dtype=torch.float32, device=dev),
+        ras_temp,
+        ras_topk,
+        ras_topp,
         keep_top_p_crossing_token=True,
         generator=generator,
         exp_noise=ras_noise,

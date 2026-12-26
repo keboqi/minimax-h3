@@ -168,8 +168,10 @@ DRAMA3_NATIVE_REQUIREMENTS = (
     "filelock>=3.13",
 )
 DRAMA3_NATIVE_SMOKE = (
-    "import torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy; "
-    "assert torch.version.cuda, 'drama3-serve installed CPU-only Torch'"
+    "import pathlib, sysconfig, torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy, requests, filelock; "
+    "assert torch.version.cuda, 'drama3-serve installed CPU-only Torch'; "
+    "assert (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file(), "
+    "'drama3-serve Python lacks Python.h required by Triton CUDA driver JIT'"
 )
 # Fish Audio S2-Pro (4.5B Dual-AR TTS): lightweight Drama 3-tag-compatible alternative
 # served through the shared SGLang-Omni environment (~9.1 GB weights).
@@ -501,7 +503,8 @@ def drama3_native_install_commands(venv: str | Path, uv: str | list[str] = "uv")
     python = str(base / "bin" / "python")
     uv = [uv] if isinstance(uv, str) else list(uv)
     return [
-        [*uv, "venv", "--python", DRAMA3_NATIVE_PYTHON, "--seed", str(base)],
+        # --managed-python ensures Python.h is always present for Triton's CudaUtils JIT even without apt python3-dev.
+        [*uv, "venv", "--managed-python", "--python", DRAMA3_NATIVE_PYTHON, "--seed", str(base)],
         [*uv, "pip", "install", "--python", python, "--compile-bytecode",
          "--extra-index-url", TORCH_INDEX, "--index-strategy", "unsafe-best-match",
          *DRAMA3_NATIVE_REQUIREMENTS],

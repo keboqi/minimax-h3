@@ -219,13 +219,24 @@ class WindowTransformer(nn.Module):
             for _ in range(n_layer)
         )
         self.norm = CodecRMSNorm(dim, 1e-5, dtype=dtype, device=device)
+        self._rope_mask_cache: dict[torch.device, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+    def _get_rope_and_mask(self, length: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cached = self._rope_mask_cache.get(device)
+        if cached is None or cached[0] < length:
+            cap = max(length, DECODE_CONTEXT + DECODE_WINDOW)
+            rows = torch.arange(cap, device=device)
+            mask = (rows[None, :] <= rows[:, None]) & (rows[None, :] > rows[:, None] - self.window)
+            cos, sin = _codec_rope_cos_sin(cap, 64, 10000.0, device)
+            cached = (cap, cos, sin, mask)
+            self._rope_mask_cache[device] = cached
+        _, cos, sin, mask = cached
+        return cos[:, :, :length, :], sin[:, :, :length, :], mask[:length, :length]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x.transpose(1, 2)
         length = x.shape[1]
-        rows = torch.arange(length, device=x.device)
-        mask = (rows[None, :] <= rows[:, None]) & (rows[None, :] > rows[:, None] - self.window)
-        cos, sin = _codec_rope_cos_sin(length, 64, 10000.0, x.device)
+        cos, sin, mask = self._get_rope_and_mask(length, x.device)
         for layer in self.layers:
             x = layer(x, cos, sin, mask)
         return self.norm(x).transpose(1, 2)
@@ -383,13 +394,16 @@ class Drama3NativeCodec(nn.Module):
         self.decoder = CodecDecoder(**kw)
         self._codec_dtype = dtype
 
+    def _param_dtype(self) -> torch.dtype:
+        return self.decoder.model[0].conv.weight.dtype
+
     @torch.inference_mode()
     def encode(self, audio: torch.Tensor) -> torch.Tensor:
         """Mono audio `[B, samples]` at 44.1 kHz -> int64 codes `[B, 10, frames]`."""
         rem = (-audio.shape[-1]) % FRAME_LENGTH
         if rem:
             audio = F.pad(audio, (0, rem))
-        param_dtype = next(self.parameters()).dtype
+        param_dtype = self._param_dtype()
         return self.quantizer.encode(self.encoder(audio.to(param_dtype).unsqueeze(1)))
 
     @torch.inference_mode()
@@ -397,7 +411,7 @@ class Drama3NativeCodec(nn.Module):
         """Codes `[B, 10, frames]` -> mono float32 audio `[B, frames * 2048]`."""
         if codes.shape[-1] == 0:
             return torch.zeros((codes.shape[0], 0), dtype=torch.float32, device=codes.device)
-        param_dtype = next(self.parameters()).dtype
+        param_dtype = self._param_dtype()
         pieces: list[torch.Tensor] = []
         total_frames = codes.shape[-1]
         for start in range(0, total_frames, DECODE_WINDOW):
@@ -405,7 +419,7 @@ class Drama3NativeCodec(nn.Module):
             end = min(total_frames, start + DECODE_WINDOW)
             wav = self.decoder(self.quantizer.decode(codes[..., first:end], param_dtype))[:, 0]
             pieces.append(wav[:, (start - first) * FRAME_LENGTH :].float())
-        return torch.cat(pieces, dim=-1)
+        return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=-1)
 
 
 def fold_codec_weight_norm(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -432,6 +446,20 @@ def fold_codec_weight_norm(state: dict[str, torch.Tensor]) -> dict[str, torch.Te
     return folded
 
 
+def _atomic_write_text(dest: Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+        os.replace(tmp_name, dest)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def ensure_folded_codec_safetensors(codec_pth: Path, cache_dir: Path | None = None) -> Path:
     """Fold `codec.pth` once and atomically cache `codec_folded.safetensors` for instant bulk loading."""
     from safetensors.torch import save_file
@@ -440,27 +468,45 @@ def ensure_folded_codec_safetensors(codec_pth: Path, cache_dir: Path | None = No
     fingerprint = f"{stat.st_size}-{int(stat.st_mtime)}"
     dest_dir = cache_dir if cache_dir is not None else codec_pth.parent
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"codec_folded_{hashlib.sha256(str(codec_pth.resolve()).encode()).hexdigest()[:12]}.safetensors"
+    stem = f"codec_folded_{hashlib.sha256(str(codec_pth.resolve()).encode()).hexdigest()[:12]}"
+    dest = dest_dir / f"{stem}.safetensors"
     marker = dest.with_suffix(".ready")
     if dest.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint:
         return dest
 
-    raw_state = torch.load(str(codec_pth), map_location="cpu", weights_only=True)
-    if isinstance(raw_state, dict) and "state_dict" in raw_state and isinstance(raw_state["state_dict"], dict):
-        raw_state = raw_state["state_dict"]
-    folded = fold_codec_weight_norm(raw_state)
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest_dir), prefix=".codec_folded_", suffix=".tmp")
-    os.close(fd)
+    lock_file = dest_dir / f".{stem}.lock"
+    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        save_file(folded, tmp_name)
-        os.replace(tmp_name, dest)
-        marker.write_text(fingerprint + "\n", encoding="utf-8")
+        try:
+            import fcntl
+
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        if dest.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint:
+            return dest
+
+        raw_state = torch.load(str(codec_pth), map_location="cpu", weights_only=True)
+        if isinstance(raw_state, dict) and "state_dict" in raw_state and isinstance(raw_state["state_dict"], dict):
+            raw_state = raw_state["state_dict"]
+        folded = fold_codec_weight_norm(raw_state)
+        fd, tmp_name = tempfile.mkstemp(dir=str(dest_dir), prefix=".codec_folded_", suffix=".tmp")
+        os.close(fd)
+        try:
+            save_file(folded, tmp_name)
+            os.replace(tmp_name, dest)
+            _atomic_write_text(marker, fingerprint + "\n")
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
     finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
     return dest
 
 
@@ -506,6 +552,7 @@ class ReferenceCodesCache:
         if self.cache_dir is not None:
             dest = self.cache_dir / f"{digest}.pt"
             if not dest.is_file():
+                tmp = ""
                 try:
                     fd, tmp = tempfile.mkstemp(dir=str(self.cache_dir), prefix=".ref_", suffix=".tmp")
                     os.close(fd)
@@ -513,3 +560,9 @@ class ReferenceCodesCache:
                     os.replace(tmp, dest)
                 except OSError:
                     pass
+                finally:
+                    if tmp and os.path.exists(tmp):
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass

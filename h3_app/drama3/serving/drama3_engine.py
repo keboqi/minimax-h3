@@ -304,6 +304,10 @@ _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
 }
 
 
+class EngineOverloadedError(RuntimeError):
+    """Raised when the pending speech request queue exceeds `max_pending_requests`."""
+
+
 class Drama3BulkLoader:
     """Coalesced 16 MiB parallel safetensors loader into pinned ring -> async H2D GPU tensors."""
 
@@ -320,13 +324,38 @@ class Drama3BulkLoader:
         self.chunk_bytes = chunk_bytes
         self.slots = slots
         self._has_preadv = hasattr(os, "preadv")
+        self._has_fadvise = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_SEQUENTIAL")
         self._ring = torch.empty((slots, chunk_bytes), dtype=torch.uint8, pin_memory=self.is_cuda)
-        self._ring.zero_()
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=readers, thread_name_prefix="drama3-bulk")
         self._headers: dict[str, tuple[int, dict[str, Any], dict[str, str]]] = {}
+        self._open_fds: dict[str, int] = {}
+        self._copy_stream = torch.cuda.Stream(self.device) if self.is_cuda else None
+
+    def _get_fd(self, rp: str) -> int:
+        if not self._has_preadv:
+            return -1
+        fd = self._open_fds.get(rp)
+        if fd is None:
+            fd = os.open(rp, os.O_RDONLY)
+            if self._has_fadvise:
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+                except OSError:
+                    pass
+            self._open_fds[rp] = fd
+        return fd
 
     def close(self) -> None:
         self._pool.shutdown(wait=True)
+        for fd in self._open_fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._open_fds.clear()
+        if self._copy_stream is not None:
+            self._copy_stream.synchronize()
+            self._copy_stream = None
         self._ring = None
 
     def read_header(self, path: str | Path) -> tuple[int, dict[str, Any], dict[str, str]]:
@@ -424,11 +453,11 @@ class Drama3BulkLoader:
         dst_bytes = dst.view(torch.uint8).reshape(-1)
         assert dst_bytes.numel() == total_bytes
 
-        copy_stream = torch.cuda.Stream(self.device) if self.is_cuda else None
+        copy_stream = self._copy_stream
         if copy_stream is not None:
             copy_stream.wait_stream(torch.cuda.current_stream(self.device))
 
-        fd = os.open(rp, os.O_RDONLY) if self._has_preadv else -1
+        fd = self._get_fd(rp)
         events: list[Any] = [None] * self.slots
         in_flight: collections.deque[tuple[int, int, int, concurrent.futures.Future]] = collections.deque()
 
@@ -461,12 +490,9 @@ class Drama3BulkLoader:
             while in_flight:
                 _drain()
             if copy_stream is not None:
-                copy_stream.synchronize()
-                copy_stream = None
+                torch.cuda.current_stream(self.device).wait_stream(copy_stream)
         finally:
             concurrent.futures.wait([f for *_, f in in_flight])
-            if fd >= 0:
-                os.close(fd)
             if copy_stream is not None:
                 copy_stream.synchronize()
         return dst
@@ -505,10 +531,10 @@ class Drama3BulkLoader:
                 out[name] = t
 
         windows = self.coalesce_windows([(e[0], e[1], e[2]) for e in entries], self.chunk_bytes)
-        copy_stream = torch.cuda.Stream(self.device) if self.is_cuda else None
+        copy_stream = self._copy_stream
         if copy_stream is not None:
             copy_stream.wait_stream(torch.cuda.current_stream(self.device))
-        fd = os.open(rp, os.O_RDONLY) if self._has_preadv else -1
+        fd = self._get_fd(rp)
         events: list[Any] = [None] * self.slots
         in_flight: collections.deque[tuple[int, list[tuple[str, int, int, int]], concurrent.futures.Future]] = collections.deque()
 
@@ -542,8 +568,7 @@ class Drama3BulkLoader:
             while in_flight:
                 _drain()
             if copy_stream is not None:
-                copy_stream.synchronize()
-                copy_stream = None
+                torch.cuda.current_stream(self.device).wait_stream(copy_stream)
             if dtype_map:
                 with ctx:
                     for _off, _nbytes, name, src_dt, _shape, dst_dt in entries:
@@ -551,8 +576,6 @@ class Drama3BulkLoader:
                             out[name] = out[name].to(dst_dt)
         finally:
             concurrent.futures.wait([f for *_, f in in_flight])
-            if fd >= 0:
-                os.close(fd)
             if copy_stream is not None:
                 copy_stream.synchronize()
         return out, meta
@@ -564,6 +587,25 @@ class _NullCtx:
 
     def __exit__(self, *_exc):
         return False
+
+
+class _CudaStreamCtx:
+    """Enter both `torch.cuda.device(dev)` and `torch.cuda.stream(stream)` safely on worker threads."""
+
+    def __init__(self, device: torch.device, stream: torch.cuda.Stream) -> None:
+        self._dev_ctx = torch.cuda.device(device)
+        self._stream_ctx = torch.cuda.stream(stream)
+
+    def __enter__(self):
+        self._dev_ctx.__enter__()
+        self._stream_ctx.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return self._stream_ctx.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._dev_ctx.__exit__(exc_type, exc_val, exc_tb)
 
 
 # ---------------------------------------------------------------------------
@@ -662,40 +704,30 @@ class SlotStatePool:
         num_tower = cfg.tower_shared_layers + cfg.num_codebooks - 1
         conv_dim = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim
 
-        self.gdn_conv = [
-            torch.zeros((total_slots, conv_dim, cfg.linear_conv_kernel - 1), dtype=dtype, device=device)
-            for _ in range(num_gdn)
-        ]
-        self.gdn_recurrent = [
-            torch.zeros(
-                (total_slots, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim),
-                dtype=torch.float32,
-                device=device,
-            )
-            for _ in range(num_gdn)
-        ]
-        self.bb_k = [
-            torch.zeros((total_slots, cfg.num_kv_heads, max_seq_len, cfg.head_dim), dtype=dtype, device=device)
-            for _ in range(num_full)
-        ]
-        self.bb_v = [
-            torch.zeros((total_slots, cfg.num_kv_heads, max_seq_len, cfg.head_dim), dtype=dtype, device=device)
-            for _ in range(num_full)
-        ]
-        self.tw_k = [
-            torch.zeros((total_slots, cfg.tower_kv_heads, max_seq_len, cfg.tower_head_dim), dtype=dtype, device=device)
-            for _ in range(num_tower)
-        ]
-        self.tw_v = [
-            torch.zeros((total_slots, cfg.tower_kv_heads, max_seq_len, cfg.tower_head_dim), dtype=dtype, device=device)
-            for _ in range(num_tower)
-        ]
+        self.gdn_conv = torch.zeros(
+            (num_gdn, total_slots, conv_dim, cfg.linear_conv_kernel - 1), dtype=dtype, device=device
+        )
+        self.gdn_recurrent = torch.zeros(
+            (num_gdn, total_slots, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.bb_k = torch.zeros(
+            (num_full, total_slots, cfg.num_kv_heads, max_seq_len, cfg.head_dim), dtype=dtype, device=device
+        )
+        self.bb_v = torch.zeros(
+            (num_full, total_slots, cfg.num_kv_heads, max_seq_len, cfg.head_dim), dtype=dtype, device=device
+        )
+        self.tw_k = torch.zeros(
+            (num_tower, total_slots, cfg.tower_kv_heads, max_seq_len, cfg.tower_head_dim), dtype=dtype, device=device
+        )
+        self.tw_v = torch.zeros(
+            (num_tower, total_slots, cfg.tower_kv_heads, max_seq_len, cfg.tower_head_dim), dtype=dtype, device=device
+        )
 
     def reset_slot(self, slot: int) -> None:
-        for t in self.gdn_conv:
-            t[slot].zero_()
-        for t in self.gdn_recurrent:
-            t[slot].zero_()
+        self.gdn_conv[:, slot].zero_()
+        self.gdn_recurrent[:, slot].zero_()
 
     def capture_prefix(
         self,
@@ -705,14 +737,15 @@ class SlotStatePool:
         last_frame: torch.Tensor,
         ras_tail: torch.Tensor,
     ) -> CachedPrefixState:
+        tw_len = max(0, prefix_len - 1)
         return CachedPrefixState(
             prefix_len=prefix_len,
-            gdn_conv=torch.stack([t[slot].clone() for t in self.gdn_conv], dim=0),
-            gdn_recurrent=torch.stack([t[slot].clone() for t in self.gdn_recurrent], dim=0),
-            bb_k=torch.stack([t[slot, :, :prefix_len, :].clone() for t in self.bb_k], dim=0),
-            bb_v=torch.stack([t[slot, :, :prefix_len, :].clone() for t in self.bb_v], dim=0),
-            tw_k=torch.stack([t[slot, :, : max(0, prefix_len - 1), :].clone() for t in self.tw_k], dim=0),
-            tw_v=torch.stack([t[slot, :, : max(0, prefix_len - 1), :].clone() for t in self.tw_v], dim=0),
+            gdn_conv=self.gdn_conv[:, slot].clone(),
+            gdn_recurrent=self.gdn_recurrent[:, slot].clone(),
+            bb_k=self.bb_k[:, slot, :, :prefix_len, :].clone(),
+            bb_v=self.bb_v[:, slot, :, :prefix_len, :].clone(),
+            tw_k=self.tw_k[:, slot, :, :tw_len, :].clone(),
+            tw_v=self.tw_v[:, slot, :, :tw_len, :].clone(),
             last_hidden=last_hidden.clone(),
             last_frame=last_frame.clone(),
             ras_tail=ras_tail.clone(),
@@ -720,17 +753,13 @@ class SlotStatePool:
 
     def restore_prefix(self, slot: int, snap: CachedPrefixState) -> None:
         p = snap.prefix_len
-        for idx, t in enumerate(self.gdn_conv):
-            t[slot].copy_(snap.gdn_conv[idx])
-        for idx, t in enumerate(self.gdn_recurrent):
-            t[slot].copy_(snap.gdn_recurrent[idx])
-        for idx, (tk, tv) in enumerate(zip(self.bb_k, self.bb_v)):
-            tk[slot, :, :p, :].copy_(snap.bb_k[idx])
-            tv[slot, :, :p, :].copy_(snap.bb_v[idx])
+        self.gdn_conv[:, slot].copy_(snap.gdn_conv)
+        self.gdn_recurrent[:, slot].copy_(snap.gdn_recurrent)
+        self.bb_k[:, slot, :, :p, :].copy_(snap.bb_k)
+        self.bb_v[:, slot, :, :p, :].copy_(snap.bb_v)
         if p > 1:
-            for idx, (tk, tv) in enumerate(zip(self.tw_k, self.tw_v)):
-                tk[slot, :, : p - 1, :].copy_(snap.tw_k[idx])
-                tv[slot, :, : p - 1, :].copy_(snap.tw_v[idx])
+            self.tw_k[:, slot, :, : p - 1, :].copy_(snap.tw_k)
+            self.tw_v[:, slot, :, : p - 1, :].copy_(snap.tw_v)
 
 
 class DecodeWorkspace:
@@ -765,6 +794,13 @@ class DecodeWorkspace:
             dtype=torch.float32,
             device=device,
         )
+        pin = device.type == "cuda"
+        self.host_slot_ids = torch.full((max_batch,), scratch_slot, dtype=torch.int32, pin_memory=pin)
+        self.host_positions = torch.full((max_batch,), -1, dtype=torch.int32, pin_memory=pin)
+        self.host_temperature = torch.ones((max_batch,), dtype=torch.float32, pin_memory=pin)
+        self.host_top_k = torch.zeros((max_batch,), dtype=torch.int64, pin_memory=pin)
+        self.host_top_p = torch.full((max_batch,), 0.9, dtype=torch.float32, pin_memory=pin)
+        self.host_out_frames = torch.zeros((max_batch, 1 + cfg.num_codebooks), dtype=torch.int64, pin_memory=pin)
 
 
 # ---------------------------------------------------------------------------
@@ -783,6 +819,7 @@ class _SpeechJob:
     seed: int | None
     future: concurrent.futures.Future
     attempt: int = 0
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass
@@ -810,6 +847,7 @@ class Drama3NativeEngine:
         max_streams: int = 16,
         max_seq_len: int = 4096,
         prefix_cache_entries: int = 8,
+        max_pending_requests: int = 128,
     ) -> None:
         self.cfg = cfg
         self.device = torch.device(device)
@@ -817,6 +855,7 @@ class Drama3NativeEngine:
         self.max_streams = max(1, int(max_streams))
         self.max_seq_len = max(512, int(max_seq_len))
         self.prefix_cache_entries = max(0, int(prefix_cache_entries))
+        self.max_pending_requests = max(self.max_streams, int(max_pending_requests))
 
         self.embed_tokens: torch.Tensor | None = None
         self.final_norm: torch.Tensor | None = None
@@ -825,6 +864,15 @@ class Drama3NativeEngine:
             [cfg.eos_token_id, *range(cfg.semantic_start_id, cfg.semantic_end_id + 1)],
             dtype=torch.int64,
             device=self.device,
+        )
+        self._bb_cb_offsets = (
+            torch.arange(1, 1 + cfg.backbone_codebooks, device=self.device, dtype=torch.int64) * cfg.codebook_size
+        )
+        tw_first = 1 + cfg.backbone_codebooks
+        self._tw_cb_offsets = (
+            torch.arange(tw_first, cfg.num_codebooks, device=self.device, dtype=torch.int64) * cfg.codebook_size
+            if tw_first < cfg.num_codebooks
+            else torch.empty(0, device=self.device, dtype=torch.int64)
         )
         self.backbone_layers: list[BackboneLayerWeights] = []
         self.codebook_embeddings: torch.Tensor | None = None
@@ -855,6 +903,11 @@ class Drama3NativeEngine:
         self._tower_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._backbone_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._graph_buckets: tuple[int, ...] = ()
+        self._cohort_tokens: tuple[int, ...] = ()
+        self._active_count = 0
+
+        self._sched_stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+        self._codec_stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
 
         self._job_queue: queue.Queue[_SpeechJob | None] = queue.Queue()
         self._worker_thread: threading.Thread | None = None
@@ -894,11 +947,17 @@ class Drama3NativeEngine:
                 tok = tok.compile()
             return tok
 
+        def _prep_codec(pth: Path, cdir: Path | None) -> tuple[Path, Drama3NativeCodec]:
+            folded_path = ensure_folded_codec_safetensors(pth, cdir)
+            with torch.device("meta"):
+                meta_codec = Drama3NativeCodec(dtype=torch.float32)
+            return folded_path, meta_codec
+
         cpu_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="drama3-init")
         tok_fut = cpu_pool.submit(_load_tok, str(mpath / "tokenizer.json"))
         codec_pth = mpath / "codec.pth"
         codec_fut = (
-            cpu_pool.submit(ensure_folded_codec_safetensors, codec_pth, cache_dir)
+            cpu_pool.submit(_prep_codec, codec_pth, cache_dir)
             if (load_codec and codec_pth.is_file())
             else None
         )
@@ -911,11 +970,8 @@ class Drama3NativeEngine:
 
             if codec_fut is not None:
                 t_c0 = time.monotonic()
-                folded_st = codec_fut.result()
+                folded_st, codec = codec_fut.result()
                 c_tensors, _ = bulk.load_tensors_to_device(folded_st)
-                codec_dtype = torch.float32
-                with torch.device("meta"):
-                    codec = Drama3NativeCodec(dtype=codec_dtype)
                 codec.load_state_dict(c_tensors, strict=True, assign=True)
                 codec.eval()
                 eng.codec = codec
@@ -944,10 +1000,11 @@ class Drama3NativeEngine:
             _, hdr, _ = bulk.read_header(single)
             weight_map = {k: "model.safetensors" for k in hdr}
 
-        # 1. Group all non-expert keys by shard and stream them in one coalesced bulk pass per shard
+        # 1. Group all non-expert keys (+ tiny NVFP4 scalar weight_scale_2 keys) by shard
+        #    and stream them in one coalesced bulk pass per shard
         non_expert_by_shard: dict[str, list[str]] = collections.defaultdict(list)
         for key, shard in weight_map.items():
-            if ".mlp.experts." not in key:
+            if ".mlp.experts." not in key or key.endswith(".weight_scale_2"):
                 non_expert_by_shard[shard].append(key)
 
         dense: dict[str, torch.Tensor] = {}
@@ -1049,7 +1106,7 @@ class Drama3NativeEngine:
                     shared_down_proj=shared_down,
                 )
 
-            self._load_layer_experts(mpath, bulk, weight_map, l_idx, lw)
+            self._load_layer_experts(mpath, bulk, weight_map, l_idx, lw, dense)
             self.backbone_layers.append(lw)
         dense.clear()
 
@@ -1108,16 +1165,19 @@ class Drama3NativeEngine:
 
         elems_per_item = item_bytes // elem_size
         slab = bulk.load_raw_span(shard_path, base + lo, total_bytes, (len(all_keys), elems_per_item), expected_dtype)
-        result: dict[str, torch.Tensor] = {}
+        all_slot_indices: list[int] = []
+        proj_bounds: list[tuple[str, int, int, tuple[int, ...]]] = []
+        cur = 0
         for proj, klist in keys_by_proj.items():
-            slots = torch.tensor(
-                [(hdr[k]["data_offsets"][0] - lo) // item_bytes for k in klist],
-                dtype=torch.int64,
-                device=self.device,
-            )
-            shape0 = tuple(hdr[klist[0]]["shape"])
-            result[proj] = slab.index_select(0, slots).view(len(klist), *shape0)
+            all_slot_indices.extend((hdr[k]["data_offsets"][0] - lo) // item_bytes for k in klist)
+            proj_bounds.append((proj, cur, cur + len(klist), tuple(hdr[klist[0]]["shape"])))
+            cur += len(klist)
+        idx_gpu = torch.tensor(all_slot_indices, dtype=torch.int64, device=self.device)
+        ordered = slab.index_select(0, idx_gpu)
         del slab
+        result: dict[str, torch.Tensor] = {}
+        for proj, s0, s1, shape0 in proj_bounds:
+            result[proj] = ordered[s0:s1].view(s1 - s0, *shape0)
         return result
 
     def _load_layer_experts(
@@ -1127,6 +1187,7 @@ class Drama3NativeEngine:
         weight_map: dict[str, str],
         layer_idx: int,
         lw: BackboneLayerWeights,
+        preloaded_scalars: dict[str, torch.Tensor] | None = None,
     ) -> None:
         cfg = self.cfg
         n_exp = cfg.num_experts
@@ -1168,11 +1229,18 @@ class Drama3NativeEngine:
                     for proj in ("gate_proj", "up_proj", "down_proj")
                 }
 
-            g2_map = self._load_keys_across_shards(mpath, bulk, weight_map, g2_keys)
-            gate_g2 = torch.stack([g2_map[f"{epfx}.{e}.gate_proj.weight_scale_2"].float().reshape(()) for e in range(n_exp)])
-            up_g2 = torch.stack([g2_map[f"{epfx}.{e}.up_proj.weight_scale_2"].float().reshape(()) for e in range(n_exp)])
-            down_g2 = torch.stack([g2_map[f"{epfx}.{e}.down_proj.weight_scale_2"].float().reshape(()) for e in range(n_exp)])
-            g2_map.clear()
+            if preloaded_scalars is not None and all(k in preloaded_scalars for k in g2_keys):
+                g2_src = preloaded_scalars
+                pop_g2 = True
+            else:
+                g2_src = self._load_keys_across_shards(mpath, bulk, weight_map, g2_keys)
+                pop_g2 = False
+            get_fn = g2_src.pop if pop_g2 else g2_src.__getitem__
+            gate_g2 = torch.stack([get_fn(f"{epfx}.{e}.gate_proj.weight_scale_2").float().reshape(()) for e in range(n_exp)])
+            up_g2 = torch.stack([get_fn(f"{epfx}.{e}.up_proj.weight_scale_2").float().reshape(()) for e in range(n_exp)])
+            down_g2 = torch.stack([get_fn(f"{epfx}.{e}.down_proj.weight_scale_2").float().reshape(()) for e in range(n_exp)])
+            if not pop_g2:
+                g2_src.clear()
 
             # Interleave `[gate, up]` along output rows -> `[E, 2 * inter, hidden // 2]`
             lw.w13_packed = (
@@ -1285,8 +1353,7 @@ class Drama3NativeEngine:
         cfg = self.cfg
         text_emb = F.embedding(frames[:, 0], self.embed_tokens)
         count = cfg.backbone_codebooks
-        offsets = torch.arange(1, 1 + count, device=frames.device, dtype=torch.int64) * cfg.codebook_size
-        cb_ids = frames[:, 2 : 2 + count].clamp(0, cfg.codebook_size - 1) + offsets
+        cb_ids = frames[:, 2 : 2 + count].clamp(0, cfg.codebook_size - 1) + self._bb_cb_offsets
         extra = F.embedding(cb_ids, self.codebook_embeddings).sum(dim=1)
         mixed = (text_emb + extra) * (1.0 / math.sqrt(1.0 + count))
         is_sem = (frames[:, 0] >= cfg.semantic_start_id) & (frames[:, 0] <= cfg.semantic_end_id)
@@ -1299,8 +1366,7 @@ class Drama3NativeEngine:
         end = cfg.num_codebooks
         if first >= end:
             return torch.zeros((frames.shape[0], cfg.tower_dim), dtype=self.dtype, device=frames.device)
-        offsets = torch.arange(first, end, device=frames.device, dtype=torch.int64) * cfg.codebook_size
-        cb_ids = frames[:, 1 + first : 1 + end].clamp(0, cfg.codebook_size - 1) + offsets
+        cb_ids = frames[:, 1 + first : 1 + end].clamp(0, cfg.codebook_size - 1) + self._tw_cb_offsets
         extra = F.embedding(cb_ids, self.codebook_embeddings).sum(dim=1)
         is_sem = (frames[:, 0] >= cfg.semantic_start_id) & (frames[:, 0] <= cfg.semantic_end_id)
         return torch.where(is_sem.unsqueeze(-1), extra, torch.zeros_like(extra))
@@ -1741,7 +1807,7 @@ class Drama3NativeEngine:
 
             # 2. Capture bucketed decode graphs from largest bucket down in one shared graph pool
             pool = torch.cuda.graph_pool_handle()
-            capture_stream = torch.cuda.Stream(self.device)
+            capture_stream = self._sched_stream or torch.cuda.Stream(self.device)
             ws = self.ws
             ws.slot_ids.fill_(self.state_pool.scratch_slot)
             ws.positions.fill_(15)
@@ -1754,16 +1820,14 @@ class Drama3NativeEngine:
             ws.top_p.fill_(0.9)
 
             largest = max(buckets)
-            self._decode_tower_body(largest)
-            self._decode_backbone_body(largest)
-            torch.cuda.synchronize(self.device)
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+            # Single warmup pass on capture_stream compiles all Triton decode kernels & initializes cuBLAS handles
+            with torch.cuda.stream(capture_stream):
+                self._decode_tower_body(largest)
+                self._decode_backbone_body(largest)
+            capture_stream.synchronize()
 
             for b in reversed(buckets):
-                # Warm exact grid shapes once before capture
-                self._decode_tower_body(b)
-                self._decode_backbone_body(b)
-                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
-
                 g_tw = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g_tw, pool=pool, stream=capture_stream):
                     self._decode_tower_body(b)
@@ -1772,10 +1836,10 @@ class Drama3NativeEngine:
                 with torch.cuda.graph(g_bb, pool=pool, stream=capture_stream):
                     self._decode_backbone_body(b)
 
-                torch.cuda.current_stream(self.device).wait_stream(capture_stream)
                 self._tower_graphs[b] = g_tw
                 self._backbone_graphs[b] = g_bb
 
+            torch.cuda.current_stream(self.device).wait_stream(capture_stream)
             self.state_pool.reset_slot(self.state_pool.scratch_slot)
             torch.cuda.synchronize(self.device)
 
@@ -1793,6 +1857,19 @@ class Drama3NativeEngine:
         if self.tokenizer is None:
             raise RuntimeError("Drama3NativeEngine has no tokenizer attached")
         return list(self.tokenizer.encode(segment).ids)
+
+    def _codec_context(self):
+        if self.device.type == "cuda" and self._codec_stream is not None:
+            return _CudaStreamCtx(self.device, self._codec_stream)
+        return _NullCtx()
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "active_streams": int(self._active_count),
+            "queued_requests": int(self._job_queue.qsize()),
+            "prefix_cache_size": len(self._prefix_cache),
+            "ref_cache_size": len(self.ref_cache._mem) if self.ref_cache is not None else 0,
+        }
 
     def encode_reference_audio(self, audio_path_or_bytes: str | Path | bytes) -> torch.Tensor:
         """Encode a reference clip into `[10, frames]` int64 codes (cached by SHA-256)."""
@@ -1812,9 +1889,12 @@ class Drama3NativeEngine:
         samples = _decode_audio_bytes_44k_mono(raw_bytes)
         if samples.size == 0:
             raise ValueError("Reference audio clip is empty")
-        with self._codec_lock, torch.inference_mode():
+        with self._codec_lock, self._codec_context(), torch.inference_mode():
             wav_t = torch.from_numpy(samples).unsqueeze(0).to(self.device, dtype=torch.float32)
-            codes = self.codec.encode(wav_t)[0].to(device="cpu", dtype=torch.int64).contiguous()
+            gpu_codes = self.codec.encode(wav_t)[0]
+            codes = gpu_codes.to(device="cpu", dtype=torch.int64, non_blocking=(self._codec_stream is not None)).contiguous()
+            if self._codec_stream is not None:
+                self._codec_stream.synchronize()
         if self.ref_cache is not None:
             self.ref_cache.put(digest, codes)
         return codes
@@ -1825,9 +1905,13 @@ class Drama3NativeEngine:
             raise RuntimeError("Drama3NativeEngine has no codec attached")
         if codes.ndim != 2 or codes.shape[1] == 0:
             return b""
-        with self._codec_lock, torch.inference_mode():
+        with self._codec_lock, self._codec_context(), torch.inference_mode():
             gpu_codes = codes.unsqueeze(0).to(self.device, dtype=torch.int64)
-            audio = self.codec.decode(gpu_codes)[0].detach().cpu().numpy()
+            gpu_audio = self.codec.decode(gpu_codes)[0].detach()
+            cpu_audio = gpu_audio.to(device="cpu", non_blocking=(self._codec_stream is not None))
+            if self._codec_stream is not None:
+                self._codec_stream.synchronize()
+            audio = cpu_audio.numpy()
         return encode_float32_wav(audio, SAMPLE_RATE)
 
     @torch.inference_mode()
@@ -1917,30 +2001,75 @@ class Drama3NativeEngine:
             generator=gen,
         )
 
+    def _sync_active_from_ws(self, active: list[_ActiveSlot]) -> None:
+        """Flush cohort-resident `DecodeWorkspace` state back into `_ActiveSlot` before cohort mutation."""
+        if not self._cohort_tokens or not active:
+            self._cohort_tokens = ()
+            return
+        if tuple(id(s) for s in active) == self._cohort_tokens:
+            ws = self.ws
+            for i, s in enumerate(active):
+                s.hidden = ws.hidden[i].clone()
+                s.last_frame = ws.in_frames[i].clone()
+                s.ras_window = ws.ras_window[i].clone()
+        self._cohort_tokens = ()
+
+    def _stage_cohort_to_ws(self, active: list[_ActiveSlot], run_b: int) -> None:
+        n = len(active)
+        ws = self.ws
+        nb = self.device.type == "cuda"
+        scratch = self.state_pool.scratch_slot
+        for i, s in enumerate(active):
+            ws.host_slot_ids[i] = s.slot
+            ws.host_positions[i] = s.pos
+            ws.host_temperature[i] = max(float(s.job.temperature), MIN_TEMPERATURE)
+            ws.host_top_k[i] = int(s.job.top_k)
+            ws.host_top_p[i] = float(s.job.top_p)
+        if run_b > n:
+            ws.host_slot_ids[n:run_b] = scratch
+            ws.host_positions[n:run_b] = -1
+            ws.host_temperature[n:run_b] = 1.0
+            ws.host_top_k[n:run_b] = 0
+            ws.host_top_p[n:run_b] = 0.9
+        ws.slot_ids[:run_b].copy_(ws.host_slot_ids[:run_b], non_blocking=nb)
+        ws.positions[:run_b].copy_(ws.host_positions[:run_b], non_blocking=nb)
+        ws.temperature[:run_b].copy_(ws.host_temperature[:run_b], non_blocking=nb)
+        ws.top_k[:run_b].copy_(ws.host_top_k[:run_b], non_blocking=nb)
+        ws.top_p[:run_b].copy_(ws.host_top_p[:run_b], non_blocking=nb)
+        torch.stack([s.hidden for s in active], dim=0, out=ws.hidden[:n])
+        torch.stack([s.last_frame for s in active], dim=0, out=ws.in_frames[:n])
+        torch.stack([s.ras_window for s in active], dim=0, out=ws.ras_window[:n])
+
     @torch.inference_mode()
     def _step_active_slots(self, active: list[_ActiveSlot]) -> list[tuple[_ActiveSlot, torch.Tensor, bool]]:
         """Advance all `active` slots by one frame; return `[(slot_state, semantic_codes [10, F], stalled), ...]` for finished ones."""
-        n = len(active)
+        cfg = self.cfg
         ws = self.ws
+
+        # 0. Immediately reap any cancelled slots before spending GPU compute
+        if any(s.job.cancel_event.is_set() or s.job.future.cancelled() for s in active):
+            self._sync_active_from_ws(active)
+            kept: list[_ActiveSlot] = []
+            cancelled_out: list[tuple[_ActiveSlot, torch.Tensor, bool]] = []
+            empty_codes = torch.zeros((cfg.num_codebooks, 0), dtype=torch.int64)
+            for s in active:
+                if s.job.cancel_event.is_set() or s.job.future.cancelled():
+                    cancelled_out.append((s, empty_codes, False))
+                else:
+                    kept.append(s)
+            active[:] = kept
+            if not active:
+                self._cohort_tokens = ()
+                return cancelled_out
+        else:
+            cancelled_out = []
+
+        n = len(active)
         bucket = self._pick_bucket(n)
         run_b = bucket if bucket is not None else n
-
-        # Stage active rows (and pad idle bucket rows to `scratch_slot` with `pos = -1`)
-        slot_list = [s.slot for s in active] + [self.state_pool.scratch_slot] * (run_b - n)
-        pos_list = [s.pos for s in active] + [-1] * (run_b - n)
-        temp_list = [max(float(s.job.temperature), MIN_TEMPERATURE) for s in active] + [1.0] * (run_b - n)
-        topk_list = [int(s.job.top_k) for s in active] + [0] * (run_b - n)
-        topp_list = [float(s.job.top_p) for s in active] + [0.9] * (run_b - n)
-
-        ws.slot_ids[:run_b].copy_(torch.tensor(slot_list, dtype=torch.int32, device=self.device))
-        ws.positions[:run_b].copy_(torch.tensor(pos_list, dtype=torch.int32, device=self.device))
-        ws.temperature[:run_b].copy_(torch.tensor(temp_list, dtype=torch.float32, device=self.device))
-        ws.top_k[:run_b].copy_(torch.tensor(topk_list, dtype=torch.int64, device=self.device))
-        ws.top_p[:run_b].copy_(torch.tensor(topp_list, dtype=torch.float32, device=self.device))
-        for i, s in enumerate(active):
-            ws.hidden[i].copy_(s.hidden)
-            ws.in_frames[i].copy_(s.last_frame)
-            ws.ras_window[i].copy_(s.ras_window)
+        cur_tokens = tuple(id(s) for s in active)
+        if cur_tokens != self._cohort_tokens:
+            self._stage_cohort_to_ws(active, run_b)
 
         if any(s.generator is not None for s in active):
             for i, s in enumerate(active):
@@ -1958,17 +2087,20 @@ class Drama3NativeEngine:
         else:
             self._decode_tower_body(run_b)
 
-        sampled_cpu = ws.out_frames[:n].cpu()
-        sampled_gpu = ws.out_frames[:n].clone()
+        nb = self.device.type == "cuda"
+        ws.host_out_frames[:n].copy_(ws.out_frames[:n], non_blocking=nb)
+        if nb:
+            torch.cuda.current_stream(self.device).synchronize()
+        sampled_cpu = ws.host_out_frames[:n]
+        rows_py = sampled_cpu.tolist()
 
         continuing: list[_ActiveSlot] = []
-        finished: list[tuple[_ActiveSlot, torch.Tensor, bool]] = []
-        cfg = self.cfg
+        cont_indices: list[int] = []
+        finished: list[tuple[_ActiveSlot, torch.Tensor, bool]] = list(cancelled_out)
 
         for i, s in enumerate(active):
-            row_cpu = sampled_cpu[i]
-            row_gpu = sampled_gpu[i]
-            main_id = int(row_cpu[0].item())
+            row_py = rows_py[i]
+            main_id = int(row_py[0])
             done = False
             stalled = False
 
@@ -1977,8 +2109,8 @@ class Drama3NativeEngine:
             else:
                 is_sem = cfg.semantic_start_id <= main_id <= cfg.semantic_end_id
                 if is_sem:
-                    s.frames.append(row_cpu[1:])  # [10] codes
-                    s.code0_history.append(int(row_cpu[1].item()))
+                    s.frames.append(sampled_cpu[i, 1:].clone())  # [10] codes
+                    s.code0_history.append(int(row_py[1]))
                     if (
                         len(s.code0_history) >= STALL_WINDOW
                         and len(set(s.code0_history[-STALL_WINDOW:])) <= STALL_DISTINCT
@@ -1999,27 +2131,49 @@ class Drama3NativeEngine:
                 finished.append((s, codes, stalled))
             else:
                 s.pos += 1
-                s.last_frame = row_gpu
-                s.ras_window = torch.cat((s.ras_window[1:], row_gpu[:1]), dim=0)
                 continuing.append(s)
+                cont_indices.append(i)
 
         # 2. Run Graph B (40-Layer MoE Backbone) only for continuing slots
-        if continuing:
-            nc = len(continuing)
+        nc = len(continuing)
+        if nc == n:
+            # Cohort-resident fast path (~98% of steps): update workspace in-place with 4 batched GPU ops
+            ws.positions[:n].add_(1)
+            ws.in_frames[:n].copy_(ws.out_frames[:n])
+            ws.ras_window[:n, :-1].copy_(ws.ras_window[:n, 1:].clone())
+            ws.ras_window[:n, -1].copy_(ws.out_frames[:n, 0])
+            if bucket is not None and bucket in self._backbone_graphs:
+                self._backbone_graphs[bucket].replay()
+            else:
+                self._decode_backbone_body(run_b)
+            self._cohort_tokens = cur_tokens
+        elif nc > 0:
+            sampled_gpu = ws.out_frames[:n].clone()
+            prev_ras = ws.ras_window[:n].clone()
+            for s, idx in zip(continuing, cont_indices):
+                s.last_frame = sampled_gpu[idx]
+                s.ras_window = torch.cat((prev_ras[idx, 1:], sampled_gpu[idx, :1]), dim=0)
             b_bb = self._pick_bucket(nc)
             run_bb = b_bb if b_bb is not None else nc
-            c_slots = [s.slot for s in continuing] + [self.state_pool.scratch_slot] * (run_bb - nc)
-            c_pos = [s.pos for s in continuing] + [-1] * (run_bb - nc)
-            ws.slot_ids[:run_bb].copy_(torch.tensor(c_slots, dtype=torch.int32, device=self.device))
-            ws.positions[:run_bb].copy_(torch.tensor(c_pos, dtype=torch.int32, device=self.device))
+            scratch = self.state_pool.scratch_slot
             for i, s in enumerate(continuing):
-                ws.in_frames[i].copy_(s.last_frame)
+                ws.host_slot_ids[i] = s.slot
+                ws.host_positions[i] = s.pos
+            if run_bb > nc:
+                ws.host_slot_ids[nc:run_bb] = scratch
+                ws.host_positions[nc:run_bb] = -1
+            ws.slot_ids[:run_bb].copy_(ws.host_slot_ids[:run_bb], non_blocking=nb)
+            ws.positions[:run_bb].copy_(ws.host_positions[:run_bb], non_blocking=nb)
+            torch.stack([s.last_frame for s in continuing], dim=0, out=ws.in_frames[:nc])
             if b_bb is not None and b_bb in self._backbone_graphs:
                 self._backbone_graphs[b_bb].replay()
             else:
                 self._decode_backbone_body(run_bb)
             for i, s in enumerate(continuing):
                 s.hidden = ws.hidden[i].clone()
+            self._cohort_tokens = ()
+        else:
+            self._cohort_tokens = ()
 
         active[:] = continuing
         return finished
@@ -2028,6 +2182,7 @@ class Drama3NativeEngine:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             return
         self._stop_event.clear()
+        self._cohort_tokens = ()
         self._worker_thread = threading.Thread(target=self._scheduler_loop, name="drama3-gpu-sched", daemon=True)
         self._worker_thread.start()
 
@@ -2037,9 +2192,15 @@ class Drama3NativeEngine:
         if self._worker_thread is not None:
             self._worker_thread.join(timeout=10.0)
             self._worker_thread = None
+        self._active_count = 0
+        self._cohort_tokens = ()
 
     def _scheduler_loop(self) -> None:
-        ctx = torch.cuda.device(self.device) if self.device.type == "cuda" else _NullCtx()
+        ctx = (
+            _CudaStreamCtx(self.device, self._sched_stream)
+            if (self.device.type == "cuda" and self._sched_stream is not None)
+            else _NullCtx()
+        )
         free_slots: collections.deque[int] = collections.deque(range(self.max_streams))
         active: list[_ActiveSlot] = []
         retry_queue: collections.deque[_SpeechJob] = collections.deque()
@@ -2064,9 +2225,14 @@ class Drama3NativeEngine:
                         for s in active:
                             if not s.job.future.done():
                                 s.job.future.set_exception(RuntimeError("drama3-serve shutting down"))
+                        self._active_count = 0
                         return
-                    if job.future.cancelled():
+                    if job.future.cancelled() or job.cancel_event.is_set():
+                        if not job.future.done():
+                            job.future.cancel()
                         continue
+                    if active and self._cohort_tokens:
+                        self._sync_active_from_ws(active)
                     slot = free_slots.popleft()
                     try:
                         state = self._admit_job(slot, job)
@@ -2076,21 +2242,28 @@ class Drama3NativeEngine:
                         if not job.future.done():
                             job.future.set_exception(exc)
 
+                self._active_count = len(active)
                 if not active:
                     continue
 
                 try:
                     finished = self._step_active_slots(active)
                 except BaseException as exc:
+                    self._cohort_tokens = ()
                     for s in active:
                         free_slots.append(s.slot)
                         if not s.job.future.done():
                             s.job.future.set_exception(exc)
                     active.clear()
+                    self._active_count = 0
                     continue
 
                 for s, codes, stalled in finished:
                     free_slots.append(s.slot)
+                    if s.job.cancel_event.is_set() or s.job.future.cancelled():
+                        if not s.job.future.done():
+                            s.job.future.cancel()
+                        continue
                     num_frames = int(codes.shape[1])
                     if (
                         num_frames < OPENING_FRAMES
@@ -2102,6 +2275,7 @@ class Drama3NativeEngine:
                         continue
                     if not s.job.future.done():
                         s.job.future.set_result(codes)
+                self._active_count = len(active)
 
     def generate_codes(
         self,
@@ -2114,10 +2288,16 @@ class Drama3NativeEngine:
         top_k: int = 0,
         seed: int | None = None,
         timeout: float = 600.0,
+        cancel_event: threading.Event | None = None,
     ) -> torch.Tensor:
         """Submit a speech generation request to the continuous-batched GPU scheduler and return `[10, F]` codes."""
+        if self._job_queue.qsize() >= self.max_pending_requests:
+            raise EngineOverloadedError(
+                f"drama3-serve request queue is full ({self.max_pending_requests} pending requests); retry shortly."
+            )
         self.start()
         fut: concurrent.futures.Future = concurrent.futures.Future()
+        ev = cancel_event if cancel_event is not None else threading.Event()
         job = _SpeechJob(
             text=text,
             references=list(references or ()),
@@ -2127,9 +2307,15 @@ class Drama3NativeEngine:
             top_k=int(top_k),
             seed=seed,
             future=fut,
+            cancel_event=ev,
         )
         self._job_queue.put(job)
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except BaseException:
+            ev.set()
+            fut.cancel()
+            raise
 
     def synthesize_wav(
         self,
@@ -2142,23 +2328,37 @@ class Drama3NativeEngine:
         top_k: int = 0,
         seed: int | None = None,
         timeout: float = 600.0,
+        cancel_event: threading.Event | None = None,
     ) -> bytes:
         """Full TTS synthesis: cache/encode references -> batched AR + Tower -> Modded-DAC WAV bytes."""
+        ev = cancel_event if cancel_event is not None else threading.Event()
+        if ev.is_set():
+            return b""
         encoded_refs: list[tuple[str, torch.Tensor]] = []
         for audio_src, transcript in references or ():
+            if ev.is_set():
+                return b""
             codes = self.encode_reference_audio(audio_src)
             encoded_refs.append((transcript, codes))
-        gen_codes = self.generate_codes(
-            text=text,
-            references=encoded_refs,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            seed=seed,
-            timeout=timeout,
-        )
-        if gen_codes.shape[1] == 0:
+        if ev.is_set():
+            return b""
+        try:
+            gen_codes = self.generate_codes(
+                text=text,
+                references=encoded_refs,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                seed=seed,
+                timeout=timeout,
+                cancel_event=ev,
+            )
+        except concurrent.futures.CancelledError:
+            if ev.is_set():
+                return b""
+            raise
+        if gen_codes.shape[1] == 0 or ev.is_set():
             return b""
         return self.decode_codes_to_wav_bytes(gen_codes)
 

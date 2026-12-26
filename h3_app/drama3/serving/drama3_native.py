@@ -438,21 +438,31 @@ def build_drama3_app(
     model_id: str = DEFAULT_DRAMA3_NATIVE_MODEL,
     allowed_media_dir: Path | None = None,
 ):
-    from fastapi import Body, FastAPI
+    from fastapi import Body, FastAPI, Request
     from fastapi.responses import JSONResponse, Response
+
+    globals()["Request"] = Request
+
+    if __package__:
+        from .drama3_engine import EngineOverloadedError
+    else:
+        from h3_app.drama3.serving.drama3_engine import EngineOverloadedError
 
     app = FastAPI(title="drama3-serve", docs_url=None, redoc_url=None)
     resolved_media_root = allowed_media_dir.resolve() if allowed_media_dir is not None else None
 
     @app.get("/health")
     def health():
-        return {
+        info = {
             "status": "ok",
             "engine": "drama3-serve",
             "model": model_id,
             "quantization": engine.cfg.quant_kind,
             "max_streams": engine.max_streams,
         }
+        if hasattr(engine, "stats"):
+            info.update(engine.stats())
+        return info
 
     @app.get("/v1/models")
     def list_models():
@@ -462,7 +472,7 @@ def build_drama3_app(
         return {"object": "list", "data": models}
 
     @app.post("/v1/audio/speech")
-    async def create_speech(body: dict[str, Any] = Body(...)):
+    async def create_speech(request: Request, body: dict[str, Any] = Body(...)):
         text = str(body.get("input") or "")
         if not text.strip():
             return JSONResponse(status_code=400, content={"error": {"message": "input text must not be empty"}})
@@ -522,6 +532,22 @@ def build_drama3_app(
             top_k = 0
         resp_fmt = str(body.get("response_format") or "wav").strip().lower()
 
+        cancel_ev = threading.Event()
+
+        disconnected = False
+        async def _watch_disconnect() -> None:
+            nonlocal disconnected
+            while not cancel_ev.is_set():
+                try:
+                    if await request.is_disconnected():
+                        disconnected = True
+                        cancel_ev.set()
+                        return
+                except Exception:
+                    return
+                await asyncio.sleep(0.25)
+
+        watcher = asyncio.create_task(_watch_disconnect())
         try:
             wav_bytes = await asyncio.to_thread(
                 engine.synthesize_wav,
@@ -532,11 +558,27 @@ def build_drama3_app(
                 top_p=top_p,
                 top_k=top_k,
                 seed=seed,
+                cancel_event=cancel_ev,
+            )
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            raise
+        except EngineOverloadedError as exc:
+            return JSONResponse(
+                status_code=503,
+                headers={"Retry-After": "2"},
+                content={"error": {"message": str(exc)}},
             )
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+
+        if disconnected:
+            return Response(content=b"", status_code=499)
 
         if not wav_bytes:
             return JSONResponse(

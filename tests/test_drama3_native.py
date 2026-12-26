@@ -30,11 +30,14 @@ from h3_app.drama3.serving.drama3_engine import (
     Drama3BulkLoader,
     Drama3EngineConfig,
     Drama3NativeEngine,
+    EngineOverloadedError,
     build_prompt_prefix_and_suffix,
     encode_float32_wav,
 )
 from h3_app.drama3.serving.drama3_kernels import (
     RAS_WINDOW,
+    apply_partial_rope,
+    build_rope_cache,
     dequantize_block_fp8_reference,
     dequantize_nvfp4_reference,
     fp8_moe_forward,
@@ -55,7 +58,7 @@ from h3_app.drama3.serving.drama3_native import (
     is_complete_drama3_dir,
     resolve_cached_drama3_dir,
 )
-from h3_requirements import DRAMA3_NVFP4_HF_REPO, DRAMA3_NVFP4_HF_REVISION
+from h3_requirements import DRAMA3_NVFP4_HF_REPO, DRAMA3_NVFP4_HF_REVISION, drama3_native_install_commands
 
 
 def _pack_test_nvfp4(codes_u8: torch.Tensor) -> torch.Tensor:
@@ -381,6 +384,36 @@ class KernelAndPromptParityTests(unittest.TestCase):
             )
             torch.testing.assert_close(out_b4[row_idx].float(), o1[0].float(), atol=1e-3, rtol=1e-2)
 
+    def test_strided_norms_and_partial_rope_match_contiguous_reference(self):
+        torch.manual_seed(31)
+        big = torch.randn(5, 4 * 16 + 2 * 16, dtype=torch.bfloat16)
+        q_slice = big[:, : 4 * 16].view(5, 4, 16)
+        k_slice = big[:, 4 * 16 :].view(5, 2, 16)
+        self.assertFalse(q_slice.is_contiguous())
+        w = (torch.randn(16) * 0.1).to(torch.bfloat16)
+        torch.testing.assert_close(
+            gemma_rms_norm(q_slice, w, 1e-6),
+            gemma_rms_norm(q_slice.contiguous(), w, 1e-6),
+        )
+        raw_fp32 = torch.randn(5, 4, 16, dtype=torch.float32)
+        gn = rms_norm_gated(raw_fp32, q_slice, w, 1e-6, out_dtype=torch.bfloat16)
+        self.assertEqual(gn.dtype, torch.bfloat16)
+        torch.testing.assert_close(
+            gn,
+            rms_norm_gated(raw_fp32, q_slice.contiguous(), w, 1e-6, out_dtype=torch.bfloat16),
+        )
+        cos, sin = build_rope_cache(32, 8, 10000.0, torch.device("cpu"))
+        pos = torch.tensor([0, 3, 7, 11, 15], dtype=torch.int32)
+        for inter in (False, True):
+            torch.testing.assert_close(
+                apply_partial_rope(q_slice, cos, sin, pos, 8, interleaved=inter),
+                apply_partial_rope(q_slice.contiguous(), cos, sin, pos, 8, interleaved=inter),
+            )
+            torch.testing.assert_close(
+                apply_partial_rope(k_slice, cos, sin, pos, 8, interleaved=inter),
+                apply_partial_rope(k_slice.contiguous(), cos, sin, pos, 8, interleaved=inter),
+            )
+
     def test_slot_gqa_decode_matches_sdpa_and_zeros_padded_rows(self):
         torch.manual_seed(23)
         hq, hkv, d, max_seq = 4, 2, 16, 32
@@ -509,8 +542,25 @@ class EngineBulkLoaderAndHttpAppTests(unittest.TestCase):
 
             app = build_drama3_app(eng_a, model_id=DEFAULT_DRAMA3_NATIVE_MODEL, allowed_media_dir=media_dir)
             client = TestClient(app)
-            self.assertEqual(client.get("/health").json()["quantization"], "nvfp4")
+            health_json = client.get("/health").json()
+            self.assertEqual(health_json["quantization"], "nvfp4")
+            self.assertIn("active_streams", health_json)
+            self.assertIn("prefix_cache_size", health_json)
             self.assertEqual(client.get("/v1/models").json()["data"][0]["id"], DEFAULT_DRAMA3_NATIVE_MODEL)
+
+            # Queue overload backpressure returns HTTP 503 with Retry-After
+            with patch.object(eng_a, "synthesize_wav", side_effect=EngineOverloadedError("queue full")):
+                busy_res = client.post("/v1/audio/speech", json={"input": "Busy."})
+                self.assertEqual(busy_res.status_code, 503)
+                self.assertEqual(busy_res.headers.get("retry-after"), "2")
+
+            # Pre-cancelled job aborts cleanly without hanging or leaking slots
+            cancel_ev = concurrent.futures.Future()  # unused dummy; test threading.Event cancellation
+            del cancel_ev
+            import threading as _th
+            pre_cancel = _th.Event()
+            pre_cancel.set()
+            self.assertEqual(eng_a.synthesize_wav(text="Aborted.", max_new_tokens=6, cancel_event=pre_cancel), b"")
 
             # Reject audio_path escaping allowed_media_dir
             escaped = client.post("/v1/audio/speech", json={
@@ -595,6 +645,10 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
             self.assertEqual(ns.port, 8097)
 
             srv = native_server.Drama3NativeServer(ns)
+            self.assertEqual(srv.startup_poll_seconds, 0.15)
+            cmds = drama3_native_install_commands(Path("/opt/h3/drama3-serve"))
+            self.assertIn("--managed-python", cmds[0])
+            self.assertIn("Python.h", cmds[-1][-1])
             srv.running = lambda: True
             # 28.5 GiB footprint on a 95.6 GiB RTX PRO 6000 leaves ~65 GiB (>48 GiB) so image jobs don't evict it!
             with patch.object(server, "gpu_memory", return_value=(60 * 1024, 97887, "")):

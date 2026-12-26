@@ -342,6 +342,7 @@ class SglangOmniServer:
     memory_settings = "H3_DRAMA3_SGLANG_ENGINE_MEMORY + CODEC_MEMORY"
     # Sleep checkpoints the CUDA workers to RAM; a server that sleeps itself turns this off.
     cuda_checkpoint = True
+    startup_poll_seconds = STARTUP_POLL_SECONDS
 
     def __init__(self, settings: ServerSettings):
         self.settings = settings
@@ -500,7 +501,7 @@ class SglangOmniServer:
             if elapsed - reported >= 30:  # Modal logs show startup without the UI
                 self.log_line(message, to_file=False)  # never echo back into the tailed log
                 reported = elapsed
-            time.sleep(STARTUP_POLL_SECONDS)
+            time.sleep(self.startup_poll_seconds)
         raise H3Error(f"{self.label} did not become ready in {self.settings.start_timeout:.0f}s. "
                       f"Last log lines:\n{self.log_tail()}")
 
