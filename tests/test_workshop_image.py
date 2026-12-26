@@ -63,6 +63,17 @@ class WorkshopImageIsolationTests(unittest.TestCase):
             if call[0] in ("add_local_file", "add_local_dir"):
                 self.assertEqual(call.kwargs["copy"], i < build)
 
+    def test_static_os_and_browser_layers_precede_source_copies_and_build(self):
+        _, studio, _ = self.recipe(("cpu-package==1",))
+        calls = studio.mock_calls
+        first_copy = next(i for i, call in enumerate(calls) if call[0] == "add_local_file")
+        pre_copy_cmds = [cmd for call in calls[:first_copy] if call[0] == "run_commands" for cmd in call.args]
+        pre_copy_apt = [pkg for call in calls[:first_copy] if call[0] == "apt_install" for pkg in call.args]
+        self.assertIn("nodejs", pre_copy_apt)
+        self.assertIn("fonts-noto-cjk", pre_copy_apt)
+        self.assertTrue(any("playwright install" in cmd for cmd in pre_copy_cmds))
+        self.assertTrue(any("tailscale.com/install.sh" in cmd for cmd in pre_copy_cmds))
+
     def test_remote_build_import_does_not_need_workshop_module(self):
         # The module is deliberately unavailable, as it is in Studio's build image.
         _, _, cpu = self.recipe((), local=False)

@@ -41,7 +41,7 @@ def install_nodes(root: Path, sources: dict[str, tuple[str, str]], *, subtree_on
         else:
             checkout(*sources[name], destination)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(install, name) for name in sources]
         try:
             for future in as_completed(futures):

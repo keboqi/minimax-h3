@@ -437,28 +437,6 @@ def build(revision: str) -> None:
             "ComfyUI frontend package is incomplete after reinstall"
         )
 
-    # Reassert the ABI trio after all Comfy requirements.
-    _run(
-        "uv",
-        "pip",
-        "install",
-        "--system",
-        "--upgrade",
-        f"torch=={TORCH_VERSION}",
-        f"torchvision=={TORCHVISION_VERSION}",
-        f"torchaudio=={TORCHAUDIO_VERSION}",
-        "--index-url",
-        TORCH_INDEX,
-    )
-    _run(
-        "uv",
-        "pip",
-        "install",
-        "--system",
-        "--upgrade",
-        f"numpy=={NUMPY_VERSION}",
-        f"scipy=={SCIPY_VERSION}",
-    )
     _run(
         "uv",
         "pip",
@@ -556,7 +534,11 @@ def build(revision: str) -> None:
             flush=True,
         )
 
-    # Only these nodes install requirements. Preserve the tested resolution order.
+    # Only these nodes install requirements. Batch the --no-deps files into one
+    # uv invocation to avoid 10 sequential resolver/download round-trips while
+    # preserving comfyui_controlnet_aux's explicit GPU onnxruntime install.
+    batched_node_reqs: list[str] = []
+    controlnet_reqs_path: Path | None = None
     for name in (
         "kandinsky6-sr", "ComfyUI-CodecOPSD", "ComfyUI_sol-attn_Blackwell",
         "ComfyUI-PlagueKind-Nodes", "Veda-on-ComfyUI", "ComfyUI-Spectrum-MiniMax-H3",
@@ -575,69 +557,48 @@ def build(revision: str) -> None:
                 f"{requirements.parent.name} entry: {requirement}",
                 flush=True,
             )
-        filtered_path = requirements.with_name(".h3-filtered-requirements.txt")
-        filtered_path.write_text(
-            "\n".join(filtered) + "\n", encoding="utf-8"
-        )
-        try:
-            if requirements.parent.name == "comfyui_controlnet_aux":
-                # Upstream removed onnxruntime-gpu from requirements.txt and added an
-                # import-time CPU onnxruntime pip fallback; pre-install GPU runtime explicitly.
-                _run(
-                    "uv", "pip", "install", "--system", "--upgrade",
-                    "--constraint", install_constraints,
-                    "-r", filtered_path,
-                    "onnxruntime-gpu>=1.20,<2",
-                )
-            else:
-                _run(
-                    "uv",
-                    "pip",
-                    "install",
-                    "--system",
-                    "--no-deps",
-                    "--constraint",
-                    install_constraints,
-                    "-r",
-                    filtered_path,
-                    *(LTX_HDR_REQUIREMENTS if requirements.parent.name == "ComfyUI-LTXVideo" else ()),
-                )
-        finally:
-            filtered_path.unlink(missing_ok=True)
+        if name == "comfyui_controlnet_aux":
+            controlnet_reqs_path = requirements.with_name(".h3-filtered-requirements.txt")
+            controlnet_reqs_path.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+        else:
+            batched_node_reqs.extend(filtered)
+            if name == "ComfyUI-LTXVideo":
+                batched_node_reqs.extend(LTX_HDR_REQUIREMENTS)
+
+    batched_reqs_path = Path("/tmp/h3-batched-node-requirements.txt")
+    try:
+        if batched_node_reqs:
+            batched_reqs_path.write_text("\n".join(batched_node_reqs) + "\n", encoding="utf-8")
+            _run(
+                "uv",
+                "pip",
+                "install",
+                "--system",
+                "--no-deps",
+                "--constraint",
+                install_constraints,
+                "-r",
+                batched_reqs_path,
+            )
+        if controlnet_reqs_path is not None:
+            # Upstream removed onnxruntime-gpu from requirements.txt and added an
+            # import-time CPU onnxruntime pip fallback; pre-install GPU runtime explicitly.
+            _run(
+                "uv", "pip", "install", "--system", "--upgrade",
+                "--constraint", install_constraints,
+                "-r", controlnet_reqs_path,
+                "onnxruntime-gpu>=1.20,<2",
+            )
+    finally:
+        batched_reqs_path.unlink(missing_ok=True)
+        if controlnet_reqs_path is not None:
+            controlnet_reqs_path.unlink(missing_ok=True)
+
+    # Restore pinned HuggingFace Hub, Kornia (checked with LTXVideo), and timm in one pass.
     _run(
         "uv", "pip", "install", "--system", "--upgrade", "--no-deps",
         HUGGINGFACE_HUB_REQUIREMENT,
-    )
-    # Restore the Kornia version checked with the pinned LTXVideo source.
-    _run(
-        "uv", "pip", "install", "--system", "--upgrade", "--no-deps",
         f"kornia=={KORNIA_VERSION}", f"kornia-rs=={KORNIA_RS_VERSION}",
-    )
-    kornia_import = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import kornia; "
-                "from kornia.geometry.transform.pyramid import build_pyramid; "
-                "print(kornia.__version__)"
-            ),
-        ],
-        text=True,
-        capture_output=True,
-    )
-    if kornia_import.returncode != 0:
-        raise RuntimeError(
-            "LTX Kornia compatibility verification failed: "
-            + (kornia_import.stderr or kornia_import.stdout).strip()
-        )
-    print(
-        "[modal-h3] LTX Kornia compatibility OK: "
-        + kornia_import.stdout.strip(),
-        flush=True,
-    )
-    _run(
-        "uv", "pip", "install", "--system", "--upgrade", "--no-deps",
         TIMM_REQUIREMENT,
     )
     _run(
@@ -647,71 +608,68 @@ def build(revision: str) -> None:
         f"git+{FLEX_GEMM_REPO}@{FLEX_GEMM_REF}",
         f"git+{MOGE_REPO}@{MOGE_REF}",
     )
-    controlnet_import = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import lazy_loader, matplotlib, pyparsing, skimage",
-        ],
-        text=True,
-        capture_output=True,
-    )
-    if controlnet_import.returncode != 0:
-        raise RuntimeError(
-            "ControlNet Aux dependency verification failed: "
-            + (controlnet_import.stderr or controlnet_import.stdout).strip()
-        )
-    depth_import = subprocess.run(
+
+    # Custom-node requirements must not drift the pinned Torch/NumPy/SciPy ABI;
+    # only reinstall if a version actually changed.
+    abi_check = subprocess.run(
         [
             sys.executable,
             "-c",
             (
+                "import importlib.metadata as m; "
+                f"assert m.version('torch').startswith('{TORCH_VERSION}+cu130'), m.version('torch'); "
+                f"assert m.version('torchvision').startswith('{TORCHVISION_VERSION}'), m.version('torchvision'); "
+                f"assert m.version('torchaudio').startswith('{TORCHAUDIO_VERSION}'), m.version('torchaudio'); "
+                f"assert m.version('numpy') == '{NUMPY_VERSION}', m.version('numpy'); "
+                f"assert m.version('scipy') == '{SCIPY_VERSION}', m.version('scipy')"
+            ),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    if abi_check.returncode != 0:
+        print(
+            "[modal-h3] Reasserting pinned Torch/NumPy/SciPy ABI after custom nodes: "
+            + (abi_check.stderr or abi_check.stdout).strip(),
+            flush=True,
+        )
+        _run(
+            "uv", "pip", "install", "--system", "--upgrade",
+            f"torch=={TORCH_VERSION}",
+            f"torchvision=={TORCHVISION_VERSION}",
+            f"torchaudio=={TORCHAUDIO_VERSION}",
+            "--index-url", TORCH_INDEX,
+        )
+        _run(
+            "uv", "pip", "install", "--system", "--upgrade",
+            f"numpy=={NUMPY_VERSION}",
+            f"scipy=={SCIPY_VERSION}",
+        )
+
+    verify_imports = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import kornia; "
+                "from kornia.geometry.transform.pyramid import build_pyramid; "
+                "import lazy_loader, matplotlib, pyparsing, skimage; "
                 "from depth_pro_2.model import PRESETS, DepthPro2, to_normalized_tensor; "
-                "import pillow_heif, timm; assert 'depthpro2-s' in PRESETS; print(timm.__version__)"
+                "import pillow_heif, timm; assert 'depthpro2-s' in PRESETS; "
+                "import tensorrt as trt; assert hasattr(trt, 'Builder'); "
+                "print(f'kornia={kornia.__version__} timm={timm.__version__} trt={trt.__version__}')"
             ),
         ],
         text=True,
         capture_output=True,
     )
-    if depth_import.returncode != 0:
+    if verify_imports.returncode != 0:
         raise RuntimeError(
-            "Depth Pro 2 dependency verification failed: "
-            + (depth_import.stderr or depth_import.stdout).strip()
-        )
-    # Custom-node requirements must not drift the pinned Torch/NumPy ABI.
-    _run(
-        "uv", "pip", "install", "--system", "--upgrade",
-        f"torch=={TORCH_VERSION}",
-        f"torchvision=={TORCHVISION_VERSION}",
-        f"torchaudio=={TORCHAUDIO_VERSION}",
-        "--index-url", TORCH_INDEX,
-    )
-    _run(
-        "uv", "pip", "install", "--system", "--upgrade",
-        f"numpy=={NUMPY_VERSION}",
-        f"scipy=={SCIPY_VERSION}",
-    )
-    trt_import = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import tensorrt as trt; "
-                "assert hasattr(trt, 'Builder'); "
-                "print(trt.__version__)"
-            ),
-        ],
-        text=True,
-        capture_output=True,
-    )
-    if trt_import.returncode != 0:
-        raise RuntimeError(
-            "TensorRT builder failed fresh-process import: "
-            + (trt_import.stderr or trt_import.stdout).strip()
+            "Post-build dependency verification failed: "
+            + (verify_imports.stderr or verify_imports.stdout).strip()
         )
     print(
-        "[modal-h3] TensorRT builder fresh-import OK: "
-        + trt_import.stdout.strip(),
+        "[modal-h3] Post-build verification OK: " + verify_imports.stdout.strip(),
         flush=True,
     )
 
@@ -830,7 +788,40 @@ image = image.run_commands(
     f"echo {diarization_fingerprint()} > {(DIARIZATION_VENV / DIARIZATION_READY_MARKER).as_posix()}",
 )
 
-# Keep source pins and GPU selection downstream of all isolated workers.
+def with_project_tailscale(image, secret_name, secret_env="H3_MODAL_TAILSCALE_SECRET"):
+    if not secret_name:
+        return image
+    return install_tailscale(image).env({
+        secret_env: secret_name,
+        "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
+    })
+
+
+# Static OS/browser/network layers (Node 22 for Desert Ant Align, Noto CJK fonts
+# for Soundstage subtitles, Playwright Chromium, and Tailscale) sit after the 9
+# isolated worker venvs (preserving their cache) but BEFORE _BUILD_LOCAL_MOUNTS
+# and run_function(build) so ComfyUI/source/requirements edits never reinstall them.
+image = (
+    image.run_commands(
+        "curl -fsSL --retry 3 --connect-timeout 20 https://deb.nodesource.com/setup_22.x -o /tmp/h3-nodesource-setup.sh",
+        "bash /tmp/h3-nodesource-setup.sh",
+        "grep -rq nodesource /etc/apt/sources.list.d/",
+    )
+    .apt_install("nodejs")
+    .run_commands(
+        "node -e \"if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)\"",
+        "npm --version",
+        "rm /tmp/h3-nodesource-setup.sh",
+    )
+    .apt_install("fonts-noto-cjk", "fontconfig")
+    .uv_pip_install(PLAYWRIGHT_REQUIREMENT)
+    .env({"PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright"})
+    .run_commands("python -m playwright install --with-deps --only-shell chromium")
+)
+if IS_LOCAL:
+    image = with_project_tailscale(image, TAILSCALE_SECRET_NAME)
+
+# Keep source pins and GPU selection downstream of all isolated workers and static OS layers.
 if IS_LOCAL:
     for local_path, remote_path in _BUILD_LOCAL_MOUNTS:
         image = image.add_local_file(
@@ -845,46 +836,14 @@ image = image.env({"H3_MODAL_GPU": GPU, "H3_GPU_PROFILE": GPU_PROFILES[GPU]}).ru
     kwargs={"revision": REVISION},
 )
 
-# Dub & Translate enables Desert Ant Align timestamp refinement by default.
-# Ubuntu 24.04's Node package is too old for its native SDK (Node >=22).
-# Keep this after the expensive Python layers so adding it reuses those builds.
-image = (
-    image.run_commands(
-        "curl -fsSL --retry 3 --connect-timeout 20 https://deb.nodesource.com/setup_22.x -o /tmp/h3-nodesource-setup.sh",
-        "bash /tmp/h3-nodesource-setup.sh",
-        "grep -rq nodesource /etc/apt/sources.list.d/",
-    )
-    .apt_install("nodejs")
-    .run_commands(
-        "node -e \"if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)\"",
-        "npm --version",
-        "rm /tmp/h3-nodesource-setup.sh",
-    )
-    # Soundstage burns subtitles into its videos; Noto CJK covers Chinese, Japanese and Korean
-    # (and Latin). After the expensive layers, so adding it reuses those builds.
-    .apt_install("fonts-noto-cjk", "fontconfig")
-    .uv_pip_install(PLAYWRIGHT_REQUIREMENT)
-    .env({"PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright"})
-    .run_commands("python -m playwright install --with-deps --only-shell chromium")
-    # MediaPipe FaceMesh for lip-sync mouth-motion (MAR) backup and landmark lip/jaw masks.
-    # Installed with --no-deps so pinned numpy/opencv/protobuf constraints stay untouched.
-    .run_commands(
-        "uv pip install --system --no-deps mediapipe==0.10.21",
-        "uv pip install --system flatbuffers absl-py attrs",
-    )
+# MediaPipe FaceMesh for lip-sync mouth-motion (MAR) backup and landmark lip/jaw masks.
+# Installed after build() with --no-deps so pinned numpy/opencv/protobuf constraints stay untouched.
+image = image.run_commands(
+    "uv pip install --system --no-deps mediapipe==0.10.21",
+    "uv pip install --system flatbuffers absl-py attrs",
 )
 
-def with_project_tailscale(image, secret_name, secret_env="H3_MODAL_TAILSCALE_SECRET"):
-    if not secret_name:
-        return image
-    return install_tailscale(image).env({
-        secret_env: secret_name,
-        "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
-    })
-
-
 if IS_LOCAL:
-    image = with_project_tailscale(image, TAILSCALE_SECRET_NAME)
     image = mount_runtime(image, LOCAL, ROOT, _RUNTIME_LOCAL_MOUNTS, PACKAGES)
 
 volume = modal.Volume.from_name(VOL, create_if_missing=True)
