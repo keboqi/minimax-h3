@@ -749,12 +749,13 @@ def _speech_preview(samples, rate, path):
         return pcm.write_wav(samples, rate, path.with_suffix(".wav"))
 
 
-def evaluate_speech_lines(lines, *, voice_ref):
+def evaluate_speech_lines(lines, *, voice_ref=None, dub_targets=None):
     """Score a small same-speaker group, returning a separate verdict per line in input order."""
+    targets = dub_targets if dub_targets is not None else [(voice_ref, None)] * len(lines)
     if len(lines) == 1:
         takes, text, direction = lines[0]
         return [evaluate_speech_takes_batch(takes, text=text, direction=direction,
-                                            voice_ref=voice_ref, score_single=True)]
+                                            voice_ref=targets[0][0], target_seconds=targets[0][1], score_single=True)]
     key = decisions.key_or_none("")
     if not key:
         return [None] * len(lines)
@@ -776,9 +777,24 @@ def evaluate_speech_lines(lines, *, voice_ref):
             for label, levels in rubrics.values():
                 header.append(label + ": " + " ".join(f"{i}. {level}" for i, level in enumerate(levels, 1)))
             items = [decisions.text("\n".join(header))]
-            if voice_ref and Path(voice_ref).is_file():
-                ref = write_compact_audio(Path(voice_ref), folder / "reference.mp3", max_seconds=10)
-                items.extend([decisions.text("Match this reference voice for every line:"), decisions.media_spec(ref)])
+            references = {}
+            for n, (ref, _) in enumerate(targets):
+                if ref:
+                    references.setdefault(Path(ref), []).append(str(n + 1))
+            for i, (path, numbers) in enumerate(references.items()):
+                if not path.is_file():
+                    continue
+                dst = folder / f"reference_{i}.mp3"
+                if dub_targets is not None and path.suffix.lower() == ".wav":
+                    try:
+                        samples, rate = pcm.decode_wav(path.read_bytes())
+                        ref = _speech_preview(samples[:10 * rate], rate, dst)
+                    except (OSError, ValueError, H3Error):
+                        ref = write_compact_audio(path, dst, max_seconds=10)
+                else:
+                    ref = write_compact_audio(path, dst, max_seconds=10)
+                label = "Match this reference voice for lines " + ", ".join(numbers) + ":"
+                items.extend([decisions.text(label), decisions.media_spec(ref)])
             questions = {}
             for n, (takes, text, direction) in enumerate(lines):
                 line = f"Line {n + 1}"
@@ -804,7 +820,7 @@ def evaluate_speech_lines(lines, *, voice_ref):
                 prefix = f"l{n}_"
                 local = {k[len(prefix):]: v for k, v in answers.items() if k.startswith(prefix)}
                 valid = [(i, take, None) for i, take in enumerate(takes)]
-                results.append(_speech_verdict(valid, [""] * len(takes), local) if local else None)
+                results.append(_speech_verdict(valid, [""] * len(takes), local, targets[n][1]) if local else None)
             return results
     except Exception as exc:
         print(f"[audio:decision_qc] Speech group QC skipped ({exc})", flush=True)

@@ -1411,6 +1411,42 @@ class ReviewFixTests(Workspace):
             self.assertIn("no translated audio returned", presenters.inspector_heading(latest, 0))
             updates.close()
 
+    def test_dub_batch_keeps_line_references_timing_and_original_take_numbers(self):
+        from h3_app.dubbing import auditions
+        from h3_app.drama3.serving import audio, speech
+        from h3_app.llm import decisions
+
+        samples = np.zeros(16000, dtype=np.float32)
+        wav = audio.encode_wav(samples, 16000)
+        lines, batches = [], []
+        for i in range(3):
+            ref = self.root / f"ref{i}.wav"
+            ref.write_bytes(wav)
+            seg = {"speaker": "A", "start": 3*i, "end": 3*i + i + 1, "translation": f"Hello {i}"}
+            line = pipeline._Line(i, seg, ref, "Original")
+            lines.append(line)
+            batches.append([speech.SpokenLine((line, j), wav, samples, 16000,
+                                               "failed" if j == 1 or i == 2 else "")
+                            for j in (2, 1, 0)])
+        answers = {f"l{i}_identity_{j}": {"type": "score", "score": 4 if i == j else 0,
+                                          "legend": dict.fromkeys(range(5))}
+                   for i in range(2) for j in range(2)}
+        with (patch.object(decisions, "key_or_none", return_value="k"),
+              patch.object(decisions, "decide", return_value=answers) as decide):
+            results = list(auditions.ranked_batches(batches, lines, 3, {0: "warm", 1: "quiet"}, self.root, {}))
+        decide.assert_called_once()
+        questions, blocks = decide.call_args.args
+        self.assertEqual(len(questions), 22)
+        self.assertEqual(sum(block["type"] == "audio" for block in blocks), 6)
+        self.assertEqual(len([item for batch in results if batch for item in batch]), 3)
+        self.assertIsNone(lines[2].audition)
+        for i, line in enumerate(lines[:2]):
+            rows = line.audition["rows"]
+            self.assertEqual([row["number"] for row in rows], [1, 3])
+            self.assertEqual(line.key, rows[i]["id"])
+            metrics = {v["label"]: v["score"] for v in rows[i]["breakdown"]["metrics"]}
+            self.assertEqual(metrics["Dub timing fit"], [100, 50][i])
+
     def test_dub_auditions_score_reuse_and_switch(self):
         from unittest.mock import MagicMock
         from h3_app.drama3.serving import server, speech, audio

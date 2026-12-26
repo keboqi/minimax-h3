@@ -2038,7 +2038,6 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     previous_problems = take_problems(session)
     count = max(1, min(3, int(request.speech_takes)))
     histories = auditions.histories(session)
-    groups = {}
     occurrences: dict[str, int] = {}
     staged: dict[Path, Path] = {}
     pending = []
@@ -2105,18 +2104,15 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     outcomes: dict[int, tuple[dict, str]] = {}
     try:
         with closing(speaker.speak(speech_inputs, sampling=sampling, parallel=request.parallel,
-                                   thread_prefix="dub-sglang", keep_going=True)) as batches:
-            for batch in batches:
+                                   thread_prefix="dub-sglang", keep_going=True)) as batches, closing(
+                auditions.ranked_batches(batches, pending, count if request.speech_takes else 0,
+                                         line_texts, store, histories)) as ranked:
+            for batch in ranked:
+                if batch is None:
+                    yield f"Google Decision · Scoring {len(pending) - done} remaining line(s)…"
+                    continue
                 for spoken in batch:
-                    line, position = spoken.key if count > 1 else (spoken.key, 0)
-                    if request.speech_takes:
-                        group = groups.setdefault(line.index, [None] * count)
-                        group[position] = spoken
-                        if any(item is None for item in group):
-                            continue
-                        check_cancelled()
-                        spoken = auditions.rank(line, groups.pop(line.index), line_texts[line.index], store,
-                                                histories.get(take_mark(line.segment), {}))
+                    line = spoken.key[0] if count > 1 else spoken.key
                     problem = spoken.problem
                     if spoken.no_audio:
                         problem = KEPT_ORIGINAL
@@ -2231,22 +2227,24 @@ def _drama3_fallback_retries(
         cleared: dict[int, tuple[dict, str]] = {}
         try:
             with closing(speaker.speak(inputs, sampling=sampling, parallel=request.parallel,
-                                       thread_prefix="dub-sglang", keep_going=True)) as batches:
-                for batch in batches:
+                                       thread_prefix="dub-sglang", keep_going=True)) as batches, closing(
+                    auditions.ranked_batches(batches, [item[0] for item in inputs], int(bool(request.speech_takes)),
+                                             prompts, store, history)) as ranked:
+                for batch in ranked:
+                    if batch is None:
+                        yield "Google Decision · Scoring retried lines…"
+                        continue
                     for spoken in batch:
                         if spoken.no_audio or spoken.problem or not spoken.samples.size:
                             continue
                         line = spoken.key
                         line.take = _resample(audio.tidy_take(spoken.samples, spoken.rate), spoken.rate, RATE)
                         line.note = ""
-                        try:
-                            if request.speech_takes:
-                                auditions.rank(line, [spoken], prompts[line.index], store,
-                                               history.get(take_mark(line.segment), {}))
-                            else:
+                        if not line.audition:
+                            try:
                                 take_store.save_take(store, line.key, spoken.wav)
-                        except OSError as exc:
-                            line.note = f"take not saved: {exc}"
+                            except OSError as exc:
+                                line.note = f"take not saved: {exc}"
                         cleared[line.index] = (line.segment, "")
                     if cleared:
                         _record_take_problems(session, cleared)

@@ -336,7 +336,9 @@ copying is left as it is. Long sessions may fit better a few dozen lines at a ti
 
 **Takes per line** generates one to three performances for new or regenerated dialogue.
 With Google Decision configured, the translation, delivery instructions, voice reference
-and candidates go to Gemini together for each line. The highest scoring usable take wins.
+and candidates go to Gemini in groups of up to five lines from the same speaker.
+Scoring runs alongside synthesis, with up to four requests in flight. Each line keeps
+its own reference, timing target and ranking. The highest scoring usable take wins.
 Without scoring, the first usable performance becomes active.
 
 In **Review lines**, open **Generated takes** on the selected line to listen to each raw
