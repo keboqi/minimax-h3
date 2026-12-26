@@ -59,7 +59,7 @@ SOUND_FIELDS = {"save_name": str, "description": str, "duration": int}
 SOUND_RANGES = {"duration": (1, 47)}
 CAST_SETTINGS = {"voice_engine": str, "asr_model": str, "skip_existing": bool, "skip_existing_sounds": bool,
                  "speaker_group": str, "isolate_voices": bool}
-CAST_DEFAULTS = {"voice_engine": ENGINE_ZONOS3, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
+CAST_DEFAULTS = {"voice_engine": ENGINE_QWEN, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
                  "skip_existing_sounds": True, "speaker_group": "Global", "isolate_voices": False}
 # What a cast run makes: one voice, all voices, one sound, one transcript, or everything missing.
 VOICE, VOICES, SOUND, TRANSCRIBE, PREPARE = "voice", "voices", "sound", "transcribe", "prepare"

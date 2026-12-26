@@ -27,7 +27,7 @@ ENGINE_ZONOS3 = "ZONOS3-Small"
 ENGINE_QWEN = drama3_vd.ENGINE_QWEN
 ENGINE_DRAMA3 = drama3_vd.ENGINE_DRAMA3
 ENGINE_MODAL = "Modal VoiceDesign"
-UNIFIED_VOICE_DESIGN_ENGINES: tuple[str, ...] = (ENGINE_ZONOS3, ENGINE_QWEN, ENGINE_DRAMA3, ENGINE_MODAL)
+UNIFIED_VOICE_DESIGN_ENGINES: tuple[str, ...] = (ENGINE_QWEN, ENGINE_ZONOS3, ENGINE_DRAMA3, ENGINE_MODAL)
 
 
 def modal_tts_url() -> str:
@@ -595,7 +595,7 @@ def design_voice_candidates(
     preview_text: str,
     runtime,
     *,
-    engine: str = ENGINE_ZONOS3,
+    engine: str = ENGINE_QWEN,
     language: str = "Auto",
     count: int = 2,
     guidance_scale: float = 1.0,

@@ -69,7 +69,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
   const resultTakes = result?.takes || [];
   const flagged = resultTakes.filter((t) => t.status === "flagged").length;
   const timedWords = resultLines.filter((l) => l.words).length;
-  const engineId = project.settings?.tts_engine || "zonos3_small";
+  const engineId = project.settings?.tts_engine || "drama3";
   const engineLabel = boot?.tts_engines?.find((e) => e.id === engineId)?.label || engineId;
 
   const videoAvailable = Boolean(boot?.video && project.video);
@@ -121,7 +121,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
     ? "Uploaded track"
     : (musicModels.find((m) => m.id === musicModelId)?.label || musicModelId);
   const castSettings = project.cast_settings || {};
-  const voiceEngine = castSettings.voice_engine || boot?.default_voice_engine || boot?.voice_engines?.[0] || "ZONOS3-Small";
+  const voiceEngine = castSettings.voice_engine || boot?.default_voice_engine || boot?.voice_engines?.[0] || "Qwen3-TTS VoiceDesign";
   const asrModel = castSettings.asr_model || boot?.asr_models?.[0] || "";
   const writerLlm = boot?.global_llm?.summary || "Global LLM";
   const writerWorkflow = project.script?.writer?.writer_workflow || "";

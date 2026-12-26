@@ -531,15 +531,15 @@ class SoundstagePageTests(unittest.TestCase):
         self.assertEqual((data["temperature"], data["word_timing"]), (0.7, False))
         self.assertEqual(data["voice_0_save_name"], "Mia")  # Everything else is kept.
 
-    def test_new_project_uses_zonos3_for_voice_design_and_speech(self):
+    def test_new_project_uses_qwen_for_voice_design_and_drama3_for_speech(self):
         self.save_project(generated=False, tts_engine=None, temperature=None, top_p=None, top_k=None)
         project = self.ok(self.client.get(f"{API}/project", params={"name": "Night Market"}))
-        self.assertEqual(project["cast_settings"]["voice_engine"], "ZONOS3-Small")
-        self.assertEqual(project["settings"]["tts_engine"], "zonos3_small")
-        self.assertEqual(project["settings"]["preset"], "Natural")
+        self.assertEqual(project["cast_settings"]["voice_engine"], "Qwen3-TTS VoiceDesign")
+        self.assertEqual(project["settings"]["tts_engine"], "drama3")
+        self.assertEqual(project["settings"]["preset"], "Expressive")
         self.ok(self.client.post(f"{API}/speak", params={"name": "Night Market"}, json={"action": "generate"}))
         self.assertIsNone(self.wait()["error"])
-        self.assertEqual(self.speech_engine, "zonos3_small")
+        self.assertEqual(self.speech_engine, "drama3")
 
     def test_speaking_runs_the_saved_project_as_a_job(self):
         self.save_project()

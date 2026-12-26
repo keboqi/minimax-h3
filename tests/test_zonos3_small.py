@@ -111,7 +111,9 @@ def test_native_design_retries_silent_or_truncated_mandarin(tmp_path, monkeypatc
         result, = [u for u in updates if isinstance(u, voice_design.DesignResult)]
         assert Path(result.audio).is_file() and result.transcript == text
     else:
-        results = audio_vd.design_voice_candidates(desc, text, rt, count=2, free_gpu=lambda: None)
+        results = audio_vd.design_voice_candidates(
+            desc, text, rt, engine=audio_vd.ENGINE_ZONOS3, count=2, free_gpu=lambda: None,
+        )
         assert len(results) == 2
         assert all(c.audio_path.is_file() and c.transcript == text for c in results)
         for c in results:
@@ -2804,7 +2806,7 @@ def test_short_clone_trims_extra_voice_in_saved_wav(
 
     monkeypatch.setattr(align, "align_audio_words", align_clip)
     result = audio_tts.synthesize_single_speech(
-        "Hi!", runtime, reference_audio=ref, reference_transcript="Voice sample.",
+        "Hi!", runtime, engine=audio_tts.ENGINE_ZONOS3, reference_audio=ref, reference_transcript="Voice sample.",
         language="en", align_output=timestamps, free_gpu=lambda: None,
     )
     samples, sr = pcm.decode_wav(result.audio_path.read_bytes())

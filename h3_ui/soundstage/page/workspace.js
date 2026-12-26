@@ -170,7 +170,7 @@ export function startWorkspace() {
         : "No GPU here: write, cast and manage voices, then speak the project in Studio.";
     const engineChip = $("engine-chip");
     if (engineChip) {
-      const engId = state.project?.settings?.tts_engine || "zonos3_small";
+      const engId = state.project?.settings?.tts_engine || "drama3";
       const eng = state.boot.tts_engines?.find((item) => item.id === engId);
       engineChip.hidden = !eng;
       if (eng) engineChip.textContent = eng.label;

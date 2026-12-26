@@ -984,7 +984,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         # The page publishes after both speech and music have finished. Scripted callers
         # keep the generation handler's normal project publication.
         callback = callbacks[action]
-        chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or ENGINE_ZONOS3)
+        chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or ENGINE_DRAMA3)
         raw_writer = (body or {}).get("writer") if isinstance(body, dict) else None
         raw_ref_cfg = (body or {}).get("zonos3_reference_cfg") if isinstance(body, dict) else None
         raw_inst_cfg = (body or {}).get("zonos3_instruction_cfg") if isinstance(body, dict) else None

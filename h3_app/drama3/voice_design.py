@@ -18,7 +18,7 @@ from h3_app.voice_design import validate_inputs
 ENGINE_DRAMA3 = "Drama 3"
 ENGINE_QWEN = "Qwen3-TTS VoiceDesign"
 ENGINE_ZONOS3 = "ZONOS3-Small"
-VOICE_DESIGN_ENGINES = (ENGINE_DRAMA3, ENGINE_QWEN, ENGINE_ZONOS3)
+VOICE_DESIGN_ENGINES = (ENGINE_QWEN, ENGINE_DRAMA3, ENGINE_ZONOS3)
 # Drama 3's reliability rules: speech opens the line; the first cue follows the opening phrase.
 _OPENING = re.compile(r"[,;:.!?，、；：。！？](?=\s*\S)")
 

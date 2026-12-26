@@ -49,9 +49,9 @@ ENGINE_DRAMA3 = "drama3"
 ENGINE_QWEN3_TTS = "qwen3_tts"
 
 SPEECH_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
-    ("ZONOS3-Small", ENGINE_ZONOS3),
-    ("S2 Pro", ENGINE_S2_PRO),
     ("Drama 3", ENGINE_DRAMA3),
+    ("S2 Pro", ENGINE_S2_PRO),
+    ("ZONOS3-Small", ENGINE_ZONOS3),
     ("Qwen3-TTS", ENGINE_QWEN3_TTS),
 )
 DUBBING_SPEECH_ENGINES: tuple[tuple[str, str], ...] = (
@@ -334,7 +334,7 @@ def synthesize_single_speech(
     text: str,
     runtime,
     *,
-    engine: str = ENGINE_ZONOS3,
+    engine: str = ENGINE_DRAMA3,
     instructions: str = "",
     reference_audio: str | Path | None = None,
     reference_transcript: str = "",
@@ -357,7 +357,7 @@ def synthesize_single_speech(
     if not cleaned_input:
         raise H3Error("Enter speech text before generating audio.")
 
-    resolved_engine = normalize_speech_engine(engine, default=ENGINE_ZONOS3)
+    resolved_engine = normalize_speech_engine(engine, default=ENGINE_DRAMA3)
     output_dir = Path(runtime.output_dir) / "audio"
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"{resolved_engine}_{uuid.uuid4().hex[:12]}.wav"

@@ -67,8 +67,8 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         def work(_run: Run):
             with _claim_audio_job(owner, "audio_tts", run):
                 resolved_engine = audio_tts.normalize_speech_engine(
-                    str(body.get("engine") or audio_tts.ENGINE_ZONOS3),
-                    default=audio_tts.ENGINE_ZONOS3,
+                    str(body.get("engine") or audio_tts.ENGINE_DRAMA3),
+                    default=audio_tts.ENGINE_DRAMA3,
                 )
                 is_qwen = resolved_engine == audio_tts.ENGINE_QWEN3_TTS
                 voice_key = "" if is_qwen else str(body.get("voice_key") or "").strip()
@@ -193,7 +193,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
 
         def work(_run: Run):
             with _claim_audio_job(owner, "drama3_voice", run):
-                engine = str(body.get("engine") or audio_vd.ENGINE_ZONOS3)
+                engine = str(body.get("engine") or audio_vd.ENGINE_QWEN)
                 count = int(body.get("count") or 2)
                 generation = pages.services.generation_services
                 drama3_options = {}

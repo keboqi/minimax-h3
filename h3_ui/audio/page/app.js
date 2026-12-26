@@ -375,7 +375,7 @@
                 if (tk.songIndex !== undefined && songState) {
                   applySongAnswer(await songApi.post("/takes/use-seed", {index: tk.songIndex}));
                 } else {
-                  const eng = boot?.state?.tts?.engine || "zonos3_small";
+                  const eng = boot?.state?.tts?.engine || "drama3";
                   if (eng === "drama3") $("tts-drama3-seed").value = String(tk.seed);
                   else $("tts-seed").value = String(tk.seed);
                   refreshFinetuneSummary();
@@ -397,8 +397,8 @@
 
   // Runtime Pill & Header Popover ---------------------------------------------
   const activeSpeechEngine = () => {
-    if (!boot) return "zonos3_small";
-    if (activeMode === "tts") return boot.state.tts.engine || "zonos3_small";
+    if (!boot) return "drama3";
+    if (activeMode === "tts") return boot.state.tts.engine || "drama3";
     if (activeMode === "voice_design") {
       const vd = String(boot.state.voice_design.engine || "").toLowerCase();
       if (vd.includes("zonos")) return "zonos3_small";
@@ -560,7 +560,7 @@
   });
   // TTS Progressive Controls --------------------------------------------------
   const refreshTtsSourceTabs = () => {
-    const eng = boot?.state?.tts?.engine || "zonos3_small";
+    const eng = boot?.state?.tts?.engine || "drama3";
     const isQwen = eng === "qwen3_tts";
     const isFish = eng === "drama3" || eng === "s2_pro";
 
@@ -596,8 +596,8 @@
   };
 
   const refreshTtsEngineMeta = () => {
-    const eng = boot?.state?.tts?.engine || "zonos3_small";
-    const info = TTS_ENGINE_COPY[eng] || TTS_ENGINE_COPY.zonos3_small;
+    const eng = boot?.state?.tts?.engine || "drama3";
+    const info = TTS_ENGINE_COPY[eng] || TTS_ENGINE_COPY.drama3;
     $("tts-engine-tagline").textContent = info.tagline;
     $("tts-engine-summary").textContent = info.summary;
   };
@@ -612,7 +612,7 @@
   };
 
   const refreshFinetuneSummary = () => {
-    const eng = boot?.state?.tts?.engine || "zonos3_small";
+    const eng = boot?.state?.tts?.engine || "drama3";
     const sync = $("tts-align-check").checked;
     const syncLabel = sync ? "Sync on" : "Sync off";
 
@@ -642,7 +642,7 @@
   };
 
   const refreshTtsFinetune = () => {
-    const eng = boot?.state?.tts?.engine || "zonos3_small";
+    const eng = boot?.state?.tts?.engine || "drama3";
     const isZonos = eng === "zonos3_small";
     const isFish = eng === "drama3" || eng === "s2_pro";
     const isQwen = eng === "qwen3_tts";
@@ -673,7 +673,7 @@
   };
 
   const refreshLanguageAndCues = () => {
-    const eng = boot?.state?.tts?.engine || "zonos3_small";
+    const eng = boot?.state?.tts?.engine || "drama3";
     const isZonos = eng === "zonos3_small";
     const isFish = eng === "drama3" || eng === "s2_pro";
     const isQwen = eng === "qwen3_tts";
@@ -803,7 +803,7 @@
   const refreshScriptStats = () => {
     const statsEl = $("tts-script-stats");
     const txt = ($("tts-text").value || "").trim();
-    const eng = boot?.state?.tts?.engine || "zonos3_small";
+    const eng = boot?.state?.tts?.engine || "drama3";
     statsEl.classList.remove("warn-text");
 
     if (!txt) {
@@ -1361,7 +1361,7 @@
     syncPrimaryButton();
     try {
       if (activeMode === "tts") {
-      const eng = boot.state.tts.engine || "zonos3_small";
+      const eng = boot.state.tts.engine || "drama3";
       const isQwen = eng === "qwen3_tts";
       const isFish = eng === "drama3" || eng === "s2_pro";
       const voiceKey = !isQwen && ttsSourceTab === "saved" ? $("tts-voice-select").value : "";
@@ -2001,8 +2001,8 @@
         },
         onSelect: (v) => {
           if (boot.state.tts.engine === "qwen3_tts") {
-            boot.state.tts.engine = "zonos3_small";
-            toast("Switched TTS model to ZONOS3-Small for saved voice cloning.");
+            boot.state.tts.engine = "drama3";
+            toast("Switched TTS model to Drama 3 for saved voice cloning.");
           }
           ttsVoiceGroupFilter = "All";
           renderVoices(boot.voices, boot.voice_groups);

@@ -43,7 +43,7 @@ def check_proposal(proposal: dict, expected) -> None:
 
 # The Speak step's defaults, for a project saved before a field existed.
 SPEECH_DEFAULTS = {
-    "temperature": 0.75, "top_p": 0.69, "top_k": 80, "max_frames": 8192, "parallel": 16, "retries": 0,
+    "temperature": 2.0, "top_p": 1.0, "top_k": 30, "max_frames": 8192, "parallel": 16, "retries": 0,
     "word_timing": True, "script_mode": "Basic", "text": "", "title": "",
     "tts_engine": DEFAULT_SPEECH_ENGINE,
     "zonos3_reference_cfg": 1.0,

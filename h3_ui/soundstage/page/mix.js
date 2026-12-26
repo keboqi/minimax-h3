@@ -2131,7 +2131,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     const badges = $("mix-mode-badges");
     if (badges) {
       const flagged = count("flagged");
-      const engId = state.project?.settings?.tts_engine || "zonos3_small";
+      const engId = state.project?.settings?.tts_engine || "drama3";
       const eng = state.boot?.tts_engines?.find((item) => item.id === engId);
       badges.replaceChildren(...[
         h("span", {class: "overview-badge", "data-state": takes.length ? "ready" : "idle"},
@@ -2314,7 +2314,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
 
   function renderSettings() {
     const settings = state.project.settings;
-    const activeEngine = settings.tts_engine || "zonos3_small";
+    const activeEngine = settings.tts_engine || "drama3";
     const isZonos3 = activeEngine === "zonos3_small";
     const isS2Pro = activeEngine === "s2_pro";
     const engineControls = $("speech-engine-controls");

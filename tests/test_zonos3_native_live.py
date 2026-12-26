@@ -14,7 +14,7 @@ def test_native_soundstage_and_dubbing(tmp_path, monkeypatch):
     from h3_app.drama3.serving.generate import generate_drama3_served
     from h3_app.dubbing import pipeline, session
     from h3_app.generation.requests import Drama3Request
-    from h3_app.soundstage.speech_service import DEFAULT_SPEECH_ENGINE
+    from h3_app.audio.tts import ENGINE_ZONOS3
 
     monkeypatch.setenv("H3_ZONOS3_URL", os.environ["H3_TEST_ZONOS3_URL"])
     monkeypatch.setenv("H3_ZONOS3_BACKEND", "zonos3_serve")
@@ -38,7 +38,7 @@ def test_native_soundstage_and_dubbing(tmp_path, monkeypatch):
     request = Drama3Request(
         "The rain stopped just before we reached the station.",
         voices=((0, voice.audio, voice.transcript),), word_timing=False,
-        tts_engine=DEFAULT_SPEECH_ENGINE, zonos3_reference_cfg=1.25,
+        tts_engine=ENGINE_ZONOS3, zonos3_reference_cfg=1.25,
     )
     updates = list(generate_drama3_served(request, runtime=runtime, free_gpu=free_gpu))
     assert updates[-1].output and list((tmp_path / "drama3").glob("*.mp3"))
@@ -57,7 +57,7 @@ def test_native_soundstage_and_dubbing(tmp_path, monkeypatch):
     list(
         pipeline._synthesize(
             [line],
-            pipeline.DubRequest(draft.id, tts_engine=DEFAULT_SPEECH_ENGINE),
+            pipeline.DubRequest(draft.id, tts_engine=ENGINE_ZONOS3),
             draft,
             runtime=runtime,
             free_gpu=free_gpu,

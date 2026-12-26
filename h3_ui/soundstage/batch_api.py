@@ -35,8 +35,8 @@ class BatchApiHandlers:
     """Batch voice design, batch sounds, batch renders and preload, for clients that cannot drive the page."""
 
     def generate_soundstage_voices_batch(self, briefs, language="Auto"):
-        """Design a batch with ZONOS3-Small by default. Set a brief's voice_engine to
-        "Qwen3-TTS VoiceDesign" or "Drama 3" to select a different generator.
+        """Design a batch with Qwen3-TTS VoiceDesign by default. Set a brief's voice_engine to
+        "ZONOS3-Small" or "Drama 3" to select a different generator.
 
         ``briefs`` is a JSON list of ``{"name", "description", "preview_text"[, "language"]}``.
         Returns the clips (in the order of the successful entries) and a listing with one
@@ -52,7 +52,7 @@ class BatchApiHandlers:
         results = [(None, "", "No audio returned.") for _ in items]
         groups = {}
         for index, item in enumerate(items):
-            engine = item.get("voice_engine") or design.ENGINE_ZONOS3
+            engine = item.get("voice_engine") or design.ENGINE_QWEN
             if engine == ENGINE_ZONOS3:
                 engine = design.ENGINE_ZONOS3
             if engine not in design.VOICE_DESIGN_ENGINES:

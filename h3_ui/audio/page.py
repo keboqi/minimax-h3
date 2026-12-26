@@ -157,7 +157,7 @@ class AudioPageState(OwnerPageState):
         return {
             "mode": "tts",
             "tts": {
-                "engine": audio_tts.ENGINE_ZONOS3,
+                "engine": audio_tts.ENGINE_DRAMA3,
                 "voice_source": "saved",
                 "voice_key": "",
                 "reference_path": "",
@@ -180,7 +180,7 @@ class AudioPageState(OwnerPageState):
                 "text": "",
             },
             "voice_design": {
-                "engine": audio_vd.ENGINE_ZONOS3,
+                "engine": audio_vd.ENGINE_QWEN,
                 "description": "",
                 "preview_text": "",
                 "language": "Auto",
