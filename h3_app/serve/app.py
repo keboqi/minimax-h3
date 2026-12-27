@@ -191,6 +191,14 @@ def build_h3_serve_app(
                 for alias_id in ("Qwen/Qwen3-ForcedAligner-0.6B", "qwen3-forced-aligner", "qwen-aligner"):
                     if mid != alias_id:
                         aliases.setdefault(alias_id, mid)
+            if kind == "qwen_asr":
+                for alias_id in ("Qwen/Qwen3-ASR-1.7B", "qwen3-asr-1.7b", "qwen3-asr"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "cohere_transcribe":
+                for alias_id in ("CohereLabs/cohere-transcribe-2.0", "cohere-transcribe-2.0", "cohere-transcribe"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
             if kind == "hymt2":
                 for alias_id in ("tencent/Hy-MT2-1.8B", "hy-mt2-1.8b", "hymt2"):
                     if mid != alias_id:
@@ -201,6 +209,10 @@ def build_h3_serve_app(
                         aliases.setdefault(alias_id, mid)
             if kind == "moge3":
                 for alias_id in ("moge3", "moge-3", "moge3-vitg"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "kandinsky_imagesr":
+                for alias_id in ("kandinskylab/Kandinsky-ImageSR-2.0-Flash", "kandinsky-imagesr-flash", "kandinsky-imagesr"):
                     if mid != alias_id:
                         aliases.setdefault(alias_id, mid)
             if kind == "stable_audio3":
@@ -386,7 +398,7 @@ def build_h3_serve_app(
         resolved_dir = resolve_local_checkpoint_dir(raw_path, kind=raw_kind)
         if resolved_dir is None:
             p = Path(raw_path).expanduser()
-            if p.is_dir() or (raw_kind in {"depth_pro2", "moge3"} and p.is_file()):
+            if p.is_dir() or (raw_kind in {"depth_pro2", "moge3", "kandinsky_imagesr"} and p.is_file()):
                 resolved_dir = p.resolve()
             else:
                 return JSONResponse(
@@ -987,7 +999,47 @@ def build_h3_serve_app(
             params = body
             raw_path = str(body.get("audio_path") or "").strip()
             raw_b64 = str(body.get("audio") or "").strip()
-            if raw_path:
+            raw_clips = body.get("clips")
+            if isinstance(raw_clips, list):
+                clips_resolved: list[dict[str, Any]] = []
+                for idx, item in enumerate(raw_clips):
+                    if not isinstance(item, dict):
+                        return JSONResponse(status_code=400, content={"error": {"message": f"clips[{idx}] must be an object"}})
+                    c_path = str(item.get("audio_path") or "").strip()
+                    c_b64 = str(item.get("audio") or "").strip()
+                    entry: dict[str, Any] = {
+                        k: v for k, v in item.items() if k not in {"audio_path", "audio"}
+                    }
+                    if c_path:
+                        p = Path(c_path)
+                        if not media_policy.is_allowed(p):
+                            return JSONResponse(
+                                status_code=403,
+                                content={"error": {"message": f"clips[{idx}] audio_path is outside allowed_media_dir"}},
+                            )
+                        if not p.is_file():
+                            return JSONResponse(
+                                status_code=400,
+                                content={"error": {"message": f"clips[{idx}] audio_path does not exist: {c_path}"}},
+                            )
+                        entry["audio_path"] = p.resolve()
+                    elif c_b64:
+                        try:
+                            entry["audio_bytes"] = decode_inline_audio_field(c_b64)
+                        except Exception as exc:
+                            return JSONResponse(
+                                status_code=400,
+                                content={"error": {"message": f"Invalid base64 audio in clips[{idx}]: {exc}"}},
+                            )
+                    else:
+                        return JSONResponse(
+                            status_code=400,
+                            content={"error": {"message": f"clips[{idx}] requires `audio_path` or base64 `audio`"}},
+                        )
+                    clips_resolved.append(entry)
+                params["_clips"] = clips_resolved
+                audio_source = b""
+            elif raw_path:
                 p = Path(raw_path)
                 if not media_policy.is_allowed(p):
                     return JSONResponse(
@@ -1006,7 +1058,7 @@ def build_h3_serve_app(
             else:
                 return JSONResponse(
                     status_code=400,
-                    content={"error": {"message": "JSON request requires `audio_path` or base64 `audio`"}},
+                    content={"error": {"message": "JSON request requires `audio_path`, base64 `audio`, or `clips`"}},
                 )
         elif "multipart/form-data" in ctype:
             try:
@@ -1023,7 +1075,7 @@ def build_h3_serve_app(
                 status_code=415, content={"error": {"message": f"Unsupported Content-Type: {ctype or 'missing'}"}}
             )
 
-        allowed = {"zonos3"} if task == "translate" else {"moss", "zonos3"}
+        allowed = {"zonos3"} if task == "translate" else {"moss", "zonos3", "qwen_asr", "cohere_transcribe"}
         try:
             mid = _resolve_model_id(params.get("model"), allowed_kinds=allowed)
             with kinds_lock:
@@ -1041,7 +1093,10 @@ def build_h3_serve_app(
         try:
             prompt = str(params.get("prompt") or "")
             language = str(params.get("language") or "auto")
-            resp_fmt = str(params.get("response_format") or ("verbose_json" if kind == "moss" else "json")).strip().lower()
+            resp_fmt = str(
+                params.get("response_format")
+                or ("verbose_json" if (kind == "moss" or "_clips" in params) else "json")
+            ).strip().lower()
             temperature = float(params["temperature"]) if params.get("temperature") not in (None, "") else 0.0
             top_p = float(params["top_p"]) if params.get("top_p") not in (None, "") else 0.95
             top_k = int(params["top_k"]) if params.get("top_k") not in (None, "") else 50
@@ -1066,6 +1121,29 @@ def build_h3_serve_app(
                     top_k=top_k,
                     repetition_penalty=rep_pen,
                     max_new_tokens=max_new_tokens,
+                    cancel_event=cancel_ev,
+                )
+            elif kind == "qwen_asr":
+                result = await asyncio.to_thread(
+                    runner.transcribe_http,  # type: ignore[attr-defined]
+                    audio_bytes=audio_source if isinstance(audio_source, bytes) and "_clips" not in params else None,
+                    audio_path=audio_source if isinstance(audio_source, Path) else None,
+                    clips=params.get("_clips"),
+                    language=None if language.lower() in {"", "auto", "auto-detect"} else language,
+                    prompt=prompt,
+                    max_new_tokens=max_new_tokens or 4096,
+                    temperature=temperature,
+                    cancel_event=cancel_ev,
+                )
+            elif kind == "cohere_transcribe":
+                result = await asyncio.to_thread(
+                    runner.transcribe_http,  # type: ignore[attr-defined]
+                    audio_bytes=audio_source if isinstance(audio_source, bytes) and "_clips" not in params else None,
+                    audio_path=audio_source if isinstance(audio_source, Path) else None,
+                    clips=params.get("_clips"),
+                    language=None if language.lower() in {"", "auto", "auto-detect"} else language,
+                    transcript_mode=str(params.get("transcript_mode") or "verbatim"),
+                    max_new_tokens=max_new_tokens or 1024,
                     cancel_event=cancel_ev,
                 )
             else:
@@ -1340,6 +1418,65 @@ def build_h3_serve_app(
                 outputs=outputs_mode,
                 preset=preset,
                 refine_steps=refine_steps,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Image Super-Resolution (`/v1/vision/upscale` — Kandinsky ImageSR 2.0 Flash)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/vision/upscale")
+    async def vision_upscale_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"kandinsky_imagesr"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        default_scale = float(body.get("scale", 2.0))
+        default_creativity = float(body.get("creativity", 4.0))
+        raw_images = body.get("images")
+        image_sources: list[Path | bytes] = []
+        scales: list[float] = []
+        creativities: list[float] = []
+        if isinstance(raw_images, list):
+            for idx, item in enumerate(raw_images):
+                if not isinstance(item, dict):
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": f"images[{idx}] must be an object"}},
+                    )
+                src, err_resp = _resolve_media_source(
+                    item, f"images[{idx}]", path_keys=("image_path",), b64_keys=("image", "base64"), kind_noun="image"
+                )
+                if err_resp is not None:
+                    return err_resp
+                assert src is not None
+                image_sources.append(src)
+                scales.append(float(item.get("scale", default_scale)))
+                creativities.append(float(item.get("creativity", default_creativity)))
+        else:
+            src, err_resp = _resolve_media_source(
+                body, "request", path_keys=("image_path",), b64_keys=("image", "base64"), kind_noun="image"
+            )
+            if err_resp is not None:
+                return err_resp
+            assert src is not None
+            image_sources.append(src)
+            scales.append(default_scale)
+            creativities.append(default_creativity)
+
+        return await _run_leased_json_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.upscale_images_http(
+                image_sources=image_sources,
+                scales=scales,
+                creativities=creativities,
+                scale=default_scale,
+                creativity=default_creativity,
                 cancel_event=cancel_ev,
             ),
         )

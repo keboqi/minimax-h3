@@ -1,7 +1,8 @@
 """Unified lightweight single-process multi-model serving engine (`h3-serve`).
 
 Runs Drama 3, MOSS Transcriber, Fish Audio S2-Pro, Qwen3-TTS VoiceDesign,
-Qwen3-ForcedAligner-0.6B, Hy-MT2-1.8B, Depth Pro 2, MoGe-3, Stable Audio 3 Medium,
+Qwen3-ForcedAligner-0.6B, Qwen3-ASR-1.7B, Cohere Transcribe 2.0, Hy-MT2-1.8B,
+Depth Pro 2, MoGe-3, Kandinsky ImageSR 2.0 Flash, Stable Audio 3 Medium,
 ZONOS3-Small, Fish Realtime1-Mini, and Haru in one shared CUDA context.
 """
 

@@ -61,7 +61,7 @@ def _has_complete_safetensors(folder: Path) -> bool:
 
 def is_complete_checkpoint_dir(folder: Path, kind: str = "") -> bool:
     k = kind.strip().lower()
-    if k in {"depth_pro2", "moge3"}:
+    if k in {"depth_pro2", "moge3", "kandinsky_imagesr"}:
         if folder.is_file():
             return folder.suffix.lower() in {".safetensors", ".pt", ".pth"}
         if folder.is_dir():
@@ -152,6 +152,8 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
         return "depth_pro2"
     if "moge3" in mid or "moge-3" in mid or "moge_3" in str(model_dir).lower():
         return "moge3"
+    if "kandinsky" in mid and ("imagesr" in mid or "image_sr" in mid) or "kandinsky_imagesr" in str(model_dir).lower():
+        return "kandinsky_imagesr"
     if (model_dir / "zonos3" / "lm_dense.safetensors").is_file() or (model_dir / "lm_dense.safetensors").is_file() or "zonos3" in mid:
         return "zonos3"
     if (model_dir / "model_config.json").is_file() or "stable-audio" in mid:
@@ -165,8 +167,12 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
             cfg = {}
     mtype = str(cfg.get("model_type") or "").lower()
     thinker_type = str((cfg.get("thinker_config") or {}).get("model_type") or "").lower()
+    if mtype == "cohere_asr_v2" or "cohere-transcribe" in mid or "cohere_transcribe" in mid:
+        return "cohere_transcribe"
     if "forced_aligner" in thinker_type or "forcedaligner" in mid or "forced-aligner" in mid or "timestamp_token_id" in cfg:
         return "qwen_aligner"
+    if mtype == "qwen3_asr" or thinker_type == "qwen3_asr" or "qwen3-asr" in mid or "qwen3_asr" in mid:
+        return "qwen_asr"
     if mtype == "hunyuan_v1_dense" or "hy-mt" in mid or "hymt" in mid:
         return "hymt2"
     if mtype == "fish_qwen3_omni" or "s2-pro" in mid or "s2_pro" in mid:
@@ -204,12 +210,18 @@ def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
         return 4.8 * 1024.0
     if k == "qwen_aligner":
         return 2.2 * 1024.0
+    if k == "qwen_asr":
+        return 5.0 * 1024.0
+    if k == "cohere_transcribe":
+        return 6.0 * 1024.0
     if k == "hymt2":
         return 4.5 * 1024.0
     if k == "depth_pro2":
         return 1.6 * 1024.0
     if k == "moge3":
         return 2.2 * 1024.0
+    if k == "kandinsky_imagesr":
+        return 4.5 * 1024.0 if "int8" in str(model_dir).lower() else 6.0 * 1024.0
     if k == "stable_audio3":
         return 8.0 * 1024.0
     if k == "zonos3":
@@ -290,6 +302,12 @@ def effective_spec_signature(spec: ModelSpec, *, default_cache_dir: Path | None 
         eff["max_streams"] = int(opts.get("max_streams", 16))
     elif kind == "qwen_aligner":
         eff["max_batch_size"] = int(opts.get("max_batch_size", 16))
+    elif kind == "qwen_asr":
+        eff["max_streams"] = int(opts.get("max_streams", 16))
+        eff["max_context_tokens"] = int(opts.get("max_context_tokens", 8192))
+        eff["initial_kv_pages"] = int(opts.get("initial_kv_pages", 256))
+    elif kind == "cohere_transcribe":
+        eff["max_batch_size"] = int(opts.get("max_batch_size", 8))
     elif kind == "hymt2":
         eff["max_streams"] = int(opts.get("max_streams", 16))
         eff["max_context_tokens"] = int(opts.get("max_context_tokens", 4096))
@@ -300,6 +318,11 @@ def effective_spec_signature(spec: ModelSpec, *, default_cache_dir: Path | None 
         eff["focal_path"] = str(Path(fp).expanduser().resolve()) if fp else ""
     elif kind == "moge3":
         eff["preset"] = str(opts.get("preset", "moge3-vitg"))
+    elif kind == "kandinsky_imagesr":
+        eff["precision"] = str(opts.get("precision", "int8")).lower()
+        vp = opts.get("vae_path")
+        eff["vae_path"] = str(Path(vp).expanduser().resolve()) if vp else ""
+        eff["max_batch_size"] = int(opts.get("max_batch_size", 4))
     elif kind == "stable_audio3":
         t5_dir = opts.get("t5_model_path")
         eff["t5_model_path"] = str(Path(t5_dir).expanduser().resolve()) if t5_dir else ""
@@ -417,6 +440,31 @@ def build_runner_factory(
                 stamp=stamp,
             )
 
+        if kind == "qwen_asr":
+            from .models.qwen_asr import QwenASRModelRunner
+
+            return QwenASRModelRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_streams=int(opts.get("max_streams", 16)),
+                max_context_tokens=int(opts.get("max_context_tokens", 8192)),
+                initial_kv_pages=int(opts.get("initial_kv_pages", 256)),
+                start_worker=True,
+                stamp=stamp,
+            )
+
+        if kind == "cohere_transcribe":
+            from .models.cohere_transcribe import CohereTranscribeRunner
+
+            return CohereTranscribeRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_batch_size=int(opts.get("max_batch_size", 8)),
+                stamp=stamp,
+            )
+
         if kind == "hymt2":
             from .models.hymt2 import HyMT2ModelRunner
 
@@ -452,6 +500,19 @@ def build_runner_factory(
                 preset=str(opts.get("preset", "moge3-vitg")),
                 model_id=spec.model_id,
                 device=supervisor.device,
+                stamp=stamp,
+            )
+
+        if kind == "kandinsky_imagesr":
+            from .models.kandinsky_imagesr import KandinskyImageSRRunner
+
+            return KandinskyImageSRRunner.load(
+                spec.model_path,
+                vae_path=opts.get("vae_path"),
+                precision=str(opts.get("precision", "int8")),
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_batch_size=int(opts.get("max_batch_size", 4)),
                 stamp=stamp,
             )
 

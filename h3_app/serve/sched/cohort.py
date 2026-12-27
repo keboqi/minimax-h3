@@ -214,8 +214,9 @@ class DiffusionCohortScheduler(Generic[TReq, TRes]):
             for t in cohort
             if not t.future.cancelled() and not (t.cancel_event is not None and t.cancel_event.is_set())
         ]
+        live_ids = {id(t) for t in live}
         for t in cohort:
-            if t not in live and not t.future.done():
+            if id(t) not in live_ids and not t.future.done():
                 t.future.cancel()
         if not live:
             return

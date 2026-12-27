@@ -27,7 +27,16 @@ FAMILY = "kandinsky_imagesr_flash"
 LOAD_HEADROOM_MIB = 7 * 1024
 WORKER = Path(__file__).with_name("kandinsky_imagesr_worker.py")
 
-__all__ = ["FAMILY", "LABEL", "RequestFailed", "loaded_models", "release_for_job", "stop", "upscale_images"]
+__all__ = [
+    "FAMILY",
+    "LABEL",
+    "RequestFailed",
+    "loaded_models",
+    "release_for_job",
+    "stop",
+    "upscale_images",
+    "upscale_images_via_h3_serve",
+]
 
 
 def log_dir(runtime) -> Path:
@@ -230,4 +239,86 @@ def upscale_images(
     missing = [k for k in expected if k not in out]
     if missing:
         raise H3Error(f"Kandinsky ImageSR 2.0 Flash did not produce output for: {', '.join(missing)}")
+    return out
+
+
+def upscale_images_via_h3_serve(
+    items: Sequence[tuple[str, str | Path]],
+    *,
+    scale: float = 2.0,
+    creativity: float = 4.0,
+    precision: str = layout.DEFAULT_PRECISION,
+    runtime,
+    free_gpu: Callable[[], object] | None = None,
+    output_dir: Path | None = None,
+    output_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> dict[str, Path]:
+    """Upscale one or more `(slot_key, source_path)` images via unified `h3-serve` (`POST /v1/vision/upscale`)."""
+    import base64
+    from h3_app.gpu_runtime import persist_caches
+    from h3_app.serve.client import shared_h3_serve
+    from h3_app.serve.models.kandinsky_imagesr import DEFAULT_KANDINSKY_IMAGESR_MODEL_ID
+
+    if not items:
+        raise H3Error("Select at least one image to upscale.")
+
+    resolved_prec = layout.normalize_precision(precision)
+    models = models_dir(runtime)
+    dit_file = layout.dit_path(models, resolved_prec)
+    vae_file = layout.vae_path(models)
+
+    mgr = shared_h3_serve(runtime)
+    model_id = f"{DEFAULT_KANDINSKY_IMAGESR_MODEL_ID}:{resolved_prec}"
+    mgr.ensure_model_ready(
+        model_id=model_id,
+        kind="kandinsky_imagesr",
+        model_path=dit_file if not mgr.settings.endpoint_url else Path(DEFAULT_KANDINSKY_IMAGESR_MODEL_ID),
+        options={"precision": resolved_prec, "vae_path": str(vae_file)},
+        estimated_footprint_mib=4.5 * 1024.0 if resolved_prec == "int8" else 6.0 * 1024.0,
+        free_gpu=free_gpu,
+        progress=report or (lambda _m: None),
+        require_triton=False,
+    )
+
+    dest_root = Path(output_dir) if output_dir is not None else (Path(runtime.output_dir) / "kandinsky_flash_out")
+    dest_root.mkdir(parents=True, exist_ok=True)
+    token = output_token or uuid.uuid4().hex
+
+    req_images: list[dict[str, object]] = []
+    keys: list[str] = []
+    for slot_key, src in items:
+        src_path = Path(src).resolve()
+        if not src_path.is_file():
+            raise H3Error(f"Source image not found: {src_path}")
+        keys.append(str(slot_key))
+        req_images.append({
+            "image": base64.b64encode(src_path.read_bytes()).decode("ascii"),
+            "scale": float(scale),
+            "creativity": float(creativity),
+        })
+
+    if report is not None:
+        report(
+            f"Upscaling {len(req_images)} image(s) with Kandinsky ImageSR 2.0 Flash "
+            f"({resolved_prec.upper()} · {scale:g}× · h3-serve)…"
+        )
+    resp = mgr.post_json(
+        "/v1/vision/upscale",
+        {"model": model_id, "scale": float(scale), "creativity": float(creativity), "images": req_images},
+        timeout=runtime.generation_timeout,
+    )
+    if int(resp.status_code) >= 400:
+        raise H3Error(f"h3-serve Kandinsky ImageSR failed (HTTP {resp.status_code}): {resp.text[:400]}")
+
+    body = resp.json()
+    out_images = body.get("images") or []
+    if len(out_images) != len(keys):
+        raise H3Error(f"h3-serve Kandinsky ImageSR returned {len(out_images)} images for {len(keys)} inputs.")
+    out: dict[str, Path] = {}
+    for slot_key, entry in zip(keys, out_images):
+        out_path = dest_root / f"{token}_{slot_key}.png"
+        out_path.write_bytes(base64.b64decode(entry["png_base64"]))
+        out[slot_key] = out_path
+    persist_caches()
     return out
