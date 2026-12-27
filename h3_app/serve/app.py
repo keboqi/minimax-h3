@@ -215,6 +215,18 @@ def build_h3_serve_app(
                 for alias_id in ("kandinskylab/Kandinsky-ImageSR-2.0-Flash", "kandinsky-imagesr-flash", "kandinsky-imagesr"):
                     if mid != alias_id:
                         aliases.setdefault(alias_id, mid)
+            if kind == "wespeaker":
+                for alias_id in ("pyannote/wespeaker-voxceleb-resnet34-LM", "wespeaker"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "voice_isolator":
+                for alias_id in ("inworld/voice-isolator-v1.5", "voice-isolator"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "nemotron_diar":
+                for alias_id in ("nvidia/Nemotron-3-Diarization", "nemotron-3-diarization", "nemotron-diar"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
             if kind == "stable_audio3":
                 for alias_id in ("stabilityai/stable-audio-3-medium", "stable-audio-3-medium"):
                     if mid != alias_id:
@@ -398,7 +410,7 @@ def build_h3_serve_app(
         resolved_dir = resolve_local_checkpoint_dir(raw_path, kind=raw_kind)
         if resolved_dir is None:
             p = Path(raw_path).expanduser()
-            if p.is_dir() or (raw_kind in {"depth_pro2", "moge3", "kandinsky_imagesr"} and p.is_file()):
+            if p.is_dir() or (raw_kind in {"depth_pro2", "moge3", "kandinsky_imagesr", "wespeaker", "voice_isolator"} and p.is_file()):
                 resolved_dir = p.resolve()
             else:
                 return JSONResponse(
@@ -1251,6 +1263,132 @@ def build_h3_serve_app(
         if was_disconnected():
             return Response(content="", status_code=499)
         return JSONResponse(res)
+
+    # ------------------------------------------------------------------
+    # Speaker Embeddings (`/v1/audio/embeddings` — WeSpeaker ResNet34-LM)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/audio/embeddings")
+    async def audio_embeddings_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"wespeaker"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        raw_clips = body.get("clips")
+        audio_sources: list[Path | bytes] = []
+        if isinstance(raw_clips, list):
+            for idx, item in enumerate(raw_clips):
+                if not isinstance(item, dict):
+                    return JSONResponse(status_code=400, content={"error": {"message": f"clips[{idx}] must be an object"}})
+                src, err_resp = _resolve_media_source(
+                    item, f"clips[{idx}]", path_keys=("audio_path",), b64_keys=("audio", "base64"), kind_noun="audio"
+                )
+                if err_resp is not None:
+                    return err_resp
+                assert src is not None
+                audio_sources.append(src)
+        else:
+            src, err_resp = _resolve_media_source(
+                body, "request", path_keys=("audio_path",), b64_keys=("audio", "base64"), kind_noun="audio"
+            )
+            if err_resp is not None:
+                return err_resp
+            assert src is not None
+            audio_sources.append(src)
+
+        normalize = bool(body.get("normalize", True))
+        return_sim = bool(body.get("return_similarity", False))
+        return await _run_leased_json_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.embed_http(
+                audio_sources=audio_sources,
+                normalize=normalize,
+                return_similarity=return_sim,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Voice Isolation / Stem Separation (`/v1/audio/separate`)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/audio/separate")
+    async def audio_separate_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"voice_isolator"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        raw_clips = body.get("clips")
+        audio_sources: list[Path | bytes] = []
+        if isinstance(raw_clips, list):
+            for idx, item in enumerate(raw_clips):
+                if not isinstance(item, dict):
+                    return JSONResponse(status_code=400, content={"error": {"message": f"clips[{idx}] must be an object"}})
+                src, err_resp = _resolve_media_source(
+                    item, f"clips[{idx}]", path_keys=("audio_path",), b64_keys=("audio", "base64"), kind_noun="audio"
+                )
+                if err_resp is not None:
+                    return err_resp
+                assert src is not None
+                audio_sources.append(src)
+        else:
+            src, err_resp = _resolve_media_source(
+                body, "request", path_keys=("audio_path",), b64_keys=("audio", "base64"), kind_noun="audio"
+            )
+            if err_resp is not None:
+                return err_resp
+            assert src is not None
+            audio_sources.append(src)
+
+        return_backing = bool(body.get("return_backing", True))
+        return await _run_leased_json_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.separate_http(
+                audio_sources=audio_sources,
+                return_backing=return_backing,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Speaker Diarization (`/v1/audio/diarize` — Nemotron 3 Diarization)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/audio/diarize")
+    async def audio_diarize_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"nemotron_diar"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        src, err_resp = _resolve_media_source(
+            body, "request", path_keys=("audio_path",), b64_keys=("audio", "base64"), kind_noun="audio"
+        )
+        if err_resp is not None:
+            return err_resp
+        assert src is not None
+        onset = float(body.get("onset", 0.5))
+        offset = float(body.get("offset", 0.5))
+        return await _run_leased_json_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.diarize_http(
+                audio_source=src,
+                onset=onset,
+                offset=offset,
+                cancel_event=cancel_ev,
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Word-Level Forced Alignment (`/v1/audio/align`)

@@ -61,11 +61,13 @@ def _has_complete_safetensors(folder: Path) -> bool:
 
 def is_complete_checkpoint_dir(folder: Path, kind: str = "") -> bool:
     k = kind.strip().lower()
-    if k in {"depth_pro2", "moge3", "kandinsky_imagesr"}:
+    if k in {"depth_pro2", "moge3", "kandinsky_imagesr", "wespeaker", "voice_isolator"}:
         if folder.is_file():
-            return folder.suffix.lower() in {".safetensors", ".pt", ".pth"}
+            return folder.suffix.lower() in {".safetensors", ".pt", ".pth", ".bin", ".ckpt"}
         if folder.is_dir():
-            return any(folder.glob("*.safetensors")) or any(folder.glob("*.pt"))
+            return any(
+                any(folder.glob(pat)) for pat in ("*.safetensors", "*.pt", "*.bin", "*.ckpt")
+            )
         return False
     if not folder.is_dir():
         return False
@@ -154,6 +156,10 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
         return "moge3"
     if "kandinsky" in mid and ("imagesr" in mid or "image_sr" in mid) or "kandinsky_imagesr" in str(model_dir).lower():
         return "kandinsky_imagesr"
+    if "wespeaker" in mid or "wespeaker" in str(model_dir).lower():
+        return "wespeaker"
+    if "voice-isolator" in mid or "voice_isolator" in mid or "voice-isolator" in str(model_dir).lower():
+        return "voice_isolator"
     if (model_dir / "zonos3" / "lm_dense.safetensors").is_file() or (model_dir / "lm_dense.safetensors").is_file() or "zonos3" in mid:
         return "zonos3"
     if (model_dir / "model_config.json").is_file() or "stable-audio" in mid:
@@ -167,6 +173,8 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
             cfg = {}
     mtype = str(cfg.get("model_type") or "").lower()
     thinker_type = str((cfg.get("thinker_config") or {}).get("model_type") or "").lower()
+    if mtype == "nemotron3_diarization" or "nemotron-3-diarization" in mid or "nemotron_diar" in mid:
+        return "nemotron_diar"
     if mtype == "cohere_asr_v2" or "cohere-transcribe" in mid or "cohere_transcribe" in mid:
         return "cohere_transcribe"
     if "forced_aligner" in thinker_type or "forcedaligner" in mid or "forced-aligner" in mid or "timestamp_token_id" in cfg:
@@ -222,6 +230,12 @@ def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
         return 2.2 * 1024.0
     if k == "kandinsky_imagesr":
         return 4.5 * 1024.0 if "int8" in str(model_dir).lower() else 6.0 * 1024.0
+    if k == "wespeaker":
+        return 0.25 * 1024.0
+    if k == "voice_isolator":
+        return 1.2 * 1024.0
+    if k == "nemotron_diar":
+        return 1.0 * 1024.0
     if k == "stable_audio3":
         return 8.0 * 1024.0
     if k == "zonos3":
@@ -513,6 +527,36 @@ def build_runner_factory(
                 model_id=spec.model_id,
                 device=supervisor.device,
                 max_batch_size=int(opts.get("max_batch_size", 4)),
+                stamp=stamp,
+            )
+
+        if kind == "wespeaker":
+            from .models.wespeaker import WeSpeakerRunner
+
+            return WeSpeakerRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                stamp=stamp,
+            )
+
+        if kind == "voice_isolator":
+            from .models.voice_isolator import VoiceIsolatorRunner
+
+            return VoiceIsolatorRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                stamp=stamp,
+            )
+
+        if kind == "nemotron_diar":
+            from .models.nemotron_diar import NemotronDiarizationRunner
+
+            return NemotronDiarizationRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
                 stamp=stamp,
             )
 
