@@ -184,7 +184,7 @@ class _CLIPVisionEmbeddings(nn.Module):
         self.patch_embedding = nn.Conv2d(3, hidden_size, kernel_size=patch_size, stride=patch_size, bias=False)
         self.num_positions = (image_size // patch_size) ** 2 + 1
         self.position_embedding = nn.Embedding(self.num_positions, hidden_size)
-        self.register_buffer("position_ids", torch.arange(self.num_positions).expand((1, -1)))
+        self.register_buffer("position_ids", torch.arange(self.num_positions).expand((1, -1)), persistent=False)
 
     def forward(self, pixel_values: torch.Tensor, patch_embeds: Optional[torch.Tensor]) -> torch.Tensor:
         bsz = pixel_values.shape[0]

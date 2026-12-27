@@ -674,12 +674,18 @@ class NemotronTranscribeRunner:
 
         stamp(f"Loading Nemotron 3.5 Transcribe ({root.name}) onto {dev}")
         with PinnedBulkLoader(dev) as bulk:
-            tensors = bulk.load_all_from_dir(root)
-            perc_file = root / "perception.safetensors"
-            if perc_file.is_file() and "perception.proj.weight" not in tensors:
-                _, hdr, _ = bulk.read_header(perc_file)
-                perc_sd, _ = bulk.load_tensors_to_device(perc_file, list(hdr.keys()))
-                tensors.update(perc_sd)
+            tensors: dict[str, torch.Tensor] = {}
+            shard_files = sorted(
+                p for p in root.glob("*.safetensors")
+                if not p.name.startswith("model-mtp-") and not p.name.startswith("model-ctc-")
+            )
+            if not shard_files:
+                raise FileNotFoundError(f"No Nemotron safetensors shards found in {root}")
+            bulk.preload_headers(shard_files)
+            for sf in shard_files:
+                _, hdr, _ = bulk.read_header(sf)
+                sd, _ = bulk.load_tensors_to_device(sf, list(hdr.keys()))
+                tensors.update(sd)
 
         def _take(name: str, cast_dt: torch.dtype | None = dt) -> torch.Tensor:
             t = tensors.pop(name)
