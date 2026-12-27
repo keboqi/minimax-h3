@@ -261,7 +261,39 @@ class WeSpeakerRunner:
                 _, hdr, _ = bulk.read_header(ckpt_file)
                 raw_sd, _ = bulk.load_tensors_to_device(ckpt_file, list(hdr.keys()))
         else:
-            raw_obj = torch.load(str(ckpt_file), map_location="cpu", weights_only=False)
+            try:
+                raw_obj = torch.load(str(ckpt_file), map_location="cpu", weights_only=True)
+            except Exception:
+                # pyannote Lightning checkpoints pickle metadata objects (e.g. pyannote.audio.core.task.*)
+                # alongside `state_dict`. Stub unknown metadata classes so loading stays zero-`pyannote`.
+                import pickle
+
+                class _DummyMeta:
+                    def __init__(self, *args: Any, **kwargs: Any) -> None:
+                        pass
+
+                    def __setstate__(self, state: Any) -> None:
+                        pass
+
+                class _SafeMetaUnpickler(pickle.Unpickler):
+                    def find_class(self, module: str, name: str) -> Any:
+                        if module.startswith(("pyannote", "pytorch_lightning", "lightning")):
+                            return _DummyMeta
+                        return super().find_class(module, name)
+
+                class _SafePickleModule:
+                    Unpickler = _SafeMetaUnpickler
+                    load = staticmethod(pickle.load)
+                    loads = staticmethod(pickle.loads)
+                    dump = staticmethod(pickle.dump)
+                    dumps = staticmethod(pickle.dumps)
+
+                raw_obj = torch.load(
+                    str(ckpt_file),
+                    map_location="cpu",
+                    weights_only=False,
+                    pickle_module=_SafePickleModule,
+                )
             raw_sd = raw_obj.get("state_dict", raw_obj) if isinstance(raw_obj, dict) else raw_obj
 
         cleaned: dict[str, torch.Tensor] = {}

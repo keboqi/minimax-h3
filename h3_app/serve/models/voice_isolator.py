@@ -48,6 +48,15 @@ _TRAINING_ONLY_PREFIXES = (
     "scheduler.",
     "enhance_decoder.",
     "decision_head.",
+    "accompaniment_decoder.",
+    "vocals_decoder.",
+    "vocals_adapters.",
+    "vocals_refiner.",
+    "vocals_refiner_gates",
+    "vocals_refiner_stereo.",
+    "stereo_adapters.",
+    "policy_embedding.",
+    "vocals_policy_embedding",
 )
 
 

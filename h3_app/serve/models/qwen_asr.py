@@ -608,11 +608,19 @@ class QwenASRModelRunner:
         cfg = QwenASRConfig.from_dir(folder)
 
         if encode_fn is None or decode_fn is None:
-            tok = build_qwen3_tts_tokenizer(folder)
+            from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
+
+            tok_json = folder / "tokenizer.json"
+            if tok_json.is_file():
+                tok_obj = Tokenizer.from_file(str(tok_json))
+            else:
+                tok_obj = Tokenizer(models.BPE.from_file(str(folder / "vocab.json"), str(folder / "merges.txt")))
+                tok_obj.normalizer = normalizers.NFC()  # type: ignore[assignment]
+                tok_obj.decoder = decoders.ByteLevel()  # type: ignore[assignment]
             if encode_fn is None:
-                encode_fn = lambda s: list(tok.encode(s, add_special_tokens=False).ids)
+                encode_fn = build_qwen3_tts_tokenizer(folder)
             if decode_fn is None:
-                decode_fn = lambda ids: tok.decode([int(i) for i in ids], skip_special_tokens=True)
+                decode_fn = lambda ids, _t=tok_obj: _t.decode([int(i) for i in ids], skip_special_tokens=True)
 
         stamp(f"DMA-streaming Qwen3-ASR weights ({cfg.num_hidden_layers}L thinker + {cfg.encoder_layers}L audio)")
         with PinnedBulkLoader(dev) as bulk:

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 import threading
 import unicodedata
 from typing import Any, Callable
@@ -773,6 +774,44 @@ def place_word_boundaries(
 # ---------------------------------------------------------------------------
 
 
+_COHERE_KEY_RENAMES: tuple[tuple[str, str], ...] = (
+    (r"^encoder\.pre_encode\.conv\.", "model.encoder.subsampler.layers."),
+    (r"^encoder\.pre_encode\.out\.", "model.encoder.subsampler.linear."),
+    (r"^encoder\.final_norm\.", "model.encoder.out_norm."),
+    (r"^encoder\.(.+)\.self_attn\.linear_q", r"model.encoder.\1.self_attn.q_proj"),
+    (r"^encoder\.(.+)\.self_attn\.linear_k", r"model.encoder.\1.self_attn.k_proj"),
+    (r"^encoder\.(.+)\.self_attn\.linear_v", r"model.encoder.\1.self_attn.v_proj"),
+    (r"^encoder\.(.+)\.self_attn\.linear_out", r"model.encoder.\1.self_attn.o_proj"),
+    (r"^encoder\.", "model.encoder."),
+    (r"\.conv\.batch_norm", ".conv.norm"),
+    (r"^transf_decoder\._decoder\.embedding\.token_embedding", "model.decoder.embed_tokens"),
+    (r"^transf_decoder\._decoder\.encoder_bridge", "model.multi_modal_projector.linear"),
+    (r"^transf_decoder\._decoder\.final_norm", "model.decoder.norm"),
+    (r"^transf_decoder\._decoder\.layers", "model.decoder.layers"),
+    (r"^model\.decoder\.layers\.(\d+)\.self_norm", r"model.decoder.layers.\1.input_layernorm"),
+    (r"^model\.decoder\.layers\.(\d+)\.self_attention", r"model.decoder.layers.\1.self_attn"),
+    (r"^model\.decoder\.layers\.(\d+)\.cross_norm", r"model.decoder.layers.\1.post_attention_layernorm"),
+    (r"^model\.decoder\.layers\.(\d+)\.cross_attention", r"model.decoder.layers.\1.encoder_attn"),
+    (r"^model\.decoder\.layers\.(\d+)\.ffn_norm", r"model.decoder.layers.\1.final_layernorm"),
+    (r"^model\.decoder\.layers\.(\d+)\.ffn\.", r"model.decoder.layers.\1.mlp."),
+    (r"^aux_ctc\.heads\.(\d+)\.net\.1\.", r"alignment_head.word_timestamp_head.\1."),
+    (r"^aux_ctc\.boundary_head\.enc_proj\.", "alignment_head.projector.encoder_projection."),
+    (r"^aux_ctc\.boundary_head\.sub$", "alignment_head.projector.subframe_embeddings"),
+    (r"^aux_ctc\.boundary_head\.mel_proj\.", "alignment_head.projector.mel_projection."),
+    (r"^aux_ctc\.boundary_head\.blocks\.(\d+)\.norm\.", r"alignment_head.word_boundary_head.blocks.\1.norm."),
+    (r"^aux_ctc\.boundary_head\.blocks\.(\d+)\.conv\.", r"alignment_head.word_boundary_head.blocks.\1.conv."),
+    (r"^aux_ctc\.boundary_head\.blocks\.(\d+)\.pw\.", r"alignment_head.word_boundary_head.blocks.\1.pointwise_conv."),
+    (r"^aux_ctc\.boundary_head\.out\.", "alignment_head.word_boundary_head.classifier."),
+)
+
+
+def _rename_cohere_key(key: str) -> str:
+    k = key
+    for pat, repl in _COHERE_KEY_RENAMES:
+        k = re.sub(pat, repl, k)
+    return k
+
+
 class CohereTranscribeRunner:
     """Resident `h3-serve` runner for `CohereLabs/cohere-transcribe-2.0` (`CohereAsrV2`)."""
 
@@ -927,8 +966,9 @@ class CohereTranscribeRunner:
             sd = bulk.load_all_from_dir(
                 folder,
                 keep=lambda k: not k.startswith("preprocessor.featurizer."),
+                rename=_rename_cohere_key,
                 dtype_for=lambda k, d: torch.float32
-                if k.startswith("alignment_head.")
+                if (k.startswith("alignment_head.") or k.startswith("aux_ctc."))
                 else (prec if getattr(d, "is_floating_point", False) else d),
             )
 

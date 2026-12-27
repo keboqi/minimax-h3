@@ -160,10 +160,10 @@ class _DiarAttention(nn.Module):
         self.num_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.hidden_size // self.num_heads
         self.repeat_kv = self.num_heads // self.num_kv_heads
-        self.q_proj = nn.Linear(cfg.hidden_size, self.num_heads * self.head_dim)
-        self.k_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim)
-        self.v_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim)
-        self.o_proj = nn.Linear(self.num_heads * self.head_dim, cfg.hidden_size)
+        self.q_proj = nn.Linear(cfg.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, cfg.hidden_size, bias=True)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
         b, t, _ = x.shape

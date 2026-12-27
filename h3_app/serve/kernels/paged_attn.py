@@ -353,7 +353,7 @@ if HAS_TRITON:
         split_idx = tl.program_id(1)
         b_idx = tl.program_id(2)
 
-        seq_len = tl.load(seq_lens_ptr + b_idx)
+        seq_len = tl.load(seq_lens_ptr + b_idx).to(tl.int32)
         lse_idx = (b_idx * q_heads + qh) * NUM_SPLITS + split_idx
         o_base = lse_idx * HEAD_DIM
         d_offs = tl.arange(0, HEAD_DIM)
@@ -363,7 +363,7 @@ if HAS_TRITON:
             tl.store(mid_o_ptr + o_base + d_offs, 0.0)
             return
 
-        min_tok = tl.maximum(0, seq_len - 1 - win_left) if win_left >= 0 else 0
+        min_tok = tl.where(win_left >= 0, tl.maximum(0, seq_len - 1 - win_left), 0).to(tl.int32)
         first_page = min_tok // PAGE_SZ
         total_pages = (seq_len + PAGE_SZ - 1) // PAGE_SZ
         active_pages = tl.maximum(0, total_pages - first_page)
