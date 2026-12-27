@@ -133,26 +133,12 @@ VIDU_S3_SMOKE = (
     "assert torch.version.cuda, 'Vidu S3 installed CPU-only Torch'; "
     "assert callable(build_vidu_s3_model)"
 )
-# Drama 3 backend, isolated from ComfyUI's Torch stack.
-DRAMA3_SGLANG_TORCH_BACKEND = "cu130"
-DRAMA3_SGLANG_PYTHON = "3.12"
-# SGLang-Omni main (2026-12-14): Drama 3 kernel fusion + chunk decode (#3630),
-# CUDA-graph reference encodes (#3647), tensor parallelism (#3717), Fish Audio S2-Pro
-# TTS, and Fish Audio Realtime1-Mini Thinker + ATD (#5261, #5264, #5265, #5268).
-DRAMA3_SGLANG_OMNI_REPO = "https://github.com/sgl-project/sglang-omni.git"
-DRAMA3_SGLANG_OMNI_REF = "178efb5ce091213cf11bd41a21aa1daebbe8876d"  # v0.3.0
+# Drama 3 checkpoints served by unified `h3-serve`.
 DRAMA3_HF_REPO = "fishaudio/drama-3"
-# October 29 FP8 repack; revision-specific directories invalidate older caches.
 DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
 # Default standalone NVFP4 (W4A16 ModelOpt) Drama 3 checkpoint (~23.8 GiB, 256 experts):
-# 24 GB download instead of 41.5 GB, ~17 GiB routed experts in VRAM instead of 32+ GiB.
 DRAMA3_NVFP4_HF_REPO = "dangvansam/drama-3-nvfp4"
 DRAMA3_NVFP4_HF_REVISION = "386b159c3aae0fe0626076b3cc60079d40ea60b7"
-# Opt-in official 4-bit GPTQ quantization (H3_DRAMA3_SGLANG_CHECKPOINT=int4): 24 GB to
-# download instead of 41.5 GB and 20.8 GiB of engine weights instead of 37 GiB, about
-# 8% slower per request at the same WER (SGLang-Omni's Drama 3 cookbook).
-DRAMA3_INT4_HF_REPO = "fishaudio/drama-3-int4"
-DRAMA3_INT4_HF_REVISION = "a6f588691a13b6607cb09f9800556487ab7aa0fe"
 DRAMA3_NATIVE_READY_MARKER = "h3-drama3-serve-ready.txt"
 DRAMA3_NATIVE_PYTHON = "3.12"
 DRAMA3_NATIVE_REQUIREMENTS = (
@@ -173,71 +159,16 @@ DRAMA3_NATIVE_SMOKE = (
     "assert (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file(), "
     "'drama3-serve Python lacks Python.h required by Triton CUDA driver JIT'"
 )
-# Fish Audio S2-Pro (4.5B Dual-AR TTS): lightweight Drama 3-tag-compatible alternative
-# served through the shared SGLang-Omni environment (~9.1 GB weights).
+# Fish Audio S2-Pro (4.5B Dual-AR TTS) served natively by unified `h3-serve` (~9.1 GB weights).
 S2_PRO_HF_REPO = "fishaudio/s2-pro"
 S2_PRO_HF_REVISION = "1de9996b6be38b745688de084d87a5633f714e4e"
-# Fish Audio Realtime1-Mini (35B-A3B Thinker + 4.86B ATD): speech-in audio reasoning
-# paired with S2-Pro TTS for Podcast Studio.
+# Fish Audio Realtime1-Mini (35B-A3B Thinker + 4.86B ATD) served natively by unified `h3-serve`.
 FISH_REALTIME_THINKER_HF_REPO = "fishaudio/realtime1-mini-thinker"
 FISH_REALTIME_THINKER_HF_REVISION = "ef956067ef3ec89fc59d9391719b5472854d8a59"
 FISH_REALTIME_ATD_HF_REPO = "fishaudio/realtime1-mini-atd"
 FISH_REALTIME_ATD_HF_REVISION = "86d58f08907d3c9f304eff936109f586516fb2d2"
-# Shared vLLM-Omni serving stack for Haru full-duplex Podcast Studio and ZONOS3-Small
-# (1-GPU INT8 W8A16 Triton MoE on RTX PRO 6000 / Blackwell / Ampere, or 2-GPU BF16).
-# Uses vLLM 0.35.0 + vLLM-Omni PR #12865 (feat/zonos3-small on top of vllm-omni main),
-# which bundles both native MRv2 Haru (haru.yaml / haru_122b.yaml / haru_122b_nvfp4.yaml)
-# and native ZONOS3-Small (zonos3_small.yaml / zonos3_small_1gpu.yaml) in one venv.
-VLLM_OMNI_VERSION = "0.35.0"
-VLLM_OMNI_REPO = "https://github.com/Ryu1845/vllm-omni.git"
-VLLM_OMNI_REF = "202ca42eb2ed6974eb50b78df77175dafb09ab36"
-# ZONOS3-Small (Apache 2.0):
-# The SM120 adapter depends on the native engine's internal kernel interfaces.
-ZONOS3_REPO = "https://github.com/Zyphra/ZONOS3-Small.git"
-ZONOS3_REF = "afdf4d000d1423b11fca777fa0a9ed2958ef740c"
-ZONOS3_TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
-ZONOS3_TORCH = "torch==2.11.0+cu128"
+# Zyphra ZONOS3-Small (Apache 2.0) served natively by unified `h3-serve`.
 ZONOS3_HF_REPO = "Zyphra/ZONOS3-Small"
-ZONOS3_PYTHON = "3.12"
-ZONOS3_READY_MARKER = "h3-zonos3-ready.txt"
-ZONOS3_SMOKE = (
-    "import torch, zonos3; "
-    "from zonos3.serve import main; "
-    "assert torch.version.cuda, 'ZONOS3-Small installed CPU-only Torch'; "
-    "assert callable(main)"
-)
-VLLM_OMNI_READY_MARKER = "h3-vllm-omni-ready.txt"
-VLLM_OMNI_PYTHON = "3.12"
-VLLM_OMNI_REQUIREMENTS = (
-    f"vllm=={VLLM_OMNI_VERSION}",
-    f"vllm-omni @ git+{VLLM_OMNI_REPO}@{VLLM_OMNI_REF}",
-    "hf-xet>=1.1",
-    "soundfile>=0.13",
-    "requests>=2.32",
-)
-VLLM_OMNI_SMOKE = (
-    "import importlib.util, pathlib, torch, vllm, vllm_omni, soundfile, hf_xet; "
-    "from vllm.plugins import load_general_plugins; "
-    "from vllm.model_executor.models import ModelRegistry; "
-    "import vllm_omni.transformers_utils.configs; "
-    "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; "
-    "from vllm_omni.model_executor.models.haru.configuration_haru import HaruConfig; "
-    "from vllm_omni.config.pipeline_registry import OMNI_PIPELINES; "
-    "from vllm_omni.entrypoints.cli.main import main; "
-    "assert importlib.util.find_spec('haru_vllm') is None, 'Stale haru-speech-vllm plugin must be uninstalled'; "
-    "load_general_plugins(); "
-    "assert torch.version.cuda, 'vLLM-Omni installed CPU-only Torch'; "
-    "assert CONFIG_MAPPING['haru'] is HaruConfig, f'Expected native HaruConfig, got {CONFIG_MAPPING[\"haru\"]}'; "
-    "assert 'vllm_omni.model_executor.models.haru' in str(ModelRegistry.models['HaruForConditionalGeneration']), "
-    "f'Haru model registry mismatch: {ModelRegistry.models[\"HaruForConditionalGeneration\"]}'; "
-    "assert 'vllm_omni.model_executor.models.haru.duplex.plugin' in str(OMNI_PIPELINES['haru'].duplex_plugin); "
-    "deploy = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
-    "missing = [n for n in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml', "
-    "'zonos3_small.yaml', 'zonos3_small_1gpu.yaml') "
-    "if not (deploy / n).is_file()]; "
-    "assert not missing, f'Missing native deploy configs in {deploy}: {missing}'; "
-    "assert callable(main)"
-)
 WSPROTO_VERSION = "1.2.0"
 # Drama 3 speaker vocal effects; without it they fall back to cruder scipy versions.
 PEDALBOARD_VERSION = "0.9.19"
@@ -444,51 +375,6 @@ def filter_pinned_requirements(
     return filtered, skipped
 
 
-DRAMA3_SGLANG_READY_MARKER = "h3-soundstage-ready.txt"
-
-DRAMA3_SGLANG_SMOKE = (
-    "import importlib.metadata as m, torch; "
-    "assert torch.version.cuda, 'SGLang-Omni installed CPU-only Torch'; "
-    "print('sglang', m.version('sglang'), 'sglang-omni', m.version('sglang-omni'), 'cuda', torch.version.cuda)"
-)
-
-
-# Mirrors sglang-omni's [tool.uv] override-dependencies for Linux.
-DRAMA3_SGLANG_OVERRIDES = "protobuf>=6.33.5,<7.0.0\n"
-# Bytecode compiled at install time; otherwise each fresh container (Modal bakes the
-# venv into its image) compiles torch, sglang and transformers in every stage process.
-DRAMA3_SGLANG_PIP_FLAGS = ("--prerelease=allow", "--compile-bytecode")
-
-
-def drama3_sglang_fingerprint() -> str:
-    """Identifies an installed SGLang-Omni environment built from these exact pins."""
-    import hashlib
-
-    pins = "|".join((DRAMA3_SGLANG_PYTHON, DRAMA3_SGLANG_OMNI_REPO, DRAMA3_SGLANG_OMNI_REF,
-                     DRAMA3_SGLANG_TORCH_BACKEND, DRAMA3_SGLANG_OVERRIDES, *DRAMA3_SGLANG_PIP_FLAGS))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def drama3_sglang_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install steps for the SGLang-Omni Drama 3 environment (image build and first use)."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / "bin" / "python")
-    overrides = str(base / "h3-overrides.txt")
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--python", DRAMA3_SGLANG_PYTHON, "--seed", str(base)],
-        # The [fishaudio] extra's descript-audiotools pins protobuf<3.20, while SGLang
-        # needs >=6.30. The project overrides it in [tool.uv], which uv ignores for a
-        # git-URL install, so apply the same override explicitly.
-        [python, "-c", f"open({overrides!r}, 'w').write({DRAMA3_SGLANG_OVERRIDES!r})"],
-        # SGLang-Omni pins Torch 2.14.1; select CUDA wheels on GPU-less builders.
-        [*uv, "pip", "install", "--python", python, *DRAMA3_SGLANG_PIP_FLAGS,
-         f"--torch-backend={DRAMA3_SGLANG_TORCH_BACKEND}", "--overrides", overrides,
-         f"sglang-omni[fishaudio] @ git+{DRAMA3_SGLANG_OMNI_REPO}@{DRAMA3_SGLANG_OMNI_REF}"],
-        [python, "-c", DRAMA3_SGLANG_SMOKE],
-    ]
-
-
 def drama3_native_fingerprint() -> str:
     """Identifies a fallback standalone drama3-serve environment when host Python lacks CUDA Torch."""
     import hashlib
@@ -593,51 +479,25 @@ def nemotron_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> l
 
 AUDIO_TOOLS_READY_MARKER = "h3-audio-tools-ready.txt"
 AUDIO_TOOLS_PYTHON = "3.12"
-STABLE_AUDIO_TOOLS_REPO = "https://github.com/Stability-AI/stable-audio-tools.git"
-# Pinned: an unpinned main moved its imports without changing the fingerprint.
-STABLE_AUDIO_TOOLS_REF = "3241adba4fc2a85cf5b29d9eb68d42f40a28e820"
-# Community FlashAttention 2.8.3 builds for this exact Torch/CUDA/Python ABI;
-# Dao-AILab ships none for cu130 + Torch 2.11. Both models fall back to SDPA without it.
-_FLASH_ATTN_RELEASES = "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download"
-FLASH_ATTN_WHEELS = {
-    "linux": (f"{_FLASH_ATTN_RELEASES}/v0.9.4/flash_attn-2.8.3%2Bcu130torch2.11-cp312-cp312-linux_x86_64.whl",
-              "173b0e1a5d6a0becb4ce11b755605c4b20289a6d17816a00cfd7a69078c3e612"),
-    "windows": (f"{_FLASH_ATTN_RELEASES}/v0.9.6/flash_attn-2.8.3%2Bcu130torch2.11-cp312-cp312-win_amd64.whl",
-                "c779503a38ec91f8fed4cfd8b3446c1d1724df03fad13dad3997dc5fbed5f5fd"),
-}
-# Qwen VoiceDesign, Stable Audio 3 Medium, and Lip-Sync (MuseTalk 1.5, LatentSync 1.6,
-# TBDub V1.1) share one CUDA 13 / Python 3.12 environment (`audio-tools-venv`).
-# qwen-tts pins Transformers 4.57.3 (Hub < 1), which also satisfies stable-audio-tools'
-# T5Gemma encoder and lip-sync's transformers>=4.46,<5 + diffusers==0.32.2 + MediaPipe 0.10.21
-# stack on numpy==1.26.4 / scipy==1.15.3.
+# Lip-Sync (MuseTalk 1.5, LatentSync 1.6, TBDub V1.1) and Kandinsky ImageSR 2.0 Flash
+# share one lightweight CUDA 13 / Python 3.12 environment (`audio-tools-venv`).
+# Qwen3-TTS VoiceDesign and Stable Audio 3 Medium now run directly in unified `h3-serve`.
 AUDIO_TOOLS_REQUIREMENTS = (
-    "qwen-tts==0.1.1",
     f"torch=={TORCH_VERSION}",
     f"torchaudio=={TORCHAUDIO_VERSION}",
     f"torchvision=={TORCHVISION_VERSION}",
     f"numpy=={NUMPY_VERSION}",
     f"scipy=={SCIPY_VERSION}",
+    "transformers>=4.46,<5",
     "huggingface-hub>=0.34,<1",
     "hf-xet>=1.1",
-    # stable-audio-tools' runtime imports (it installs with --no-deps).
-    "alias-free-torch",
-    "dill",
     "einops",
-    "einops-exts",
-    "importlib-resources",
-    "nnAudio",
-    "PyWavelets",
-    # Its models.lora package imports a Lightning checkpoint callback at model load.
-    "pytorch-lightning==2.5.5",
     "safetensors",
     "sentencepiece",
     "setuptools<81",
     "soundfile",
     "soxr",
-    "torchsde",
     "tqdm",
-    "v-diffusion-pytorch",
-    "vector-quantize-pytorch",
     # MuseTalk 1.5, LatentSync 1.6, and TBDub V1.1 lip-sync dependencies.
     "diffusers==0.32.2",
     "accelerate>=0.34",
@@ -669,36 +529,18 @@ AUDIO_TOOLS_REQUIREMENTS = (
     "pyyaml",
 )
 AUDIO_TOOLS_SMOKE = (
-    "import importlib.metadata as m, inspect, torch, soundfile, hf_xet; "
-    "from qwen_tts import Qwen3TTSModel; "
-    # The worker's own imports: model loading pulls in diffusion, DiT and LoRA modules.
-    "import stable_audio_tools.models.diffusion, stable_audio_tools.inference.generation; "
-    "from stable_audio_tools.models.transformer import TransformerBlock; "
-    "from transformers import T5GemmaEncoderModel; "
-    "assert torch.version.cuda, 'Audio tools installed CPU-only Torch'; "
-    "assert callable(Qwen3TTSModel.generate_voice_design); "
-    "assert 'local_add_cond_dim' in inspect.signature(TransformerBlock.__init__).parameters, "
-    "'stable-audio-tools is missing Stable Audio 3 local_add_cond_dim support'; "
-    # Builders have no GPU, so check the wheel without loading its CUDA extension.
-    "print('flash-attn', m.version('flash-attn'))"
+    "import torch, soundfile, hf_xet; "
+    "assert torch.version.cuda, 'Audio tools installed CPU-only Torch'"
 )
 
 
-def flash_attn_wheel(windows: bool) -> str:
-    url, digest = FLASH_ATTN_WHEELS["windows" if windows else "linux"]
-    return f"flash-attn @ {url}#sha256={digest}"
-
-
 def audio_tools_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal shared audio-tools + lip-sync environment."""
+    """Match first-use installs and the prebuilt Modal Lip-Sync / ImageSR environment."""
     import hashlib
 
-    wheels = (part for wheel in FLASH_ATTN_WHEELS.values() for part in wheel)
     pins = "|".join((
         AUDIO_TOOLS_PYTHON,
         *AUDIO_TOOLS_REQUIREMENTS,
-        STABLE_AUDIO_TOOLS_REPO,
-        STABLE_AUDIO_TOOLS_REF,
         MUSETALK_REPO,
         MUSETALK_REF,
         LATENTSYNC_REPO,
@@ -706,7 +548,6 @@ def audio_tools_fingerprint() -> str:
         TBDUB_REPO,
         TBDUB_REF,
         LIP_SYNC_MEDIAPIPE_REQUIREMENT,
-        *wheels,
         TORCH_INDEX,
         AUDIO_TOOLS_SMOKE,
         LIP_SYNC_SMOKE,
@@ -715,7 +556,7 @@ def audio_tools_fingerprint() -> str:
 
 
 def audio_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install VoiceDesign, stable-audio-tools, FlashAttention, and Lip-Sync (MuseTalk/LatentSync/TBDub) together."""
+    """Install Lip-Sync (MuseTalk / LatentSync / TBDub) and Kandinsky ImageSR 2.0 Flash runtime."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     windows = isinstance(base, PureWindowsPath)
     python = str(base / ("Scripts/python.exe" if windows else "bin/python"))
@@ -735,12 +576,9 @@ def audio_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -
     uv = [uv] if isinstance(uv, str) else list(uv)
     return [
         [*uv, "venv", "--python", AUDIO_TOOLS_PYTHON, "--seed", str(base)],
-        # Use the index URL: older uv releases do not recognize --torch-backend=cu130.
         [*uv, "pip", "install", "--python", python, "--compile-bytecode", "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", *AUDIO_TOOLS_REQUIREMENTS],
         [*uv, "pip", "install", "--python", python, "--compile-bytecode", "--no-deps",
-         f"git+{STABLE_AUDIO_TOOLS_REPO}@{STABLE_AUDIO_TOOLS_REF}",
-         flash_attn_wheel(windows),
          LIP_SYNC_MEDIAPIPE_REQUIREMENT],
         [python, "-c", clear_sources],
         ["git", "clone", "--filter=blob:none", MUSETALK_REPO, musetalk],
@@ -1028,96 +866,6 @@ def vidu_s3_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> li
         [python, "-c", VIDU_S3_SMOKE],
     ]
 
-
-def vllm_omni_ref(omni_ref: str | None = None) -> str:
-    """Resolve the git ref used for `vllm-omni` in the Haru environment."""
-    raw = omni_ref if omni_ref is not None else os.getenv("H3_VLLM_OMNI_REF", VLLM_OMNI_REF)
-    return str(raw or "").strip() or VLLM_OMNI_REF
-
-
-def vllm_omni_requirements(omni_ref: str | None = None) -> tuple[str, ...]:
-    """Full requirement list for the vLLM-Omni environment (native Haru)."""
-    ref = vllm_omni_ref(omni_ref)
-    return (
-        f"vllm=={VLLM_OMNI_VERSION}",
-        f"vllm-omni @ git+{VLLM_OMNI_REPO}@{ref}",
-        "hf-xet>=1.1",
-        "soundfile>=0.13",
-        "requests>=2.32",
-    )
-
-
-def vllm_omni_fingerprint(omni_ref: str | None = None) -> str:
-    """Fingerprint for the vLLM-Omni environment (native Haru)."""
-    import hashlib
-
-    reqs = vllm_omni_requirements(omni_ref)
-    pins = "|".join((
-        VLLM_OMNI_PYTHON,
-        *reqs,
-        TORCH_INDEX,
-        VLLM_OMNI_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def vllm_omni_install_commands(
-    venv: str | Path,
-    uv: str | list[str] = "uv",
-    *,
-    omni_ref: str | None = None,
-) -> list[list[str]]:
-    """Install steps for the vLLM-Omni environment (native Haru)."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    reqs = vllm_omni_requirements(omni_ref)
-    return [
-        [*uv, "venv", "--python", VLLM_OMNI_PYTHON, "--seed", str(base)],
-        # Remove legacy out-of-tree haru-speech-vllm plugin when upgrading an existing venv so it
-        # cannot clobber vLLM-Omni's native MRv2 Haru-4B / Haru-122B / Haru-122B-NVFP4 registration.
-        [*uv, "pip", "uninstall", "--python", python, "haru-speech-vllm", "haru-speech"],
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *reqs],
-        [python, "-c", VLLM_OMNI_SMOKE],
-    ]
-
-
-def zonos3_fingerprint() -> str:
-    """Fingerprint for the native ZONOS3-Small CuTe DSL server environment."""
-    import hashlib
-
-    pins = "|".join((
-        ZONOS3_PYTHON,
-        ZONOS3_REPO, ZONOS3_REF, ZONOS3_TORCH,
-        ZONOS3_HF_REPO,
-        ZONOS3_TORCH_INDEX,
-        ZONOS3_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def zonos3_install_commands(
-    venv: str | Path | None = None,
-    uv: str | list[str] = "uv",
-) -> list[list[str]]:
-    """Install commands for the isolated native `zonos3-serve` environment."""
-    pkg = f"zonos3[server] @ git+{ZONOS3_REPO}@{ZONOS3_REF}"
-    if venv is None:
-        return [
-            ["pip", "install", "--extra-index-url", ZONOS3_TORCH_INDEX, ZONOS3_TORCH, pkg],
-            ["python", "-c", ZONOS3_SMOKE],
-        ]
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    uv_cmd = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv_cmd, "venv", "--managed-python", "--python", ZONOS3_PYTHON, "--seed", str(base)],
-        [*uv_cmd, "pip", "install", "--python", python, "--compile-bytecode",
-         "--extra-index-url", ZONOS3_TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", ZONOS3_TORCH, pkg],
-        [python, "-c", ZONOS3_SMOKE],
-    ]
 
 # AmphionLive-1.0 full-duplex speech server (optional Podcast Studio backend engine).
 # Runs in its own isolated Python 3.12 + cu128 venv because AmphionLive pins
@@ -1416,9 +1164,6 @@ def selftest() -> None:
     svg_cmds = unlimited_svg_install_commands(Path("/opt/h3/unlimited-svg-venv"))
     assert svg_cmds[0][:2] == ["uv", "venv"]
     assert any("transformers==4.46.3" in cmd for cmd in svg_cmds)
-    assert len(vllm_omni_fingerprint()) == 64
-    omni_cmds = vllm_omni_install_commands(Path("/opt/h3/vllm-omni-venv"))
-    assert omni_cmds[0][:2] == ["uv", "venv"]
     assert len(amphionlive_fingerprint()) == 64
     amp_cmds = amphionlive_install_commands(Path("/opt/h3/amphionlive-venv"))
     assert amp_cmds[0][:2] == ["uv", "venv"]

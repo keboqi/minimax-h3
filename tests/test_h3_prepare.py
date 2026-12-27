@@ -64,8 +64,8 @@ class GroupTests(unittest.TestCase):
             with patch.dict("os.environ", {"H3_DRAMA3_BACKEND": "sglang"}):
                 sglang_labels = [label for label, _ in h3_prepare.plan(("qwen_image", "drama3"), None, Path(directory))]
         self.assertTrue(labels[0].startswith("Qwen Image 2.1 + Drama 3 ASR model files"))
-        self.assertEqual(labels[1:], ["Drama 3 (drama3-serve) environment", "Drama 3 checkpoint"])
-        self.assertEqual(sglang_labels[1:], ["SGLang-Omni environment", "Drama 3 checkpoint"])
+        self.assertEqual(labels[1:], ["Drama 3 (h3-serve) runtime", "Drama 3 checkpoint"])
+        self.assertEqual(sglang_labels[1:], ["Drama 3 (h3-serve) runtime", "Drama 3 checkpoint"])
 
     def test_files_and_other_steps_can_run_apart(self):
         with TemporaryDirectory() as directory:
@@ -76,21 +76,17 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertTrue(files[0].endswith(")") and "model files" in files[0])
         self.assertEqual(rest, [
-            "Drama 3 (drama3-serve) environment",
+            "Drama 3 (h3-serve) runtime",
             "Drama 3 checkpoint",
-            "vLLM-Omni (haru_vllm) environment",
             "Haru checkpoint",
         ])
 
-    def test_zonos3_plan_deduplicates_shared_vllm_omni_with_haru(self):
-        with TemporaryDirectory() as directory, patch(
-            "h3_app.audio.serving.config.recommended_local_backend", return_value="vllm_omni"
-        ):
+    def test_zonos3_and_haru_prepare_checkpoints_directly_on_h3_serve(self):
+        with TemporaryDirectory() as directory:
             only_z = [label for label, _ in h3_prepare.plan(("zonos3",), None, Path(directory), files=False)]
             both = [label for label, _ in h3_prepare.plan(("haru", "zonos3"), None, Path(directory), files=False)]
-        self.assertEqual(only_z, ["vLLM-Omni (ZONOS3-Small) environment", "ZONOS3-Small checkpoint"])
+        self.assertEqual(only_z, ["ZONOS3-Small checkpoint"])
         self.assertEqual(both, [
-            "vLLM-Omni (haru_vllm) environment",
             "Haru checkpoint",
             "ZONOS3-Small checkpoint",
         ])
@@ -108,17 +104,17 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(ensure.call_args.args, ("4b", runtime.comfy_dir / "models"))
         self.assertTrue(ensure.call_args.kwargs["ram"])
 
-    def test_comfyui_drama3_prepares_quantized_model_without_sglang(self):
+    def test_legacy_comfyui_drama3_env_normalizes_to_h3_serve(self):
         with TemporaryDirectory() as directory, patch.dict(
             "os.environ",
-            {"H3_DRAMA3_BACKEND": "comfyui", "H3_DRAMA3_COMFY_MODEL": "drama3_comfy_w4a8"},
+            {"H3_DRAMA3_BACKEND": "comfyui"},
         ):
             keys = h3_prepare.drama3_model_keys()
-            self.assertIn("drama3_comfy_w4a8", keys)
-            self.assertIn("drama3_comfy_codec", keys)
+            self.assertEqual(keys, ("drama3_asr",))
             labels = [label for label, _ in h3_prepare.plan(("drama3",), None, Path(directory))]
-        self.assertEqual(len(labels), 1)
+        self.assertEqual(len(labels), 3)
         self.assertIn("Drama 3 ASR", labels[0])
+        self.assertEqual(labels[1:], ["Drama 3 (h3-serve) runtime", "Drama 3 checkpoint"])
 
     def test_catalog_only_sync_never_waits_for_a_background_download(self):
         import h3_models

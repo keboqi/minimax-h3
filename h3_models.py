@@ -1794,7 +1794,7 @@ def selftest() -> None:
         "ltx25_cq_video_enhancer_rank128",
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
-        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,
+        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS,
         *(key for pair in QWEN_IMAGE21_PROMPT_ENHANCERS.values() for key in pair),
         "lightvae_encoder", "lightvae_decoder", "lightvae_decoder_int8",
         "veda_t2va",
@@ -2096,16 +2096,6 @@ def selftest() -> None:
         "10eros",
     ]
     assert cfg["turbo_supported_modes"] == ["fl2va", "ref2va"]
-    assert DRAMA3_COMFY_CODEC_KEY == "drama3_comfy_codec"
-    assert DEFAULT_DRAMA3_COMFY_MODEL == "drama3_comfy_fp8"
-    assert MODEL_SPECS["drama3_comfy_codec"].repo_id == DRAMA3_COMFY_REPO
-    assert MODEL_SPECS["drama3_comfy_codec"].revision == DRAMA3_COMFY_REVISION
-    assert MODEL_SPECS["drama3_comfy_codec"].folder == "vae"
-    for key in DRAMA3_COMFY_MODELS:
-        assert MODEL_SPECS[key].repo_id == DRAMA3_COMFY_REPO
-        assert MODEL_SPECS[key].revision == DRAMA3_COMFY_REVISION
-        assert MODEL_SPECS[key].folder == "diffusion_models"
-        assert key in LAZY_OPTIONAL_MODEL_KEYS
     assert DEFAULT_SOUNDSTAGE_DEPTH_MODEL == "depthpro2-l"
     assert SOUNDSTAGE_DEPTH_FOCAL_KEY in LAZY_OPTIONAL_MODEL_KEYS
     for preset, key in SOUNDSTAGE_DEPTH_MODEL_KEYS.items():

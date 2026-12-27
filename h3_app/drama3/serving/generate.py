@@ -30,10 +30,9 @@ from h3_app.provenance import write_snapshot
 from h3_app.workflows.drama3 import MAX_FRAMES, SPEAKER_TAG, request_cast, speaker_label
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
-from . import audio, environment, native_server, renderer, rooms, server as server_mod, takes as take_store
+from . import audio, native_server, renderer, rooms, takes as take_store
 from .alignment import take_audio_digest
-from .comfy import ComfyDrama3Server
-from .config import BACKEND_COMFYUI, BACKEND_DRAMA3_SERVE, BACKEND_SGLANG, load_drama3_settings
+from .config import load_drama3_settings
 from .native_server import NativeServerSettings, shared_native_server
 from .cue_timing import normalized
 from .planner import Chunk, expected_seconds, plan_turns_chunks, spoken_text
@@ -57,7 +56,7 @@ from .renderer import (
     speaker_positions,
     voice_room as _voice_room,
 )
-from .server import ServerSettings, SpeechRequestError, ensure_model, persist_caches, shared_server
+from .server import SpeechRequestError, ensure_model, persist_caches
 from .speaker_effects import DISTANCE_TAGS, ROOM_EFFECT_ROOMS, SPACE_EFFECTS, apply_speaker_effects
 from .tree import (
     ParallelNode,
@@ -326,17 +325,6 @@ def _with_heartbeat(label: str, work: Callable[[Callable[[str], None]], object])
     return result[0]
 
 
-def _ready_server(settings, server, label, free_gpu, hf_token, *, evict=True) -> Iterator[GenerationUpdate]:
-    if is_cpu_only():
-        raise H3Error(CPU_ONLY_MESSAGE)
-    yield from _with_heartbeat(f"Preparing the {label} environment",
-                               lambda _progress: environment.prepare(settings.venv))
-    yield from _with_heartbeat("Downloading the Drama 3 checkpoint",
-                               lambda _progress: ensure_model(settings, token=hf_token))
-    yield from _with_heartbeat(f"Starting {label}",
-                               lambda report: server.ensure_ready(free_gpu, report, evict=evict))
-
-
 def _ready_native_server(settings, server, label, free_gpu, hf_token, *, evict=True) -> Iterator[GenerationUpdate]:
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
@@ -348,47 +336,25 @@ def _ready_native_server(settings, server, label, free_gpu, hf_token, *, evict=T
 
 
 def _resolve_backend(runtime, *, default_label: str = LABEL):
+    del default_label
     cfg = load_drama3_settings()
-    if cfg.backend == BACKEND_COMFYUI:
-        comfy_server = ComfyDrama3Server(
-            runtime, model_key=cfg.comfy_model, experts=cfg.comfy_experts
-        )
-        return cfg, None, comfy_server, comfy_server.label
-    # Preserve unit tests that patch `generate.shared_server` without setting H3_DRAMA3_BACKEND.
-    sglang_mocked = (
-        shared_server is not server_mod.shared_server
-        and shared_native_server is native_server.shared_native_server
-        and not os.environ.get("H3_DRAMA3_BACKEND")
+    n_settings = NativeServerSettings.from_environment(
+        runtime, checkpoint_override=cfg.native_checkpoint
     )
-    if cfg.backend == BACKEND_DRAMA3_SERVE and not sglang_mocked:
-        n_settings = NativeServerSettings.from_environment(
-            runtime, checkpoint_override=cfg.native_checkpoint
-        )
-        n_server = shared_native_server(n_settings)
-        return cfg, n_settings, n_server, n_server.label
-    settings = ServerSettings.from_environment(runtime)
-    return cfg, settings, shared_server(settings), default_label
+    n_server = shared_native_server(n_settings)
+    return cfg, n_settings, n_server, n_server.label
 
 
 def _ready_backend(cfg, settings, server, label, free_gpu, hf_token,
                    *, evict=True, warmup=False) -> Iterator[GenerationUpdate]:
+    del cfg, warmup
     if evict:
         from h3_app.audio.serving.zonos3_client import release_zonos3_for_job
         from h3_app.audio.serving.s2pro import release_s2pro_for_job
 
         release_zonos3_for_job("drama3_switch")
         release_s2pro_for_job("drama3_switch")
-    if cfg.backend == BACKEND_COMFYUI:
-        yield from _with_heartbeat(
-            f"Preparing {label} Drama 3",
-            lambda report: server.ensure_ready(
-                free_gpu, report, hf_token=hf_token, evict=evict, warmup=warmup
-            ),
-        )
-    elif isinstance(settings, NativeServerSettings):
-        yield from _ready_native_server(settings, server, label, free_gpu, hf_token, evict=evict)
-    else:
-        yield from _ready_server(settings, server, label, free_gpu, hf_token, evict=evict)
+    yield from _ready_native_server(settings, server, label, free_gpu, hf_token, evict=evict)
 
 
 def _worker_count(requested: int, total: int, server) -> int:
@@ -690,7 +656,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     engine_id = server.take_engine_id if (using_zonos3 or using_s2pro) else _take_engine(server)
     stage_ref = (
         server.stage_reference
-        if using_zonos3 or using_s2pro or cfg.backend == BACKEND_COMFYUI
+        if using_zonos3 or using_s2pro
         else lambda path: _staged_reference(path, settings.media_dir)
     )
     # Each request is only the line's text and its speaker's clip with that clip's transcript.
@@ -831,11 +797,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         done_count = 0
         workers = _worker_count(request.parallel, total, server)
         pool_prefix = "zonos3-small" if using_zonos3 else (
-            "s2pro-sglang" if using_s2pro else (
-                "drama3-comfy" if cfg.backend == BACKEND_COMFYUI else (
-                    "drama3-native" if isinstance(settings, NativeServerSettings) else "drama3-sglang"
-                )
-            )
+            "s2pro-serve" if using_s2pro else "drama3-native"
         )
         mode_note = " (sequential)" if workers == 1 and getattr(server, "max_workers", 16) == 1 else ""
         with _request_pool(workers, pool_prefix) as (pool, stopped), _request_pool(

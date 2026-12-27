@@ -1,7 +1,7 @@
 import {clearDblClick, createPreviewPlayer, prefersReducedMotion} from "./layout.js";
 
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, renderTakes, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAddExistingCharacter = null, openAvatarCreator = null, setHostDefaultVoice = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, renderTakes, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAddExistingCharacter = null, openAvatarCreator = null, setHostDefaultVoice = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}, openCastGeneratorSettings = null}) {
   const preview = createPreviewPlayer(() => previewAudio);
   let slotTab = "source";
   const selectedVoiceSlots = new Set();
@@ -751,6 +751,19 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     syncTake("voice_takes", 1);
     syncTake("sound_takes", 1);
     syncTake("music_takes", settings.sound_takes || 1);
+    const voiceModelLink = $("voice-model-link");
+    if (voiceModelLink) {
+      const voiceEngine = settings.voice_engine || state.boot.default_voice_engine || state.boot.voice_engines?.[0] || "Qwen3-TTS VoiceDesign";
+      voiceModelLink.hidden = false;
+      voiceModelLink.textContent = `${voiceEngine} ↗`;
+      voiceModelLink.title = `Voice generator: ${voiceEngine} — click to open Generator settings`;
+      voiceModelLink.onclick = () => openCastGeneratorSettings?.("voice");
+    }
+    const soundModelLink = $("sound-model-link");
+    if (soundModelLink) {
+      soundModelLink.textContent = "Stable Audio 3 Medium ↗";
+      soundModelLink.onclick = () => openCastGeneratorSettings?.("sfx-settings");
+    }
     $("generator-settings").replaceChildren(
       field("Voice generator", h("select", {onchange: save("voice_engine")},
         state.boot.voice_engines.map((engine) => h("option", {selected: engine === settings.voice_engine}, engine)))),

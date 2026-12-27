@@ -132,7 +132,7 @@ from h3_app.settings import DEFAULT_PRESET, preset_settings
 from h3_app.generation.requests import Flux3Request
 from h3_app.audio.serving import default_zonos3_settings
 from h3_app.drama3.serving.config import default_drama3_settings
-from h3_app.drama3.serving.server import ServerSettings
+from h3_app.drama3.serving.native_server import NativeServerSettings
 from h3_app.podcast.schema import default_model_for_backend, default_serving
 from h3_prepare import h3_model_keys
 from h3_models import (
@@ -150,11 +150,8 @@ print(json.dumps(dict(
     encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['stage_model_offload'],
     preset=preset_settings('Singularity','Turbo').text_encoder,
     preset_offload=preset_settings('Fast','Turbo').stage_model_offload,
-    flux=Flux3Request('test').model_choice, drama=ServerSettings.from_environment(runtime).checkpoint,
+    flux=Flux3Request('test').model_choice, drama=NativeServerSettings.from_environment(runtime).checkpoint,
     drama_backend=default_drama3_settings().backend,
-    drama_comfy_model=default_drama3_settings().comfy_model,
-    drama_comfy_experts=default_drama3_settings().comfy_experts,
-    drama_prefill=ServerSettings.from_environment(runtime).prefill_cuda_graph,
     haru_model=default_model_for_backend('haru_vllm'),
     amphion_model=default_model_for_backend('amphion_live'),
     haru_ctx=default_serving()['max_model_len'],
@@ -200,10 +197,7 @@ print(json.dumps(dict(
             self.assertEqual(data['preset_offload'], offload)
             self.assertEqual(data['flux'], "INT8 ConvRot (lower VRAM)" if use_int8 else "NVFP4 (Blackwell)")
             self.assertEqual(data['drama'], "nvfp4")
-            self.assertEqual(data['drama_backend'], "comfyui" if l4 else "drama3_serve")
-            self.assertEqual(data['drama_comfy_model'], "drama3_comfy_w4a8" if l4 else "drama3_comfy_fp8")
-            self.assertEqual(data['drama_comfy_experts'], "in RAM" if l4 else "in VRAM")
-            self.assertEqual(data['drama_prefill'], "disabled" if a100 else "breakable")
+            self.assertEqual(data['drama_backend'], "drama3_serve")
             self.assertEqual(data['haru_model'], "higurashi-ai/Haru-4B" if (l4 or l40s) else "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
             self.assertEqual(data['amphion_model'], "AmphionLive/AmphionLive-1.0-4B" if l4 else "AmphionLive/AmphionLive-1.0-9B")
             self.assertEqual(data['haru_ctx'], 16384 if l4 else 32768)
@@ -292,20 +286,20 @@ print(json.dumps(dict(
                 self.assertEqual(cfg.attention_backend, "sla")
                 self.assertEqual(cfg.dense_attention_backend, "pytorch")
 
-    def test_drama3_sglang_fp8_allowed_on_hopper_and_blackwell_only(self):
+    def test_drama3_fp8_allowed_on_sm89_plus_only(self):
         from h3_app.drama3.serving import config as drama3_config
         from h3_app.errors import H3Error
-        fp8 = drama3_config.Drama3GlobalSettings(backend=drama3_config.BACKEND_SGLANG, sglang_checkpoint="fp8")
+        fp8 = drama3_config.Drama3GlobalSettings(backend=drama3_config.BACKEND_DRAMA3_SERVE, native_checkpoint="fp8")
         for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, H3_GPU_PROFILE=profile):
-                choices = [value for _label, value in drama3_config.sglang_model_choices()]
+                choices = [value for _label, value in drama3_config.native_model_choices()]
                 if profile == "a100":
                     self.assertNotIn("fp8", choices)
                     with self.assertRaisesRegex(H3Error, "SM89\\+"):
                         drama3_config.validate_drama3_settings(fp8)
                 else:
                     self.assertIn("fp8", choices)
-                    self.assertEqual(drama3_config.validate_drama3_settings(fp8).sglang_checkpoint, "fp8")
+                    self.assertEqual(drama3_config.validate_drama3_settings(fp8).native_checkpoint, "fp8")
 
     def test_h3_page_boot_and_saved_state_migration_across_profiles(self):
         from tempfile import TemporaryDirectory

@@ -1,12 +1,10 @@
-"""Unified Speech serving package (`ZONOS3-Small` and `Fish S2 Pro`)."""
+"""Unified Speech serving package (`ZONOS3-Small` and `Fish S2 Pro`) on `h3-serve`."""
 
 from __future__ import annotations
 
 from .config import (
     BACKEND_CHOICES,
     BACKEND_REMOTE,
-    BACKEND_SGLANG_OMNI,
-    BACKEND_VLLM_OMNI,
     BACKEND_ZONOS3_SERVE,
     BACKENDS,
     DEFAULT_ZONOS3_KV_PAGES,
@@ -71,8 +69,6 @@ __all__ = [
     "BACKENDS",
     "BACKEND_CHOICES",
     "BACKEND_REMOTE",
-    "BACKEND_SGLANG_OMNI",
-    "BACKEND_VLLM_OMNI",
     "BACKEND_ZONOS3_SERVE",
     "DEFAULT_ZONOS3_KV_PAGES",
     "DEFAULT_ZONOS3_MAX_STREAMS",
@@ -101,18 +97,14 @@ __all__ = [
     "ZONOS3_VOICE_DESIGN_STUDIO_INSTRUCTION",
     "Zonos3Server",
     "Zonos3ServingSettings",
-    "ensure_zonos3_studio_instruction",
-    "format_zonos3_voice_design_instructions",
-    "normalize_zonos3_language",
-    "zonos3_frame_budget",
-    "zonos3_preset_sampling",
-    "zonos3_preset_temperature",
-    "zonos3_sampling_params",
     "clamp_s2pro_top_k",
     "default_zonos3_settings",
     "ensure_s2pro_model",
+    "ensure_zonos3_studio_instruction",
     "format_s2pro_text",
+    "format_zonos3_voice_design_instructions",
     "load_zonos3_settings",
+    "normalize_zonos3_language",
     "release_s2pro_for_job",
     "release_zonos3_for_job",
     "resolve_zonos3_server",
@@ -122,4 +114,8 @@ __all__ = [
     "stop_s2pro_server",
     "stop_zonos3_server",
     "validate_zonos3_settings",
+    "zonos3_frame_budget",
+    "zonos3_preset_sampling",
+    "zonos3_preset_temperature",
+    "zonos3_sampling_params",
 ]

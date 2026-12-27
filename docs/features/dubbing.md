@@ -113,8 +113,9 @@ audible.
   for a Japanese adult recording. New recordings start with the official model.
   [Japanese checkpoint](https://huggingface.co/jaykwok/MOSS-Transcribe-Diarize-JA-NSFW?not-for-all-audiences=true)
   Choose **Python** under **MOSS backend** for short clips. It runs one
-  recording at a time directly with Transformers. **SGLang-Omni** is the
-  default on Linux and is suited to longer recordings. Windows uses Python.
+  recording at a time directly with Transformers. **Unified `h3-serve`** (`moss-serve`)
+  is the default on Linux and is suited to longer recordings with fast startup and
+  continuous batching. Windows uses Python.
 - **Nemotron on this server** is for complex conversations where people talk
   over each other. Nemotron 3.5 Transcribe (NVFP4, Blackwell GPUs such as the RTX
   PRO 6000, B200, and B300) transcribes up to 60 minutes in one pass and tags each word with its
@@ -604,27 +605,20 @@ choice.
 - Analyze, line actions (Preview, New take, Translate again) and Generate dub are
   separate job families: each **Interrupt** stops only its own step. A
   download's Interrupt stops yt-dlp at its next progress update.
-- Speech uses Drama 3 on SGLang-Omni, so dubbing requires Linux, like Soundstage.
-  Transcription with Qwen3-ASR, MOSS (Python) or Gemini, translation and
-  downloads have no such limit.
+- Speech uses Drama 3, Fish Audio S2-Pro, or ZONOS3-Small on unified `h3-serve`
+  (or remote ZONOS3-Small endpoints). Transcription with Qwen3-ASR, MOSS (Python)
+  or Gemini, translation and downloads work across platforms.
 - Both MOSS backends share the downloaded checkpoints in `ComfyUI/models/dubbing/moss`.
   Python requires a CUDA GPU. Modal's GPU image includes the Transformers
   environment. Local installs prepare it on first use in
-  `h3/moss-python-venv` (`H3_MOSS_PYTHON_VENV`). It loads the
+  `h3/diarization-venv` (`H3_MOSS_PYTHON_VENV`). It loads the
   model for each recording and releases its GPU memory when analysis finishes
   or is interrupted. [OpenMOSS Python inference](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize#python-usage)
-- MOSS with SGLang-Omni runs as a second server from Drama 3's environment,
-  on port 8097 (`H3_MOSS_SGLANG_PORT`). It keeps
-  about 19 GiB (`H3_MOSS_SGLANG_MEMORY_GIB`), index-tts-vllm's 0.20 of an empty
-  RTX PRO 6000: room for one 90-minute request's full context, with one request
-  at a time. SGLang's `--mem-fraction-static` is a share of the memory free when
-  the server starts, not of the whole GPU, so each launch sets it from the free
-  memory then (for example 0.41 beside an awake Drama 3). A launch needs about
-  21 GiB free.
-  After each analysis it sleeps, keeping its CUDA state in host RAM, and the next
-  analysis wakes it in seconds; every other job sleeps it too, and unloading
-  models stops it. `H3_MOSS_SGLANG_SLEEP=off` stops it instead of sleeping. When
-  the GPU is short, the idle dubbing tools stop first, then Drama 3 sleeps.
+- MOSS on unified `h3-serve` (`h3_app/serve/models/moss.py`) runs in the Studio
+  host's CUDA Python runtime on port 8090 (`H3_SERVE_PORT`), dynamically growing
+  its Paged KV Cache up to 128K tokens (90 minutes) with concurrent continuous
+  batching. After each analysis it sleeps to pinned host RAM (`<0.5 s`) via `/sleep`,
+  and the next analysis wakes it via `/wake_up`; unloading models fully drops it.
 - Nemotron runs on vLLM from NeMo Speech's locked environment (Python 3.13,
   pinned in `h3_requirements.py`), installed on first use into
   `h3/nemotron-venv` (`H3_NEMOTRON_VENV`) with its editable checkout beside it,

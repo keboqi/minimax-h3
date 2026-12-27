@@ -3,17 +3,11 @@
 
 Groups (``--groups``, comma separated):
   h3          MiniMax H3 tab's default Video workflow
-  drama3      Drama 3: SGLang-Omni environment and checkpoint and the default ASR
-              (Qwen VoiceDesign and Stable Audio 3 are small; they download on first use)
+  drama3      Drama 3: unified h3-serve runtime check, Drama 3 checkpoint, and default ASR
   qwen_image  Qwen Image 2.1 tab's default preset
-  haru        Podcast (Haru): vLLM-Omni (haru_vllm) environment and Haru checkpoint
-  zonos3      ZONOS3-Small: shared vLLM-Omni (RTX PRO 6000 / Blackwell / Ampere) or
-              native zonos3-serve (H100/H200 or RTX PRO 6000 NVFP4) environment and ZONOS3-Small checkpoint
+  haru        Podcast: Haru / Fish Realtime1-Mini (h3-serve) or AmphionLive checkpoints
+  zonos3      ZONOS3-Small: official native `zonos3/` checkpoint for unified h3-serve
   basalt      Local LLM (Basalt): Basalt binary + server venv and selected Qwen4 NVFP4 pack
-
-Every step is optional: a failure is reported and the step that needs the model
-downloads it on first use as before. Downloads share the model manifest lock with
-the app, so an on-demand download waits for an overlapping background one.
 """
 
 from __future__ import annotations
@@ -22,7 +16,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
-import subprocess
 import sys
 import time
 
@@ -60,7 +53,8 @@ def parse_groups(value: str) -> tuple[str, ...]:
             return GROUPS
         if name not in GROUPS:
             raise argparse.ArgumentTypeError(
-                f"unknown model group {name!r}; choose from {', '.join(GROUPS)}, all or none")
+                f"unknown model group {name!r}; choose from {', '.join(GROUPS)}, all or none"
+            )
         if name not in groups:
             groups.append(name)
     return tuple(groups)
@@ -83,9 +77,12 @@ def h3_model_keys() -> tuple[str, ...]:
         "audio_vae",
     ]
     decoders = resolve_decoders(
-        defaults.output.result_format, defaults.output.image_vae,
-        use_trt_vae=defaults.use_trt_vae, use_int8_vae=defaults.use_int8_vae,
-        use_lynnreal_vae=defaults.use_lynnreal_vae, use_sol_vae=defaults.use_sol_vae,
+        defaults.output.result_format,
+        defaults.output.image_vae,
+        use_trt_vae=defaults.use_trt_vae,
+        use_int8_vae=defaults.use_int8_vae,
+        use_lynnreal_vae=defaults.use_lynnreal_vae,
+        use_sol_vae=defaults.use_sol_vae,
         use_crisp_vae=defaults.use_crisp_vae,
         video_encoder=defaults.video_encoder,
         lightvae_decoder=defaults.lightvae_decoder,
@@ -116,14 +113,9 @@ def qwen_image_model_keys() -> tuple[str, ...]:
 
 
 def drama3_model_keys() -> tuple[str, ...]:
-    from h3_app.drama3.serving.config import BACKEND_COMFYUI, load_drama3_settings
-    from h3_app.workflows.drama3 import drama3_asr_model_keys, drama3_comfy_model_keys
+    from h3_app.workflows.drama3 import drama3_asr_model_keys
 
-    cfg = load_drama3_settings()
-    keys = list(drama3_asr_model_keys())
-    if cfg.backend == BACKEND_COMFYUI:
-        keys.extend(drama3_comfy_model_keys(cfg.comfy_model))
-    return tuple(dict.fromkeys(keys))
+    return tuple(dict.fromkeys(drama3_asr_model_keys()))
 
 
 def basalt_model_keys() -> tuple[str, ...]:
@@ -153,7 +145,6 @@ def basalt_model_keys() -> tuple[str, ...]:
 def sync_model_files(keys: tuple[str, ...], runtime) -> None:
     from h3_models import resolve_hf_token, route_to_ram, sync_models
 
-    # With H3_RAM_MODELS_DIR set (Colab), the preloaded defaults go to RAM while it has room.
     route_to_ram(keys)
     sync_models(
         root=runtime.comfy_dir / "models",
@@ -164,56 +155,29 @@ def sync_model_files(keys: tuple[str, ...], runtime) -> None:
     )
 
 
-def prepare_sglang(runtime, log_path: Path) -> None:
-    from h3_app.drama3.serving import environment
-
-    if os.name != "posix":
-        raise RuntimeError("SGLang-Omni requires Linux")
-
-    def run(command, **kwargs):
-        with log_path.open("a", encoding="utf-8") as stream:
-            subprocess.run(command, check=True, stdout=stream, stderr=subprocess.STDOUT, **kwargs)
-
-    log(f"SGLang-Omni environment: installing if needed (log: {log_path})")
-    environment.prepare(environment.default_venv(runtime.script_dir), run=run, log=log)
-
-
 def prepare_drama3_native_env(runtime) -> None:
     from h3_app.drama3.serving.native_server import NativeServerSettings, resolve_drama3_native_python
 
     if os.name != "posix":
-        raise RuntimeError("Native drama3-serve requires Linux")
+        raise RuntimeError("Unified h3-serve Drama 3 requires Linux")
     settings = NativeServerSettings.from_environment(runtime)
     if settings.endpoint_url:
-        log(f"Drama 3 (drama3-serve): using remote endpoint {settings.base_url if hasattr(settings, 'base_url') else settings.endpoint_url}")
+        log(f"Drama 3 (h3-serve): using remote endpoint {settings.endpoint_url}")
         return
     py = resolve_drama3_native_python(runtime.script_dir, settings.data_dir, report=log)
-    log(f"Drama 3 (drama3-serve) runtime ready: {py}")
+    log(f"Drama 3 (h3-serve) runtime ready: {py}")
 
 
 def prepare_drama3_checkpoint(runtime) -> None:
-    from h3_app.drama3.serving.config import BACKEND_DRAMA3_SERVE, load_drama3_settings
+    from h3_app.drama3.serving.config import load_drama3_settings
     from h3_app.drama3.serving.native_server import NativeServerSettings
-    from h3_app.drama3.serving.server import ServerSettings, ensure_model
+    from h3_app.drama3.serving.server import ensure_model
     from h3_models import resolve_hf_token
 
     cfg = load_drama3_settings()
-    if cfg.backend == BACKEND_DRAMA3_SERVE:
-        settings = NativeServerSettings.from_environment(runtime, checkpoint_override=cfg.native_checkpoint)
-    else:
-        settings = ServerSettings.from_environment(runtime)
+    settings = NativeServerSettings.from_environment(runtime, checkpoint_override=cfg.native_checkpoint)
     log(f"Drama 3 {settings.checkpoint} checkpoint ({settings.pin.repo}): checking")
-    # With H3_RAM_MODELS_DIR set (Colab), the ~24–42 GB checkpoint goes to RAM while it has room.
     ensure_model(settings, token=resolve_hf_token(), log=log, ram=True)
-
-
-def prepare_haru_vllm(runtime, log_path: Path) -> None:
-    from h3_app.podcast import haru_serving
-
-    if os.name != "posix":
-        raise RuntimeError("vLLM-Omni (haru_vllm) requires Linux")
-    log(f"vLLM-Omni (haru_vllm) environment: installing if needed (log: {log_path})")
-    haru_serving.prepare_haru_vllm_env(runtime, log_path, report=log)
 
 
 def prepare_haru_checkpoint(runtime) -> None:
@@ -229,7 +193,6 @@ def prepare_haru_checkpoint(runtime) -> None:
     if key is None:
         raise ValueError(f"Unsupported Haru checkpoint for preload: {model_ref}")
     log(f"Haru {key} checkpoint: checking")
-    # With H3_RAM_MODELS_DIR set (Colab), the Haru checkpoint goes to RAM while it has room.
     haru_serving.ensure_haru_checkpoint_local(
         key,
         runtime.comfy_dir / "models",
@@ -283,81 +246,22 @@ def prepare_fish_realtime_checkpoint(runtime) -> None:
     ensure_s2pro_model(S2ProSettings.from_environment(runtime), token=token, log=log, ram=True)
 
 
-def prepare_zonos3_env(runtime, log_path: Path) -> None:
-    from h3_app.audio.serving.config import BACKEND_VLLM_OMNI
-    from h3_app.audio.serving.zonos3_client import Zonos3Server
-
-    del log_path
-    if os.name != "posix":
-        raise RuntimeError("Local ZONOS3-Small serving requires Linux")
-    server = Zonos3Server(runtime)
-    if server.settings.is_remote:
-        log(f"ZONOS3-Small: using remote endpoint {server.base_url}")
-        return
-    backend = server._effective_local_backend(log)
-    if backend == BACKEND_VLLM_OMNI:
-        log("ZONOS3-Small: preparing shared vLLM-Omni environment")
-        server._ensure_vllm_venv(log)
-    else:
-        log("ZONOS3-Small: preparing native zonos3-serve (CuTe DSL) environment")
-        server._ensure_venv(log)
-
-
 def prepare_zonos3_checkpoint(runtime) -> None:
-    from h3_app.audio.serving.config import BACKEND_VLLM_OMNI
-    from h3_app.audio.serving.zonos3_client import Zonos3Server, ensure_zonos3_vllm_weights_local
+    from h3_app.audio.serving.zonos3_client import Zonos3Server, ensure_zonos3_native_weights_local
     from h3_models import resolve_hf_token
 
     server = Zonos3Server(runtime)
     if server.settings.is_remote:
         log(f"ZONOS3-Small checkpoint: remote endpoint configured ({server.base_url}), skipping local download")
         return
-    token = resolve_hf_token()
-    backend = server._effective_local_backend(log)
-    if backend == BACKEND_VLLM_OMNI:
-        ensure_zonos3_vllm_weights_local(
-            runtime,
-            server.settings.resolved_vllm_model_id,
-            hf_token=token,
-            progress=log,
-            ram=True,
-        )
-    else:
-        from h3_app.audio.serving.zonos3_native import resolve_cached_native_dir
-
-        precision = server.settings.precision
-        artifact = server.settings.native_artifact
-        if Path(artifact).is_dir():
-            log(f"ZONOS3-Small: using local native artifact {artifact}")
-            return
-        cached_native = resolve_cached_native_dir(artifact, precision)
-        if cached_native is not None:
-            log(f"ZONOS3-Small ({artifact}, precision={precision}) checkpoint: ready at {cached_native}")
-            return
-        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
-        from huggingface_hub import snapshot_download
-
-        hf_home = os.environ.get("HF_HOME", "").strip()
-        extra_dl_kwargs = {}
-        if hf_home.startswith("/tmp") and not (
-            os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip() or os.environ.get("HF_HUB_CACHE", "").strip()
-        ):
-            persistent_hf = server.cache_dir / "hf_hub"
-            persistent_hf.mkdir(parents=True, exist_ok=True)
-            extra_dl_kwargs["cache_dir"] = str(persistent_hf)
-        log(f"ZONOS3-Small ({artifact}, precision={precision}) checkpoint for zonos3-serve: checking")
-        snapshot_download(
-            repo_id=artifact,
-            allow_patterns=[
-                f"zonos3/{name}" for name in (
-                    "config.json", "tokenizer.json", "manifest.json", "lm_dense.safetensors",
-                    f"lm_experts_{precision}.safetensors", "refcomp.safetensors", "wave_encoder.safetensors",
-                    "codec_decoder.safetensors", "codec_encoder.safetensors", "teacher.safetensors",
-                )
-            ],
-            token=token or None,
-            **extra_dl_kwargs,
-        )
+    ensure_zonos3_native_weights_local(
+        runtime,
+        server.settings.native_artifact,
+        server.settings.precision,
+        hf_token=resolve_hf_token(),
+        progress=log,
+        ram=True,
+    )
 
 
 def prepare_basalt(runtime) -> None:
@@ -371,14 +275,15 @@ def prepare_basalt(runtime) -> None:
     basalt_runtime.prepare_basalt_runtime(runtime, binary_override=settings.basalt_bin, log=log)
 
 
-def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
-         others: bool = True) -> list[tuple[str, object]]:
-    """(label, callable) steps; the model-file steps share one parallel download.
-
-    ``files`` and ``others`` select the model-file download and the remaining steps
-    (environments and checkpoints): run_h3.sh starts the files before setup, with
-    only huggingface_hub installed, and the rest once setup has built the app's env.
-    """
+def plan(
+    groups: tuple[str, ...],
+    runtime,
+    log_dir: Path,
+    *,
+    files: bool = True,
+    others: bool = True,
+) -> list[tuple[str, object]]:
+    """(label, callable) steps; the model-file steps share one parallel download."""
     keys: list[str] = []
     labels: list[str] = []
     for group, label, key_source in (
@@ -393,24 +298,12 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
     steps: list[tuple[str, object]] = []
     if keys and files:
         unique = tuple(dict.fromkeys(keys))
-        steps.append((f"{' + '.join(labels)} model files ({len(unique)})",
-                      lambda: sync_model_files(unique, runtime)))
+        steps.append((f"{' + '.join(labels)} model files ({len(unique)})", lambda: sync_model_files(unique, runtime)))
     if "drama3" in groups and others:
-        from h3_app.drama3.serving.config import BACKEND_DRAMA3_SERVE, BACKEND_SGLANG, load_drama3_settings
-
-        drama_backend = load_drama3_settings().backend
-        if drama_backend == BACKEND_DRAMA3_SERVE:
-            steps += [
-                ("Drama 3 (drama3-serve) environment", lambda: prepare_drama3_native_env(runtime)),
-                ("Drama 3 checkpoint", lambda: prepare_drama3_checkpoint(runtime)),
-            ]
-        elif drama_backend == BACKEND_SGLANG:
-            sglang_log = log_dir / f"sglang_{time.strftime('%Y%m%d-%H%M%S')}.log"
-            steps += [
-                ("SGLang-Omni environment", lambda: prepare_sglang(runtime, sglang_log)),
-                ("Drama 3 checkpoint", lambda: prepare_drama3_checkpoint(runtime)),
-            ]
-    shared_vllm_omni_queued = False
+        steps += [
+            ("Drama 3 (h3-serve) runtime", lambda: prepare_drama3_native_env(runtime)),
+            ("Drama 3 checkpoint", lambda: prepare_drama3_checkpoint(runtime)),
+        ]
     if "haru" in groups and others:
         from h3_app.podcast.schema import default_serving
 
@@ -421,28 +314,14 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
                 steps.append(("AmphionLive environment", lambda: prepare_amphionlive_env(runtime, amp_log)))
             steps.append(("AmphionLive checkpoint & Talker", lambda: prepare_amphionlive_checkpoint(runtime)))
         elif serving["backend"] == "fish_realtime1_mini":
-            if not serving["endpoint_url"]:
-                sglang_log = log_dir / f"sglang_{time.strftime('%Y%m%d-%H%M%S')}.log"
-                steps.append(("SGLang-Omni environment", lambda: prepare_sglang(runtime, sglang_log)))
             steps.append(("Fish Realtime1-Mini + S2-Pro checkpoints", lambda: prepare_fish_realtime_checkpoint(runtime)))
         else:
-            if serving["backend"] == "haru_vllm" and not serving["endpoint_url"]:
-                haru_log = log_dir / f"haru_vllm_{time.strftime('%Y%m%d-%H%M%S')}.log"
-                steps.append(("vLLM-Omni (haru_vllm) environment", lambda: prepare_haru_vllm(runtime, haru_log)))
-                shared_vllm_omni_queued = True
             steps.append(("Haru checkpoint", lambda: prepare_haru_checkpoint(runtime)))
     if "zonos3" in groups and others:
-        from h3_app.audio.serving.config import BACKEND_VLLM_OMNI, load_zonos3_settings, recommended_local_backend
+        from h3_app.audio.serving.config import load_zonos3_settings
 
         z_cfg = load_zonos3_settings()
         if not z_cfg.is_remote:
-            uses_shared_vllm = BACKEND_VLLM_OMNI in (
-                z_cfg.backend, recommended_local_backend(z_cfg.precision, z_cfg.devices),
-            )
-            if not (uses_shared_vllm and shared_vllm_omni_queued):
-                z_log = log_dir / f"zonos3_{time.strftime('%Y%m%d-%H%M%S')}.log"
-                env_label = "vLLM-Omni (ZONOS3-Small) environment" if uses_shared_vllm else "ZONOS3-Small (zonos3-serve) environment"
-                steps.append((env_label, lambda: prepare_zonos3_env(runtime, z_log)))
             steps.append(("ZONOS3-Small checkpoint", lambda: prepare_zonos3_checkpoint(runtime)))
     if "basalt" in groups and others:
         steps.append(("Basalt local LLM runtime", lambda: prepare_basalt(runtime)))
@@ -451,8 +330,12 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--groups", type=parse_groups, default=DEFAULT_GROUPS,
-                        help="comma-separated groups: h3, drama3, qwen_image, haru, zonos3, basalt, all or none (default: h3)")
+    parser.add_argument(
+        "--groups",
+        type=parse_groups,
+        default=DEFAULT_GROUPS,
+        help="comma-separated groups: h3, drama3, qwen_image, haru, zonos3, basalt, all or none (default: h3)",
+    )
     parser.add_argument("--install-dir", type=Path, default=SCRIPT_DIR / "h3")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--files-only", action="store_true", help="only download the groups' model files")

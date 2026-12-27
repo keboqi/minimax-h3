@@ -620,18 +620,13 @@ class EngineBulkLoaderAndHttpAppTests(unittest.TestCase):
 
 
 class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
-    def test_nvfp4_and_drama3_serve_are_global_defaults_except_l4(self):
-        for profile in ("default", "l40s", "a100", "h100", "h200", "b200", "b300"):
+    def test_nvfp4_and_drama3_serve_are_global_defaults_across_all_profiles(self):
+        for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=True):
                 cfg = d3_config.default_drama3_settings()
                 self.assertEqual(cfg.backend, d3_config.BACKEND_DRAMA3_SERVE)
                 self.assertEqual(cfg.native_checkpoint, "nvfp4")
-                self.assertEqual(cfg.sglang_checkpoint, "nvfp4")
                 self.assertIn(DRAMA3_NVFP4_HF_REPO, cfg.active_model_label)
-        with patch.dict(os.environ, {"H3_GPU_PROFILE": "l4"}, clear=True):
-            l4_cfg = d3_config.default_drama3_settings()
-            self.assertEqual(l4_cfg.backend, d3_config.BACKEND_COMFYUI)
-            self.assertEqual(l4_cfg.native_checkpoint, "nvfp4")
 
     def test_native_server_vram_coexistence_command_and_seed_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -730,21 +725,6 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
                 self.assertEqual(ns_def.cache_dir, ns_h100.cache_dir)
                 self.assertEqual(ns_def.compile_cache_dir, vol / "models" / "drama3_cache")
 
-            # Verify SNAPSHOT_CAPTURE skips `checkpoint.prepare_helper` during Modal snapshot capture
-            server.SNAPSHOT_CAPTURE.set()
-            try:
-                fake_popen = MagicMock()
-                with patch.object(native_server.checkpoint, "prepare_helper") as prep_mock, \
-                        patch.object(native_server.subprocess, "Popen", return_value=fake_popen):
-                    srv_h100._start()
-                    srv_h100.process = None
-                    if srv_h100._log is not None:
-                        srv_h100._log.close()
-                        srv_h100._log = None
-                prep_mock.assert_not_called()
-            finally:
-                server.SNAPSHOT_CAPTURE.clear()
-
     def test_folded_codec_cache_is_mtime_and_path_independent_and_fuse_flock_safe(self):
         import errno
         import sys as _sys
@@ -836,20 +816,19 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
                 native_server.resolve_drama3_native_python(root / "opt_h3", root / "data_d3")
                 self.assertEqual(pv_mock.call_args.args[0], Path(os.path.abspath(root / "data_d3" / "venv")))
 
-            # 2. Verify Modal containers skip `checkpoint.prepare_helper` even outside SNAPSHOT_CAPTURE
+            # 2. Verify Modal containers spawn Drama3NativeServer directly without external cuda-checkpoint helpers
             runtime = SimpleNamespace(script_dir=root / "opt_h3", comfy_dir=root / "opt_h3" / "ComfyUI")
             (runtime.script_dir).mkdir(parents=True, exist_ok=True)
             with patch.dict(os.environ, {"H3_MODAL_COMMIT_VOLUME": "minimax-h3-data"}, clear=False):
                 ns = native_server.NativeServerSettings.from_environment(runtime)
                 srv = native_server.Drama3NativeServer(ns)
-                with patch.object(native_server.checkpoint, "prepare_helper") as prep_mock, \
-                        patch.object(native_server.subprocess, "Popen", return_value=MagicMock()):
+                with patch.object(native_server.subprocess, "Popen", return_value=MagicMock()) as popen_mock:
                     srv._start()
                     srv.process = None
                     if srv._log is not None:
                         srv._log.close()
                         srv._log = None
-                prep_mock.assert_not_called()
+                popen_mock.assert_called_once()
 
             # 3. Verify `load_row_slices_2d` & `load_f32_scalars_cpu` match exact tensor values
             st_path = root / "slice_test.safetensors"

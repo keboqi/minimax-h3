@@ -1,0 +1,409 @@
+"""Pure-filesystem checkpoint resolution and model-runner factory registration (`h3_app.serve.registry`)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any, Callable
+
+import torch
+
+from .codecs.modded_dac import ModdedDACCodec, load_modded_dac_codec
+from .memory import ManagedModelRunner, ModelSupervisor
+
+
+@dataclass
+class ModelSpec:
+    model_id: str
+    kind: str  # "drama3" | "moss" | "s2pro" | "qwen_voice" | "stable_audio3" | "zonos3" | "fish_realtime" | "haru"
+    model_path: Path
+    estimated_footprint_mib: float = 4096.0
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+def hf_hub_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    for env_key in ("H3_SERVE_CACHE", "H3_DRAMA3_CACHE", "H3_MOSS_CACHE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            dirs.append(Path(raw).expanduser() / "hf_hub")
+    for key in ("HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            dirs.append(Path(raw).expanduser())
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        dirs.append(Path(hf_home).expanduser() / "hub")
+    dirs.append(Path.home() / ".cache" / "huggingface" / "hub")
+    deduped: list[Path] = []
+    for d in dirs:
+        if d not in deduped:
+            deduped.append(d)
+    return deduped
+
+
+def _has_complete_safetensors(folder: Path) -> bool:
+    idx = folder / "model.safetensors.index.json"
+    if idx.is_file():
+        try:
+            wm = json.loads(idx.read_text(encoding="utf-8")).get("weight_map") or {}
+            shards = set(wm.values())
+            return bool(shards) and all((folder / s).is_file() for s in shards)
+        except (OSError, ValueError, TypeError):
+            return False
+    if (folder / "model.safetensors").is_file():
+        return True
+    if (folder / "zonos3" / "manifest.json").is_file() or (folder / "manifest.json").is_file():
+        return True
+    return any(folder.glob("*.safetensors"))
+
+
+def is_complete_checkpoint_dir(folder: Path, kind: str = "") -> bool:
+    if not folder.is_dir():
+        return False
+    k = kind.strip().lower()
+    if k == "zonos3":
+        z_dir = folder / "zonos3" if (folder / "zonos3" / "config.json").is_file() else folder
+        return (z_dir / "config.json").is_file() and (z_dir / "lm_dense.safetensors").is_file()
+    if k == "stable_audio3":
+        return (
+            ((folder / "model_config.json").is_file() or (folder / "config.json").is_file())
+            and _has_complete_safetensors(folder)
+        )
+    if k in {"drama3", "s2pro"}:
+        for req in ("config.json", "tokenizer.json", "codec.pth"):
+            if not (folder / req).is_file():
+                return False
+        return _has_complete_safetensors(folder)
+    if not (folder / "config.json").is_file():
+        return False
+    return _has_complete_safetensors(folder)
+
+
+def resolve_local_checkpoint_dir(
+    model_path_or_repo: str | Path,
+    *,
+    kind: str = "",
+    extra_roots: tuple[Path, ...] = (),
+) -> Path | None:
+    """Resolve a complete local checkpoint directory without importing `huggingface_hub`."""
+    raw = str(model_path_or_repo or "").strip()
+    if not raw:
+        return None
+    direct = Path(raw).expanduser()
+    if is_complete_checkpoint_dir(direct, kind):
+        return direct.resolve()
+    if "/" not in raw:
+        return None
+
+    prefix = raw.replace("/", "--") + "--"
+    for root in extra_roots:
+        if not root.is_dir():
+            continue
+        try:
+            matches = sorted(
+                (p for p in root.iterdir() if p.name.startswith(prefix) and is_complete_checkpoint_dir(p, kind)),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if matches:
+                return matches[0].resolve()
+        except OSError:
+            pass
+
+    slug = "models--" + raw.replace("/", "--")
+    for hub in hf_hub_dirs():
+        repo_dir = hub / slug
+        if not repo_dir.is_dir():
+            continue
+        candidates: list[Path] = []
+        ref_main = repo_dir / "refs" / "main"
+        if ref_main.is_file():
+            try:
+                sha = ref_main.read_text(encoding="utf-8").strip()
+                if sha:
+                    candidates.append(repo_dir / "snapshots" / sha)
+            except OSError:
+                pass
+        snaps = repo_dir / "snapshots"
+        if snaps.is_dir():
+            try:
+                for child in sorted(snaps.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                    if child not in candidates:
+                        candidates.append(child)
+            except OSError:
+                pass
+        for cand in candidates:
+            if is_complete_checkpoint_dir(cand, kind):
+                return cand.resolve()
+    return None
+
+
+def infer_model_kind(model_id: str, model_dir: Path) -> str:
+    mid = model_id.lower()
+    if (model_dir / "zonos3" / "lm_dense.safetensors").is_file() or (model_dir / "lm_dense.safetensors").is_file() or "zonos3" in mid:
+        return "zonos3"
+    if (model_dir / "model_config.json").is_file() or "stable-audio" in mid:
+        return "stable_audio3"
+    cfg_path = model_dir / "config.json"
+    cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+    mtype = str(cfg.get("model_type") or "").lower()
+    if mtype == "fish_qwen3_omni" or "s2-pro" in mid or "s2_pro" in mid:
+        return "s2pro"
+    if "drama-3" in mid or "drama3" in mid or ("codec.pth" in {p.name for p in model_dir.glob("codec.pth")} and mtype != "fish_qwen3_omni"):
+        return "drama3"
+    if "moss" in mid or "whisper_encoder" in json.dumps(cfg)[:4000]:
+        return "moss"
+    if "qwen3_tts" in mtype or "voicedesign" in mid or (model_dir / "speech_tokenizer").is_dir():
+        return "qwen_voice"
+    if "haru" in mid or "vibevoice" in mtype:
+        return "haru"
+    if "realtime1" in mid or "fish_realtime" in mid:
+        return "fish_realtime"
+    raise ValueError(f"Could not infer h3-serve model kind for {model_id!r} at {model_dir}")
+
+
+def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
+    k = kind.lower()
+    if k == "drama3":
+        # NVFP4 ~28.5 GiB vs FP8 ~38.5 GiB
+        try:
+            cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+            q = ((cfg.get("quantization_config") or {}).get("quant_method") or "").lower()
+            if "fp8" in q:
+                return 38.5 * 1024.0
+        except Exception:
+            pass
+        return 28.5 * 1024.0
+    if k == "moss":
+        return 4.5 * 1024.0
+    if k == "s2pro":
+        return 11.5 * 1024.0
+    if k == "qwen_voice":
+        return 4.8 * 1024.0
+    if k == "stable_audio3":
+        return 8.0 * 1024.0
+    if k == "zonos3":
+        return 45.0 * 1024.0
+    if k == "fish_realtime":
+        return 70.0 * 1024.0
+    if k == "haru":
+        if "122b" in str(model_dir).lower():
+            return 76.5 * 1024.0
+        try:
+            cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+            if "moe" in str((cfg.get("lm") or {}).get("model_type") or "").lower():
+                return 76.5 * 1024.0
+        except Exception:
+            pass
+        return 10.0 * 1024.0
+    return 8.0 * 1024.0
+
+
+def _shared_modded_dac_for(
+    supervisor: ModelSupervisor,
+    codec_pth: Path,
+    *,
+    cache_dir: Path | None,
+) -> ModdedDACCodec:
+    st = codec_pth.stat()
+    # Drama 3 and S2-Pro ship the exact same 1,871,099,728-byte `codec.pth`; hash head+tail+size for <0.2ms identity check.
+    with codec_pth.open("rb") as fh:
+        head = fh.read(65536)
+        if st.st_size > 65536:
+            fh.seek(max(0, st.st_size - 65536))
+            tail = fh.read(65536)
+        else:
+            tail = b""
+    sig = hashlib.sha256(head + tail + str(st.st_size).encode("ascii")).hexdigest()[:16]
+    asset_key = f"modded_dac:{sig}"
+
+    def _build() -> ModdedDACCodec:
+        return load_modded_dac_codec(codec_pth, supervisor.device, cache_dir=cache_dir)
+
+    codec: ModdedDACCodec = supervisor.get_shared_asset(asset_key, _build)
+    # Ensure codec sits on `supervisor.device` in case an earlier user moved it
+    first_param = next(codec.parameters(), None)
+    if first_param is not None and first_param.device != supervisor.device:
+        codec.to(supervisor.device)
+    return codec
+
+
+def build_runner_factory(
+    supervisor: ModelSupervisor,
+    spec: ModelSpec,
+    *,
+    default_cache_dir: Path | None = None,
+    stamp: Callable[[str], None] = lambda _m: None,
+) -> Callable[[], ManagedModelRunner]:
+    """Create a lazy `ManagedModelRunner` loader bound to `supervisor`."""
+    kind = spec.kind.lower()
+    opts = dict(spec.options)
+    raw_cache = opts.get("cache_dir")
+    cache_dir = Path(raw_cache) if raw_cache else default_cache_dir
+    capture_graphs = bool(opts.get("cuda_graphs", True))
+
+    def _factory() -> ManagedModelRunner:
+        if kind == "drama3":
+            from .models.drama3 import Drama3ModelRunner
+
+            shared_dac = _shared_modded_dac_for(supervisor, spec.model_path / "codec.pth", cache_dir=cache_dir)
+            runner = Drama3ModelRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_streams=int(opts.get("max_streams", 16)),
+                max_seq_len=int(opts.get("max_seq_len", 4096)),
+                cache_dir=cache_dir,
+                shared_codec=shared_dac,
+                capture_graphs=capture_graphs,
+                start_worker=True,
+                stamp=stamp,
+            )
+            if "prefix_cache_entries" in opts:
+                runner.prefix_cache_entries = max(0, int(opts["prefix_cache_entries"]))
+            return runner
+
+        if kind == "moss":
+            from .models.moss import MossModelRunner
+
+            return MossModelRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_streams=int(opts.get("max_streams", 8)),
+                max_context_tokens=int(opts["max_context_tokens"]) if opts.get("max_context_tokens") else None,
+                initial_kv_pages=int(opts.get("initial_kv_pages", 256)),
+                audio_cache_entries=int(opts.get("audio_cache_entries", 16)),
+                capture_graphs=capture_graphs,
+                start_worker=True,
+                stamp=stamp,
+            )
+
+        if kind == "s2pro":
+            from .models.s2pro import S2ProModelRunner
+
+            shared_dac = _shared_modded_dac_for(supervisor, spec.model_path / "codec.pth", cache_dir=cache_dir)
+            return S2ProModelRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_streams=int(opts.get("max_streams", 16)),
+                max_seq_len=int(opts.get("max_seq_len", 8192)),
+                initial_kv_pages=int(opts.get("initial_kv_pages", 192)),
+                prefix_cache_entries=int(opts.get("prefix_cache_entries", 16)),
+                cache_dir=cache_dir,
+                shared_codec=shared_dac,
+                capture_graphs=capture_graphs,
+                start_worker=True,
+                stamp=stamp,
+            )
+
+        if kind == "qwen_voice":
+            from .models.qwen_voice import QwenVoiceDesignRunner  # type: ignore[import-not-found]
+
+            return QwenVoiceDesignRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_streams=int(opts.get("max_streams", 16)),
+                capture_graphs=capture_graphs,
+                start_worker=True,
+                stamp=stamp,
+            )
+
+        if kind == "stable_audio3":
+            from .models.stable_audio3 import StableAudio3Runner  # type: ignore[import-not-found]
+
+            t5_dir = opts.get("t5_model_path")
+            return StableAudio3Runner.load(
+                spec.model_path,
+                t5_model_dir=Path(t5_dir) if t5_dir else None,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_batch_size=int(opts.get("max_batch_size", 4)),
+                stamp=stamp,
+            )
+
+        if kind == "zonos3":
+            from .models.zonos3 import Zonos3SmallRunner  # type: ignore[import-not-found]
+
+            return Zonos3SmallRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                experts_format=str(opts.get("experts_format", "auto")),
+                max_streams=int(opts.get("max_streams", 8)),
+                cache_dir=cache_dir,
+                capture_graphs=capture_graphs,
+                start_worker=True,
+                stamp=stamp,
+            )
+
+        if kind == "fish_realtime":
+            from .models.fish_realtime import FishRealtimeRunner  # type: ignore[import-not-found]
+
+            atd_dir = opts.get("atd_model_path")
+            s2_model_id = str(opts.get("s2pro_model_id") or "fishaudio/s2-pro")
+            return FishRealtimeRunner.load(
+                spec.model_path,
+                atd_model_dir=Path(atd_dir) if atd_dir else None,
+                load_atd=bool(opts.get("load_atd", bool(atd_dir))),
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_streams=int(opts.get("max_streams", 4)),
+                max_seq_len=int(opts.get("max_seq_len", 16384)),
+                supervisor=supervisor,
+                s2pro_model_id=s2_model_id,
+                capture_graphs=capture_graphs,
+                stamp=stamp,
+            )
+
+        if kind == "haru":
+            from .models.haru import HaruDuplexRunner
+
+            return HaruDuplexRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_sessions=int(opts.get("max_sessions", 8)),
+                max_seq_len=int(opts.get("max_seq_len", 8192)),
+                capture_graphs=capture_graphs,
+                stamp=stamp,
+            )
+
+        raise ValueError(f"Unsupported model kind {kind!r} for {spec.model_id!r}")
+
+    return _factory
+
+
+def register_model_spec(
+    supervisor: ModelSupervisor,
+    spec: ModelSpec,
+    *,
+    default_cache_dir: Path | None = None,
+    stamp: Callable[[str], None] = lambda _m: None,
+) -> None:
+    est = spec.estimated_footprint_mib or default_estimated_footprint_mib(spec.kind, spec.model_path)
+    factory = build_runner_factory(supervisor, spec, default_cache_dir=default_cache_dir, stamp=stamp)
+    supervisor.register_factory(spec.model_id, factory, estimated_footprint_mib=est)
+
+
+__all__ = [
+    "ModelSpec",
+    "build_runner_factory",
+    "default_estimated_footprint_mib",
+    "hf_hub_dirs",
+    "infer_model_kind",
+    "is_complete_checkpoint_dir",
+    "register_model_spec",
+    "resolve_local_checkpoint_dir",
+]

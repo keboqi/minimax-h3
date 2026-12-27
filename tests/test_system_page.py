@@ -77,7 +77,7 @@ class SystemPageTests(unittest.TestCase):
         self.unloaded = Mock(side_effect=self._do_unload)
         self.specs = {
             "h3_image_dit": MODEL_SPECS["h3_image_dit"],
-            "drama3_comfy_w4a8": MODEL_SPECS["drama3_comfy_w4a8"],
+            "drama3_asr": MODEL_SPECS["drama3_asr"],
             "ltx25_distilled_int8": MODEL_SPECS["ltx25_distilled_int8"],
         }
         present_spec = self.specs["h3_image_dit"]
@@ -231,7 +231,7 @@ class SystemPageTests(unittest.TestCase):
     def test_zonos3_serving_form_and_settings_round_trip(self):
         page = self.client.get("/system/")
         self.assertIn('id="zonos3-serving-form"', page.text)
-        settings = {"backend": "sglang_omni", "url": "http://localhost:8200", "port": 8201, "precision": "nvfp4"}
+        settings = {"backend": "remote", "url": "http://localhost:8200", "port": 8201, "precision": "nvfp4"}
         self.ok(self.client.post(f"{API}/zonos3", json=settings))
         saved = self.ok(self.client.get(f"{API}/boot"))["zonos3_small"]
         self.assertEqual({name: saved[name] for name in settings}, settings)
@@ -253,38 +253,25 @@ class SystemPageTests(unittest.TestCase):
              patch("h3_app.drama3.serving.server.stop_all") as stop_all:
             res = self.ok(self.client.post(f"{API}/drama3", json={
                 "backend": "comfyui",
-                "model": "drama3_comfy_w4a8",
-                "comfy_experts": "in RAM",
+                "model": "fp8",
             }))
             self.assertIsNone(res["error"])
-            self.assertEqual(res["drama3"]["backend"], "comfyui")
-            self.assertEqual(res["drama3"]["model"], "drama3_comfy_w4a8")
-            self.assertEqual(res["drama3"]["comfy_experts"], "in RAM")
-            self.assertTrue(res["drama3"]["show_comfy_experts"])
+            self.assertEqual(res["drama3"]["backend"], "drama3_serve")
+            self.assertEqual(res["drama3"]["model"], "fp8")
             stop_all.assert_called_once()
             self.changed.assert_called_once()
 
-            # A100 refuses SGLang FP8 and Native FP8 while accepting Native NVFP4.
+            # A100 refuses FP8 while accepting NVFP4.
             with patch.dict(os.environ, {"H3_GPU_PROFILE": "a100"}):
-                err = self.ok(self.client.post(f"{API}/drama3", json={
-                    "backend": "sglang",
-                    "model": "fp8",
-                    "comfy_experts": "in VRAM",
-                }))
-                self.assertIn("SM89+", err["error"])
-                self.assertEqual(err["drama3"]["backend"], "comfyui")
-
                 err_native = self.ok(self.client.post(f"{API}/drama3", json={
                     "backend": "drama3_serve",
                     "model": "fp8",
-                    "comfy_experts": "in VRAM",
                 }))
                 self.assertIn("SM89+", err_native["error"])
 
                 ok_native = self.ok(self.client.post(f"{API}/drama3", json={
                     "backend": "drama3_serve",
                     "model": "nvfp4",
-                    "comfy_experts": "in VRAM",
                 }))
                 self.assertIsNone(ok_native["error"])
                 self.assertEqual(ok_native["drama3"]["backend"], "drama3_serve")
@@ -842,7 +829,7 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(first["present_count"], 1)
         self.assertEqual(first["missing_count"], 2)
 
-        spec2 = self.specs["drama3_comfy_w4a8"]
+        spec2 = self.specs["drama3_asr"]
         added = self.models_root / spec2.folder / spec2.local_name
         added.parent.mkdir(parents=True, exist_ok=True)
         added.write_bytes(b"weights")
@@ -865,7 +852,7 @@ class SystemPageTests(unittest.TestCase):
         manifest_path = self.runtime.models_config.parent / "h3_model_manifest.json"
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         h3_spec = self.specs["h3_image_dit"]
-        d3_spec = self.specs["drama3_comfy_w4a8"]
+        d3_spec = self.specs["drama3_asr"]
         d3_file = self.models_root / d3_spec.folder / d3_spec.local_name
         d3_file.parent.mkdir(parents=True, exist_ok=True)
         d3_file.write_bytes(b"drama-weights")
@@ -906,7 +893,7 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(again["outcome"]["absent_count"], 1)
 
     def test_clear_models_clears_by_family_and_all_including_download_caches(self):
-        d3_spec = self.specs["drama3_comfy_w4a8"]
+        d3_spec = self.specs["drama3_asr"]
         ltx_spec = self.specs["ltx25_distilled_int8"]
         d3_file = self.models_root / d3_spec.folder / d3_spec.local_name
         ltx_file = self.models_root / ltx_spec.folder / ltx_spec.local_name
@@ -923,7 +910,7 @@ class SystemPageTests(unittest.TestCase):
 
         # Clear a single family.
         fam_res = self.ok(self.client.post(f"{API}/models/clear", json={"family": "Drama 3"}))
-        self.assertEqual(fam_res["outcome"]["removed"], ["drama3_comfy_w4a8"])
+        self.assertEqual(fam_res["outcome"]["removed"], ["drama3_asr"])
         self.assertFalse(d3_file.exists())
         self.assertTrue(ltx_file.is_file())
         self.assertEqual(fam_res["models"]["present_count"], 2)

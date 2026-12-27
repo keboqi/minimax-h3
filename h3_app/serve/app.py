@@ -1,0 +1,1081 @@
+"""Unified `h3-serve` FastAPI HTTP + WebSocket gateway (`h3_app.serve.app`).
+
+Exposes OpenAI-compatible and H3 Studio lifecycle endpoints for all 8 consolidated models
+sharing one CUDA context and `ModelSupervisor` with `<0.5s` pinned-RAM `/sleep` & `/wake_up`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from pathlib import Path
+import re
+import struct
+import threading
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from .memory import EngineOverloadedError, ManagedModelRunner, ModelSupervisor
+from .registry import (
+    ModelSpec,
+    default_estimated_footprint_mib,
+    infer_model_kind,
+    register_model_spec,
+    resolve_local_checkpoint_dir,
+)
+
+NO_AUDIO_FRAMES = "generated no audio frames"
+
+_BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^\s;]+))', re.IGNORECASE)
+_DISP_NAME_RE = re.compile(r'\bname="([^"]+)"', re.IGNORECASE)
+_DISP_FILENAME_RE = re.compile(r'\bfilename="([^"]*)"', re.IGNORECASE)
+
+
+def parse_multipart_form_data(body: bytes, content_type: str) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+    """Zero-dependency RFC-2046 `multipart/form-data` parser (no `python-multipart` required)."""
+    m = _BOUNDARY_RE.search(content_type or "")
+    if not m:
+        raise ValueError("Missing boundary in multipart/form-data Content-Type")
+    boundary = (m.group(1) or m.group(2)).encode("latin-1")
+    delim = b"--" + boundary
+    fields: dict[str, str] = {}
+    files: dict[str, tuple[str, bytes]] = {}
+
+    for raw_part in body.split(delim)[1:]:
+        if raw_part.startswith(b"--"):
+            break
+        if raw_part.startswith(b"\r\n"):
+            raw_part = raw_part[2:]
+        elif raw_part.startswith(b"\n"):
+            raw_part = raw_part[1:]
+
+        sep = b"\r\n\r\n"
+        idx = raw_part.find(sep)
+        if idx < 0:
+            sep = b"\n\n"
+            idx = raw_part.find(sep)
+        if idx < 0:
+            continue
+
+        hdr_text = raw_part[:idx].decode("utf-8", errors="replace")
+        payload = raw_part[idx + len(sep) :]
+        if payload.endswith(b"\r\n"):
+            payload = payload[:-2]
+        elif payload.endswith(b"\n"):
+            payload = payload[:-1]
+
+        disp_line = next((ln for ln in hdr_text.splitlines() if ln.lower().startswith("content-disposition:")), "")
+        if not disp_line:
+            continue
+        nm = _DISP_NAME_RE.search(disp_line)
+        if not nm:
+            continue
+        field_name = nm.group(1)
+        fn = _DISP_FILENAME_RE.search(disp_line)
+        if fn is not None:
+            files[field_name] = (fn.group(1), payload)
+        else:
+            fields[field_name] = payload.decode("utf-8", errors="replace")
+    return fields, files
+
+
+def decode_inline_audio_field(raw_val: str) -> bytes:
+    val = str(raw_val or "").strip()
+    if val.startswith("data:") and "," in val:
+        val = val.split(",", 1)[1]
+    return base64.b64decode(val)
+
+
+def float_wav_to_pcm16_bytes(wav_bytes: bytes) -> bytes:
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        return wav_bytes
+    pos = 12
+    fmt_tag = 1
+    bits = 16
+    data_bytes = b""
+    while pos + 8 <= len(wav_bytes):
+        cid = wav_bytes[pos : pos + 4]
+        (csz,) = struct.unpack_from("<I", wav_bytes, pos + 4)
+        b0 = pos + 8
+        b1 = min(len(wav_bytes), b0 + csz)
+        if cid == b"fmt " and csz >= 16:
+            fmt_tag, _ch, _sr, _br, _ba, bits = struct.unpack_from("<HHIIHH", wav_bytes, b0)
+        elif cid == b"data":
+            data_bytes = wav_bytes[b0:b1]
+            break
+        pos = b0 + csz + (csz & 1)
+    if fmt_tag == 3 and bits == 32 and data_bytes:
+        arr = np.frombuffer(data_bytes, dtype="<f4")
+        return np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes()
+    if fmt_tag == 1 and bits == 16 and data_bytes:
+        return data_bytes
+    return wav_bytes
+
+
+class MediaPathPolicy:
+    """Validates local `audio_path` references against an allowlist of local media roots."""
+
+    def __init__(self, initial_dirs: list[Path] | None = None, *, restrict: bool = False) -> None:
+        self._lock = threading.Lock()
+        self._roots: list[Path] = []
+        self.restrict = bool(restrict or initial_dirs)
+        for d in initial_dirs or ():
+            self.add_dir(d)
+
+    def add_dir(self, folder: Path | str | None) -> None:
+        if not folder:
+            return
+        resolved = Path(folder).expanduser().resolve()
+        with self._lock:
+            if resolved not in self._roots:
+                self._roots.append(resolved)
+
+    def is_allowed(self, candidate: Path) -> bool:
+        with self._lock:
+            if not self.restrict or not self._roots:
+                return True
+            roots = list(self._roots)
+        try:
+            rp = candidate.resolve()
+        except OSError:
+            return False
+        return any(rp.is_relative_to(root) for root in roots)
+
+
+def build_h3_serve_app(
+    supervisor: ModelSupervisor,
+    *,
+    model_kinds: dict[str, str] | None = None,
+    allowed_media_dirs: list[Path] | None = None,
+    restrict_media_paths: bool = False,
+    default_cache_dir: Path | None = None,
+    allow_dynamic_register: bool = True,
+) -> Any:
+    """Construct the unified `h3-serve` FastAPI HTTP + WebSocket application."""
+    from fastapi import Body, FastAPI, Request, WebSocket
+    from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+
+    globals()["Request"] = Request
+    globals()["Response"] = Response
+    globals()["WebSocket"] = WebSocket
+
+    kinds_lock = threading.Lock()
+    kinds_map: dict[str, str] = dict(model_kinds or {})
+    aliases: dict[str, str] = {}
+    media_policy = MediaPathPolicy(allowed_media_dirs, restrict=restrict_media_paths)
+
+    def _record_kind(mid: str, kind: str) -> None:
+        with kinds_lock:
+            kinds_map[mid] = kind
+            if kind == "drama3" and mid != "fishaudio/drama-3":
+                aliases.setdefault("fishaudio/drama-3", mid)
+            if kind == "s2pro" and mid != "fishaudio/s2-pro":
+                aliases.setdefault("fishaudio/s2-pro", mid)
+            if kind == "zonos3":
+                for alias_id in ("zonos3-small", "Zyphra/ZONOS3-Small"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "fish_realtime" and mid != "fishaudio/realtime1-mini-thinker":
+                aliases.setdefault("fishaudio/realtime1-mini-thinker", mid)
+
+    for existing_mid, existing_kind in list(kinds_map.items()):
+        _record_kind(existing_mid, existing_kind)
+
+    def _resolve_model_id(requested: str | None, *, allowed_kinds: set[str] | None = None) -> str:
+        req = str(requested or "").strip()
+        reg = set(supervisor.registered_models())
+        if req and req in reg:
+            return req
+        with kinds_lock:
+            if req and req in aliases and aliases[req] in reg:
+                return aliases[req]
+            if allowed_kinds:
+                matching = [m for m in reg if kinds_map.get(m) in allowed_kinds]
+                if req:
+                    # Fuzzy match e.g. "drama-3" or "moss" or "zonos3"
+                    req_low = req.lower()
+                    fuzzy = [m for m in matching if req_low in m.lower() or m.lower() in req_low]
+                    if len(fuzzy) == 1:
+                        return fuzzy[0]
+                if len(matching) == 1:
+                    return matching[0]
+                # Prefer currently loaded runner among matching kinds
+                loaded = [m for m in matching if supervisor.get_loaded(m) is not None]
+                if len(loaded) == 1:
+                    return loaded[0]
+                if matching:
+                    return sorted(matching)[0]
+        if len(reg) == 1:
+            return next(iter(reg))
+        raise KeyError(f"Model {req or '<unspecified>'!r} is not registered on h3-serve (registered: {sorted(reg)})")
+
+    def _stamp(msg: str) -> None:
+        print(f"[h3-serve] {msg}", flush=True)
+
+    app = FastAPI(title="h3-serve", version="1.0.0")
+    app.state.supervisor = supervisor
+    app.state.media_policy = media_policy
+
+    # ------------------------------------------------------------------
+    # Health, Discovery & Lifecycle Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get("/health")
+    async def health(model: str | None = None) -> Response:
+        snap = supervisor.status_snapshot()
+        models_dict = snap.get("models") or {}
+        if model:
+            try:
+                resolved = _resolve_model_id(model)
+            except KeyError:
+                return JSONResponse(status_code=404, content={"status": "missing", "model": model})
+            minfo = models_dict.get(resolved) or {"state": "unloaded"}
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "engine": "h3-serve",
+                    "model": resolved,
+                    "sleeping": minfo.get("state") == "sleeping",
+                    **minfo,
+                    "free_vram_mib": snap.get("free_vram_mib"),
+                    "total_vram_mib": snap.get("total_vram_mib"),
+                }
+            )
+        loaded_states = [v.get("state") for v in models_dict.values() if v.get("state") != "unloaded"]
+        all_sleeping = bool(loaded_states) and all(st == "sleeping" for st in loaded_states)
+        primary_model = next(iter(models_dict), "")
+        return JSONResponse(
+            {
+                "status": "ok",
+                "engine": "h3-serve",
+                "model": primary_model,
+                "sleeping": all_sleeping,
+                **snap,
+            }
+        )
+
+    @app.get("/is_sleeping")
+    async def is_sleeping(model: str | None = None) -> dict[str, Any]:
+        if model:
+            try:
+                resolved = _resolve_model_id(model)
+                runner = supervisor.get_loaded(resolved)
+                return {"is_sleeping": bool(runner is not None and runner.is_sleeping), "model": resolved}
+            except KeyError:
+                return {"is_sleeping": False, "model": model}
+        snap = supervisor.status_snapshot().get("models") or {}
+        loaded = [v for v in snap.values() if v.get("state") != "unloaded"]
+        return {"is_sleeping": bool(loaded) and all(v.get("state") == "sleeping" for v in loaded)}
+
+    @app.get("/v1/models")
+    async def list_models() -> dict[str, Any]:
+        snap = supervisor.status_snapshot().get("models") or {}
+        data: list[dict[str, Any]] = []
+        with kinds_lock:
+            k_copy = dict(kinds_map)
+            a_copy = dict(aliases)
+        for mid in sorted(snap):
+            data.append(
+                {
+                    "id": mid,
+                    "object": "model",
+                    "owned_by": "h3-serve",
+                    "kind": k_copy.get(mid, ""),
+                    **snap[mid],
+                }
+            )
+        for alias_id, target_id in sorted(a_copy.items()):
+            if alias_id not in snap and target_id in snap:
+                data.append(
+                    {
+                        "id": alias_id,
+                        "object": "model",
+                        "owned_by": "h3-serve",
+                        "alias_of": target_id,
+                    }
+                )
+        return {"object": "list", "data": data}
+
+    @app.post("/v1/models/register")
+    async def register_model_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        if not allow_dynamic_register:
+            return JSONResponse(status_code=403, content={"error": {"message": "Dynamic registration is disabled"}})
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"message": "Dynamic model registration is restricted to loopback clients"}},
+            )
+        model_id = str(body.get("model_id") or "").strip()
+        raw_path = str(body.get("model_path") or "").strip()
+        raw_kind = str(body.get("kind") or "").strip().lower()
+        options = body.get("options") if isinstance(body.get("options"), dict) else {}
+        eager_load = bool(body.get("load", False))
+        allowed_media = str(body.get("allowed_media_dir") or "").strip()
+        if allowed_media:
+            media_policy.add_dir(allowed_media)
+
+        if not model_id or not raw_path:
+            return JSONResponse(status_code=400, content={"error": {"message": "model_id and model_path are required"}})
+        resolved_dir = resolve_local_checkpoint_dir(raw_path, kind=raw_kind)
+        if resolved_dir is None:
+            p = Path(raw_path).expanduser()
+            if p.is_dir():
+                resolved_dir = p.resolve()
+            else:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"message": f"Checkpoint directory is incomplete or missing: {raw_path}"}},
+                )
+        try:
+            kind = raw_kind or infer_model_kind(model_id, resolved_dir)
+            est_mib = float(body.get("estimated_footprint_mib") or default_estimated_footprint_mib(kind, resolved_dir))
+            spec = ModelSpec(
+                model_id=model_id,
+                kind=kind,
+                model_path=resolved_dir,
+                estimated_footprint_mib=est_mib,
+                options=dict(options),
+            )
+            existing = supervisor.get_loaded(model_id)
+            if existing is None:
+                register_model_spec(supervisor, spec, default_cache_dir=default_cache_dir, stamp=_stamp)
+            _record_kind(model_id, kind)
+            if eager_load:
+                await asyncio.to_thread(supervisor.acquire, model_id)
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        snap = supervisor.status_snapshot().get("models", {}).get(model_id, {"state": "unloaded"})
+        return JSONResponse({"status": "ok", "model_id": model_id, "kind": kind, **snap})
+
+    @app.post("/sleep")
+    async def sleep_endpoint(request: Request) -> Response:
+        target_model = request.query_params.get("model", "").strip()
+        if not target_model:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    target_model = str(body.get("model") or "").strip()
+            except Exception:
+                pass
+        try:
+            if target_model:
+                resolved = _resolve_model_id(target_model)
+                await asyncio.to_thread(supervisor.sleep_model, resolved)
+                return JSONResponse({"status": "sleeping", "is_sleeping": True, "model": resolved})
+            slept = await asyncio.to_thread(supervisor.sleep_all)
+            return JSONResponse({"status": "sleeping", "is_sleeping": True, "slept": slept})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=409, content={"error": {"message": str(exc)}})
+
+    @app.post("/wake_up")
+    async def wake_endpoint(request: Request) -> Response:
+        target_model = request.query_params.get("model", "").strip()
+        if not target_model:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    target_model = str(body.get("model") or "").strip()
+            except Exception:
+                pass
+        try:
+            if target_model:
+                resolved = _resolve_model_id(target_model)
+                await asyncio.to_thread(supervisor.acquire, resolved)
+                return JSONResponse({"status": "awake", "is_sleeping": False, "model": resolved})
+            snap = supervisor.status_snapshot().get("models") or {}
+            woke: list[str] = []
+            for mid, info in snap.items():
+                if info.get("state") == "sleeping":
+                    await asyncio.to_thread(supervisor.wake_model, mid)
+                    woke.append(mid)
+            return JSONResponse({"status": "awake", "is_sleeping": False, "woke": woke})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+    @app.post("/release")
+    async def release_endpoint(request: Request) -> Response:
+        need_mib = 0.0
+        exclude: set[str] = set()
+        unload_all = False
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                need_mib = float(body.get("need_free_mib") or 0.0)
+                raw_excl = body.get("exclude") or []
+                if isinstance(raw_excl, list):
+                    exclude = {str(x) for x in raw_excl if x}
+                unload_all = bool(body.get("unload", False))
+        except Exception:
+            pass
+        if unload_all:
+            for mid in list(supervisor.registered_models()):
+                if mid not in exclude:
+                    await asyncio.to_thread(supervisor.unload_model, mid)
+            return JSONResponse({"status": "unloaded", **supervisor.status_snapshot()})
+        res = await asyncio.to_thread(supervisor.release_vram, need_mib, exclude=exclude)
+        return JSONResponse({"status": "ok", **res})
+
+    @app.post("/v1/models/{model_id:path}/sleep")
+    async def sleep_single_model(model_id: str) -> Response:
+        try:
+            resolved = _resolve_model_id(model_id)
+            ok = await asyncio.to_thread(supervisor.sleep_model, resolved)
+            return JSONResponse({"status": "sleeping" if ok else "unloaded", "model": resolved})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=409, content={"error": {"message": str(exc)}})
+
+    @app.post("/v1/models/{model_id:path}/wake")
+    async def wake_single_model(model_id: str) -> Response:
+        try:
+            resolved = _resolve_model_id(model_id)
+            await asyncio.to_thread(supervisor.acquire, resolved)
+            return JSONResponse({"status": "ready", "model": resolved})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+    @app.post("/v1/models/{model_id:path}/unload")
+    async def unload_single_model(model_id: str) -> Response:
+        try:
+            resolved = _resolve_model_id(model_id)
+            ok = await asyncio.to_thread(supervisor.unload_model, resolved)
+            return JSONResponse({"status": "unloaded", "was_loaded": ok, "model": resolved})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+    # ------------------------------------------------------------------
+    # Disconnect Watcher Helper
+    # ------------------------------------------------------------------
+
+    def _start_disconnect_watcher(request: Request, cancel_ev: threading.Event) -> tuple[asyncio.Task[None], Callable[[], bool]]:
+        disconnected = False
+
+        async def _watch() -> None:
+            nonlocal disconnected
+            while not cancel_ev.is_set():
+                try:
+                    if await request.is_disconnected():
+                        disconnected = True
+                        cancel_ev.set()
+                        return
+                except Exception:
+                    return
+                await asyncio.sleep(0.25)
+
+        return asyncio.create_task(_watch()), (lambda: disconnected)
+
+    # ------------------------------------------------------------------
+    # Speech & Voice Design Endpoints (`/v1/audio/speech`, `/v1/audio/voices*`)
+    # ------------------------------------------------------------------
+
+    def _parse_references_list(
+        raw_refs: Any,
+        *,
+        require_text: bool,
+    ) -> tuple[list[tuple[Path | bytes, str]] | None, JSONResponse | None]:
+        if not raw_refs:
+            return [], None
+        if not isinstance(raw_refs, list):
+            return None, JSONResponse(status_code=400, content={"error": {"message": "references must be a list"}})
+        parsed: list[tuple[Path | bytes, str]] = []
+        for idx, item in enumerate(raw_refs):
+            if not isinstance(item, dict):
+                return None, JSONResponse(
+                    status_code=400, content={"error": {"message": f"references[{idx}] must be an object"}}
+                )
+            transcript = str(item.get("text") or "").strip()
+            if require_text and not transcript:
+                return None, JSONResponse(
+                    status_code=400, content={"error": {"message": f"references[{idx}].text must not be empty"}}
+                )
+            if item.get("audio_path"):
+                ref_path = Path(str(item["audio_path"])).resolve()
+                if not media_policy.is_allowed(ref_path):
+                    return None, JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": f"references[{idx}].audio_path is outside allowed_media_dir"}},
+                    )
+                if not ref_path.is_file():
+                    return None, JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": f"Reference audio file not found: {ref_path}"}},
+                    )
+                parsed.append((ref_path, transcript))
+            elif item.get("audio") or item.get("base64") or item.get("data"):
+                raw_b64 = str(item.get("audio") or item.get("base64") or item.get("data"))
+                try:
+                    parsed.append((decode_inline_audio_field(raw_b64), transcript))
+                except Exception as exc:
+                    return None, JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": f"Invalid base64 audio in references[{idx}]: {exc}"}},
+                    )
+            else:
+                return None, JSONResponse(
+                    status_code=400,
+                    content={"error": {"message": f"references[{idx}] requires audio_path or audio"}},
+                )
+        return parsed, None
+
+    @app.post("/v1/audio/speech")
+    async def create_speech(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        text = str(body.get("input") if body.get("input") is not None else body.get("text") or "")
+        if not text.strip():
+            return JSONResponse(status_code=400, content={"error": {"message": "input text must not be empty"}})
+
+        try:
+            mid = _resolve_model_id(
+                body.get("model"),
+                allowed_kinds={"drama3", "s2pro", "qwen_voice", "zonos3"},
+            )
+            with kinds_lock:
+                kind = kinds_map.get(mid, "")
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        parsed_refs, err_resp = _parse_references_list(
+            body.get("references"),
+            require_text=(kind == "drama3"),
+        )
+        if err_resp is not None:
+            return err_resp
+        assert parsed_refs is not None
+
+        resp_fmt = str(body.get("response_format") or "wav").strip().lower()
+        want_stream = bool(body.get("stream", False))
+
+        try:
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        if want_stream and hasattr(runner, "synthesize_stream"):
+            try:
+                max_new_tokens = int(body.get("max_new_tokens") or 1024)
+                temperature = float(body.get("temperature", 0.8))
+                top_p = float(body.get("top_p", 0.8))
+                top_k = int(body.get("top_k", 30))
+                rep_pen = float(body.get("repetition_penalty", 1.1))
+                raw_seed = body.get("seed")
+                seed = int(raw_seed) if raw_seed is not None and int(raw_seed) >= 0 else None
+            except (TypeError, ValueError) as exc:
+                return JSONResponse(status_code=400, content={"error": {"message": f"Invalid sampling parameter: {exc}"}})
+
+            cancel_ev = threading.Event()
+
+            async def _pcm_chunk_gen():
+                loop = asyncio.get_running_loop()
+                q_async: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
+
+                def _produce() -> None:
+                    try:
+                        for chunk_f32 in runner.synthesize_stream(  # type: ignore[attr-defined]
+                            text=text,
+                            references=parsed_refs,
+                            max_new_tokens=max_new_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            repetition_penalty=rep_pen,
+                            seed=seed,
+                            cancel_event=cancel_ev,
+                        ):
+                            pcm16 = np.clip(chunk_f32 * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes()
+                            loop.call_soon_threadsafe(q_async.put_nowait, pcm16)
+                        loop.call_soon_threadsafe(q_async.put_nowait, None)
+                    except BaseException as exc:
+                        loop.call_soon_threadsafe(q_async.put_nowait, exc)
+
+                threading.Thread(target=_produce, daemon=True).start()
+                try:
+                    while True:
+                        item = await q_async.get()
+                        if item is None:
+                            break
+                        if isinstance(item, BaseException):
+                            raise item
+                        yield item
+                finally:
+                    cancel_ev.set()
+
+            return StreamingResponse(_pcm_chunk_gen(), media_type="audio/pcm")
+
+        cancel_ev = threading.Event()
+        watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
+        try:
+            if kind == "s2pro":
+                max_new_tokens = int(body.get("max_new_tokens") or 1024)
+                temperature = float(body.get("temperature", 0.8))
+                top_p = float(body.get("top_p", 0.8))
+                top_k = int(body.get("top_k", 30))
+                rep_pen = float(body.get("repetition_penalty", 1.1))
+                raw_seed = body.get("seed")
+                seed = int(raw_seed) if raw_seed is not None and int(raw_seed) >= 0 else None
+                audio_bytes = await asyncio.to_thread(
+                    runner.synthesize_wav,  # type: ignore[attr-defined]
+                    text=text,
+                    references=parsed_refs,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    repetition_penalty=rep_pen,
+                    seed=seed,
+                    response_format=resp_fmt,
+                    cancel_event=cancel_ev,
+                )
+            elif kind == "drama3":
+                max_new_tokens = int(body.get("max_new_tokens") or 2048)
+                temperature = float(body.get("temperature", 1.0))
+                top_p = float(body.get("top_p", 0.9))
+                top_k = int(body.get("top_k", 0))
+                if top_k >= (1 << 29):
+                    top_k = 0
+                raw_seed = body.get("seed")
+                seed = int(raw_seed) if raw_seed is not None and int(raw_seed) >= 0 else None
+                audio_bytes = await asyncio.to_thread(
+                    runner.synthesize_wav,  # type: ignore[attr-defined]
+                    text=text,
+                    references=parsed_refs,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    cancel_event=cancel_ev,
+                )
+                if resp_fmt == "pcm" and audio_bytes:
+                    audio_bytes = float_wav_to_pcm16_bytes(audio_bytes)
+            else:
+                # Generic speech dispatch for `qwen_voice` and `zonos3`
+                audio_bytes = await asyncio.to_thread(
+                    runner.synthesize_speech_http,  # type: ignore[attr-defined]
+                    body=body,
+                    references=parsed_refs,
+                    cancel_event=cancel_ev,
+                )
+                if resp_fmt == "pcm" and audio_bytes:
+                    audio_bytes = float_wav_to_pcm16_bytes(audio_bytes)
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            raise
+        except EngineOverloadedError as exc:
+            return JSONResponse(
+                status_code=503,
+                headers={"Retry-After": "2"},
+                content={"error": {"message": str(exc)}},
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+
+        if was_disconnected():
+            return Response(content=b"", status_code=499)
+        if not audio_bytes:
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"message": f"{mid} {NO_AUDIO_FRAMES} for request"}},
+            )
+        media_type = "audio/pcm" if resp_fmt == "pcm" else "audio/wav"
+        return Response(content=audio_bytes, media_type=media_type)
+
+    @app.post("/v1/audio/voices/design")
+    async def design_voice_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"qwen_voice", "zonos3"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        cancel_ev = threading.Event()
+        watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
+        try:
+            result = await asyncio.to_thread(
+                runner.design_voice_http,  # type: ignore[attr-defined]
+                body=body,
+                cancel_event=cancel_ev,
+            )
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+
+        if was_disconnected():
+            return Response(content=b"", status_code=499)
+        if isinstance(result, (bytes, bytearray)):
+            return Response(content=bytes(result), media_type="audio/wav")
+        return JSONResponse(result)
+
+    @app.get("/v1/audio/voices")
+    @app.get("/v1/voices")
+    async def list_voices_endpoint(model: str | None = None) -> Response:
+        try:
+            mid = _resolve_model_id(model, allowed_kinds={"zonos3"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            voices = await asyncio.to_thread(runner.list_voices_http)  # type: ignore[attr-defined]
+            return JSONResponse({"voices": voices})
+        except KeyError:
+            return JSONResponse({"voices": []})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+    @app.post("/v1/audio/voices")
+    @app.post("/v1/voices")
+    async def create_voice_endpoint(request: Request) -> Response:
+        ctype = (request.headers.get("content-type") or "").lower()
+        params: dict[str, Any] = {}
+        audio_bytes: bytes | None = None
+        if "multipart/form-data" in ctype:
+            raw_body = await request.body()
+            try:
+                fields, files = parse_multipart_form_data(raw_body, request.headers.get("content-type", ""))
+            except ValueError as exc:
+                return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+            params = dict(fields)
+            file_entry = files.get("audio_sample") or files.get("file")
+            if file_entry is not None:
+                audio_bytes = file_entry[1]
+        else:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    params = body
+            except Exception as exc:
+                return JSONResponse(status_code=400, content={"error": {"message": f"Invalid JSON: {exc}"}})
+            if params.get("audio_path"):
+                p = Path(str(params["audio_path"])).resolve()
+                if not media_policy.is_allowed(p) or not p.is_file():
+                    return JSONResponse(status_code=400, content={"error": {"message": f"Invalid audio_path: {p}"}})
+                audio_bytes = p.read_bytes()
+            elif params.get("audio"):
+                audio_bytes = decode_inline_audio_field(str(params["audio"]))
+
+        if not audio_bytes:
+            return JSONResponse(status_code=400, content={"error": {"message": "Voice creation requires audio sample"}})
+
+        try:
+            mid = _resolve_model_id(params.get("model"), allowed_kinds={"zonos3"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            res = await asyncio.to_thread(runner.create_voice_http, audio_bytes=audio_bytes, params=params)  # type: ignore[attr-defined]
+            return JSONResponse(res)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+    @app.delete("/v1/audio/voices/{voice_name}")
+    @app.delete("/v1/voices/{voice_name}")
+    async def delete_voice_endpoint(voice_name: str, model: str | None = None) -> Response:
+        try:
+            mid = _resolve_model_id(model, allowed_kinds={"zonos3"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            deleted = await asyncio.to_thread(runner.delete_voice_http, voice_name)  # type: ignore[attr-defined]
+            if not deleted:
+                return JSONResponse(status_code=404, content={"error": {"message": f"Voice {voice_name!r} not found"}})
+            return JSONResponse({"deleted": True, "name": voice_name})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+    @app.post("/v1/audio/turn_detection")
+    async def turn_detection_endpoint(body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"fish_realtime"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            res = await asyncio.to_thread(runner.step_atd_http, body)  # type: ignore[attr-defined]
+            return JSONResponse(res)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+    # ------------------------------------------------------------------
+    # Transcriptions & Translations (`/v1/audio/transcriptions|translations`)
+    # ------------------------------------------------------------------
+
+    async def _handle_audio_to_text(request: Request, *, task: str) -> Response:
+        ctype = (request.headers.get("content-type") or "").lower()
+        audio_source: Path | bytes | None = None
+        params: dict[str, Any] = {}
+
+        if "application/json" in ctype:
+            try:
+                body = await request.json()
+            except Exception as exc:
+                return JSONResponse(status_code=400, content={"error": {"message": f"Invalid JSON body: {exc}"}})
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"error": {"message": "JSON body must be an object"}})
+            params = body
+            raw_path = str(body.get("audio_path") or "").strip()
+            raw_b64 = str(body.get("audio") or "").strip()
+            if raw_path:
+                p = Path(raw_path)
+                if not media_policy.is_allowed(p):
+                    return JSONResponse(
+                        status_code=403, content={"error": {"message": "audio_path is outside allowed_media_dir"}}
+                    )
+                if not p.is_file():
+                    return JSONResponse(
+                        status_code=400, content={"error": {"message": f"audio_path does not exist: {raw_path}"}}
+                    )
+                audio_source = p.resolve()
+            elif raw_b64:
+                try:
+                    audio_source = decode_inline_audio_field(raw_b64)
+                except Exception as exc:
+                    return JSONResponse(status_code=400, content={"error": {"message": f"Invalid base64 audio: {exc}"}})
+            else:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"message": "JSON request requires `audio_path` or base64 `audio`"}},
+                )
+        elif "multipart/form-data" in ctype:
+            try:
+                raw_body = await request.body()
+                fields, files = parse_multipart_form_data(raw_body, request.headers.get("content-type", ""))
+            except Exception as exc:
+                return JSONResponse(status_code=400, content={"error": {"message": f"Invalid multipart body: {exc}"}})
+            if "file" not in files:
+                return JSONResponse(status_code=400, content={"error": {"message": "Multipart request requires `file`"}})
+            audio_source = files["file"][1]
+            params = fields
+        else:
+            return JSONResponse(
+                status_code=415, content={"error": {"message": f"Unsupported Content-Type: {ctype or 'missing'}"}}
+            )
+
+        allowed = {"zonos3"} if task == "translate" else {"moss", "zonos3"}
+        try:
+            mid = _resolve_model_id(params.get("model"), allowed_kinds=allowed)
+            with kinds_lock:
+                kind = kinds_map.get(mid, "")
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        try:
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        try:
+            prompt = str(params.get("prompt") or "")
+            language = str(params.get("language") or "auto")
+            resp_fmt = str(params.get("response_format") or ("verbose_json" if kind == "moss" else "json")).strip().lower()
+            temperature = float(params["temperature"]) if params.get("temperature") not in (None, "") else 0.0
+            top_p = float(params["top_p"]) if params.get("top_p") not in (None, "") else 0.95
+            top_k = int(params["top_k"]) if params.get("top_k") not in (None, "") else 50
+            rep_pen = float(params["repetition_penalty"]) if params.get("repetition_penalty") not in (None, "") else 1.0
+            raw_max_tok = params.get("max_new_tokens")
+            max_new_tokens = int(raw_max_tok) if raw_max_tok not in (None, "") else None
+        except (TypeError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": f"Invalid parameter: {exc}"}})
+
+        cancel_ev = threading.Event()
+        watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
+        try:
+            if kind == "moss":
+                result = await asyncio.to_thread(
+                    runner.transcribe,  # type: ignore[attr-defined]
+                    audio_source,
+                    prompt=prompt,
+                    language=language,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    repetition_penalty=rep_pen,
+                    max_new_tokens=max_new_tokens,
+                    cancel_event=cancel_ev,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    runner.transcribe_or_translate_http,  # type: ignore[attr-defined]
+                    audio_source=audio_source,
+                    params=params,
+                    task=task,
+                    cancel_event=cancel_ev,
+                )
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            raise
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+
+        if was_disconnected():
+            return Response(content="", status_code=499)
+        if resp_fmt == "text":
+            return PlainTextResponse(str(result.get("text") or ""))
+        if resp_fmt == "json":
+            return JSONResponse({"text": str(result.get("text") or "")})
+        return JSONResponse(result)
+
+    @app.post("/v1/audio/transcriptions")
+    async def transcriptions_endpoint(request: Request) -> Response:
+        return await _handle_audio_to_text(request, task="transcribe")
+
+    @app.post("/v1/audio/translations")
+    async def translations_endpoint(request: Request) -> Response:
+        return await _handle_audio_to_text(request, task="translate")
+
+    # ------------------------------------------------------------------
+    # Sound & Music DiT (`/v1/audio/sfx`)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/audio/sfx")
+    async def create_sfx_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"stable_audio3"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        cancel_ev = threading.Event()
+        watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
+        try:
+            result = await asyncio.to_thread(
+                runner.generate_sfx_http,  # type: ignore[attr-defined]
+                body=body,
+                cancel_event=cancel_ev,
+            )
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+
+        if was_disconnected():
+            return Response(content=b"", status_code=499)
+        if isinstance(result, (bytes, bytearray)):
+            return Response(content=bytes(result), media_type="audio/wav")
+        return JSONResponse(result)
+
+    # ------------------------------------------------------------------
+    # Multimodal Chat Completions (`/v1/chat/completions`)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"fish_realtime", "zonos3"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        if bool(body.get("stream", False)) and hasattr(runner, "chat_completions_stream_http"):
+            cancel_ev = threading.Event()
+
+            async def _sse_gen():
+                loop = asyncio.get_running_loop()
+                q_async: asyncio.Queue[str | BaseException | None] = asyncio.Queue()
+
+                def _produce() -> None:
+                    try:
+                        for chunk_str in runner.chat_completions_stream_http(body=body, cancel_event=cancel_ev):  # type: ignore[attr-defined]
+                            loop.call_soon_threadsafe(q_async.put_nowait, chunk_str)
+                        loop.call_soon_threadsafe(q_async.put_nowait, None)
+                    except BaseException as exc:
+                        loop.call_soon_threadsafe(q_async.put_nowait, exc)
+
+                threading.Thread(target=_produce, daemon=True).start()
+                try:
+                    while True:
+                        item = await q_async.get()
+                        if item is None:
+                            yield "data: [DONE]\n\n"
+                            break
+                        if isinstance(item, BaseException):
+                            raise item
+                        yield f"data: {item}\n\n"
+                finally:
+                    cancel_ev.set()
+
+            return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+
+        cancel_ev = threading.Event()
+        watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
+        try:
+            res = await asyncio.to_thread(
+                runner.chat_completions_http,  # type: ignore[attr-defined]
+                body=body,
+                cancel_event=cancel_ev,
+            )
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+
+        if was_disconnected():
+            return Response(content=b"", status_code=499)
+        return JSONResponse(res)
+
+    # ------------------------------------------------------------------
+    # Full-Duplex Realtime WebSocket (`/v1/realtime`)
+    # ------------------------------------------------------------------
+
+    @app.websocket("/v1/realtime")
+    async def realtime_websocket(ws: WebSocket) -> None:
+        model_param = ws.query_params.get("model", "")
+        try:
+            mid = _resolve_model_id(model_param, allowed_kinds={"haru"})
+            runner = await asyncio.to_thread(supervisor.acquire, mid)
+        except Exception as exc:
+            await ws.close(code=1011, reason=str(exc)[:120])
+            return
+        await runner.handle_realtime_websocket(ws)  # type: ignore[attr-defined]
+
+    return app
+
+
+__all__ = [
+    "MediaPathPolicy",
+    "NO_AUDIO_FRAMES",
+    "build_h3_serve_app",
+    "decode_inline_audio_field",
+    "float_wav_to_pcm16_bytes",
+    "parse_multipart_form_data",
+]

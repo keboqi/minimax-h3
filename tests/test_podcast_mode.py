@@ -356,31 +356,15 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertIn("Loading model weights", srv.last_log_line())
         self.assertNotIn("\x1b", srv.log_tail(5))
 
-        # Verify haru_vllm shares the native vLLM-Omni install stack with Breeze-TTS-2 & selects deploy presets.
-        cmds = haru_serving._haru_vllm_install_commands(self.root / "venv")
-        joined = " ".join(" ".join(c) for c in cmds)
-        self.assertIn("vllm==0.34.0", joined)
-        self.assertIn("vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@", joined)
-        self.assertIn("uninstall", joined)
-        self.assertNotIn("#subdirectory=haru_vllm", joined)
-        self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview-NVFP4"), "haru_122b_nvfp4")
-        self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-4B"), "haru")
-        self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview"), "haru_122b")
-        serve_cmd = haru_serving._vllm_serve_command("/venv/bin/vllm", "/models/haru", "/cfg/haru_122b_nvfp4.yaml", 8098)
-        self.assertIn("--stage-init-timeout", serve_cmd)
-        self.assertIn("--init-timeout", serve_cmd)
-        self.assertIn("1800", serve_cmd)
-        self.assertNotIn("--stage-overrides", serve_cmd)
-        self.assertNotIn("--enable-sleep-mode", serve_cmd)
-        sleep_cmd = haru_serving._vllm_serve_command(
-            "/venv/bin/vllm", "/models/haru", "/cfg/haru_122b_nvfp4.yaml", 8098, enable_sleep_mode=True
-        )
-        self.assertNotIn("--enable-sleep-mode", sleep_cmd)
-        self.assertIn("--stage-overrides", sleep_cmd)
-        self.assertEqual(
-            json.loads(sleep_cmd[sleep_cmd.index("--stage-overrides") + 1]),
-            {"0": {"enable_sleep_mode": True}},
-        )
+        # Verify unified h3-serve Haru checkpoint aliases and active h3-serve URL routing.
+        self.assertEqual(haru_serving.resolve_haru_checkpoint_key("higurashi-ai/Haru-122B-A10B-Preview-NVFP4"), "nvfp4")
+        self.assertEqual(haru_serving.resolve_haru_checkpoint_key("higurashi-ai/Haru-4B"), "4b")
+        try:
+            haru_serving._set_active_haru_h3_serve_url("http://127.0.0.1:8090")
+            self.assertEqual(cfg.base_url, "http://127.0.0.1:8090")
+            self.assertEqual(cfg.realtime_ws_urls[0], "ws://127.0.0.1:8090/v1/realtime?duplex=1")
+        finally:
+            haru_serving._set_active_haru_h3_serve_url(None)
 
         # Verify haru_vllm /v1/realtime?duplex=1 cross-wired WebSocket handshake & pcm_f32le streaming protocol.
         import base64
@@ -444,67 +428,44 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertLess(abs(float(a[-1])), 1e-4)
         self.assertLess(abs(float(b[-1])), 1e-4)
 
-        # Managed local haru_vllm sleep() uses vLLM-Omni 0.34 /v1/omni/sleep -> /v1/omni/wakeup -> /resume when
-        # sleep is enabled and host RAM fits, and falls back to stop() when RAM is tight or sleep fails.
-        from types import SimpleNamespace
-
-        log_file = self.root / "haru-stage0-crash.log"
-        log_file.write_text("INFO starting\nCUDA out of memory in stage 0\n", encoding="utf-8")
+        # Managed local HaruServer sleep()/wake() delegates to unified h3-serve pinned host RAM when RAM fits,
+        # and unloads the Haru model from h3-serve when host RAM is below threshold or sleep fails.
+        fake_h3 = mock.MagicMock()
+        fake_h3.base_url = "http://127.0.0.1:8090"
         srv = haru_serving.ManagedHaruServer(self.runtime, cfg)
-        srv.log_path = log_file
-        stopped_calls = {"n": 0}
-        srv.running = lambda: True  # type: ignore[method-assign]
-        srv.stop = lambda: stopped_calls.__setitem__("n", stopped_calls["n"] + 1)  # type: ignore[method-assign]
+        srv.log_path = self.root / "haru-stage0-crash.log"
+        srv.log_path.write_text("INFO starting\nCUDA out of memory in stage 0\n", encoding="utf-8")
 
-        # 1) When sleep was not enabled on launch (_sleep_enabled=False), sleep() stops directly without HTTP calls.
-        with mock.patch("h3_app.podcast.haru_serving.requests.post") as mock_post:
+        # 1) When host RAM is tight, sleep() unloads the Haru model directly instead of sleeping to pinned RAM.
+        srv._h3_serve_url = "http://127.0.0.1:8090"
+        srv._sleep_enabled = True
+        with (
+            mock.patch("h3_app.podcast.haru_serving._can_sleep_in_host_ram", return_value=False),
+            mock.patch("h3_app.serve.client.shared_h3_serve", return_value=fake_h3),
+        ):
             self.assertTrue(srv.sleep())
-            mock_post.assert_not_called()
-        self.assertEqual(stopped_calls["n"], 1)
+            self.assertFalse(srv.sleeping)
+            fake_h3.unload_model.assert_called_once_with(cfg.model_path)
+            fake_h3.sleep_model.assert_not_called()
 
-        # 2) When sleep is enabled and host RAM fits, sleep() calls /v1/omni/sleep and wake() calls wakeup + /resume.
+        # 2) When host RAM fits, sleep() sleeps the Haru runner in h3-serve and wake() wakes it back up.
+        fake_h3.reset_mock()
+        srv._h3_serve_url = "http://127.0.0.1:8090"
         srv._sleep_enabled = True
         with (
             mock.patch("h3_app.podcast.haru_serving._can_sleep_in_host_ram", return_value=True),
-            mock.patch("h3_app.podcast.haru_serving.requests.post", return_value=SimpleNamespace(status_code=200)) as mock_post,
+            mock.patch("h3_app.serve.client.shared_h3_serve", return_value=fake_h3),
         ):
             self.assertTrue(srv.sleep())
             self.assertTrue(srv.sleeping)
-            self.assertEqual(stopped_calls["n"], 1)
-            self.assertEqual(mock_post.call_args.args[0], f"{cfg.base_url}/v1/omni/sleep")
-            self.assertEqual(mock_post.call_args.kwargs["json"], {"stage_ids": [0], "level": 1})
-
-            mock_post.reset_mock()
+            fake_h3.sleep_model.assert_called_once_with(cfg.model_path)
             self.assertTrue(srv.wake())
             self.assertFalse(srv.sleeping)
-            wake_urls = [c.args[0] for c in mock_post.call_args_list]
-            self.assertEqual(wake_urls, [f"{cfg.base_url}/v1/omni/wakeup", f"{cfg.base_url}/resume"])
+            fake_h3.wake_model.assert_called_once_with(cfg.model_path)
 
-        # 3) If /v1/omni/sleep fails, fall back cleanly to stop() and disable future sleep attempts on this instance.
-        with (
-            mock.patch("h3_app.podcast.haru_serving._can_sleep_in_host_ram", return_value=True),
-            mock.patch("h3_app.podcast.haru_serving.requests.post", return_value=SimpleNamespace(status_code=500)),
-        ):
-            self.assertTrue(srv.sleep())
-            self.assertFalse(srv.sleeping)
-            self.assertFalse(srv._sleep_enabled)
-            self.assertEqual(stopped_calls["n"], 2)
-
-        # 4) Dead Stage-0 replica errors must stop the orphaned server and attach the log tail.
-        prev_srv = haru_serving._HARU_SERVER
-        try:
-            haru_serving._HARU_SERVER = srv
-            err_text = haru_serving._format_realtime_error("host_a", "stage 0 has no live replica")
-        finally:
-            haru_serving._HARU_SERVER = prev_srv
-        self.assertEqual(stopped_calls["n"], 3)
-        self.assertIn("Stopped the orphaned haru_vllm frontend", err_text)
-        self.assertIn("CUDA out of memory in stage 0", err_text)
-
-        # 5) Cgroup v2 page-cache accounting: a 180 GiB container with ~114 GiB of clean cached
-        # safetensors files must still see ~160+ GiB available for Haru-122B-NVFP4 Level-1 sleep,
+        # 3) Cgroup v2 page-cache accounting via checkpoint.available_ram: clean cached safetensors count as available,
         # whereas non-reclaimable anon/shmem stays counted as used.
-        from h3_app.workers import vllm_omni as omni_worker
+        from h3_app.drama3.serving import checkpoint
 
         gib = 1024 ** 3
         cg_root = self.root / "fake_cg"
@@ -526,12 +487,11 @@ class PodcastCoreTests(unittest.TestCase):
             f"slab_reclaimable {1 * gib}\n",
             encoding="utf-8",
         )
-        avail = omni_worker.available_host_ram_gib(proc=proc_dir, cgroup=cg_dir)
-        self.assertEqual(avail, 170.0)  # min(170 MemAvailable, 180 - (119 - 113) = 174)
-        with mock.patch("h3_app.workers.vllm_omni.available_host_ram_gib", return_value=avail):
+        avail_bytes = checkpoint.available_ram(proc=proc_dir, cgroup=cg_dir)
+        self.assertEqual(avail_bytes // gib, 170)
+        with mock.patch("h3_app.drama3.serving.checkpoint.available_ram", return_value=avail_bytes):
             self.assertTrue(haru_serving._can_sleep_in_host_ram(haru_serving.HARU_DEFAULT_MODEL))
 
-        # Non-reclaimable shmem/tmpfs (e.g. RAM-disk models) must NOT be counted as reclaimable.
         (cg_dir / "memory.stat").write_text(
             f"anon {5 * gib}\n"
             f"file {114 * gib}\n"
@@ -543,9 +503,9 @@ class PodcastCoreTests(unittest.TestCase):
             f"slab_reclaimable 0\n",
             encoding="utf-8",
         )
-        avail_shmem = omni_worker.available_host_ram_gib(proc=proc_dir, cgroup=cg_dir)
-        self.assertEqual(avail_shmem, 61.0)
-        with mock.patch("h3_app.workers.vllm_omni.available_host_ram_gib", return_value=avail_shmem):
+        avail_shmem = checkpoint.available_ram(proc=proc_dir, cgroup=cg_dir)
+        self.assertEqual(avail_shmem // gib, 61)
+        with mock.patch("h3_app.drama3.serving.checkpoint.available_ram", return_value=avail_shmem):
             self.assertFalse(haru_serving._can_sleep_in_host_ram(haru_serving.HARU_DEFAULT_MODEL))
 
     def test_isolated_alignment_sfx_mix_overlap_ass_and_export_zip(self) -> None:
@@ -1294,127 +1254,14 @@ class PodcastFastApiTests(unittest.TestCase):
         import time
         import yaml
 
-        # 1) Verify deploy YAML tuning scales 2 -> 8 sessions (4 parallel scenes) with 0 extra KV-cache VRAM.
-        base_yaml = self.root / "haru_122b_nvfp4.yaml"
-        base_yaml.write_text(
-            yaml.safe_dump({
-                "pipeline": "haru",
-                "session_mode": "duplex",
-                "duplex_session": {"max_sessions": 2, "warmup_frames": 8},
-                "stages": [{
-                    "stage_id": 0,
-                    "max_num_seqs": 2,
-                    "max_model_len": 32768,
-                    "kv_cache_memory_bytes": 8589934592,
-                }],
-            }),
-            encoding="utf-8",
+        # 1) Verify project schema preserves parallel_scenes and HaruServerConfig clamps max_model_len on unified h3-serve.
+        norm_p4 = schema.normalize_project(
+            {"serving": {"backend": "haru_vllm", "parallel_scenes": 4, "max_model_len": 32768}}
         )
-        tuned_path = haru_serving.build_parallel_deploy_config(
-            base_yaml, self.root / "haru_122b_nvfp4_parallel4.yaml", max_parallel_scenes=4
-        )
-        tuned = yaml.safe_load(tuned_path.read_text(encoding="utf-8"))
-        self.assertEqual(tuned["duplex_session"]["max_sessions"], 8)
-        self.assertEqual(tuned["stages"][0]["max_num_seqs"], 8)
-        self.assertEqual(tuned["stages"][0]["max_model_len"], 32768)
-        self.assertEqual(tuned["stages"][0]["kv_cache_memory_bytes"], 8589934592)
-
-        # 1b) Native vllm-omni haru_122b_nvfp4.yaml defaults to 96 sessions at 4K with gpu_memory_utilization=0.95
-        # and no kv_cache_memory_bytes. Tuning must cap max_sessions/max_num_seqs AND bind an explicit
-        # kv_cache_memory_bytes + right-sized gpu_memory_utilization so vLLM does not grab 95% of VRAM (e.g. 170 GiB on B200).
-        native_yaml = self.root / "native_haru_122b_nvfp4.yaml"
-        native_yaml.write_text(
-            yaml.safe_dump({
-                "pipeline": "haru",
-                "session_mode": "duplex",
-                "duplex_session": {"max_sessions": 96, "warmup_frames": 8},
-                "stages": [{
-                    "stage_id": 0,
-                    "moe_backend": "cutlass",
-                    "mamba_ssm_cache_dtype": "bfloat16",
-                    "max_num_seqs": 96,
-                    "max_model_len": 4096,
-                    "gpu_memory_utilization": 0.95,
-                    "async_scheduling": True,
-                }],
-            }),
-            encoding="utf-8",
-        )
-        tuned_native = yaml.safe_load(
-            haru_serving.build_parallel_deploy_config(
-                native_yaml,
-                self.root / "native_haru_122b_nvfp4_parallel4.yaml",
-                max_parallel_scenes=4,
-                gpu_total_gib=96.0,
-                max_model_len=32768,
-            ).read_text(encoding="utf-8")
-        )
-        self.assertEqual(tuned_native["duplex_session"]["max_sessions"], 8)
-        self.assertEqual(tuned_native["stages"][0]["max_num_seqs"], 8)
-        self.assertEqual(tuned_native["stages"][0]["max_model_len"], 32768)
-        self.assertEqual(tuned_native["stages"][0]["kv_cache_memory_bytes"], 8 * (1024 ** 3))
-        self.assertLessEqual(tuned_native["stages"][0]["gpu_memory_utilization"], 0.92)
-        self.assertEqual(tuned_native["stages"][0]["moe_backend"], "cutlass")
-        self.assertTrue(tuned_native["stages"][0]["async_scheduling"])
-
-        # 1c) On a 178.4 GiB B200, native haru_122b_nvfp4.yaml must allocate only the needed KV pool
-        # (24 GiB at 32K, 32 GiB at 256K) and lower gpu_memory_utilization instead of taking ~170 GiB.
-        tuned_b200_32k = yaml.safe_load(
-            haru_serving.build_parallel_deploy_config(
-                native_yaml,
-                self.root / "native_haru_122b_nvfp4_b200_32k.yaml",
-                max_parallel_scenes=4,
-                gpu_total_gib=178.4,
-                max_model_len=32768,
-                model_path="higurashi-ai/Haru-122B-A10B-Preview-NVFP4",
-            ).read_text(encoding="utf-8")
-        )
-        self.assertEqual(tuned_b200_32k["duplex_session"]["max_sessions"], 8)
-        self.assertEqual(tuned_b200_32k["stages"][0]["max_num_seqs"], 16)
-        self.assertEqual(tuned_b200_32k["stages"][0]["max_model_len"], 32768)
-        self.assertEqual(tuned_b200_32k["stages"][0]["kv_cache_memory_bytes"], 24 * (1024 ** 3))
-        self.assertLess(tuned_b200_32k["stages"][0]["gpu_memory_utilization"], 0.70)
-
-        tuned_b200_256k = yaml.safe_load(
-            haru_serving.build_parallel_deploy_config(
-                native_yaml,
-                self.root / "native_haru_122b_nvfp4_b200_256k.yaml",
-                max_parallel_scenes=4,
-                gpu_total_gib=178.4,
-                max_model_len=262144,
-                model_path="higurashi-ai/Haru-122B-A10B-Preview-NVFP4",
-            ).read_text(encoding="utf-8")
-        )
-        self.assertEqual(tuned_b200_256k["stages"][0]["max_model_len"], 262144)
-        self.assertEqual(tuned_b200_256k["stages"][0]["kv_cache_memory_bytes"], 32 * (1024 ** 3))
-        self.assertLess(tuned_b200_256k["stages"][0]["gpu_memory_utilization"], 0.70)
-
-        # 1d) Even at max_parallel_scenes=1 with unknown GPU VRAM, native preset still gets bounded KV cache
-        # and drops unbounded gpu_memory_utilization=0.95; explicit H3_PODCAST_HARU_KV_CACHE_GIB can lower KV.
-        tuned_unknown = yaml.safe_load(
-            haru_serving.build_parallel_deploy_config(
-                native_yaml,
-                self.root / "native_haru_122b_nvfp4_unknown.yaml",
-                max_parallel_scenes=1,
-            ).read_text(encoding="utf-8")
-        )
-        self.assertEqual(tuned_unknown["duplex_session"]["max_sessions"], 2)
-        self.assertEqual(tuned_unknown["stages"][0]["max_num_seqs"], 2)
-        self.assertEqual(tuned_unknown["stages"][0]["kv_cache_memory_bytes"], 8 * (1024 ** 3))
-        self.assertNotIn("gpu_memory_utilization", tuned_unknown["stages"][0])
-
-        with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_KV_CACHE_GIB": "6"}, clear=False):
-            tuned_env_kv = yaml.safe_load(
-                haru_serving.build_parallel_deploy_config(
-                    native_yaml,
-                    self.root / "native_haru_122b_nvfp4_env6g.yaml",
-                    max_parallel_scenes=4,
-                    gpu_total_gib=178.4,
-                    max_model_len=32768,
-                ).read_text(encoding="utf-8")
-            )
-            self.assertEqual(tuned_env_kv["stages"][0]["kv_cache_memory_bytes"], 6 * (1024 ** 3))
-            self.assertLess(tuned_env_kv["stages"][0]["gpu_memory_utilization"], 0.60)
+        self.assertEqual(norm_p4["serving"]["parallel_scenes"], 4)
+        with mock.patch("h3_app.podcast.haru_serving.gpu_runtime.gpu_memory", return_value=None):
+            cfg_p4 = haru_serving.HaruServerConfig.from_project(norm_p4)
+        self.assertEqual(cfg_p4.max_model_len, 32768)
 
         # 2) Verify project + scene language settings persist, drive planner prompt, and drive native Haru cards.
         created = self.client.post("/podcast/api/projects", json={"example": True}).json()
@@ -2211,44 +2058,30 @@ class PodcastFastApiTests(unittest.TestCase):
 
     def test_haru_checkpoint_preserves_hf_cache_unless_persistent_env_or_complete_marker(self) -> None:
         models_root = self.root / "models"
-        venv = self.root / "venv"
-        log_path = self.root / "dl.log"
         repo = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
-        seen_scripts: list[str] = []
+        seen_downloads: list[str] = []
 
-        def fake_run(cmd, *_args, **_kwargs):
-            seen_scripts.append(cmd[2])
+        def fake_snapshot_download(repo_id, *, local_dir=None, **_kwargs):
+            seen_downloads.append(str(local_dir))
+            if local_dir:
+                Path(local_dir).mkdir(parents=True, exist_ok=True)
+            return str(local_dir or "")
 
-        # 1) Without H3_PODCAST_HARU_MODELS, keeps standard HF Hub cache (no local_dir re-download).
-        with mock.patch.dict(os.environ, {}, clear=False), \
-                mock.patch("h3_app.podcast.haru_serving.worker_env.run_process", side_effect=fake_run):
-            os.environ.pop("H3_PODCAST_HARU_MODELS", None)
-            haru_serving._ensure_haru_checkpoint(venv, repo, log_path, models_root=models_root)
-        self.assertEqual(len(seen_scripts), 1)
-        self.assertNotIn("local_dir=", seen_scripts[0])
+        # 1) ensure_haru_checkpoint_local downloads into models/haru_serving/<name> and writes .h3-complete.
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=fake_snapshot_download), \
+                mock.patch("h3_models.hub_snapshot_bytes", return_value=1024):
+            target = haru_serving.ensure_haru_checkpoint_local("nvfp4", models_root, log=lambda _m: None)
+        self.assertEqual(len(seen_downloads), 1)
+        self.assertTrue((target / haru_serving.HARU_COMPLETE_MARKER).is_file())
 
-        # 2) With H3_PODCAST_HARU_MODELS (Modal), downloads to persistent local_dir.
-        seen_scripts.clear()
-        modal_haru = self.root / "modal_models" / "haru_serving"
-        with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_MODELS": str(modal_haru)}), \
-                mock.patch("h3_app.podcast.haru_serving.worker_env.run_process", side_effect=fake_run):
-            haru_serving._ensure_haru_checkpoint(venv, repo, log_path, models_root=models_root)
-        self.assertEqual(len(seen_scripts), 1)
-        self.assertIn("local_dir=", seen_scripts[0])
+        # 2) If Workshop or RAM preload already downloaded into models/haru_serving/<name>/.h3-complete, returns immediately.
+        seen_downloads.clear()
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=fake_snapshot_download):
+            resolved = haru_serving.ensure_haru_checkpoint_local("nvfp4", models_root, log=lambda _m: None)
+        self.assertEqual(resolved, target)
+        self.assertEqual(seen_downloads, [])
 
-        # 3) If Workshop or RAM preload already downloaded into models/haru_serving/<name>/.h3-complete, returns immediately.
-        seen_scripts.clear()
-        ready_dir = models_root / "haru_serving" / "haru_122b_nvfp4"
-        ready_dir.mkdir(parents=True, exist_ok=True)
-        (ready_dir / haru_serving.HARU_COMPLETE_MARKER).write_text(repo + "\n", encoding="utf-8")
-        with mock.patch.dict(os.environ, {}, clear=False), \
-                mock.patch("h3_app.podcast.haru_serving.worker_env.run_process", side_effect=fake_run):
-            os.environ.pop("H3_PODCAST_HARU_MODELS", None)
-            resolved = haru_serving._ensure_haru_checkpoint(venv, repo, log_path, models_root=models_root)
-        self.assertEqual(resolved, str(ready_dir.resolve()))
-        self.assertEqual(seen_scripts, [])
-
-        # 4) Checkpoint aliases (e.g. H3_PODCAST_HARU_MODEL=4b) resolve cleanly in default_serving & key lookup.
+        # 3) Checkpoint aliases (e.g. H3_PODCAST_HARU_MODEL=4b) resolve cleanly in default_serving & key lookup.
         with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_MODEL": "4b"}):
             self.assertEqual(schema.default_serving()["model_path"], "higurashi-ai/Haru-4B")
             self.assertEqual(haru_serving.resolve_haru_checkpoint_key(), "4b")
@@ -3380,27 +3213,8 @@ class PodcastRoadmapTests(unittest.TestCase):
     def test_parallel_batch_sequential_recovery_and_big_vram_deploy_config(self) -> None:
         import yaml
 
-        # 1) B300 / large-VRAM deploy config expands KV cache & CFG sequence headroom.
-        base_yaml = self.root / "haru_b300_base.yaml"
-        base_yaml.write_text(
-            yaml.safe_dump({
-                "duplex_session": {"max_sessions": 2},
-                "stages": [
-                    {"stage_id": 0, "max_num_seqs": 2, "max_model_len": 32768, "kv_cache_memory_bytes": 8589934592},
-                ],
-            }),
-            encoding="utf-8",
-        )
-        b300_path = haru_serving.build_parallel_deploy_config(
-            base_yaml,
-            self.root / "haru_b300_parallel4.yaml",
-            max_parallel_scenes=4,
-            gpu_total_gib=280.0,
-        )
-        b300_cfg = yaml.safe_load(b300_path.read_text(encoding="utf-8"))
-        self.assertEqual(b300_cfg["duplex_session"]["max_sessions"], 8)
-        self.assertEqual(b300_cfg["stages"][0]["max_num_seqs"], 16)
-        self.assertEqual(b300_cfg["stages"][0]["kv_cache_memory_bytes"], 32 * (1024 ** 3))
+        # 1) B300 / large-VRAM Haru context peak supports 262144 tokens on unified h3-serve.
+        self.assertEqual(haru_serving.current_gpu_max_context_tokens(gpu_total_gib=280.0), 262144)
 
         # 2) Parallel wave defers QC-failed chapters and recovers them cleanly at 1× sequential.
         store = schema.PodcastStore.for_runtime(self.runtime)
@@ -4170,53 +3984,11 @@ class PodcastRoadmapTests(unittest.TestCase):
             remote_cfg = haru_serving.HaruServerConfig.from_project(remote_proj)
             self.assertEqual(remote_cfg.max_model_len, 262144)
 
-        # 3) build_parallel_deploy_config peaks max_model_len and scales KV cache by GPU VRAM tier (even at 1×).
-        base_yaml = self.root / "haru_ctx_base.yaml"
-        base_yaml.write_text(
-            yaml.safe_dump({
-                "duplex_session": {"max_sessions": 2},
-                "stages": [
-                    {"stage_id": 0, "max_num_seqs": 2, "max_model_len": 32768, "kv_cache_memory_bytes": 8 * (1024 ** 3)},
-                ],
-            }),
-            encoding="utf-8",
-        )
-        with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": "default"}, clear=False):
-            rtx_cfg = yaml.safe_load(
-                haru_serving.build_parallel_deploy_config(
-                    base_yaml, self.root / "ctx_rtx.yaml",
-                    max_parallel_scenes=1, gpu_total_gib=96.0, max_model_len=262144,
-                ).read_text(encoding="utf-8")
-            )
-            self.assertEqual(rtx_cfg["stages"][0]["max_model_len"], 32768)
-            self.assertEqual(rtx_cfg["stages"][0]["kv_cache_memory_bytes"], 8 * (1024 ** 3))
-
-            h200_cfg = yaml.safe_load(
-                haru_serving.build_parallel_deploy_config(
-                    base_yaml, self.root / "ctx_h200.yaml",
-                    max_parallel_scenes=1, gpu_total_gib=141.0, max_model_len=262144,
-                ).read_text(encoding="utf-8")
-            )
-            self.assertEqual(h200_cfg["stages"][0]["max_model_len"], 131072)
-            self.assertEqual(h200_cfg["stages"][0]["kv_cache_memory_bytes"], 24 * (1024 ** 3))
-
-            b200_cfg = yaml.safe_load(
-                haru_serving.build_parallel_deploy_config(
-                    base_yaml, self.root / "ctx_b200.yaml",
-                    max_parallel_scenes=1, gpu_total_gib=180.0, max_model_len=262144,
-                ).read_text(encoding="utf-8")
-            )
-            self.assertEqual(b200_cfg["stages"][0]["max_model_len"], 262144)
-            self.assertEqual(b200_cfg["stages"][0]["kv_cache_memory_bytes"], 32 * (1024 ** 3))
-
-            b300_cfg = yaml.safe_load(
-                haru_serving.build_parallel_deploy_config(
-                    base_yaml, self.root / "ctx_b300.yaml",
-                    max_parallel_scenes=1, gpu_total_gib=288.0, max_model_len=262144,
-                ).read_text(encoding="utf-8")
-            )
-            self.assertEqual(b300_cfg["stages"][0]["max_model_len"], 262144)
-            self.assertEqual(b300_cfg["stages"][0]["kv_cache_memory_bytes"], 48 * (1024 ** 3))
+        # 3) current_gpu_max_context_tokens peaks max_model_len by GPU VRAM tier.
+        self.assertEqual(haru_serving.current_gpu_max_context_tokens(gpu_total_gib=96.0), 32768)
+        self.assertEqual(haru_serving.current_gpu_max_context_tokens(gpu_total_gib=141.0), 131072)
+        self.assertEqual(haru_serving.current_gpu_max_context_tokens(gpu_total_gib=180.0), 262144)
+        self.assertEqual(haru_serving.current_gpu_max_context_tokens(gpu_total_gib=288.0), 262144)
 
         # 4) Live Studio proactive rollover ticks scale cleanly with max_model_len.
         self.assertEqual(live.live_rollover_ticks_for_context(32768), (live.LIVE_ROLLOVER_SOFT_TICKS, live.LIVE_ROLLOVER_HARD_TICKS))
@@ -5647,80 +5419,27 @@ class PodcastRoadmapTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_DATA": str(custom_data)}, clear=False):
             self.assertEqual(haru_serving.haru_data_dir(self.runtime), custom_data)
 
-        # 2) ManagedHaruServer.ensure_ready() pins every compile/JIT cache under the persistent
-        # data dir, isolates by GPU profile, creates the subdirs, and commits Modal caches on ready.
-        launched_envs: list[dict[str, str]] = []
-
-        def fake_popen(_cmd, **kwargs):
-            launched_envs.append(dict(kwargs["env"]))
-            proc = mock.Mock()
-            proc.poll.return_value = None
-            return proc
-
-        class _PosixOsProxy:
-            name = "posix"
-
-            def __getattr__(self, item: str):
-                return getattr(os, item)
-
-        for profile, expected_sub in (("default", ()), ("b200", ("b200",))):
-            launched_envs.clear()
-            srv = haru_serving.ManagedHaruServer(
-                self.runtime,
-                haru_serving.HaruServerConfig(backend="haru_vllm", model_path=str(model_dir)),
-            )
-            healthy_calls = {"n": 0}
-
-            def fake_healthy(*_args, **_kwargs) -> bool:
-                healthy_calls["n"] += 1
-                # False during initial pre-checks (outside/inside lock), True once spawned.
-                return healthy_calls["n"] >= 3
-
-            try:
-                with (
-                    mock.patch.dict(
-                        os.environ,
-                        {
-                            "H3_GPU_PROFILE": profile,
-                            "H3_PODCAST_HARU_DATA": str(custom_data),
-                            "XDG_CACHE_HOME": "/tmp/cache",
-                        },
-                        clear=False,
-                    ),
-                    mock.patch("h3_app.podcast.haru_serving.os", _PosixOsProxy()),
-                    mock.patch("h3_app.podcast.haru_serving._prepare_haru_vllm_venv", return_value=fake_venv),
-                    mock.patch("h3_app.podcast.haru_serving._resolve_deploy_config_path", return_value=deploy_yaml),
-                    mock.patch("h3_app.podcast.haru_serving._ensure_haru_checkpoint", return_value=str(model_dir)),
-                    mock.patch("h3_app.podcast.haru_serving._can_sleep_in_host_ram", return_value=False),
-                    mock.patch("h3_app.podcast.haru_serving.subprocess.Popen", side_effect=fake_popen),
-                    mock.patch.object(srv, "healthy", side_effect=fake_healthy),
-                    mock.patch("h3_app.podcast.haru_serving.gpu_runtime.persist_caches") as persist,
-                ):
-                    srv.ensure_ready(lambda: None, evict_others=False)
-            finally:
-                if srv._log is not None:
-                    srv._log.close()
-                    srv._log = None
-
-            persist.assert_called_once()
-            self.assertEqual(len(launched_envs), 1)
-            env = launched_envs[0]
-            expected_base = custom_data / "cache"
-            for part in expected_sub:
-                expected_base = expected_base / part
-            for key, folder in (
-                ("TRITON_CACHE_DIR", "triton"),
-                ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
-                ("CUDA_CACHE_PATH", "cuda"),
-                ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
-                ("VLLM_CACHE_ROOT", "vllm"),
-                ("XDG_CACHE_HOME", "xdg"),
+        # 2) ManagedHaruServer.ensure_ready() loads the Haru model into unified h3-serve and commits Modal caches.
+        fake_h3 = mock.MagicMock()
+        fake_h3.base_url = "http://127.0.0.1:8090"
+        model_dir = self.root / "haru_122b_nvfp4"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        srv = haru_serving.ManagedHaruServer(
+            self.runtime,
+            haru_serving.HaruServerConfig(backend="haru_vllm", model_path=str(model_dir)),
+        )
+        try:
+            with (
+                mock.patch.dict(os.environ, {"H3_PODCAST_HARU_DATA": str(custom_data)}, clear=False),
+                mock.patch.object(srv, "healthy", return_value=False),
+                mock.patch("h3_app.serve.client.shared_h3_serve", return_value=fake_h3),
+                mock.patch("h3_app.podcast.haru_serving.gpu_runtime.persist_caches") as persist,
             ):
-                expected_path = expected_base / folder
-                self.assertEqual(env[key], str(expected_path), (profile, key))
-                self.assertTrue(expected_path.is_dir(), (profile, key))
-            self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "2147483648")
-            self.assertEqual(env["TORCHINDUCTOR_FX_GRAPH_CACHE"], "1")
+                srv.ensure_ready(lambda: None, evict_others=False)
+            fake_h3.ensure_model_ready.assert_called_once()
+            persist.assert_called_once()
+        finally:
+            haru_serving._set_active_haru_h3_serve_url(None)
 
         # 3) run_h3.sh also exports VLLM_CACHE_ROOT, FLASHINFER_WORKSPACE_BASE, and FX graph cache.
         launcher = (Path(__file__).resolve().parent.parent / "run_h3.sh").read_text(encoding="utf-8")

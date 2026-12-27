@@ -281,7 +281,7 @@ def _s2pro_settings(root: Path):
     from h3_app.audio.serving.s2pro import S2ProSettings
 
     return S2ProSettings(
-        venv=Path(),
+        script_dir=Path(),
         data_dir=root.parent / "s2pro-serving",
         model_root=root / "s2pro_serving",
     )
@@ -308,59 +308,27 @@ def _s2pro_download(root: Path) -> None:
     )
 
 
-def _zonos3_slug(repo_id: str) -> str:
-    import re
-
-    return re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_id).strip("_") or "zonos3_small"
+def _zonos3_path(precision: str, root: Path) -> Path:
+    return root / "zonos3_serving" / f"zonos3_native_{precision}"
 
 
-def _zonos3_path(repo_id: str, root: Path) -> Path:
-    return root / "zonos3_serving" / _zonos3_slug(repo_id)
+def _zonos3_ready(precision: str, root: Path) -> bool:
+    return (_zonos3_path(precision, root) / ".h3-complete").is_file()
 
 
-def _zonos3_ready(repo_id: str, root: Path) -> bool:
-    return (_zonos3_path(repo_id, root) / ".h3-complete").is_file()
-
-
-def _zonos3_download(repo_id: str, root: Path) -> None:
+def _zonos3_download(precision: str, root: Path) -> None:
     from types import SimpleNamespace
-    from h3_app.audio.serving.zonos3_client import ensure_zonos3_vllm_weights_local
+    from h3_app.audio.serving.zonos3_client import ensure_zonos3_native_weights_local
+    from h3_requirements import ZONOS3_HF_REPO
 
-    ensure_zonos3_vllm_weights_local(
+    ensure_zonos3_native_weights_local(
         SimpleNamespace(comfy_dir=root.parent),
-        repo_id,
+        ZONOS3_HF_REPO,
+        precision,
         hf_token=os.environ.get("HF_TOKEN"),
         progress=lambda message: print(f"[workshop] {message}", flush=True),
         ram=False,
     )
-
-
-def _zonos3_codec_path(root: Path) -> Path:
-    return root / "zonos3_serving" / "zac1_hf"
-
-
-def _zonos3_codec_ready(root: Path) -> bool:
-    return (_zonos3_codec_path(root) / ".h3-complete").is_file()
-
-
-def _zonos3_codec_download(root: Path) -> None:
-    from huggingface_hub import snapshot_download
-    from h3_app.audio.serving.zonos3_client import (
-        ZONOS3_CODEC_HF_REPO,
-        ZONOS3_COMPLETE_MARKER,
-        _ensure_zac1_teacher_config,
-    )
-
-    target = _zonos3_codec_path(root)
-    target.mkdir(parents=True, exist_ok=True)
-    snapshot_download(
-        repo_id=ZONOS3_CODEC_HF_REPO,
-        local_dir=str(target),
-        ignore_patterns=["model.safetensors"],
-        token=os.environ.get("HF_TOKEN") or None,
-    )
-    _ensure_zac1_teacher_config(target)
-    (target / ZONOS3_COMPLETE_MARKER).write_text(f"{ZONOS3_CODEC_HF_REPO}\n", encoding="utf-8")
 
 
 def _amphion_path(folder: str, root: Path) -> Path:
@@ -662,8 +630,6 @@ def _tbdub_download(mode: str, root: Path) -> None:
 
 
 def _snapshot_specs() -> dict[str, SnapshotSpec]:
-    from h3_app.audio.serving.config import DEFAULT_ZONOS3_NVFP4_MODEL_ID
-    from h3_app.audio.serving.zonos3_client import ZONOS3_CODEC_HF_REPO
     from h3_app.dubbing import diarization_worker, moss, nemotron, tools_worker
     from h3_app.dubbing.cohere_transcribe_worker import MODEL_ID as COHERE_MODEL_ID
     from h3_app.dubbing.lip_sync_worker import LATENTSYNC_REPO_ID, MUSETALK_REPO_ID, TBDUB_REPO_ID
@@ -683,57 +649,48 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
 
     return {
         "drama3_nvfp4_checkpoint": _drama3_spec(
-            "nvfp4", "Drama 3 standalone NVFP4 checkpoint (default for Native drama3-serve & SGLang-Omni)",
+            "nvfp4", "Drama 3 standalone NVFP4 checkpoint (default for unified h3-serve)",
         ),
-        "drama3_sglang_checkpoint": _drama3_spec("fp8", "Drama 3 official FP8 checkpoint for SGLang-Omni / drama3-serve"),
-        "drama3_sglang_int4": _drama3_spec(
-            "int4", "Drama 3 official int4 checkpoint (H3_DRAMA3_SGLANG_CHECKPOINT=int4)",
+        "drama3_fp8_checkpoint": _drama3_spec(
+            "fp8", "Drama 3 official FP8 checkpoint for unified h3-serve",
         ),
         "s2pro_sglang_checkpoint": SnapshotSpec(
             "Fish Audio S2-Pro",
             S2_PRO_HF_REPO,
-            "Fish Audio S2-Pro 4.5B Dual-AR TTS for SGLang-Omni (~9.1 GB)",
+            "Fish Audio S2-Pro 4.5B Dual-AR TTS for unified h3-serve (~9.1 GB)",
             _s2pro_path,
             _s2pro_ready,
             _s2pro_download,
         ),
+        "zonos3_small_nvfp4": SnapshotSpec(
+            "ZONOS3-Small",
+            ZONOS3_HF_REPO,
+            "Zyphra ZONOS3-Small native zonos3/ NVFP4 checkpoint for unified h3-serve (~38 GB)",
+            partial(_zonos3_path, "nvfp4"),
+            partial(_zonos3_ready, "nvfp4"),
+            partial(_zonos3_download, "nvfp4"),
+        ),
         "zonos3_small": SnapshotSpec(
             "ZONOS3-Small",
             ZONOS3_HF_REPO,
-            "Zyphra ZONOS3-Small BF16/INT8 TTS checkpoint",
-            partial(_zonos3_path, ZONOS3_HF_REPO),
-            partial(_zonos3_ready, ZONOS3_HF_REPO),
-            partial(_zonos3_download, ZONOS3_HF_REPO),
-        ),
-        "zonos3_small_nvfp4": SnapshotSpec(
-            "ZONOS3-Small",
-            DEFAULT_ZONOS3_NVFP4_MODEL_ID,
-            "ZONOS3-Small NVFP4 pre-quantized TTS checkpoint (~42 GB)",
-            partial(_zonos3_path, DEFAULT_ZONOS3_NVFP4_MODEL_ID),
-            partial(_zonos3_ready, DEFAULT_ZONOS3_NVFP4_MODEL_ID),
-            partial(_zonos3_download, DEFAULT_ZONOS3_NVFP4_MODEL_ID),
-        ),
-        "zonos3_zac1_codec": SnapshotSpec(
-            "ZONOS3-Small",
-            ZONOS3_CODEC_HF_REPO,
-            "Zyphra ZAC-1 audio codec for ZONOS3-Small (~2 GB)",
-            _zonos3_codec_path,
-            _zonos3_codec_ready,
-            _zonos3_codec_download,
+            "Zyphra ZONOS3-Small native zonos3/ BF16 checkpoint for unified h3-serve (~121 GB)",
+            partial(_zonos3_path, "bf16"),
+            partial(_zonos3_ready, "bf16"),
+            partial(_zonos3_download, "bf16"),
         ),
         "qwen_voice_design": SnapshotSpec(
-            AUDIO_TOOLS_FAMILY, "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "Qwen3-TTS VoiceDesign",
+            AUDIO_TOOLS_FAMILY, "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "Qwen3-TTS VoiceDesign (unified h3-serve)",
             partial(_audio_tools_path, "voice_design"), partial(_audio_tools_ready, "voice_design"),
             partial(_audio_tools_download, "voice_design"),
         ),
         "stable_audio3_medium": SnapshotSpec(
-            AUDIO_TOOLS_FAMILY, "stabilityai/stable-audio-3-medium", "Stable Audio 3 Medium (gated)",
+            AUDIO_TOOLS_FAMILY, "stabilityai/stable-audio-3-medium", "Stable Audio 3 Medium (gated · unified h3-serve)",
             partial(_audio_tools_path, "stable_audio"), partial(_audio_tools_ready, "stable_audio"),
             partial(_audio_tools_download, "stable_audio"),
         ),
-        "haru_122b_nvfp4": _haru_spec("nvfp4", "Haru-122B-A10B-Preview NVFP4 for Podcast Mode (vLLM-Omni)"),
-        "haru_4b": _haru_spec("4b", "Haru-4B lightweight checkpoint for Podcast Mode (vLLM-Omni)"),
-        "haru_122b_bf16": _haru_spec("bf16", "Haru-122B-A10B-Preview BF16 full-precision checkpoint (vLLM-Omni)"),
+        "haru_122b_nvfp4": _haru_spec("nvfp4", "Haru-122B-A10B-Preview NVFP4 for Podcast Mode (unified h3-serve)"),
+        "haru_4b": _haru_spec("4b", "Haru-4B lightweight checkpoint for Podcast Mode (unified h3-serve)"),
+        "haru_122b_bf16": _haru_spec("bf16", "Haru-122B-A10B-Preview BF16 full-precision checkpoint (unified h3-serve)"),
         "amphionlive_9b": _amphion_spec("9b", "AmphionLive-1.0 9B Thinker for Podcast Mode"),
         "amphionlive_4b": _amphion_spec("4b", "AmphionLive-1.0 4B Thinker for Podcast Mode"),
         "amphionlive_1_7b": _amphion_spec("1.7b", "AmphionLive-1.0 1.7B Thinker for Podcast Mode"),
@@ -1076,13 +1033,10 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         ),
         "Ideogram 4.6 Dev defaults": ideogram46,
         "Drama 3 NVFP4 checkpoint (default)": ("drama3_nvfp4_checkpoint",),
-        "Drama 3 SGLang-Omni checkpoint": ("drama3_sglang_checkpoint",),
-        "Drama 3 SGLang-Omni int4 checkpoint": ("drama3_sglang_int4",),
-        "Drama 3 ComfyUI (FP8 + codec)": ("drama3_comfy_fp8", "drama3_comfy_codec"),
-        "Drama 3 ComfyUI (W4A8 + codec)": ("drama3_comfy_w4a8", "drama3_comfy_codec"),
+        "Drama 3 FP8 checkpoint": ("drama3_fp8_checkpoint",),
         "Fish Audio S2-Pro": ("s2pro_sglang_checkpoint",),
-        "ZONOS3-Small NVFP4 + ZAC-1": ("zonos3_small_nvfp4", "zonos3_zac1_codec"),
-        "ZONOS3-Small BF16 + ZAC-1": ("zonos3_small", "zonos3_zac1_codec"),
+        "ZONOS3-Small NVFP4": ("zonos3_small_nvfp4",),
+        "ZONOS3-Small BF16": ("zonos3_small",),
         "Qwen VoiceDesign + Stable Audio": ("qwen_voice_design", "stable_audio3_medium"),
         "Podcast Haru-122B NVFP4": ("haru_122b_nvfp4",),
         "Podcast Haru-4B": ("haru_4b",),

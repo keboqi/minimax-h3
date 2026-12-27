@@ -1,0 +1,508 @@
+"""W4A16 NVFP4, W8A16 Block-128 FP8, and Per-Row Q8 MoE Triton & PyTorch kernels (`h3_app.serve.kernels.moe`)."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from .norm_rope import HAS_TRITON, can_use_triton, tl, triton
+
+E2M1_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+NVFP4_GROUP_SIZE = 16
+FP8_BLOCK_SIZE = 128
+
+
+def route_topk_renorm(router_logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(topk_ids [rows, top_k] int32, topk_weights [rows, top_k] router_logits.dtype)`."""
+    probs = torch.softmax(router_logits.float(), dim=-1)
+    weights, ids = torch.topk(probs, top_k, dim=-1)
+    weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    return ids.to(torch.int32), weights.to(router_logits.dtype)
+
+
+def dequantize_nvfp4_reference(
+    packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    *,
+    interleaved_gate_up: bool = False,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Exact reference unpack for `W4A16_NVFP4` `[..., rows, cols // 2]` uint8 weights."""
+    lut = torch.tensor([*E2M1_TABLE, *(-v for v in E2M1_TABLE)], device=packed.device, dtype=torch.float32)
+    lo = (packed & 0x0F).long()
+    hi = ((packed >> 4) & 0x0F).long()
+    vals = torch.stack((lut[lo], lut[hi]), dim=-1).flatten(-2)
+    bscale = block_scale.float().repeat_interleave(NVFP4_GROUP_SIZE, dim=-1)
+    out = vals * bscale
+    gs = global_scale.float()
+    if interleaved_gate_up:
+        if gs.ndim == packed.ndim - 1:
+            rows = out.shape[-2]
+            out = out.view(*out.shape[:-2], rows // 2, 2, out.shape[-1])
+            out = out * gs.unsqueeze(-2).unsqueeze(-1)
+            out = out.reshape(*packed.shape[:-2], rows, -1)
+        else:
+            while gs.ndim < out.ndim:
+                gs = gs.unsqueeze(-1)
+            out = out * gs
+    else:
+        while gs.ndim < out.ndim:
+            gs = gs.unsqueeze(-1)
+        out = out * gs
+    return out.to(out_dtype)
+
+
+def dequantize_block_fp8_reference(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    *,
+    block_size: int = FP8_BLOCK_SIZE,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Exact reference unpack for `[..., rows, cols]` block-128 FP8 weights."""
+    rows, cols = weight.shape[-2], weight.shape[-1]
+    exp_scale = (
+        scale_inv.float()
+        .repeat_interleave(block_size, dim=-2)
+        .repeat_interleave(block_size, dim=-1)[..., :rows, :cols]
+    )
+    return (weight.float() * exp_scale).to(out_dtype)
+
+
+def _build_expert_tiles(
+    topk_ids: torch.Tensor, block_m: int = 16
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    flat_ids = topk_ids.reshape(-1)
+    sorted_experts, sorted_routes = torch.sort(flat_ids)
+    unique_experts, counts = torch.unique_consecutive(sorted_experts, return_counts=True)
+    tiles_per_expert = (counts + block_m - 1) // block_m
+    total_tiles = int(tiles_per_expert.sum().item())
+    if total_tiles == 0:
+        empty = torch.empty(0, dtype=torch.int32, device=topk_ids.device)
+        return sorted_routes.to(torch.int32), empty, empty, empty
+    expert_offsets = torch.zeros_like(counts)
+    if counts.numel() > 1:
+        expert_offsets[1:] = counts.cumsum(0)[:-1]
+    tile_expert_idx = torch.repeat_interleave(
+        torch.arange(unique_experts.numel(), device=topk_ids.device, dtype=torch.int64),
+        tiles_per_expert,
+    )
+    first_tile = torch.zeros_like(tiles_per_expert)
+    if tiles_per_expert.numel() > 1:
+        first_tile[1:] = tiles_per_expert.cumsum(0)[:-1]
+    local_idx = torch.arange(total_tiles, device=topk_ids.device, dtype=torch.int64) - first_tile[tile_expert_idx]
+    tile_starts = expert_offsets[tile_expert_idx] + local_idx * block_m
+    tile_counts = (counts[tile_expert_idx] - local_idx * block_m).clamp(max=block_m)
+    tile_experts = unique_experts[tile_expert_idx]
+    return (
+        sorted_routes.to(torch.int32),
+        tile_experts.to(torch.int32),
+        tile_starts.to(torch.int32),
+        tile_counts.to(torch.int32),
+    )
+
+
+def nvfp4_moe_forward(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_global: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_global: torch.Tensor,
+    *,
+    gate_first: bool = True,
+    act_buf: torch.Tensor | None = None,
+    yr_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute routed W4A16 NVFP4 MoE (`gate_first=True` for `[gate, up]`, `False` for `[up, gate]`).
+
+    Accepts `w13_global` as either `[E, 2]` (ModelOpt separate gate/up scales) or `[E]` (Zyphra/vLLM shared scale).
+    """
+    rows, hidden = x.shape
+    top_k = topk_ids.shape[1]
+    two_inter = w13_packed.shape[1]
+    inter = two_inter // 2
+    pairs = rows * top_k
+    if rows == 0:
+        return torch.empty_like(x)
+
+    if w13_global.ndim == 1:
+        w13_g2 = w13_global.unsqueeze(-1).expand(-1, 2).contiguous()
+    else:
+        w13_g2 = w13_global
+
+    if can_use_triton(x) and hidden % 128 == 0 and inter % 128 == 0:
+        flat_ids = topk_ids.reshape(-1)
+        act = act_buf[:pairs] if act_buf is not None else torch.empty((pairs, inter), dtype=torch.float32, device=x.device)
+        yr = yr_buf[:pairs] if yr_buf is not None else torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
+        if pairs >= 256 and act_buf is None and inter % 32 == 0 and hidden % 64 == 0:
+            sorted_routes, tile_experts, tile_starts, tile_counts = _build_expert_tiles(topk_ids, block_m=16)
+            num_tiles = tile_experts.numel()
+            _nvfp4_moe_grouped_kernel[(two_inter // 64, num_tiles)](
+                x,
+                sorted_routes,
+                tile_experts,
+                tile_starts,
+                tile_counts,
+                w13_packed,
+                w13_scale,
+                w13_g2,
+                act,
+                top_k,
+                two_inter,
+                hidden,
+                True,
+                gate_first,
+                16,
+                64,
+                64,
+            )
+            act_bf16 = act.to(torch.bfloat16)
+            _nvfp4_moe_grouped_kernel[(hidden // 64, num_tiles)](
+                act_bf16,
+                sorted_routes,
+                tile_experts,
+                tile_starts,
+                tile_counts,
+                w2_packed,
+                w2_scale,
+                w2_global,
+                yr,
+                top_k,
+                hidden,
+                inter,
+                False,
+                gate_first,
+                16,
+                64,
+                64,
+            )
+        else:
+            _nvfp4_moe_decode_kernel[(two_inter // 8, pairs)](
+                x,
+                flat_ids,
+                w13_packed,
+                w13_scale,
+                w13_g2,
+                act,
+                top_k,
+                two_inter,
+                hidden,
+                True,
+                gate_first,
+                8,
+            )
+            _nvfp4_moe_decode_kernel[(hidden // 8, pairs)](
+                act,
+                flat_ids,
+                w2_packed,
+                w2_scale,
+                w2_global,
+                yr,
+                top_k,
+                hidden,
+                inter,
+                False,
+                gate_first,
+                8,
+            )
+        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
+        return weighted.sum(dim=1).to(x.dtype)
+
+    out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
+    xf = x.float()
+    for e in torch.unique(topk_ids).tolist():
+        mask = topk_ids == int(e)
+        tok_idx, k_idx = mask.nonzero(as_tuple=True)
+        w13 = dequantize_nvfp4_reference(
+            w13_packed[e], w13_scale[e], w13_g2[e], interleaved_gate_up=True, out_dtype=torch.float32
+        )
+        w2 = dequantize_nvfp4_reference(
+            w2_packed[e], w2_scale[e], w2_global[e], interleaved_gate_up=False, out_dtype=torch.float32
+        )
+        proj = xf[tok_idx] @ w13.T
+        even, odd = proj[:, 0::2], proj[:, 1::2]
+        gate, up = (even, odd) if gate_first else (odd, even)
+        y = (F.silu(gate) * up) @ w2.T
+        out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
+    return out.to(x.dtype)
+
+
+def fp8_moe_forward(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_weight: torch.Tensor,
+    w13_scale_inv: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_scale_inv: torch.Tensor,
+    *,
+    gate_first: bool = True,
+    act_buf: torch.Tensor | None = None,
+    yr_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute routed block-128 FP8 MoE (`w13_weight` `[E, 2*I, K]`)."""
+    rows, hidden = x.shape
+    top_k = topk_ids.shape[1]
+    two_inter = w13_weight.shape[1]
+    inter = two_inter // 2
+    pairs = rows * top_k
+    if rows == 0:
+        return torch.empty_like(x)
+
+    if can_use_triton(x) and hidden % 128 == 0 and inter % 128 == 0:
+        flat_ids = topk_ids.reshape(-1)
+        act = act_buf[:pairs] if act_buf is not None else torch.empty((pairs, inter), dtype=torch.float32, device=x.device)
+        yr = yr_buf[:pairs] if yr_buf is not None else torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
+        _fp8_moe_decode_kernel[(two_inter // 8, pairs)](
+            x, flat_ids, w13_weight, w13_scale_inv, act, top_k, two_inter, hidden, hidden // 128, True, gate_first, 8
+        )
+        _fp8_moe_decode_kernel[(hidden // 8, pairs)](
+            act, flat_ids, w2_weight, w2_scale_inv, yr, top_k, hidden, inter, inter // 128, False, gate_first, 8
+        )
+        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
+        return weighted.sum(dim=1).to(x.dtype)
+
+    out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
+    xf = x.float()
+    for e in torch.unique(topk_ids).tolist():
+        mask = topk_ids == int(e)
+        tok_idx, k_idx = mask.nonzero(as_tuple=True)
+        raw_inter = w13_weight[e].view(inter, 2, hidden)
+        cat_w13 = torch.cat((raw_inter[:, 0, :], raw_inter[:, 1, :]), dim=0)
+        deq_w13 = dequantize_block_fp8_reference(cat_w13, w13_scale_inv[e])
+        deq_w2 = dequantize_block_fp8_reference(w2_weight[e], w2_scale_inv[e])
+        proj = xf[tok_idx] @ deq_w13.T
+        first, second = proj[:, :inter], proj[:, inter:]
+        gate, up = (first, second) if gate_first else (second, first)
+        y = (F.silu(gate) * up) @ deq_w2.T
+        out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
+    return out.to(x.dtype)
+
+
+def bf16_moe_forward(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    *,
+    interleaved: bool = False,
+    gate_first: bool = True,
+    round_act_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Execute routed BF16/FP32 MoE (`w13 [E, 2*I, K]`, `w2 [E, K, I]`).
+
+    Supports both:
+    - Pair-interleaved `w13` (`interleaved=True, gate_first=False`: even=up, odd=gate — ZONOS3-Small)
+    - Half-concatenated `w13` (`interleaved=False, gate_first=True`: first half=gate, second half=up — Qwen3.5-MoE)
+    """
+    rows, hidden = x.shape
+    if rows == 0:
+        return torch.empty_like(x)
+    out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
+    use_bf16_mm = x.is_cuda and w13.dtype == torch.bfloat16
+    x_mm = x.to(torch.bfloat16) if use_bf16_mm else x.float()
+    for e in torch.unique(topk_ids).tolist():
+        mask = topk_ids == int(e)
+        tok_idx, k_idx = mask.nonzero(as_tuple=True)
+        w13_e = w13[e] if use_bf16_mm else w13[e].float()
+        w2_e = w2[e] if use_bf16_mm else w2[e].float()
+        proj = (x_mm[tok_idx] @ w13_e.T).float()
+        if interleaved:
+            a, b = proj[:, 0::2], proj[:, 1::2]
+        else:
+            a, b = proj.chunk(2, dim=-1)
+        gate, up = (a, b) if gate_first else (b, a)
+        act = F.silu(gate) * up
+        if round_act_dtype is not None:
+            act = act.to(round_act_dtype)
+        act_mm = act.to(torch.bfloat16) if use_bf16_mm else act.float()
+        y = (act_mm @ w2_e.T).float()
+        out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
+    return out.to(x.dtype)
+
+
+def q8_moe_forward(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_q: torch.Tensor,
+    w13_s: torch.Tensor,
+    w2_q: torch.Tensor,
+    w2_s: torch.Tensor,
+    *,
+    gate_first: bool = False,
+) -> torch.Tensor:
+    """Execute routed per-row INT8/Q8 MoE (`w13_q [E, 2*I, K] int8`, `w13_s [E, 2*I]` or `[E, 2*I, 1]`)."""
+    rows, hidden = x.shape
+    if rows == 0:
+        return torch.empty_like(x)
+    out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
+    xf = x.float()
+    for e in torch.unique(topk_ids).tolist():
+        mask = topk_ids == int(e)
+        tok_idx, k_idx = mask.nonzero(as_tuple=True)
+        s13 = w13_s[e].float().reshape(-1, 1)
+        s2 = w2_s[e].float().reshape(-1, 1)
+        w13 = w13_q[e].float() * s13
+        w2 = w2_q[e].float() * s2
+        proj = xf[tok_idx] @ w13.T
+        even, odd = proj[:, 0::2], proj[:, 1::2]
+        gate, up = (even, odd) if gate_first else (odd, even)
+        y = (F.silu(gate) * up) @ w2.T
+        out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
+    return out.to(x.dtype)
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _nvfp4_moe_decode_kernel(
+        X,
+        IDs,
+        Packed,
+        Blocks,
+        Globals,
+        Y,
+        TOP: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        UP: tl.constexpr,
+        GATE_FIRST: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        pair = tl.program_id(1)
+        expert = tl.load(IDs + pair).to(tl.int64)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        matrix_row = expert * N + row
+        x_row = (pair // TOP) if UP else pair
+        acc = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, 128):
+            col = start + tl.arange(0, 128)
+            byte = tl.load(Packed + matrix_row[:, None] * (K // 2) + (col[None, :] // 2))
+            code = (byte.to(tl.int32) >> ((col[None, :] % 2) * 4)) & 15
+            mag = ((0xC8643210 >> ((code & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
+            scale = tl.load(Blocks + matrix_row[:, None] * (K // 16) + (col[None, :] // 16)).to(tl.float32)
+            x = tl.load(X + x_row * K + col).to(tl.float32)
+            w = tl.where(code < 8, mag, -mag) * scale
+            acc += tl.sum(w * x[None, :], axis=1)
+        if UP:
+            even, odd = tl.split(tl.reshape(acc, (ROWS // 2, 2)))
+            g0 = tl.load(Globals + expert * 2 + 0).to(tl.float32) * 0.5
+            g1 = tl.load(Globals + expert * 2 + 1).to(tl.float32) * 0.5
+            even = even * g0
+            odd = odd * g1
+            if GATE_FIRST:
+                act = (even * tl.sigmoid(even)) * odd
+            else:
+                act = (odd * tl.sigmoid(odd)) * even
+            dst = pair * (N // 2) + tl.program_id(0) * (ROWS // 2) + tl.arange(0, ROWS // 2)
+            tl.store(Y + dst, act.to(Y.dtype.element_ty))
+        else:
+            g = tl.load(Globals + expert).to(tl.float32) * 0.5
+            tl.store(Y + pair * N + row, (acc * g).to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _nvfp4_moe_grouped_kernel(
+        X,
+        SortedRoutes,
+        TileExperts,
+        TileStarts,
+        TileCounts,
+        Packed,
+        Blocks,
+        Globals,
+        Y,
+        TOP: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        UP: tl.constexpr,
+        GATE_FIRST: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        tile_id = tl.program_id(1)
+        pid_n = tl.program_id(0)
+        expert = tl.load(TileExperts + tile_id).to(tl.int64)
+        t_start = tl.load(TileStarts + tile_id)
+        t_count = tl.load(TileCounts + tile_id)
+
+        offs_m = tl.arange(0, BLOCK_M)
+        m_mask = offs_m < t_count
+        route_idx = tl.load(SortedRoutes + t_start + offs_m, mask=m_mask, other=0)
+        x_rows = (route_idx // TOP) if UP else route_idx
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        w_rows = expert * N + offs_n
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            x_tile = tl.load(X + x_rows[:, None] * K + offs_k[None, :], mask=m_mask[:, None], other=0.0).to(
+                tl.bfloat16
+            )
+            byte = tl.load(Packed + w_rows[:, None] * (K // 2) + (offs_k[None, :] // 2))
+            code = (byte.to(tl.int32) >> ((offs_k[None, :] % 2) * 4)) & 15
+            mag = ((0xC8643210 >> ((code & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
+            scale = tl.load(Blocks + w_rows[:, None] * (K // 16) + (offs_k[None, :] // 16)).to(tl.float32)
+            w_deq = (tl.where(code < 8, mag, -mag) * scale).to(tl.bfloat16)
+            acc += tl.dot(x_tile, tl.trans(w_deq))
+
+        if UP:
+            even, odd = tl.split(tl.reshape(acc, (BLOCK_M, BLOCK_N // 2, 2)))
+            g0 = tl.load(Globals + expert * 2 + 0).to(tl.float32) * 0.5
+            g1 = tl.load(Globals + expert * 2 + 1).to(tl.float32) * 0.5
+            even = even * g0
+            odd = odd * g1
+            if GATE_FIRST:
+                act = (even * tl.sigmoid(even)) * odd
+            else:
+                act = (odd * tl.sigmoid(odd)) * even
+            out_cols = pid_n * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
+            tl.store(Y + route_idx[:, None] * (N // 2) + out_cols[None, :], act.to(Y.dtype.element_ty), mask=m_mask[:, None])
+        else:
+            g = tl.load(Globals + expert).to(tl.float32) * 0.5
+            tl.store(Y + route_idx[:, None] * N + offs_n[None, :], (acc * g).to(Y.dtype.element_ty), mask=m_mask[:, None])
+
+    @triton.jit
+    def _fp8_moe_decode_kernel(
+        X,
+        IDs,
+        Weight,
+        ScaleInv,
+        Y,
+        TOP: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        SCALE_COLS: tl.constexpr,
+        UP: tl.constexpr,
+        GATE_FIRST: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        pair = tl.program_id(1)
+        expert = tl.load(IDs + pair).to(tl.int64)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        matrix_row = expert * N + row
+        orig_row = ((row // 2) + (row % 2) * (N // 2)) if UP else row
+        scale_row = expert * (N // 128) + (orig_row // 128)
+        x_row = (pair // TOP) if UP else pair
+        acc = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, 128):
+            col = start + tl.arange(0, 128)
+            w_f8 = tl.load(Weight + matrix_row[:, None] * K + col[None, :]).to(tl.float32)
+            s_inv = tl.load(ScaleInv + scale_row * SCALE_COLS + (start // 128)).to(tl.float32)
+            x = tl.load(X + x_row * K + col).to(tl.float32)
+            acc += tl.sum((w_f8 * s_inv[:, None]) * x[None, :], axis=1)
+        if UP:
+            even, odd = tl.split(tl.reshape(acc, (ROWS // 2, 2)))
+            act = ((even * tl.sigmoid(even)) * odd) if GATE_FIRST else ((odd * tl.sigmoid(odd)) * even)
+            dst = pair * (N // 2) + tl.program_id(0) * (ROWS // 2) + tl.arange(0, ROWS // 2)
+            tl.store(Y + dst, act.to(Y.dtype.element_ty))
+        else:
+            tl.store(Y + pair * N + row, acc.to(Y.dtype.element_ty))

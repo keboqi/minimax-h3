@@ -56,8 +56,6 @@ IDEOGRAM46_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"
 IDEOGRAM46_REVISION = "d93b2476272e07ca999f8931ed950b7d8691c2ac"
 IDEOGRAM46_DMD2_REPO = "siraxe/FUSION_ideogram_4.6"
 IDEOGRAM46_DMD2_REVISION = "5d7278e833eb93a53bf3540aa25598399ad7cfa7"
-DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
-DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
 CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
 CODECOPSD_REF2VA_REVISION = "bbed8513c65d06008f07d4e6be7140eab86c6d41"
 SILENT_ACTING_REPO = "garyswansrs/index_tts_2_vllm"
@@ -576,36 +574,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "PedroMarinhoDev/Qwen3-ASR-ComfyUI", "asr", "qwen3_asr_0.6b_bf16.safetensors",
         "Qwen3-ASR 0.6B for Drama 3 voice transcripts",
         expected_sha256="eb350ce7510a538eb136d8320db470a0761713c47de6e12b0fca090d4fc15ecf",
-    ),
-    "drama3_comfy_codec": ModelSpec(
-        DRAMA3_COMFY_REPO, "vae", "drama3_codec.safetensors",
-        "Drama 3 DAC Codec for ComfyUI",
-        expected_sha256="4fecf102907a48414230da9a74d72d07c3a92368eab53fab655797837bddf5ae",
-        revision=DRAMA3_COMFY_REVISION,
-    ),
-    "drama3_comfy_fp8": ModelSpec(
-        DRAMA3_COMFY_REPO, "diffusion_models", "drama3_fp8experts_bf16.safetensors",
-        "Drama 3 ComfyUI FP8 experts + BF16",
-        expected_sha256="e7c4b4fa46b8d8887d84a02507ea11ff61fabdc046b0849d4ec7442e6280991a",
-        revision=DRAMA3_COMFY_REVISION,
-    ),
-    "drama3_comfy_int8": ModelSpec(
-        DRAMA3_COMFY_REPO, "diffusion_models", "drama3_int8experts_bf16.safetensors",
-        "Drama 3 ComfyUI INT8 experts + BF16",
-        expected_sha256="e2cb0bd0fee81b7405f7d1567eb5149ac2d41075e37d87b91a354e88afaf9f7b",
-        revision=DRAMA3_COMFY_REVISION,
-    ),
-    "drama3_comfy_w6a8": ModelSpec(
-        DRAMA3_COMFY_REPO, "diffusion_models", "drama3_w6a8experts_bf16.safetensors",
-        "Drama 3 ComfyUI W6A8 experts + BF16",
-        expected_sha256="064494693232da96e35626fa13616a165b1a166698788ab8dcbba1ee0a0a8f24",
-        revision=DRAMA3_COMFY_REVISION,
-    ),
-    "drama3_comfy_w4a8": ModelSpec(
-        DRAMA3_COMFY_REPO, "diffusion_models", "drama3_w4a8experts_bf16.safetensors",
-        "Drama 3 ComfyUI W4A8 experts + BF16",
-        expected_sha256="782cfbbdd504b68cc33700cef8066edd8033bb8a811e2e0e645d77a0d72194c9",
-        revision=DRAMA3_COMFY_REVISION,
     ),
     "basalt_qwen4_35b_uncensored": ModelSpec(
         BASALT_UNCENSORED_REPO,
@@ -1777,18 +1745,6 @@ IDEOGRAM46_MODEL_KEYS = (
 DRAMA3_ASR_CHOICES = {"1.7B (quality)": "drama3_asr", "0.6B (smaller)": "drama3_asr_small"}
 DEFAULT_DRAMA3_ASR = "1.7B (quality)"
 DRAMA3_ASR_MODEL_KEYS = tuple(DRAMA3_ASR_CHOICES.values())
-DRAMA3_COMFY_CODEC_KEY = "drama3_comfy_codec"
-DRAMA3_COMFY_MODELS = {
-    "drama3_comfy_fp8": "FP8 experts + BF16 (38.6 GB)",
-    "drama3_comfy_int8": "INT8 experts + BF16 (38.7 GB)",
-    "drama3_comfy_w6a8": "W6A8 experts + BF16 (32.7 GB)",
-    "drama3_comfy_w4a8": "W4A8 experts + BF16 (24.6 GB, fastest)",
-}
-DEFAULT_DRAMA3_COMFY_MODEL = "drama3_comfy_fp8"
-DRAMA3_COMFY_MODEL_KEYS = (
-    DRAMA3_COMFY_CODEC_KEY,
-    *DRAMA3_COMFY_MODELS,
-)
 BASALT_LLM_MODELS = {
     "basalt_qwen4_35b_official": "Qwen4-35B-A3B Official NVFP4 · jesdga (~32.0 GB)",
     "basalt_qwen4_35b_uncensored": "Qwen4-35B-A3B Uncensored NVFP4 · Delamain21 (~43.4 GB)",
@@ -1855,7 +1811,6 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *NEMOTRON_IMAGE_MODEL_KEYS,
     *IDEOGRAM46_MODEL_KEYS,
     *DRAMA3_ASR_MODEL_KEYS,
-    *DRAMA3_COMFY_MODEL_KEYS,
     *BASALT_LLM_MODEL_KEYS,
     "lightvae_encoder",
     "lightvae_decoder",

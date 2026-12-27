@@ -454,9 +454,7 @@
       seg(
         $("zonos3-backend-seg"),
         [
-          ["zonos3-serve", "zonos3_serve"],
-          ["vLLM-Omni", "vllm_omni"],
-          ["SGLang-Omni", "sglang_omni"],
+          ["Unified h3-serve", "zonos3_serve"],
           ["Remote / Cloud", "remote"],
         ],
         z.backend,
@@ -467,7 +465,6 @@
         }),
       );
       const isNative = z.backend === "zonos3_serve";
-      const isVllm = z.backend === "vllm_omni";
       $("zonos3-precision-wrap").hidden = !isNative;
       $("zonos3-endpoint-note").hidden = isNative;
       $("zonos3-license-badge").hidden = false;
@@ -476,18 +473,16 @@
       $("zonos3-precision").replaceChildren(...precisions.map((p) => h("option", {
         value: p.id, selected: p.id === z.precision, text: p.label,
       })));
-      $("zonos3-endpoint-note").textContent = isVllm
-        ? (z.url ? `Endpoint: ${z.url}` : "Managed local vLLM-Omni (1-GPU INT8 · Blackwell / A100 / H100)")
-        : (z.url ? `Endpoint: ${z.url}` : "Set endpoint URL & API key in All serving settings →");
+      $("zonos3-endpoint-note").textContent = z.url
+        ? `Endpoint: ${z.url}`
+        : "Set endpoint URL & API key in All serving settings →";
     } else if (speechEng === "drama3") {
       const d = boot.drama3_serving;
       titleEl.textContent = "Drama 3 runtime";
       seg(
         $("drama3-backend-seg"),
         [
-          ["drama3-serve", "drama3_serve"],
-          ["SGLang-Omni", "sglang"],
-          ["ComfyUI", "comfyui"],
+          ["Unified h3-serve", "drama3_serve"],
         ],
         d.backend,
         guard(async (backend) => {
@@ -497,38 +492,33 @@
           refreshTtsFinetune();
         }),
       );
-      const isComfy = d.backend === "comfyui";
-      const isNative = d.backend === "drama3_serve";
-      const models = isComfy ? (d.comfy_models || []) : (isNative ? (d.native_models || d.sglang_models || []) : (d.sglang_models || []));
+      const models = d.native_models || [];
       $("drama3-model-select").replaceChildren(...models.map((m) => h("option", {
         value: m.id, selected: m.id === d.model, text: m.label,
       })));
-      $("drama3-experts-wrap").hidden = !isComfy;
-      const experts = d.experts_choices || [];
-      $("drama3-experts-select").replaceChildren(...experts.map((ex) => h("option", {
-        value: ex.id, selected: ex.id === d.comfy_experts, text: ex.label,
-      })));
+      $("drama3-experts-wrap").hidden = true;
+      $("drama3-experts-select").replaceChildren();
     } else if (speechEng === "s2_pro") {
       titleEl.textContent = "Fish Audio S2 Pro runtime";
-      $("runtime-info-badge").textContent = "SGLang-Omni · 4.5B";
-      $("runtime-info-desc").textContent = "fishaudio/s2-pro (~9.2 GB weights) served on the shared SGLang-Omni environment · Compatible with Drama 3 [cues] and {phonemes}, auto-unloads for other GPU jobs.";
+      $("runtime-info-badge").textContent = "Unified h3-serve · 4.5B";
+      $("runtime-info-desc").textContent = "fishaudio/s2-pro (~9.2 GB weights) served natively on unified h3-serve · Compatible with Drama 3 [cues] and {phonemes}, auto-sleeps for other GPU jobs.";
     } else if (speechEng === "qwen3_tts") {
       titleEl.textContent = "Qwen3-TTS runtime";
-      $("runtime-info-badge").textContent = boot.qwen_serving?.backend_label || "Resident Worker";
-      $("runtime-info-desc").textContent = `${boot.qwen_serving?.active_model_label || "Qwen3-TTS 1.7B VoiceDesign (BF16)"} · Stays warm between takes and auto-unloads when other GPU jobs need VRAM.`;
+      $("runtime-info-badge").textContent = boot.qwen_serving?.backend_label || "Unified h3-serve";
+      $("runtime-info-desc").textContent = `${boot.qwen_serving?.active_model_label || "Qwen3-TTS 1.7B VoiceDesign (BF16)"} · Co-resident on unified h3-serve and auto-sleeps when other GPU jobs need VRAM.`;
     } else if (activeMode === "music") {
       titleEl.textContent = "Song & Music runtime";
       if (smEngineOverride === "stable_audio" || !songState) {
-        $("runtime-info-badge").textContent = "Resident Worker";
-        $("runtime-info-desc").textContent = "Stable Audio 3 Medium (up to 47s stereo) · Auto-unloads for other GPU jobs.";
+        $("runtime-info-badge").textContent = "Unified h3-serve";
+        $("runtime-info-desc").textContent = "Stable Audio 3 Medium (up to 47s stereo) · Co-resident on unified h3-serve and auto-sleeps for other GPU jobs.";
       } else {
         $("runtime-info-badge").textContent = "ComfyUI";
         $("runtime-info-desc").textContent = `${songState.label || "Music 3"} · Managed via ComfyUI model cache.`;
       }
     } else if (activeMode === "sfx") {
       titleEl.textContent = "SFX runtime";
-      $("runtime-info-badge").textContent = "Resident Worker";
-      $("runtime-info-desc").textContent = "Stable Audio 3 Medium (1–47s stereo) · Auto-unloads when other GPU jobs need VRAM.";
+      $("runtime-info-badge").textContent = "Unified h3-serve";
+      $("runtime-info-desc").textContent = "Stable Audio 3 Medium (1–47s stereo) · Co-resident on unified h3-serve and auto-sleeps when other GPU jobs need VRAM.";
     } else if (activeMode === "transcribe") {
       const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3_asr;
       titleEl.textContent = "Transcription runtime";

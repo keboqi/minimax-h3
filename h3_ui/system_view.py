@@ -8,8 +8,6 @@ import gradio as gr
 from h3_app.capabilities import ENGINES
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES,
-    BACKEND_COMFYUI,
-    COMFY_EXPERTS_CHOICES,
     Drama3GlobalSettings,
     describe_drama3_settings,
     load_drama3_settings,
@@ -29,7 +27,6 @@ class SystemView:
     maintenance: gr.Column
     drama3_backend: gr.Radio
     drama3_model: gr.Dropdown
-    drama3_comfy_experts: gr.Dropdown
     drama3_status: gr.Markdown
 
 
@@ -95,12 +92,6 @@ def build_system_view(
                     choices=model_choices_for_backend(initial_drama3.backend),
                     value=initial_drama3.active_model_key,
                 )
-                drama3_comfy_experts = gr.Dropdown(
-                    label="ComfyUI expert placement",
-                    choices=list(COMFY_EXPERTS_CHOICES),
-                    value=initial_drama3.comfy_experts,
-                    visible=initial_drama3.backend == BACKEND_COMFYUI,
-                )
             drama3_status = gr.Markdown(
                 describe_drama3_settings(initial_drama3),
                 elem_classes=["h3-ops-note"],
@@ -114,7 +105,6 @@ def build_system_view(
         maintenance,
         drama3_backend,
         drama3_model,
-        drama3_comfy_experts,
         drama3_status,
     )
 

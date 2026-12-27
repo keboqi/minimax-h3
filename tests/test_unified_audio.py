@@ -19,7 +19,6 @@ from h3_app.audio import pcm as audio_pcm
 from h3_app.audio import zonos3_script
 from h3_app.audio.serving import (
     BACKEND_REMOTE,
-    BACKEND_SGLANG_OMNI,
     BACKEND_ZONOS3_SERVE,
     PRECISION_NVFP4,
     Zonos3Server,
@@ -52,12 +51,12 @@ class Zonos3ServingAndProvisioningTests(unittest.TestCase):
             root = Path(tmp)
             store = WorkspaceStore(root / "ws")
             saved = save_zonos3_settings(
-                Zonos3ServingSettings(backend=BACKEND_SGLANG_OMNI, precision=PRECISION_NVFP4, port=8091),
+                Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4, port=8090),
                 store=store,
             )
             loaded = load_zonos3_settings(store=store)
             self.assertEqual(loaded, saved)
-            self.assertEqual(loaded.backend_label, "SGLang-Omni")
+            self.assertEqual(loaded.backend_label, "h3-serve (nvfp4)")
 
             runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
                 "COMFY_DIR": str(root / "comfy"),
@@ -92,34 +91,12 @@ class Zonos3ServingAndProvisioningTests(unittest.TestCase):
         import h3_requirements
 
         self.assertEqual(h3_requirements.ZONOS3_HF_REPO, "Zyphra/ZONOS3-Small")
-        cmds = h3_requirements.zonos3_install_commands(Path("/opt/h3/zonos3-venv"))
-        self.assertEqual(cmds[0][:2], ["uv", "venv"])
-        joined = " ".join(" ".join(c) for c in cmds)
-        self.assertIn("Zyphra/ZONOS3-Small", joined)
-
         root = Path(__file__).resolve().parents[1]
         modal_src = (root / "modal_h3.py").read_text(encoding="utf-8")
         self.assertIn("H3_ZONOS3_DATA", modal_src)
-        self.assertIn("QUACK_CACHE_DIR", modal_src)
-        self.assertIn("H3_VLLM_OMNI_VENV", modal_src)
-        self.assertIn("vllm_omni_install_commands", modal_src)
-
-    def test_vllm_omni_install_cleans_legacy_haru_plugin_and_verifies_native_haru(self):
-        import h3_requirements
-
-        cmds = h3_requirements.vllm_omni_install_commands(Path("/opt/h3/vllm-omni-venv"))
-        self.assertEqual(cmds[0][:2], ["uv", "venv"])
-        self.assertEqual(cmds[1][:3], ["uv", "pip", "uninstall"])
-        self.assertIn("haru-speech-vllm", cmds[1])
-        self.assertIn("haru-speech", cmds[1])
-        joined = " ".join(" ".join(c) for c in cmds)
-        self.assertIn(f"vllm=={h3_requirements.VLLM_OMNI_VERSION}", joined)
-        self.assertIn(f"vllm-omni @ git+{h3_requirements.VLLM_OMNI_REPO}@{h3_requirements.VLLM_OMNI_REF}", joined)
-        self.assertNotIn("haru-speech-vllm @", joined)
-        self.assertIn("find_spec('haru_vllm') is None", h3_requirements.VLLM_OMNI_SMOKE)
-        self.assertIn("haru_122b_nvfp4.yaml", h3_requirements.VLLM_OMNI_SMOKE)
-        self.assertIn("zonos3_small_1gpu.yaml", h3_requirements.VLLM_OMNI_SMOKE)
-        compile(h3_requirements.VLLM_OMNI_SMOKE, "<vllm-omni-smoke>", "exec")
+        self.assertIn("H3_SERVE_DATA", modal_src)
+        self.assertNotIn("H3_VLLM_OMNI_VENV", modal_src)
+        self.assertNotIn("SGLANG_OMNI_VENV", modal_src)
 
 
 class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
@@ -197,9 +174,6 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertIn("Japanese", boot["qwen_languages"])
             self.assertIn("backend_choices", boot["drama3_serving"])
             self.assertIn("native_models", boot["drama3_serving"])
-            self.assertIn("sglang_models", boot["drama3_serving"])
-            self.assertIn("comfy_models", boot["drama3_serving"])
-            self.assertIn("experts_choices", boot["drama3_serving"])
 
             for kind in ("transcribe", "align"):
                 response = client.post(f"/audio/api/{kind}", json={"source_path": "missing.wav"})
@@ -263,11 +237,11 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
 
             drama_srv_res = client.post(
                 "/audio/api/serving/drama3",
-                json={"backend": "comfyui", "comfy_experts": "in RAM"},
+                json={"backend": "comfyui", "model": "fp8"},
             )
             self.assertEqual(drama_srv_res.status_code, 200)
-            self.assertEqual(drama_srv_res.json()["backend"], "comfyui")
-            self.assertEqual(drama_srv_res.json()["comfy_experts"], "in RAM")
+            self.assertEqual(drama_srv_res.json()["backend"], "drama3_serve")
+            self.assertEqual(drama_srv_res.json()["model"], "fp8")
 
             upload_res = client.post(
                 "/audio/api/upload",

@@ -22,9 +22,11 @@ test("Cast keeps checked sound slots across filters and sends numeric take count
     if (attrs.id || attrs["aria-label"]) controls.set(attrs.id || attrs["aria-label"], el);
     return el;
   };
+  const openedSettings = [];
   const cast = createCast({
     state, $, h, NAME: /never/, scriptSpeakers: () => [], autoRunning: () => false,
     make: (...args) => calls.push(args), saveCastSettings: (body) => settings.push(body),
+    openCastGeneratorSettings: (which) => openedSettings.push(which),
   });
   cast.renderCastLists();
   assert.equal($("sound-batch-actions").children[0].disabled, true);
@@ -37,6 +39,7 @@ test("Cast keeps checked sound slots across filters and sends numeric take count
   selected.onclick();
   all.onclick();
   assert.deepEqual(calls, [["sounds", null, {slots: [2]}], ["sounds", null, {regenerate_all: true}]]);
+  state.project.cast_settings.voice_engine = "Drama 3";
   cast.renderGeneratorSettings();
   for (const key of ["voice_takes", "sound_takes", "music_takes"]) {
     const select = $(key);
@@ -45,6 +48,11 @@ test("Cast keeps checked sound slots across filters and sends numeric take count
     select.onchange({target: {value: "3"}});
   }
   assert.deepEqual(settings, [{voice_takes: 3}, {sound_takes: 3}, {music_takes: 3}]);
+  assert.equal($("voice-model-link").textContent, "Drama 3 ↗");
+  assert.equal($("sound-model-link").textContent, "Stable Audio 3 Medium ↗");
+  $("voice-model-link").onclick();
+  $("sound-model-link").onclick();
+  assert.deepEqual(openedSettings, ["voice", "sfx-settings"]);
 });
 
 test("Take history shows preview, score, automatic choice and manual selection separately", () => {

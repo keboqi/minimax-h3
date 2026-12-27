@@ -265,9 +265,26 @@ class Drama3NativeServer(SglangOmniServer):
         return f"drama3_serve:{self.settings.checkpoint}"
 
     @property
+    def _unified_manager(self):
+        if self.settings.endpoint_url:
+            return None
+        if os.getenv("H3_SERVE_UNIFIED", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return None
+        if os.getenv("H3_DRAMA3_NATIVE_PORT", "").strip():
+            return None
+        from h3_app.serve.client import H3ServeSettings, shared_h3_serve
+        from types import SimpleNamespace
+
+        rt = SimpleNamespace(script_dir=self.settings.script_dir, comfy_dir=self.settings.model_root.parent)
+        return shared_h3_serve(rt, H3ServeSettings.from_environment(rt))
+
+    @property
     def base_url(self) -> str:
         if self.settings.endpoint_url:
             return self.settings.endpoint_url
+        mgr = self._unified_manager
+        if mgr is not None:
+            return mgr.base_url
         return f"http://127.0.0.1:{self.settings.port}"
 
     def stage_reference(self, path: str | Path) -> Path:
@@ -305,10 +322,12 @@ class Drama3NativeServer(SglangOmniServer):
 
     def command(self) -> list[str]:
         python_bin = self._python_bin or Path(sys.executable)
-        entry = Path(__file__).with_name("drama3_native.py").resolve()
         cmd = [
             str(python_bin),
-            str(entry),
+            "-m",
+            "h3_app.serve",
+            "--model-kind",
+            "drama3",
             "--model-path",
             str(self.settings.model_dir),
             "--model-id",
@@ -377,6 +396,29 @@ class Drama3NativeServer(SglangOmniServer):
             atexit.register(self.stop)
             self._atexit_registered = True
 
+    def running(self) -> bool:
+        mgr = self._unified_manager
+        if mgr is not None:
+            return mgr.running() or mgr.healthy(timeout=0.5)
+        return super().running()
+
+    def release(self) -> None:
+        mgr = self._unified_manager
+        if mgr is not None:
+            if self.settings.sleep_mode == "auto":
+                mgr.sleep_model(self.settings.pin.repo)
+            else:
+                mgr.release_vram(unload=True)
+            return
+        super().release()
+
+    def stop(self) -> None:
+        mgr = self._unified_manager
+        if mgr is not None and self.process is None:
+            mgr.release_vram(unload=True)
+            return
+        super().stop()
+
     def ensure_ready(
         self,
         free_gpu: Callable[[], None],
@@ -395,6 +437,31 @@ class Drama3NativeServer(SglangOmniServer):
                 "Drama 3's FP8 checkpoint requires an SM89+ GPU and cannot run on A100. "
                 "Switch to NVFP4 (dangvansam/drama-3-nvfp4) in System -> Drama 3."
             )
+        mgr = self._unified_manager
+        if mgr is not None:
+            from .server import ensure_model
+
+            progress(f"Checking Drama 3 ({self.settings.pin.repo}) checkpoint")
+            ensure_model(self.settings, log=progress)
+            self.settings.media_dir.mkdir(parents=True, exist_ok=True)
+            mgr.ensure_model_ready(
+                model_id=self.settings.pin.repo,
+                kind="drama3",
+                model_path=self.settings.model_dir,
+                estimated_footprint_mib=self.settings.footprint_mib(),
+                free_gpu=free_gpu if evict else None,
+                progress=progress,
+                options={
+                    "max_streams": int(self.settings.max_seqs),
+                    "max_seq_len": int(self.settings.max_seq_len),
+                    "prefix_cache_entries": int(self.settings.prefix_cache_entries),
+                    "cuda_graphs": bool(self.settings.cuda_graphs),
+                    "cache_dir": str(self.settings.cache_dir),
+                },
+                allowed_media_dir=self.settings.media_dir,
+                require_triton=True,
+            )
+            return
         if self._python_bin is None:
             self._python_bin = resolve_drama3_native_python(
                 self.settings.script_dir,

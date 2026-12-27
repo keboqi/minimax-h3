@@ -28,10 +28,7 @@ from h3_app.capabilities import ENGINES
 from h3_app.jobs import JOBS, JobCancelled
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES,
-    BACKEND_COMFYUI,
     BACKEND_DRAMA3_SERVE,
-    BACKEND_SGLANG,
-    COMFY_EXPERTS_CHOICES,
     apply_drama3_settings_update,
     describe_drama3_settings,
     load_drama3_settings,
@@ -163,10 +160,8 @@ _DRAMA3_ERROR_MARKER = "\n\n**Could not apply change:** "
 _BACKEND_DESC = {
     BACKEND_DRAMA3_SERVE: (
         "Fast start · Parallel",
-        "Native single-process CUDA/Triton server for Drama 3 NVFP4 with fast bulk loading, prefix caching, and parallel batching.",
+        "Unified single-process h3-serve PyTorch/Triton engine for Drama 3 NVFP4 / FP8 with fast bulk loading, prefix caching, and continuous batching.",
     ),
-    BACKEND_SGLANG: ("Parallel", "Parallel batch generation across Soundstage, Voice Design, and Dubbing."),
-    BACKEND_COMFYUI: ("RAM offload", "Sequential chunk generation with optional expert offloading to RAM."),
 }
 _REMOTE_THUMB_MAX_BYTES = 2 * 1024 * 1024
 _ALLOWED_THUMB_MIMES = frozenset({"image/webp", "image/jpeg", "image/png"})
@@ -687,27 +682,22 @@ class SystemPageState:
             }
             for label, value in BACKEND_CHOICES
         ]
-        experts_choices = [
-            {"id": value, "label": label}
-            for label, value in COMFY_EXPERTS_CHOICES
-        ]
         summary_md = describe_drama3_settings(cfg)
         return {
             "backend": cfg.backend,
             "backend_label": cfg.backend_label,
             "model": cfg.active_model_key,
             "model_label": cfg.active_model_label,
-            "comfy_experts": cfg.comfy_experts,
-            "show_comfy_experts": cfg.backend == BACKEND_COMFYUI,
+            "show_comfy_experts": False,
             "backends": backends,
             "models": models,
-            "experts_choices": experts_choices,
+            "experts_choices": [],
             "summary": summary_md,
             "summary_plain": plain(summary_md),
             "is_a100": is_a100(),
         }
 
-    def update_drama3(self, backend: str, model: str, comfy_experts: str) -> dict[str, Any]:
+    def update_drama3(self, backend: str, model: str, comfy_experts: str = "") -> dict[str, Any]:
         _saved, status_md = apply_drama3_settings_update(
             backend, model, comfy_experts, store=self.services.store
         )

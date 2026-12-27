@@ -1,4 +1,4 @@
-"""Managed vLLM-Omni (`haru_vllm`) and GGUF (`haru_llama`) Haru dual-stem full-duplex serving."""
+"""Managed unified `h3-serve` (`haru_vllm`) and remote (`haru_llama`) Haru dual-stem full-duplex serving."""
 
 from __future__ import annotations
 
@@ -13,10 +13,7 @@ import os
 from pathlib import Path
 import random
 import re
-import signal
-import socket
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -25,15 +22,14 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 import requests
 import websocket
-import yaml
 
 from h3_app import audio_tools, gpu_runtime
 from h3_app.audio import pcm
 from h3_app.config import RuntimeConfig
+from h3_app.drama3.serving import checkpoint as host_checkpoint
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, JobCancelled, check_cancelled
 from h3_app.workers import env as worker_env
-from h3_app.workers import vllm_omni as omni_worker
 from h3_gpu import (
     CPU_ONLY_MESSAGE,
     HARU_DEFAULT_CONTEXT_TOKENS,
@@ -44,16 +40,6 @@ from h3_gpu import (
     is_cpu_only,
     is_large_vram_gpu,
     normalize_haru_context_tokens,
-)
-from h3_requirements import (
-    VLLM_OMNI_PYTHON,
-    VLLM_OMNI_READY_MARKER,
-    VLLM_OMNI_REF as _DEFAULT_VLLM_OMNI_REF,
-    VLLM_OMNI_SMOKE,
-    VLLM_OMNI_VERSION,
-    vllm_omni_fingerprint,
-    vllm_omni_install_commands,
-    vllm_omni_ref,
 )
 
 from . import amphion_serving, fish_realtime_serving, gemini_live_serving
@@ -209,13 +195,6 @@ def ensure_haru_checkpoint_local(
             marker.write_text(f"{repo_id}\n", encoding="utf-8")
     return target
 
-HARU_VLLM_PYTHON = VLLM_OMNI_PYTHON
-HARU_VLLM_VERSION = VLLM_OMNI_VERSION
-HARU_VLLM_REF = os.getenv("H3_VLLM_OMNI_REF", _DEFAULT_VLLM_OMNI_REF)
-HARU_VLLM_READY_MARKER = VLLM_OMNI_READY_MARKER
-HARU_VLLM_SMOKE = VLLM_OMNI_SMOKE
-HARU_SLEEP_STAGE_OVERRIDES = omni_worker.sleep_stage_overrides((0,))
-
 MIN_SCENE_FRAMES = 75  # ~10.0 s absolute floor before checking natural pause
 CHAPTER_END_PAUSE_FRAMES = 10  # ~1.33 s genuine end-of-chapter mutual silence before target_duration_s
 GRACE_WRAP_UP_SECONDS = 10.0  # grace past target_duration_s to wait for a natural pause
@@ -230,21 +209,16 @@ WRAP_UP_RESCUE_TARGET_S = 15  # short wrap-up leg after rewinding a hard-cap mid
 AUDIO_EVENT_TYPES = frozenset({"response.output_audio.delta", "response.audio.delta", "output_audio_frame"})
 _TRANSCRIPT_EVENT_TYPES = frozenset({"response.output_audio_transcript.delta", "response.output_text.delta"})
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-_STARTUP_POLL_SECONDS = 1.0
+_ACTIVE_HARU_H3_SERVE_URL: str | None = None
 
 
-def select_deploy_config_name(model_path: str) -> str:
-    """Pick the matching bundled `vllm_omni/deploy` preset for `Haru-122B-NVFP4`, `Haru-122B`, or `Haru-4B`."""
-    low = str(model_path or "").lower()
-    if "122b" in low and "nvfp4" in low:
-        return "haru_122b_nvfp4"
-    if "122b" in low:
-        return "haru_122b"
-    return "haru"
+def _set_active_haru_h3_serve_url(url: str | None) -> None:
+    global _ACTIVE_HARU_H3_SERVE_URL
+    _ACTIVE_HARU_H3_SERVE_URL = url
 
 
 def haru_data_dir(runtime: RuntimeConfig | None = None) -> Path:
-    """Return the persistent directory holding Haru vLLM-Omni compile/JIT caches."""
+    """Return the persistent directory holding Haru compile/JIT caches."""
     configured = os.getenv("H3_PODCAST_HARU_DATA", "").strip()
     if configured:
         return Path(configured)
@@ -253,74 +227,16 @@ def haru_data_dir(runtime: RuntimeConfig | None = None) -> Path:
     return Path("haru-serving")
 
 
-def _haru_cache_env(data_dir: Path) -> dict[str, str]:
-    """Build persistent per-GPU-profile cache env vars for vLLM-Omni Haru.
-
-    Keeps vLLM's torch.compile/Inductor artifacts, FlashInfer JIT modules, Triton
-    kernels, and CUDA driver PTX/CUBIN caches on persistent storage so machine or
-    container restarts reuse compiled artifacts instead of rebuilding from scratch.
-    """
-    profile = gpu_profile()
-    cache_dir = Path(data_dir) / "cache"
-    if profile != "default":
-        cache_dir = cache_dir / profile
-    for sub in HARU_CACHE_SUBDIRS:
-        (cache_dir / sub).mkdir(parents=True, exist_ok=True)
-    return {
-        "TRITON_CACHE_DIR": str(cache_dir / "triton"),
-        "TORCHINDUCTOR_CACHE_DIR": str(cache_dir / "torchinductor"),
-        "TORCHINDUCTOR_FX_GRAPH_CACHE": os.getenv("TORCHINDUCTOR_FX_GRAPH_CACHE", "1"),
-        "CUDA_CACHE_PATH": str(cache_dir / "cuda"),
-        "CUDA_CACHE_MAXSIZE": os.getenv("CUDA_CACHE_MAXSIZE", HARU_CUDA_CACHE_MAXSIZE_BYTES),
-        "FLASHINFER_WORKSPACE_BASE": str(cache_dir / "flashinfer"),
-        "VLLM_CACHE_ROOT": str(cache_dir / "vllm"),
-        "XDG_CACHE_HOME": str(cache_dir / "xdg"),
-    }
-
-
-def _haru_vllm_env(venv: Path) -> dict[str, str]:
-    env = worker_env.worker_env()
-    env["PATH"] = str(Path(venv) / "bin") + os.pathsep + os.environ.get("PATH", "")
-    env["VLLM_OMNI_TARGET_DEVICE"] = "cuda"
-    env.update(worker_env.compiler_env(env))
-    env.update(worker_env.cuda_toolkit_env(env, venv=Path(venv)))
-    return env
-
-
-def _haru_vllm_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    ref = vllm_omni_ref(os.getenv("H3_VLLM_OMNI_REF", HARU_VLLM_REF))
-    return vllm_omni_install_commands(venv, uv=uv, omni_ref=ref)
-
-
-def prepare_haru_vllm_env(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None] = print) -> Path:
-    """Ensure the shared vLLM-Omni (`vllm-omni-venv`) environment is installed and ready."""
-    return _prepare_haru_vllm_venv(runtime, log_path, report=report)
-
-
-def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None]) -> Path:
-    venv = omni_worker.shared_vllm_omni_venv(
-        runtime.script_dir,
-        primary_env="H3_PODCAST_HARU_VENV",
-        fallback_env="H3_VLLM_OMNI_VENV",
-    )
-    ref = vllm_omni_ref(os.getenv("H3_VLLM_OMNI_REF", HARU_VLLM_REF))
-    worker_env.prepare_venv(
-        venv,
-        log_path,
-        name="vllm_omni",
-        label="vLLM-Omni (Haru)",
-        fingerprint=vllm_omni_fingerprint(omni_ref=ref),
-        ready_marker=HARU_VLLM_READY_MARKER,
-        install_commands=_haru_vllm_install_commands,
-        timeout=2400,
-        env=_haru_vllm_env(venv),
-        report=report,
-    )
-    return venv
+def _available_host_ram_gib() -> float | None:
+    """Return cgroup-aware available Linux host RAM in GiB, or `None` when unavailable."""
+    try:
+        return float(host_checkpoint.available_ram()) / float(1024 ** 3)
+    except Exception:
+        return None
 
 
 def _haru_model_weight_gib(model_path: str) -> float:
-    """Estimated GPU weight footprint in GiB that Level-1 sleep offloads to CPU RAM."""
+    """Estimated GPU weight footprint in GiB that sleep offloads to pinned CPU RAM."""
     key = resolve_haru_checkpoint_key(model_path)
     if key is not None and key in HARU_CHECKPOINTS:
         return float(HARU_CHECKPOINTS[key][2])
@@ -335,8 +251,8 @@ def _haru_model_weight_gib(model_path: str) -> float:
 
 
 def _can_sleep_in_host_ram(model_path: str) -> bool:
-    """True when available host/container RAM can safely hold Level-1 offloaded Haru weights."""
-    avail_gib = omni_worker.available_host_ram_gib()
+    """True when available host/container RAM can safely hold offloaded Haru weights."""
+    avail_gib = _available_host_ram_gib()
     if avail_gib is None:
         return True
     weight_gib = _haru_model_weight_gib(model_path)
@@ -407,354 +323,6 @@ def _kv_cache_bytes_for_gpu(
     if gpu_total_gib >= 130.0:
         return 24 * (1024 ** 3)
     return None
-
-
-def _estimate_stage_gpu_memory_utilization(
-    *,
-    model_hint: str,
-    kv_cache_bytes: int,
-    gpu_total_gib: float | None,
-    tensor_parallel_size: int = 1,
-    orig_util: float | None = None,
-) -> float | None:
-    """Compute a realistic startup `gpu_memory_utilization` threshold when `kv_cache_memory_bytes` bounds KV cache.
-
-    In vLLM v1, setting `kv_cache_memory_bytes` allocates only that fixed KV-cache pool (ignoring
-    `gpu_memory_utilization` for KV sizing) and disables extensible KV auto-sizing, while
-    `request_memory()` still verifies `free_memory >= total_memory * gpu_memory_utilization` at
-    worker init (defaulting to 0.92 if omitted). Sizing `gpu_memory_utilization` to Haru's actual
-    per-GPU footprint prevents large-VRAM GPUs (H200/B200/B300) from demanding 92-95% of VRAM to be
-    free on startup.
-    """
-    if gpu_total_gib is None or gpu_total_gib <= 0:
-        return None
-    tp = max(1, int(tensor_parallel_size or 1))
-    low = str(model_hint or "").lower()
-    if "4b" in low or low in {"haru", "haru.yaml"}:
-        weight_gib = 10.0
-        overhead_gib = 3.0
-    elif "122b" in low and "nvfp4" not in low:
-        weight_gib = 244.0
-        overhead_gib = 6.0
-    else:
-        weight_gib = 76.5
-        overhead_gib = 6.0
-    kv_gib = max(0.0, float(kv_cache_bytes) / float(1024 ** 3))
-    needed_gib = (weight_gib / tp) + kv_gib + overhead_gib
-    cap = min(0.92, float(orig_util)) if (orig_util is not None and 0 < orig_util <= 1.0) else 0.92
-    return round(max(0.10, min(cap, needed_gib / float(gpu_total_gib))), 2)
-
-
-def build_parallel_deploy_config(
-    base_yaml: Path,
-    target_yaml: Path,
-    *,
-    max_parallel_scenes: int = MAX_PARALLEL_SCENES,
-    gpu_total_gib: float | None = None,
-    max_model_len: int | None = None,
-    model_path: str | None = None,
-) -> Path:
-    """Tune a bundled `vllm_omni` Haru deploy YAML for parallel sessions, context window, and bounded VRAM.
-
-    Always sets an explicit `kv_cache_memory_bytes` pool (8 GiB on 96 GB GPUs, 24–48 GiB on
-    `H200` / `B200` / `B300`) and sizes `gpu_memory_utilization` to Haru's actual per-GPU footprint
-    so native presets (`haru_122b_nvfp4.yaml` / `haru_122b.yaml` with `gpu_memory_utilization: 0.95`)
-    do not claim all GPU VRAM (e.g. ~170 GiB on a 180 GiB B200). On high-VRAM GPUs, also unlocks
-    larger context windows (up to 128K on H200 and 256K on B200/B300) and reserves 2× CFG sequence
-    slots so parallel duplex batches do not suffer KV/DeltaNet preemption or silent PAD stalls.
-    """
-    par = max(1, min(MAX_PARALLEL_SCENES, int(max_parallel_scenes)))
-    env_max_len = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
-    custom_max_len: int | None = None
-    if env_max_len or max_model_len is not None:
-        raw_ctx: Any = env_max_len if env_max_len else max_model_len
-        custom_max_len = clamp_haru_context_tokens(raw_ctx, gpu_total_gib=gpu_total_gib, enforce_gpu_cap=True)
-
-    env_kv_bytes = _env_kv_cache_bytes()
-    custom_kv_bytes = _kv_cache_bytes_for_gpu(gpu_total_gib, max_model_len=custom_max_len)
-
-    data = yaml.safe_load(Path(base_yaml).read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        return base_yaml
-
-    stages = data.get("stages")
-    has_unbounded_kv = isinstance(stages, list) and any(
-        isinstance(stage, dict) and not stage.get("kv_cache_memory_bytes")
-        for stage in stages
-    )
-    if par <= 1 and custom_max_len is None and custom_kv_bytes is None and not has_unbounded_kv:
-        return base_yaml
-
-    target_sessions = par * 2
-    # On large-VRAM GPUs (H200/B200/B300), reserve 2× CFG slots per duplex session so Stage-0 schedules
-    # conditional + unconditional passes in lockstep without splitting or preempting active streams.
-    target_num_seqs = target_sessions * 2 if (gpu_total_gib is not None and gpu_total_gib >= 130.0) else target_sessions
-
-    raised_context = False
-    if isinstance(stages, list):
-        for stage in stages:
-            if not isinstance(stage, dict):
-                continue
-            orig_max_len = int(stage.get("max_model_len") or 0)
-            if custom_max_len is not None and orig_max_len > 0 and custom_max_len > orig_max_len:
-                raised_context = True
-
-    duplex = data.setdefault("duplex_session", {})
-    if isinstance(duplex, dict):
-        orig_sessions = int(duplex.get("max_sessions") or 2)
-        # Native vllm-omni 122B presets default to 96-128 concurrent 4K-8K sessions; cap oversized
-        # session slots to our active concurrency so Mamba/GDN states and CUDA graphs stay bounded.
-        cap_sessions = raised_context or orig_sessions > MAX_PARALLEL_SCENES * 2
-        duplex["max_sessions"] = target_sessions if (cap_sessions and orig_sessions > target_sessions) else max(orig_sessions, target_sessions)
-
-    model_hint = str(model_path or Path(base_yaml).stem)
-    if isinstance(stages, list):
-        for stage in stages:
-            if not isinstance(stage, dict):
-                continue
-            orig_seqs = max(1, int(stage.get("max_num_seqs") or 2))
-            cap_seqs = raised_context or orig_seqs > MAX_PARALLEL_SCENES * 2
-            if cap_seqs and orig_seqs > target_num_seqs:
-                stage["max_num_seqs"] = target_num_seqs
-            elif target_num_seqs > orig_seqs:
-                stage["max_num_seqs"] = target_num_seqs
-            if custom_max_len is not None:
-                stage["max_model_len"] = custom_max_len
-
-            # Native vllm-omni haru_122b_nvfp4.yaml / haru_122b.yaml omit kv_cache_memory_bytes and
-            # set gpu_memory_utilization=0.95/0.90, which makes vLLM pre-allocate ~95% of total VRAM
-            # (e.g. ~170 GiB on a 180 GiB B200). Always write an explicit kv_cache_memory_bytes cap.
-            orig_kv = int(stage.get("kv_cache_memory_bytes") or 0)
-            if env_kv_bytes is not None:
-                stage["kv_cache_memory_bytes"] = env_kv_bytes
-            elif custom_kv_bytes is not None:
-                stage["kv_cache_memory_bytes"] = max(orig_kv, custom_kv_bytes)
-            elif orig_kv <= 0:
-                stage["kv_cache_memory_bytes"] = DEFAULT_HARU_KV_CACHE_BYTES
-
-            final_kv = int(stage.get("kv_cache_memory_bytes") or 0)
-            if final_kv > 0:
-                raw_util = stage.get("gpu_memory_utilization")
-                orig_util = float(raw_util) if isinstance(raw_util, (int, float)) else None
-                sized_util = _estimate_stage_gpu_memory_utilization(
-                    model_hint=model_hint,
-                    kv_cache_bytes=final_kv,
-                    gpu_total_gib=gpu_total_gib,
-                    tensor_parallel_size=int(stage.get("tensor_parallel_size") or 1),
-                    orig_util=orig_util,
-                )
-                if sized_util is not None:
-                    stage["gpu_memory_utilization"] = sized_util
-                else:
-                    stage.pop("gpu_memory_utilization", None)
-
-    target_yaml = Path(target_yaml)
-    target_yaml.parent.mkdir(parents=True, exist_ok=True)
-    target_yaml.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    return target_yaml
-
-
-def _resolve_deploy_config_path(
-    venv: Path,
-    model_path: str,
-    *,
-    logs_dir: Path | None = None,
-    max_model_len: int | None = None,
-) -> Path:
-    override = os.getenv("H3_PODCAST_HARU_DEPLOY_CONFIG", "").strip()
-    if override:
-        path = Path(override)
-        if not path.is_file():
-            raise H3Error(f"Custom Haru deploy config not found: {path}")
-        return path
-    deploy_name = select_deploy_config_name(model_path)
-    python = str(venv / "bin" / "python")
-    resolve_script = (
-        "import pathlib, vllm_omni; "
-        f"print(pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy' / {deploy_name + '.yaml'!r})"
-    )
-    try:
-        out = subprocess.check_output(
-            [python, "-c", resolve_script],
-            env=_haru_vllm_env(venv),
-            text=True,
-            timeout=30,
-        ).strip()
-    except Exception as exc:
-        raise H3Error(f"Could not resolve vllm_omni deploy config '{deploy_name}': {exc}") from exc
-    path = Path(out)
-    if not path.is_file():
-        raise H3Error(f"vllm_omni deploy config not found at {path}")
-
-    raw_max_par = os.getenv("H3_PODCAST_HARU_MAX_PARALLEL", str(MAX_PARALLEL_SCENES)).strip()
-    try:
-        max_par = max(1, min(MAX_PARALLEL_SCENES, int(raw_max_par)))
-    except ValueError:
-        max_par = MAX_PARALLEL_SCENES
-    gpu_total_gib = current_gpu_total_gib()
-    eff_ctx = effective_haru_max_model_len(max_model_len, gpu_total_gib=gpu_total_gib, remote=False)
-    needs_tuning = (
-        max_par > 1
-        or deploy_name != "haru"
-        or eff_ctx != HARU_DEFAULT_CONTEXT_TOKENS
-        or (gpu_total_gib is not None and gpu_total_gib >= 130.0)
-        or bool(os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip())
-        or bool(os.getenv("H3_PODCAST_HARU_KV_CACHE_GIB", "").strip())
-    )
-    if needs_tuning and logs_dir is not None:
-        tier = f"_vram{int(gpu_total_gib)}g" if (gpu_total_gib is not None and gpu_total_gib >= 130.0) else ""
-        ctx_tag = f"_ctx{eff_ctx}" if eff_ctx != HARU_DEFAULT_CONTEXT_TOKENS else ""
-        tuned = logs_dir / f"{path.stem}_parallel{max_par}{tier}{ctx_tag}.yaml"
-        return build_parallel_deploy_config(
-            path,
-            tuned,
-            max_parallel_scenes=max_par,
-            gpu_total_gib=gpu_total_gib,
-            max_model_len=eff_ctx,
-            model_path=model_path,
-        )
-    return path
-
-
-def _ensure_haru_checkpoint(
-    venv: Path,
-    model_path: str,
-    log_path: Path,
-    *,
-    models_root: Path | None = None,
-    hf_token: str | None = None,
-    report: Callable[[str], None] = lambda _m: None,
-) -> str:
-    """Resolve a pre-downloaded Haru checkpoint or download it before `vllm serve` starts."""
-    from contextlib import nullcontext
-    from h3_models import hub_snapshot_bytes, ram_directory
-
-    if Path(model_path).is_dir():
-        return str(Path(model_path).resolve())
-    key = resolve_haru_checkpoint_key(model_path)
-    repo_id = HARU_CHECKPOINTS[key][0] if key is not None else model_path
-    persistent = haru_checkpoint_dir(repo_id, models_root)
-    if persistent is not None:
-        if persistent.is_symlink() and not persistent.exists():
-            persistent.unlink()
-        if (persistent / HARU_COMPLETE_MARKER).is_file():
-            report(f"Using cached Haru checkpoint at {persistent}")
-            return str(persistent.resolve())
-
-    # Only redirect downloads to `local_dir` when `H3_PODCAST_HARU_MODELS` is explicitly
-    # configured (e.g. Modal where `HF_HOME=/tmp/hf` is ephemeral), or when resuming a
-    # partial background RAM-disk preload into `persistent`. On regular hosts, keep using
-    # the standard HF Hub cache so existing cached checkpoints are never re-downloaded.
-    use_persistent_dir = bool(os.getenv("H3_PODCAST_HARU_MODELS", "").strip()) and persistent is not None
-    has_bg_activity = bool(
-        persistent is not None
-        and (persistent.is_symlink() or (persistent.parent / f".{persistent.name}.lock").exists())
-    )
-
-    def _run_download(use_local: bool) -> str:
-        python = str(venv / "bin" / "python")
-        with tempfile.NamedTemporaryFile(prefix="haru-snap-", suffix=".txt", delete=False) as tf:
-            out_marker = Path(tf.name)
-        try:
-            env = _haru_vllm_env(venv)
-            env["HF_XET_HIGH_PERFORMANCE"] = "1"
-            env["HF_HUB_OFFLINE"] = "0"
-            env["TRANSFORMERS_OFFLINE"] = "0"
-            if hf_token:
-                env["HF_TOKEN"] = hf_token
-            if use_local and persistent is not None:
-                persistent.mkdir(parents=True, exist_ok=True)
-                marker_file = persistent / HARU_COMPLETE_MARKER
-                cache_dir = persistent / ".hf_cache"
-                script = (
-                    "import shutil; from pathlib import Path; "
-                    "from huggingface_hub import snapshot_download; "
-                    f"cache_dir = Path({str(cache_dir)!r}); "
-                    "try: "
-                    f"p = snapshot_download(repo_id={repo_id!r}, local_dir={str(persistent)!r}, cache_dir=str(cache_dir)); "
-                    "finally: "
-                    "shutil.rmtree(cache_dir, ignore_errors=True); "
-                    f"shutil.rmtree(Path({str(persistent / '.cache')!r}), ignore_errors=True); "
-                    "shutil.rmtree(Path.home() / '.cache' / 'huggingface' / 'xet', ignore_errors=True); "
-                    f"Path({str(marker_file)!r}).write_text({repo_id!r} + '\\n', encoding='utf-8'); "
-                    f"Path({str(out_marker)!r}).write_text(p, encoding='utf-8'); "
-                    "print('Snapshot ready:', p, flush=True)"
-                )
-            else:
-                script = (
-                    "from pathlib import Path; "
-                    "from huggingface_hub import snapshot_download; "
-                    f"p = snapshot_download(repo_id={repo_id!r}); "
-                    f"Path({str(out_marker)!r}).write_text(p, encoding='utf-8'); "
-                    "print('Snapshot ready:', p, flush=True)"
-                )
-            label = repo_id.rsplit("/", 1)[-1] or "Haru"
-            report(f"Downloading / verifying {label} checkpoint from Hugging Face…")
-            worker_env.run_process(
-                [python, "-c", script],
-                log_path,
-                timeout=3600,
-                env=env,
-                label=f"Haru download ({label})",
-                report=report,
-            )
-            resolved = out_marker.read_text(encoding="utf-8").strip()
-            if resolved and Path(resolved).is_dir():
-                return resolved
-            return repo_id
-        finally:
-            out_marker.unlink(missing_ok=True)
-
-    if persistent is not None and (use_persistent_dir or has_bg_activity):
-        persistent.parent.mkdir(parents=True, exist_ok=True)
-        with worker_env.setup_lock(persistent.parent / f".{persistent.name}.lock"):
-            if persistent.is_symlink() and not persistent.exists():
-                persistent.unlink()
-            if (persistent / HARU_COMPLETE_MARKER).is_file():
-                report(f"Using cached Haru checkpoint at {persistent}")
-                return str(persistent.resolve())
-            resuming_ram = persistent.is_symlink()
-            if resuming_ram and key is not None:
-                download_gb = HARU_CHECKPOINTS[key][2]
-                size = hub_snapshot_bytes(repo_id, None, hf_token) or int(download_gb * 1e9)
-                ram_ctx = ram_directory(persistent, size, log=report, new=False)
-            else:
-                ram_ctx = nullcontext()
-            with ram_ctx:
-                return _run_download(use_persistent_dir or resuming_ram)
-
-    return _run_download(False)
-
-
-def _vllm_serve_command(
-    vllm_bin: str | Path,
-    model_path: str,
-    deploy_yaml: str | Path,
-    port: int,
-    *,
-    stage_init_timeout: int = HARU_STAGE_INIT_TIMEOUT_S,
-    enable_sleep_mode: bool = False,
-) -> list[str]:
-    timeout = max(300, int(stage_init_timeout))
-    cmd = [
-        str(vllm_bin),
-        "serve",
-        str(model_path),
-        "--omni",
-        "--deploy-config",
-        str(deploy_yaml),
-        "--stage-init-timeout",
-        str(timeout),
-        "--init-timeout",
-        str(timeout),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(int(port)),
-    ]
-    if enable_sleep_mode:
-        cmd.extend(["--stage-overrides", HARU_SLEEP_STAGE_OVERRIDES])
-    return cmd
 
 
 COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
@@ -828,6 +396,8 @@ class HaruServerConfig:
                 http_scheme = "https" if parsed.scheme == "wss" else "http"
                 return urlunsplit((http_scheme, parsed.netloc, parsed.path, "", "")).rstrip("/")
             return self.endpoint_url.rstrip("/")
+        if self.backend == "haru_vllm" and _ACTIVE_HARU_H3_SERVE_URL:
+            return _ACTIVE_HARU_H3_SERVE_URL
         return f"http://127.0.0.1:{self.port}"
 
     @property
@@ -860,8 +430,11 @@ class ManagedHaruServer:
         self._lock = threading.RLock()
         self.sleeping = False
         self._sleep_enabled = False
+        self._h3_serve_url: str | None = None
 
     def running(self) -> bool:
+        if self._h3_serve_url is not None:
+            return not self.sleeping and self.healthy(timeout=1.0)
         return self.process is not None and self.process.poll() is None
 
     def healthy(self, timeout: float = 2.0) -> bool:
@@ -968,281 +541,146 @@ class ManagedHaruServer:
                 "Start the server (or switch to managed haru_vllm on Linux) and retry."
             )
 
-        # Managed local vLLM-Omni (`haru_vllm`) launch on Linux/Colab.
+        # Managed local `haru_vllm` launch via unified `h3-serve`.
         with self._lock:
             if self.healthy():
                 return
-            if os.name != "posix":
-                raise H3Error(
-                    f"Managed local haru_vllm requires Linux; configure a remote haru_vllm / haru_llama URL "
-                    f"(currently {self.config.base_url}) to render from this host."
-                )
 
-            if evict_others:
-                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and ZONOS3-Small before loading Haru")
-                free_gpu()
-                audio_tools.stop()
-                from h3_app.audio.serving import zonos3_client
-                from h3_app.drama3.serving import server as drama_server
+            from h3_app.serve.client import shared_h3_serve
 
-                drama_server.release_all()
-                zonos3_client.release_zonos3_for_job("podcast_haru")
-
-            logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            setup_log = logs_dir / f"haru-vllm-setup-{time.strftime('%Y%m%d-%H%M%S')}.log"
-            report("Preparing vLLM-Omni (haru_vllm) environment for Haru")
-            venv = _prepare_haru_vllm_venv(self.runtime, setup_log, report=report)
-            vllm_bin = venv / "bin" / "vllm"
-            if not vllm_bin.is_file():
-                raise H3Error(f"vLLM CLI not found at {vllm_bin}.")
-
-            deploy_yaml = _resolve_deploy_config_path(
-                venv,
-                self.config.model_path,
-                logs_dir=logs_dir,
-                max_model_len=self.config.max_model_len,
-            )
-            download_log = logs_dir / f"haru-download-{time.strftime('%Y%m%d-%H%M%S')}.log"
-            resolved_model = _ensure_haru_checkpoint(
-                venv,
-                self.config.model_path,
-                download_log,
-                models_root=self.runtime.comfy_dir / "models",
-                hf_token=hf_token,
-                report=report,
-            )
-
-            self.log_path = logs_dir / f"haru-vllm-{time.strftime('%Y%m%d-%H%M%S')}.log"
-            self._log = self.log_path.open("ab", buffering=0)
-
-            sleep_enabled = self.config.sleep_mode == "auto" and _can_sleep_in_host_ram(self.config.model_path)
-            if self.config.sleep_mode == "auto" and not sleep_enabled:
-                avail_gib = omni_worker.available_host_ram_gib()
-                weight_gib = _haru_model_weight_gib(self.config.model_path)
-                need_gib = weight_gib + max(8.0, weight_gib * 0.12)
-                avail_label = f"{avail_gib:.1f}" if avail_gib is not None else "unknown"
-                print(
-                    f"[podcast:haru] Disabling vLLM-Omni Level-1 sleep: {avail_label} GiB host RAM available, "
-                    f"model needs ~{need_gib:.0f} GiB (~{weight_gib:.0f} GiB weights + headroom); "
-                    "will stop server on evict instead.",
-                    flush=True,
-                )
-
-            stage_timeout = max(300, int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", str(HARU_STAGE_INIT_TIMEOUT_S)) or HARU_STAGE_INIT_TIMEOUT_S))
-            cmd = _vllm_serve_command(
-                vllm_bin,
-                resolved_model,
-                deploy_yaml,
-                self.config.port,
-                stage_init_timeout=stage_timeout,
-                enable_sleep_mode=sleep_enabled,
-            )
-
-            env = _haru_vllm_env(venv)
-            env.update(_haru_cache_env(haru_data_dir(self.runtime)))
-            env["HF_XET_HIGH_PERFORMANCE"] = "1"
-            if sleep_enabled:
-                env["VLLM_SERVER_DEV_MODE"] = "1"
-            if Path(resolved_model).is_dir():
-                env["HF_HUB_OFFLINE"] = "1"
+            direct_dir = Path(self.config.model_path).expanduser()
+            if direct_dir.is_dir():
+                model_dir = direct_dir.resolve()
             else:
-                env["HF_HUB_OFFLINE"] = "0"
-                env["TRANSFORMERS_OFFLINE"] = "0"
-            if hf_token:
-                env["HF_TOKEN"] = hf_token
-
-            model_label = self.config.model_path.rsplit("/", 1)[-1] or "Haru"
-            print(f"[podcast:haru] Launching: {' '.join(cmd)}", flush=True)
-            print(f"[podcast:haru] Server log: {self.log_path}", flush=True)
-            report(f"Starting haru_vllm {model_label} ({deploy_yaml.stem}) on port {self.config.port}…")
-            self.process = subprocess.Popen(
-                cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=self._log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            self._sleep_enabled = sleep_enabled
-
-            started = time.monotonic()
-            last_console_report = 0.0
-            deadline = started + max(stage_timeout + 120.0, 1800.0)
-            while time.monotonic() < deadline:
-                check_cancelled()
-                if self.process.poll() is not None:
-                    tail = self.startup_error_excerpt(60)
-                    raise H3Error(
-                        f"haru_vllm {model_label} server exited early (code {self.process.returncode}).\n"
-                        f"Log ({self.log_path}):\n{tail}"
+                ckpt_key = resolve_haru_checkpoint_key(self.config.model_path)
+                if ckpt_key is not None:
+                    model_dir = ensure_haru_checkpoint_local(
+                        ckpt_key,
+                        self.runtime.comfy_dir / "models",
+                        token=hf_token,
+                        log=report,
                     )
-                if self.healthy(timeout=1.5):
-                    self.sleeping = False
-                    gpu_runtime.persist_caches()
-                    elapsed = time.monotonic() - started
-                    print(f"[podcast:haru] {model_label} ready after {elapsed:.0f}s at {self.config.base_url}/v1/realtime?duplex=1", flush=True)
-                    report(f"haru_vllm {model_label} ready after {elapsed:.0f}s")
-                    return
-                elapsed = time.monotonic() - started
-                latest = self.last_log_line()
-                msg = f"Starting haru_vllm {model_label} ({elapsed:.0f}s): {latest}" if latest else f"Starting haru_vllm {model_label} ({elapsed:.0f}s)…"
-                report(msg)
-                if elapsed - last_console_report >= 15.0:
-                    print(f"[podcast:haru] {msg}", flush=True)
-                    last_console_report = elapsed
-                time.sleep(_STARTUP_POLL_SECONDS)
-            self.stop()
-            raise H3Error(f"Timed out waiting for haru_vllm {model_label} server.\n{self.log_tail(30)}")
+                else:
+                    from huggingface_hub import snapshot_download
+
+                    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", self.config.model_path).strip("_") or "haru_custom"
+                    model_dir = (haru_models_root(self.runtime.comfy_dir / "models") / slug).resolve()
+                    if not (model_dir / "config.json").is_file():
+                        model_dir.mkdir(parents=True, exist_ok=True)
+                        snapshot_download(
+                            repo_id=self.config.model_path,
+                            local_dir=str(model_dir),
+                            token=hf_token or None,
+                        )
+
+            est_mib = _haru_model_weight_gib(self.config.model_path) * 1024.0
+            mgr = shared_h3_serve(self.runtime)
+            report(f"Loading {self.config.model_path} into unified h3-serve…")
+            mgr.ensure_model_ready(
+                model_id=self.config.model_path,
+                kind="haru",
+                model_path=model_dir,
+                estimated_footprint_mib=est_mib,
+                options={
+                    "max_sessions": 8,
+                    "max_seq_len": int(self.config.max_model_len),
+                },
+                free_gpu=(free_gpu if evict_others else None),
+                progress=report,
+                require_triton=False,
+            )
+            self._h3_serve_url = mgr.base_url
+            _set_active_haru_h3_serve_url(mgr.base_url)
+            self.sleeping = False
+            self._sleep_enabled = self.config.sleep_mode == "auto" and _can_sleep_in_host_ram(self.config.model_path)
+            gpu_runtime.persist_caches()
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
-        """Offload Haru weights to host RAM via vLLM-Omni sleep when enabled and RAM allows, else stop cleanly."""
+        """Offload Haru weights to pinned host RAM via `h3-serve` `/sleep` when enabled and RAM allows."""
         with self._lock:
             if self.sleeping:
                 return True
-            if self.running() and not self.config.endpoint_url:
-                if self.config.sleep_mode == "auto" and self._sleep_enabled:
-                    if _can_sleep_in_host_ram(self.config.model_path):
-                        if omni_worker.sleep_vllm_omni(
-                            self.config.base_url,
-                            stage_ids=(0,),
-                            level=1,
-                            timeout=180.0,
-                            post=requests.post,
-                        ):
-                            self.sleeping = True
-                            _invalidate_health_cache(self.config.base_url)
-                            print("[podcast:haru] Haru weights offloaded to host RAM (vLLM-Omni Level-1 sleep)", flush=True)
-                            report("Haru weights offloaded to host RAM (vLLM-Omni sleep)")
-                            return True
-                        print("[podcast:haru] vLLM-Omni Level-1 sleep failed; falling back to stopping server", flush=True)
-                        self._sleep_enabled = False
-                    else:
-                        avail_gib = omni_worker.available_host_ram_gib()
-                        weight_gib = _haru_model_weight_gib(self.config.model_path)
-                        need_gib = weight_gib + max(8.0, weight_gib * 0.12)
-                        avail_label = f"{avail_gib:.1f}" if avail_gib is not None else "unknown"
-                        print(
-                            f"[podcast:haru] Skipping vLLM-Omni Level-1 sleep: {avail_label} GiB host RAM available, "
-                            f"needs ~{need_gib:.0f} GiB; stopping server instead.",
-                            flush=True,
-                        )
-                self.stop()
-                _invalidate_health_cache(self.config.base_url)
-                report("Stopped managed haru_vllm server and freed VRAM (weights stay cached on disk)")
-                return True
-            if self.config.endpoint_url and self.config.sleep_mode != "off":
-                if omni_worker.sleep_vllm_omni(
-                    self.config.base_url,
-                    stage_ids=(0,),
-                    level=1,
-                    timeout=180.0,
-                    post=requests.post,
-                ):
+            if self._h3_serve_url is not None and not self.config.endpoint_url:
+                from h3_app.serve.client import shared_h3_serve
+
+                mgr = shared_h3_serve(self.runtime)
+                if self.config.sleep_mode == "auto" and self._sleep_enabled and _can_sleep_in_host_ram(self.config.model_path):
+                    mgr.sleep_model(self.config.model_path)
                     self.sleeping = True
                     _invalidate_health_cache(self.config.base_url)
-                    report("Remote Haru server offloaded to host RAM (sleep mode)")
+                    report("Haru weights offloaded to pinned host RAM (h3-serve <0.5s wake)")
                     return True
+                self.stop()
+                _invalidate_health_cache(self.config.base_url)
+                report("Unloaded Haru from h3-serve and freed VRAM (weights stay cached on disk)")
+                return True
+            if self.config.endpoint_url and self.config.sleep_mode != "off":
+                try:
+                    resp = requests.post(
+                        f"{self.config.base_url}/sleep",
+                        json={"model": self.config.model_path, "level": 1},
+                        timeout=180.0,
+                    )
+                    if resp.ok:
+                        self.sleeping = True
+                        _invalidate_health_cache(self.config.base_url)
+                        report("Remote Haru server offloaded to host RAM (sleep mode)")
+                        return True
+                except requests.RequestException:
+                    pass
             if self.running():
                 self.stop()
-                report("Stopped managed haru_vllm server and freed VRAM")
+                report("Stopped managed Haru server and freed VRAM")
                 return True
             return False
 
     def wake(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
         with self._lock:
-            if omni_worker.wake_vllm_omni(
-                self.config.base_url,
-                stage_ids=(0,),
-                timeout=180.0,
-                post=requests.post,
-            ):
+            if self._h3_serve_url is not None:
+                from h3_app.serve.client import shared_h3_serve
+
+                shared_h3_serve(self.runtime).wake_model(self.config.model_path)
                 self.sleeping = False
                 _invalidate_health_cache(self.config.base_url)
-                print("[podcast:haru] Woke Haru server from host RAM", flush=True)
-                report("Woke Haru server from host RAM")
+                report("Woke Haru from pinned host RAM in h3-serve")
                 return True
+            if self.config.endpoint_url:
+                try:
+                    resp = requests.post(
+                        f"{self.config.base_url}/wake_up",
+                        json={"model": self.config.model_path},
+                        timeout=180.0,
+                    )
+                    if resp.ok:
+                        self.sleeping = False
+                        _invalidate_health_cache(self.config.base_url)
+                        report("Woke remote Haru server from host RAM")
+                        return True
+                except requests.RequestException:
+                    pass
             return False
 
     def stop(self) -> None:
         with self._lock:
-            proc = self.process
+            if self._h3_serve_url is not None:
+                old_url = self._h3_serve_url
+                self._h3_serve_url = None
+                if _ACTIVE_HARU_H3_SERVE_URL == old_url:
+                    _set_active_haru_h3_serve_url(None)
+                self.sleeping = False
+                self._sleep_enabled = False
+                _invalidate_health_cache(old_url)
+                try:
+                    from h3_app.serve.client import shared_h3_serve
+
+                    shared_h3_serve(self.runtime).unload_model(self.config.model_path)
+                except Exception:
+                    pass
+                return
             self.process = None
             self.sleeping = False
             self._sleep_enabled = False
             _invalidate_health_cache(self.config.base_url)
-            if proc is not None:
-                pgid = proc.pid if (os.name == "posix" and isinstance(proc.pid, int) and proc.pid > 0) else None
-                if proc.poll() is None:
-                    try:
-                        if pgid is not None:
-                            os.killpg(pgid, signal.SIGTERM)
-                        else:
-                            proc.terminate()
-                        proc.wait(timeout=15)
-                    except Exception:
-                        try:
-                            if pgid is not None:
-                                os.killpg(pgid, signal.SIGKILL)
-                            else:
-                                proc.kill()
-                            proc.wait(timeout=5)
-                        except Exception:
-                            pass
-                # Wait for vLLM-Omni child Stage-0/Stage-1 workers in the process group to exit
-                # and release CUDA VRAM so a restarted server cannot overlap the old one.
-                if pgid is not None:
-                    _wait_process_group_gone(pgid, grace_s=10.0, kill_wait_s=5.0)
-                if not self.config.endpoint_url:
-                    _wait_local_port_closed(self.config.port, timeout_s=5.0)
-            if self._log is not None:
-                try:
-                    self._log.close()
-                except OSError:
-                    pass
-                self._log = None
-
-
-def _wait_process_group_gone(pgid: int, *, grace_s: float = 10.0, kill_wait_s: float = 5.0) -> None:
-    """Wait for every worker in POSIX process group ``pgid`` to exit, escalating to SIGKILL if stuck."""
-    if os.name != "posix" or pgid <= 0:
-        return
-    deadline = time.monotonic() + max(0.0, float(grace_s))
-    while True:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return
-        except OSError:
-            return
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.15)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        return
-    kill_deadline = time.monotonic() + max(0.0, float(kill_wait_s))
-    while time.monotonic() < kill_deadline:
-        try:
-            os.killpg(pgid, 0)
-        except OSError:
-            return
-        time.sleep(0.15)
-
-
-def _wait_local_port_closed(port: int, *, timeout_s: float = 5.0) -> None:
-    """Wait briefly for a local managed port to stop accepting connections after server teardown."""
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    while True:
-        try:
-            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.15):
-                pass
-        except OSError:
-            return
-        if time.monotonic() >= deadline:
-            return
-        time.sleep(0.15)
 
 
 def _server_satisfies_config(
@@ -1352,15 +790,17 @@ def evict_haru_server(
                 _invalidate_health_cache(_HARU_SERVER.config.base_url)
                 return True
     if config is not None and config.endpoint_url and config.sleep_mode != "off" and config.backend not in TIMED_BEAT_BACKENDS:
-        if omni_worker.sleep_vllm_omni(
-            config.base_url,
-            stage_ids=(0,),
-            level=1,
-            timeout=30.0,
-            post=requests.post,
-        ):
-            report(f"Offloaded remote Haru server ({config.base_url}) to host RAM")
-            return True
+        try:
+            resp = requests.post(
+                f"{config.base_url}/sleep",
+                json={"model": config.model_path, "level": 1},
+                timeout=30.0,
+            )
+            if resp.ok:
+                report(f"Offloaded remote Haru server ({config.base_url}) to host RAM")
+                return True
+        except requests.RequestException:
+            pass
     return False
 
 

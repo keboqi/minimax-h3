@@ -309,7 +309,7 @@
 
   const refreshZonos3Fields = () => {
     const backend = $("zonos3-backend").value;
-    const isLocalManaged = backend === "zonos3_serve" || backend === "vllm_omni";
+    const isLocalManaged = backend === "zonos3_serve";
     $("zonos3-native-wrap").hidden = !isLocalManaged;
     $("zonos3-precision").closest("label").hidden = !isLocalManaged;
     $("zonos3-url").required = !isLocalManaged;
@@ -383,7 +383,7 @@
     } else if (b.mode === "workshop") {
       banner.replaceChildren(h("div", {class: "callout warn", role: "status"},
         h("strong", {text: "CPU Workshop · No GPU backend attached"}),
-        h("p", {class: "small", text: "ComfyUI, SGLang-Omni and GPU workers are disabled. All UI pages, Media library, Models manager (on Modal), prompt writers, project editing and GPT Image API remain available."})));
+        h("p", {class: "small", text: "ComfyUI, h3-serve and GPU workers are disabled. All UI pages, Media library, Models manager (on Modal), prompt writers, project editing and GPT Image API remain available."})));
     } else {
       banner.replaceChildren(h("div", {class: "callout fail", role: "alert"},
         h("strong", {text: "Backend needs attention"}),
@@ -554,10 +554,10 @@
         class: "card-radio",
         role: "radio",
         "aria-checked": String(checked),
-        onclick: () => saveDrama3(opt.id, d.model, d.comfy_experts),
+        onclick: () => saveDrama3(opt.id, d.model),
       },
       h("div", {class: "card-radio-head"},
-        h("strong", {text: opt.id === "sglang" ? "SGLang-Omni" : "ComfyUI"}),
+        h("strong", {text: "Unified h3-serve"}),
         h("span", {class: checked ? "pill" : "pill muted-pill", text: opt.badge})),
       h("span", {class: "small muted", text: opt.description}));
     }));

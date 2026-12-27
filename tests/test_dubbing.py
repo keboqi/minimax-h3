@@ -373,41 +373,34 @@ class WorkerHelperTests(unittest.TestCase):
         self.assertEqual(lines[-1], {"start": 21.0, "end": 22.0, "speaker": "speaker1", "source": "Short.",
                                      "translation": "", "dub": True})
 
-    def test_moss_serves_from_drama3s_sglang_environment(self):
-        from h3_app.drama3.serving import environment
+    def test_moss_serves_from_unified_h3_serve_native_runner(self):
+        from h3_app.dubbing import moss_native_server
 
         runtime = runtime_for(Path("/tmp/h3"))
-        with patch.dict(os.environ):
-            os.environ.pop("H3_MOSS_SGLANG_MEMORY_GIB", None)
-            settings = moss.MossSettings.from_environment(runtime)
-        self.assertEqual(settings.venv, environment.default_venv(runtime.script_dir))
-        # SGLang takes the fraction of the memory free at launch: 19 GiB on an empty RTX PRO 6000
-        # is 0.2 of it, and beside an awake Drama 3 (about 46 GiB left) a larger share.
-        self.assertEqual(settings.memory_fraction(95.6 * 1024), 0.199)
-        self.assertEqual(settings.memory_fraction(46 * 1024), 0.413)
-        self.assertEqual(settings.memory_fraction(15 * 1024), moss.MAX_FRACTION)
-        self.assertAlmostEqual(settings.footprint_mib() / 1024, 21.1, places=1)
-        with patch.object(moss, "gpu_memory", return_value=(46 * 1024.0, 95.6 * 1024, "")):
-            command = moss.MossServer(settings).command()
-        self.assertEqual(command[1:3], ["serve", "--model-path"])
-        flag = lambda name: command[command.index(name) + 1]
-        self.assertEqual(flag("--asr.engine.mem_fraction_static"), "0.413")
-        self.assertEqual((flag("--asr.engine.max_running_requests"), flag("--asr.engine.cuda_graph_max_bs")),
-                         ("1", "1"))
+        settings = moss_native_server.MossNativeSettings.from_environment(runtime)
+        self.assertAlmostEqual(settings.footprint_mib(duration_s=30.0) / 1024.0, 4.55, places=1)
+        self.assertGreater(settings.footprint_mib(duration_s=5400.0) / 1024.0, 14.0)
+        srv = moss_native_server.MossNativeServer(settings)
+        command = srv.command()
+        self.assertIn("--model-path", command)
+        self.assertIn(str(settings.model_dir), command)
+        self.assertIn("--max-streams", command)
 
-    def test_switching_moss_models_restarts_sglang_with_the_selected_checkpoint(self):
+    def test_switching_moss_models_restarts_native_server_with_the_selected_checkpoint(self):
+        from h3_app.dubbing import moss_native_server
+
         runtime = runtime_for(Path("/tmp/h3"))
-        official = moss.MossSettings.from_environment(runtime)
-        japanese = moss.MossSettings.from_environment(runtime, moss.resolve_model("ja-nsfw"))
+        official = moss_native_server.MossNativeSettings.from_environment(runtime)
+        japanese = moss_native_server.MossNativeSettings.from_environment(runtime, moss.resolve_model("ja-nsfw"))
         self.assertNotEqual(official.model_dir, japanese.model_dir)
-        with patch.object(moss, "_SERVER", None), patch.object(moss.MossServer, "stop") as stop:
-            first = moss.shared_server(official)
-            second = moss.shared_server(japanese)
+        with patch.object(moss_native_server, "_NATIVE_SERVER", None), \
+                patch.object(moss_native_server.MossNativeServer, "stop") as stop:
+            first = moss_native_server.shared_native_server(official)
+            second = moss_native_server.shared_native_server(japanese)
             self.assertIsNot(first, second)
-            self.assertIs(second, moss.shared_server(japanese))
+            self.assertIs(second, moss_native_server.shared_native_server(japanese))
             stop.assert_called_once()
-        with patch.object(moss, "gpu_memory", return_value=None):
-            self.assertEqual(second.command()[3], str(japanese.model_dir))
+        self.assertIn(str(japanese.model_dir), second.command())
 
     def test_other_jobs_sleep_moss_and_unload_stops_it(self):
         with patch.object(moss, "release_all") as release, patch.object(moss, "stop_all") as stop:
@@ -440,30 +433,28 @@ class WorkerHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(H3Error, "up to 90 minutes"):
                 moss.transcribe(runtime, Path("speech.wav"), duration=91 * 60.0, free_gpu=lambda: None)
 
-        # Explicit SGLang backend remains available on Linux and sleeps after returning lines.
-        sgl_srv = unittest.mock.Mock()
-        sgl_srv.transcribe.return_value = {"segments": [{"start": 0.5, "end": 1.5, "text": "[S02]Legacy"}]}
+        # Legacy "sglang" backend string normalizes cleanly to unified h3-serve MOSS runner.
+        legacy_srv = unittest.mock.Mock()
+        legacy_srv.transcribe.return_value = {"segments": [{"start": 0.5, "end": 1.5, "text": "[S02]Legacy"}]}
         with patch.object(moss, "supported", return_value=True), \
-                patch.object(moss, "sglang_supported", return_value=True), \
-                patch.object(moss, "shared_server", return_value=sgl_srv), \
-                patch.object(moss.environment, "prepare"), \
+                patch.object(moss_native_server, "shared_native_server", return_value=legacy_srv), \
                 patch.object(moss, "ensure_model"), \
                 patch.object(moss, "_make_room"):
             sgl_lines = moss.transcribe(
-                runtime, Path("speech.wav"), duration=10.0, free_gpu=lambda: None, backend=moss.BACKEND_SGLANG
+                runtime, Path("speech.wav"), duration=10.0, free_gpu=lambda: None, backend="sglang"
             )
             self.assertEqual(sgl_lines, [{"start": 0.5, "end": 1.5, "speaker": "S02", "text": "Legacy"}])
-            sgl_srv.ensure_ready.assert_called_once()
-            sgl_srv.release.assert_called_once()
+            legacy_srv.ensure_ready.assert_called_once()
+            legacy_srv.release.assert_called_once()
 
     def test_moss_python_routes_and_preserves_timestamps_and_speakers(self):
-        from h3_app.dubbing import moss_python
+        from h3_app.dubbing import moss_native_server, moss_python
 
         runtime = runtime_for(Path("/tmp/h3"))
         audio = Path("speech.wav")
         free_gpu = lambda: None
         with patch.object(moss, "supported", return_value=False), \
-                patch.object(moss, "shared_server") as server, \
+                patch.object(moss_native_server, "shared_native_server") as server, \
                 patch.object(moss_python, "transcribe", return_value="[0.2][S02]Hello.[1.6]") as python:
             lines = moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu)
             self.assertEqual(lines, [{"start": 0.2, "end": 1.6, "speaker": "S02", "text": "Hello."}])
@@ -471,8 +462,8 @@ class WorkerHelperTests(unittest.TestCase):
                                            hf_token=None, report=unittest.mock.ANY, model=moss.resolve_model())
             moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, model="ja-nsfw")
             self.assertEqual(python.call_args.kwargs["model"], moss.resolve_model("ja-nsfw"))
-            with self.assertRaisesRegex(H3Error, "requires Linux"):
-                moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, backend=moss.BACKEND_SGLANG)
+            with self.assertRaisesRegex(H3Error, "Unknown MOSS backend"):
+                moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, backend="invalid_backend")
             server.assert_not_called()
 
     def test_moss_python_transcript_key_leaves_older_sglang_results_reusable(self):
@@ -1485,7 +1476,7 @@ class ReviewFixTests(Workspace):
         verdict = {"winner_index": 2, "all": [{"take_index": i, "score": 70 + i, "breakdown": {"bonus": 0}}
                                               for i in range(3)]}
         with (patch.dict(os.environ, {"H3_DRAMA3_SGLANG_DATA": str(self.root / "data")}),
-              patch.object(speech, "shared_server", return_value=fake),
+              patch.object(speech, "shared_native_server", return_value=fake),
               patch.object(speech.LineSpeaker, "ready", return_value=()),
               patch.object(speech, "persist_caches"), patch.object(pipeline.tools, "stop"),
               patch("h3_app.audio.decision_qc.evaluate_speech_takes_batch", return_value=verdict) as score):
@@ -1524,7 +1515,7 @@ class ReviewFixTests(Workspace):
             return planned[0]
 
         with patch.dict(os.environ, {"H3_DRAMA3_SGLANG_DATA": str(self.root / "data")}), \
-                patch.object(speech, "shared_server", return_value=fake), \
+                patch.object(speech, "shared_native_server", return_value=fake), \
                 patch.object(speech.LineSpeaker, "ready", return_value=iter(())), \
                 patch.object(speech, "persist_caches"), patch.object(pipeline.tools, "stop"), \
                 patch.object(pipeline.tools, "run", side_effect=AssertionError("No ASR checks for generation")):
@@ -2429,20 +2420,20 @@ class DubRenderTests(Workspace):
                 self.assertFalse((folder / "alignment.json").exists())
 
     def test_unseparated_player_switches_between_the_mix_and_the_original(self):
-        from h3_app.audio.serving.config import BACKEND_SGLANG_OMNI, Zonos3ServingSettings
+        from h3_app.audio.serving.config import BACKEND_ZONOS3_SERVE, Zonos3ServingSettings
         from h3_ui.dubbing.player import player_html
 
         session = self.analyze(self.make_video(), separate=False)
         def synthesize(*args, **kwargs):
             yield from self.fake_synthesize(*args, **kwargs)
-            return Zonos3ServingSettings(backend=BACKEND_SGLANG_OMNI)
+            return Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE)
 
         with patch.object(pipeline, "_synthesize", side_effect=synthesize):
             result = list(pipeline.dub(pipeline.DubRequest(session.id, tts_engine="zonos3_small"), runtime=self.runtime,
                                        free_gpu=lambda: None))[-1]
         settings = pipeline.read_snapshot(result.audio)["settings"]
-        self.assertEqual(settings["drama3_backend"], "SGLang-Omni")
-        self.assertEqual(settings["drama3_model"], "Zyphra/ZONOS3-Small (SGLang-Omni BF16)")
+        self.assertEqual(settings["drama3_backend"], "h3-serve (nvfp4)")
+        self.assertEqual(settings["drama3_model"], "Zyphra/ZONOS3-Small (nvfp4)")
         self.assertIsNone(result.player.music)
         self.assertEqual(result.player.dub, result.audio)
         self.assertTrue(result.player.original.is_file())

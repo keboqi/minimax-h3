@@ -290,9 +290,26 @@ class MossNativeServer(SglangOmniServer):
         self._asleep = False
 
     @property
+    def _unified_manager(self):
+        if self.settings.endpoint_url:
+            return None
+        if os.getenv("H3_SERVE_UNIFIED", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return None
+        if os.getenv("H3_MOSS_NATIVE_PORT", "").strip():
+            return None
+        from h3_app.serve.client import H3ServeSettings, shared_h3_serve
+        from types import SimpleNamespace
+
+        rt = SimpleNamespace(script_dir=self.settings.script_dir, comfy_dir=self.settings.model_root.parent)
+        return shared_h3_serve(rt, H3ServeSettings.from_environment(rt))
+
+    @property
     def base_url(self) -> str:
         if self.settings.endpoint_url:
             return self.settings.endpoint_url
+        mgr = self._unified_manager
+        if mgr is not None:
+            return mgr.base_url
         return f"http://127.0.0.1:{self.settings.port}"
 
     @property
@@ -342,10 +359,12 @@ class MossNativeServer(SglangOmniServer):
 
     def command(self) -> list[str]:
         python_bin = self._python_bin or Path(sys.executable)
-        entry = Path(__file__).with_name("moss_native.py").resolve()
         cmd = [
             str(python_bin),
-            str(entry),
+            "-m",
+            "h3_app.serve",
+            "--model-kind",
+            "moss",
             "--model-path",
             str(self.settings.model_dir),
             "--model-id",
@@ -356,12 +375,8 @@ class MossNativeServer(SglangOmniServer):
             str(int(self.settings.port)),
             "--max-streams",
             str(int(self.settings.max_seqs)),
-            "--max-context-tokens",
+            "--max-seq-len",
             str(int(self.settings.max_context_tokens)),
-            "--initial-kv-pages",
-            str(int(self.settings.initial_kv_pages)),
-            "--audio-cache-entries",
-            str(int(self.settings.audio_cache_entries)),
             "--allowed-media-dir",
             str(self.settings.media_dir),
         ]
@@ -410,6 +425,29 @@ class MossNativeServer(SglangOmniServer):
         if is_cpu_only():
             raise H3Error(CPU_ONLY_MESSAGE)
 
+        mgr = self._unified_manager
+        if mgr is not None:
+            self.settings.media_dir.mkdir(parents=True, exist_ok=True)
+            mgr.ensure_model_ready(
+                model_id=self.settings.model_repo,
+                kind="moss",
+                model_path=self.settings.model_dir,
+                estimated_footprint_mib=self.settings.footprint_mib(),
+                free_gpu=free_gpu if evict else None,
+                progress=progress,
+                options={
+                    "max_streams": int(self.settings.max_seqs),
+                    "max_context_tokens": int(self.settings.max_context_tokens),
+                    "initial_kv_pages": int(self.settings.initial_kv_pages),
+                    "audio_cache_entries": int(self.settings.audio_cache_entries),
+                    "cuda_graphs": bool(self.settings.cuda_graphs),
+                },
+                allowed_media_dir=self.settings.media_dir,
+                require_triton=False,
+            )
+            self._asleep = False
+            return
+
         freed: list[bool] = []
 
         def free_once() -> None:
@@ -454,6 +492,14 @@ class MossNativeServer(SglangOmniServer):
     def release(self) -> None:
         """Sleep an idle server (weights to host RAM, KV pages dropped), or stop it."""
         if self.settings.endpoint_url:
+            return
+        mgr = self._unified_manager
+        if mgr is not None and self.process is None:
+            if self._active_requests > 0:
+                raise H3Error(f"{self.label} is still transcribing; GPU release was refused.")
+            if self.settings.sleep_mode == "auto":
+                mgr.sleep_model(self.settings.model_repo)
+                self._asleep = True
             return
         with self._lock:
             if self._active_requests > 0:
@@ -504,6 +550,7 @@ class MossNativeServer(SglangOmniServer):
             self._active_requests += 1
         try:
             data: dict[str, str] = {
+                "model": self.settings.model_repo,
                 "response_format": "verbose_json",
                 "temperature": str(float(temperature)),
             }

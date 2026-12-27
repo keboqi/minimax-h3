@@ -142,16 +142,12 @@ class GenerationHandlers:
         that needs it, which loads it as usual. Yields the preload status.
         """
         from h3_app import audio_tools
-        from h3_app.drama3.serving.config import BACKEND_COMFYUI, load_drama3_settings
         from h3_app.drama3.serving.generate import preload_served
         from h3_app.drama3.voice_design import ENGINE_QWEN, ENGINE_ZONOS3
         from h3_models import resolve_hf_token
 
         runtime, hf_token = self._runtime_config(), resolve_hf_token()
-        drama3_cfg = load_drama3_settings()
-        drama3_label = (
-            "ComfyUI Drama 3" if drama3_cfg.backend == BACKEND_COMFYUI else "SGLang-Omni"
-        )
+        drama3_label = "Drama 3 (h3-serve)"
 
         def audio_tool(model):
             if not audio_tools.preload(model, runtime, free_gpu=self.free_comfy_vram, hf_token=hf_token):

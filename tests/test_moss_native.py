@@ -157,17 +157,16 @@ class MossNativeServerConfigTests(unittest.TestCase):
                 self.assertIn(str(ja_cfg.model_dir), cmd)
 
     def test_moss_backends_prioritize_moss_serve_on_linux(self):
-        with patch.object(moss, "supported", return_value=True), \
-                patch.object(moss, "sglang_supported", return_value=True):
+        with patch.object(moss, "supported", return_value=True):
             self.assertEqual(
                 moss.backends(),
-                (moss.BACKEND_MOSS_SERVE, moss.BACKEND_SGLANG, moss.BACKEND_PYTHON),
+                (moss.BACKEND_MOSS_SERVE, moss.BACKEND_PYTHON),
             )
             self.assertEqual(moss.resolve_backend(""), moss.BACKEND_MOSS_SERVE)
+            self.assertEqual(moss.resolve_backend("sglang"), moss.BACKEND_MOSS_SERVE)
 
-        with patch.object(moss, "supported", return_value=True), \
-                patch.object(moss, "sglang_supported", return_value=False):
-            self.assertEqual(moss.backends(), (moss.BACKEND_MOSS_SERVE, moss.BACKEND_PYTHON))
+        with patch.object(moss, "supported", return_value=False):
+            self.assertEqual(moss.backends(), (moss.BACKEND_PYTHON,))
 
     def test_transcribe_batch_fans_out_across_native_server(self):
         with tempfile.TemporaryDirectory() as tmp:

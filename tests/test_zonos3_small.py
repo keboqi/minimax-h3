@@ -15,8 +15,6 @@ from h3_app.audio import tts as audio_tts
 from h3_app.audio import voice_design as audio_vd
 from h3_app.audio.serving import (
     BACKEND_REMOTE,
-    BACKEND_SGLANG_OMNI,
-    BACKEND_VLLM_OMNI,
     BACKEND_ZONOS3_SERVE,
     PRECISION_NVFP4,
     PRECISION_Q8,
@@ -356,7 +354,7 @@ def test_zonos3_serving_settings_validation():
     assert remote.resolved_url == "https://api.zyphra.com"
 
     with pytest.raises(H3Error):
-        validate_zonos3_settings(Zonos3ServingSettings(backend=BACKEND_SGLANG_OMNI, url="ftp://bad"))
+        validate_zonos3_settings(Zonos3ServingSettings(backend=BACKEND_REMOTE, url="ftp://bad"))
 
 
 def test_zonos3_server_payload_and_engine_normalization(tmp_path: Path):
@@ -366,7 +364,6 @@ def test_zonos3_server_payload_and_engine_normalization(tmp_path: Path):
     rt = _fake_runtime(tmp_path)
     srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_REMOTE, url="http://localhost:8098"))
     ref_wav = _write_test_wav(tmp_path / "ref.wav")
-    # Force inline ref_audio fallback (no live server to register voice)
     srv.register_voice = lambda *_a, **_k: None  # type: ignore[method-assign]
     payload = srv.payload(
         text="[sighs] Hello [pause:0.5] world.",
@@ -391,55 +388,7 @@ def test_zonos3_server_payload_and_engine_normalization(tmp_path: Path):
     assert payload["ref_text"] == "Reference words."
 
 
-def test_zonos3_ensure_venv_calls_prepare_venv(tmp_path: Path, monkeypatch):
-    rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE))
-    called: dict[str, object] = {}
-
-    def fake_prepare(venv, log, **kwargs):
-        called["venv"] = venv
-        called["log"] = log
-        called["kwargs"] = kwargs
-        return venv / "bin" / "python"
-
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.worker_env.prepare_venv", fake_prepare)
-    py = srv._ensure_venv(lambda _m: None)
-    assert py == srv.venv_dir / "bin" / "python"
-    assert called["kwargs"]["name"] == "zonos3_serve"
-    cmds = called["kwargs"]["install_commands"](srv.venv_dir, ["uv"])
-    assert cmds[0][:2] == ["uv", "venv"]
-
-
-def test_zonos3_vllm_omni_reuses_shared_vllm_omni_venv(tmp_path: Path, monkeypatch):
-    import h3_requirements
-
-    monkeypatch.delenv("H3_VLLM_OMNI_VENV", raising=False)
-    monkeypatch.delenv("H3_ZONOS3_VLLM_VENV", raising=False)
-    rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
-    assert srv.vllm_venv_dir == (tmp_path / "h3" / "vllm-omni-venv").resolve()
-
-    custom = tmp_path / "shared-omni"
-    monkeypatch.setenv("H3_VLLM_OMNI_VENV", str(custom))
-    assert srv.vllm_venv_dir == custom.resolve()
-
-    called: dict[str, object] = {}
-
-    def fake_prepare(venv, log, **kwargs):
-        called["venv"] = venv
-        called["kwargs"] = kwargs
-        return venv / "bin" / "python"
-
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.worker_env.prepare_venv", fake_prepare)
-    py = srv._ensure_vllm_venv(lambda _m: None)
-    assert py == custom.resolve() / "bin" / "python"
-    assert called["venv"] == custom.resolve()
-    assert called["kwargs"]["name"] == "vllm_omni"
-    assert called["kwargs"]["ready_marker"] == h3_requirements.VLLM_OMNI_READY_MARKER
-    assert called["kwargs"]["fingerprint"] == h3_requirements.vllm_omni_fingerprint()
-
-
-def test_native_is_the_configured_default_before_gpu_detection(monkeypatch):
+def test_native_is_the_configured_default_and_normalizes_legacy_backends(monkeypatch):
     from h3_app.audio.serving import config
 
     for key in ("H3_ZONOS3_URL", "ZYPHRA_API_URL", "H3_ZONOS3_BACKEND", "H3_ZONOS3_PRECISION", "H3_ZONOS3_MODEL_ID"):
@@ -447,182 +396,57 @@ def test_native_is_the_configured_default_before_gpu_detection(monkeypatch):
     monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": None)
     cfg = config.default_zonos3_settings()
     assert (cfg.backend, cfg.precision, cfg.native_artifact) == (
-        BACKEND_ZONOS3_SERVE, PRECISION_NVFP4, "Zyphra/ZONOS3-Small",
+        BACKEND_ZONOS3_SERVE,
+        PRECISION_NVFP4,
+        "Zyphra/ZONOS3-Small",
     )
-    monkeypatch.setenv("H3_ZONOS3_BACKEND", "vllm_omni")
-    assert config.default_zonos3_settings().backend == BACKEND_VLLM_OMNI
+    for legacy in ("vllm_omni", "sglang_omni"):
+        monkeypatch.setenv("H3_ZONOS3_BACKEND", legacy)
+        assert config.default_zonos3_settings().backend == BACKEND_ZONOS3_SERVE
+    monkeypatch.setenv("H3_ZONOS3_URL", "http://remote-host:8098")
+    assert config.default_zonos3_settings().backend == BACKEND_REMOTE
 
 
-def test_zonos3_native_sm120_selection(monkeypatch):
+def test_zonos3_unified_local_backend_across_all_sm_architectures(monkeypatch):
     from h3_app.audio.serving import config
 
     monkeypatch.setattr(config.sys, "platform", "linux")
-    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": None)
-    assert config.recommended_local_backend() == BACKEND_ZONOS3_SERVE
-    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": (12, 0))
-    assert config.recommended_local_backend() == BACKEND_ZONOS3_SERVE
-    assert config.recommended_local_backend(PRECISION_Q8) == BACKEND_VLLM_OMNI
-    assert config.recommended_local_backend(devices="0,1") == BACKEND_VLLM_OMNI
+    for cap in (None, (8, 0), (8, 9), (9, 0), (10, 0), (12, 0)):
+        monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0", _c=cap: _c)
+        assert config.recommended_local_backend() == BACKEND_ZONOS3_SERVE
+        assert config.recommended_local_backend(PRECISION_Q8) == BACKEND_ZONOS3_SERVE
+        assert config.recommended_local_backend(devices="0,1") == BACKEND_ZONOS3_SERVE
     settings = Zonos3ServingSettings(model_id=config.DEFAULT_ZONOS3_NVFP4_MODEL_ID)
     assert settings.native_artifact == config.DEFAULT_ZONOS3_MODEL_ID
-    assert settings.resolved_vllm_model_id == config.DEFAULT_ZONOS3_NVFP4_MODEL_ID
-    monkeypatch.setattr(config, "detect_gpu_compute_cap", lambda devices="0": (8, 0))
-    assert config.recommended_local_backend() == BACKEND_VLLM_OMNI
 
 
-@pytest.mark.parametrize("cap", [(9, 0), (12, 0)])
-@pytest.mark.parametrize("fail_first", [False, True])
-def test_zonos3_ensure_ready_local_starts_and_persists_caches(tmp_path: Path, monkeypatch, cap, fail_first):
-    monkeypatch.setenv("H3_ZONOS3_FAST_STARTUP", "1")
-    attempts = []
+def test_zonos3_ensure_ready_local_loads_into_shared_h3_serve_and_persists_caches(tmp_path: Path, monkeypatch):
+    from unittest.mock import MagicMock
+
     rt = _fake_runtime(tmp_path)
     srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4))
+    fake_zonos_dir = tmp_path / "models" / "zonos3_native_nvfp4" / "zonos3"
+    fake_zonos_dir.mkdir(parents=True)
     persisted = []
-    launched = {}
+    fake_mgr = MagicMock()
+    fake_mgr.base_url = "http://127.0.0.1:8090"
 
-    class _FakeProc:
-        pid = 12345
-        returncode = None
-
-        def poll(self):
-            return None
-
-    def fake_popen(cmd, **kwargs):
-        launched["cmd"] = cmd
-        launched["env"] = kwargs.get("env") or {}
-        attempts.append((cmd[1], launched["env"]["H3_ZONOS3_FAST_STARTUP"]))
-        if fail_first and len(attempts) == 1:
-            return SimpleNamespace(poll=lambda: 1, returncode=1)
-        return _FakeProc()
-
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": cap)
-    monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304, ""))
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
-    monkeypatch.setattr(srv, "healthy", lambda: True)
+    monkeypatch.setattr(
+        "h3_app.audio.serving.zonos3_client.ensure_zonos3_native_weights_local",
+        lambda *_a, **_k: fake_zonos_dir,
+    )
+    monkeypatch.setattr("h3_app.serve.client.shared_h3_serve", lambda _rt: fake_mgr)
     monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: persisted.append(True))
 
     srv.ensure_ready(lambda: None, evict=False)
-    modes = ["1", "0"] if fail_first else ["1"]
-    assert attempts == [(launched["cmd"][1], mode) for mode in modes]
+    assert srv.base_url == "http://127.0.0.1:8090"
+    assert srv.take_engine_id == "h3_serve:zonos3_nvfp4"
     assert persisted == [True]
-    assert "--precision" in launched["cmd"] and "nvfp4" in launched["cmd"]
-    cmd = launched["cmd"]
-    assert cmd[cmd.index("--artifact") + 1] == "Zyphra/ZONOS3-Small"
-    if cap == (12, 0):
-        assert Path(cmd[1]).name == "zonos3_sm120.py"
-        assert Path(cmd[1]).is_file()
-        assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir / "sm120")
-        assert launched["env"]["TRITON_CACHE_DIR"] == str(srv.cache_dir / "triton-sm120")
-        assert launched["env"]["CUDA_CACHE_PATH"] == str(srv.cache_dir / "cuda-sm120")
-    else:
-        assert Path(cmd[1]).name == "zonos3_native.py"
-        assert Path(cmd[1]).is_file()
-        assert launched["env"]["QUACK_CACHE_DIR"] == str(srv.cute_cache_dir)
-        assert launched["env"]["TRITON_CACHE_DIR"] == str(srv.cache_dir / "triton")
-        assert launched["env"]["CUDA_CACHE_PATH"] == str(srv.cache_dir / "cuda")
-    assert launched["env"]["CUDA_CACHE_MAXSIZE"] == "2147483648"
-    srv.process = None
-
-
-def test_zonos3_explicit_vllm_on_rtx_pro_6000_blackwell(tmp_path: Path, monkeypatch):
-    rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4))
-    launched = {}
-
-    class _FakeProc:
-        pid = 23456
-        returncode = None
-
-        def poll(self):
-            return None
-
-    def fake_popen(cmd, **kwargs):
-        launched["cmd"] = cmd
-        launched["env"] = kwargs.get("env") or {}
-        return _FakeProc()
-
-    fake_model_dir = tmp_path / "models" / "zonos3_serving" / "Zyphra_ZONOS3-Small"
-    fake_codec_dir = tmp_path / "models" / "zonos3_serving" / "zac1_hf"
-    fake_model_dir.mkdir(parents=True)
-    fake_codec_dir.mkdir(parents=True)
-
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": (12, 0))
-    monkeypatch.setattr(srv, "_ensure_vllm_venv", lambda _p: tmp_path / "vllm-venv" / "bin" / "python")
-    monkeypatch.setattr(
-        "h3_app.audio.serving.zonos3_client.ensure_zonos3_vllm_weights_local",
-        lambda *_a, **_k: (fake_model_dir, fake_codec_dir),
-    )
-    monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", lambda _py, **_k: "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (40960, 98304, ""))
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
-    monkeypatch.setattr(srv, "healthy", lambda: True)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)
-
-    srv.ensure_ready(lambda: None, evict=False)
-    assert srv.uses_vllm_omni is True
-    assert "vllm.entrypoints.cli.main" in launched["cmd"]
-    assert str(fake_model_dir) in launched["cmd"]
-    assert "--served-model-name" in launched["cmd"]
-    assert "--omni" in launched["cmd"]
-    assert "/opt/vllm_omni/deploy/zonos3_small_1gpu.yaml" in launched["cmd"]
-    assert launched["env"]["ZONOS3_CODEC_PATH"] == str(fake_codec_dir)
-    assert launched["env"]["HF_HUB_OFFLINE"] == "1"
-    assert launched["env"]["TRANSFORMERS_OFFLINE"] == "1"
-
-    ref_wav = _write_test_wav(tmp_path / "ref2.wav")
-    payload = srv.payload(
-        text="[sighs] Hello Blackwell.",
-        reference=ref_wav,
-        transcript="Ref text",
-        max_new_tokens=256,
-        sampling={"instructions": "Warm narrator", "seed": 7, "pauses": True},
-    )
-    assert payload["model"] == "Zyphra/ZONOS3-Small"
-    assert payload["seed"] == 7
-    assert payload["max_new_tokens"] == 256
-    assert payload["extra_params"]["pauses"] is True
-    assert payload["ref_audio"].startswith("data:audio/wav;base64,")
-    srv.process = None
-
-
-def test_zonos3_download_preserves_shared_caches_and_other_models(tmp_path, monkeypatch):
-    import sys
-    from h3_app.audio.serving import zonos3_client as client
-
-    home = tmp_path / "home"
-    hf = home / ".cache" / "huggingface"
-    root = tmp_path / "models"
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    monkeypatch.setenv("HF_HOME", str(hf))
-    monkeypatch.setenv("H3_ZONOS3_MODELS", str(root))
-    for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
-        monkeypatch.setenv(key, str(hf / "hub"))
-    protected = [
-        hf / "hub/models--Zyphra--ZONOS3-Small/native",
-        hf / "hub/.locks/models--Zyphra--ZONOS3-Small/download.lock",
-        hf / "xet/chunk", root / "other-model/weights",
-    ]
-    for path in protected:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"keep")
-
-    def download(local_dir, cache_dir, **kwargs):
-        Path(cache_dir).mkdir()
-        (Path(local_dir) / ".cache").mkdir()
-
-    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=download))
-    model, codec = client.ensure_zonos3_vllm_weights_local(
-        _fake_runtime(tmp_path), "test/ZONOS3-Small-NVFP4", hf_token="test", ram=False,
-    )
-    assert all(path.read_bytes() == b"keep" for path in protected)
-    for folder in (model, codec):
-        assert not (folder / ".hf_cache").exists()
-        assert not (folder / ".cache").exists()
+    call_kw = fake_mgr.ensure_model_ready.call_args.kwargs
+    assert call_kw["kind"] == "zonos3"
+    assert call_kw["model_path"] == fake_zonos_dir
+    assert call_kw["options"]["experts_format"] == "nvfp4"
 
 
 def test_selected_gpu_capability_and_mask(monkeypatch):
@@ -647,50 +471,6 @@ def test_selected_gpu_capability_and_mask(monkeypatch):
     assert calls == ["3", "2", "2,3", "2"]
     with pytest.raises(H3Error):
         config.visible_device_ids("2")
-
-
-def test_native_bulk_loader_orders_streams_and_drains_on_error(tmp_path, monkeypatch):
-    from contextlib import nullcontext
-    import struct
-    import sys
-    from unittest.mock import MagicMock
-    from h3_app.audio.serving.zonos3_native import PinnedGpuBulkLoader
-
-    header = json.dumps({"weight": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]}}).encode()
-    path = tmp_path / "weights.safetensors"
-    path.write_bytes(struct.pack("<Q", len(header)) + header + b"ab")
-    events = []
-    torch = MagicMock()
-    torch.device.return_value.type = "cuda"
-    torch.cuda.device.return_value = nullcontext()
-    torch.cuda.current_stream.return_value = "allocation"
-    stream = torch.cuda.Stream.return_value
-    stream.wait_stream.side_effect = lambda source: events.append(("wait", source))
-    stream.synchronize.side_effect = lambda: events.append("drained")
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    loader = PinnedGpuBulkLoader(chunk_bytes=1, readers=1, slots=1)
-    loader._pool.shutdown()
-    loader._pool = MagicMock()
-    loader._pool.submit.return_value.result.side_effect = [None, IOError("read failed")]
-    torch.cuda.Event.return_value.record.side_effect = lambda _: events.append("copied")
-    with pytest.raises(IOError, match="read failed"):
-        loader.load_tensors_to_device(path, "cuda:0")
-    assert events == [("wait", "allocation"), "copied", "drained"]
-
-
-def test_native_revision_guard(monkeypatch):
-    from importlib import metadata
-    from h3_app.audio.serving import zonos3_native as native
-
-    from h3_requirements import ZONOS3_REF
-
-    assert native.FAST_STARTUP_REF == ZONOS3_REF
-    dist = SimpleNamespace(read_text=lambda _: json.dumps({"vcs_info": {"commit_id": "tested"}}))
-    monkeypatch.setattr(metadata, "distribution", lambda _: dist)
-    assert native._matches_native_revision("tested")
-    assert not native._matches_native_revision("different")
-    dist.read_text = lambda _: None
-    assert not native._matches_native_revision("tested")
 
 
 def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypatch):
@@ -793,17 +573,12 @@ def test_zonos3_transcribe_tags_translate_and_audio_qa(tmp_path: Path, monkeypat
     assert qa.engine == audio_transcribe.ASR_ZONOS3
 
 
-def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path: Path, monkeypatch):
+def test_zonos3_h3_serve_payload_top_level_budget_and_sampling_defaults(tmp_path: Path):
     rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_Q8))
     assert srv.frames_per_second == 15.0
-
-    # SM120 only has native support for NVFP4.
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": (12, 0))
-    auto_srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_Q8))
-    assert auto_srv.uses_vllm_omni is True
-    assert auto_srv.take_engine_id == "vllm_omni:zonos3_small"
+    assert srv.uses_vllm_omni is False
+    assert srv.take_engine_id == "h3_serve:zonos3_q8"
 
     zh_text = (
         "在高原雪线上走了二十年，什么古怪的地形我都见过。"
@@ -811,7 +586,7 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
         "没有我的命令，谁也不准擅自离开主通道。"
     )
     budget = audio_tts.Zonos3LineSpeaker.budget(zh_text)
-    assert budget >= 500  # >33s at 15 fps for 3 Chinese sentences
+    assert budget >= 500
 
     payload = srv.payload(
         text=zh_text,
@@ -823,17 +598,15 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
     assert payload["max_new_tokens"] == budget
     assert payload["seed"] == 1234
     assert payload["instructions"] == "沉稳老练的探险队长男声"
-    # Official Zyphra ZONOS3-Small AUDIO_DEFAULT (temperature=0.75, top_p=0.69, top_k=80, repetition_penalty=2.4)
-    assert payload["extra_params"]["temperature"] == 0.75
-    assert payload["extra_params"]["top_p"] == 0.69
-    assert payload["extra_params"]["top_k"] == 80
-    assert payload["extra_params"]["repetition_penalty"] == 2.4
-    assert "max_new_tokens" not in payload["extra_params"]
-    assert "seed" not in payload["extra_params"]
+    assert (payload["temperature"], payload["top_p"], payload["top_k"], payload["repetition_penalty"]) == (
+        0.75,
+        0.69,
+        80,
+        2.4,
+    )
 
-    # Single-speaker voice clone matches official `zonos3/prompt.py` & `make_prompt_goldens.py` (`tts_refs`):
-    # passes `<user> text` directly without injecting `[speaker:1]` (identical to native `zonos3-serve`).
     ref_wav = _write_test_wav(tmp_path / "short_ref.wav")
+    srv.register_voice = lambda *_a, **_k: None  # type: ignore[method-assign]
     clone_payload = srv.payload(
         text="好，出发。",
         reference=ref_wav,
@@ -842,58 +615,22 @@ def test_zonos3_vllm_omni_payload_top_level_budget_and_gumbel_defaults(tmp_path:
         sampling={},
     )
     assert clone_payload["input"] == "好，出发。"
-    assert clone_payload["extra_params"]["temperature"] == 0.75
-    assert clone_payload["extra_params"]["top_p"] == 0.69
-    assert clone_payload["extra_params"]["top_k"] == 80
-    assert clone_payload["extra_params"]["repetition_penalty"] == 2.4
     assert clone_payload["ref_text"] == "参考声音。"
-
-    # Safe fallback if connected to an unpatched vLLM-Omni runtime without audio repetition_penalty
-    srv._vllm_audio_rep_penalty_patched = False
-    unpatched_payload = srv.payload(
-        text="好，出发。",
-        reference=ref_wav,
-        transcript="参考声音。",
-        max_new_tokens=200,
-        sampling={},
-    )
-    assert unpatched_payload["extra_params"] == {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
-    srv._vllm_audio_rep_penalty_patched = True
-
-    # Existing [speaker:k] tag is not duplicated
-    tagged_payload = srv.payload(
-        text="[speaker:1] 收到。",
-        reference=ref_wav,
-        transcript="参考声音。",
-        max_new_tokens=200,
-        sampling={},
-    )
-    assert tagged_payload["input"] == "[speaker:1] 收到。"
 
 
 def test_zonos3_official_sampling_presets_and_studio_instruction():
     from h3_app.audio.serving import (
-        ZONOS3_STUDIO_INSTRUCTION,
         ensure_zonos3_studio_instruction,
         zonos3_sampling_params,
     )
 
-    # map_preset=True skips Drama 3 presets and uses Zyphra's official AUDIO_DEFAULT across both backends
     for raw_t in (0.7, 1.0, 2.0):
         z = zonos3_sampling_params(uses_vllm_omni=False, temperature=raw_t, top_p=1.0, top_k=30, cloned=True, map_preset=True)
         assert (z["temperature"], z["top_p"], z["top_k"], z["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
-        v = zonos3_sampling_params(uses_vllm_omni=True, temperature=raw_t, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (v["temperature"], v["top_p"], v["top_k"], v["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
 
-    # Direct /audio/#tts calls pass explicit values through without silent override
     direct_z = zonos3_sampling_params(uses_vllm_omni=False, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=False)
     assert (direct_z["temperature"], direct_z["top_p"], direct_z["top_k"], direct_z["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
-    direct_v = zonos3_sampling_params(
-        uses_vllm_omni=True, temperature=0.9, top_p=0.95, top_k=80, repetition_penalty=2.1, cloned=True, map_preset=False
-    )
-    assert (direct_v["temperature"], direct_v["top_p"], direct_v["top_k"], direct_v["repetition_penalty"]) == (0.9, 0.95, 80, 2.1)
 
-    # Voice design passes descriptions strictly as written (whitespace-normalized only)
     bare = "Warm middle-aged male narrator, calm cadence"
     assert ensure_zonos3_studio_instruction(bare) == bare
     generic_clean = "Young female voice. Clean dry studio speech, no music or noise."
@@ -902,99 +639,7 @@ def test_zonos3_official_sampling_presets_and_studio_instruction():
     assert ensure_zonos3_studio_instruction(intentional_env) == intentional_env
 
 
-def test_zonos3_vllm_omni_transcribe_translate_and_caption_match_official_prompts(tmp_path: Path):
-    rt = _fake_runtime(tmp_path)
-    wav = _write_test_wav(tmp_path / "sample.wav", rate=44100)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
-
-    sent_bodies: list[dict] = []
-
-    class _Resp:
-        status_code = 200
-        text = ""
-
-        def json(self):
-            return {"choices": [{"message": {"content": "ok"}}]}
-
-    def fake_post(_url, *, json=None, **_kwargs):
-        sent_bodies.append(json)
-        return _Resp()
-
-    srv._session.post = fake_post  # type: ignore[method-assign]
-
-    # 1. Transcribe with speaker_labels + earlier prompt -> exact trained system instructions,
-    #    audio-only user turn, modalities=["text"], return_token_ids=True, and Stage-0 sampling_params_list!
-    srv.transcribe(wav, speaker_labels=True, prompt="Previous sentence.")
-    body = sent_bodies[-1]
-    assert body["chat_template_kwargs"] == {"task": "asr"}
-    assert body["modalities"] == ["text"]
-    assert body["return_token_ids"] is True
-    assert body["skip_special_tokens"] is False
-    assert body["sampling_params_list"][0]["skip_special_tokens"] is False
-    assert body["sampling_params_list"][0]["temperature"] == 0.0
-    assert body["messages"][0]["role"] == "system"
-    assert "Label each speaker turn as [speaker:k]." in body["messages"][0]["content"]
-    assert "Earlier in this recording: “Previous sentence.”" in body["messages"][0]["content"]
-    assert len(body["messages"][1]["content"]) == 1  # audio_url only, no trailing user text
-    assert body["max_tokens"] <= 256  # official zonos3/engine.py duration-scaled cap, never runaway 8192
-
-    # 1b. vLLM-Omni raw ⟨speaker:k⟩ / ⟨pause:k⟩ / ⟨end⟩ special tokens decode into [speaker:k] turns
-    class _SpecialResp:
-        status_code = 200
-        text = ""
-
-        def json(self):
-            return {"choices": [{"message": {"content": "⟨speaker:1⟩ Hello ⟨pause:3⟩ ⟨speaker:2⟩ Hi there!⟨end⟩"}}]}
-
-    srv._session.post = lambda *_a, **_k: _SpecialResp()  # type: ignore[method-assign]
-    decoded = srv.transcribe(wav, speaker_labels=True)
-    assert "[speaker:1] Hello [pause:0.65] [speaker:2] Hi there!" == decoded
-    turns = parse_zonos3_transcript(decoded)
-    assert len(turns) == 2 and turns[0].speaker == "speaker1" and turns[1].speaker == "speaker2"
-
-    # 1b-2. Lossless raw integer `token_ids` decoding (bypasses incremental DecodeStream CJK boundary bugs)
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-
-    fake_model_dir = tmp_path / "local_zonos3_tok"
-    fake_model_dir.mkdir(parents=True)
-    vocab = {
-        "<unk>": 0,
-        "<pad>": 1,
-        "<|zonos_bos|>": 2,
-        "<|zonos_eos|>": 3,
-        "こんにちは": 10,
-        "元気ですか": 11,
-        "IGNORED_AFTER_END": 12,
-    }
-    tk = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
-    tk.save(str(fake_model_dir / "tokenizer.json"))
-    srv._vllm_model_dir = fake_model_dir
-    srv._local_bpe_tokenizer_checked = False
-
-    class _TokenIdsResp:
-        status_code = 200
-        text = ""
-
-        def json(self):
-            return {
-                "choices": [
-                    {
-                        "message": {"content": "corrupted fallback"},
-                        "token_ids": [40975, 10, 41014, 40976, 11, 40967, 12],
-                    }
-                ]
-            }
-
-    srv._session.post = lambda *_a, **_k: _TokenIdsResp()  # type: ignore[method-assign]
-    decoded_from_ids = srv.transcribe(wav, speaker_labels=True)
-    assert decoded_from_ids == "[speaker:1] こんにちは [pause:0.65] [speaker:2] 元気ですか"
-    srv._vllm_model_dir = None
-    srv._local_bpe_tokenizer = None
-    srv._local_bpe_tokenizer_checked = False
-    srv._session.post = fake_post  # type: ignore[method-assign]
-
-    # 1c. Repetition loop guard trims both short token loops and multi-sentence descriptive conversational loops
+def test_zonos3_repetition_loop_trim_and_caption_omits_system(tmp_path: Path):
     from h3_app.audio.zonos3_script import trim_repetition_loop
 
     assert trim_repetition_loop("あ、そうですね。 日本人と日本人と日本人と日本人と日本人と日本人と") == "あ、そうですね。 日本人と"
@@ -1013,21 +658,19 @@ def test_zonos3_vllm_omni_transcribe_translate_and_caption_match_official_prompt
     assert len(trimmed_descriptive) < len(looped_descriptive) // 2
     assert trimmed_descriptive.count("日本語が母国語じゃないと") == 1
 
-    # 2. Transcribe with pauses=True -> forwards pauses in chat_template_kwargs
-    srv.transcribe(wav, pauses=True)
-    body_p = sent_bodies[-1]
-    assert body_p["chat_template_kwargs"] == {"task": "asr", "pauses": True}
+    rt = _fake_runtime(tmp_path)
+    wav = _write_test_wav(tmp_path / "sample.wav", rate=44100)
+    sent_bodies: list[dict] = []
 
-    # 3. Translate -> official task="asr" with TRANSLATE_INSTRUCTION in system, audio-only user turn
-    srv.translate(wav, language="Japanese")
-    body_tr = sent_bodies[-1]
-    assert body_tr["chat_template_kwargs"] == {"task": "asr"}
-    assert body_tr["messages"][0] == {"role": "system", "content": "Translate the speech into Japanese."}
-    assert len(body_tr["messages"][1]["content"]) == 1
+    class _Resp:
+        status_code = 200
+        text = ""
 
-    # 4. Caption on zonos3-serve omits system message (server rejects system for task != "chat")
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
     srv_native = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_REMOTE, url="http://localhost:8098"))
-    srv_native._session.post = fake_post  # type: ignore[method-assign]
+    srv_native._session.post = lambda _u, *, json=None, **_kw: sent_bodies.append(json) or _Resp()  # type: ignore[method-assign]
     srv_native.chat_audio(wav, "Describe this clip.", system="ignored for caption", task="caption")
     body_cap = sent_bodies[-1]
     assert body_cap["task"] == "caption"
@@ -1216,10 +859,10 @@ def test_dubbing_zonos3_pipeline_uses_clean_asr_and_forced_alignment(tmp_path: P
     good_wav = _write_test_wav(tmp_path / "good_take.wav", seconds=1.0, rate=24000).read_bytes()
 
     class _RetryZonosSpeaker:
-        label = "ZONOS3-Small (vLLM-Omni)"
-        take_engine_id = "vllm_omni:zonos3_small"
-        settings = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI)
-        server = SimpleNamespace(uses_vllm_omni=True, frames_per_second=15.0)
+        label = "ZONOS3-Small (h3-serve)"
+        take_engine_id = "h3_serve:zonos3_nvfp4"
+        settings = Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE)
+        server = SimpleNamespace(uses_vllm_omni=False, frames_per_second=15.0)
 
         def reference(self, path):
             return Path(path)
@@ -1263,11 +906,7 @@ def test_dubbing_zonos3_pipeline_uses_clean_asr_and_forced_alignment(tmp_path: P
     assert planned[0].note == ""
 
 
-def test_zonos3_vllm_omni_windows_long_asr_over_300s(tmp_path: Path, monkeypatch):
-    rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
-
-    # Build a synthetic 65s array with a quiet gap at 50s and test _split_asr_windows with window_seconds=60
+def test_zonos3_split_asr_windows_over_300s():
     sr = 1000
     sig = np.ones(65 * sr, dtype=np.float32) * 0.5
     sig[50 * sr : 51 * sr] = 0.0
@@ -1275,52 +914,6 @@ def test_zonos3_vllm_omni_windows_long_asr_over_300s(tmp_path: Path, monkeypatch
     assert len(wins) == 2
     assert wins[0][0] == 0 and 50 * sr <= wins[0][1] <= 51 * sr
     assert wins[1] == (wins[0][1], 65 * sr)
-
-    # End-to-end transcribe() windows a >300s WAV and passes trailing context into window 2
-    wav = _write_test_wav(tmp_path / "long.wav", seconds=1.0, rate=16000)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.ZONOS3_TRANSCRIBE_WINDOW_SECONDS", 0.4)
-    monkeypatch.setattr(
-        Zonos3Server,
-        "_split_asr_windows",
-        staticmethod(lambda samples, _sr, **_k: [(0, len(samples) // 2), (len(samples) // 2, len(samples))]),
-    )
-    calls: list[dict] = []
-
-    def fake_chat_audio(_path, _prompt, **kwargs):
-        calls.append(kwargs)
-        return f"Window {len(calls)} text."
-
-    srv.chat_audio = fake_chat_audio  # type: ignore[method-assign]
-    out = srv.transcribe(wav, speaker_labels=True)
-    assert out == "Window 1 text. Window 2 text."
-    assert len(calls) == 2
-    assert "Label each speaker turn as [speaker:k]." in calls[0]["system"]
-    assert "Earlier in this recording: “Window 1 text.”" in calls[1]["system"]
-
-
-def test_zonos3_resolved_vllm_model_id_defaults_to_nvfp4_repo():
-    from h3_app.audio.serving.config import (
-        DEFAULT_ZONOS3_MODEL_ID,
-        DEFAULT_ZONOS3_NVFP4_MODEL_ID,
-        PRECISION_BF16,
-    )
-
-    nvfp4_cfg = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4)
-    assert nvfp4_cfg.resolved_vllm_model_id == DEFAULT_ZONOS3_NVFP4_MODEL_ID
-    assert "garyswansrs/ZONOS3-Small-NVFP4" in nvfp4_cfg.active_model_label
-
-    q8_cfg = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_Q8)
-    assert q8_cfg.resolved_vllm_model_id == DEFAULT_ZONOS3_MODEL_ID
-
-    bf16_cfg = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_BF16)
-    assert bf16_cfg.resolved_vllm_model_id == DEFAULT_ZONOS3_MODEL_ID
-
-    custom_cfg = Zonos3ServingSettings(
-        backend=BACKEND_VLLM_OMNI,
-        precision=PRECISION_NVFP4,
-        model_id="/dev/shm/ZONOS3-Small-NVFP4",
-    )
-    assert custom_cfg.resolved_vllm_model_id == "/dev/shm/ZONOS3-Small-NVFP4"
 
 
 def test_zonos3_truncated_json_salvage_and_dubbing_pipeline_option():
@@ -1359,7 +952,7 @@ def test_zonos3_speech_rejects_empty_or_non_wav(tmp_path: Path):
     from h3_app.drama3.serving.server import SpeechRequestError
 
     rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE))
 
     class _Resp:
         def __init__(self, content: bytes):
@@ -1376,311 +969,6 @@ def test_zonos3_speech_rejects_empty_or_non_wav(tmp_path: Path):
     with pytest.raises(SpeechRequestError) as exc2:
         srv.speech({"response_format": "wav"})
     assert exc2.value.no_audio is True
-
-
-def test_zonos3_vllm_deploy_config_general_portable_patching(tmp_path: Path, monkeypatch):
-    import yaml
-
-    rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4))
-    src_yaml = tmp_path / "zonos3_small_1gpu.yaml"
-    src_yaml.write_text(
-        "stages:\n"
-        "  - stage_id: 0\n"
-        "    quantization: int8_per_channel_weight_only\n"
-        "    moe_backend: triton\n"
-        "    gpu_memory_utilization: 0.92\n"
-        "    enforce_eager: false\n"
-        "    compilation_config:\n"
-        "      cudagraph_mode: FULL_AND_PIECEWISE\n"
-        "  - stage_id: 1\n"
-        "    gpu_memory_utilization: 0.06\n"
-        "platforms:\n"
-        "  cuda:\n"
-        "    cuda_mps: true\n",
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("H3_ZONOS3_CUDA_MPS", raising=False)
-    monkeypatch.delenv("H3_ZONOS3_NVFP4_MOE_BACKEND", raising=False)
-    monkeypatch.delenv("H3_ZONOS3_GPU_MEM_UTIL", raising=False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (94000, 97800, ""))
-
-    # 1. Pre-quantized with humming available -> humming + TRITON_ATTN + cuda_mps=false + dynamic VRAM cap
-    monkeypatch.setattr(
-        "h3_app.audio.serving.zonos3_client.subprocess.check_output",
-        lambda *_a, **_k: json.dumps({"cfg": str(src_yaml), "has_humming": True}),
-    )
-    prequant_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True))
-    data = yaml.safe_load(prequant_cfg.read_text(encoding="utf-8"))
-    assert data["platforms"]["cuda"]["cuda_mps"] is False
-    assert "quantization" not in data["stages"][0]
-    assert data["stages"][0]["moe_backend"] == "humming"
-    assert data["stages"][0]["attention_config"]["backend"] == "TRITON_ATTN"
-    assert 0.55 <= data["stages"][0]["gpu_memory_utilization"] <= 0.65
-
-    # 2. Pre-quantized when humming is NOT installed -> auto-falls back to emulation
-    monkeypatch.setattr(
-        "h3_app.audio.serving.zonos3_client.subprocess.check_output",
-        lambda *_a, **_k: json.dumps({"cfg": str(src_yaml), "has_humming": False}),
-    )
-    emul_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True))
-    emul_data = yaml.safe_load(emul_cfg.read_text(encoding="utf-8"))
-    assert emul_data["stages"][0]["moe_backend"] == "emulation"
-
-    # 3. Non-prequantized 1-GPU -> disables cuda_mps and caps gpu_memory_utilization to leave Stage-1 headroom
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (80000, 97800, ""))
-    nomps_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=False))
-    nomps_data = yaml.safe_load(nomps_cfg.read_text(encoding="utf-8"))
-    assert nomps_data["platforms"]["cuda"]["cuda_mps"] is False
-    assert nomps_data["stages"][0]["gpu_memory_utilization"] <= 0.76
-
-    # 4. Eager fallback strips compilation_config
-    eager_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True, enforce_eager=True))
-    eager_data = yaml.safe_load(eager_cfg.read_text(encoding="utf-8"))
-    assert eager_data["stages"][0]["enforce_eager"] is True
-    assert "compilation_config" not in eager_data["stages"][0]
-
-    # 5. Explicit H3_ZONOS3_CUDA_MPS=1 opt-in preserves cuda_mps=true
-    monkeypatch.setenv("H3_ZONOS3_CUDA_MPS", "1")
-    optin_cfg = Path(srv._resolve_vllm_deploy_config(tmp_path / "python", prequantized=True))
-    optin_data = yaml.safe_load(optin_cfg.read_text(encoding="utf-8"))
-    assert optin_data["platforms"]["cuda"]["cuda_mps"] is True
-
-
-def test_zonos3_vllm_root_cause_extraction_and_fallback_retry(tmp_path: Path, monkeypatch):
-    import io
-
-    # Root cause extractor skips generic orchestrator wrapper and surfaces child error
-    sample_lines = [
-        "INFO Started private MPS",
-        "RuntimeError: Unexpected error from cudaGetDeviceCount(). Error 805: MPS client failed to connect",
-        "RuntimeError: Engine core initialization failed. See root cause above.",
-        "vllm_omni.engine.stage_engine_startup.LocalReplicaStartupError: LLM stage-0 replica-0 exited before READY",
-        "RuntimeError: Orchestrator initialization failed: LLM stage-0 replica-0 exited before READY",
-    ]
-    root = Zonos3Server._extract_startup_root_cause(sample_lines)
-    assert "Error 805" in root
-    assert "Orchestrator initialization failed" not in root
-
-    # Fallback classifier covers MPS, humming/MoE, OOM, and PTX/CUDAGraph
-    plan_mps = Zonos3Server._vllm_startup_fallback_plan(
-        "Error 805: MPS client failed to connect", prequantized=True, current_moe="humming", current_eager=False, current_gpu_scale=1.0
-    )
-    assert plan_mps is not None and plan_mps[1].get("force_disable_mps") is True
-
-    plan_moe = Zonos3Server._vllm_startup_fallback_plan(
-        "RuntimeError: humming fused_moe kernel failed", prequantized=True, current_moe="humming", current_eager=False, current_gpu_scale=1.0
-    )
-    assert plan_moe is not None and plan_moe[1].get("moe_backend_override") == "emulation"
-
-    plan_oom = Zonos3Server._vllm_startup_fallback_plan(
-        "torch.OutOfMemoryError: CUDA out of memory", prequantized=True, current_moe="humming", current_eager=False, current_gpu_scale=1.0
-    )
-    assert plan_oom is not None and plan_oom[1].get("enforce_eager") is True and plan_oom[1].get("gpu_util_scale", 1.0) < 1.0
-
-    # End-to-end ensure_ready() retries automatically on humming failure and scrubs CUDA_MPS_* env vars
-    rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4))
-    fake_model_dir = tmp_path / "models" / "zonos3_serving" / "nvfp4"
-    fake_codec_dir = tmp_path / "models" / "zonos3_serving" / "zac1_hf"
-    fake_model_dir.mkdir(parents=True)
-    fake_codec_dir.mkdir(parents=True)
-    (fake_model_dir / "config.json").write_text('{"quantization_config": {"quant_method": "compressed-tensors"}}', encoding="utf-8")
-
-    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", "/tmp/stale-mps")
-    monkeypatch.delenv("H3_ZONOS3_CUDA_MPS", raising=False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr(srv, "_ensure_vllm_venv", lambda _p: tmp_path / "vllm-venv" / "bin" / "python")
-    monkeypatch.setattr(srv, "_ensure_vllm_prequant_backbone_patch", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        "h3_app.audio.serving.zonos3_client.ensure_zonos3_vllm_weights_local",
-        lambda *_a, **_k: (fake_model_dir, fake_codec_dir),
-    )
-
-    resolve_calls: list[dict] = []
-
-    def fake_resolve(_py, **kwargs):
-        resolve_calls.append(kwargs)
-        return str(tmp_path / f"cfg_{len(resolve_calls)}.yaml")
-
-    monkeypatch.setattr(srv, "_resolve_vllm_deploy_config", fake_resolve)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (94000, 97800, ""))
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)
-
-    launches: list[dict] = []
-
-    class _FailThenSucceedProc:
-        def __init__(self, idx: int):
-            self.pid = 30000 + idx
-            self.idx = idx
-            self.returncode = 1 if idx == 1 else None
-            self.stdout = io.StringIO("RuntimeError: humming kernel unsupported on this GPU\n" if idx == 1 else "ready\n")
-
-        def poll(self):
-            return self.returncode
-
-    def fake_popen(cmd, **kwargs):
-        idx = len(launches) + 1
-        launches.append({"cmd": cmd, "env": dict(kwargs.get("env") or {})})
-        return _FailThenSucceedProc(idx)
-
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.subprocess.Popen", fake_popen)
-    monkeypatch.setattr(srv, "healthy", lambda: len(launches) >= 2)
-
-    srv.ensure_ready(lambda: None, evict=False)
-    assert len(launches) == 2
-    assert "CUDA_MPS_PIPE_DIRECTORY" not in launches[0]["env"]
-    assert resolve_calls[0].get("moe_backend_override") is None
-    assert resolve_calls[1].get("moe_backend_override") == "emulation"
-    srv.process = None
-
-
-def test_zonos3_vllm_official_audio_sampling_patch_parity(tmp_path: Path):
-    import torch
-
-    omni_root = tmp_path / "vllm_omni"
-    adapter_p = omni_root / "entrypoints" / "openai" / "tts_adapters" / "zonos3_small.py"
-    sampling_p = omni_root / "model_executor" / "models" / "zonos3_small" / "sampling.py"
-    model_p = omni_root / "model_executor" / "models" / "zonos3_small" / "zonos3_model.py"
-    state_p = omni_root / "model_executor" / "models" / "zonos3_small" / "model_state.py"
-    for p in (adapter_p, sampling_p, model_p, state_p):
-        p.parent.mkdir(parents=True, exist_ok=True)
-
-    adapter_p.write_text(
-        'import math\n'
-        'class Zonos3SmallTTSAdapter:\n'
-        '    def _validate_sampling(self, extra):\n'
-        '        top_k = extra.get("top_k")\n'
-        '        if top_k is not None and (type(top_k) is not int or top_k < -1 or top_k == 0):\n'
-        '            return "extra_params.top_k must be -1 or a positive integer"\n'
-        '        return None\n'
-        '    def build(self, extra):\n'
-        '        info = {}\n'
-        '        for key in ("temperature", "top_p", "top_k"):\n'
-        '            if key in extra and extra[key] is not None:\n'
-        '                info[key] = extra[key]\n'
-        '        return info\n',
-        encoding="utf-8",
-    )
-    sampling_p.write_text(
-        'from __future__ import annotations\n'
-        'import torch\n'
-        'AUDIO_EOS_TOKEN_ID = 4096\n'
-        'AUDIO_PAD_TOKEN_ID = 4097\n'
-        'AUDIO_VOCAB_SIZE = 4098\n'
-        'LOGIT_SOFTCAP = 15.0\n'
-        'NUM_CODEBOOKS = 10\n'
-        'def softcap_logits(logits: torch.Tensor, cap: float = LOGIT_SOFTCAP) -> torch.Tensor:\n'
-        '    return cap * torch.tanh(logits.float() / cap)\n'
-        'def sample_audio_rows(\n'
-        '    hidden_states: torch.Tensor,\n'
-        '    audio_head_weight: torch.Tensor,\n'
-        '    *,\n'
-        '    force_codes: torch.Tensor,\n'
-        '    allow_eoa: torch.Tensor,\n'
-        '    temperature: torch.Tensor,\n'
-        '    top_k: torch.Tensor,\n'
-        '    top_p: torch.Tensor,\n'
-        '    seeds: torch.Tensor,\n'
-        '    step_counters: torch.Tensor,\n'
-        '    softcap: float = LOGIT_SOFTCAP,\n'
-        '    use_gumbel: bool = False,\n'
-        ') -> torch.Tensor:\n'
-        '    bsz = hidden_states.shape[0]\n'
-        '    raw_logits = torch.nn.functional.linear(hidden_states, audio_head_weight).view(bsz * NUM_CODEBOOKS, AUDIO_VOCAB_SIZE)\n'
-        '    logits = softcap_logits(raw_logits.view(bsz, NUM_CODEBOOKS, AUDIO_VOCAB_SIZE), softcap)\n'
-        '    logits[:, :, AUDIO_PAD_TOKEN_ID] = float("-inf")\n'
-        '    eoa_col = logits[:, :, AUDIO_EOS_TOKEN_ID]\n'
-        '    logits[:, :, AUDIO_EOS_TOKEN_ID] = torch.where(allow_eoa, eoa_col, torch.full_like(eoa_col, float("-inf")))\n'
-        '    return logits\n',
-        encoding="utf-8",
-    )
-    model_p.write_text(
-        'import torch\n'
-        'AUDIO_EOS_TOKEN_ID = 4096\n'
-        'class Zonos3Buffers:\n'
-        '    def __init__(self, max_num_seqs: int, device: torch.device):\n'
-        '        self.slot_top_p = torch.ones(max_num_seqs + 1, dtype=torch.float32, device=device)\n'
-        'class Zonos3Model:\n'
-        '    def step(self, buf, s_slots, steps, active, is_audio, sample_h, n_sample, use_gumbel):\n'
-        '        if True:\n'
-        '            audio_codes = sample_audio_rows(\n'
-        '                sample_h,\n'
-        '                softcap=self.config.final_logit_softcapping,\n'
-        '                use_gumbel=use_gumbel,\n'
-        '            )\n'
-        '            buf.sampled_audio[:n_sample].copy_(audio_codes)\n',
-        encoding="utf-8",
-    )
-    state_p.write_text(
-        'import secrets\n'
-        'class Zonos3ModelState:\n'
-        '    def add_request(self, req_index, info, params):\n'
-        '        temperature = float(info.get("temperature", getattr(params, "temperature", 1.0) if params else 1.0))\n'
-        '        top_k = int(info.get("top_k", getattr(params, "top_k", -1) if params else -1))\n'
-        '        top_p = float(info.get("top_p", getattr(params, "top_p", 1.0) if params else 1.0))\n'
-        '        raw_seed = info.get("seed", getattr(params, "seed", None) if params else None)\n'
-        '        seed = int(raw_seed) if raw_seed is not None else secrets.randbits(31)\n'
-        '        self._tracks_by_slot[req_index].unfiltered_sampling = (top_k <= 0) and (top_p >= 1.0)\n'
-        '\n'
-        '        buf = self.step_buffers\n'
-        '        buf.slot_temperature[req_index] = temperature\n'
-        '        buf.slot_top_k[req_index] = top_k\n'
-        '        buf.slot_top_p[req_index] = top_p\n',
-        encoding="utf-8",
-    )
-
-    supported, newly_patched = Zonos3Server._apply_vllm_official_sampling_patch_to_root(omni_root)
-    assert (supported, newly_patched) == (True, True)
-    # Second invocation is strictly idempotent
-    assert Zonos3Server._apply_vllm_official_sampling_patch_to_root(omni_root) == (True, False)
-
-    for p in (adapter_p, sampling_p, model_p, state_p):
-        compile(p.read_text(encoding="utf-8"), str(p), "exec")
-
-    # Verify adapter validation + info forwarding
-    adapter_ns: dict = {}
-    exec(adapter_p.read_text(encoding="utf-8"), adapter_ns)
-    adapter = adapter_ns["Zonos3SmallTTSAdapter"]()
-    assert adapter._validate_sampling({"repetition_penalty": 0.0}) is not None
-    assert adapter._validate_sampling({"repetition_penalty": 2.4}) is None
-    assert adapter.build({"temperature": 0.75, "top_p": 0.69, "top_k": 80, "repetition_penalty": 2.4})["repetition_penalty"] == 2.4
-
-    # Verify exact numerical parity of 96-frame x 6-codebook repetition_penalty=2.4 with Zyphra/ZONOS3-Small
-    sampling_ns: dict = {}
-    exec(sampling_p.read_text(encoding="utf-8"), sampling_ns)
-    fn = sampling_ns["sample_audio_rows"]
-
-    torch.manual_seed(0)
-    hidden = torch.ones((1, 4), dtype=torch.float32)
-    weight = torch.zeros((10 * 4098, 4), dtype=torch.float32)
-    # Token 0 (checks -1 sentinel never clobbers code 0!) has positive logit; token 7 has negative logit; cb 7 unpenalized
-    weight[0 * 4098 + 0, :] = 0.5   # cb 0, token 0 -> positive softcapped logit
-    weight[0 * 4098 + 7, :] = -0.5  # cb 0, token 7 -> negative softcapped logit
-    weight[7 * 4098 + 0, :] = 0.5   # cb 7, token 0 -> codebook >= 6 must NOT be penalized
-
-    recent = torch.full((1, 96, 6), -1, dtype=torch.int64)
-    recent[0, 0, 0] = 0
-    recent[0, 5, 0] = 7
-    allow_eoa = torch.ones((1, 10), dtype=torch.bool)
-    force = torch.full((1, 10), -1, dtype=torch.int64)
-    ones = torch.ones((1,), dtype=torch.float32)
-    zeros_i = torch.zeros((1,), dtype=torch.int64)
-
-    unpenalized = fn(
-        hidden, weight, force_codes=force, allow_eoa=allow_eoa,
-        temperature=ones, top_k=zeros_i, top_p=ones, seeds=zeros_i, step_counters=zeros_i,
-        recent_codes=recent, repetition_penalty=torch.tensor([1.0]),
-    )
-    penalized = fn(
-        hidden, weight, force_codes=force, allow_eoa=allow_eoa,
-        temperature=ones, top_k=zeros_i, top_p=ones, seeds=zeros_i, step_counters=zeros_i,
-        recent_codes=recent, repetition_penalty=torch.tensor([2.4]),
-    )
-    assert torch.isclose(penalized[0, 0, 0], unpenalized[0, 0, 0] / 2.4, atol=1e-6)
-    assert torch.isclose(penalized[0, 0, 7], unpenalized[0, 0, 7] * 2.4, atol=1e-6)
-    assert torch.isclose(penalized[0, 7, 0], unpenalized[0, 7, 0], atol=1e-6)
 
 
 def test_zonos3_all_16_transcribe_option_combinations_and_align_speaker_preservation(tmp_path: Path, monkeypatch):
@@ -2018,7 +1306,7 @@ def test_zonos3_asr_256_token_budget_long_translate_pauses_and_ref_asr(tmp_path:
     from h3_app.audio.serving.zonos3_client import ZONOS3_ASR_INSTRUCTION_TOKENS
 
     rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE))
 
     # 1. CJK context + descriptive tags never exceeds `ZONOS3_ASR_INSTRUCTION_TOKENS = 256`
     long_cjk_ctx = " ".join(
@@ -2039,31 +1327,31 @@ def test_zonos3_asr_256_token_budget_long_translate_pauses_and_ref_asr(tmp_path:
     capped = srv._cap_asr_instructions(huge_inst, speaker_labels=True)
     assert srv._estimate_text_tokens(" " + capped) < ZONOS3_ASR_INSTRUCTION_TOKENS - 15
 
-    # 2. `server.translate` windows > 300 s audio and scales `max_tokens` by window duration (not 8192)
+    # 2. `server.translate` windows > 300 s audio across `/v1/audio/translations`
     long_wav = _write_test_wav(tmp_path / "long_speech.wav", seconds=340.0, rate=16000)
-    chat_calls: list[dict] = []
+    tr_calls: list[dict] = []
 
-    class _FakeChatResp:
+    class _FakeTrResp:
         status_code = 200
-        text = ""
+        headers = {"Content-Type": "application/json"}
 
         def __init__(self, idx: int):
             self._idx = idx
+            self.text = f'{{"text": "Window {idx} translated."}}'
 
         def json(self):
-            return {"choices": [{"message": {"content": f"Window {self._idx} translated."}}]}
+            return {"text": f"Window {self._idx} translated."}
 
-    def fake_post(url, *, json=None, **_kwargs):
-        assert url.endswith("/v1/chat/completions")
-        chat_calls.append(json)
-        return _FakeChatResp(len(chat_calls))
+    def fake_post(url, *, data=None, **_kwargs):
+        assert url.endswith("/v1/audio/translations")
+        tr_calls.append(dict(data or {}))
+        return _FakeTrResp(len(tr_calls))
 
     monkeypatch.setattr(srv._session, "post", fake_post)
     tr_out = srv.translate(long_wav, language="Chinese", temperature=0.0)
     assert tr_out == "Window 1 translated. Window 2 translated."
-    assert len(chat_calls) == 2
-    assert all(c["max_tokens"] <= 4096 for c in chat_calls)
-    assert chat_calls[1]["max_tokens"] < chat_calls[0]["max_tokens"]
+    assert len(tr_calls) == 2
+    assert all(c["language"] == "Chinese" for c in tr_calls)
 
     # 3. `transcribe_audio` with `zonos3_pauses=True` & `zonos3_speaker_labels=False` preserves `[pause:x]`
     #    in transcript text while stripping it for forced word alignment, and auto-detects language!
@@ -2239,7 +1527,7 @@ def test_zonos3_asr_256_token_budget_long_translate_pauses_and_ref_asr(tmp_path:
         JOBS.store = prev_store
 
 
-def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_transcribe(
+def test_zonos3_h3_serve_end_to_end_across_voice_design_clone_and_transcribe(
     tmp_path: Path, monkeypatch
 ):
     from h3_app.audio import pcm as audio_pcm
@@ -2248,10 +1536,8 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
     from h3_app.audio import voice_design as audio_vd
     from h3_app.audio.serving import (
         BACKEND_REMOTE,
-        BACKEND_VLLM_OMNI,
         BACKEND_ZONOS3_SERVE,
         PRECISION_NVFP4,
-        PRECISION_Q8,
         Zonos3Server,
         Zonos3ServingSettings,
     )
@@ -2260,15 +1546,10 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
     rt = _fake_runtime(tmp_path)
     rate = 44100
 
-    # Symmetric model_id resolution when switching precision/backends
-    s_nvfp4 = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_NVFP4, model_id="garyswansrs/ZONOS3-Small-NVFP4")
-    s_q8 = Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI, precision=PRECISION_Q8, model_id="garyswansrs/ZONOS3-Small-NVFP4")
-    assert s_nvfp4.resolved_vllm_model_id == "garyswansrs/ZONOS3-Small-NVFP4"
-    assert s_q8.resolved_vllm_model_id == "Zyphra/ZONOS3-Small"
+    s_nvfp4 = Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4, model_id="garyswansrs/ZONOS3-Small-NVFP4")
     assert s_nvfp4.native_artifact == "Zyphra/ZONOS3-Small"
 
-    # Reference staging normalizes < 1.0 s short clips and > 30.0 s long clips into [1.05 s, 30.0 s] WAVs
-    srv_stage = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_VLLM_OMNI))
+    srv_stage = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE))
     tiny_ref = _write_test_wav(tmp_path / "tiny_0p4s.wav", seconds=0.40, rate=16000)
     huge_ref = _write_test_wav(tmp_path / "huge_36s.wav", seconds=36.0, rate=16000)
     staged_tiny = srv_stage.stage_reference(tiny_ref)
@@ -2276,15 +1557,12 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
     assert 1.04 <= srv_stage._probe_audio_duration(staged_tiny) <= 1.10
     assert 29.9 <= srv_stage._probe_audio_duration(staged_huge) <= 30.05
 
-    # Build a clean 3.5 s voiced waveform + a truncated 0.25 s waveform to verify early-stop retry on BOTH backends
     t_good = np.linspace(0.0, 3.6, int(rate * 3.6), endpoint=False, dtype=np.float32)
     good_wave = (0.24 * np.sin(2.0 * np.pi * 210.0 * t_good)).astype(np.float32)
     good_wav_bytes = audio_pcm.encode_wav(good_wave, rate)
     short_early_bytes = audio_pcm.encode_wav(good_wave[: int(rate * 0.25)], rate)
 
-    ref_clip = _write_test_wav(tmp_path / "clean_ref.wav", seconds=3.0, rate=24000)
     asr_clip = _write_test_wav(tmp_path / "dialogue_in.wav", seconds=4.0, rate=16000)
-
     long_voice_desc = (
         "A female voice: late twenties, expressive clear mezzo-soprano, agile natural phrasing, "
         "crisp consonant articulation, warm conversational authority with subtle curiosity and poise, "
@@ -2293,191 +1571,130 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
     )
     assert len(long_voice_desc) > 520
 
-    for backend_mode in (BACKEND_VLLM_OMNI, BACKEND_ZONOS3_SERVE):
-        cfg_mode = Zonos3ServingSettings(backend=backend_mode, precision=PRECISION_NVFP4)
-        srv = Zonos3Server(rt, cfg_mode)
-        srv._active_backend = backend_mode
-        srv.label = "vLLM-Omni" if backend_mode == BACKEND_VLLM_OMNI else "zonos3-serve (nvfp4)"
-        monkeypatch.setattr(srv, "ensure_ready", lambda *_a, **_k: None)
-        monkeypatch.setattr(audio_tts, "load_zonos3_settings", lambda _c=cfg_mode: _c)
-        monkeypatch.setattr(audio_tts, "resolve_zonos3_server", lambda *_a, _s=srv, **_k: _s)
-        monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda *_a, _s=srv, **_k: _s)
-        monkeypatch.setattr("h3_app.llm.decisions.key_or_none", lambda *_a, **_k: None)
+    cfg_mode = Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_NVFP4)
+    srv = Zonos3Server(rt, cfg_mode)
+    monkeypatch.setattr(srv, "ensure_ready", lambda *_a, **_k: None)
+    monkeypatch.setattr(audio_tts, "load_zonos3_settings", lambda _c=cfg_mode: _c)
+    monkeypatch.setattr(audio_tts, "resolve_zonos3_server", lambda *_a, _s=srv, **_k: _s)
+    monkeypatch.setattr("h3_app.audio.serving.resolve_zonos3_server", lambda *_a, _s=srv, **_k: _s)
+    monkeypatch.setattr("h3_app.llm.decisions.key_or_none", lambda *_a, **_k: None)
 
-        speech_bodies: list[dict] = []
-        voice_uploads: list[str] = []
-        chat_bodies: list[dict] = []
-        asr_forms: list[dict] = []
-        fail_first_design = [True]
-        stale_voice_once = [backend_mode == BACKEND_ZONOS3_SERVE]
+    speech_bodies: list[dict] = []
+    voice_uploads: list[str] = []
+    asr_forms: list[dict] = []
+    fail_first_design = [True]
+    stale_voice_once = [True]
 
-        class _FakeHTTPResp:
-            def __init__(self, status_code: int, content: bytes = b"", json_data: dict | None = None, ctype: str = "application/json"):
-                self.status_code = status_code
-                self.content = content
-                self._json = json_data or {}
-                self.headers = {"Content-Type": ctype}
-                self.text = content.decode("utf-8", errors="replace") if content and ctype != "audio/wav" else json_str(self._json)
+    class _FakeHTTPResp:
+        def __init__(self, status_code: int, content: bytes = b"", json_data: dict | None = None, ctype: str = "application/json"):
+            self.status_code = status_code
+            self.content = content
+            self._json = json_data or {}
+            self.headers = {"Content-Type": ctype}
+            self.text = content.decode("utf-8", errors="replace") if content and ctype != "audio/wav" else json.dumps(self._json, ensure_ascii=False)
 
-            def json(self):
-                return self._json
+        def json(self):
+            return self._json
 
-        def json_str(d: dict) -> str:
-            import json as _j
-            return _j.dumps(d, ensure_ascii=False)
+    def fake_post(url: str, *, json=None, data=None, files=None, **_kwargs):
+        del files
+        if url.endswith("/v1/audio/voices"):
+            vname = str((data or {}).get("name") or "")
+            voice_uploads.append(vname)
+            return _FakeHTTPResp(200, json_data={"name": vname, "created_at": 1, "duration_s": 3.0})
+        if url.endswith("/v1/audio/speech"):
+            assert isinstance(json, dict)
+            speech_bodies.append(dict(json))
+            assert "extra_params" not in json
+            if stale_voice_once[0] and str(json.get("voice") or "").startswith("h3_"):
+                stale_voice_once[0] = False
+                return _FakeHTTPResp(400, json_data={"error": {"message": f"voice '{json['voice']}' is not registered"}})
+            is_vd = json.get("ref_audio") is None and json.get("voice") in (None, "default")
+            if is_vd and fail_first_design[0]:
+                fail_first_design[0] = False
+                return _FakeHTTPResp(200, content=short_early_bytes, ctype="audio/wav")
+            return _FakeHTTPResp(200, content=good_wav_bytes, ctype="audio/wav")
+        if url.endswith("/v1/audio/transcriptions"):
+            asr_forms.append(dict(data or {}))
+            if (data or {}).get("speaker_labels") == "true":
+                txt = "[speaker:1] 日本に海外の方たちが来てるじゃないですか。 [backchannel:speaker:2] そうですね。"
+            else:
+                txt = "We have plenty of time to walk to the station this morning and check the route."
+            return _FakeHTTPResp(200, json_data={"text": txt})
+        if url.endswith("/v1/chat/completions"):
+            return _FakeHTTPResp(200, json_data={"choices": [{"message": {"content": "1. 很多外国人来日本吧。\n2. 是啊。"}}]})
+        raise AssertionError(f"Unexpected URL: {url}")
 
-        def fake_post(url: str, *, json=None, data=None, files=None, **_kwargs):
-            if url.endswith("/v1/audio/voices"):
-                assert backend_mode == BACKEND_ZONOS3_SERVE
-                vname = str((data or {}).get("name") or "")
-                voice_uploads.append(vname)
-                return _FakeHTTPResp(200, json_data={"name": vname, "created_at": 1, "duration_s": 3.0})
+    monkeypatch.setattr(srv._session, "post", fake_post)
 
-            if url.endswith("/v1/audio/speech"):
-                assert isinstance(json, dict)
-                speech_bodies.append(dict(json))
-                # Verify backend wire contract strictly matches official server schemas!
-                if backend_mode == BACKEND_VLLM_OMNI:
-                    assert "extra_params" in json
-                    assert len(str(json.get("instructions") or "")) <= 500
-                    for forbidden_cfg in ("reference_cfg", "instruction_cfg", "tag_cfg"):
-                        assert forbidden_cfg not in json
-                else:
-                    assert "extra_params" not in json
-                    if stale_voice_once[0] and str(json.get("voice") or "").startswith("h3_"):
-                        stale_voice_once[0] = False
-                        return _FakeHTTPResp(400, json_data={"error": {"message": f"voice '{json['voice']}' is not registered"}})
+    quoted_preview = "“We have plenty of time to walk to the station this morning and check the route.”"
+    cands = audio_vd.design_voice_candidates(
+        long_voice_desc,
+        quoted_preview,
+        rt,
+        engine=audio_vd.ENGINE_ZONOS3,
+        language="English",
+        count=1,
+        free_gpu=lambda: None,
+    )
+    assert len(cands) == 1 and cands[0].audio_path is not None and cands[0].audio_path.is_file()
+    assert len(speech_bodies) == 2
+    assert not speech_bodies[0]["input"].startswith(("“", '"'))
+    assert speech_bodies[0]["seed"] == cands[0].seed
+    assert speech_bodies[1]["seed"] == ((int(cands[0].seed) + 7919) & 0x7FFFFFFF)
+    assert speech_bodies[0]["instructions"] == speech_bodies[1]["instructions"] == " ".join(long_voice_desc.split()).strip()
 
-                # Simulate early-stop on 1st Voice Design attempt to verify BOTH backends retry with rotated seed & full-text cue
-                is_vd = json.get("ref_audio") is None and json.get("voice") in (None, "default")
-                if is_vd and fail_first_design[0]:
-                    fail_first_design[0] = False
-                    return _FakeHTTPResp(200, content=short_early_bytes, ctype="audio/wav")
-                return _FakeHTTPResp(200, content=good_wav_bytes, ctype="audio/wav")
-
-            if url.endswith("/v1/audio/transcriptions"):
-                assert backend_mode == BACKEND_ZONOS3_SERVE
-                asr_forms.append(dict(data or {}))
-                if (data or {}).get("speaker_labels") == "true":
-                    txt = "[speaker:1] 日本に海外の方たちが来てるじゃないですか。 [backchannel:speaker:2] そうですね。"
-                else:
-                    txt = "We have plenty of time to walk to the station this morning and check the route."
-                return _FakeHTTPResp(200, json_data={"text": txt})
-
-            if url.endswith("/v1/chat/completions"):
-                assert isinstance(json, dict)
-                chat_bodies.append(dict(json))
-                if backend_mode == BACKEND_VLLM_OMNI:
-                    sp0 = json["sampling_params_list"][0]
-                    assert (sp0["top_p"], sp0["top_k"], sp0["repetition_penalty"]) == (1.0, -1, 1.0)
-                    ct_kw = json.get("chat_template_kwargs") or {}
-                    if ct_kw.get("task") == "asr":
-                        sys_txt = " ".join(m["content"] for m in json["messages"] if m["role"] == "system")
-                        if "Label each speaker turn" in sys_txt:
-                            # Raw Stage-0 token_ids: `[speaker:1]` (40975) + BPE + `[backchannel:speaker:2]` (40997)
-                            return _FakeHTTPResp(
-                                200,
-                                json_data={
-                                    "choices": [{
-                                        "message": {
-                                            "content": "\u27e8speaker:1\u27e9 日本に海外の方たちが来てるじゃないですか。 \u27e8backchannel:2\u27e9 そうですね。"
-                                        }
-                                    }]
-                                },
-                            )
-                        return _FakeHTTPResp(
-                            200,
-                            json_data={"choices": [{"message": {"content": "We have plenty of time to walk to the station this morning and check the route."}}]},
-                        )
-                return _FakeHTTPResp(200, json_data={"choices": [{"message": {"content": "1. 很多外国人来日本吧。\n2. 是啊。"}}]})
-
-            raise AssertionError(f"Unexpected URL: {url}")
-
-        monkeypatch.setattr(srv._session, "post", fake_post)
-
-        # --- A. VOICE DESIGN (with >500-char brief + enclosing quotes + early-stop seed rotation retry) ---
-        quoted_preview = "“We have plenty of time to walk to the station this morning and check the route.”"
-        cands = audio_vd.design_voice_candidates(
-            long_voice_desc,
-            quoted_preview,
+    ss_updates = list(
+        drama3_vd.generate_zonos3_references(
+            {0: ("Warm male narrator, steady baritone.", quoted_preview)},
             rt,
-            engine=audio_vd.ENGINE_ZONOS3,
-            language="English",
-            count=1,
+            languages={0: "English"},
+            candidates_per_voice=2,
+            parallel=2,
             free_gpu=lambda: None,
         )
-        assert len(cands) == 1 and cands[0].audio_path is not None and cands[0].audio_path.is_file()
-        assert len(speech_bodies) == 2  # 1st attempt stopped at 0.25s -> retried with rotated seed & untouched instructions!
-        assert not speech_bodies[0]["input"].startswith(("“", '"'))
-        assert speech_bodies[0]["seed"] == cands[0].seed
-        assert speech_bodies[1]["seed"] == ((int(cands[0].seed) + 7919) & 0x7FFFFFFF)
-        eff_inst_0 = speech_bodies[0].get("instructions") or speech_bodies[0].get("extra_params", {}).get("instructions")
-        eff_inst_1 = speech_bodies[1].get("instructions") or speech_bodies[1].get("extra_params", {}).get("instructions")
-        assert eff_inst_0 == eff_inst_1 == " ".join(long_voice_desc.split()).strip()
-        if backend_mode == BACKEND_VLLM_OMNI:
-            assert "instructions" not in speech_bodies[0]
-            assert len(speech_bodies[0]["extra_params"]["instructions"]) > 500
+    )
+    ss_res, = [u for u in ss_updates if isinstance(u, drama3_vd.DesignResult)]
+    assert ss_res.audio and Path(ss_res.audio).is_file()
 
-        # Also verify Soundstage `generate_zonos3_references` succeeds cleanly on this backend
-        ss_updates = list(
-            drama3_vd.generate_zonos3_references(
-                {0: ("Warm male narrator, steady baritone.", quoted_preview)},
-                rt,
-                languages={0: "English"},
-                candidates_per_voice=2,
-                parallel=2,
-                free_gpu=lambda: None,
-            )
-        )
-        ss_res, = [u for u in ss_updates if isinstance(u, drama3_vd.DesignResult)]
-        assert ss_res.audio and Path(ss_res.audio).is_file()
+    speech_bodies.clear()
+    clone_res = audio_tts.synthesize_single_speech(
+        "“Wait, [hushed, tense] listen closely [pause:0.2] [pause:0.6] do you hear that?”",
+        rt,
+        engine=audio_tts.ENGINE_ZONOS3,
+        reference_audio=tiny_ref,
+        reference_transcript="Reference words.",
+        language="English",
+        free_gpu=lambda: None,
+    )
+    assert clone_res.audio_path.is_file() and clone_res.duration_seconds > 1.0
+    sent_clone = speech_bodies[-1]
+    assert not sent_clone["input"].startswith("[speaker:1]")
+    assert sent_clone["input"].startswith("Wait, [hushed, tense] listen closely")
+    assert "instructions" not in sent_clone
+    assert "[pause:0.2]" not in sent_clone["input"]
+    assert "[pause:0.6]" in sent_clone["input"]
+    assert sent_clone["pauses"] is True
+    assert len(voice_uploads) >= 2
 
-        # --- B. VOICE CLONE / SPEAK (with [pause:0.2] dropped, [pause:0.6] honored, cue kept where written, & stale-voice recovery) ---
-        speech_bodies.clear()
-        clone_res = audio_tts.synthesize_single_speech(
-            "“Wait, [hushed, tense] listen closely [pause:0.2] [pause:0.6] do you hear that?”",
-            rt,
-            engine=audio_tts.ENGINE_ZONOS3,
-            reference_audio=tiny_ref,  # <1.0s clip staged safely to >=1.05s WAV!
-            reference_transcript="Reference words.",
-            language="English",
-            free_gpu=lambda: None,
-        )
-        assert clone_res.audio_path.is_file() and clone_res.duration_seconds > 1.0
-        sent_clone = speech_bodies[-1]
-        assert not sent_clone["input"].startswith("[speaker:1]")
-        assert sent_clone["input"].startswith("Wait, [hushed, tense] listen closely")
-        assert "instructions" not in sent_clone and "instructions" not in (sent_clone.get("extra_params") or {})
-        assert "[pause:0.2]" not in sent_clone["input"]
-        assert "[pause:0.6]" in sent_clone["input"]
-        if backend_mode == BACKEND_VLLM_OMNI:
-            assert sent_clone["extra_params"]["pauses"] is True
-            assert sent_clone["ref_audio"].startswith("data:audio/wav;base64,")
-        else:
-            assert sent_clone["pauses"] is True
-            assert len(voice_uploads) >= 2  # initial upload + automatic re-registration after simulated 400!
+    tr_res = audio_transcribe.transcribe_audio(
+        asr_clip,
+        rt,
+        engine=audio_transcribe.ASR_ZONOS3,
+        align_words=False,
+        zonos3_speaker_labels=True,
+        zonos3_audio_tags=False,
+        zonos3_translate_to="Chinese",
+        free_gpu=lambda: None,
+    )
+    assert [s["speaker"] for s in tr_res.segments] == ["speaker1", "speaker2"]
+    assert "日本に海外の方たち" in tr_res.source_text
+    assert "很多外国人来日本吧" in tr_res.translated_text
 
-        # --- C. TRANSCRIBE (diarization + backchannels + single-call translation) ---
-        tr_res = audio_transcribe.transcribe_audio(
-            asr_clip,
-            rt,
-            engine=audio_transcribe.ASR_ZONOS3,
-            align_words=False,
-            zonos3_speaker_labels=True,
-            zonos3_audio_tags=False,
-            zonos3_translate_to="Chinese",
-            free_gpu=lambda: None,
-        )
-        assert [s["speaker"] for s in tr_res.segments] == ["speaker1", "speaker2"]
-        assert "日本に海外の方たち" in tr_res.source_text
-        assert "很多外国人来日本吧" in tr_res.translated_text
-
-    # --- D. Remote URL auto-detects remote `vLLM-Omni` (`owned_by: "vllm"`) vs remote `zonos3-serve` (`owned_by: "zyphra"`) ---
     remote_srv = Zonos3Server(
         rt,
         Zonos3ServingSettings(backend=BACKEND_REMOTE, url="http://127.0.0.1:18098"),
     )
-    assert remote_srv.uses_vllm_omni is False
     monkeypatch.setattr(
         remote_srv._session,
         "get",
@@ -2487,16 +1704,13 @@ def test_zonos3_vllm_omni_and_native_serve_parity_across_voice_design_clone_and_
             {
                 "status_code": 200,
                 "json": lambda self: {
-                    "data": [{"id": "garyswansrs/ZONOS3-Small-NVFP4", "owned_by": "vllm"}]
+                    "data": [{"id": "Zyphra/ZONOS3-Small", "owned_by": "h3-serve"}]
                 },
             },
         )(),
     )
     remote_srv.ensure_ready(lambda: None)
-    assert remote_srv.uses_vllm_omni is True
-    assert remote_srv.effective_model_id == "garyswansrs/ZONOS3-Small-NVFP4"
-    rem_payload = remote_srv.payload(text="Hello!", reference=None, transcript=None, max_new_tokens=180, sampling={})
-    assert "extra_params" in rem_payload and rem_payload["model"] == "garyswansrs/ZONOS3-Small-NVFP4"
+    assert remote_srv.effective_model_id == "Zyphra/ZONOS3-Small"
 
 
 def test_zonos3_six_cast_briefs_loudness_and_clarity_stability(tmp_path: Path, monkeypatch, native_design_server):
@@ -2897,16 +2111,10 @@ def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_a
     assert 3.30 <= ss_paused_dur <= 3.85
 
 
-def test_zonos3_native_cached_snapshot_resolution_hot_manifest_and_bulk_windowing(tmp_path: Path, monkeypatch):
-    from h3_app.audio.serving import zonos3_native
-    from h3_requirements import zonos3_install_commands
+def test_zonos3_native_cached_snapshot_resolution_and_bulk_windowing(tmp_path: Path, monkeypatch):
+    from h3_app.audio.serving import zonos3_client
+    from h3_app.serve.io import PinnedBulkLoader
 
-    # 1. `zonos3_install_commands` precompiles `.pyc` bytecode at install time for faster post-reboot imports
-    install_cmds = zonos3_install_commands(tmp_path / "venv", "uv")
-    pip_cmd = next(c for c in install_cmds if "install" in c)
-    assert "--compile-bytecode" in pip_cmd
-
-    # 2. Pure-filesystem HF Hub snapshot resolution locates a complete native `zonos3/` artifact without Hub network calls
     hub_root = tmp_path / "hf_hub"
     repo_dir = hub_root / "models--Zyphra--ZONOS3-Small"
     rev = "39209811e793187767dc8cd633aee2314c5b44ae"
@@ -2915,67 +2123,33 @@ def test_zonos3_native_cached_snapshot_resolution_hot_manifest_and_bulk_windowin
     snap_zonos = repo_dir / "snapshots" / rev / "zonos3"
     snap_zonos.mkdir(parents=True)
 
-    monkeypatch.setattr(zonos3_native, "_hf_hub_dirs", lambda: [hub_root])
+    monkeypatch.setattr(zonos3_client, "_hf_hub_dirs", lambda: [hub_root])
     monkeypatch.setenv("HF_HUB_CACHE", str(hub_root))
-    monkeypatch.setenv("ZONOS3_CACHE", str(tmp_path / "zonos_cache"))
 
-    for fname in (*zonos3_native.SHARED_REQUIRED_FILES, "lm_experts_nvfp4.safetensors"):
+    for fname in (*zonos3_client.SHARED_REQUIRED_FILES, "lm_experts_nvfp4.safetensors"):
         (snap_zonos / fname).write_bytes(b"{}")
     (snap_zonos / "config.json").write_text(
         json.dumps({"model": {"wave_encoder": "wave_encoder.safetensors"}}),
         encoding="utf-8",
     )
-    # Missing `wave_encoder.safetensors` declared in `config.json` -> incomplete, returns None
-    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4") is None
+    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4") is None
 
-    # Once `wave_encoder.safetensors` is present -> resolves exact local directory
     (snap_zonos / "wave_encoder.safetensors").write_bytes(b"0123")
-    resolved = zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4")
+    resolved = zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4")
     assert resolved == snap_zonos.resolve()
-    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "q8") is None
-    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4", revision="custom-branch") is None
+    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "q8") is None
+    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4", revision="custom-branch") is None
 
     (repo_dir / "refs" / "main").write_text("incomplete", encoding="utf-8")
-    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small") is None
-    assert zonos3_native.resolve_cached_native_dir("Zyphra/ZONOS3-Small", allow_stale=True) == resolved
+    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small") is None
+    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", allow_stale=True) == resolved
 
-    # 3. Ephemeral `/tmp` `HF_HOME` routes missing native cache downloads to persistent `cache_dir / "hf_hub"`
-    rt = _fake_runtime(tmp_path)
-    srv = Zonos3Server(rt, Zonos3ServingSettings(backend=BACKEND_ZONOS3_SERVE, precision=PRECISION_Q8))
-    launched: dict = {}
-
-    class _FakeProc:
-        pid = 54321
-        returncode = None
-
-        def poll(self):
-            return None
-
-    monkeypatch.setenv("HF_HOME", "/tmp/ephemeral-hf")
-    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
-    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.sys.platform", "linux")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.is_cpu_only", lambda: False)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.detect_gpu_compute_cap", lambda devices="0": (9, 0))
-    monkeypatch.setattr(srv, "_ensure_venv", lambda _p: tmp_path / "venv" / "bin" / "python")
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.gpu_memory", lambda: (70000, 81920, ""))
-    monkeypatch.setattr(
-        "h3_app.audio.serving.zonos3_client.subprocess.Popen",
-        lambda cmd, **kw: launched.update(cmd=cmd, env=kw.get("env") or {}) or _FakeProc(),
-    )
-    monkeypatch.setattr(srv, "healthy", lambda: True)
-    monkeypatch.setattr("h3_app.audio.serving.zonos3_client.persist_caches", lambda: None)
-    srv.ensure_ready(lambda: None, evict=False)
-    assert launched["env"]["HF_HUB_CACHE"] == str(srv.cache_dir / "hf_hub")
-    srv.process = None
-
-    # 4. `PinnedGpuBulkLoader.coalesce_windows` merges adjacent small tensors into 16 MiB windows and splits large tensors
     entries = [
         (1024, 4096, "t0"),
         (1024 + 4096, 8192, "t1"),
         (1024 + 12288, 20 << 20, "t2"),
     ]
-    windows = zonos3_native.PinnedGpuBulkLoader.coalesce_windows(entries, chunk_bytes=16 << 20)
+    windows = PinnedBulkLoader.coalesce_windows(entries, chunk_bytes=16 << 20)
     assert len(windows) == 2
     w0_off, w0_len, w0_slices = windows[0]
     w1_off, w1_len, w1_slices = windows[1]

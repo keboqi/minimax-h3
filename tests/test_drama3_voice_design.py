@@ -18,8 +18,8 @@ from h3_app.config import RuntimeConfig
 from h3_app.soundstage.cast import parse_script_cast
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled
-from h3_app.workers import env as worker_env
-from h3_requirements import FLASH_ATTN_WHEELS, audio_tools_install_commands
+from h3_app.workers import env as worker_env, resident as resident_mod
+from h3_requirements import audio_tools_install_commands
 
 
 def cast_entry(speaker, name="Alice"):
@@ -107,18 +107,18 @@ class VoiceDesignTests(unittest.TestCase):
                 run.assert_not_called()
 
     def test_runtime_recipe_targets_the_isolated_interpreter_on_windows_and_modal(self):
-        for venv, expected, wheel in (
-                (PureWindowsPath("C:/h3/audio-tools"), "C:\\h3\\audio-tools\\Scripts\\python.exe", "windows"),
-                (PurePosixPath("/opt/h3/audio-tools"), "/opt/h3/audio-tools/bin/python", "linux")):
+        for venv, expected in (
+                (PureWindowsPath("C:/h3/audio-tools"), "C:\\h3\\audio-tools\\Scripts\\python.exe"),
+                (PurePosixPath("/opt/h3/audio-tools"), "/opt/h3/audio-tools/bin/python")):
             with self.subTest(venv=venv):
                 commands = audio_tools_install_commands(venv, ["python", "-m", "uv"])
                 self.assertEqual(commands[1][commands[1].index("--python") + 1], expected)
-                self.assertIn("qwen-tts==0.1.1", commands[1])
+                self.assertNotIn("qwen-tts==0.1.1", commands[1])
+                self.assertIn("diffusers==0.32.2", commands[1])
                 self.assertIn("hf-xet>=1.1", commands[1])
                 self.assertIn("https://download.pytorch.org/whl/cu130", commands[1])
                 self.assertIn("--no-deps", commands[2])
-                url, digest = FLASH_ATTN_WHEELS[wheel]
-                self.assertIn(f"flash-attn @ {url}#sha256={digest}", commands[2])
+                self.assertIn("mediapipe==0.10.21", commands[2])
                 self.assertIn("--compile-bytecode", commands[1])
                 self.assertIn("--compile-bytecode", commands[2])
                 self.assertEqual(commands[-1][0], expected)
@@ -219,144 +219,70 @@ class VoiceDesignTests(unittest.TestCase):
             self.assertEqual(run.call_count, expected_calls)
 
 
-REAL_RESIDENT_WORKER = audio_tools.ResidentWorker
-
-
-class FakeResident:
-    instances = []
-
-    def __init__(self, python, models, log):
-        self.python, self.models, self.log_path = python, models, log
-        self.loaded, self.requests, self.stopped = set(), [], False
-        self.error = None
-        FakeResident.instances.append(self)
-
-    def running(self):
-        return not self.stopped
-
-    def request(self, payload, timeout, report=None):
-        self.requests.append(payload)
-        if self.error:
-            raise self.error
-        self.loaded.add(payload["model"] if payload["op"] == "load" else payload["op"])
-        return {"ok": True, "loaded": sorted(self.loaded)}
-
-    def stop(self):
-        self.stopped = True
-
-
 class ResidentAudioToolsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.runtime = RuntimeConfig(self.root, "http://x", self.root / "ComfyUI",
-                                     self.root / "models.json", self.root / "outputs")
-        FakeResident.instances = []
+        self.runtime = RuntimeConfig(
+            self.root,
+            "http://x",
+            self.root / "ComfyUI",
+            self.root / "models.json",
+            self.root / "outputs",
+        )
+        self.fake_mgr = Mock()
+        self.fake_mgr.post_json.return_value = SimpleNamespace(
+            status_code=200,
+            content=b"RIFF_WAV",
+            json=lambda: {"items": []},
+            text="",
+        )
         self.addCleanup(audio_tools.stop)
-        for name, replacement in (("ResidentWorker", FakeResident), ("ensure_weights", Mock()),
-                                  ("prepare", Mock(return_value=Path("python")))):
-            patcher = patch.object(audio_tools, name, replacement)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        for name, target in (("persist_caches", "h3_app.gpu_runtime.persist_caches"),
-                             ("release_all", "h3_app.gpu_runtime.release_idle_servers")):
-            patcher = patch(target)
-            setattr(self, name, patcher.start())
-            self.addCleanup(patcher.stop)
 
-    def gpu(self, *free_mib):
-        values = iter(free_mib)
-        return patch("h3_app.gpu_runtime.gpu_memory",
-                     side_effect=lambda: (next(values), 98304.0, ""))
+    def test_unified_h3_serve_serves_both_models_and_sleeps_on_other_job_families(self):
+        def fake_weights(model, _rt, **_kw):
+            if model == "voice_design":
+                return ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "qwen_voice", self.root / "qwen")
+            return ("stabilityai/stable-audio-3-medium", "stable_audio3", self.root / "sa3")
 
-    def test_one_worker_serves_both_models_without_freeing_a_roomy_gpu(self):
+        with (
+            patch("h3_app.audio_tools.supports_local_gpu", return_value=True),
+            patch("h3_app.audio_tools._ensure_weights_in_host", side_effect=fake_weights),
+            patch("h3_app.serve.client.shared_h3_serve", return_value=self.fake_mgr),
+            patch("h3_app.gpu_runtime.persist_caches"),
+        ):
+            audio_tools.run("voice_design", {"text": "Hi", "output": str(self.root / "a.wav")}, self.runtime, free_gpu=Mock())
+            audio_tools.run("stable_audio", {"items": []}, self.runtime, free_gpu=Mock())
+            self.assertEqual(audio_tools.loaded_models(), {"voice_design", "stable_audio"})
+
+            for family in ("drama3", "drama3_voice", "drama3_sound", "drama3_preload", "podcast_music"):
+                audio_tools.release_for_job(family)
+                self.assertEqual(audio_tools.loaded_models(), {"voice_design", "stable_audio"})
+
+            audio_tools.release_for_job("h3")
+            self.assertEqual(audio_tools.loaded_models(), set())
+            self.assertEqual(self.fake_mgr.sleep_model.call_count, 2)
+
+    def test_preload_checks_vram_and_loads_in_h3_serve(self):
         free_gpu = Mock()
-        with self.gpu(40000, 30000):
-            audio_tools.run("voice_design", {"text": "Hi"}, self.runtime, free_gpu=free_gpu)
-            audio_tools.run("stable_audio", {"items": []}, self.runtime, free_gpu=free_gpu)
-            audio_tools.run("voice_design", {"text": "Again"}, self.runtime, free_gpu=free_gpu)
-        self.assertEqual(len(FakeResident.instances), 1)
-        self.assertEqual([request["op"] for request in FakeResident.instances[0].requests],
-                         ["voice_design", "stable_audio", "voice_design"])
-        free_gpu.assert_not_called()
-        self.release_all.assert_not_called()
-        self.assertEqual(audio_tools.loaded_models(), {"voice_design", "stable_audio"})
-
-    def test_tight_local_gpu_restarts_worker_to_swap_models_without_comfy(self):
-        from h3_ui import application
-
-        with patch.dict(os.environ, {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "1"}, clear=False), \
-                patch("h3_gpu.detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)), \
-                patch.object(application, "unload_prompt_rewriter") as unload_rewriter, \
-                self.gpu(11000, 6000, 6000):
-            audio_tools.run("voice_design", {"text": "Hi"}, self.runtime, free_gpu=application.free_comfy_vram)
-            audio_tools.run("stable_audio", {"items": []}, self.runtime, free_gpu=application.free_comfy_vram)
-        unload_rewriter.assert_called_once()
-        self.assertEqual(len(FakeResident.instances), 2)
-        self.assertTrue(FakeResident.instances[0].stopped)
-        self.assertFalse(FakeResident.instances[1].stopped)
-        self.assertEqual(audio_tools.loaded_models(), {"stable_audio"})
-
-    def test_a_full_gpu_frees_comfyui_first_then_sleeps_sglang(self):
-        free_gpu = Mock()
-        with self.gpu(1000, 20000):
-            audio_tools.run("voice_design", {}, self.runtime, free_gpu=free_gpu)
-        free_gpu.assert_called_once()
-        self.release_all.assert_not_called()
-        audio_tools.stop()
-        free_gpu.reset_mock()
-        with self.gpu(1000, 1000):
-            audio_tools.run("stable_audio", {}, self.runtime, free_gpu=free_gpu)
-        free_gpu.assert_called_once()
-        self.release_all.assert_called_once()
-
-    def test_preload_loads_once_and_never_sleeps_sglang_for_room(self):
-        free_gpu = Mock()
-        with self.gpu(40000, 1000, 1000):
+        with (
+            patch("h3_app.audio_tools.supports_local_gpu", return_value=True),
+            patch(
+                "h3_app.audio_tools._ensure_weights_in_host",
+                return_value=("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "qwen_voice", self.root / "qwen"),
+            ),
+            patch("h3_app.serve.client.shared_h3_serve", return_value=self.fake_mgr),
+            patch("h3_app.gpu_runtime.gpu_memory", side_effect=[(40000.0, 98304.0, ""), (1000.0, 98304.0, ""), (1000.0, 98304.0, "")]),
+        ):
             self.assertTrue(audio_tools.preload("voice_design", self.runtime, free_gpu=free_gpu))
-            self.assertTrue(audio_tools.preload("voice_design", self.runtime, free_gpu=free_gpu))
-            # A full GPU frees ComfyUI, then leaves the model to its first request.
             self.assertFalse(audio_tools.preload("stable_audio", self.runtime, free_gpu=free_gpu))
-        worker = FakeResident.instances[0]
-        self.assertEqual(worker.requests, [{"op": "load", "model": "voice_design"}])
         free_gpu.assert_called_once()
-        self.release_all.assert_not_called()
         self.assertEqual(audio_tools.loaded_models(), {"voice_design"})
-        audio_tools.stop()
-        with self.gpu(1000, 1000):
-            self.assertFalse(audio_tools.preload("voice_design", self.runtime, free_gpu=Mock()))
-        # No worker starts when even the first model does not fit.
-        self.assertEqual(len(FakeResident.instances), 1)
-
-    def test_other_engines_and_unload_stop_the_worker_but_drama3_jobs_keep_it(self):
-        with self.gpu(40000):
-            audio_tools.run("voice_design", {}, self.runtime, free_gpu=Mock())
-        worker = FakeResident.instances[0]
-        for family in ("drama3", "drama3_voice", "drama3_sound", "drama3_preload", "podcast_music"):
-            audio_tools.release_for_job(family)
-            self.assertFalse(worker.stopped)
-        audio_tools.release_for_job("h3")
-        self.assertTrue(worker.stopped)
-        self.assertEqual(audio_tools.loaded_models(), set())
-
-    def test_cancellation_reaps_the_worker_but_a_failed_request_keeps_it(self):
-        with self.gpu(40000, 40000, 40000):
-            audio_tools.run("voice_design", {}, self.runtime, free_gpu=Mock())
-            worker = FakeResident.instances[0]
-            worker.error = audio_tools.RequestFailed("CUDA out of memory")
-            with self.assertRaises(H3Error):
-                audio_tools.run("voice_design", {}, self.runtime, free_gpu=Mock())
-            self.assertFalse(worker.stopped)
-            worker.error = JobCancelled("cancelled")
-            with self.assertRaises(JobCancelled):
-                audio_tools.run("voice_design", {}, self.runtime, free_gpu=Mock())
-            self.assertTrue(worker.stopped)
-            audio_tools.run("voice_design", {}, self.runtime, free_gpu=Mock())
-        self.assertEqual(len(FakeResident.instances), 2)
 
     def test_resident_worker_round_trips_requests_over_pipes(self):
         import sys
+
         script = self.root / "echo_worker.py"
         script.write_text(
             "import json, sys\n"
@@ -366,10 +292,10 @@ class ResidentAudioToolsTests(unittest.TestCase):
             "    ok = request['op'] != 'fail'\n"
             "    reply = {'id': request['id'], 'ok': ok, 'loaded': [request['op']], 'error': 'boom'}\n"
             "    sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()\n",
-            encoding="utf-8")
+            encoding="utf-8",
+        )
         log = self.root / "worker.log"
-        with patch.object(audio_tools, "WORKER", script):
-            worker = REAL_RESIDENT_WORKER(Path(sys.executable), self.root, log)
+        worker = resident_mod.ResidentWorker(Path(sys.executable), script, self.root, log, env={}, label="TestWorker")
         try:
             self.assertTrue(worker.request({"op": "voice_design"}, timeout=30)["ok"])
             self.assertEqual(worker.loaded, {"voice_design"})
@@ -586,7 +512,8 @@ class Drama3VoiceDesignTests(unittest.TestCase):
     def setUp(self):
         from h3_app.generation.requests import Drama3Request
         self.temp = tempfile.TemporaryDirectory()
-        self.runtime = SimpleNamespace(output_dir=Path(self.temp.name))
+        root = Path(self.temp.name)
+        self.runtime = SimpleNamespace(output_dir=root, script_dir=root, comfy_dir=root / "ComfyUI")
         self.services = SimpleNamespace(models=Mock())
         self.request = Drama3Request("", (), 0.7, 0.7, 30, 8192)
 
@@ -620,10 +547,11 @@ class Drama3VoiceDesignTests(unittest.TestCase):
                 raise H3Error("HTTP 500")
             return clip
         fake = Mock()
+        fake.label = "h3-serve Drama 3 (nvfp4)"
         fake.payload.side_effect = lambda **kwargs: served.SglangOmniServer.payload(None, **kwargs)
         fake.speech.side_effect = speech
-        with patch.object(generate, "ServerSettings"), patch.object(generate, "shared_server", return_value=fake), \
-                patch.object(generate, "_ready_server", return_value=iter(())) as ready, \
+        with patch.object(generate, "shared_native_server", return_value=fake), \
+                patch.object(generate, "_ready_native_server", return_value=iter(())) as ready, \
                 patch.object(generate, "persist_caches"):
             results = [update for update in drama3_voice_design.generate_drama3_references(
                 {0: ("Warm", "Hello there."), 1: ("Broken", "Oh no, again."), 2: ("[bad]", "Hi.")},
@@ -643,10 +571,11 @@ class Drama3VoiceDesignTests(unittest.TestCase):
         from h3_app.drama3.serving import audio, generate, server as served
         clip = audio.encode_wav(np.full(24000, 0.2, dtype=np.float32), 24000)
         fake = Mock()
+        fake.label = "h3-serve Drama 3 (nvfp4)"
         fake.payload.side_effect = lambda **kwargs: served.SglangOmniServer.payload(None, **kwargs)
         fake.speech.return_value = clip
-        with patch.object(generate, "ServerSettings"), patch.object(generate, "shared_server", return_value=fake), \
-                patch.object(generate, "_ready_server", return_value=iter(())), \
+        with patch.object(generate, "shared_native_server", return_value=fake), \
+                patch.object(generate, "_ready_native_server", return_value=iter(())), \
                 patch.object(generate, "persist_caches"):
             updates = list(drama3_voice_design.generate_drama3_reference(
                 "Warm", "Hello there.", self.request, self.runtime, self.services, free_gpu=Mock()))

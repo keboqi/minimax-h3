@@ -70,7 +70,7 @@ try {
         </div>
       </details>
       <span id="project-state" class="chip" role="status"></span>
-      <span id="engine-chip" class="chip chip-quiet" title="Active speech engine (change in Speech tracks &rarr; How it sounds)" hidden></span>
+      <button type="button" id="engine-chip" class="chip chip-quiet chip-link" title="Active speech engine — click to open Speech settings" hidden></button>
       <span id="save-state" class="muted small" role="status"></span>
       <div class="mini-player" id="mini-player" hidden>
         <button type="button" class="btn btn-small btn-icon" id="mini-play" aria-label="Play or pause mix">▶</button>
@@ -300,6 +300,7 @@ try {
         <section class="card" id="cast-voices-card" aria-labelledby="voices-title">
           <div class="card-head">
             <h2 id="voices-title">Voices <span class="muted" id="voices-count"></span></h2>
+            <button type="button" class="overview-badge model-link-badge" id="voice-model-link" title="Voice generator model — click to open Generator settings" hidden></button>
             <span class="spacer"></span>
             <label class="inline-field takes-field" title="Voice design takes per speaker. Google Decision scores each take and picks the best.">
               <span>Takes</span>
@@ -319,6 +320,7 @@ try {
           <section class="card" id="cast-sounds-card" aria-labelledby="sounds-title">
             <div class="card-head">
               <h2 id="sounds-title">Sounds <span class="muted" id="sounds-count"></span></h2>
+              <button type="button" class="overview-badge model-link-badge" id="sound-model-link" title="Sound effect generator — click to open Generator settings">Stable Audio 3 Medium ↗</button>
               <div class="seg seg-compact" role="group" aria-label="Filter sounds" id="cast-sound-filter">
                 <button type="button" data-sound-filter="all" aria-pressed="true">All</button>
                 <button type="button" data-sound-filter="loop" aria-pressed="false">Loop</button>
@@ -347,6 +349,7 @@ try {
           <section class="card music-card" id="cast-music-card" aria-labelledby="music-card-title">
             <div class="card-head music-card-head" id="cast-music-head" title="Double-click to jump to Background music on Stage">
               <h2 id="music-card-title">Background music</h2>
+              <button type="button" class="overview-badge model-link-badge" id="music-model-link" title="Background music model — click to jump to model settings" hidden></button>
               <span class="spacer"></span>
               <label class="inline-field takes-field" title="Generated takes per background music track. Google Decision scores each take and picks the best.">
                 <span>Takes</span>

@@ -37,12 +37,9 @@ from h3_app.dubbing import gemini_transcribe, mai_transcribe
 from h3_app.llm.gemini import owner_context
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES as DRAMA3_BACKEND_CHOICES,
-    COMFY_EXPERTS_CHOICES as DRAMA3_COMFY_EXPERTS_CHOICES,
     apply_drama3_settings_update,
-    comfy_model_choices as drama3_comfy_model_choices,
     load_drama3_settings,
     native_model_choices as drama3_native_model_choices,
-    sglang_model_choices as drama3_sglang_model_choices,
 )
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
@@ -392,12 +389,8 @@ class AudioPageState(OwnerPageState):
             "backend_label": drama_cfg.backend_label,
             "model": drama_cfg.active_model_key,
             "active_model_label": drama_cfg.active_model_label,
-            "comfy_experts": drama_cfg.comfy_experts,
             "backend_choices": [{"label": lbl, "id": val} for lbl, val in DRAMA3_BACKEND_CHOICES],
             "native_models": [{"label": lbl, "id": val} for lbl, val in drama3_native_model_choices()],
-            "sglang_models": [{"label": lbl, "id": val} for lbl, val in drama3_sglang_model_choices()],
-            "comfy_models": [{"label": lbl, "id": val} for lbl, val in drama3_comfy_model_choices()],
-            "experts_choices": [{"label": lbl, "id": val} for lbl, val in DRAMA3_COMFY_EXPERTS_CHOICES],
             "is_a100": is_a100(),
         }
 

@@ -182,7 +182,10 @@ export function startWorkspace() {
       const engId = state.project?.settings?.tts_engine || "drama3";
       const eng = state.boot.tts_engines?.find((item) => item.id === engId);
       engineChip.hidden = !eng;
-      if (eng) engineChip.textContent = eng.label;
+      if (eng) {
+        engineChip.textContent = `${eng.label} ↗`;
+        engineChip.title = `Speech engine: ${eng.label} — click to open Speech settings`;
+      }
     }
     layout.renderScriptOverview(state.project, state.estimate);
   }
@@ -651,6 +654,13 @@ export function startWorkspace() {
       if (document.activeElement !== modelSel) modelSel.value = chosen;
     }
     const activeModel = models.find((m) => m.id === (modelSel?.value || project.music_model || "music")) || models[0];
+    const musicModelLink = $("music-model-link");
+    if (musicModelLink) {
+      const musicLabel = project.music_model === "upload" ? "Uploaded track" : (activeModel?.label || "MiniMax Music 3");
+      musicModelLink.hidden = false;
+      musicModelLink.textContent = `${musicLabel} ↗`;
+      musicModelLink.title = `Background music: ${musicLabel} — click to jump to model settings`;
+    }
     const canMusic = Boolean(activeModel?.available && (state.boot.gpu || (activeModel.id === "stable_audio" && state.boot.stable_audio_gpu)));
     if (settings.music_enabled) {
       const volume = $("music-volume");
@@ -1881,7 +1891,7 @@ export function startWorkspace() {
       renderCastLists();
     });
     $("cast-music-head")?.addEventListener("dblclick", (event) => {
-      if (event.target.closest("label, input, select")) return;
+      if (event.target.closest("label, input, select, button")) return;
       event.preventDefault();
       window.getSelection?.()?.removeAllRanges();
       focusTimelineMusic();
@@ -1937,6 +1947,8 @@ export function startWorkspace() {
         toast(err.message || "Could not send Soundstage mix to Avatar.", true);
       }
     });
+    $("engine-chip")?.addEventListener("click", () => openSpeechSettings());
+    $("music-model-link")?.addEventListener("click", () => openCastMusic());
     $("music-enabled").addEventListener("change", (event) => {
       const music_enabled = event.target.checked;
       state.project.music_settings.music_enabled = music_enabled;
@@ -2129,6 +2141,7 @@ export function startWorkspace() {
     painted: () => scriptView.painted(),
     showCast: () => show("cast"),
     openCastSpeaker,
+    openSpeechSettings,
     syncCastFromScript,
   });
   const scriptView = createScriptView({
@@ -2297,6 +2310,7 @@ export function startWorkspace() {
     getCastLayout: () => layout.getScreenLayout("cast"),
     setCastLayout: (mode) => layout.setCastLayout(mode),
     syncFinetuneSection: (kind) => layout.setCastView(kind === "sound" ? "sounds" : "voices"),
+    openCastGeneratorSettings: (which) => openCastGeneratorSettings(which),
   });
   async function clearHistoryTakes() {
     if (!state.project || isRunning()) return;
@@ -2399,6 +2413,9 @@ export function startWorkspace() {
         layout.ensureCastSection("sound");
         pulseElement($("cast-sounds-card"));
         $("sound_takes")?.focus({preventScroll: true});
+      } else if (which === "sfx-settings") {
+        const checks = details.querySelectorAll("input[type='checkbox']");
+        checks[checks.length - 1]?.focus({preventScroll: true});
       }
       else if (which === "asr" && selects[1]) selects[1].focus({preventScroll: true});
     }
@@ -2578,6 +2595,7 @@ export function startWorkspace() {
     openShot,
     focusTimelineShot,
     openCastSpeaker,
+    openSpeechSettings,
     openCastSound,
     openCastMusic,
     show: (...args) => show(...args),
@@ -2630,6 +2648,7 @@ export function startWorkspace() {
     openShot,
     openLine,
     openCastSpeaker,
+    openSpeechSettings,
     jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
     focusTimelineShot,
     mountStageVideo: (...args) => mountStageVideo(...args),

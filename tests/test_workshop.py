@@ -98,25 +98,22 @@ class ModelManagerTests(unittest.TestCase):
 
     def test_snapshots_use_runtime_layouts(self):
         from h3_app import audio_tools_worker
-        from h3_app.drama3.serving.server import ServerSettings
+        from h3_app.drama3.serving.native_server import NativeServerSettings
 
         root = self.manager.root
         self.assertEqual(self.manager._path("qwen_voice_design"),
                          audio_tools_worker.voice_design_cache(root))
         self.assertEqual(self.manager._path("stable_audio3_medium"),
                          audio_tools_worker.stable_audio_dir(root))
-        nvfp4 = ServerSettings(venv=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
-                               model_root=root / "drama3_serving")
+        nvfp4 = NativeServerSettings(script_dir=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
+                                     model_root=root / "drama3_serving")
         self.assertEqual(self.manager._path("drama3_nvfp4_checkpoint"), nvfp4.model_dir)
-        fp8 = ServerSettings(venv=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
-                             model_root=root / "drama3_serving", checkpoint="fp8")
-        self.assertEqual(self.manager._path("drama3_sglang_checkpoint"), fp8.model_dir)
-        int4 = ServerSettings(venv=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
-                              model_root=root / "drama3_serving", checkpoint="int4")
-        self.assertEqual(self.manager._path("drama3_sglang_int4"), int4.model_dir)
+        fp8 = NativeServerSettings(script_dir=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
+                                   model_root=root / "drama3_serving", checkpoint="fp8")
+        self.assertEqual(self.manager._path("drama3_fp8_checkpoint"), fp8.model_dir)
         groups = catalog_groups()
         self.assertIn("drama3_nvfp4_checkpoint", groups["Drama 3"])
-        self.assertIn("drama3_sglang_checkpoint", groups["Drama 3"])
+        self.assertIn("drama3_fp8_checkpoint", groups["Drama 3"])
         self.assertEqual(groups[AUDIO_TOOLS_FAMILY], ("qwen_voice_design", "stable_audio3_medium"))
         self.assertFalse(SNAPSHOT_SPECS.keys() & MODEL_SPECS.keys())
 
@@ -127,10 +124,10 @@ class ModelManagerTests(unittest.TestCase):
         (stable / "model.safetensors").parent.mkdir(parents=True)
         (stable / "model.safetensors").write_bytes(b"x")
         self.assertEqual(statuses()["stable_audio3_medium"], "Unverified / incomplete")
-        drama = self.manager._path("drama3_sglang_checkpoint")
+        drama = self.manager._path("drama3_fp8_checkpoint")
         drama.mkdir(parents=True)
         (drama / ".h3-complete").write_text("rev", encoding="utf-8")
-        row = next(row for row in self.manager._inventory() if row[0] == "drama3_sglang_checkpoint")
+        row = next(row for row in self.manager._inventory() if row[0] == "drama3_fp8_checkpoint")
         self.assertEqual((row[1], row[2], row[3]), ("drama3_serving", drama.name + "/", "Installed"))
 
     def test_snapshot_download_calls_runtime_downloaders(self):
@@ -140,8 +137,7 @@ class ModelManagerTests(unittest.TestCase):
 
         core_snapshots = [
             "drama3_nvfp4_checkpoint",
-            "drama3_sglang_checkpoint",
-            "drama3_sglang_int4",
+            "drama3_fp8_checkpoint",
             "qwen_voice_design",
             "stable_audio3_medium",
             "haru_122b_nvfp4",
@@ -163,7 +159,7 @@ class ModelManagerTests(unittest.TestCase):
         self.assertEqual([call.args for call in audio.call_args_list], [
             ("voice_design", str(self.manager.root)), ("stable_audio", str(self.manager.root)),
         ])
-        self.assertEqual([call.args[0].checkpoint for call in drama.call_args_list], ["nvfp4", "fp8", "int4"])
+        self.assertEqual([call.args[0].checkpoint for call in drama.call_args_list], ["nvfp4", "fp8"])
         settings, = drama.call_args.args
         self.assertEqual(settings.model_root, self.manager.root / "drama3_serving")
         self.assertEqual(drama.call_args.kwargs["token"], "token")

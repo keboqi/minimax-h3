@@ -51,7 +51,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, pickShot = null, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null, setMixLayout = () => {}}) {
+export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, pickShot = null, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, openSpeechSettings = null, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null, setMixLayout = () => {}}) {
   const box = $("player");
   const RATES = [1, 1.25, 1.5, 0.85];
   const TIMELINE_AUTOSCROLL_KEY = "h3-soundstage-timeline-autoscroll";
@@ -2138,7 +2138,12 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         h("span", {class: "overview-badge", "data-state": takes.length ? "ready" : "idle"},
           result ? `${result.lines.length} lines · ${clock(result.duration)}` : "Not spoken yet"),
         flagged > 0 ? h("span", {class: "overview-badge is-flagged"}, `${flagged} flagged`) : null,
-        eng ? h("span", {class: "overview-badge"}, eng.label) : null,
+        eng ? h("button", {
+          type: "button",
+          class: "overview-badge model-link-badge",
+          title: `Speech engine: ${eng.label} — click to open Speech settings`,
+          onclick: () => openSpeechSettings?.(),
+        }, `${eng.label} ↗`) : null,
       ].filter(Boolean));
     }
     renderLinesBatchBar();

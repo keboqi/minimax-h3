@@ -140,9 +140,9 @@ class PhonemeNoteTests(unittest.TestCase):
         from h3_app.audio.serving.s2pro import format_s2pro_text
         from h3_app.audio.zonos3_script import prepare_zonos3_speech_text
         from h3_app.drama3.serving.native_server import Drama3NativeServer, NativeServerSettings
-        from h3_app.drama3.serving.server import ServerSettings, SglangOmniServer
-        from h3_app.workflows.drama3 import build_drama3_comfy_graph
+        from h3_app.drama3.serving.server import SglangOmniServer
         from pathlib import Path
+        from types import SimpleNamespace
 
         line = "磁带里的声音顿了顿，语气变得轻快起来："
         expected = "磁带里的声音顿了顿，语气变得轻快起来。"
@@ -152,17 +152,11 @@ class PhonemeNoteTests(unittest.TestCase):
             native.payload(text=line, reference=None, transcript=None, max_new_tokens=256, sampling={})["input"],
             expected,
         )
-        sglang = SglangOmniServer(ServerSettings(Path("."), Path("."), Path(".")))
+        base_srv = SglangOmniServer(SimpleNamespace(media_dir=Path(".")))
         self.assertEqual(
-            sglang.payload(text=line, reference=None, transcript=None, max_new_tokens=256, sampling={})["input"],
+            base_srv.payload(text=line, reference=None, transcript=None, max_new_tokens=256, sampling={})["input"],
             expected,
         )
-        graph, _save = build_drama3_comfy_graph(
-            text=line, model_file="m", codec_file="c", seed=1,
-            temperature=1.0, top_p=0.9, top_k=0, max_frames=256,
-        )
-        gen_node = next(node for node in graph.values() if node["class_type"] == "Drama3Generate")
-        self.assertEqual(gen_node["inputs"]["text"], expected)
         self.assertEqual(format_s2pro_text(line), expected)
         self.assertEqual(prepare_zonos3_speech_text(line), expected)
 

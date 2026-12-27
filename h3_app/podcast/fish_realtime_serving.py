@@ -1,11 +1,10 @@
-"""Managed Fish Audio Realtime1-Mini (`fish_realtime1_mini`) dual-host podcast serving.
+"""Managed Fish Audio Realtime1-Mini (`fish_realtime1_mini`) dual-host podcast serving on unified `h3-serve`.
 
-Composes the open-weight Fish Audio Realtime1-Mini collection on the shared SGLang-Omni
-environment:
+Composes the open-weight Fish Audio Realtime1-Mini collection natively in `h3-serve`:
   - Thinker (`fishaudio/realtime1-mini-thinker`, 35B-A3B speech-in -> text-out audio
     reasoning model over OpenAI-compatible `/v1/chat/completions` with `input_audio`)
   - ATD checkpoint (`fishaudio/realtime1-mini-atd`, supplies Thinker's causal audio
-    encoder frontend and optional streaming turn detection)
+    encoder frontend and streaming `/v1/audio/turn_detection`)
   - S2-Pro (`fishaudio/s2-pro`, 4.5B Dual-AR streaming TTS over `/v1/audio/speech` with
     per-host zero-shot voice cloning and native `[tag]` delivery cues)
 
@@ -41,14 +40,12 @@ import wave
 import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
-import yaml
 
-from h3_app import audio_tools, gpu_runtime
+from h3_app import gpu_runtime
 from h3_app.audio import pcm
 from h3_app.audio.serving import s2pro as s2pro_serving
 from h3_app.config import RuntimeConfig
-from h3_app.drama3.serving import environment as sglang_env
-from h3_app.drama3.serving.server import ANSI, CUDA_CACHE_MAXSIZE_BYTES
+from h3_app.drama3.serving.server import ANSI
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
@@ -359,71 +356,6 @@ def ensure_fish_realtime_assets_local(
             ram=ram,
         )
     return thinker_dir, atd_dir
-
-
-def write_fish_thinker_yaml(
-    target_yaml: Path,
-    *,
-    thinker_dir: Path | str,
-    atd_dir: Path | str,
-    mem_fraction_static: float = 0.55,
-    context_length: int = FISH_THINKER_DEFAULT_CONTEXT,
-    max_running_requests: int = 4,
-    enable_thinking: bool = False,
-) -> Path:
-    """Write an SGLang-Omni `FishThinkerPipelineConfig` YAML for local Thinker serving."""
-    ctx = max(FISH_THINKER_CONTEXT_RANGE[0], min(FISH_THINKER_CONTEXT_RANGE[1], int(context_length)))
-    max_reqs = max(1, min(8, int(max_running_requests)))
-    payload = {
-        "config_cls": "FishThinkerPipelineConfig",
-        "model_path": str(Path(thinker_dir).resolve()),
-        "stages": {
-            "thinker": {
-                "factory": {
-                    "enable_thinking": bool(enable_thinking),
-                    "atd_path": str(Path(atd_dir).resolve()),
-                    "trust_checkpoint_code": True,
-                },
-                "engine": {
-                    "mem_fraction_static": round(max(0.30, min(0.94, float(mem_fraction_static))), 3),
-                    "context_length": ctx,
-                    "max_total_tokens": ctx,
-                    "max_running_requests": max_reqs,
-                    "max_mamba_cache_size": max(4, max_reqs * 2),
-                    "disable_radix_cache": True,
-                    "cuda_graph_max_bs_decode": max_reqs,
-                },
-            }
-        },
-    }
-    target_yaml = Path(target_yaml)
-    target_yaml.parent.mkdir(parents=True, exist_ok=True)
-    target_yaml.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
-    return target_yaml
-
-
-def fish_thinker_serve_command(
-    sgl_omni_bin: str | Path,
-    *,
-    config_yaml: Path | str,
-    port: int,
-    model_name: str = FISH_REALTIME_THINKER_HF_REPO,
-) -> list[str]:
-    """Build the SGLang-Omni Fish Thinker `serve` command."""
-    return [
-        str(sgl_omni_bin),
-        "serve",
-        "--config",
-        str(config_yaml),
-        "--thinker.factory.trust_checkpoint_code",
-        "true",
-        "--model-name",
-        str(model_name or FISH_REALTIME_THINKER_HF_REPO),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(int(port)),
-    ]
 
 
 def sanitize_fish_thinker_reply(raw_text: str) -> str:
@@ -842,9 +774,13 @@ class FishRealtimeDuplexPair:
             if s2pro_server is None:
                 raise H3Error("Fish Audio S2-Pro TTS server is not initialized for Fish Realtime1-Mini.")
 
-        thinker_url = fish_http_base_url(
-            getattr(config, "endpoint_url", ""),
-            getattr(config, "port", FISH_REALTIME_DEFAULT_PORT),
+        thinker_url = (
+            _active_thinker_url()
+            if not getattr(config, "endpoint_url", "") and _active_thinker_url()
+            else fish_http_base_url(
+                getattr(config, "endpoint_url", ""),
+                getattr(config, "port", FISH_REALTIME_DEFAULT_PORT),
+            )
         )
         thinker_model = str(getattr(config, "model_path", "") or FISH_REALTIME_THINKER_HF_REPO).strip()
         if Path(thinker_model).is_dir():
@@ -1022,6 +958,7 @@ class FishRealtimeDuplexPair:
 
 _ACTIVE_S2PRO_LOCK = threading.Lock()
 _ACTIVE_S2PRO: s2pro_serving.S2ProServer | None = None
+_ACTIVE_THINKER_URL: str | None = None
 
 
 def active_s2pro_server() -> s2pro_serving.S2ProServer | None:
@@ -1035,63 +972,38 @@ def _set_active_s2pro_server(server: s2pro_serving.S2ProServer | None) -> None:
         _ACTIVE_S2PRO = server
 
 
-def _wait_process_group_gone(pgid: int, *, grace_s: float = 10.0, kill_wait_s: float = 5.0) -> None:
-    if os.name != "posix" or pgid <= 0:
-        return
-    deadline = time.monotonic() + max(0.0, float(grace_s))
-    while True:
-        try:
-            os.killpg(pgid, 0)
-        except OSError:
-            return
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.15)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        return
-    kill_deadline = time.monotonic() + max(0.0, float(kill_wait_s))
-    while time.monotonic() < kill_deadline:
-        try:
-            os.killpg(pgid, 0)
-        except OSError:
-            return
-        time.sleep(0.15)
+def _active_thinker_url() -> str | None:
+    with _ACTIVE_S2PRO_LOCK:
+        return _ACTIVE_THINKER_URL
 
 
-def _wait_local_port_closed(port: int, *, timeout_s: float = 5.0) -> None:
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    while True:
-        try:
-            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.15):
-                pass
-        except OSError:
-            return
-        if time.monotonic() >= deadline:
-            return
-        time.sleep(0.15)
+def _set_active_thinker_url(url: str | None) -> None:
+    global _ACTIVE_THINKER_URL
+    with _ACTIVE_S2PRO_LOCK:
+        _ACTIVE_THINKER_URL = url
 
 
 class ManagedFishRealtimeServer:
-    """Manages local Fish Realtime1-Mini Thinker + S2-Pro on SGLang-Omni (or connects remotely)."""
+    """Manages local Fish Realtime1-Mini Thinker + S2-Pro on unified `h3-serve` (or connects remotely)."""
 
     def __init__(self, runtime: RuntimeConfig, config: Any) -> None:
         self.runtime = runtime
         self.config = config
         self.process: subprocess.Popen | None = None
         self.log_path: Path | None = None
-        self._log = None
         self._lock = threading.RLock()
         self.sleeping = False
         self._sleep_enabled = False
+        self._h3_serve_url: str | None = None
         self.s2pro_server: s2pro_serving.S2ProServer | None = None
 
     def running(self) -> bool:
-        return self.process is not None and self.process.poll() is None
+        if self._h3_serve_url is not None:
+            return not self.sleeping and self._thinker_healthy()
+        return False
 
     def _thinker_healthy(self, timeout: float = 2.0) -> bool:
-        base = fish_http_base_url(self.config.endpoint_url, self.config.port)
+        base = self._h3_serve_url or fish_http_base_url(self.config.endpoint_url, self.config.port)
         for path in ("/v1/models", "/health"):
             try:
                 if requests.get(f"{base}{path}", timeout=timeout).ok:
@@ -1122,31 +1034,6 @@ class ManagedFishRealtimeServer:
     def startup_error_excerpt(self, lines: int = 60) -> str:
         return self.log_tail(lines)
 
-    def _thinker_env(self, venv: Path, *, gpu_id: int, context_tokens: int) -> dict[str, str]:
-        env = sglang_env.install_env(venv)
-        cache_dir = (self.runtime.comfy_dir.parent / "fish-realtime-serving" / "cache").resolve()
-        profile = gpu_profile()
-        if profile != "default":
-            cache_dir = cache_dir / profile
-        for sub in ("torchinductor", "triton", "cuda", "flashinfer", "xdg"):
-            (cache_dir / sub).mkdir(parents=True, exist_ok=True)
-        compat_dir = str(s2pro_serving.S2PRO_COMPAT_DIR)
-        existing_pp = env.get("PYTHONPATH", "").strip()
-        env.update(
-            HF_HUB_OFFLINE="1",
-            H3_S2PRO_SM_COMPAT="1",
-            H3_FISH_THINKER_MAX_CONTEXT=str(int(context_tokens)),
-            PYTHONPATH=f"{compat_dir}{os.pathsep}{existing_pp}" if existing_pp else compat_dir,
-            CUDA_VISIBLE_DEVICES=str(int(gpu_id)),
-            TORCHINDUCTOR_CACHE_DIR=str(cache_dir / "torchinductor"),
-            TRITON_CACHE_DIR=str(cache_dir / "triton"),
-            CUDA_CACHE_PATH=str(cache_dir / "cuda"),
-            CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
-            FLASHINFER_WORKSPACE_BASE=str(cache_dir / "flashinfer"),
-            XDG_CACHE_HOME=str(cache_dir / "xdg"),
-        )
-        return env
-
     def ensure_ready(
         self,
         free_gpu: Callable[[], None],
@@ -1155,7 +1042,7 @@ class ManagedFishRealtimeServer:
         report: Callable[[str], None] = lambda _m: None,
         evict_others: bool = True,
     ) -> None:
-        """Ensure Fish Realtime1-Mini Thinker and S2-Pro TTS are warm and reachable."""
+        """Ensure Fish Realtime1-Mini Thinker and co-resident S2-Pro TTS are warm in `h3-serve`."""
         if is_cpu_only() and not self.config.endpoint_url:
             raise H3Error(CPU_ONLY_MESSAGE)
 
@@ -1175,35 +1062,21 @@ class ManagedFishRealtimeServer:
                 if not self._thinker_healthy():
                     raise H3Error(
                         f"Remote Fish Realtime1-Mini Thinker is not reachable at {self.config.endpoint_url}. "
-                        "Start the Thinker server (or clear Endpoint URL to run managed local Fish Realtime1-Mini on Linux) and retry."
+                        "Start the Thinker server (or clear Endpoint URL to run managed local Fish Realtime1-Mini) and retry."
                     )
                 self.s2pro_server.ensure_ready(free_gpu, progress=report, hf_token=hf_token, evict=evict_others)
                 self.sleeping = False
                 return
 
+            if self.sleeping and self._h3_serve_url is not None:
+                if self.wake(report=report):
+                    return
+
             if self.running() and self.healthy():
                 self.sleeping = False
                 return
 
-            if os.name != "posix":
-                raise H3Error(
-                    f"Managed local fish_realtime1_mini requires Linux; configure a remote Thinker URL "
-                    f"(e.g. http://host:{FISH_REALTIME_DEFAULT_PORT}) to render from this host."
-                )
-
-            if evict_others:
-                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and ZONOS3-Small before loading Fish Realtime1-Mini")
-                free_gpu()
-                audio_tools.stop()
-                from h3_app.audio.serving import zonos3_client
-                from h3_app.drama3.serving import server as drama_server
-
-                drama_server.release_all()
-                zonos3_client.release_zonos3_for_job("podcast_haru")
-
-            report("Preparing shared SGLang-Omni environment for Fish Realtime1-Mini")
-            venv = sglang_env.default_venv(self.runtime.script_dir)
-            sglang_env.prepare(venv)
+            from h3_app.serve.client import shared_h3_serve
 
             thinker_dir, atd_dir = ensure_fish_realtime_assets_local(
                 self.config.model_path,
@@ -1211,115 +1084,53 @@ class ManagedFishRealtimeServer:
                 token=hf_token,
                 log=report,
             )
-
-            logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            enable_thinking = os.getenv("H3_PODCAST_FISH_ENABLE_THINKING", "").strip().lower() in {"1", "true", "yes"}
             ctx_tokens = effective_fish_context_tokens(
                 getattr(self.config, "max_model_len", FISH_THINKER_DEFAULT_CONTEXT),
-                gpu_total_gib=(gpus[layout["thinker_gpu"]] if 0 <= layout["thinker_gpu"] < len(gpus) else (gpus[0] if gpus else None)),
+                gpu_total_gib=(
+                    gpus[layout["thinker_gpu"]]
+                    if 0 <= layout["thinker_gpu"] < len(gpus)
+                    else (gpus[0] if gpus else None)
+                ),
                 gpu_count=max(1, len(gpus)),
                 remote=False,
             )
-            max_reqs = max(2, min(8, int(os.getenv("H3_PODCAST_FISH_MAX_REQS", "4") or "4")))
-            thinker_yaml = write_fish_thinker_yaml(
-                logs_dir / f"fish-thinker-{self.config.port}.yaml",
-                thinker_dir=thinker_dir,
-                atd_dir=atd_dir,
-                mem_fraction_static=layout["thinker_mem_fraction"],
-                context_length=ctx_tokens,
-                max_running_requests=max_reqs,
-                enable_thinking=enable_thinking,
+            mgr = shared_h3_serve(self.runtime)
+            report("Loading Fish Realtime1-Mini Thinker into unified h3-serve…")
+            mgr.ensure_model_ready(
+                model_id=FISH_REALTIME_THINKER_HF_REPO,
+                kind="fish_realtime",
+                model_path=thinker_dir,
+                estimated_footprint_mib=69.5 * 1024.0,
+                options={
+                    "atd_model_path": str(atd_dir),
+                    "max_seq_len": int(ctx_tokens),
+                    "s2pro_model_id": s2pro_serving.S2_PRO_HF_REPO,
+                },
+                free_gpu=(free_gpu if evict_others else None),
+                progress=report,
+                require_triton=False,
             )
-
-            if not self.running() or not self._thinker_healthy():
-                if self.process is not None:
-                    self._stop_thinker()
-                self.log_path = logs_dir / f"fish-thinker-{time.strftime('%Y%m%d-%H%M%S')}.log"
-                self._log = self.log_path.open("ab", buffering=0)
-                cmd = fish_thinker_serve_command(
-                    sglang_env.executable(venv, "sgl-omni"),
-                    config_yaml=thinker_yaml,
-                    port=self.config.port,
-                    model_name=FISH_REALTIME_THINKER_HF_REPO,
-                )
-                env = self._thinker_env(venv, gpu_id=layout["thinker_gpu"], context_tokens=ctx_tokens)
-                print(f"[podcast:fish-rt] Launching Thinker: {' '.join(cmd)}", flush=True)
-                report(f"Starting Fish Realtime1-Mini Thinker on port {self.config.port}…")
-                self.process = subprocess.Popen(
-                    cmd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=self._log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                started = time.monotonic()
-                deadline = started + max(180.0, float(FISH_REALTIME_STAGE_INIT_TIMEOUT_S))
-                while time.monotonic() < deadline:
-                    check_cancelled()
-                    if self.process.poll() is not None:
-                        raise H3Error(
-                            f"Fish Realtime1-Mini Thinker exited early (code {self.process.returncode}).\n"
-                            f"Log ({self.log_path}):\n{self.startup_error_excerpt(60)}"
-                        )
-                    if self._thinker_healthy(timeout=1.5):
-                        elapsed = time.monotonic() - started
-                        report(f"Fish Realtime1-Mini Thinker ready after {elapsed:.0f}s")
-                        break
-                    elapsed = time.monotonic() - started
-                    latest = self.last_log_line()
-                    report(
-                        f"Starting Fish Realtime1-Mini Thinker ({elapsed:.0f}s): {latest}"
-                        if latest
-                        else f"Starting Fish Realtime1-Mini Thinker ({elapsed:.0f}s)…"
-                    )
-                    time.sleep(_STARTUP_POLL_SECONDS)
-                else:
-                    self._stop_thinker()
-                    raise H3Error(f"Timed out waiting for Fish Realtime1-Mini Thinker.\n{self.log_tail(30)}")
-
-            # Now start/reuse S2-Pro TTS (evict=False so Thinker stays resident).
-            report("Starting Fish Audio S2-Pro TTS for Fish Realtime1-Mini…")
+            self._h3_serve_url = mgr.base_url
+            _set_active_thinker_url(mgr.base_url)
+            report("Loading co-resident Fish Audio S2-Pro TTS in unified h3-serve…")
             self.s2pro_server.ensure_ready(free_gpu, progress=report, hf_token=hf_token, evict=False)
             self.sleeping = False
+            self._sleep_enabled = True
             gpu_runtime.persist_caches()
-
-    def _stop_thinker(self) -> None:
-        proc = self.process
-        self.process = None
-        if proc is not None:
-            pgid = proc.pid if (os.name == "posix" and isinstance(proc.pid, int) and proc.pid > 0) else None
-            if proc.poll() is None:
-                try:
-                    if pgid is not None:
-                        os.killpg(pgid, signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                    proc.wait(timeout=15)
-                except Exception:
-                    try:
-                        if pgid is not None:
-                            os.killpg(pgid, signal.SIGKILL)
-                        else:
-                            proc.kill()
-                        proc.wait(timeout=5)
-                    except Exception:
-                        pass
-            if pgid is not None:
-                _wait_process_group_gone(pgid)
-            if not self.config.endpoint_url:
-                _wait_local_port_closed(self.config.port, timeout_s=5.0)
-        if self._log is not None:
-            try:
-                self._log.close()
-            except OSError:
-                pass
-            self._log = None
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
         with self._lock:
-            was_running = self.running() or (self.s2pro_server is not None and self.s2pro_server.running())
+            if self._h3_serve_url is not None:
+                from h3_app.serve.client import shared_h3_serve
+
+                mgr = shared_h3_serve(self.runtime)
+                mgr.sleep_model(FISH_REALTIME_THINKER_HF_REPO)
+                if self.s2pro_server is not None:
+                    mgr.sleep_model(s2pro_serving.S2_PRO_HF_REPO)
+                self.sleeping = True
+                report("Offloaded Fish Realtime1-Mini Thinker + S2-Pro to pinned RAM (<0.5s wake)")
+                return True
+            was_running = self.s2pro_server is not None and self.s2pro_server.running()
             self.stop()
             if was_running:
                 report("Stopped managed Fish Realtime1-Mini servers and freed VRAM (weights stay cached on disk)")
@@ -1327,13 +1138,31 @@ class ManagedFishRealtimeServer:
             return False
 
     def wake(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
-        del report
+        with self._lock:
+            if self._h3_serve_url is not None and self.sleeping:
+                from h3_app.serve.client import shared_h3_serve
+
+                mgr = shared_h3_serve(self.runtime)
+                mgr.wake_model(FISH_REALTIME_THINKER_HF_REPO)
+                if self.s2pro_server is not None:
+                    mgr.wake_model(s2pro_serving.S2_PRO_HF_REPO)
+                self.sleeping = False
+                report("Woke Fish Realtime1-Mini Thinker + S2-Pro from pinned RAM")
+                return True
         return False
 
     def stop(self) -> None:
         with self._lock:
             self.sleeping = False
-            self._stop_thinker()
+            if self._h3_serve_url is not None:
+                self._h3_serve_url = None
+                _set_active_thinker_url(None)
+                try:
+                    from h3_app.serve.client import shared_h3_serve
+
+                    shared_h3_serve(self.runtime).unload_model(FISH_REALTIME_THINKER_HF_REPO)
+                except Exception:
+                    pass
             if self.s2pro_server is not None:
                 self.s2pro_server.stop()
                 if active_s2pro_server() is self.s2pro_server:

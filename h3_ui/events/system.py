@@ -71,7 +71,6 @@ def bind_system(
             outputs=[
                 view.drama3_backend,
                 view.drama3_model,
-                view.drama3_comfy_experts,
                 view.drama3_status,
             ],
             queue=False,
@@ -79,13 +78,12 @@ def bind_system(
             show_progress="hidden",
         )
     if services.update_drama3_settings is not None:
-        drama3_inputs = [view.drama3_backend, view.drama3_model, view.drama3_comfy_experts]
-        drama3_outputs = [view.drama3_model, view.drama3_comfy_experts, view.drama3_status]
+        drama3_inputs = [view.drama3_backend, view.drama3_model]
+        drama3_outputs = [view.drama3_model, view.drama3_status]
         gr.on(
             triggers=[
                 view.drama3_backend.input,
                 view.drama3_model.input,
-                view.drama3_comfy_experts.input,
             ],
             fn=services.update_drama3_settings,
             inputs=drama3_inputs,

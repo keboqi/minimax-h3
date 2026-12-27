@@ -1,11 +1,10 @@
-"""Managed SGLang-Omni Fish Audio S2-Pro (`fishaudio/s2-pro`) TTS server & client.
+"""Managed unified `h3-serve` Fish Audio S2-Pro (`fishaudio/s2-pro`) TTS server & client.
 
-S2-Pro is a lightweight 4.5B Dual-AR TTS model (~9.1 GB weights) served through the
-shared SGLang-Omni environment (`sgl-omni serve`). It natively supports Fish Audio's
-inline `[tag]` prosody cues and `<|phoneme_start|>...<|phoneme_end|>` pronunciation
-tags, making it a fast, low-VRAM alternative to Drama 3 in Soundstage, Audio Studio,
-and Dubbing, as well as the default streaming speech engine for Fish Audio
-Realtime1-Mini in Podcast Studio.
+S2-Pro is a lightweight 4.5B Dual-AR TTS model (~9.1 GB weights) served natively through
+`h3-serve` (`h3_app.serve.models.s2pro.S2ProModelRunner`) in the Studio host CUDA Python
+environment (zero `sglang-omni` venv required). It supports Fish Audio's inline `[tag]`
+prosody cues and `<|phoneme_start|>...<|phoneme_end|>` pronunciation tags across Soundstage,
+Audio Studio, Dubbing, and Fish Audio Realtime1-Mini Podcast Studio.
 """
 
 from __future__ import annotations
@@ -19,8 +18,10 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import requests
@@ -28,32 +29,30 @@ from requests.adapters import HTTPAdapter
 
 from h3_app import gpu_runtime
 from h3_app.drama3.phonemes import normalize_trailing_colon, to_phoneme_tags
-from h3_app.drama3.serving import environment as sglang_env
 from h3_app.drama3.serving.server import (
     ANSI,
     CUDA_CACHE_MAXSIZE_BYTES,
-    FALLBACK_GPU_GIB,
     NO_AUDIO_FRAMES,
     SpeechRequestError,
-    reclaim_audio_tools,
 )
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, check_cancelled
+from h3_app.serve import DEFAULT_H3_SERVE_PORT
+from h3_app.serve.client import H3ServeSettings, resolve_h3_serve_python, shared_h3_serve
+from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, is_cpu_only
 from h3_requirements import S2_PRO_HF_REPO, S2_PRO_HF_REVISION
 
-S2PRO_DEFAULT_PORT = 8095
+S2PRO_DEFAULT_PORT = DEFAULT_H3_SERVE_PORT
 S2PRO_DOWNLOAD_GB = 9.5
 S2PRO_WEIGHTS_GIB = 9.2
+S2PRO_HEADROOM_GIB = 2.3
 S2PRO_MAX_NEW_TOKENS = 2048
 S2PRO_MAX_TOP_K = 30
 S2PRO_DEFAULT_TEMPERATURE = 0.8
 S2PRO_DEFAULT_TOP_P = 0.8
 S2PRO_DEFAULT_TOP_K = 30
 S2PRO_DEFAULT_REPETITION_PENALTY = 1.1
-# Injected via PYTHONPATH into the isolated sglang-omni venv so S2-Pro runs on
-# Ampere (A100 SM80, SM86/87) and B300 (SM103) without modifying the venv.
-S2PRO_COMPAT_DIR = Path(__file__).with_name("s2pro_compat")
 
 # Drama 3's 7 scoped XML delivery tags mapped to equivalent Fish Audio S2-Pro inline [tags].
 _DRAMA3_SCOPED_TAG_MAP: dict[str, str] = {
@@ -74,7 +73,6 @@ _SCOPED_CLOSE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Families that may share a warm S2-Pro server without forcing eviction.
 COEXISTING_FAMILIES = frozenset({
     "s2_pro",
     "drama3",
@@ -89,6 +87,7 @@ COEXISTING_FAMILIES = frozenset({
     "audio_tts",
     "podcast_render",
     "podcast_haru",
+    "fish_realtime",
 })
 
 
@@ -106,14 +105,7 @@ def clamp_s2pro_top_k(raw: Any) -> int:
 
 
 def format_s2pro_text(text: str) -> str:
-    """Adapt Drama 3 script text for S2-Pro while keeping all `[tag]` cues & `{phonemes}`.
-
-    - Inline `[tag]` cues (15,000+ supported by S2-Pro) pass through untouched.
-    - Drama 3's 7 scoped XML tags (`<whisper>...</whisper>`, etc.) convert into inline
-      S2-Pro `[tag]` cues so no raw XML markup is ever read aloud.
-    - `{pinyin}` / `{Arpabet}` pronunciation notes convert to S2-Pro's
-      `<|phoneme_start|>...<|phoneme_end|>` tokens.
-    """
+    """Adapt Drama 3 script text for S2-Pro while keeping all `[tag]` cues & `{phonemes}`."""
     raw = str(text or "")
     if not raw.strip():
         return ""
@@ -128,19 +120,20 @@ def format_s2pro_text(text: str) -> str:
 
 @dataclass(frozen=True)
 class S2ProSettings:
-    """Configuration for the managed SGLang-Omni Fish Audio S2-Pro server."""
+    """Configuration for the managed `h3-serve` Fish Audio S2-Pro runner."""
 
-    venv: Path
+    script_dir: Path
     data_dir: Path
     model_root: Path
     port: int = S2PRO_DEFAULT_PORT
     endpoint_url: str = ""
-    mem_fraction_static: float | None = None
-    cpu_preprocessing: bool | None = None
-    attention_backend: str = ""
+    max_streams: int = 16
+    max_seq_len: int = 8192
+    prefix_cache_entries: int = 16
     colocated: bool = False
     cuda_device: int | None = None
-    start_timeout: float = 900.0
+    cuda_graphs: bool = True
+    start_timeout: float = 600.0
     request_timeout: float = 600.0
 
     @classmethod
@@ -150,44 +143,34 @@ class S2ProSettings:
         *,
         port: int | None = None,
         endpoint_url: str | None = None,
-        mem_fraction_static: float | None = None,
-        cpu_preprocessing: bool | None = None,
         colocated: bool = False,
         cuda_device: int | None = None,
     ) -> "S2ProSettings":
         env = os.environ
-        raw_mem = env.get("H3_S2PRO_MEM_FRACTION", "").strip()
-        resolved_mem = mem_fraction_static
-        if resolved_mem is None and raw_mem:
-            try:
-                resolved_mem = float(raw_mem)
-            except ValueError:
-                resolved_mem = None
-        raw_cpu_pre = env.get("H3_S2PRO_CPU_PREPROCESSING", "").strip().lower()
-        resolved_cpu_pre = cpu_preprocessing
-        if resolved_cpu_pre is None and raw_cpu_pre in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
-            resolved_cpu_pre = raw_cpu_pre in {"1", "true", "yes", "on"}
         resolved_port = (
             int(port)
             if port is not None
-            else int(env.get("H3_S2PRO_SGLANG_PORT", str(S2PRO_DEFAULT_PORT)) or S2PRO_DEFAULT_PORT)
+            else int(env.get("H3_S2PRO_PORT") or env.get("H3_SERVE_PORT") or S2PRO_DEFAULT_PORT)
         )
         resolved_url = (
             str(endpoint_url).strip().rstrip("/")
             if endpoint_url is not None
             else env.get("H3_S2PRO_URL", "").strip().rstrip("/")
         )
+        raw_graphs = env.get("H3_S2PRO_CUDA_GRAPHS", "1").strip().lower()
+        default_streams = "8" if colocated else "16"
         return cls(
-            venv=sglang_env.default_venv(runtime.script_dir),
-            data_dir=Path(env.get("H3_S2PRO_SGLANG_DATA") or runtime.comfy_dir.parent / "s2pro-serving"),
-            model_root=Path(env.get("H3_S2PRO_SGLANG_MODELS") or runtime.comfy_dir / "models" / "s2pro_serving"),
+            script_dir=Path(runtime.script_dir),
+            data_dir=Path(env.get("H3_S2PRO_DATA") or env.get("H3_S2PRO_SGLANG_DATA") or runtime.comfy_dir.parent / "s2pro-serving"),
+            model_root=Path(env.get("H3_S2PRO_MODELS") or env.get("H3_S2PRO_SGLANG_MODELS") or runtime.comfy_dir / "models" / "s2pro_serving"),
             port=resolved_port,
             endpoint_url=resolved_url,
-            mem_fraction_static=resolved_mem,
-            cpu_preprocessing=resolved_cpu_pre,
-            attention_backend=env.get("H3_S2PRO_ATTENTION_BACKEND", "").strip(),
+            max_streams=max(1, min(32, int(env.get("H3_S2PRO_MAX_STREAMS", default_streams) or default_streams))),
+            max_seq_len=max(1024, min(32768, int(env.get("H3_S2PRO_MAX_SEQ_LEN", "8192") or "8192"))),
+            prefix_cache_entries=max(0, min(32, int(env.get("H3_S2PRO_PREFIX_CACHE", "16") or "16"))),
             colocated=bool(colocated),
             cuda_device=cuda_device,
+            cuda_graphs=raw_graphs not in {"0", "false", "no", "off"},
         )
 
     @property
@@ -199,80 +182,18 @@ class S2ProSettings:
         return self.data_dir / "media"
 
     @property
+    def cache_dir(self) -> Path:
+        return self.data_dir / "cache"
+
+    @property
     def base_url(self) -> str:
         if self.endpoint_url:
             return self.endpoint_url.rstrip("/")
         return f"http://127.0.0.1:{int(self.port)}"
 
-    def mem_fraction(self, total_mib: float | None, *, free_mib: float | None = None) -> float:
-        """Compute SGLang `--tts_engine.engine.mem_fraction_static` from free VRAM.
-
-        SGLang budgets its static pool (weights + KV cache) as a fraction of
-        ``pre_model_load_memory`` (free GPU memory at stage start), not total GPU
-        VRAM. When co-located beside Fish Realtime1-Mini Thinker on a 96 GiB GPU
-        (~28 GiB free), sizing against total VRAM under-allocates below S2-Pro's
-        ~9.2 GiB weights.
-        """
-        if self.mem_fraction_static is not None:
-            return round(max(0.10, min(0.90, float(self.mem_fraction_static))), 3)
-        total_gib = (total_mib / 1024.0) if total_mib else FALLBACK_GPU_GIB
-        if free_mib is not None and free_mib > 0:
-            avail_gib = free_mib / 1024.0
-        elif self.colocated:
-            avail_gib = max(18.0, total_gib - 70.0)
-        else:
-            avail_gib = total_gib
-
-        if self.colocated:
-            # S2-Pro weights (~9.2 GiB) + KV cache (~5–10 GiB), leaving room in
-            # `(1 - frac) * avail_gib` for the DAC vocoder (~3 GiB) & decode graphs (~2 GiB).
-            target_gib = max(14.5, min(20.0, avail_gib * 0.55))
-            return round(max(0.22, min(0.78, target_gib / avail_gib)), 3)
-        # Standalone S2-Pro: ~9.2 GiB weights + ~12 GiB KV/graph headroom (~22 GiB total).
-        return round(max(0.18, min(0.80, 22.0 / avail_gib)), 3)
-
-    def use_cpu_preprocessing(self, total_mib: float | None) -> bool:
-        """Offload reference DAC encoding to CPU on tight VRAM or co-located deployments (saves 6 GiB)."""
-        if self.cpu_preprocessing is not None:
-            return bool(self.cpu_preprocessing)
-        if self.colocated:
-            return True
-        if total_mib is None:
-            return False
-        return (total_mib / 1024.0) < 44.0
-
-    def footprint_mib(self, total_mib: float) -> float:
-        total_gib = total_mib / 1024.0
-        avail_mib = max(18.0, total_gib - 70.0) * 1024.0 if self.colocated else total_mib
-        base = self.mem_fraction(total_mib) * avail_mib
-        pre_mib = 0.0 if self.use_cpu_preprocessing(total_mib) else (6.0 * 1024.0)
-        return base + pre_mib + 1024.0
-
-
-def _device_gpu_memory(cuda_device: int | None) -> tuple[float, float] | None:
-    """Return ``(free_mib, total_mib)`` for the target GPU (defaults to GPU 0)."""
-    if cuda_device is not None and int(cuda_device) > 0:
-        try:
-            out = subprocess.check_output(
-                [
-                    "nvidia-smi",
-                    "-i",
-                    str(int(cuda_device)),
-                    "--query-gpu=memory.free,memory.total",
-                    "--format=csv,noheader,nounits",
-                ],
-                stdin=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=5,
-            )
-            parts = [p.strip() for p in out.strip().splitlines()[0].split(",")]
-            if len(parts) >= 2:
-                return float(parts[0]), float(parts[1])
-        except Exception:
-            return None
-    mem = gpu_runtime.gpu_memory()
-    return (float(mem[0]), float(mem[1])) if mem is not None else None
+    def footprint_mib(self, total_mib: float | None = None) -> float:
+        del total_mib
+        return (S2PRO_WEIGHTS_GIB + S2PRO_HEADROOM_GIB) * 1024.0
 
 
 def ensure_s2pro_model(
@@ -315,31 +236,55 @@ def ensure_s2pro_model(
             finally:
                 cleanup_local_dir_hf_cache(target, prune_sibling_prefix=f"{S2_PRO_HF_REPO.replace('/', '--')}--")
             marker.write_text(S2_PRO_HF_REVISION, encoding="utf-8")
+        gpu_runtime.persist_caches()
     return target
 
 
 class S2ProServer:
-    """Managed local SGLang-Omni Fish Audio S2-Pro server (or remote OpenAI-compatible client)."""
+    """Managed unified `h3-serve` Fish Audio S2-Pro client (or standalone `h3-serve` process on GPU `cuda_device`)."""
 
-    label = "SGLang-Omni S2-Pro"
-    take_engine_id = "sglang:s2_pro"
+    label = "h3-serve S2-Pro"
+    take_engine_id = "h3_serve:s2_pro"
     max_workers = 16
 
     def __init__(self, settings: S2ProSettings):
         self.settings = settings
+        self.max_workers = int(settings.max_streams)
         self.process: subprocess.Popen | None = None
         self.log_path: Path | None = None
         self._log = None
+        self._python_bin: Path | None = None
         self._lock = threading.RLock()
         self._active_lock = threading.Lock()
         self._active_requests = 0
         self._session: requests.Session | None = None
 
     @property
+    def _unified_manager(self):
+        if self.settings.endpoint_url:
+            return None
+        if self.settings.cuda_device is not None and int(self.settings.cuda_device) > 0:
+            return None
+        if os.getenv("H3_SERVE_UNIFIED", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return None
+        if os.getenv("H3_S2PRO_PORT", "").strip() and int(self.settings.port) != DEFAULT_H3_SERVE_PORT:
+            return None
+        rt = SimpleNamespace(script_dir=self.settings.script_dir, comfy_dir=self.settings.model_root.parent)
+        return shared_h3_serve(rt, H3ServeSettings.from_environment(rt))
+
+    @property
     def base_url(self) -> str:
+        if self.settings.endpoint_url:
+            return self.settings.endpoint_url.rstrip("/")
+        mgr = self._unified_manager
+        if mgr is not None:
+            return mgr.base_url
         return self.settings.base_url
 
     def running(self) -> bool:
+        mgr = self._unified_manager
+        if mgr is not None:
+            return mgr.running() or mgr.healthy(timeout=0.5)
         return self.process is not None and self.process.poll() is None
 
     def healthy(self, timeout: float = 2.0) -> bool:
@@ -364,71 +309,62 @@ class S2ProServer:
 
     def server_env(self) -> dict[str, str]:
         profile = gpu_profile()
-        cache = self.settings.data_dir / "cache"
-        if profile != "default":
-            cache = cache / profile
-        for sub in ("torchinductor", "triton", "cuda", "flashinfer", "xdg"):
-            (cache / sub).mkdir(parents=True, exist_ok=True)
-        env = sglang_env.install_env(self.settings.venv)
-        startup_timeout = os.getenv("SGLANG_OMNI_STARTUP_TIMEOUT", "").strip()
-        if not startup_timeout:
-            startup_timeout = str(int(max(600, self.settings.start_timeout)))
+        shared_cache = self.settings.cache_dir
+        compile_cache = (shared_cache / profile) if profile != "default" else shared_cache
+        (shared_cache / "ref_codes").mkdir(parents=True, exist_ok=True)
+        for sub in ("torchinductor", "triton", "cuda", "xdg"):
+            (compile_cache / sub).mkdir(parents=True, exist_ok=True)
+        env = worker_env.worker_env()
+        env.update(worker_env.compiler_env(env))
         env.update(
+            PYTHONNOUSERSITE="1",
+            PYTHONUNBUFFERED="1",
             HF_HUB_OFFLINE="1",
-            H3_S2PRO_SM_COMPAT="1",
-            SGLANG_OMNI_STARTUP_TIMEOUT=startup_timeout,
-            TORCHINDUCTOR_CACHE_DIR=str(cache / "torchinductor"),
-            TRITON_CACHE_DIR=str(cache / "triton"),
-            CUDA_CACHE_PATH=str(cache / "cuda"),
+            H3_SERVE_CACHE=str(shared_cache),
+            H3_SERVE_COMPILE_CACHE=str(compile_cache),
+            TORCHINDUCTOR_CACHE_DIR=str(compile_cache / "torchinductor"),
+            TRITON_CACHE_DIR=str(compile_cache / "triton"),
+            CUDA_CACHE_PATH=str(compile_cache / "cuda"),
             CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
-            FLASHINFER_WORKSPACE_BASE=str(cache / "flashinfer"),
-            XDG_CACHE_HOME=str(cache / "xdg"),
+            XDG_CACHE_HOME=str(compile_cache / "xdg"),
         )
-        compat_dir = str(S2PRO_COMPAT_DIR)
+        repo_str = str(self.settings.script_dir)
         existing_pp = env.get("PYTHONPATH", "").strip()
-        env["PYTHONPATH"] = f"{compat_dir}{os.pathsep}{existing_pp}" if existing_pp else compat_dir
+        env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_pp}" if existing_pp else repo_str
         if self.settings.cuda_device is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(int(self.settings.cuda_device))
         return env
 
-    def command(self, *, total_mib: float | None = None, free_mib: float | None = None) -> list[str]:
+    def command(self) -> list[str]:
+        py = self._python_bin or Path(sys.executable)
         settings = self.settings
-        mem_frac = settings.mem_fraction(total_mib, free_mib=free_mib)
         cmd = [
-            str(sglang_env.executable(settings.venv, "sgl-omni")),
-            "serve",
+            str(py),
+            "-m",
+            "h3_app.serve",
+            "--model-kind",
+            "s2pro",
             "--model-path",
             str(settings.model_dir),
-            "--model-name",
+            "--model-id",
             S2_PRO_HF_REPO,
             "--host",
             "127.0.0.1",
             "--port",
             str(int(settings.port)),
-            "--allowed-local-media-path",
+            "--max-streams",
+            str(int(settings.max_streams)),
+            "--max-seq-len",
+            str(int(settings.max_seq_len)),
+            "--prefix-cache-entries",
+            str(int(settings.prefix_cache_entries)),
+            "--cache-dir",
+            str(settings.cache_dir),
+            "--allowed-media-dir",
             str(settings.media_dir),
-            "--tts_engine.engine.mem_fraction_static",
-            str(mem_frac),
         ]
-        if settings.attention_backend:
-            cmd.extend(["--tts_engine.engine.attention_backend", settings.attention_backend])
-        if settings.colocated or (total_mib is not None and (total_mib / 1024.0) < 48.0):
-            # Keep decode graph capture fast and lean on 40 GB GPUs (e.g. A100 40G)
-            # or co-located Podcast runs; SGLang-Omni requires cuda_graph_max_bs >= max_running_requests.
-            capped_bs = str(min(self.max_workers, 8))
-            cmd.extend([
-                "--tts_engine.engine.max_running_requests",
-                capped_bs,
-                "--tts_engine.engine.cuda_graph_max_bs",
-                capped_bs,
-            ])
-        if settings.use_cpu_preprocessing(total_mib):
-            cmd.extend([
-                "--preprocessing.gpu",
-                "null",
-                "--preprocessing.total_reserve_bytes",
-                "null",
-            ])
+        if not settings.cuda_graphs:
+            cmd.append("--no-cuda-graphs")
         return cmd
 
     def log_tail(self, lines: int = 25) -> str:
@@ -439,10 +375,6 @@ class S2ProServer:
         except OSError:
             return "(no log)"
 
-    def last_log_line(self) -> str:
-        tail = self.log_tail(1)
-        return "" if tail in {"(empty log)", "(no log)"} else tail[-180:]
-
     def ensure_ready(
         self,
         free_gpu: Callable[[], None],
@@ -451,7 +383,7 @@ class S2ProServer:
         hf_token: str | None = None,
         evict: bool = True,
     ) -> None:
-        """Reuse or start the managed S2-Pro SGLang-Omni server."""
+        """Ensure S2-Pro is loaded and awake inside `h3-serve`."""
         if is_cpu_only() and not self.settings.endpoint_url:
             raise H3Error(CPU_ONLY_MESSAGE)
 
@@ -460,47 +392,52 @@ class S2ProServer:
                 return
             raise H3Error(f"{self.label} endpoint is not reachable at {self.base_url}.")
 
+        progress("Checking Fish Audio S2-Pro checkpoint")
+        ensure_s2pro_model(self.settings, token=hf_token, log=progress)
+        self.settings.media_dir.mkdir(parents=True, exist_ok=True)
+
+        mgr = self._unified_manager
+        if mgr is not None:
+            mgr.ensure_model_ready(
+                model_id=S2_PRO_HF_REPO,
+                kind="s2pro",
+                model_path=self.settings.model_dir,
+                estimated_footprint_mib=self.settings.footprint_mib(),
+                free_gpu=free_gpu if (evict and not self.settings.colocated) else None,
+                progress=progress,
+                options={
+                    "max_streams": int(self.settings.max_streams),
+                    "max_seq_len": int(self.settings.max_seq_len),
+                    "prefix_cache_entries": int(self.settings.prefix_cache_entries),
+                    "cuda_graphs": bool(self.settings.cuda_graphs),
+                    "cache_dir": str(self.settings.cache_dir),
+                },
+                allowed_media_dir=self.settings.media_dir,
+                require_triton=False,
+            )
+            return
+
         with self._lock:
-            if self.running() and self.healthy():
+            if self.process is not None and self.process.poll() is None and self.healthy():
                 return
             if self.process is not None:
                 self.stop()
-
-            if evict and not self.settings.colocated:
-                progress("Freeing VRAM from Drama 3, ZONOS3-Small, and ComfyUI before loading S2-Pro")
-                from h3_app.audio.serving import zonos3_client
-                from h3_app.drama3.serving import server as drama_server
-
-                drama_server.release_all()
-                zonos3_client.release_zonos3_for_job("s2_pro_switch")
-                memory = gpu_runtime.gpu_memory()
-                needed_mib = self.settings.footprint_mib(memory[1]) if memory else None
-                if needed_mib is None or memory is None or memory[0] < needed_mib:
-                    free_gpu()
-                    memory = gpu_runtime.gpu_memory()
-                if memory is not None and needed_mib is not None and memory[0] < needed_mib:
-                    reclaim_audio_tools()
-
-            progress(f"Preparing {self.label} environment")
-            sglang_env.prepare(self.settings.venv)
-            progress("Checking Fish Audio S2-Pro checkpoint")
-            ensure_s2pro_model(self.settings, token=hf_token, log=progress)
-
-            self.settings.media_dir.mkdir(parents=True, exist_ok=True)
+            self._python_bin = resolve_h3_serve_python(
+                self.settings.script_dir,
+                self.settings.data_dir,
+                require_triton=False,
+                report=progress,
+            )
             logs_dir = self.settings.data_dir / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
             self.log_path = logs_dir / f"s2pro-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self._log = self.log_path.open("ab", buffering=0)
-
-            memory = _device_gpu_memory(self.settings.cuda_device)
-            free_mib = memory[0] if memory else None
-            total_mib = memory[1] if memory else None
-            cmd = self.command(total_mib=total_mib, free_mib=free_mib)
+            cmd = self.command()
             env = self.server_env()
-            print(f"[s2pro-serving] Starting {self.label}: {' '.join(cmd)}", flush=True)
             progress(f"Starting {self.label} on :{self.settings.port}…")
             self.process = subprocess.Popen(
                 cmd,
+                cwd=str(self.settings.script_dir),
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=self._log,
@@ -508,16 +445,12 @@ class S2ProServer:
                 start_new_session=(os.name == "posix"),
             )
             atexit.register(self.stop)
-
             started = time.monotonic()
             deadline = started + max(60.0, float(self.settings.start_timeout))
             try:
                 while time.monotonic() < deadline:
                     check_cancelled()
                     if self.healthy(timeout=1.5):
-                        elapsed = time.monotonic() - started
-                        print(f"[s2pro-serving] {self.label} ready after {elapsed:.0f}s", flush=True)
-                        progress(f"{self.label} ready after {elapsed:.0f}s")
                         gpu_runtime.persist_caches()
                         return
                     if self.process.poll() is not None:
@@ -525,14 +458,7 @@ class S2ProServer:
                             f"{self.label} exited during startup (code {self.process.returncode}).\n"
                             f"Last log lines:\n{self.log_tail(30)}"
                         )
-                    elapsed = time.monotonic() - started
-                    latest = self.last_log_line()
-                    progress(
-                        f"Starting {self.label} ({elapsed:.0f}s): {latest}"
-                        if latest
-                        else f"Starting {self.label} ({elapsed:.0f}s)…"
-                    )
-                    time.sleep(1.0)
+                    time.sleep(0.2)
             except BaseException:
                 self.stop()
                 raise
@@ -614,6 +540,10 @@ class S2ProServer:
         with self._active_lock:
             if self._active_requests > 0:
                 return
+        mgr = self._unified_manager
+        if mgr is not None and self.process is None:
+            mgr.sleep_model(S2_PRO_HF_REPO)
+            return
         self.stop()
 
     def stop(self) -> None:
@@ -621,7 +551,6 @@ class S2ProServer:
             proc = self.process
             self.process = None
             if proc is not None:
-                print(f"[s2pro-serving] Stopping {self.label}", flush=True)
                 try:
                     if os.name == "posix":
                         os.killpg(proc.pid, signal.SIGTERM)
@@ -656,7 +585,7 @@ _S2PRO_LOCK = threading.Lock()
 
 
 def shared_s2pro_server(runtime, settings: S2ProSettings | None = None) -> S2ProServer:
-    """Reuse the app's S2-Pro SGLang-Omni server while its settings stay unchanged."""
+    """Reuse the app's S2-Pro `h3-serve` client while its settings stay unchanged."""
     global _S2PRO_SERVER
     cfg = settings or S2ProSettings.from_environment(runtime)
     JOBS.add_gpu_claim_hook(release_s2pro_for_job)
@@ -683,5 +612,5 @@ def stop_s2pro_server() -> None:
             _S2PRO_SERVER.stop()
 
 
-gpu_runtime.register_vram_releaser(lambda: stop_s2pro_server())
+gpu_runtime.register_vram_releaser(lambda: release_s2pro_for_job("external_vram_reclaim"))
 atexit.register(stop_s2pro_server)

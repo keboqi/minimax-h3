@@ -40,9 +40,8 @@ class ModalImageSetupTests(unittest.TestCase):
         self.assertIn("npm --version", self.commands)
 
     def test_prebuilt_workers_publish_current_readiness_markers(self):
-        for prefix, fingerprint in (("DRAMA3_SGLANG", "drama3_sglang"), ("AUDIO_TOOLS", "audio_tools"),
-                                    ("DUB_TOOLS", "dub_tools"), ("NEMOTRON", "nemotron"),
-                                    ("DIARIZATION", "diarization"), ("VLLM_OMNI", "vllm_omni")):
+        for prefix, fingerprint in (("AUDIO_TOOLS", "audio_tools"), ("DUB_TOOLS", "dub_tools"),
+                                    ("NEMOTRON", "nemotron"), ("DIARIZATION", "diarization")):
             ns = self.namespace
             marker = (ns[f"{prefix}_VENV"] / ns[f"{prefix}_READY_MARKER"]).as_posix()
             self.assertIn(f"echo {ns[f'{fingerprint}_fingerprint']()} > {marker}", self.commands)
@@ -353,9 +352,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "DATA": PurePosixPath("/data"),
             "MODELS": PurePosixPath("/data/models"),
             "VOL": "minimax-h3-data",
-            "SGLANG_OMNI_VENV": PurePosixPath("/opt/h3/sglang-omni-venv"),
-            "DRAMA3_SGLANG_VENV": PurePosixPath("/opt/h3/sglang-omni-venv"),
-            "DRAMA3_SGLANG_DATA": PurePosixPath("/data/drama3-serving"),
+            "DRAMA3_SERVING_DATA": PurePosixPath("/data/drama3-serving"),
             "AUDIO_TOOLS_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
             "DUB_TOOLS_VENV": PurePosixPath("/opt/h3/dub-tools-venv"),
             "MOSS_PYTHON_VENV": PurePosixPath("/opt/h3/diarization-venv"),
@@ -366,7 +363,6 @@ class ModalLifecycleTests(unittest.TestCase):
             "VIDU_S3_VENV": PurePosixPath("/opt/h3/vidu-s3-venv"),
             "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),
             "NEMOTRON_DATA": PurePosixPath("/data/nemotron-serving"),
-            "VLLM_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
             "ZONOS3_DATA": PurePosixPath("/data/zonos3-serving"),
             "HARU_SERVING_DATA": PurePosixPath("/data/haru-serving"),
             "BASALT_DIR": PurePosixPath("/opt/h3/basalt"),
@@ -383,15 +379,12 @@ class ModalLifecycleTests(unittest.TestCase):
             else:
                 self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sla", profile)
                 self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "pytorch", profile)
-            self.assertEqual(env["H3_SGLANG_OMNI_VENV"], "/opt/h3/sglang-omni-venv")
-            self.assertEqual(env["H3_DRAMA3_SGLANG_VENV"], "/opt/h3/sglang-omni-venv")
+            self.assertEqual(env["H3_SERVE_DATA"], "/data/h3-serve")
             self.assertEqual(env["H3_DRAMA3_NATIVE_DATA"], "/data/drama3-serving")
             self.assertEqual(env["H3_DRAMA3_MODELS"], "/data/models/drama3_serving")
             self.assertEqual(env["H3_DRAMA3_CACHE"], "/data/models/drama3_cache")
             self.assertEqual(env["H3_MODAL_COMMIT_VOLUME"], "minimax-h3-data")
-            self.assertEqual(env["H3_VLLM_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_ZONOS3_DATA"], "/data/zonos3-serving")
-            self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_PODCAST_HARU_DATA"], "/data/haru-serving")
             self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/diarization-venv")
             self.assertEqual(env["H3_DIARIZATION_VENV"], "/opt/h3/diarization-venv")

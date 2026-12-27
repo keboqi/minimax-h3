@@ -11,14 +11,14 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from h3_app.drama3.serving import audio, environment, generate, server
+from h3_app.drama3.serving import audio, environment, generate, native_server, server
 from h3_app.drama3.serving.generate import frame_budget
 from h3_app.drama3.serving.planner import CHUNK_BYTES, expected_seconds, parse_turns, plan_chunks, spoken_text
 from h3_app.errors import H3Error
 from h3_app.workers import env as worker_env
 from h3_app.generation.drama3 import validate_drama3 as validate_request
 from h3_app.generation.requests import Drama3Request
-from h3_requirements import drama3_sglang_install_commands
+from h3_requirements import drama3_native_install_commands
 
 RATE = 44100
 
@@ -201,40 +201,19 @@ class EnvironmentTests(unittest.TestCase):
                 patch("importlib.util.find_spec", return_value=object()):
             uv = environment.uv_command()
         self.assertEqual(uv[1:], ["-m", "uv"])
-        commands = drama3_sglang_install_commands(PurePosixPath("/v"), uv)
+        commands = drama3_native_install_commands(PurePosixPath("/v"), uv)
         self.assertEqual(commands[0][:4], [uv[0], "-m", "uv", "venv"])
-        self.assertEqual(commands[2][:4], [uv[0], "-m", "uv", "pip"])
+        self.assertEqual(commands[1][:4], [uv[0], "-m", "uv", "pip"])
         with patch.object(worker_env.shutil, "which", return_value=None), \
                 patch("importlib.util.find_spec", return_value=None):
             self.assertIsNone(environment.uv_command())
-    def test_sglang_install_pins_the_revision_with_fishaudio_extras(self):
-        commands = drama3_sglang_install_commands(PurePosixPath("/opt/h3/sglang-omni-venv"))
-        self.assertIn("protobuf>=6.33.5,<7.0.0", commands[1][-1])
-        self.assertEqual(commands[2][commands[2].index("--overrides") + 1], "/opt/h3/sglang-omni-venv/h3-overrides.txt")
-        self.assertIn("--prerelease=allow", commands[2])
-        self.assertIn("--compile-bytecode", commands[2])
-        self.assertIn("--torch-backend=cu130", commands[2])
-        self.assertTrue(commands[2][-1].startswith("sglang-omni[fishaudio] @ git+https://github.com/sgl-project/sglang-omni.git@178efb5c"))
-        self.assertEqual(environment.default_venv(Path("/app")), Path("/app/h3/sglang-omni-venv"))
-    def test_readiness_requires_the_current_fingerprint(self):
-        with tempfile.TemporaryDirectory() as root:
-            venv = Path(root) / "venv"
-            (venv / "bin").mkdir(parents=True)
-            (venv / "bin" / "python").write_text("")
-            self.assertFalse(environment.is_ready(venv))
-            (venv / environment.READY_MARKER).write_text("stale")
-            self.assertFalse(environment.is_ready(venv))
-            (venv / environment.READY_MARKER).write_text(environment.fingerprint())
-            self.assertTrue(environment.is_ready(venv))
+
     def test_install_env_scrubs_inherited_python_settings(self):
         with patch.dict("os.environ", {"PYTHONPATH": "/comfy", "VIRTUAL_ENV": "/main"}):
             env = environment.install_env(Path("/venv"))
         self.assertNotIn("PYTHONPATH", env)
         self.assertNotIn("VIRTUAL_ENV", env)
         self.assertEqual(env["PYTHONNOUSERSITE"], "1")
-    def test_prepare_refuses_non_linux(self):
-        with patch.object(environment.os, "name", "nt"), self.assertRaisesRegex(H3Error, "requires Linux"):
-            environment.prepare(Path("venv"))
 
 
 class ServerTests(unittest.TestCase):
@@ -243,7 +222,7 @@ class ServerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.settings = server.ServerSettings(venv=root / "venv", data_dir=root / "data", model_root=root / "models")
-        no_gpu_query = patch.object(server, "gpu_memory", return_value=None)  # never call the real nvidia-smi
+        no_gpu_query = patch.object(server, "gpu_memory", return_value=None)
         no_gpu_query.start()
         self.addCleanup(no_gpu_query.stop)
 
@@ -254,21 +233,25 @@ class ServerTests(unittest.TestCase):
         instance = server.SglangOmniServer(self.settings_for(max_seqs=12))
         session = instance.http()
         self.assertIs(instance.http(), session)
-        self.assertEqual(session.get_adapter("http://127.0.0.1:8096").poolmanager.connection_pool_kw["maxsize"], 12)
+        self.assertEqual(session.get_adapter("http://127.0.0.1:8090").poolmanager.connection_pool_kw["maxsize"], 12)
         with patch.object(session, "post", return_value=MagicMock(ok=True, content=b"wav")) as post:
             self.assertEqual(instance.speech({}), b"wav")
             self.assertEqual(instance.speech({}), b"wav")
         self.assertEqual(post.call_count, 2)
         instance.stop()
-        self.assertIsNot(instance.http(), session)  # a stopped server drops its pooled connections
+        self.assertIsNot(instance.http(), session)
 
     def test_speech_trace_records_exact_target_reference_and_returned_audio(self):
         instance = server.SglangOmniServer(self.settings)
         text = "穿过树叶，一边走一边蹦跳着他们的小靴子"
         original = "Slicing through leaves and bouncing their booties as they go"
-        payload = instance.payload(text=text, reference=Path(self.temp.name) / "reference.wav",
-                                   transcript=original, max_new_tokens=256,
-                                   sampling={"temperature": 1, "top_p": .9, "top_k": 0})
+        payload = instance.payload(
+            text=text,
+            reference=Path(self.temp.name) / "reference.wav",
+            transcript=original,
+            max_new_tokens=256,
+            sampling={"temperature": 1, "top_p": 0.9, "top_k": 0},
+        )
         response = MagicMock(ok=True, content=b"generated-wav")
         with patch.object(instance.http(), "post", return_value=response) as post, \
                 patch.object(instance, "log_line") as log:
@@ -297,58 +280,24 @@ class ServerTests(unittest.TestCase):
             with self.assertRaisesRegex(server.SpeechRequestError, "HTTP 400"):
                 instance.speech({"input": "Target dialogue"})
 
-    def test_sglang_environment_overrides_and_defaults(self):
+    def test_native_settings_environment_overrides_and_defaults(self):
         runtime = SimpleNamespace(script_dir=Path("/app"), comfy_dir=Path("/app/ComfyUI"))
         with patch.dict("os.environ", {}, clear=True):
-            defaults = server.ServerSettings.from_environment(runtime)
-        self.assertEqual(defaults.port, 8096)
-        self.assertEqual(defaults.sleep_mode, "auto")
-        with patch.dict("os.environ", {"H3_DRAMA3_SGLANG_SLEEP": "off"}):
-            self.assertEqual(server.ServerSettings.from_environment(runtime).sleep_mode, "off")
-        with self.assertRaisesRegex(ValueError, "auto or off"):
-            self.settings_for(sleep_mode="invalid")
+            defaults = native_server.NativeServerSettings.from_environment(runtime)
+        self.assertEqual(defaults.port, native_server.DEFAULT_DRAMA3_NATIVE_PORT)
+        self.assertEqual(defaults.checkpoint, "nvfp4")
         self.assertEqual(defaults.data_dir, Path("/app/drama3-serving"))
         self.assertEqual(defaults.model_root, Path("/app/ComfyUI/models/drama3_serving"))
-        with patch.dict("os.environ", {"H3_DRAMA3_SGLANG_DATA": "/data/d3",
-                                       "H3_DRAMA3_SGLANG_ENGINE_MEMORY": "0.6",
-                                       "H3_DRAMA3_SGLANG_CODEC_MEMORY": "0.1",
-                                       "H3_DRAMA3_SGLANG_MAX_SEQS": "8",
-                                       "H3_DRAMA3_SGLANG_PORT": "9000",
-                                       "H3_DRAMA3_IMAGE_ROOM_GIB": "40"}, clear=True):
-            custom = server.ServerSettings.from_environment(runtime)
-        self.assertEqual((defaults.image_room_gib, custom.image_room_gib), (48.0, 40.0))
-        self.assertEqual(custom.data_dir, Path("/data/d3"))
-        self.assertEqual((custom.engine_memory, custom.codec_memory, custom.max_seqs, custom.port),
-                         (0.6, 0.1, 8, 9000))
-
-    def test_int4_checkpoint_has_its_own_pin_and_a_smaller_engine_share(self):
-        runtime = SimpleNamespace(script_dir=Path("/app"), comfy_dir=Path("/app/ComfyUI"))
-        with patch.dict("os.environ", {"H3_DRAMA3_SGLANG_CHECKPOINT": "INT4"}, clear=True):
-            int4 = server.ServerSettings.from_environment(runtime)
-        fp8 = self.settings_for(checkpoint="fp8")
-        self.assertEqual(int4.checkpoint, "int4")
-        self.assertIsNone(int4.engine_memory)
-        self.assertEqual(int4.model_dir.name, "fishaudio--drama-3-int4--a6f588691a13")
-        self.assertEqual(self.settings.model_dir.name, "dangvansam--drama-3-nvfp4--386b159c3aae")
-        self.assertEqual(fp8.model_dir.name, "fishaudio--drama-3--78e5ab79e49a")
-        rtx_pro_6000 = 97887  # MiB, as nvidia-smi reports it
-        self.assertEqual(self.settings.engine_fraction(rtx_pro_6000), 0.375)  # (23.8 + 12) / 95.59 GiB
-        self.assertEqual(self.settings.engine_fraction(None), 0.374)  # (23.8 + 12) / 95.6 GiB
-        self.assertEqual(fp8.engine_fraction(rtx_pro_6000), 0.513)  # (37 + 12) / 95.6 GiB
-        self.assertEqual(int4.engine_fraction(rtx_pro_6000), 0.343)  # (20.8 + 12) / 95.6 GiB
-        self.assertEqual(int4.engine_fraction(None), 0.343)
-        self.assertEqual(self.settings_for(engine_memory=0.6).engine_fraction(rtx_pro_6000), 0.6)
-        self.assertEqual(self.settings.engine_fraction(24 * 1024), 0.9)  # never the whole GPU
-        with self.assertRaisesRegex(ValueError, "nvfp4, fp8, int4"):
+        with self.assertRaisesRegex(ValueError, "auto or off"):
+            self.settings_for(sleep_mode="invalid")
+        with self.assertRaisesRegex(ValueError, "nvfp4, fp8"):
             self.settings_for(checkpoint="bf16")
 
-    def test_free_vram_check_uses_the_checkpoint_engine_share(self):
+    def test_free_vram_check_uses_the_checkpoint_footprint(self):
         progress = MagicMock()
-        with patch.object(server, "gpu_memory", return_value=(45 * 1024, 97887, "")):
-            # NVFP4 (~43.4 GiB) and INT4 (~40.4 GiB) fit in 45 GiB; FP8's 56.7 GiB do not.
+        with patch.object(server, "gpu_memory", return_value=(30 * 1024, 97887, "")):
             server.SglangOmniServer(self.settings).check_free_vram(progress, evict=False)
-            server.SglangOmniServer(self.settings_for(checkpoint="int4")).check_free_vram(progress, evict=False)
-            with self.assertRaisesRegex(H3Error, "needs about 56.7 GiB"):
+            with self.assertRaisesRegex(H3Error, "needs about 41.0 GiB"):
                 server.SglangOmniServer(self.settings_for(checkpoint="fp8")).check_free_vram(progress, evict=False)
 
     def test_existing_pinned_checkpoint_is_reused_after_storage_rename(self):
@@ -363,19 +312,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(settings.model_dir, previous)
         self.assertEqual(server.ensure_model(settings), previous)
 
-    def test_existing_sglang_kernel_cache_is_reused(self):
-        previous = self.settings.data_dir.parent / "earlier-serving" / "sglang"
-        (previous / "cache").mkdir(parents=True)
-        self.assertEqual(self.settings.runtime_dir, previous)
-        (self.settings.data_dir / "cache").mkdir(parents=True)
-        self.assertEqual(self.settings.runtime_dir, self.settings.data_dir)
-
-    def test_single_server_is_reused_and_replaced_when_settings_change(self):
-        with patch.object(server, "_SERVER", None):
-            first = server.shared_server(self.settings)
-            self.assertIs(server.shared_server(self.settings), first)
+    def test_single_native_server_is_reused_and_replaced_when_settings_change(self):
+        runtime = SimpleNamespace(script_dir=Path(self.temp.name), comfy_dir=Path(self.temp.name) / "ComfyUI")
+        s1 = native_server.NativeServerSettings.from_environment(runtime)
+        s2 = native_server.NativeServerSettings(**{**s1.__dict__, "port": 9001})
+        with patch.object(native_server, "_NATIVE_SERVER", None):
+            first = native_server.shared_native_server(s1)
+            self.assertIs(native_server.shared_native_server(s1), first)
             with patch.object(first, "stop") as stop:
-                second = server.shared_server(self.settings_for(port=9000))
+                second = native_server.shared_native_server(s2)
                 stop.assert_called_once()
             self.assertIsNot(first, second)
             with patch.object(second, "release") as release:
@@ -386,9 +331,13 @@ class ServerTests(unittest.TestCase):
         with patch.dict("os.environ", {"H3_GPU_PROFILE": "default"}, clear=False):
             env = server.SglangOmniServer(self.settings).server_env()
         cache = self.settings.runtime_dir / "cache"
-        for key, folder in (("FLASHINFER_WORKSPACE_BASE", "flashinfer"), ("XDG_CACHE_HOME", "xdg"),
-                            ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"), ("TRITON_CACHE_DIR", "triton"),
-                            ("CUDA_CACHE_PATH", "cuda")):
+        for key, folder in (
+            ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+            ("XDG_CACHE_HOME", "xdg"),
+            ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
+            ("TRITON_CACHE_DIR", "triton"),
+            ("CUDA_CACHE_PATH", "cuda"),
+        ):
             self.assertEqual(env[key], str(cache / folder))
         self.assertEqual(env["CUDA_CACHE_MAXSIZE"], server.CUDA_CACHE_MAXSIZE_BYTES)
 
@@ -398,13 +347,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(b300_env["TRITON_CACHE_DIR"], str(b300_cache / "triton"))
         self.assertEqual(b300_env["CUDA_CACHE_PATH"], str(b300_cache / "cuda"))
 
-    def test_vocoder_fraction_scales_down_on_high_vram_datacenter_gpus(self):
-        self.assertEqual(self.settings.codec_fraction(97887), 0.08)   # RTX PRO 6000 (95.6 GiB)
-        self.assertEqual(self.settings.codec_fraction(81559), 0.08)   # H100 (79.6 GiB)
-        self.assertEqual(self.settings.codec_fraction(143771), 0.054) # H200 (140.4 GiB)
-        self.assertEqual(self.settings.codec_fraction(183359), 0.043) # B200 (179.1 GiB)
-        self.assertEqual(self.settings.codec_fraction(294912), 0.027) # B300 (288.0 GiB)
-        self.assertEqual(self.settings_for(codec_memory=0.1).codec_fraction(294912), 0.1)
     def test_volume_commit_runs_only_on_modal(self):
         with patch.dict("os.environ", {}, clear=True), patch.object(server.threading, "Thread") as thread:
             server.persist_caches()
@@ -417,65 +359,65 @@ class ServerTests(unittest.TestCase):
     def test_startup_breakdown_stamps_upstream_timings_after_the_launch_offset(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "server.log"
-            path.write_bytes(b"Starting SGLang-Omni: --vocoder.factory.codec_path elapsed=1.00 s\n")
+            path.write_bytes(b"Starting h3-serve: elapsed=1.00 s\n")
             timeline = server.StartupTimeline(path, path.stat().st_size)
             timeline.read(1)
             with path.open("ab") as stream:
                 stream.write(b"\x1b[32m[tts_engine] Init parallel ends.\x1b[0m\nLoad weight end. elapsed=21.50 s, type=Dra")
             timeline.read(12)
             with path.open("ab") as stream:
-                stream.write(b"ma3\rCapturing batches (bs=8)\r\nfirst-frame graphs for 16 requests, captured in 4.20 s\n"
-                             b"Post-capture KV sizing: KV cache allocated. dtype: torch.bfloat16, #tokens: 250000\n"
-                             b"Post-capture KV sizing: max_running_requests 32 -> 24\n")
+                stream.write(
+                    b"ma3\rCapturing batches (bs=8)\r\nfirst-frame graphs for 16 requests, captured in 4.20 s\n"
+                    b"Post-capture KV sizing: KV cache allocated. dtype: torch.bfloat16, #tokens: 250000\n"
+                    b"Post-capture KV sizing: max_running_requests 32 -> 24\n"
+                )
             timeline.read(70)
             summary = timeline.summary(75)
         self.assertEqual(timeline.first_output, 12)
         self.assertIn("ready after 75s", summary[0])
         self.assertIn("first server output", summary[1])
-        self.assertEqual([line.split("  ")[-1] for line in summary[2:]], [
-            "Load weight end. elapsed=21.50 s, type=Drama3",
-            "first-frame graphs for 16 requests, captured in 4.20 s",
-            "Post-capture KV sizing: KV cache allocated. dtype: torch.bfloat16, #tokens: 250000",
-            "Post-capture KV sizing: max_running_requests 32 -> 24",
-        ])
+        self.assertEqual(
+            [line.split("  ")[-1] for line in summary[2:]],
+            [
+                "Load weight end. elapsed=21.50 s, type=Drama3",
+                "first-frame graphs for 16 requests, captured in 4.20 s",
+                "Post-capture KV sizing: KV cache allocated. dtype: torch.bfloat16, #tokens: 250000",
+                "Post-capture KV sizing: max_running_requests 32 -> 24",
+            ],
+        )
         self.assertTrue(summary[2].strip().startswith("70s"))
 
     def test_startup_progress_is_not_written_back_into_the_server_log(self):
         instance = server.SglangOmniServer(self.settings)
         instance._log = MagicMock()
-        instance.log_line("Starting SGLang-Omni (30s): loading", to_file=False)
+        instance.log_line("Starting h3-serve (30s): loading", to_file=False)
         instance._log.write.assert_not_called()
-        instance.log_line("SGLang-Omni ready after 40s")
+        instance.log_line("h3-serve ready after 40s")
         instance._log.write.assert_called_once()
 
-    def test_sglang_command_and_payload(self):
-        settings = self.settings_for(port=8096)
-        instance = server.SglangOmniServer(settings)
-        command = instance.command()
-        self.assertEqual(command[1:3], ["serve", "--model-path"])
-        self.assertEqual(command[command.index("--tts_engine.gpu_memory_fraction") + 1], "0.374")
-        self.assertEqual(command[command.index("--tts_engine.engine.moe_runner_backend") + 1], "marlin")
-        fp8_command = server.SglangOmniServer(self.settings_for(port=8096, checkpoint="fp8")).command()
-        self.assertEqual(fp8_command[fp8_command.index("--tts_engine.gpu_memory_fraction") + 1], "0.513")
-        self.assertNotIn("--tts_engine.engine.moe_runner_backend", fp8_command)
-        self.assertEqual(command[command.index("--vocoder.gpu_memory_fraction") + 1], "0.08")
-        self.assertEqual(command[command.index("--tts_engine.factory.max_running_requests") + 1], "32")
-        self.assertEqual(command[command.index("--tts_engine.engine.cuda_graph_backend_prefill") + 1], "breakable")
-        self.assertEqual(command[command.index("--tts_engine.factory.first_frame_cuda_graph_max_requests") + 1], "16")
-        self.assertEqual(command[command.index("--vocoder.factory.window_cuda_graphs") + 1], "false")
-        self.assertEqual(command[command.index("--vocoder.factory.stream_decode") + 1], "overlap")
-        self.assertEqual(command[command.index("--vocoder.factory.codec_path") + 1],
-                         str(settings.model_dir / "codec.pth"))  # offline: no S2-Pro Hub download
-        self.assertEqual(settings.runtime_dir, settings.data_dir)
-        payload = instance.payload(text="Hi.", reference=Path(self.temp.name) / "a.wav", transcript="Ref.",
-                                   max_new_tokens=300, sampling={"temperature": 1.0, "top_p": 0.9, "top_k": 30})
-        self.assertEqual(payload["references"], [{"audio_path": str((Path(self.temp.name) / "a.wav").resolve()),
-                                                  "text": "Ref."}])
+    def test_payload_and_top_k_normalization(self):
+        instance = server.SglangOmniServer(self.settings)
+        payload = instance.payload(
+            text="Hi.",
+            reference=Path(self.temp.name) / "a.wav",
+            transcript="Ref.",
+            max_new_tokens=300,
+            sampling={"temperature": 1.0, "top_p": 0.9, "top_k": 30},
+        )
+        self.assertEqual(
+            payload["references"],
+            [{"audio_path": str((Path(self.temp.name) / "a.wav").resolve()), "text": "Ref."}],
+        )
         self.assertNotIn("seed", payload)
         self.assertEqual((payload["top_k"], payload["max_new_tokens"]), (30, 300))
         sampling = {"temperature": 1.0, "top_p": 0.9, "top_k": 0}
-        uncapped = instance.payload(text="Hi.", reference=Path(self.temp.name) / "a.wav",
-                                   transcript="Ref.", max_new_tokens=300, sampling=sampling)
+        uncapped = instance.payload(
+            text="Hi.",
+            reference=Path(self.temp.name) / "a.wav",
+            transcript="Ref.",
+            max_new_tokens=300,
+            sampling=sampling,
+        )
         self.assertEqual(uncapped["top_k"], 1 << 30)
         self.assertEqual(sampling["top_k"], 0)
 
@@ -488,32 +430,22 @@ class ServerTests(unittest.TestCase):
         free.assert_not_called()
 
     def test_cold_start_unloads_comfyui_only_when_the_gpu_lacks_room(self):
-        instance = server.SglangOmniServer(self.settings_for(checkpoint="int4"))
+        instance = server.SglangOmniServer(self.settings)
         instance._start = MagicMock()
         instance._wait_healthy = MagicMock()
         free = MagicMock()
-        # int4 reserves about 40.4 GiB of a 95.6 GiB GPU.
         with patch.object(server, "gpu_memory", return_value=(60 * 1024, 97887, "")):
             instance.ensure_ready(free)
         free.assert_not_called()
         instance.process = None
-        with patch.object(server, "gpu_memory", side_effect=[(30 * 1024, 97887, ""), (30 * 1024, 97887, ""),
-                                                             (90 * 1024, 97887, "")]):
+        with patch.object(
+            server,
+            "gpu_memory",
+            side_effect=[(15 * 1024, 97887, ""), (15 * 1024, 97887, ""), (90 * 1024, 97887, "")],
+        ):
             instance.ensure_ready(free)
         free.assert_called_once_with()
 
-    def test_waking_unloads_comfyui_only_when_the_checkpoint_does_not_fit(self):
-        instance = server.SglangOmniServer(self.settings)
-        instance.running = lambda: True
-        instance.healthy = lambda timeout=10: True
-        asleep = MagicMock(required_vram=40 * 2**30)
-        free = MagicMock()
-        for free_mib, unloads in ((50 * 1024, 0), (20 * 1024, 1)):
-            instance._checkpoint = asleep
-            with patch.object(server, "gpu_memory", side_effect=[(free_mib, 97887, ""), (90 * 1024, 97887, "")]):
-                instance.ensure_ready(free)
-            self.assertEqual(free.call_count, unloads)
-            self.assertIsNone(instance._checkpoint)
     def test_cold_start_frees_gpu_then_waits_for_health(self):
         instance = server.SglangOmniServer(self.settings)
         order = []
@@ -540,47 +472,44 @@ class ServerTests(unittest.TestCase):
         with patch.object(server, "gpu_memory", return_value=(90000.0, 97280.0, "")):
             instance.ensure_ready(lambda: None)
         instance._start.assert_called_once()
+
     def test_other_engines_release_the_servers_when_they_take_the_gpu(self):
         with patch.object(server, "release_all") as release_all:
             server.release_for_job("drama3")
             release_all.assert_not_called()
-            server.release_for_job("qwen_image21")
+            server.release_for_job("h3")
             release_all.assert_called_once_with()
 
     def test_image_jobs_keep_an_awake_server_only_when_the_rest_of_the_gpu_fits_them(self):
         nvfp4 = server.SglangOmniServer(self.settings)
-        int4 = server.SglangOmniServer(self.settings_for(checkpoint="int4"))
         fp8 = server.SglangOmniServer(self.settings_for(checkpoint="fp8"))
-        for instance in (nvfp4, int4, fp8):
+        for instance in (nvfp4, fp8):
             instance.running = lambda: True
         with patch.object(server, "gpu_memory", return_value=(1024, 97887, "")):
-            self.assertTrue(nvfp4.leaves_image_room())  # about 50 GiB outside the server
-            self.assertTrue(int4.leaves_image_room())  # about 53 GiB outside the server
-            self.assertFalse(fp8.leaves_image_room())  # about 37 GiB
-            demanding = server.SglangOmniServer(self.settings_for(checkpoint="int4", image_room_gib=60))
+            self.assertTrue(nvfp4.leaves_image_room())
+            self.assertTrue(fp8.leaves_image_room())
+            demanding = server.SglangOmniServer(self.settings_for(checkpoint="fp8", image_room_gib=60))
             demanding.running = lambda: True
             self.assertFalse(demanding.leaves_image_room())
-        int4._checkpoint = MagicMock()  # asleep: nothing to keep
-        self.assertFalse(int4.leaves_image_room())
-        int4._checkpoint = None
-        with patch.object(server, "_SERVER", int4), patch.object(server, "release_all") as release_all, \
-                patch.object(server, "gpu_memory", return_value=(1024, 97887, "")):
+        with patch.object(server, "image_room_beside_server", return_value=True), \
+                patch.object(server, "release_all") as release_all:
             for family in ("qwen_image21", "flux3", "moss_image", "fibo2"):
                 server.release_for_job(family)
             release_all.assert_not_called()
-            server.release_for_job("h3")  # video still takes the whole GPU
+            server.release_for_job("h3")
             release_all.assert_called_once_with()
-        with patch.object(server, "_SERVER", fp8), patch.object(server, "release_all") as release_all, \
-                patch.object(server, "gpu_memory", return_value=(1024, 97887, "")):
+        with patch.object(server, "image_room_beside_server", return_value=False), \
+                patch.object(server, "release_all") as release_all:
             server.release_for_job("flux3")
             release_all.assert_called_once_with()
+
     def test_the_job_lock_runs_claim_hooks_before_the_job(self):
         from h3_app.jobs import JobCoordinator
 
         coordinator = JobCoordinator()
         seen = []
         coordinator.add_gpu_claim_hook(seen.append)
-        coordinator.add_gpu_claim_hook(seen.append)  # registered once
+        coordinator.add_gpu_claim_hook(seen.append)
         with coordinator.run("owner", "flux3"):
             self.assertEqual(seen, ["flux3"])
 
@@ -590,25 +519,41 @@ class GenerateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.runtime = SimpleNamespace(script_dir=root, comfy_dir=root / "ComfyUI", output_dir=root / "output",
-                                       outputs_dir=root / "outputs")
+        self.runtime = SimpleNamespace(
+            script_dir=root,
+            comfy_dir=root / "ComfyUI",
+            output_dir=root / "output",
+            outputs_dir=root / "outputs",
+        )
         self.clips = {}
         for speaker in (0, 1):
             clip = root / f"voice{speaker}.wav"
             clip.write_bytes(audio.encode_wav(tone(1.0), RATE))
             self.clips[speaker] = str(clip)
 
-    def run_route(self, request, speech, server_class=server.SglangOmniServer,
-                  align=ValueError("no aligner in tests")):
+    def run_route(
+        self,
+        request,
+        speech,
+        server_class=server.SglangOmniServer,
+        align=ValueError("no aligner in tests"),
+    ):
         fake = MagicMock()
+        fake.label = "h3-serve Drama 3 (nvfp4)"
+        fake.take_engine_id = None
         fake.speech.side_effect = speech
         fake.payload.side_effect = server_class(None).payload
-        with patch.dict("os.environ", {"H3_DRAMA3_SGLANG_DATA": str(Path(self.temp.name) / "data"),
-                                       "H3_WORKSPACE_DIR": str(Path(self.temp.name) / "workspace")}), \
-                patch.object(generate, "shared_server", return_value=fake), \
-                patch.object(generate.environment, "prepare"), patch.object(generate, "ensure_model"), \
-                patch.object(generate, "write_snapshot") as snapshot,                 patch("h3_app.drama3.serving.alignment.align_take", side_effect=align) as self.align_take:
-            # Subtitle alignment would start the real Qwen3 tools worker; takes keep estimated timing.
+        with patch.dict(
+            "os.environ",
+            {
+                "H3_DRAMA3_NATIVE_DATA": str(Path(self.temp.name) / "data"),
+                "H3_WORKSPACE_DIR": str(Path(self.temp.name) / "workspace"),
+            },
+        ), \
+                patch.object(generate, "shared_native_server", return_value=fake), \
+                patch.object(generate, "ensure_model"), \
+                patch.object(generate, "write_snapshot") as snapshot, \
+                patch("h3_app.drama3.serving.alignment.align_take", side_effect=align) as self.align_take:
             updates = list(generate.generate_drama3_served(request, runtime=self.runtime, free_gpu=lambda: None))
         return fake, updates, snapshot
 
@@ -666,7 +611,7 @@ class GenerateTests(unittest.TestCase):
         payload = fake.speech.call_args.args[0]
         self.assertEqual(payload["references"][0]["text"], "Reference 1.")
         self.assertEqual(payload["temperature"], 1.0)
-        self.assertEqual(snapshot.call_args.args[1]["settings"]["backend"], "SGLang-Omni")
+        self.assertEqual(snapshot.call_args.args[1]["settings"]["backend"], "h3-serve Drama 3 (nvfp4)")
         self.assertNotIn("seed", snapshot.call_args.args[1]["settings"])
         self.assertNotIn("seed", snapshot.call_args.args[1]["settings"]["chunks"][0])
         self.assertNotIn("seed", updates[-1].status)
@@ -887,7 +832,7 @@ class GenerateTests(unittest.TestCase):
         fake = MagicMock()
         with patch("h3_app.stable_audio.generate_sound_references", side_effect=H3Error("no stable audio")), \
                 patch.dict("os.environ", {"H3_DRAMA3_SGLANG_DATA": str(Path(self.temp.name) / "data")}), \
-                patch.object(generate, "shared_server", return_value=fake), \
+                patch.object(generate, "shared_native_server", return_value=fake), \
                 self.assertRaisesRegex(H3Error, "no stable audio"):
             list(generate.generate_drama3_served(req, runtime=self.runtime, free_gpu=lambda: None))
         fake.ensure_ready.assert_not_called()
@@ -1815,252 +1760,28 @@ class A100StartupAndComfyGlobalTests(unittest.TestCase):
         self.runtime.output_dir.mkdir(parents=True, exist_ok=True)
         self.runtime.outputs_dir.mkdir(parents=True, exist_ok=True)
 
-    def test_a100_prefill_graph_startup_timeout_and_fp8_guard(self):
+    def test_a100_fp8_guard_and_legacy_backend_normalization(self):
+        from h3_app.drama3.serving import config as d3_config
+
         with patch.dict("os.environ", {"H3_GPU_PROFILE": "a100"}, clear=True):
-            a100_settings = server.ServerSettings.from_environment(self.runtime)
-        self.assertEqual(a100_settings.checkpoint, "nvfp4")
-        self.assertEqual(a100_settings.prefill_cuda_graph, "disabled")
-
-        instance = server.SglangOmniServer(a100_settings)
-        cmd = instance.command()
-        self.assertEqual(cmd[cmd.index("--tts_engine.engine.cuda_graph_backend_prefill") + 1], "disabled")
-        env = instance.server_env()
-        self.assertEqual(env["SGLANG_OMNI_STARTUP_TIMEOUT"], "1800")
-
-        with patch.dict("os.environ", {"H3_GPU_PROFILE": "a100", "H3_DRAMA3_SGLANG_PREFILL_GRAPH": "breakable",
-                                       "SGLANG_OMNI_STARTUP_TIMEOUT": "2400"}, clear=True):
-            override = server.ServerSettings.from_environment(self.runtime)
-            self.assertEqual(override.prefill_cuda_graph, "breakable")
-            self.assertEqual(server.SglangOmniServer(override).server_env()["SGLANG_OMNI_STARTUP_TIMEOUT"], "2400")
-
-        with self.assertRaisesRegex(ValueError, "H3_DRAMA3_SGLANG_PREFILL_GRAPH"):
-            server.ServerSettings(venv=self.root, data_dir=self.root, model_root=self.root,
-                                  prefill_cuda_graph="full")
-
-        with patch.dict("os.environ", {"H3_GPU_PROFILE": "a100"}):
-            fp8_on_a100 = server.SglangOmniServer(server.ServerSettings(
-                venv=self.root, data_dir=self.root, model_root=self.root, checkpoint="fp8"))
+            a100_settings = native_server.NativeServerSettings.from_environment(self.runtime)
+            self.assertEqual(a100_settings.checkpoint, "nvfp4")
+            fp8_on_a100 = server.SglangOmniServer(
+                server.ServerSettings(
+                    venv=self.root,
+                    data_dir=self.root,
+                    model_root=self.root,
+                    checkpoint="fp8",
+                )
+            )
             with self.assertRaisesRegex(H3Error, "SM89\\+"):
                 fp8_on_a100.ensure_ready(MagicMock())
 
-    def test_comfy_graph_builder_reference_and_voice_design(self):
-        from h3_app.workflows.drama3 import build_drama3_comfy_graph
-
-        graph, save_node = build_drama3_comfy_graph(
-            text="<|speaker:2|> 我要去银行{yin2 hang2}。",
-            model_file="drama3_w4a8experts_bf16.safetensors",
-            codec_file="drama3_codec.safetensors",
-            seed=42,
-            temperature=0.9,
-            top_p=0.95,
-            top_k=50,
-            max_frames=512,
-            reference_audio="drama3_comfy_refs/ref.wav",
-            reference_transcript="<|speaker:2|> Reference speech.",
-            experts="in VRAM",
-        )
-        gen = next(node["inputs"] for node in graph.values() if node["class_type"] == "Drama3Generate")
-        enc = next(node["inputs"] for node in graph.values() if node["class_type"] == "Drama3EncodeVoice")
-        dec = next(node["inputs"] for node in graph.values() if node["class_type"] == "Drama3Decode")
-        loader = next(node["inputs"] for node in graph.values() if node["class_type"] == "Drama3Loader")
-        self.assertEqual(graph[save_node]["class_type"], "SaveAudio")
-        self.assertTrue(graph[save_node]["inputs"]["filename_prefix"].startswith(".processing/drama3_comfy/"))
-        self.assertIn("voices.voice0", gen)
-        self.assertFalse(gen["split_long_text"])
-        self.assertEqual(gen["speakers"], "together")
-        self.assertIn("<|speaker:0|>", gen["text"])
-        self.assertIn("<|phoneme_start|>yin2<|phoneme_end|>", gen["text"])
-        self.assertEqual(enc["transcript"], "Reference speech.")
-        self.assertFalse(dec["shorten_long_pauses"])
-        self.assertEqual(loader["experts"], "in VRAM")
-
-        design_graph, _ = build_drama3_comfy_graph(
-            text="[Warm] Hello there.",
-            model_file="drama3_w4a8experts_bf16.safetensors",
-            codec_file="drama3_codec.safetensors",
-            seed=7,
-            temperature=1.0,
-            top_p=0.9,
-            top_k=0,
-            max_frames=300,
-        )
-        types = {node["class_type"] for node in design_graph.values()}
-        self.assertNotIn("LoadAudio", types)
-        self.assertNotIn("Drama3EncodeVoice", types)
-        design_gen = next(node["inputs"] for node in design_graph.values() if node["class_type"] == "Drama3Generate")
-        self.assertNotIn("voices.voice0", design_gen)
-
-    def test_comfy_server_ensure_ready_speech_cleanup_and_retry(self):
-        from h3_app.drama3.serving import comfy as comfy_mod
-        from h3_app.workflows.drama3 import DRAMA3_COMFY_REQUIRED_NODES
-
-        backend = comfy_mod.ComfyDrama3Server(self.runtime, model_key="drama3_comfy_w4a8")
-        free_gpu = MagicMock()
-        info = {name: {} for name in DRAMA3_COMFY_REQUIRED_NODES}
-
-        saved_rel = Path(".processing/drama3_comfy/take_1.flac")
-        saved_file = self.runtime.output_dir / saved_rel
-        saved_file.parent.mkdir(parents=True, exist_ok=True)
-        saved_file.write_bytes(b"fake-flac")
-
-        def fake_submit(graph, _client_id, job=None):
-            save_id = next(nid for nid, node in graph.items() if node["class_type"] == "SaveAudio")
-            history = {
-                "outputs": {
-                    save_id: {"audio": [{"filename": saved_rel.name, "subfolder": ".processing/drama3_comfy", "type": "output"}]}
-                }
-            }
-            return SimpleNamespace(submission=SimpleNamespace(progress=lambda: iter(()), history=lambda: history))
-
-        fake_runner = SimpleNamespace(submit=fake_submit)
-        with patch.object(comfy_mod.ComfyClient, "object_info", return_value=info), \
-                patch.object(comfy_mod, "ensure_models") as ensure, \
-                patch.object(comfy_mod.server, "stop_all") as stop_sglang, \
-                patch.object(comfy_mod.server, "reclaim_audio_tools") as reclaim, \
-                patch.object(comfy_mod.comfy_speech, "ExecutionRunner", return_value=fake_runner), \
-                patch.object(comfy_mod.comfy_speech.pcm, "load_audio_file", return_value=np.zeros(100, dtype=np.float32)):
-            backend.ensure_ready(free_gpu, lambda _m: None, warmup=True)
-
-        free_gpu.assert_not_called()
-        stop_sglang.assert_called_once()
-        reclaim.assert_called_once()
-        ensure.assert_called_once()
-        self.assertFalse(saved_file.exists())
-
-        # Silent attempt raises SpeechRequestError(no_audio=True) and retries with a new seed.
-        from h3_app.jobs import CURRENT_JOB, Job
-
-        seeds = []
-        observed_prompt_ids = []
-        saved_file.write_bytes(b"fake-flac-1")
-        samples_seq = iter((np.zeros(0, dtype=np.float32), tone(1.0)))
-
-        def capture_load(_path, _rate, **_kw):
-            return next(samples_seq)
-
-        def recording_submit(graph, _client_id, job=None):
-            self.assertIsNone(job)  # multi-chunk runs do not bloat job.ledger
-            gen = next(node["inputs"] for node in graph.values() if node["class_type"] == "Drama3Generate")
-            seeds.append(gen["seed"])
-            saved_file.write_bytes(b"fake-flac-attempt")
-            save_id = next(nid for nid, node in graph.items() if node["class_type"] == "SaveAudio")
-            history = {
-                "outputs": {
-                    save_id: {"audio": [{"filename": saved_rel.name, "subfolder": ".processing/drama3_comfy", "type": "output"}]}
-                }
-            }
-
-            def progress():
-                current = CURRENT_JOB.get()
-                if current is not None:
-                    observed_prompt_ids.append(current.prompt_id)
-                return iter(())
-
-            res = SimpleNamespace(submission=SimpleNamespace(progress=progress, history=lambda: history))
-            return res
-
-        fake_runner.submit = recording_submit
-        active_job = Job("owner", "drama3")
-        token = CURRENT_JOB.set(active_job)
-        try:
-            with patch.object(comfy_mod.comfy_speech, "ExecutionRunner", return_value=fake_runner), \
-                    patch.object(comfy_mod.comfy_speech.pcm, "load_audio_file", side_effect=capture_load):
-                attempt = generate.best_take(
-                    backend, text="Hello world.", reference=None, transcript=None,
-                    max_new_tokens=400, sampling={"temperature": 1.0, "top_p": 0.9, "top_k": 0},
-                    attempts=2, stopped=generate.threading.Event(),
-                )
-        finally:
-            CURRENT_JOB.reset(token)
-        self.assertEqual(attempt.number, 2)
-        self.assertEqual(len(seeds), 2)
-        self.assertNotEqual(seeds[0], seeds[1])
-        self.assertEqual(len(observed_prompt_ids), 2)
-        self.assertTrue(all(observed_prompt_ids))
-        self.assertIsNone(active_job.prompt_id)
-        self.assertEqual(active_job.ledger, [])
-        self.assertFalse(saved_file.exists())
-
-    def test_comfy_backend_runs_sequentially_in_speech_voice_design_and_dubbing(self):
-        import threading
-        from h3_app.drama3 import voice_design as drama3_voice_design
-        from h3_app.drama3.serving import comfy as comfy_mod, speech as speech_mod
-        from h3_app.workflows.drama3 import DRAMA3_COMFY_REQUIRED_NODES
-
-        clip = self.root / "voice.wav"
-        clip.write_bytes(float_wav(tone(1.5)))
-        info = {name: {} for name in DRAMA3_COMFY_REQUIRED_NODES}
-
-        in_flight = 0
-        max_in_flight = 0
-        counter = 0
-        guard = threading.Lock()
-
-        def make_fake_runner():
-            def fake_submit(graph, _cid, job=None):
-                nonlocal in_flight, max_in_flight, counter
-                with guard:
-                    in_flight += 1
-                    max_in_flight = max(max_in_flight, in_flight)
-                    counter += 1
-                    idx = counter
-                try:
-                    import time as _time
-                    _time.sleep(0.02)
-                    saved = self.runtime.output_dir / ".processing" / "drama3_comfy" / f"take_{idx}.flac"
-                    saved.parent.mkdir(parents=True, exist_ok=True)
-                    saved.write_bytes(b"x")
-                    save_id = next(nid for nid, node in graph.items() if node["class_type"] == "SaveAudio")
-                    history = {"outputs": {save_id: {"audio": [{"filename": saved.name, "subfolder": ".processing/drama3_comfy", "type": "output"}]}}}
-                    return SimpleNamespace(submission=SimpleNamespace(progress=lambda: iter(()), history=lambda: history))
-                finally:
-                    with guard:
-                        in_flight -= 1
-            return SimpleNamespace(submit=fake_submit)
-
-        with patch.dict("os.environ", {"H3_DRAMA3_BACKEND": "comfyui", "H3_DRAMA3_COMFY_MODEL": "drama3_comfy_w4a8",
-                                       "H3_WORKSPACE_DIR": str(self.root / "ws")}), \
-                patch.object(comfy_mod.ComfyClient, "object_info", return_value=info), \
-                patch.object(comfy_mod, "ensure_models"), \
-                patch.object(comfy_mod.server, "stop_all"), \
-                patch.object(comfy_mod.server, "reclaim_audio_tools"), \
-                patch.object(comfy_mod.comfy_speech, "ExecutionRunner", side_effect=lambda *_a, **_k: make_fake_runner()), \
-                patch.object(comfy_mod.comfy_speech.pcm, "load_audio_file", side_effect=lambda *_a, **_k: tone(1.0)), \
-                patch.object(audio, "save_mp3"), \
-                patch.object(generate, "write_snapshot") as snap, \
-                patch.object(generate, "persist_caches") as persist:
-            req = Drama3Request("<|speaker:0|> First.\n<|speaker:1|> Second.\n<|speaker:0|> Third.",
-                                ((0, str(clip), "Ref zero."), (1, str(clip), "Ref one.")),
-                                1.0, 0.9, 0, 8192, 8, 0, word_timing=False)
-            updates = list(generate.generate_drama3_served(req, runtime=self.runtime, free_gpu=MagicMock()))
-            self.assertEqual(max_in_flight, 1)
-            self.assertIn("ComfyUI", updates[-1].status)
-            self.assertEqual(snap.call_args.args[1]["settings"]["backend"], "ComfyUI")
-            self.assertEqual(snap.call_args.args[1]["settings"]["drama3_model"], "drama3_comfy_w4a8")
-            persist.assert_not_called()
-
-            # Voice design via ComfyUI also runs sequentially (workers=1).
-            max_in_flight = 0
-            results = [item for item in drama3_voice_design.generate_drama3_references(
-                {0: ("Warm", "Hello one."), 1: ("Calm", "Hello two.")},
-                Drama3Request("", (), 1.0, 0.9, 0, 2000, 8, 0),
-                self.runtime, SimpleNamespace(models=MagicMock()), free_gpu=MagicMock(),
-            ) if isinstance(item, drama3_voice_design.DesignResult)]
-            self.assertEqual(max_in_flight, 1)
-            self.assertTrue(all(res.audio for res in results))
-
-            # Dubbing LineSpeaker via ComfyUI runs sequentially too.
-            max_in_flight = 0
-            speaker = speech_mod.LineSpeaker(self.runtime)
-            self.assertEqual(speaker.take_engine_id, "comfyui:drama3_comfy_w4a8")
-            list(speaker.ready(MagicMock()))
-            ref = speaker.reference(clip)
-            spoken = [line for batch in speaker.speak(
-                [(0, "Line zero.", ref, "Ref zero."), (1, "Line one.", ref, "Ref zero.")],
-                sampling={"temperature": 1.0, "top_p": 0.9, "top_k": 0}, parallel=6,
-            ) for line in batch]
-            self.assertEqual(max_in_flight, 1)
-            self.assertEqual(len(spoken), 2)
+        # Legacy H3_DRAMA3_BACKEND=comfyui or sglang normalizes cleanly to unified drama3_serve
+        for legacy_backend in ("comfyui", "sglang", "sglang_omni", "h3-serve"):
+            with patch.dict("os.environ", {"H3_DRAMA3_BACKEND": legacy_backend}, clear=True):
+                cfg = d3_config.default_drama3_settings()
+                self.assertEqual(cfg.backend, d3_config.BACKEND_DRAMA3_SERVE)
 
     def test_global_drama3_settings_persistence_and_system_ui_updates(self):
         from h3_app.drama3.serving import config as d3_config
@@ -2079,50 +1800,41 @@ class A100StartupAndComfyGlobalTests(unittest.TestCase):
             self.assertIsNone(reopened.get_setting("custom.key"))
 
             with patch.object(d3_config, "JOBS", jobs), patch.object(server, "JOBS", jobs, create=True):
-                d3_config.save_drama3_settings(d3_config.Drama3GlobalSettings(
-                    backend="comfyui", sglang_checkpoint="int4",
-                    comfy_model="drama3_comfy_w6a8", comfy_experts="in RAM",
-                ), store=store)
-                loaded = d3_config.load_drama3_settings(store)
-                self.assertEqual(loaded.backend, "comfyui")
-                self.assertEqual(loaded.comfy_model, "drama3_comfy_w6a8")
-                self.assertEqual(loaded.comfy_experts, "in RAM")
-                with patch.dict("os.environ", {}, clear=True):
-                    self.assertEqual(server.ServerSettings.from_environment(self.runtime).checkpoint, "int4")
+                d3_config.save_drama3_settings(
+                    d3_config.Drama3GlobalSettings(
+                        backend=d3_config.BACKEND_DRAMA3_SERVE,
+                        native_checkpoint="fp8",
+                    ),
+                    store=store,
+                )
+                loaded = d3_config.load_drama3_settings(store, coerce_a100=False)
+                self.assertEqual(loaded.backend, d3_config.BACKEND_DRAMA3_SERVE)
+                self.assertEqual(loaded.native_checkpoint, "fp8")
 
-            # A100 choices omit FP8 while keeping NVFP4 (+ INT4 on SGLang) and all 4 ComfyUI checkpoints.
             with patch.dict("os.environ", {"H3_GPU_PROFILE": "a100"}):
                 self.assertEqual([v for _l, v in d3_config.native_model_choices()], ["nvfp4"])
-                self.assertEqual([v for _l, v in d3_config.sglang_model_choices()], ["nvfp4", "int4"])
-                self.assertEqual(len(d3_config.comfy_model_choices()), 4)
                 with self.assertRaisesRegex(H3Error, "SM89\\+"):
                     d3_config.validate_drama3_settings(
-                        d3_config.Drama3GlobalSettings(backend="sglang", sglang_checkpoint="fp8")
+                        d3_config.Drama3GlobalSettings(
+                            backend=d3_config.BACKEND_DRAMA3_SERVE,
+                            native_checkpoint="fp8",
+                        )
                     )
 
-            # UI update preserves each backend's model and stops SGLang when leaving SGLang.
-            with patch.object(d3_config, "JOBS", jobs), patch.object(server, "stop_all") as stop_sglang:
-                d3_config.save_drama3_settings(d3_config.Drama3GlobalSettings(
-                    backend="sglang", sglang_checkpoint="int4", comfy_model="drama3_comfy_w4a8",
-                ), store=store)
-                model_upd, experts_upd, status = application.update_drama3_settings("comfyui", "int4", "in VRAM")
-                stop_sglang.assert_called_once()
-                self.assertEqual(model_upd["value"], "drama3_comfy_w4a8")
-                self.assertTrue(experts_upd["visible"])
-                self.assertIn("ComfyUI", status)
-                model_back, experts_back, _ = application.update_drama3_settings(
-                    "sglang", "drama3_comfy_w4a8", "in VRAM"
+            with patch.object(d3_config, "JOBS", jobs), patch.object(server, "stop_all") as stop_all:
+                d3_config.save_drama3_settings(
+                    d3_config.Drama3GlobalSettings(native_checkpoint="nvfp4"),
+                    store=store,
                 )
-                self.assertEqual(model_back["value"], "int4")
-                self.assertFalse(experts_back["visible"])
+                model_upd, status = application.update_drama3_settings("drama3_serve", "fp8")
+                stop_all.assert_called_once()
+                self.assertEqual(model_upd["value"], "fp8")
+                self.assertIn("Unified h3-serve", status)
 
-            # release_for_job releases SGLang when active Drama 3 backend is ComfyUI.
             with patch.object(d3_config, "JOBS", jobs), patch.object(server, "release_all") as release:
-                d3_config.save_drama3_settings(d3_config.Drama3GlobalSettings(backend="sglang"), store=store)
                 server.release_for_job("drama3")
                 release.assert_not_called()
-                d3_config.save_drama3_settings(d3_config.Drama3GlobalSettings(backend="comfyui"), store=store)
-                server.release_for_job("drama3")
+                server.release_for_job("h3")
                 release.assert_called_once()
         finally:
             jobs.close()

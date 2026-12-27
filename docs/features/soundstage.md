@@ -851,100 +851,25 @@ Each take is trimmed at its edges, keeping a soft breath before a line or a sigh
 after it and fading the cut, and long silences inside it are shortened,
 because the model sometimes generates spurious gaps; use `<#N#>` pause tags for
 intended pauses. **Balance** uses uncapped top-k; **Strict** and **Expressive**
-use top-k 30. Saved custom sampling settings remain respected. Zero top-k is sent
-as SGLang's whole-vocabulary value. Dependency revisions live in `h3_sources.py`
-and `h3_requirements.py` rather than in this guide.
+use top-k 30. Saved custom sampling settings remain respected. Dependency revisions
+live in `h3_sources.py` and `h3_requirements.py` rather than in this guide.
 
-Drama 3 supports two global serving backends configured under **System → Drama 3 serving** (persisted server-side for Soundstage, Voice Design, and Dubbing):
+Drama 3 runs on **Unified `h3-serve`** (`h3_app/serve/models/drama3.py`), configured under **System → Drama 3 serving** (persisted server-side for Soundstage, Voice Design, and Dubbing):
 
-- **SGLang-Omni (parallel)**: Best for parallel batch throughput; supports `fp8` (`fishaudio/drama-3`, SM89+: RTX PRO 6000, H100, H200, B200, and B300) and `int4` (`fishaudio/drama-3-int4`, default on L40S and A100). Requires Linux and a CUDA GPU.
-- **ComfyUI (sequential, fast start)**: Uses [`PedroMarinhoDev/Drama-3-ComfyUI`](https://huggingface.co/PedroMarinhoDev/Drama-3-ComfyUI) (`FP8`, `INT8`, `W6A8`, and `W4A8` expert quantizations + `drama3_codec.safetensors`) via the `ComfyUI-Drama3` custom nodes. Generates chunks sequentially one by one, trading parallel batching for fast startup across all supported GPUs (default on L4 with `W4A8` + experts in RAM; also supported on L40S, RTX PRO 6000, A100, H100, H200, B200, and B300).
+- **Unified `h3-serve` (fast start · parallel NVFP4 / FP8)**: Single-process PyTorch + Triton server running directly in the Studio host's CUDA 13 environment (`127.0.0.1:8090` by default). Supports `nvfp4` (`dangvansam/drama-3-nvfp4`, ~24 GB, default across SM80–SM120 including A100, L40S, RTX PRO 6000, H100, H200, B200, and B300) and `fp8` (`fishaudio/drama-3`, ~41.5 GB, SM89+).
 
-SGLang configuration uses these environment variables:
+Drama 3 serving configuration uses these environment variables:
 
 | Variable | Default |
 | --- | --- |
-| `H3_DRAMA3_BACKEND` | `comfyui` on L4; `sglang` elsewhere (`sglang` or `comfyui`) |
-| `H3_DRAMA3_SGLANG_CHECKPOINT` | `fp8` (official `fishaudio/drama-3` on RTX PRO 6000, H100, H200, B200, B300); `int4` for official `fishaudio/drama-3-int4` (default on L4, L40S, and A100) |
-| `H3_DRAMA3_SGLANG_PREFILL_GRAPH` | `disabled` on A100 (eager prefill); `breakable` on RTX PRO 6000, L4, L40S, H100, H200, B200, and B300 |
-| `H3_DRAMA3_COMFY_MODEL` | `drama3_comfy_w4a8` on L4; `drama3_comfy_fp8` elsewhere (`drama3_comfy_fp8`, `drama3_comfy_int8`, `drama3_comfy_w6a8`, `drama3_comfy_w4a8`) |
-| `H3_DRAMA3_COMFY_EXPERTS` | `in RAM` on L4; `in VRAM` elsewhere (`in VRAM` or `in RAM`) |
-| `H3_DRAMA3_SGLANG_ENGINE_MEMORY` | the checkpoint's weights plus 12 GiB, as a share of GPU memory |
-| `H3_DRAMA3_SGLANG_CODEC_MEMORY` | `0.08` of GPU memory |
-| `H3_DRAMA3_SGLANG_MAX_SEQS` | `32` |
-| `H3_DRAMA3_SGLANG_PORT` | `8096` |
-| `H3_SGLANG_OMNI_VENV` (`H3_DRAMA3_SGLANG_VENV`) | `h3/sglang-omni-venv` under the app directory |
-| `H3_DRAMA3_SGLANG_DATA` | `drama3-serving` beside ComfyUI |
-| `H3_DRAMA3_SGLANG_MODELS` | `ComfyUI/models/drama3_serving` |
-| `H3_DRAMA3_SGLANG_SLEEP` | `auto`; use `off` for stop/restart only |
+| `H3_SERVE_PORT` | `8090` (shared unified `h3-serve` multi-model daemon port) |
+| `H3_DRAMA3_NATIVE_CHECKPOINT` (`H3_DRAMA3_CHECKPOINT`) | `nvfp4` (`dangvansam/drama-3-nvfp4` default); `fp8` (`fishaudio/drama-3`, SM89+) |
+| `H3_DRAMA3_NATIVE_URL` | empty (managed local `h3-serve`); set to forward to a remote `h3-serve` endpoint |
+| `H3_DRAMA3_NATIVE_DATA` | `drama3-serving` beside ComfyUI |
+| `H3_DRAMA3_MODELS` | `ComfyUI/models/drama3_serving` |
 | `H3_DRAMA3_IMAGE_ROOM_GIB` | `48`; GPU room an image job needs outside the server before it stays awake |
 
-The default checkpoint is the official FP8 release: a 41.5 GB download with 37 GiB
-of engine weights. `H3_DRAMA3_SGLANG_CHECKPOINT=int4` switches to Fish Audio's official
-4-bit GPTQ release, which downloads 24 GB and holds 20.8 GiB of weights. In SGLang-Omni's
-benchmark it was about 8% slower per request at the same WER. Each checkpoint has its
-own pinned revision and folder, and the Library Console can fetch either. The Colab notebook uses `auto` by default (`int4` on A100, `fp8` on RTX PRO 6000,
-H100, H200, B200, and B300); its launch cell has a Drama 3 checkpoint option, and
-`run_h3_colab.sh` keeps an `H3_DRAMA3_SGLANG_CHECKPOINT` already set in the Terminal.
-
-The engine's memory share is sized to its checkpoint: the weights plus 12 GiB for the
-KV cache (20 KiB per token), linear-attention state (about 64 MiB per request), CUDA
-graphs and buffers. On a 95.6 GiB RTX PRO 6000 that is 0.513 for FP8 (previously
-0.55) and 0.343 for int4. A smaller share also shrinks what sleep moves to host RAM
-and what a Modal memory snapshot holds. Set `H3_DRAMA3_SGLANG_ENGINE_MEMORY` to
-override it. The startup breakdown lists the KV and state pools SGLang allocated,
-and any line where SGLang capped running requests below `H3_DRAMA3_SGLANG_MAX_SEQS`.
-
-Previously downloaded copies of the pinned checkpoint and existing SGLang
-kernel caches in sibling serving directories are reused when available.
-The environment is installed with precompiled bytecode, so a fresh container does
-not compile torch and sglang in every stage process at startup; environments
-installed before this rebuild once. After each start the server log (and the app
-log) lists a startup breakdown: when the server first printed output, and
-SGLang's own weight-load and CUDA graph capture timings, each stamped with its
-time since launch. The stage processes start concurrently, so their timings
-overlap.
-The launcher keeps upstream's decode and first-frame CUDA graphs (up to 16 requests), sets `SGLANG_OMNI_STARTUP_TIMEOUT` to match `start_timeout` (1800 s by default, avoiding 600 s cold-compile stalls), and defaults prefill graphs to `breakable` on RTX PRO 6000, H100, H200, B200, and B300 GPUs and `disabled` (eager prefill) on A100 to prevent SM80 prefill graph capture stalls. Streaming vocoder window graphs are disabled because the app requests complete WAVs.
-
-When another engine needs the GPU, SGLang sleeps instead of stopping: NVIDIA
-CUDA process checkpointing moves every Omni worker's GPU state to host RAM while
-the processes stay alive, and the next speech job restores them, unloading ComfyUI
-first when the GPU lacks room for the restore. On Modal's RTX PRO 6000 this freed 73 GiB in 8.5s and woke in 5.8s,
-versus a 156s cold start. Sleeping state does not survive app/container exit,
-and **Unload all models** discards it.
-
-Sleep requires **Linux x86_64 and NVIDIA driver 580+**. Omni's stages normally
-exchange tensors over cross-process CUDA IPC, which only driver 610+ can
-checkpoint. On 580-609 (Colab's driver at the time of writing) the app launches
-Omni with an H3 platform (`h3_app/drama3/serving/omni_platform/`, loaded through
-Omni's `SGLANG_OMNI_PLATFORM_SPEC`) that routes those tensors through host shared
-memory instead, so no IPC is left to checkpoint. The driver belongs to the host;
-on older drivers the app logs the detected version and uses stop/restart.
-`run_h3.sh` (also used by Colab) prints an `SGLang sleep:` line at startup saying
-which mode and stage transport apply. The app downloads a SHA-256-verified, commit-pinned NVIDIA
-[`cuda-checkpoint`](https://github.com/NVIDIA/cuda-checkpoint/tree/00d5cce84c628088d6caa203fc4af40c1538b6f7)
-helper into the persistent cache; on 610+ it launches Omni in a fresh checkpoint
-job, as NVIDIA's IPC support requires.
-Workers are found through GPU device handles in their `/proc` process group,
-since Modal's gVisor attributes all GPU usage to PID 1 in NVML. Before sleeping
-the app requires free host/container RAM (cgroup limits included) of the
-server's GPU usage plus the greater of 10% or 2 GiB; afterwards it requires
-every worker to report `checkpointed` and device memory to return near the
-pre-launch baseline. Wake requires every worker to report `running` and the
-server to pass a health check.
-
-Otherwise the app stops SGLang as before and logs the reason. Missing RAM
-headroom is retried on the next launch; a failed driver transition disables
-sleep for the rest of the app session. Set `H3_DRAMA3_SGLANG_SLEEP=off` to opt
-out. `modal run tests/modal_drama3_checkpoint.py` is a manual model-free probe
-that checks three sleep/wake cycles with CUDA graph replay and IPC buffers on a
-temporary Modal GPU. On Colab, stop the app and run
-`python3 -m tests.colab_drama3_sleep` from the workspace: it runs the real
-server through three sleep/wake cycles with speech after each, checks that every
-GPU worker uses the SHM platform on 580-609, and with `--compare-ipc` also times
-the same speech over stock CUDA IPC. In the server log, `asleep after` /
-`awake after` confirm a sleep/wake cycle; `Sleep unavailable` means an ordinary
-restart.
+When another GPU engine needs VRAM, `h3-serve` offloads Drama 3's GPU weights to pinned host RAM via `/sleep` (`<0.5 s`) and restores them via `/wake_up` on the next speech job, unloading ComfyUI first when VRAM is short. **Unload all models** fully unloads active and sleeping runners from `h3-serve`.
 
 
 

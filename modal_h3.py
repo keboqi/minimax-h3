@@ -70,11 +70,8 @@ LOCAL_PROMPT_REWRITER = LOCAL / "h3_prompt_rewriter.py"
 LOCAL_PROMPTS = LOCAL / "prompts"
 
 DATA = PurePosixPath("/data")
-# Shared SGLang-Omni serving (Drama 3 + MOSS): isolated env in the image, checkpoints/caches on the volume.
-SGLANG_OMNI_VENV = ROOT / "sglang-omni-venv"
-DRAMA3_SGLANG_VENV = SGLANG_OMNI_VENV
-DRAMA3_SGLANG_DATA = DATA / "drama3-serving"
-# Shared Qwen VoiceDesign + Stable Audio 3 + Lip-Sync (MuseTalk / LatentSync / TBDub) venv.
+DRAMA3_SERVING_DATA = DATA / "drama3-serving"
+# Shared Lip-Sync (MuseTalk / LatentSync / TBDub) + Kandinsky ImageSR 2.0 Flash venv.
 AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 LIP_SYNC_VENV = AUDIO_TOOLS_VENV
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
@@ -87,8 +84,6 @@ VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
-# Shared vLLM-Omni 0.35 serving (Haru + ZONOS3-Small): isolated env in the image, compile caches/logs/media on the volume.
-VLLM_OMNI_VENV = ROOT / "vllm-omni-venv"
 ZONOS3_DATA = DATA / "zonos3-serving"
 HARU_SERVING_DATA = DATA / "haru-serving"
 # Basalt local LLM engine (Qwen4-35B-A3B NVFP4 with sleep/wake): prebuilt binary + tiny venv in the image, model packs on the volume.
@@ -179,9 +174,6 @@ from h3_sources import (  # noqa: E402
     CODECOPSD_REPO,
 )
 from h3_requirements import (  # noqa: E402
-    DRAMA3_SGLANG_READY_MARKER,
-    drama3_sglang_fingerprint,
-    drama3_sglang_install_commands,
     AUDIO_TOOLS_READY_MARKER,
     audio_tools_fingerprint,
     audio_tools_install_commands,
@@ -200,9 +192,6 @@ from h3_requirements import (  # noqa: E402
     NEMOTRON_READY_MARKER,
     nemotron_fingerprint,
     nemotron_install_commands,
-    VLLM_OMNI_READY_MARKER,
-    vllm_omni_fingerprint,
-    vllm_omni_install_commands,
     BASALT_READY_MARKER,
     BASALT_VERSION,
     basalt_fingerprint,
@@ -702,26 +691,15 @@ image = (
 )
 
 
-# SGLang-Omni in its own cached layer before ComfyUI. Some of
-# its dependencies (cdifflib) compile C extensions; the standalone Python asks
-# for clang, which the image lacks, so build them with the installed gcc.
-image = image.run_commands(
-    *(f"CC=gcc CXX=g++ {shlex.join(command)}"
-      for command in drama3_sglang_install_commands(SGLANG_OMNI_VENV)),
-    f"echo {drama3_sglang_fingerprint()} > "
-    f"{(SGLANG_OMNI_VENV / DRAMA3_SGLANG_READY_MARKER).as_posix()}",
-)
-
-# Nemotron 3.5 Transcribe's NeMo Speech + vLLM stack (Python 3.13, its own lockfile) in a
-# fourth interpreter; the image's CUDA 13 nvcc builds FlashInfer's NVFP4 kernels on first start.
+# Nemotron 3.5 Transcribe's NeMo Speech + vLLM stack (Python 3.13, its own lockfile) in an
+# isolated interpreter; the image's CUDA 13 nvcc builds FlashInfer's NVFP4 kernels on first start.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in nemotron_install_commands(NEMOTRON_VENV)),
     f"echo {nemotron_fingerprint()} > {(NEMOTRON_VENV / NEMOTRON_READY_MARKER).as_posix()}",
 )
 
-# Qwen VoiceDesign, Stable Audio 3 Medium, and Lip-Sync (MuseTalk 1.5 / LatentSync 1.6 /
-# TBDub) share one cached layer: Qwen's Transformers 4.57.3 stack, stable-audio-tools,
-# FlashAttention, diffusers 0.32.2, and MediaPipe 0.10.21. Weights stay on the volume.
+# Lip-Sync (MuseTalk 1.5 / LatentSync 1.6 / TBDub) and Kandinsky ImageSR 2.0 Flash share one
+# cached layer (`audio-tools-venv`). VoiceDesign and Stable Audio 3 Medium run in unified `h3-serve`.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in audio_tools_install_commands(AUDIO_TOOLS_VENV)),
     f"echo {audio_tools_fingerprint()} > "
@@ -729,8 +707,7 @@ image = image.run_commands(
 )
 
 # Dub & Translate's audio-separator, OmniVAD, Qwen3-ASR and Hy-MT: qwen-asr's own
-# Transformers pin keeps them in a third interpreter. Weights download on first use.
-# audio-separator's diffq compiles from source; build it with gcc, as for SGLang-Omni.
+# Transformers pin keeps them in an isolated interpreter. Weights download on first use.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in dub_tools_install_commands(DUB_TOOLS_VENV)),
     f"echo {dub_tools_fingerprint()} > "
@@ -751,15 +728,6 @@ image = image.run_commands(
     *(shlex.join(command) for command in vidu_s3_install_commands(VIDU_S3_VENV)),
     f"echo {vidu_s3_fingerprint()} > "
     f"{(VIDU_S3_VENV / VIDU_S3_READY_MARKER).as_posix()}",
-)
-
-# Prebuild the vLLM-Omni environment (native Haru + ZONOS3-Small) in its own layer; weights download lazily to the volume.
-image = image.run_commands(
-    *(
-        f"VLLM_OMNI_TARGET_DEVICE=cuda CC=gcc CXX=g++ {shlex.join(command)}"
-        for command in vllm_omni_install_commands(VLLM_OMNI_VENV)
-    ),
-    f"echo {vllm_omni_fingerprint()} > {(VLLM_OMNI_VENV / VLLM_OMNI_READY_MARKER).as_posix()}",
 )
 
 # Preinstall the pinned Basalt local LLM binary + lightweight Python server venv; `.basalt` weights download lazily to the volume.
@@ -940,10 +908,8 @@ def service_env() -> dict[str, str]:
             "MODELS_CONFIG": CONFIG.as_posix(),
             "GRADIO_OUTPUT_DIR": OUTPUT.as_posix(),
             "H3_WORKSPACE_DIR": (DATA / "h3-workspace").as_posix(),
-            "H3_SGLANG_OMNI_VENV": SGLANG_OMNI_VENV.as_posix(),
-            "H3_DRAMA3_SGLANG_VENV": SGLANG_OMNI_VENV.as_posix(),
-            "H3_DRAMA3_SGLANG_DATA": DRAMA3_SGLANG_DATA.as_posix(),
-            "H3_DRAMA3_NATIVE_DATA": DRAMA3_SGLANG_DATA.as_posix(),
+            "H3_SERVE_DATA": (DATA / "h3-serve").as_posix(),
+            "H3_DRAMA3_NATIVE_DATA": DRAMA3_SERVING_DATA.as_posix(),
             "H3_DRAMA3_MODELS": (MODELS / "drama3_serving").as_posix(),
             "H3_DRAMA3_CACHE": (MODELS / "drama3_cache").as_posix(),
             "H3_AUDIO_TOOLS_VENV": AUDIO_TOOLS_VENV.as_posix(),
@@ -956,12 +922,8 @@ def service_env() -> dict[str, str]:
             "H3_VIDU_S3_VENV": VIDU_S3_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
-            "H3_VLLM_OMNI_VENV": VLLM_OMNI_VENV.as_posix(),
             "H3_ZONOS3_DATA": ZONOS3_DATA.as_posix(),
             "H3_ZONOS3_CACHE": (MODELS / "zonos3_cache").as_posix(),
-            "QUACK_CACHE_DIR": (MODELS / "zonos3_cache" / "cute").as_posix(),
-            "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
-            "H3_PODCAST_HARU_VENV": VLLM_OMNI_VENV.as_posix(),
             "H3_PODCAST_HARU_DATA": HARU_SERVING_DATA.as_posix(),
             "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
             "H3_BASALT_DIR": BASALT_DIR.as_posix(),
