@@ -45,9 +45,12 @@ from h3_app.serve.kernels import (
     qwen3_rms_norm,
 )
 from h3_app.serve.memory import PagedKVPool
-from h3_app.serve.models.kandinsky_imagesr import (
-    _offload_module_to_pinned_cpu,
-    _restore_module_to_device,
+from h3_app.serve.models._common import (
+    cuda_sync,
+    cuda_sync_and_empty_cache,
+    load_hf_tokenizer,
+    offload_tensor_refs_to_pinned_cpu,
+    restore_tensor_refs_to_device,
 )
 
 DEFAULT_NEMOTRON_TRANSCRIBE_MODEL_ID = "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4"
@@ -599,20 +602,11 @@ class NemotronTranscribeRunner:
         with self._lock:
             if self._sleeping:
                 return
-            pin = self.device.type == "cuda"
-            for owner, attr in self._all_tensor_refs():
-                t = getattr(owner, attr)
-                if t is None or t.device.type == "cpu":
-                    continue
-                cpu_t = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=pin)
-                cpu_t.copy_(t, non_blocking=False)
-                setattr(owner, attr, cpu_t)
+            offload_tensor_refs_to_pinned_cpu(self._all_tensor_refs(), self.device)
             self.kv_pool.drop_all()
             self._mamba_conv_states.clear()
             self._mamba_ssm_states.clear()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize(self.device)
-                torch.cuda.empty_cache()
+            cuda_sync_and_empty_cache(self.device)
             with self._state_lock:
                 self._sleeping = True
 
@@ -620,15 +614,10 @@ class NemotronTranscribeRunner:
         with self._lock:
             if not self._sleeping:
                 return
-            for owner, attr in self._all_tensor_refs():
-                t = getattr(owner, attr)
-                if t is None or t.device == self.device:
-                    continue
-                setattr(owner, attr, t.to(self.device, non_blocking=True))
+            restore_tensor_refs_to_device(self._all_tensor_refs(), self.device)
             self.kv_pool.restore_initial(self.device)
             self._alloc_mamba_states(self.device)
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize(self.device)
+            cuda_sync(self.device)
             with self._state_lock:
                 self._sleeping = False
 
@@ -637,8 +626,7 @@ class NemotronTranscribeRunner:
             self.kv_pool.drop_all()
             self._mamba_conv_states.clear()
             self._mamba_ssm_states.clear()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            cuda_sync_and_empty_cache(self.device)
 
     # ------------------------------------------------------------------
     # Loading
@@ -654,23 +642,11 @@ class NemotronTranscribeRunner:
         dtype: torch.dtype | None = None,
         stamp: Callable[[str], None] = lambda _m: None,
     ) -> "NemotronTranscribeRunner":
-        from tokenizers import Tokenizer
-
         dev = torch.device(device)
         dt = dtype if dtype is not None else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
         root = Path(model_dir).resolve()
         cfg = NemotronTranscribeConfig.from_dir(root)
-
-        tok_path = root / "tokenizer.json"
-        if not tok_path.is_file():
-            raise FileNotFoundError(f"Missing Nemotron tokenizer.json in {root}")
-        tok = Tokenizer.from_file(str(tok_path))
-
-        def encode_fn(text: str) -> list[int]:
-            return list(tok.encode(text, add_special_tokens=False).ids)
-
-        def decode_fn(ids: list[int]) -> str:
-            return tok.decode(ids, skip_special_tokens=True)
+        encode_fn, decode_fn = load_hf_tokenizer(root)
 
         stamp(f"Loading Nemotron 3.5 Transcribe ({root.name}) onto {dev}")
         with PinnedBulkLoader(dev) as bulk:

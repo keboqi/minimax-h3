@@ -26,9 +26,9 @@ import torch.nn.functional as F
 
 from h3_app.serve.codecs.modded_dac import decode_audio_bytes_mono, encode_pcm16_wav
 from h3_app.serve.io import PinnedBulkLoader
-from h3_app.serve.models.kandinsky_imagesr import (
-    _offload_module_to_pinned_cpu,
-    _restore_module_to_device,
+from h3_app.serve.models._common import (
+    offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,
+    restore_module_to_device as _restore_module_to_device,
 )
 
 DEFAULT_VOICE_ISOLATOR_MODEL_ID = "inworld/voice-isolator-v1.5"

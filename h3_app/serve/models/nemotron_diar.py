@@ -31,9 +31,9 @@ from h3_app.dubbing.diarization_worker import (
 )
 from h3_app.dubbing.moss_engine import build_slaney_mel_filters, decode_audio_to_mono_16k
 from h3_app.serve.io import PinnedBulkLoader
-from h3_app.serve.models.kandinsky_imagesr import (
-    _offload_module_to_pinned_cpu,
-    _restore_module_to_device,
+from h3_app.serve.models._common import (
+    offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,
+    restore_module_to_device as _restore_module_to_device,
 )
 
 DEFAULT_NEMOTRON_DIAR_MODEL_ID = "nvidia/Nemotron-3-Diarization"

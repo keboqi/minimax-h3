@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from pathlib import Path
 import re
 import struct
@@ -31,6 +32,34 @@ NO_AUDIO_FRAMES = "generated no audio frames"
 
 class ModelKindMismatchError(ValueError):
     """Raised when an explicit model ID is registered under a different runner kind than an endpoint requires."""
+
+_KIND_ALIASES: dict[str, tuple[str, ...]] = {
+    "drama3": ("fishaudio/drama-3", "drama-3"),
+    "moss": ("OpenMOSS-Team/MOSS-Transcribe-Diarize", "moss-transcribe"),
+    "s2pro": ("fishaudio/s2-pro",),
+    "qwen_voice": ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "qwen-voicedesign"),
+    "qwen_aligner": ("Qwen/Qwen3-ForcedAligner-0.6B", "qwen3-forced-aligner", "qwen-aligner"),
+    "qwen_asr": ("Qwen/Qwen3-ASR-1.7B", "qwen3-asr-1.7b", "qwen3-asr"),
+    "cohere_transcribe": ("CohereLabs/cohere-transcribe-2.0", "cohere-transcribe-2.0", "cohere-transcribe"),
+    "hymt2": ("tencent/Hy-MT2-1.8B", "hy-mt2-1.8b", "hymt2"),
+    "depth_pro2": ("depthpro2", "depth-pro-2"),
+    "moge3": ("moge3", "moge-3", "moge3-vitg"),
+    "kandinsky_imagesr": ("kandinskylab/Kandinsky-ImageSR-2.0-Flash", "kandinsky-imagesr-flash", "kandinsky-imagesr"),
+    "wespeaker": ("pyannote/wespeaker-voxceleb-resnet34-LM", "wespeaker"),
+    "voice_isolator": ("inworld/voice-isolator-v1.5", "voice-isolator"),
+    "nemotron_diar": ("nvidia/Nemotron-3-Diarization", "nemotron-3-diarization", "nemotron-diar"),
+    "nemotron_transcribe": (
+        "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4",
+        "nemotron-3.5-transcribe",
+        "nemotron-transcribe",
+    ),
+    "sr_corrnet": ("shinuh/sr-corrnet-ss-1ch-wsj-fix-2spk", "sr-corrnet"),
+    "unlimited_svg": ("baidu/Unlimited-SVG", "unlimited-svg"),
+    "stable_audio3": ("stabilityai/stable-audio-3-medium", "stable-audio-3-medium"),
+    "zonos3": ("zonos3-small", "Zyphra/ZONOS3-Small"),
+    "fish_realtime": ("fishaudio/realtime1-mini-thinker",),
+    "amphion_live": ("AmphionLive/AmphionLive-1.0-9B", "amphion-live", "amphionlive"),
+}
 
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^\s;]+))', re.IGNORECASE)
 _DISP_NAME_RE = re.compile(r'\bname="([^"]+)"', re.IGNORECASE)
@@ -173,90 +202,9 @@ def build_h3_serve_app(
     def _record_kind(mid: str, kind: str) -> None:
         with kinds_lock:
             kinds_map[mid] = kind
-            if kind == "drama3":
-                for alias_id in ("fishaudio/drama-3", "drama-3"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "moss":
-                for alias_id in ("OpenMOSS-Team/MOSS-Transcribe-Diarize", "moss-transcribe"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "s2pro" and mid != "fishaudio/s2-pro":
-                aliases.setdefault("fishaudio/s2-pro", mid)
-            if kind == "qwen_voice":
-                for alias_id in ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "qwen-voicedesign"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "qwen_aligner":
-                for alias_id in ("Qwen/Qwen3-ForcedAligner-0.6B", "qwen3-forced-aligner", "qwen-aligner"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "qwen_asr":
-                for alias_id in ("Qwen/Qwen3-ASR-1.7B", "qwen3-asr-1.7b", "qwen3-asr"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "cohere_transcribe":
-                for alias_id in ("CohereLabs/cohere-transcribe-2.0", "cohere-transcribe-2.0", "cohere-transcribe"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "hymt2":
-                for alias_id in ("tencent/Hy-MT2-1.8B", "hy-mt2-1.8b", "hymt2"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "depth_pro2":
-                for alias_id in ("depthpro2", "depth-pro-2"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "moge3":
-                for alias_id in ("moge3", "moge-3", "moge3-vitg"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "kandinsky_imagesr":
-                for alias_id in ("kandinskylab/Kandinsky-ImageSR-2.0-Flash", "kandinsky-imagesr-flash", "kandinsky-imagesr"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "wespeaker":
-                for alias_id in ("pyannote/wespeaker-voxceleb-resnet34-LM", "wespeaker"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "voice_isolator":
-                for alias_id in ("inworld/voice-isolator-v1.5", "voice-isolator"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "nemotron_diar":
-                for alias_id in ("nvidia/Nemotron-3-Diarization", "nemotron-3-diarization", "nemotron-diar"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "nemotron_transcribe":
-                for alias_id in (
-                    "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4",
-                    "nemotron-3.5-transcribe",
-                    "nemotron-transcribe",
-                ):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "sr_corrnet":
-                for alias_id in ("shinuh/sr-corrnet-ss-1ch-wsj-fix-2spk", "sr-corrnet"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "unlimited_svg":
-                for alias_id in ("baidu/Unlimited-SVG", "unlimited-svg"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "stable_audio3":
-                for alias_id in ("stabilityai/stable-audio-3-medium", "stable-audio-3-medium"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "zonos3":
-                for alias_id in ("zonos3-small", "Zyphra/ZONOS3-Small"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
-            if kind == "fish_realtime" and mid != "fishaudio/realtime1-mini-thinker":
-                aliases.setdefault("fishaudio/realtime1-mini-thinker", mid)
-            if kind == "amphion_live":
-                for alias_id in ("AmphionLive/AmphionLive-1.0-9B", "amphion-live", "amphionlive"):
-                    if mid != alias_id:
-                        aliases.setdefault(alias_id, mid)
+            for alias_id in _KIND_ALIASES.get(kind, ()):
+                if mid != alias_id:
+                    aliases.setdefault(alias_id, mid)
 
     for existing_mid, existing_kind in list(kinds_map.items()):
         _record_kind(existing_mid, existing_kind)
@@ -329,6 +277,52 @@ def build_h3_serve_app(
     # ------------------------------------------------------------------
     # Health, Discovery & Lifecycle Endpoints
     # ------------------------------------------------------------------
+
+    def _sse_from_sync_iter(
+        make_iter: Callable[[threading.Event], Any],
+        *,
+        on_finish: Callable[[], None],
+        serialize: Callable[[Any], str] | None = None,
+        emit_error_event: bool = False,
+    ) -> Response:
+        cancel_ev = threading.Event()
+
+        async def _sse_gen():
+            loop = asyncio.get_running_loop()
+            q_async: asyncio.Queue[Any] = asyncio.Queue()
+
+            def _put(val: Any) -> None:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(q_async.put_nowait, val)
+
+            def _produce() -> None:
+                try:
+                    for item in make_iter(cancel_ev):
+                        _put(item)
+                    _put(None)
+                except BaseException as exc:
+                    _put(exc)
+                finally:
+                    on_finish()
+
+            threading.Thread(target=_produce, daemon=True).start()
+            try:
+                while True:
+                    item = await q_async.get()
+                    if item is None:
+                        yield "data: [DONE]\n\n"
+                        break
+                    if isinstance(item, BaseException):
+                        if emit_error_event:
+                            yield f"data: {json.dumps({'type': 'error', 'message': str(item)})}\n\n"
+                            break
+                        raise item
+                    payload = serialize(item) if serialize is not None else str(item)
+                    yield f"data: {payload}\n\n"
+            finally:
+                cancel_ev.set()
+
+        return StreamingResponse(_sse_gen(), media_type="text/event-stream")
 
     @app.get("/health")
     async def health(model: str | None = None) -> Response:
@@ -1692,52 +1686,25 @@ def build_h3_serve_app(
         preview_path = Path(preview_raw) if preview_raw else None
 
         if bool(body.get("stream", False)):
-            import json as _json
-
             try:
                 lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
             except Exception as exc:
                 return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
-            cancel_ev = threading.Event()
-
-            async def _sse_svg():
-                loop = asyncio.get_running_loop()
-                q_async: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
-
-                def _produce() -> None:
-                    try:
-                        for ev in lease.runner.vectorize_stream(  # type: ignore[attr-defined]
-                            raw_bytes,
-                            temperature=temperature,
-                            seed=seed,
-                            max_new_tokens=max_new_tokens,
-                            image_size=image_size,
-                            prompt=prompt,
-                            preview_path=preview_path,
-                            cancel_event=cancel_ev,
-                        ):
-                            loop.call_soon_threadsafe(q_async.put_nowait, ev)
-                        loop.call_soon_threadsafe(q_async.put_nowait, None)
-                    except BaseException as exc:
-                        loop.call_soon_threadsafe(q_async.put_nowait, exc)
-                    finally:
-                        lease.release()
-
-                threading.Thread(target=_produce, daemon=True).start()
-                try:
-                    while True:
-                        item = await q_async.get()
-                        if item is None:
-                            yield "data: [DONE]\n\n"
-                            break
-                        if isinstance(item, BaseException):
-                            yield f"data: {_json.dumps({'type': 'error', 'message': str(item)})}\n\n"
-                            break
-                        yield f"data: {_json.dumps(item)}\n\n"
-                finally:
-                    cancel_ev.set()
-
-            return StreamingResponse(_sse_svg(), media_type="text/event-stream")
+            return _sse_from_sync_iter(
+                lambda cancel_ev: lease.runner.vectorize_stream(  # type: ignore[attr-defined]
+                    raw_bytes,
+                    temperature=temperature,
+                    seed=seed,
+                    max_new_tokens=max_new_tokens,
+                    image_size=image_size,
+                    prompt=prompt,
+                    preview_path=preview_path,
+                    cancel_event=cancel_ev,
+                ),
+                on_finish=lease.release,
+                serialize=json.dumps,
+                emit_error_event=True,
+            )
 
         return await _run_leased_json_call(
             request,
@@ -1791,36 +1758,10 @@ def build_h3_serve_app(
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
         if bool(body.get("stream", False)) and hasattr(runner, "chat_completions_stream_http"):
-            cancel_ev = threading.Event()
-
-            async def _sse_gen():
-                loop = asyncio.get_running_loop()
-                q_async: asyncio.Queue[str | BaseException | None] = asyncio.Queue()
-
-                def _produce() -> None:
-                    try:
-                        for chunk_str in runner.chat_completions_stream_http(body=body, cancel_event=cancel_ev):  # type: ignore[attr-defined]
-                            loop.call_soon_threadsafe(q_async.put_nowait, chunk_str)
-                        loop.call_soon_threadsafe(q_async.put_nowait, None)
-                    except BaseException as exc:
-                        loop.call_soon_threadsafe(q_async.put_nowait, exc)
-                    finally:
-                        lease.release()
-
-                threading.Thread(target=_produce, daemon=True).start()
-                try:
-                    while True:
-                        item = await q_async.get()
-                        if item is None:
-                            yield "data: [DONE]\n\n"
-                            break
-                        if isinstance(item, BaseException):
-                            raise item
-                        yield f"data: {item}\n\n"
-                finally:
-                    cancel_ev.set()
-
-            return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+            return _sse_from_sync_iter(
+                lambda cancel_ev: runner.chat_completions_stream_http(body=body, cancel_event=cancel_ev),  # type: ignore[attr-defined]
+                on_finish=lease.release,
+            )
 
         cancel_ev = threading.Event()
         watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)

@@ -18,9 +18,9 @@ import numpy as np
 import torch
 
 from h3_app.serve.codecs.modded_dac import decode_audio_bytes_mono, encode_pcm16_wav
-from h3_app.serve.models.kandinsky_imagesr import (
-    _offload_module_to_pinned_cpu,
-    _restore_module_to_device,
+from h3_app.serve.models._common import (
+    offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,
+    restore_module_to_device as _restore_module_to_device,
 )
 
 DEFAULT_SR_CORRNET_MODEL_ID = "shinuh/sr-corrnet-ss-1ch-wsj-fix-2spk"

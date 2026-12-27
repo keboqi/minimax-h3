@@ -33,61 +33,13 @@ from h3_app.imaging.kandinsky_imagesr_worker import (
     normalize_precision,
 )
 from h3_app.serve.io import PinnedBulkLoader
+from h3_app.serve.models._common import (
+    offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,
+    restore_module_to_device as _restore_module_to_device,
+)
 from h3_app.serve.sched.cohort import DiffusionCohortScheduler
 
 DEFAULT_KANDINSKY_IMAGESR_MODEL_ID = "kandinskylab/Kandinsky-ImageSR-2.0-Flash"
-
-
-def _module_tensor_refs(module: torch.nn.Module) -> list[tuple[Any, str]]:
-    """Collect `(owner_dict, key)` refs for every parameter and buffer in `module`."""
-    refs: list[tuple[Any, str]] = []
-    for sub in module.modules():
-        for k, v in sub._parameters.items():
-            if torch.is_tensor(v):
-                refs.append((sub._parameters, k))
-        for k, v in sub._buffers.items():
-            if torch.is_tensor(v):
-                refs.append((sub._buffers, k))
-    return refs
-
-
-def _offload_module_to_pinned_cpu(module: torch.nn.Module, device: torch.device) -> float:
-    cpu_dev = torch.device("cpu")
-    use_pin = device.type == "cuda"
-    moved_bytes = 0
-    seen: dict[int, torch.Tensor] = {}
-    for container, key in _module_tensor_refs(module):
-        t = container[key]
-        ptr = t.data_ptr()
-        cached = seen.get(ptr)
-        if cached is not None:
-            container[key] = torch.nn.Parameter(cached, requires_grad=False) if isinstance(t, torch.nn.Parameter) else cached
-            continue
-        moved_bytes += t.numel() * t.element_size()
-        cpu_t = t.detach().to(cpu_dev, copy=True)
-        if use_pin:
-            try:
-                cpu_t = cpu_t.pin_memory()
-            except RuntimeError:
-                pass
-        seen[ptr] = cpu_t
-        container[key] = torch.nn.Parameter(cpu_t, requires_grad=False) if isinstance(t, torch.nn.Parameter) else cpu_t
-    return moved_bytes / float(1 << 30)
-
-
-def _restore_module_to_device(module: torch.nn.Module, device: torch.device) -> None:
-    non_blocking = device.type == "cuda"
-    seen: dict[int, torch.Tensor] = {}
-    for container, key in _module_tensor_refs(module):
-        t = container[key]
-        ptr = t.data_ptr()
-        cached = seen.get(ptr)
-        if cached is not None:
-            container[key] = torch.nn.Parameter(cached, requires_grad=False) if isinstance(t, torch.nn.Parameter) else cached
-            continue
-        gpu_t = t.to(device, non_blocking=non_blocking)
-        seen[ptr] = gpu_t
-        container[key] = torch.nn.Parameter(gpu_t, requires_grad=False) if isinstance(t, torch.nn.Parameter) else gpu_t
 
 
 def _load_pil_rgb(source: Path | bytes) -> Image.Image:

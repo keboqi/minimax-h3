@@ -36,9 +36,14 @@ from h3_app.serve.kernels import (
     qwen3_rms_norm as rms_norm,
 )
 from h3_app.serve.memory import PagedKVPool
-from h3_app.serve.models.kandinsky_imagesr import (
-    _offload_module_to_pinned_cpu,
-    _restore_module_to_device,
+from h3_app.serve.models._common import (
+    cuda_sync,
+    cuda_sync_and_empty_cache,
+    load_hf_tokenizer,
+    offload_module_to_pinned_cpu,
+    offload_tensor_refs_to_pinned_cpu,
+    restore_module_to_device,
+    restore_tensor_refs_to_device,
 )
 from h3_app.unlimited_svg_worker import (
     CANVAS_SIZE,
@@ -705,21 +710,12 @@ class UnlimitedSVGRunner:
         with self._lock:
             if self._sleeping:
                 return
-            pin = self.device.type == "cuda"
-            _offload_module_to_pinned_cpu(self.vision, self.device)
-            for owner, attr in self._decoder_tensor_refs():
-                t = getattr(owner, attr)
-                if t is None or t.device.type == "cpu":
-                    continue
-                cpu_t = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=pin)
-                cpu_t.copy_(t, non_blocking=False)
-                setattr(owner, attr, cpu_t)
+            offload_module_to_pinned_cpu(self.vision, self.device)
+            offload_tensor_refs_to_pinned_cpu(self._decoder_tensor_refs(), self.device)
             self._rope_cos = self._rope_cos.to("cpu")
             self._rope_sin = self._rope_sin.to("cpu")
             self.kv_pool.drop_all()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize(self.device)
-                torch.cuda.empty_cache()
+            cuda_sync_and_empty_cache(self.device)
             with self._state_lock:
                 self._sleeping = True
 
@@ -727,25 +723,19 @@ class UnlimitedSVGRunner:
         with self._lock:
             if not self._sleeping:
                 return
-            _restore_module_to_device(self.vision, self.device)
-            for owner, attr in self._decoder_tensor_refs():
-                t = getattr(owner, attr)
-                if t is None or t.device == self.device:
-                    continue
-                setattr(owner, attr, t.to(self.device, non_blocking=True))
+            restore_module_to_device(self.vision, self.device)
+            restore_tensor_refs_to_device(self._decoder_tensor_refs(), self.device)
             self._rope_cos = self._rope_cos.to(self.device, non_blocking=True)
             self._rope_sin = self._rope_sin.to(self.device, non_blocking=True)
             self.kv_pool.restore_initial(self.device)
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize(self.device)
+            cuda_sync(self.device)
             with self._state_lock:
                 self._sleeping = False
 
     def stop(self) -> None:
         with self._lock:
             self.kv_pool.drop_all()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            cuda_sync_and_empty_cache(self.device)
 
     # ------------------------------------------------------------------
     # Loading
@@ -761,8 +751,6 @@ class UnlimitedSVGRunner:
         dtype: torch.dtype | None = None,
         stamp: Callable[[str], None] = lambda _m: None,
     ) -> "UnlimitedSVGRunner":
-        from tokenizers import Tokenizer
-
         dev = torch.device(device)
         dt = dtype if dtype is not None else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
         root = Path(model_dir).resolve()
@@ -770,17 +758,7 @@ class UnlimitedSVGRunner:
         if not cfg_path.is_file():
             raise FileNotFoundError(f"Missing Unlimited-SVG config.json in {root}")
         cfg = UnlimitedSVGConfig.from_json(json.loads(cfg_path.read_text(encoding="utf-8")))
-
-        tok_path = root / "tokenizer.json"
-        if not tok_path.is_file():
-            raise FileNotFoundError(f"Missing Unlimited-SVG tokenizer.json in {root}")
-        tok = Tokenizer.from_file(str(tok_path))
-
-        def encode_fn(text: str) -> list[int]:
-            return list(tok.encode(text, add_special_tokens=False).ids)
-
-        def decode_fn(ids: list[int]) -> str:
-            return tok.decode(ids, skip_special_tokens=True)
+        encode_fn, decode_fn = load_hf_tokenizer(root)
 
         stamp(f"Loading Unlimited-SVG weights from {root.name} onto {dev}")
         with PinnedBulkLoader(dev) as bulk:
