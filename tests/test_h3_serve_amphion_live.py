@@ -1,0 +1,167 @@
+"""Unit tests for native `AmphionLiveRunner` and `/ws/amphionlive` in `h3-serve`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from safetensors.torch import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+import torch
+
+from h3_app.podcast.amphion_server_wrapper import ThinkerSamplingConfig
+from h3_app.serve.app import build_h3_serve_app
+from h3_app.serve.memory import ModelSupervisor
+from h3_app.serve.models.amphion_live import AmphionLiveRunner
+from h3_app.serve.registry import ModelSpec, infer_model_kind, register_model_spec
+
+
+def _build_synthetic_amphion_dir(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    vocab = {"<pad>": 0, "<eos>": 1, "Hello": 2, "podcast": 3, "host": 4, "world": 5, "<unk>": 6}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    tok.save(str(root / "tokenizer.json"))
+
+    h = 32
+    inter = 48
+    hq, hk, hd = 4, 2, 16
+    l_hk, l_hv, l_hd = 2, 4, 8
+    conv_dim = 2 * l_hk * l_hd + l_hv * l_hd
+    val_dim = l_hv * l_hd
+
+    cfg = {
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": len(vocab),
+        "hidden_size": h,
+        "intermediate_size": inter,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": hq,
+        "num_key_value_heads": hk,
+        "head_dim": hd,
+        "attn_output_gate": True,
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10000.0,
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 256,
+        "eos_token_id": 1,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_key_heads": l_hk,
+        "linear_num_value_heads": l_hv,
+        "linear_key_head_dim": l_hd,
+        "linear_value_head_dim": l_hd,
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (root / "duplex_config.json").write_text(json.dumps({"speech_delay_frames": 1, "header_frames": 0}), encoding="utf-8")
+
+    torch.manual_seed(17)
+    p = "model.language_model"
+    sd: dict[str, torch.Tensor] = {
+        f"{p}.embed_tokens.weight": torch.randn(len(vocab), h) * 0.05,
+        f"{p}.norm.weight": torch.ones(h),
+        "lm_head.weight": torch.randn(len(vocab), h) * 0.05,
+        # Layer 0: GatedDeltaNet linear_attention
+        f"{p}.layers.0.input_layernorm.weight": torch.ones(h),
+        f"{p}.layers.0.post_attention_layernorm.weight": torch.ones(h),
+        f"{p}.layers.0.linear_attn.in_proj_qkv.weight": torch.randn(conv_dim, h) * 0.05,
+        f"{p}.layers.0.linear_attn.in_proj_z.weight": torch.randn(val_dim, h) * 0.05,
+        f"{p}.layers.0.linear_attn.in_proj_b.weight": torch.randn(l_hv, h) * 0.05,
+        f"{p}.layers.0.linear_attn.in_proj_a.weight": torch.randn(l_hv, h) * 0.05,
+        f"{p}.layers.0.linear_attn.conv1d.weight": torch.randn(conv_dim, 1, 4) * 0.05,
+        f"{p}.layers.0.linear_attn.A_log": torch.zeros(l_hv),
+        f"{p}.layers.0.linear_attn.dt_bias": torch.zeros(l_hv),
+        f"{p}.layers.0.linear_attn.norm.weight": torch.ones(l_hd),
+        f"{p}.layers.0.linear_attn.out_proj.weight": torch.randn(h, val_dim) * 0.05,
+        f"{p}.layers.0.mlp.gate_proj.weight": torch.randn(inter, h) * 0.05,
+        f"{p}.layers.0.mlp.up_proj.weight": torch.randn(inter, h) * 0.05,
+        f"{p}.layers.0.mlp.down_proj.weight": torch.randn(h, inter) * 0.05,
+        # Layer 1: Full GQA Attention with attn_output_gate=True
+        f"{p}.layers.1.input_layernorm.weight": torch.ones(h),
+        f"{p}.layers.1.post_attention_layernorm.weight": torch.ones(h),
+        f"{p}.layers.1.self_attn.q_proj.weight": torch.randn(hq * hd * 2, h) * 0.05,
+        f"{p}.layers.1.self_attn.k_proj.weight": torch.randn(hk * hd, h) * 0.05,
+        f"{p}.layers.1.self_attn.v_proj.weight": torch.randn(hk * hd, h) * 0.05,
+        f"{p}.layers.1.self_attn.o_proj.weight": torch.randn(h, hq * hd) * 0.05,
+        f"{p}.layers.1.self_attn.q_norm.weight": torch.ones(hd),
+        f"{p}.layers.1.self_attn.k_norm.weight": torch.ones(hd),
+        f"{p}.layers.1.mlp.gate_proj.weight": torch.randn(inter, h) * 0.05,
+        f"{p}.layers.1.mlp.up_proj.weight": torch.randn(inter, h) * 0.05,
+        f"{p}.layers.1.mlp.down_proj.weight": torch.randn(h, inter) * 0.05,
+    }
+    save_file(sd, str(root / "model-00001-of-00001.safetensors"))
+
+    save_file(
+        {
+            "norm.weight": torch.ones(16),
+            "norm.bias": torch.zeros(16),
+            "fc1.weight": torch.randn(h, 16) * 0.05,
+            "fc1.bias": torch.zeros(h),
+            "fc2.weight": torch.randn(h, h) * 0.05,
+            "fc2.bias": torch.zeros(h),
+        },
+        str(root / "audio_proj.safetensors"),
+    )
+    save_file(
+        {
+            "control_embedding.weight": torch.randn(5, h) * 0.05,
+            "control_head.weight": torch.randn(5, h) * 0.05,
+            "control_head.bias": torch.zeros(5),
+        },
+        str(root / "heads.safetensors"),
+    )
+    return root
+
+
+def test_amphion_live_load_sleep_wake_and_websocket(tmp_path: Path) -> None:
+    model_dir = _build_synthetic_amphion_dir(tmp_path / "AmphionLive-1.0-9B")
+    assert infer_model_kind("AmphionLive/AmphionLive-1.0-9B", model_dir) == "amphion_live"
+
+    runner = AmphionLiveRunner.load(model_dir, device="cpu", dtype=torch.float32)
+    try:
+        assert runner.audio_proj is not None
+        assert runner.control_embed_w is not None
+        proj_out = runner.audio_proj.forward(torch.randn(3, 16))
+        assert proj_out.shape == (3, 32)
+
+        greedy_cfg = ThinkerSamplingConfig(temperature=0.0, repetition_penalty=1.0, frequency_penalty=0.0, no_repeat_ngram_size=0)
+        out1 = runner.generate_turn("Hello podcast", max_new_tokens=5, sampling_cfg=greedy_cfg)
+        assert isinstance(out1["text"], str)
+
+        runner.sleep()
+        assert runner.is_sleeping
+        runner.wake_up()
+        assert not runner.is_sleeping
+
+        out2 = runner.generate_turn("Hello podcast", max_new_tokens=5, sampling_cfg=greedy_cfg)
+        assert out1 == out2
+    finally:
+        runner.stop()
+
+    # Full-duplex WebSocket `/ws/amphionlive` test
+    supervisor = ModelSupervisor(device="cpu")
+    spec = ModelSpec(model_id="AmphionLive/AmphionLive-1.0-9B", kind="amphion_live", model_path=model_dir)
+    register_model_spec(supervisor, spec)
+    app = build_h3_serve_app(supervisor, model_kinds={"AmphionLive/AmphionLive-1.0-9B": "amphion_live"})
+
+    client = TestClient(app)
+    with client.websocket_connect("/ws/amphionlive?model=amphion-live") as ws:
+        ws.send_text(json.dumps({"type": "session.update", "instructions": "Be concise", "temperature": 0.0}))
+        assert json.loads(ws.receive_text())["type"] == "session.updated"
+
+        ws.send_bytes(b"\x00\x00" * 160)
+        ws.send_text(json.dumps({"type": "turn.trigger", "text": "Hello host", "max_new_tokens": 4}))
+
+        seen = []
+        while True:
+            ev = json.loads(ws.receive_text())
+            seen.append(ev["type"])
+            if ev["type"] == "stats":
+                break
+        assert "reply.started" in seen
+        assert "reply.done" in seen
+        assert "stats" in seen

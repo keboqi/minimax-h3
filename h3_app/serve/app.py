@@ -253,6 +253,10 @@ def build_h3_serve_app(
                         aliases.setdefault(alias_id, mid)
             if kind == "fish_realtime" and mid != "fishaudio/realtime1-mini-thinker":
                 aliases.setdefault("fishaudio/realtime1-mini-thinker", mid)
+            if kind == "amphion_live":
+                for alias_id in ("AmphionLive/AmphionLive-1.0-9B", "amphion-live", "amphionlive"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
 
     for existing_mid, existing_kind in list(kinds_map.items()):
         _record_kind(existing_mid, existing_kind)
@@ -1849,7 +1853,21 @@ def build_h3_serve_app(
     async def realtime_websocket(ws: WebSocket) -> None:
         model_param = ws.query_params.get("model", "")
         try:
-            mid = _resolve_model_id(model_param, allowed_kinds={"haru"})
+            mid = _resolve_model_id(model_param, allowed_kinds={"haru", "amphion_live"})
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+        except Exception as exc:
+            await ws.close(code=1011, reason=str(exc)[:120])
+            return
+        try:
+            await lease.runner.handle_realtime_websocket(ws)  # type: ignore[attr-defined]
+        finally:
+            lease.release()
+
+    @app.websocket("/ws/amphionlive")
+    async def amphionlive_websocket(ws: WebSocket) -> None:
+        model_param = ws.query_params.get("model", "")
+        try:
+            mid = _resolve_model_id(model_param, allowed_kinds={"amphion_live"})
             lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
         except Exception as exc:
             await ws.close(code=1011, reason=str(exc)[:120])

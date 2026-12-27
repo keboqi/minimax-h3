@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .amphion_live import AmphionLiveConfig, AmphionLiveRunner
 from .drama3 import Drama3EngineConfig, Drama3ModelRunner
 from .fish_realtime import (
     FishAtdSession,
@@ -23,6 +24,8 @@ from .unlimited_svg import UnlimitedSVGConfig, UnlimitedSVGRunner
 from .zonos3 import RegisteredVoice, Zonos3SmallRunner, Zonos3Tokenizer
 
 __all__ = [
+    "AmphionLiveConfig",
+    "AmphionLiveRunner",
     "DepthPro2Runner",
     "Drama3EngineConfig",
     "Drama3ModelRunner",

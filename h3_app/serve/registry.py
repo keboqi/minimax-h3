@@ -210,6 +210,14 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
         return "qwen_voice"
     if "haru" in mid or "vibevoice" in mtype:
         return "haru"
+    if (
+        "amphionlive" in mid
+        or "amphion-live" in mid
+        or "amphion_live" in mid
+        or (model_dir / "duplex_config.json").is_file()
+        or mtype == "qwen3_5_text"
+    ):
+        return "amphion_live"
     if "realtime1" in mid or "fish_realtime" in mid:
         return "fish_realtime"
     raise ValueError(f"Could not infer h3-serve model kind for {model_id!r} at {model_dir}")
@@ -265,6 +273,13 @@ def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
         return 45.0 * 1024.0
     if k == "fish_realtime":
         return 70.0 * 1024.0
+    if k == "amphion_live":
+        low = str(model_dir).lower()
+        if "9b" in low:
+            return 22.0 * 1024.0
+        if "4b" in low:
+            return 11.0 * 1024.0
+        return 5.0 * 1024.0
     if k == "haru":
         if "122b" in str(model_dir).lower():
             return 76.5 * 1024.0
@@ -658,6 +673,17 @@ def build_runner_factory(
                 supervisor=supervisor,
                 s2pro_model_id=s2_model_id,
                 capture_graphs=capture_graphs,
+                stamp=stamp,
+            )
+
+        if kind == "amphion_live":
+            from .models.amphion_live import AmphionLiveRunner
+
+            return AmphionLiveRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_sessions=int(opts.get("max_sessions", 4)),
                 stamp=stamp,
             )
 
