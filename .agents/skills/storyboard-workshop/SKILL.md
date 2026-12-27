@@ -87,7 +87,7 @@ python $cli push --url $url --project "My Film" --takes in_use --verify
    - Push to persistent CPU Workshop via `storyboard_sync.py push --url <URL> --project "<NAME>" --workspace <DIR> --verify`.
 5. **GPU Studio rendering handoff**
    - Direct the user to **Prism Studio → Storyboard (`/storyboard/`)** on the GPU endpoint (which shares the workspace with persistent Workshop, or pulls from it) to run **Generate all remaining scenes** or **Auto render** (with optional multi-take Decision scoring), align GPU ASR subtitles if needed, and push rendered takes back to persistent Workshop.
-   - For explicitly authorized temporary GPU runs, delegate VM selection, profile checks, execution and teardown to `nebius-vm`. Otherwise leave generation to the user in Studio.
+   - For explicitly authorized GPU runs, prefer [modal-studio](../modal-studio/SKILL.md) when `MODAL_PROFILE` is configured in `.env` (already deployed with models downloaded — wake, push to `https://<MODAL_PROFILE>--h3.modal.run`, generate, pull, then terminate the container). Otherwise delegate temporary VM selection, profile checks, execution and teardown to `nebius-vm`. If generation is not authorized, leave it to the user in Studio.
 
 ---
 

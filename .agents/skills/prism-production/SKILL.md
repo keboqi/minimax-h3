@@ -1,6 +1,6 @@
 ---
 name: prism-production
-description: Coordinate multi-stage Prism productions spanning Soundstage, Storyboard and temporary Nebius GPUs. Use for end-to-end production, Soundstage-to-film adaptation, selective regeneration or workflow simulation.
+description: Coordinate multi-stage Prism productions spanning Soundstage, Storyboard and Modal Studio (or temporary Nebius GPUs). Use for end-to-end production, Soundstage-to-film adaptation, selective regeneration or workflow simulation.
 ---
 
 # Prism production
@@ -35,10 +35,18 @@ the production will use its outputs.
 
 ## Execute and review
 
-For authorized temporary GPU work, follow the [Nebius runbook](../nebius-vm/SKILL.md)
-for selection, execution, retrieval and teardown. Keep the VM ID and run ID
-visible until cleanup is confirmed. For an existing Studio, use the requested
-endpoint without taking ownership of its lifecycle.
+For authorized GPU work:
+- **Modal Studio (preferred when `MODAL_PROFILE` is set in `.env`):** Follow the
+  [Modal Studio runbook](../modal-studio/SKILL.md) to resolve the fixed-format
+  Studio URL (`https://<MODAL_PROFILE>--h3.modal.run`), wake the already-deployed
+  container (models pre-downloaded), push, generate, pull and verify, then
+  terminate the running container immediately (`modal_studio.py stop`). Keep the
+  container ID and run ID visible until termination is confirmed.
+- **Temporary Nebius VM (fallback or when requested):** Follow the
+  [Nebius runbook](../nebius-vm/SKILL.md) for selection, execution, retrieval
+  and teardown. Keep the VM ID and run ID visible until cleanup is confirmed.
+- **Existing user-managed Studio:** Use the requested endpoint without taking
+  ownership of its lifecycle.
 
 Review retrieved assets in the appropriate CPU Workshop. Inspect actual takes,
 timing and continuity before editing. Return to preparation only for remaining
