@@ -974,7 +974,8 @@ class HaruDuplexRunner:
             self.rope_cos, self.rope_sin = build_rope_cache(
                 end_pos + 256, self.rotary_dim, self.rope_theta, self.device, dtype=self.dtype
             )
-        self.kv_pool.ensure_slot_tokens(slot, end_pos)
+        if not self.kv_pool.ensure_slot_tokens(slot, end_pos):
+            raise EngineOverloadedError("Haru PagedKVPool capacity exhausted during prefill")
         slot_pages = self.kv_pool.block_table[slot]
         pos = torch.arange(start_pos, end_pos, dtype=torch.int32, device=self.device)
         x = x_in.to(device=self.device, dtype=self.dtype)
@@ -1074,7 +1075,8 @@ class HaruDuplexRunner:
                 max_p + 256, self.rotary_dim, self.rope_theta, self.device, dtype=self.dtype
             )
         for s_val, p_val in zip(slot_ids.tolist(), positions.tolist()):
-            self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1)
+            if not self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1):
+                raise EngineOverloadedError("Haru PagedKVPool capacity exhausted during decode")
 
         seq_lens = (positions + 1).to(torch.int32)
         x = x_in.to(device=self.device, dtype=self.dtype)
@@ -1369,6 +1371,10 @@ class HaruDuplexRunner:
         with self._gpu_lock:
             if self._sleeping:
                 self.wake_up()
+            if self.kv_pool.available_pages() < 1:
+                with self._sess_lock:
+                    self._free_slots.appendleft(slot)
+                raise EngineOverloadedError("Haru PagedKVPool capacity exhausted")
             self.kv_pool.free_slot(slot)
             self.recurrent_pool.reset_slot(slot)
 

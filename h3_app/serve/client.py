@@ -12,6 +12,7 @@ import atexit
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -338,7 +339,14 @@ class H3ServeManager:
             env["CUDA_VISIBLE_DEVICES"] = str(int(self.settings.cuda_device))
         return env
 
-    def command(self, *, initial_spec: tuple[str, str, Path] | None = None, allowed_media_dir: Path | None = None) -> list[str]:
+    def command(
+        self,
+        *,
+        initial_spec: tuple[str, str, Path] | None = None,
+        initial_options: dict[str, Any] | None = None,
+        estimated_footprint_mib: float = 0.0,
+        allowed_media_dir: Path | None = None,
+    ) -> list[str]:
         py = self._python_bin or Path(sys.executable)
         cmd = [
             str(py),
@@ -365,6 +373,10 @@ class H3ServeManager:
                 "--model-path",
                 str(model_path),
             ])
+            if initial_options:
+                cmd.extend(["--model-options", json.dumps(initial_options, sort_keys=True)])
+            if float(estimated_footprint_mib) > 0.0:
+                cmd.extend(["--estimated-footprint-mib", str(float(estimated_footprint_mib))])
         return cmd
 
     def log_tail(self, lines: int = 25) -> str:
@@ -380,6 +392,8 @@ class H3ServeManager:
         *,
         require_triton: bool = False,
         initial_spec: tuple[str, str, Path] | None = None,
+        initial_options: dict[str, Any] | None = None,
+        estimated_footprint_mib: float = 0.0,
         allowed_media_dir: Path | None = None,
         progress: Callable[[str], None] = lambda _m: None,
     ) -> None:
@@ -413,7 +427,12 @@ class H3ServeManager:
             self.log_path = logs_dir / f"h3-serve-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self._log_handle = self.log_path.open("ab", buffering=0)
 
-            cmd = self.command(initial_spec=initial_spec, allowed_media_dir=allowed_media_dir)
+            cmd = self.command(
+                initial_spec=initial_spec,
+                initial_options=initial_options,
+                estimated_footprint_mib=estimated_footprint_mib,
+                allowed_media_dir=allowed_media_dir,
+            )
             env = self.server_env()
             print(f"[h3-serve] Starting daemon: {' '.join(cmd)}", flush=True)
             progress(f"Starting {self.label} on :{self.settings.port}…")
@@ -472,52 +491,47 @@ class H3ServeManager:
             return
 
         with self._lock:
-            # Fast path: daemon already running and model already awake
+            verified_map: dict[str, str] = getattr(self, "_verified_specs", None) or {}
+            self._verified_specs = verified_map
+            client_sig = json.dumps(
+                [
+                    kind,
+                    str(Path(model_path).resolve()),
+                    options or {},
+                    str(Path(allowed_media_dir).resolve()) if allowed_media_dir is not None else "",
+                ],
+                sort_keys=True,
+            )
+            # Fast path: daemon already running and model already awake with verified spec
             info = self.health_info(model_id=model_id, timeout=1.5) if (self.running() or self.healthy(timeout=0.5)) else None
-            if info is not None and info.get("state") == "ready":
-                if allowed_media_dir is not None:
-                    self._register_remote(
-                        model_id=model_id,
-                        kind=kind,
-                        model_path=model_path,
-                        estimated_footprint_mib=estimated_footprint_mib,
-                        options=options or {},
-                        allowed_media_dir=allowed_media_dir,
-                        load=False,
-                    )
+            if info is not None and info.get("state") == "ready" and verified_map.get(model_id) == client_sig:
                 return
 
             # Ensure ComfyUI / external local workers leave enough VRAM before loading/waking
-            mem = gpu_runtime.gpu_memory()
-            if mem is not None and mem[0] < estimated_footprint_mib:
-                # Ask h3-serve itself to sleep idle peer models first (<0.5s) if already running
-                if info is not None or self.healthy(timeout=0.5):
-                    self.release_vram(need_free_mib=estimated_footprint_mib, exclude=[model_id])
-                    mem = gpu_runtime.gpu_memory()
+            if not (info is not None and info.get("state") == "ready" and not options):
+                mem = gpu_runtime.gpu_memory()
                 if mem is not None and mem[0] < estimated_footprint_mib:
-                    gpu_runtime.release_local_gpu_workers()
-                    if free_gpu is not None:
-                        progress(f"Reclaiming ComfyUI VRAM for {model_id}")
-                        free_gpu()
+                    # Ask h3-serve itself to sleep idle peer models first (<0.5s) if already running
+                    if info is not None or self.healthy(timeout=0.5):
+                        self.release_vram(need_free_mib=estimated_footprint_mib, exclude=[model_id])
+                        mem = gpu_runtime.gpu_memory()
+                    if mem is not None and mem[0] < estimated_footprint_mib:
+                        gpu_runtime.release_local_gpu_workers()
+                        if free_gpu is not None:
+                            progress(f"Reclaiming ComfyUI VRAM for {model_id}")
+                            free_gpu()
 
             if not self.running() and not self.healthy(timeout=0.5):
-                # Cold boot: pass `initial_spec` directly to CLI so `ColdPrefetcher` overlaps `import torch`!
+                # Cold boot: pass full spec + options directly to CLI so `ColdPrefetcher` overlaps `import torch`!
                 self.ensure_daemon_running(
                     require_triton=require_triton,
                     initial_spec=(kind, model_id, model_path),
+                    initial_options=options or {},
+                    estimated_footprint_mib=estimated_footprint_mib,
                     allowed_media_dir=allowed_media_dir,
                     progress=progress,
                 )
-                if options:
-                    self._register_remote(
-                        model_id=model_id,
-                        kind=kind,
-                        model_path=model_path,
-                        estimated_footprint_mib=estimated_footprint_mib,
-                        options=options,
-                        allowed_media_dir=allowed_media_dir,
-                        load=True,
-                    )
+                verified_map[model_id] = client_sig
                 return
 
             progress(f"Activating {model_id} in {self.label}…")
@@ -530,6 +544,7 @@ class H3ServeManager:
                 allowed_media_dir=allowed_media_dir,
                 load=True,
             )
+            verified_map[model_id] = client_sig
             gpu_runtime.persist_caches()
 
     def _register_remote(
@@ -647,6 +662,8 @@ class H3ServeManager:
 
     def stop(self) -> None:
         with self._lock:
+            if hasattr(self, "_verified_specs"):
+                self._verified_specs.clear()
             proc = self.process
             self.process = None
             if proc is not None:
@@ -705,10 +722,12 @@ def release_h3_serve_for_job(family: str) -> None:
     if family == "unload":
         mgr.stop()
     elif family not in H3_SERVE_FAMILIES:
-        # Fast <0.5s pinned-RAM sleep so ComfyUI video/image jobs get full VRAM immediately,
-        # while the next TTS/ASR/SFX job wakes in <0.5s instead of cold-restarting!
-        if not mgr.sleep_all():
-            mgr.release_vram(unload=True)
+        # Sleep only idle runners into pinned host RAM (<0.5s wake) without interrupting any active request!
+        with mgr._active_lock:
+            if mgr._active_requests > 0:
+                mgr.release_vram(need_free_mib=0.0, unload=False)
+                return
+        mgr.release_vram(need_free_mib=0.0, unload=False)
 
 
 def stop_h3_serve() -> None:

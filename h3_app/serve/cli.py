@@ -8,6 +8,7 @@ writes `h3_serve_hot_files.json` prior to opening `/health`, and runs `uvicorn`.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
@@ -64,14 +65,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model-path", default="", help="Optional primary checkpoint folder or cached HF repo ID")
     parser.add_argument("--model-id", default="", help="Served model ID for --model-path")
     parser.add_argument("--model-kind", default="", help="Explicit runner kind for --model-path")
+    parser.add_argument("--model-options", default="", help="JSON dict of model-specific runner options")
+    parser.add_argument("--estimated-footprint-mib", type=float, default=0.0, help="Estimated VRAM footprint (MiB)")
     parser.add_argument("--lazy", action="store_true", help="Register CLI models lazily without loading at startup")
     parser.add_argument("--host", default=DEFAULT_H3_SERVE_HOST)
     parser.add_argument("--port", type=int, default=int(os.environ.get("H3_SERVE_PORT", str(DEFAULT_H3_SERVE_PORT))))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--safety-margin-mib", type=float, default=1024.0)
-    parser.add_argument("--max-streams", type=int, default=16)
+    parser.add_argument("--max-streams", type=int, default=0, help="Override per-model max_streams when > 0")
     parser.add_argument("--max-seq-len", type=int, default=0)
-    parser.add_argument("--prefix-cache-entries", type=int, default=8)
+    parser.add_argument("--prefix-cache-entries", type=int, default=-1, help="Override prefix cache size when >= 0")
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--allowed-media-dir", action="append", default=[], help="Allowed local media root (repeatable)")
     parser.add_argument("--restrict-media-paths", action="store_true")
@@ -155,9 +158,16 @@ def main(argv: list[str] | None = None) -> None:
         def _stamp(msg: str) -> None:
             print(f"[h3-serve] +{time.monotonic() - t_boot:6.2f}s  {msg}", flush=True)
 
+        extra_model_opts: dict[str, object] = {}
+        if args.model_options.strip():
+            parsed_opts = json.loads(args.model_options)
+            if not isinstance(parsed_opts, dict):
+                raise SystemExit("[h3-serve] --model-options must encode a JSON object")
+            extra_model_opts = dict(parsed_opts)
+
         model_kinds: dict[str, str] = {}
         eager_ids: list[str] = []
-        for raw_kind, model_id, raw_path in raw_specs:
+        for idx, (raw_kind, model_id, raw_path) in enumerate(raw_specs):
             resolved_dir = resolve_local_checkpoint_dir(raw_path, kind=raw_kind)
             if resolved_dir is None:
                 p = Path(raw_path).expanduser()
@@ -167,19 +177,28 @@ def main(argv: list[str] | None = None) -> None:
                     raise SystemExit(f"[h3-serve] Checkpoint directory is incomplete or missing: {raw_path}")
             kind = raw_kind or infer_model_kind(model_id, resolved_dir)
             opts: dict[str, object] = {
-                "max_streams": int(args.max_streams),
-                "prefix_cache_entries": int(args.prefix_cache_entries),
                 "cuda_graphs": not args.no_cuda_graphs,
             }
-            if args.max_seq_len > 0:
+            if int(args.max_streams) > 0:
+                opts["max_streams"] = int(args.max_streams)
+            if int(args.prefix_cache_entries) >= 0:
+                opts["prefix_cache_entries"] = int(args.prefix_cache_entries)
+            if int(args.max_seq_len) > 0:
                 opts["max_seq_len"] = int(args.max_seq_len)
             if cache_dir is not None:
                 opts["cache_dir"] = str(cache_dir)
+            if idx == 0 and extra_model_opts:
+                opts.update(extra_model_opts)
+            est_mib = (
+                float(args.estimated_footprint_mib)
+                if (idx == 0 and float(args.estimated_footprint_mib) > 0.0)
+                else default_estimated_footprint_mib(kind, resolved_dir)
+            )
             spec = ModelSpec(
                 model_id=model_id,
                 kind=kind,
                 model_path=resolved_dir,
-                estimated_footprint_mib=default_estimated_footprint_mib(kind, resolved_dir),
+                estimated_footprint_mib=est_mib,
                 options=opts,
             )
             register_model_spec(supervisor, spec, default_cache_dir=cache_dir, stamp=_stamp)

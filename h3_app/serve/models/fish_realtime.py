@@ -1052,7 +1052,8 @@ class _FishQwen35Backbone:
         if end_pos > self.rope_cos.shape[0]:
             self.rebuild_rope(end_pos + 256)
 
-        self.kv_pool.ensure_slot_tokens(slot, end_pos)
+        if not self.kv_pool.ensure_slot_tokens(slot, end_pos):
+            raise EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during prefill")
         slot_pages = self.kv_pool.block_table[slot]
         pos = torch.arange(start_pos, end_pos, dtype=torch.int32, device=self.device)
         x = x_in.to(device=self.device, dtype=self.dtype)
@@ -1156,7 +1157,8 @@ class _FishQwen35Backbone:
         if max_p > self.rope_cos.shape[0]:
             self.rebuild_rope(max_p + 256)
         for s_val, p_val in zip(slot_ids.tolist(), positions.tolist()):
-            self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1)
+            if not self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1):
+                raise EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during decode")
 
         seq_lens = (positions + 1).to(torch.int32)
         x = x_in.to(device=self.device, dtype=self.dtype)
@@ -1400,16 +1402,35 @@ class FishAtdSession:
         self.reset_policy = SessionResetPolicy()
         self.block_table: list[int] = []
         self._pcm_history = torch.zeros((0,), dtype=torch.float32)
+        self._dropped_mel_frames = 0
         self._engine_chunk = 0
         self._ctx_start_chunk = 0
         self._ctx_chunk = 0
         self._next_slot0_id = self.det.turn_to_id["<|background_user_silent|>"]
         self._prerolled = False
+        self.last_used_monotonic = time.monotonic()
+        self.det.backbone.kv_pool.free_slot(self.slot)
+        self.det.backbone.recurrent_pool.reset_slot(self.slot)
+
+    def reset(self) -> None:
+        self.aggregator.reset()
+        self.fsm.reset()
+        self.reset_policy = SessionResetPolicy()
+        self._pcm_history = torch.zeros((0,), dtype=torch.float32)
+        self._dropped_mel_frames = 0
+        self._engine_chunk = 0
+        self._ctx_start_chunk = 0
+        self._ctx_chunk = 0
+        self._next_slot0_id = self.det.turn_to_id["<|background_user_silent|>"]
+        self._prerolled = False
+        self.last_used_monotonic = time.monotonic()
         self.det.backbone.kv_pool.free_slot(self.slot)
         self.det.backbone.recurrent_pool.reset_slot(self.slot)
 
     def close(self) -> None:
+        self._pcm_history = torch.zeros((0,), dtype=torch.float32)
         self.det.backbone.kv_pool.free_slot(self.slot)
+        self.det.backbone.recurrent_pool.reset_slot(self.slot)
 
     def _step_one_engine_chunk(self, *, playing: bool) -> torch.Tensor:
         c = self._engine_chunk
@@ -1417,8 +1438,21 @@ class FishAtdSession:
         end_mel = (c + 1) * cm
         first_mel = max(end_mel - self.det.window_mel_frames, self._ctx_start_chunk * cm)
 
-        raw_log10 = self.det.mel_frontend.raw_log10_mel(self._pcm_history)
-        norm_slice = self.det.mel_frontend.normalize(raw_log10[:, first_mel:end_mel])
+        # Keep only the active `<= window_mel_frames` (`300`-frame = `3.015 s`) PCM tail so per-chunk STFT is O(1)!
+        hop = self.det.mel_frontend.hop_length
+        ov = self.det.overhang_samples
+        if first_mel > self._dropped_mel_frames:
+            drop_frames = first_mel - self._dropped_mel_frames
+            drop_samples = drop_frames * hop
+            if drop_samples < int(self._pcm_history.numel()):
+                self._pcm_history = self._pcm_history[drop_samples:].contiguous()
+                self._dropped_mel_frames = first_mel
+
+        local_first = max(0, first_mel - self._dropped_mel_frames)
+        local_end = max(local_first, end_mel - self._dropped_mel_frames)
+        needed_samples = local_end * hop + ov
+        raw_log10 = self.det.mel_frontend.raw_log10_mel(self._pcm_history[:needed_samples])
+        norm_slice = self.det.mel_frontend.normalize(raw_log10[:, local_first:local_end])
         if int(norm_slice.shape[1]) < self.det.window_mel_frames:
             pad_left = self.det.window_mel_frames - int(norm_slice.shape[1])
             norm_slice = F.pad(norm_slice, (pad_left, 0), value=0.0)
@@ -1437,7 +1471,8 @@ class FishAtdSession:
         )
         tok_len = int(chunk_ids.numel())
         start_pos = self._ctx_chunk * tok_len
-        self.det.backbone.kv_pool.ensure_slot_tokens(self.slot, start_pos + tok_len)
+        if not self.det.backbone.kv_pool.ensure_slot_tokens(self.slot, start_pos + tok_len):
+            raise EngineOverloadedError("Fish ATD PagedKVPool capacity exhausted")
 
         x = F.embedding(chunk_ids, self.det.backbone.embed_w).clone()
         x[2 : 2 + n_slots] = audio_4.to(x.dtype)
@@ -1589,6 +1624,7 @@ class FishRealtimeRunner:
         audio_tokens_per_block: int = 13,
         default_enable_thinking: bool = False,
         atd_detector: FishAtdTurnDetector | None = None,
+        atd_session_ttl_s: float = 300.0,
         supervisor: ModelSupervisor | None = None,
         s2pro_model_id: str = "fishaudio/s2-pro",
     ) -> None:
@@ -1608,6 +1644,7 @@ class FishRealtimeRunner:
         self.audio_tokens_per_block = int(audio_tokens_per_block)
         self.default_enable_thinking = bool(default_enable_thinking)
         self.atd_detector = atd_detector
+        self.atd_session_ttl_s = max(0.0, float(atd_session_ttl_s))
         self.supervisor = supervisor
         self.s2pro_model_id = str(s2pro_model_id)
 
@@ -1615,6 +1652,11 @@ class FishRealtimeRunner:
         self._active: list[_FishThinkerRequest] = []
         self._free_slots: collections.deque[int] = collections.deque(range(self.backbone.max_streams))
         self._atd_sessions: dict[str, FishAtdSession] = {}
+        self._atd_free_slots: collections.deque[int] = (
+            collections.deque(range(self.atd_detector.backbone.max_streams))
+            if self.atd_detector is not None
+            else collections.deque()
+        )
         self._gpu_lock = threading.RLock()
         self._stop_ev = threading.Event()
         self._worker_thread: threading.Thread | None = None
@@ -1660,14 +1702,45 @@ class FishRealtimeRunner:
         )
         self._worker_thread.start()
 
+    def _reset_all_atd_sessions(self) -> None:
+        for sess in list(self._atd_sessions.values()):
+            sess.close()
+        self._atd_sessions.clear()
+        self._atd_free_slots = (
+            collections.deque(range(self.atd_detector.backbone.max_streams))
+            if self.atd_detector is not None
+            else collections.deque()
+        )
+
+    def _close_atd_session(self, sess_id: str) -> bool:
+        sess = self._atd_sessions.pop(sess_id, None)
+        if sess is None:
+            return False
+        slot = sess.slot
+        sess.close()
+        if slot >= 0 and slot not in self._atd_free_slots:
+            self._atd_free_slots.append(slot)
+        return True
+
+    def _expire_idle_atd_sessions(self, now: float | None = None) -> int:
+        if not self._atd_sessions or self.atd_session_ttl_s <= 0.0:
+            return 0
+        ts = time.monotonic() if now is None else float(now)
+        expired_ids = [
+            sid
+            for sid, s in self._atd_sessions.items()
+            if (ts - s.last_used_monotonic) > self.atd_session_ttl_s
+        ]
+        for sid in expired_ids:
+            self._close_atd_session(sid)
+        return len(expired_ids)
+
     def stop(self) -> None:
         self._stop_ev.set()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=3.0)
         self._worker_thread = None
-        for sess in list(self._atd_sessions.values()):
-            sess.close()
-        self._atd_sessions.clear()
+        self._reset_all_atd_sessions()
 
     def _weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
@@ -1685,9 +1758,7 @@ class FishRealtimeRunner:
                 return
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep FishRealtimeRunner while requests are active.")
-            for sess in list(self._atd_sessions.values()):
-                sess.close()
-            self._atd_sessions.clear()
+            self._reset_all_atd_sessions()
             self.backbone.kv_pool.drop_all()
             self.backbone.recurrent_pool.drop_all()
             if self.atd_detector is not None:
@@ -1730,6 +1801,7 @@ class FishRealtimeRunner:
         max_seq_len: int = 16384,
         initial_kv_pages: int = 128,
         default_enable_thinking: bool = False,
+        atd_session_ttl_s: float = 300.0,
         supervisor: ModelSupervisor | None = None,
         s2pro_model_id: str = "fishaudio/s2-pro",
         capture_graphs: bool = True,
@@ -1831,6 +1903,7 @@ class FishRealtimeRunner:
             audio_tokens_per_block=audio_tokens_per_block,
             default_enable_thinking=default_enable_thinking,
             atd_detector=atd_det,
+            atd_session_ttl_s=atd_session_ttl_s,
             supervisor=supervisor,
             s2pro_model_id=s2pro_model_id,
         )
@@ -1996,6 +2069,13 @@ class FishRealtimeRunner:
             req.done_event.set()
             return True
 
+        plen = int(req.prompt_embeds.shape[0])
+        if self._active:
+            est_toks = min(self.backbone.max_seq_len, plen + min(128, req.max_new_tokens))
+            est_pages = (est_toks + PAGE_SIZE - 1) // PAGE_SIZE
+            if not self.backbone.kv_pool.can_satisfy(est_pages):
+                return False
+
         slot = self._free_slots.popleft()
         req.slot = slot
         try:
@@ -2006,8 +2086,11 @@ class FishRealtimeRunner:
 
             self.backbone.kv_pool.free_slot(slot)
             self.backbone.recurrent_pool.reset_slot(slot)
-            plen = int(req.prompt_embeds.shape[0])
-            self.backbone.kv_pool.ensure_slot_tokens(slot, plen)
+            if not self.backbone.kv_pool.ensure_slot_tokens(slot, plen):
+                if self._active:
+                    self._release_req(req)
+                    return False
+                raise EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during admission")
             hid = self.backbone.prefill_slot(slot, req.prompt_embeds, start_pos=0)
             req.seq_len = plen
 
@@ -2044,7 +2127,12 @@ class FishRealtimeRunner:
                     req.error = RuntimeError("Request cancelled")
                     req.done_event.set()
                     continue
-                self.backbone.kv_pool.ensure_slot_tokens(req.slot, req.seq_len + 1)
+                if not self.backbone.kv_pool.ensure_slot_tokens(req.slot, req.seq_len + 1):
+                    self._active.remove(req)
+                    self._release_req(req)
+                    req.error = EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during decode")
+                    req.done_event.set()
+                    continue
                 live.append(req)
 
             if not live:
@@ -2303,11 +2391,17 @@ class FishRealtimeRunner:
         return spoken, wav_bytes
 
     def step_atd_http(self, body: dict[str, Any]) -> dict[str, Any]:
-        """HTTP/in-process helper for ATD turn detection (`session_id`, `pcm_base64`, `playing`)."""
+        """HTTP/in-process helper for ATD turn detection (`session_id`, `pcm_base64`, `playing`, `close`, `reset`)."""
         if self.atd_detector is None:
             raise ValueError("Companion ATD checkpoint is not loaded on this FishRealtimeRunner")
         sess_id = str(body.get("session_id") or "default")
+        if bool(body.get("close", False)):
+            with self._gpu_lock:
+                closed = self._close_atd_session(sess_id)
+            return {"session_id": sess_id, "closed": closed}
+
         playing = bool(body.get("playing", False))
+        want_reset = bool(body.get("reset", False))
         raw_b64 = str(body.get("pcm_base64") or body.get("audio") or "").strip()
         if raw_b64.startswith("data:") and "," in raw_b64:
             raw_b64 = raw_b64.split(",", 1)[1]
@@ -2317,12 +2411,21 @@ class FishRealtimeRunner:
         with self._gpu_lock:
             if self._sleeping:
                 self.wake_up()
+            self._expire_idle_atd_sessions()
             sess = self._atd_sessions.get(sess_id)
             if sess is None:
-                slot = len(self._atd_sessions) % self.atd_detector.backbone.max_streams
+                if not self._atd_free_slots:
+                    raise EngineOverloadedError(
+                        f"All {self.atd_detector.backbone.max_streams} Fish ATD turn-detection session slots are busy"
+                    )
+                slot = self._atd_free_slots.popleft()
                 sess = self.atd_detector.create_session(slot=slot)
                 self._atd_sessions[sess_id] = sess
+            elif want_reset:
+                sess.reset()
+            sess.last_used_monotonic = time.monotonic()
             out = sess.step_chunk_pcm(pcm_f32, playing=playing)
+            sess.last_used_monotonic = time.monotonic()
 
         return {
             "session_id": sess_id,

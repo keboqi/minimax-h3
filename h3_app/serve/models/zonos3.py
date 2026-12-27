@@ -560,6 +560,7 @@ class Zonos3SmallRunner:
         self._voices_lock = threading.Lock()
         self._prefix_cache: collections.OrderedDict[str, _Zonos3PrefixSnapshot] = collections.OrderedDict()
         self._prefix_lock = threading.Lock()
+        self.kv_pool.set_evict_callback(self._evict_oldest_prefix_snapshot)
 
         self._pending: queue.Queue[_Zonos3ActiveJob] = queue.Queue()
         self._active: list[_Zonos3ActiveJob] = []
@@ -621,11 +622,17 @@ class Zonos3SmallRunner:
         self._worker_thread = None
         self._clear_prefix_cache()
 
-    def _clear_prefix_cache(self) -> None:
+    def _evict_oldest_prefix_snapshot(self) -> bool:
         with self._prefix_lock:
-            while self._prefix_cache:
-                _, snap = self._prefix_cache.popitem(last=False)
-                self.kv_pool.release_prefix_snapshot(snap.kv_snap)
+            if not self._prefix_cache:
+                return False
+            _, snap = self._prefix_cache.popitem(last=False)
+        self.kv_pool.release_prefix_snapshot(snap.kv_snap)
+        return True
+
+    def _clear_prefix_cache(self) -> None:
+        while self._evict_oldest_prefix_snapshot():
+            pass
 
     def _weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, Any]] = [
@@ -1114,7 +1121,8 @@ class Zonos3SmallRunner:
                 end_pos + 256, self.head_dim, theta=self.rope_theta, device=self.device
             )
 
-        self.kv_pool.ensure_slot_tokens(slot, end_pos)
+        if not self.kv_pool.ensure_slot_tokens(slot, end_pos):
+            raise EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during prefill")
         slot_pages = self.kv_pool.block_table[slot]
         cos = self.rope_cos[start_pos:end_pos]
         sin = self.rope_sin[start_pos:end_pos]
@@ -1272,7 +1280,8 @@ class Zonos3SmallRunner:
                 max_pos + 256, self.head_dim, theta=self.rope_theta, device=self.device
             )
         for s_val, p_val in zip(slot_ids.tolist(), positions.tolist()):
-            self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1)
+            if not self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1):
+                raise EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during decode")
 
         cos = self.rope_cos.index_select(0, positions.long())  # [B, head_dim // 2]
         sin = self.rope_sin.index_select(0, positions.long())
@@ -1543,8 +1552,7 @@ class Zonos3SmallRunner:
                     self._prefix_cache.move_to_end(prog.prefix_cache_key)
                     snap = found
 
-        if snap is not None:
-            self.kv_pool.restore_prefix(slot, snap.kv_snap, total_len)
+        if snap is not None and self.kv_pool.restore_prefix(slot, snap.kv_snap, total_len):
             self.recurrent_pool.restore_slot(slot, snap.recurrent_snap)
             if total_len == snap.seq_len:
                 return total_len, snap.last_hidden.clone()
@@ -1557,7 +1565,8 @@ class Zonos3SmallRunner:
             return total_len, hid_tail[-1:].clone()
 
         self.kv_pool.free_slot(slot)
-        self.kv_pool.ensure_slot_tokens(slot, total_len)
+        if not self.kv_pool.ensure_slot_tokens(slot, total_len):
+            raise EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during prefill")
         self.recurrent_pool.reset_slot(slot)
         emb_all = self.embed_rows(prog.tokens, override_index=prog.override_index, overrides=prog.overrides)
 
@@ -1610,6 +1619,15 @@ class Zonos3SmallRunner:
             job.error = RuntimeError("Cancelled before prefill")
             job.done_event.set()
             return True
+
+        if self._active:
+            all_progs = [job.program, *(tp for _, tp in job.twin_programs)]
+            est_pages = sum(
+                (min(self.max_seq_len, int(p.tokens.shape[0]) + min(64, job.max_steps)) + PAGE_SIZE - 1) // PAGE_SIZE
+                for p in all_progs
+            )
+            if not self.kv_pool.reclaim_until_satisfiable(est_pages):
+                return False
 
         main_slot = self._free_slots.popleft()
         job.main_slot = main_slot
@@ -1706,14 +1724,20 @@ class Zonos3SmallRunner:
                     job.done_event.set()
                     continue
                 assert job.next_input_row is not None
-                self.kv_pool.ensure_slot_tokens(job.main_slot, job.seq_len + 1)
+                if not self.kv_pool.ensure_slot_tokens(job.main_slot, job.seq_len + 1) or any(
+                    not self.kv_pool.ensure_slot_tokens(tw.slot, tw.seq_len + 1) for tw in job.twins
+                ):
+                    self._active.remove(job)
+                    self._release_job_resources(job)
+                    job.error = EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during decode")
+                    job.done_event.set()
+                    continue
                 rows_cpu.append(job.next_input_row)
                 slots_list.append(job.main_slot)
                 pos_list.append(job.seq_len)
                 stream_map.append((job, None))
 
                 for tw in job.twins:
-                    self.kv_pool.ensure_slot_tokens(tw.slot, tw.seq_len + 1)
                     rows_cpu.append(job.next_input_row)  # identical token row fed to every CFG twin!
                     slots_list.append(tw.slot)
                     pos_list.append(tw.seq_len)

@@ -21,12 +21,17 @@ from .memory import EngineOverloadedError, ManagedModelRunner, ModelSupervisor
 from .registry import (
     ModelSpec,
     default_estimated_footprint_mib,
+    effective_spec_signature,
     infer_model_kind,
     register_model_spec,
     resolve_local_checkpoint_dir,
 )
 
 NO_AUDIO_FRAMES = "generated no audio frames"
+
+
+class ModelKindMismatchError(ValueError):
+    """Raised when an explicit model ID is registered under a different runner kind than an endpoint requires."""
 
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^\s;]+))', re.IGNORECASE)
 _DISP_NAME_RE = re.compile(r'\bname="([^"]+)"', re.IGNORECASE)
@@ -169,10 +174,24 @@ def build_h3_serve_app(
     def _record_kind(mid: str, kind: str) -> None:
         with kinds_lock:
             kinds_map[mid] = kind
-            if kind == "drama3" and mid != "fishaudio/drama-3":
-                aliases.setdefault("fishaudio/drama-3", mid)
+            if kind == "drama3":
+                for alias_id in ("fishaudio/drama-3", "drama-3"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "moss":
+                for alias_id in ("OpenMOSS-Team/MOSS-Transcribe-Diarize", "moss-transcribe"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
             if kind == "s2pro" and mid != "fishaudio/s2-pro":
                 aliases.setdefault("fishaudio/s2-pro", mid)
+            if kind == "qwen_voice":
+                for alias_id in ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "qwen-voicedesign"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "stable_audio3":
+                for alias_id in ("stabilityai/stable-audio-3-medium", "stable-audio-3-medium"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
             if kind == "zonos3":
                 for alias_id in ("zonos3-small", "Zyphra/ZONOS3-Small"):
                     if mid != alias_id:
@@ -186,30 +205,60 @@ def build_h3_serve_app(
     def _resolve_model_id(requested: str | None, *, allowed_kinds: set[str] | None = None) -> str:
         req = str(requested or "").strip()
         reg = set(supervisor.registered_models())
-        if req and req in reg:
-            return req
+
         with kinds_lock:
-            if req and req in aliases and aliases[req] in reg:
-                return aliases[req]
-            if allowed_kinds:
-                matching = [m for m in reg if kinds_map.get(m) in allowed_kinds]
-                if req:
-                    # Fuzzy match e.g. "drama-3" or "moss" or "zonos3"
+            if req:
+                target: str | None = None
+                if req in reg:
+                    target = req
+                elif req in aliases and aliases[req] in reg:
+                    target = aliases[req]
+                else:
                     req_low = req.lower()
-                    fuzzy = [m for m in matching if req_low in m.lower() or m.lower() in req_low]
-                    if len(fuzzy) == 1:
-                        return fuzzy[0]
-                if len(matching) == 1:
-                    return matching[0]
-                # Prefer currently loaded runner among matching kinds
-                loaded = [m for m in matching if supervisor.get_loaded(m) is not None]
-                if len(loaded) == 1:
-                    return loaded[0]
-                if matching:
-                    return sorted(matching)[0]
-        if len(reg) == 1:
-            return next(iter(reg))
-        raise KeyError(f"Model {req or '<unspecified>'!r} is not registered on h3-serve (registered: {sorted(reg)})")
+                    ci_reg = [m for m in reg if m.lower() == req_low]
+                    if len(ci_reg) == 1:
+                        target = ci_reg[0]
+                    else:
+                        ci_alias = [aliases[a] for a in aliases if a.lower() == req_low and aliases[a] in reg]
+                        if len(ci_alias) == 1:
+                            target = ci_alias[0]
+
+                if target is None:
+                    raise KeyError(
+                        f"Model {req!r} is not registered on h3-serve (registered: {sorted(reg)})"
+                    )
+                if allowed_kinds is not None:
+                    actual_kind = kinds_map.get(target, "")
+                    if actual_kind not in allowed_kinds:
+                        raise ModelKindMismatchError(
+                            f"Model {target!r} has kind {actual_kind!r}, which cannot serve endpoint requiring {sorted(allowed_kinds)}"
+                        )
+                return target
+
+            # Automatic selection ONLY when caller omitted `model`
+            candidates = (
+                [m for m in reg if kinds_map.get(m) in allowed_kinds]
+                if allowed_kinds is not None
+                else list(reg)
+            )
+            if not candidates:
+                raise KeyError(
+                    f"No registered model on h3-serve matches kinds {sorted(allowed_kinds) if allowed_kinds else 'any'} "
+                    f"(registered: {sorted(reg)})"
+                )
+            if len(candidates) == 1:
+                return candidates[0]
+            awake = [
+                m
+                for m in candidates
+                if (r := supervisor.get_loaded(m)) is not None and not r.is_sleeping
+            ]
+            if len(awake) == 1:
+                return awake[0]
+            loaded = [m for m in candidates if supervisor.get_loaded(m) is not None]
+            if len(loaded) == 1:
+                return loaded[0]
+            return sorted(candidates)[0]
 
     def _stamp(msg: str) -> None:
         print(f"[h3-serve] {msg}", flush=True)
@@ -339,12 +388,33 @@ def build_h3_serve_app(
                 estimated_footprint_mib=est_mib,
                 options=dict(options),
             )
+            new_sig = effective_spec_signature(spec, default_cache_dir=default_cache_dir)
+            old_sig = supervisor.get_spec_signature(model_id)
             existing = supervisor.get_loaded(model_id)
+            if existing is not None and old_sig != new_sig:
+                if supervisor.is_model_busy(model_id):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": {
+                                "message": (
+                                    f"Model {model_id!r} is currently busy with active requests and cannot be "
+                                    "reconfigured in-flight."
+                                )
+                            }
+                        },
+                    )
+                await asyncio.to_thread(supervisor.unload_model, model_id)
+                existing = None
             if existing is None:
                 register_model_spec(supervisor, spec, default_cache_dir=default_cache_dir, stamp=_stamp)
             _record_kind(model_id, kind)
             if eager_load:
-                await asyncio.to_thread(supervisor.acquire, model_id)
+                def _warm_load() -> None:
+                    with supervisor.lease(model_id):
+                        pass
+
+                await asyncio.to_thread(_warm_load)
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
@@ -367,6 +437,18 @@ def build_h3_serve_app(
                 await asyncio.to_thread(supervisor.sleep_model, resolved)
                 return JSONResponse({"status": "sleeping", "is_sleeping": True, "model": resolved})
             slept = await asyncio.to_thread(supervisor.sleep_all)
+            busy = supervisor.busy_models()
+            if busy:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "status": "busy",
+                        "is_sleeping": False,
+                        "slept": slept,
+                        "busy": busy,
+                        "error": {"message": f"Models busy with active requests: {busy}"},
+                    },
+                )
             return JSONResponse({"status": "sleeping", "is_sleeping": True, "slept": slept})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
@@ -405,6 +487,7 @@ def build_h3_serve_app(
         need_mib = 0.0
         exclude: set[str] = set()
         unload_all = False
+        force_unload = False
         try:
             body = await request.json()
             if isinstance(body, dict):
@@ -413,15 +496,33 @@ def build_h3_serve_app(
                 if isinstance(raw_excl, list):
                     exclude = {str(x) for x in raw_excl if x}
                 unload_all = bool(body.get("unload", False))
+                force_unload = bool(body.get("force", False))
         except Exception:
             pass
         if unload_all:
+            unloaded_models: list[str] = []
+            busy_models: list[str] = []
             for mid in list(supervisor.registered_models()):
-                if mid not in exclude:
-                    await asyncio.to_thread(supervisor.unload_model, mid)
-            return JSONResponse({"status": "unloaded", **supervisor.status_snapshot()})
+                if mid in exclude:
+                    continue
+                if not force_unload and supervisor.is_model_busy(mid):
+                    busy_models.append(mid)
+                    continue
+                try:
+                    if await asyncio.to_thread(supervisor.unload_model, mid, force=force_unload):
+                        unloaded_models.append(mid)
+                except RuntimeError:
+                    busy_models.append(mid)
+            return JSONResponse(
+                {
+                    "status": "partial_busy" if busy_models else "unloaded",
+                    "unloaded": unloaded_models,
+                    "busy": busy_models,
+                    **supervisor.status_snapshot(),
+                }
+            )
         res = await asyncio.to_thread(supervisor.release_vram, need_mib, exclude=exclude)
-        return JSONResponse({"status": "ok", **res})
+        return JSONResponse({"status": "ok", "busy": supervisor.busy_models(), **res})
 
     @app.post("/v1/models/{model_id:path}/sleep")
     async def sleep_single_model(model_id: str) -> Response:
@@ -446,13 +547,15 @@ def build_h3_serve_app(
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
     @app.post("/v1/models/{model_id:path}/unload")
-    async def unload_single_model(model_id: str) -> Response:
+    async def unload_single_model(model_id: str, force: bool = False) -> Response:
         try:
             resolved = _resolve_model_id(model_id)
-            ok = await asyncio.to_thread(supervisor.unload_model, resolved)
+            ok = await asyncio.to_thread(supervisor.unload_model, resolved, force=bool(force))
             return JSONResponse({"status": "unloaded", "was_loaded": ok, "model": resolved})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=409, content={"error": {"message": str(exc)}})
 
     # ------------------------------------------------------------------
     # Disconnect Watcher Helper
@@ -541,6 +644,8 @@ def build_h3_serve_app(
             )
             with kinds_lock:
                 kind = kinds_map.get(mid, "")
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
 
@@ -556,7 +661,8 @@ def build_h3_serve_app(
         want_stream = bool(body.get("stream", False))
 
         try:
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            runner = lease.runner
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
@@ -570,6 +676,7 @@ def build_h3_serve_app(
                 raw_seed = body.get("seed")
                 seed = int(raw_seed) if raw_seed is not None and int(raw_seed) >= 0 else None
             except (TypeError, ValueError) as exc:
+                lease.release()
                 return JSONResponse(status_code=400, content={"error": {"message": f"Invalid sampling parameter: {exc}"}})
 
             cancel_ev = threading.Event()
@@ -596,6 +703,8 @@ def build_h3_serve_app(
                         loop.call_soon_threadsafe(q_async.put_nowait, None)
                     except BaseException as exc:
                         loop.call_soon_threadsafe(q_async.put_nowait, exc)
+                    finally:
+                        lease.release()
 
                 threading.Thread(target=_produce, daemon=True).start()
                 try:
@@ -683,6 +792,7 @@ def build_h3_serve_app(
         finally:
             cancel_ev.set()
             watcher.cancel()
+            lease.release()
 
         if was_disconnected():
             return Response(content=b"", status_code=499)
@@ -698,7 +808,9 @@ def build_h3_serve_app(
     async def design_voice_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
         try:
             mid = _resolve_model_id(body.get("model"), allowed_kinds={"qwen_voice", "zonos3"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
         except Exception as exc:
@@ -708,7 +820,7 @@ def build_h3_serve_app(
         watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
         try:
             result = await asyncio.to_thread(
-                runner.design_voice_http,  # type: ignore[attr-defined]
+                lease.runner.design_voice_http,  # type: ignore[attr-defined]
                 body=body,
                 cancel_event=cancel_ev,
             )
@@ -721,6 +833,7 @@ def build_h3_serve_app(
         finally:
             cancel_ev.set()
             watcher.cancel()
+            lease.release()
 
         if was_disconnected():
             return Response(content=b"", status_code=499)
@@ -733,9 +846,14 @@ def build_h3_serve_app(
     async def list_voices_endpoint(model: str | None = None) -> Response:
         try:
             mid = _resolve_model_id(model, allowed_kinds={"zonos3"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
-            voices = await asyncio.to_thread(runner.list_voices_http)  # type: ignore[attr-defined]
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            try:
+                voices = await asyncio.to_thread(lease.runner.list_voices_http)  # type: ignore[attr-defined]
+            finally:
+                lease.release()
             return JSONResponse({"voices": voices})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError:
             return JSONResponse({"voices": []})
         except Exception as exc:
@@ -777,11 +895,18 @@ def build_h3_serve_app(
 
         try:
             mid = _resolve_model_id(params.get("model"), allowed_kinds={"zonos3"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
-            res = await asyncio.to_thread(runner.create_voice_http, audio_bytes=audio_bytes, params=params)  # type: ignore[attr-defined]
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            try:
+                res = await asyncio.to_thread(lease.runner.create_voice_http, audio_bytes=audio_bytes, params=params)  # type: ignore[attr-defined]
+            finally:
+                lease.release()
             return JSONResponse(res)
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except Exception as exc:
@@ -792,11 +917,16 @@ def build_h3_serve_app(
     async def delete_voice_endpoint(voice_name: str, model: str | None = None) -> Response:
         try:
             mid = _resolve_model_id(model, allowed_kinds={"zonos3"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
-            deleted = await asyncio.to_thread(runner.delete_voice_http, voice_name)  # type: ignore[attr-defined]
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            try:
+                deleted = await asyncio.to_thread(lease.runner.delete_voice_http, voice_name)  # type: ignore[attr-defined]
+            finally:
+                lease.release()
             if not deleted:
                 return JSONResponse(status_code=404, content={"error": {"message": f"Voice {voice_name!r} not found"}})
             return JSONResponse({"deleted": True, "name": voice_name})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
         except Exception as exc:
@@ -806,11 +936,18 @@ def build_h3_serve_app(
     async def turn_detection_endpoint(body: dict[str, Any] = Body(...)) -> Response:
         try:
             mid = _resolve_model_id(body.get("model"), allowed_kinds={"fish_realtime"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
-            res = await asyncio.to_thread(runner.step_atd_http, body)  # type: ignore[attr-defined]
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            try:
+                res = await asyncio.to_thread(lease.runner.step_atd_http, body)  # type: ignore[attr-defined]
+            finally:
+                lease.release()
             return JSONResponse(res)
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except Exception as exc:
@@ -876,10 +1013,13 @@ def build_h3_serve_app(
             mid = _resolve_model_id(params.get("model"), allowed_kinds=allowed)
             with kinds_lock:
                 kind = kinds_map.get(mid, "")
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
         try:
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            runner = lease.runner
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
@@ -894,6 +1034,7 @@ def build_h3_serve_app(
             raw_max_tok = params.get("max_new_tokens")
             max_new_tokens = int(raw_max_tok) if raw_max_tok not in (None, "") else None
         except (TypeError, ValueError) as exc:
+            lease.release()
             return JSONResponse(status_code=400, content={"error": {"message": f"Invalid parameter: {exc}"}})
 
         cancel_ev = threading.Event()
@@ -932,6 +1073,7 @@ def build_h3_serve_app(
         finally:
             cancel_ev.set()
             watcher.cancel()
+            lease.release()
 
         if was_disconnected():
             return Response(content="", status_code=499)
@@ -957,7 +1099,9 @@ def build_h3_serve_app(
     async def create_sfx_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
         try:
             mid = _resolve_model_id(body.get("model"), allowed_kinds={"stable_audio3"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
         except Exception as exc:
@@ -967,7 +1111,7 @@ def build_h3_serve_app(
         watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
         try:
             result = await asyncio.to_thread(
-                runner.generate_sfx_http,  # type: ignore[attr-defined]
+                lease.runner.generate_sfx_http,  # type: ignore[attr-defined]
                 body=body,
                 cancel_event=cancel_ev,
             )
@@ -980,6 +1124,7 @@ def build_h3_serve_app(
         finally:
             cancel_ev.set()
             watcher.cancel()
+            lease.release()
 
         if was_disconnected():
             return Response(content=b"", status_code=499)
@@ -995,7 +1140,10 @@ def build_h3_serve_app(
     async def chat_completions_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
         try:
             mid = _resolve_model_id(body.get("model"), allowed_kinds={"fish_realtime", "zonos3"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            runner = lease.runner
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
         except Exception as exc:
@@ -1015,6 +1163,8 @@ def build_h3_serve_app(
                         loop.call_soon_threadsafe(q_async.put_nowait, None)
                     except BaseException as exc:
                         loop.call_soon_threadsafe(q_async.put_nowait, exc)
+                    finally:
+                        lease.release()
 
                 threading.Thread(target=_produce, daemon=True).start()
                 try:
@@ -1048,6 +1198,7 @@ def build_h3_serve_app(
         finally:
             cancel_ev.set()
             watcher.cancel()
+            lease.release()
 
         if was_disconnected():
             return Response(content=b"", status_code=499)
@@ -1062,17 +1213,21 @@ def build_h3_serve_app(
         model_param = ws.query_params.get("model", "")
         try:
             mid = _resolve_model_id(model_param, allowed_kinds={"haru"})
-            runner = await asyncio.to_thread(supervisor.acquire, mid)
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
         except Exception as exc:
             await ws.close(code=1011, reason=str(exc)[:120])
             return
-        await runner.handle_realtime_websocket(ws)  # type: ignore[attr-defined]
+        try:
+            await lease.runner.handle_realtime_websocket(ws)  # type: ignore[attr-defined]
+        finally:
+            lease.release()
 
     return app
 
 
 __all__ = [
     "MediaPathPolicy",
+    "ModelKindMismatchError",
     "NO_AUDIO_FRAMES",
     "build_h3_serve_app",
     "decode_inline_audio_field",

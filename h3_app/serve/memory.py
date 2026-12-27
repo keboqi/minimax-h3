@@ -166,6 +166,8 @@ class PagedKVPool:
         device: torch.device,
         dtype: torch.dtype,
         reserve_scratch_slot: bool = False,
+        max_pages: int | None = None,
+        evict_cb: Callable[[], bool] | None = None,
     ) -> None:
         self.num_layers = int(num_layers)
         self.num_kv_heads = int(num_kv_heads)
@@ -174,10 +176,14 @@ class PagedKVPool:
         self.scratch_slot = self.max_streams if reserve_scratch_slot else 0
         self.total_slots = self.max_streams + (1 if reserve_scratch_slot else 0)
         self.max_blocks_per_stream = (int(max_context_tokens) + PAGE_SIZE - 1) // PAGE_SIZE
-        self.max_total_pages = max(int(initial_pages), self.max_blocks_per_stream * max(1, min(4, self.max_streams)))
+        if max_pages is not None and int(max_pages) > 0:
+            self.max_total_pages = int(max_pages)
+        else:
+            self.max_total_pages = max(int(initial_pages), self.max_blocks_per_stream * max(1, self.total_slots))
         self.initial_pages = max(1, min(int(initial_pages), self.max_total_pages))
         self.device = device
         self.dtype = dtype
+        self._evict_cb: Callable[[], bool] | None = evict_cb
 
         self.k_pool: torch.Tensor | None = None
         self.v_pool: torch.Tensor | None = None
@@ -232,11 +238,35 @@ class PagedKVPool:
         )
         self._allocate_initial()
 
+    def set_evict_callback(self, cb: Callable[[], bool] | None) -> None:
+        self._evict_cb = cb
+
+    def available_pages(self) -> int:
+        if self.num_layers == 0:
+            return 1 << 30
+        return len(self.free_pages) + max(0, self.max_total_pages - self.num_pages)
+
+    def needed_additional_pages(self, slot: int, total_tokens: int) -> int:
+        if self.num_layers == 0:
+            return 0
+        needed_blocks = (int(total_tokens) + PAGE_SIZE - 1) // PAGE_SIZE
+        if needed_blocks > self.max_blocks_per_stream:
+            raise ValueError(
+                f"Sequence length {total_tokens} exceeds max context ({self.max_blocks_per_stream * PAGE_SIZE})."
+            )
+        return max(0, needed_blocks - len(self.slot_pages[slot]))
+
     def can_satisfy(self, add_pages: int) -> bool:
         if self.num_layers == 0 or add_pages <= len(self.free_pages):
             return True
         deficit = add_pages - len(self.free_pages)
         return (self.num_pages + deficit) <= self.max_total_pages
+
+    def reclaim_until_satisfiable(self, add_pages: int) -> bool:
+        while not self.can_satisfy(add_pages) and self._evict_cb is not None:
+            if not self._evict_cb():
+                break
+        return self.can_satisfy(add_pages)
 
     def _grow_to(self, target_pages: int) -> None:
         assert self.k_pool is not None and self.v_pool is not None
@@ -283,9 +313,10 @@ class PagedKVPool:
         if add <= 0:
             return True
         if add > len(self.free_pages):
-            if not self.can_satisfy(add):
+            if not self.reclaim_until_satisfiable(add):
                 return False
-            self._grow_to(self.num_pages + (add - len(self.free_pages)))
+            if add > len(self.free_pages):
+                self._grow_to(self.num_pages + (add - len(self.free_pages)))
         new_ids = [self._alloc_page() for _ in range(add)]
         self.slot_pages[slot].extend(new_ids)
         self.block_table[slot, cur_blocks:needed_blocks] = torch.tensor(
@@ -340,10 +371,16 @@ class PagedKVPool:
         total_blocks = (max(snap.prefix_len, int(total_needed_tokens)) + PAGE_SIZE - 1) // PAGE_SIZE
         full_blocks = len(snap.shared_full_pages)
         private_needed = max(0, total_blocks - full_blocks)
-        if not self.can_satisfy(private_needed):
-            return False
+        # Pin shared pages first so `_evict_cb` cannot recycle `snap`'s own pages while reclaiming `private_needed`!
         for pid in snap.shared_full_pages:
             self.page_refcounts[pid] += 1
+        if private_needed > len(self.free_pages):
+            if not self.reclaim_until_satisfiable(private_needed):
+                for pid in snap.shared_full_pages:
+                    self._decref_page(pid)
+                return False
+            if private_needed > len(self.free_pages):
+                self._grow_to(self.num_pages + (private_needed - len(self.free_pages)))
         priv_ids = [self._alloc_page() for _ in range(private_needed)]
         if snap.tail_tokens > 0 and priv_ids and snap.tail_k is not None and snap.tail_v is not None:
             first_priv = priv_ids[0]
@@ -534,6 +571,27 @@ class ManagedModelRunner(Protocol):
     def stats(self) -> dict[str, Any]: ...
 
 
+class RunnerLease:
+    """Active request lease preventing `ModelSupervisor` from sleeping or unloading `runner`."""
+
+    def __init__(self, supervisor: "ModelSupervisor", model_id: str, runner: ManagedModelRunner) -> None:
+        self._supervisor = supervisor
+        self.model_id = model_id
+        self.runner = runner
+        self._released = False
+
+    def release(self) -> None:
+        if not self._released:
+            self._released = True
+            self._supervisor._release_lease(self.model_id)
+
+    def __enter__(self) -> ManagedModelRunner:
+        return self.runner
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
 class ModelSupervisor:
     """Co-hosts multiple `ManagedModelRunner` plugins in one CUDA context with LRU sleep/wake VRAM eviction."""
 
@@ -544,6 +602,8 @@ class ModelSupervisor:
         self._factories: dict[str, tuple[float, Callable[[], ManagedModelRunner]]] = {}
         self._runners: dict[str, ManagedModelRunner] = {}
         self._last_used: dict[str, float] = {}
+        self._leases: dict[str, int] = {}
+        self._spec_signatures: dict[str, str] = {}
         self._shared_assets: dict[str, Any] = {}
 
     def get_shared_asset(self, key: str, builder: Callable[[], Any]) -> Any:
@@ -560,14 +620,48 @@ class ModelSupervisor:
         factory: Callable[[], ManagedModelRunner],
         *,
         estimated_footprint_mib: float = 4096.0,
+        spec_signature: str | None = None,
     ) -> None:
         with self._lock:
             self._factories[model_id] = (float(estimated_footprint_mib), factory)
+            if spec_signature is not None:
+                self._spec_signatures[model_id] = spec_signature
 
-    def register_runner(self, model_id: str, runner: ManagedModelRunner) -> None:
+    def register_runner(self, model_id: str, runner: ManagedModelRunner, *, spec_signature: str | None = None) -> None:
         with self._lock:
             self._runners[model_id] = runner
             self._last_used[model_id] = time.monotonic()
+            if spec_signature is not None:
+                self._spec_signatures[model_id] = spec_signature
+
+    def get_spec_signature(self, model_id: str) -> str | None:
+        with self._lock:
+            return self._spec_signatures.get(model_id)
+
+    def lease_count(self, model_id: str) -> int:
+        with self._lock:
+            return int(self._leases.get(model_id, 0))
+
+    def is_model_busy(self, model_id: str) -> bool:
+        with self._lock:
+            if self._leases.get(model_id, 0) > 0:
+                return True
+            runner = self._runners.get(model_id)
+            return bool(runner is not None and runner.active_requests > 0)
+
+    def busy_models(self) -> list[str]:
+        with self._lock:
+            return sorted(mid for mid in self._runners if self.is_model_busy(mid))
+
+    def _release_lease(self, model_id: str) -> None:
+        with self._lock:
+            cur = self._leases.get(model_id, 0)
+            if cur <= 1:
+                self._leases.pop(model_id, None)
+            else:
+                self._leases[model_id] = cur - 1
+            if model_id in self._runners:
+                self._last_used[model_id] = time.monotonic()
 
     def get_loaded(self, model_id: str) -> ManagedModelRunner | None:
         with self._lock:
@@ -586,7 +680,7 @@ class ModelSupervisor:
             (
                 (self._last_used.get(mid, 0.0), mid, r)
                 for mid, r in self._runners.items()
-                if mid not in exclude and not r.is_sleeping and r.active_requests == 0
+                if mid not in exclude and not r.is_sleeping and not self.is_model_busy(mid)
             ),
             key=lambda item: item[0],
         )
@@ -632,11 +726,23 @@ class ModelSupervisor:
             self._last_used[model_id] = time.monotonic()
             return runner
 
+    def acquire_lease(self, model_id: str) -> RunnerLease:
+        """Atomically acquire an awake runner and reserve an active request lease against eviction/unload."""
+        with self._lock:
+            runner = self.acquire(model_id)
+            self._leases[model_id] = self._leases.get(model_id, 0) + 1
+            return RunnerLease(self, model_id, runner)
+
+    def lease(self, model_id: str) -> RunnerLease:
+        return self.acquire_lease(model_id)
+
     def sleep_model(self, model_id: str) -> bool:
         with self._lock:
             runner = self._runners.get(model_id)
             if runner is None:
                 return False
+            if self.is_model_busy(model_id):
+                raise RuntimeError(f"Cannot sleep {model_id!r} while requests are active.")
             runner.sleep()
             return True
 
@@ -651,8 +757,12 @@ class ModelSupervisor:
             self._last_used[model_id] = time.monotonic()
             return True
 
-    def unload_model(self, model_id: str) -> bool:
+    def unload_model(self, model_id: str, *, force: bool = False) -> bool:
         with self._lock:
+            if model_id not in self._runners:
+                return False
+            if not force and self.is_model_busy(model_id):
+                raise RuntimeError(f"Cannot unload {model_id!r} while requests are active.")
             runner = self._runners.pop(model_id, None)
             self._last_used.pop(model_id, None)
         if runner is None:
@@ -667,7 +777,7 @@ class ModelSupervisor:
         slept: list[str] = []
         with self._lock:
             for mid, runner in list(self._runners.items()):
-                if mid in excl or runner.is_sleeping or runner.active_requests > 0:
+                if mid in excl or runner.is_sleeping or self.is_model_busy(mid):
                     continue
                 try:
                     runner.sleep()
@@ -718,9 +828,11 @@ class ModelSupervisor:
                 if runner is None:
                     models_info[mid] = {"state": "unloaded"}
                 else:
+                    leases = self._leases.get(mid, 0)
                     models_info[mid] = {
                         "state": "sleeping" if runner.is_sleeping else "ready",
-                        "active_requests": runner.active_requests,
+                        "active_requests": max(int(runner.active_requests), leases),
+                        "active_leases": leases,
                         "footprint_mib": round(runner.footprint_mib(), 1),
                         **runner.stats(),
                     }
@@ -740,6 +852,7 @@ __all__ = [
     "PagedKVPool",
     "PrefixKVSnapshot",
     "RecurrentPrefixSnapshot",
+    "RunnerLease",
     "available_host_ram_gib",
     "offload_tensor_refs_to_cpu",
     "query_cuda_free_total_mib",

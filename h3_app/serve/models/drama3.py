@@ -131,6 +131,10 @@ class _Drama3Workspace:
         self.host_out_frames = torch.zeros((max_batch, 1 + cfg.num_codebooks), dtype=torch.int64, pin_memory=pin)
 
 
+class _KVCapacityDeferredError(Exception):
+    """Internal signal asking `_scheduler_loop` to defer admission until active streams free KV pages."""
+
+
 @dataclass
 class _SpeechJob:
     text: str
@@ -267,6 +271,8 @@ class Drama3ModelRunner:
         self.ref_cache: ReferenceCodesCache | None = None
 
         self._prefix_cache: collections.OrderedDict[str, _Drama3PrefixSnapshot] = collections.OrderedDict()
+        self.bb_kv_pool.set_evict_callback(self._evict_oldest_prefix_snapshot)
+        self.tw_kv_pool.set_evict_callback(self._evict_oldest_prefix_snapshot)
         self._tower_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._backbone_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._captured_bb_gen = -1
@@ -722,11 +728,17 @@ class Drama3ModelRunner:
                     refs.append((lw, attr))
         return refs
 
+    def _evict_oldest_prefix_snapshot(self) -> bool:
+        if not self._prefix_cache:
+            return False
+        _, snap = self._prefix_cache.popitem(last=False)
+        self.bb_kv_pool.release_prefix_snapshot(snap.bb_kv_snap)
+        self.tw_kv_pool.release_prefix_snapshot(snap.tw_kv_snap)
+        return True
+
     def _clear_prefix_cache(self) -> None:
-        while self._prefix_cache:
-            _, snap = self._prefix_cache.popitem(last=False)
-            self.bb_kv_pool.release_prefix_snapshot(snap.bb_kv_snap)
-            self.tw_kv_pool.release_prefix_snapshot(snap.tw_kv_snap)
+        while self._evict_oldest_prefix_snapshot():
+            pass
 
     def sleep(self) -> None:
         with self._state_lock:
@@ -859,7 +871,8 @@ class Drama3ModelRunner:
             return torch.empty((0, self.cfg.hidden_size), dtype=self.dtype, device=self.device)
         cfg = self.cfg
         total_len = start_pos + seq_len
-        self.bb_kv_pool.ensure_slot_tokens(slot, total_len)
+        if not self.bb_kv_pool.ensure_slot_tokens(slot, total_len):
+            raise EngineOverloadedError("Drama 3 backbone PagedKVPool capacity exhausted")
         slot_pages = self.bb_kv_pool.block_table[slot]
         x = self.embed_backbone_rows(frame_rows)
         positions = torch.arange(start_pos, total_len, device=self.device, dtype=torch.int64)
@@ -954,7 +967,8 @@ class Drama3ModelRunner:
             return
         cfg = self.cfg
         total_len = start_pos + seq_len
-        self.tw_kv_pool.ensure_slot_tokens(slot, total_len)
+        if not self.tw_kv_pool.ensure_slot_tokens(slot, total_len):
+            raise EngineOverloadedError("Drama 3 tower PagedKVPool capacity exhausted")
         positions = torch.arange(start_pos, total_len, device=self.device, dtype=torch.int64)
         q_idx = torch.arange(start_pos, total_len, device=self.device).unsqueeze(1)
         k_idx = torch.arange(0, total_len, device=self.device).unsqueeze(0)
@@ -1384,7 +1398,7 @@ class Drama3ModelRunner:
         self.tw_kv_pool.free_slot(slot)
 
     @torch.inference_mode()
-    def _admit_job(self, slot: int, job: _SpeechJob) -> _ActiveSlot:
+    def _admit_job(self, slot: int, job: _SpeechJob, *, has_active_peers: bool = False) -> _ActiveSlot:
         prefix_rows, suffix_rows, pkey = build_prompt_prefix_and_suffix(
             job.text,
             job.references,
@@ -1401,27 +1415,45 @@ class Drama3ModelRunner:
             )
         job.max_new_tokens = max(1, min(int(job.max_new_tokens), self.max_seq_len - total_prompt_len - 1))
         init_reserve = total_prompt_len + min(64, job.max_new_tokens)
+        peer_reserve = total_prompt_len + min(256, job.max_new_tokens)
 
         snap = self._prefix_cache.get(pkey) if (pkey and self.prefix_cache_entries > 0) else None
+        if has_active_peers:
+            shared_full = len(snap.bb_kv_snap.shared_full_pages) if (snap is not None and snap.prefix_len == prefix_rows.shape[0]) else 0
+            est_blocks = max(1, ((peer_reserve + PAGE_SIZE - 1) // PAGE_SIZE) - shared_full)
+            if not self.bb_kv_pool.reclaim_until_satisfiable(est_blocks) or not self.tw_kv_pool.reclaim_until_satisfiable(est_blocks):
+                raise _KVCapacityDeferredError()
+
+        restored_from_cache = False
         if snap is not None and snap.prefix_len == prefix_rows.shape[0]:
             self._prefix_cache.move_to_end(pkey)
-            self.gdn_pool.restore_slot(slot, snap.gdn_snap)
-            self.bb_kv_pool.restore_prefix(slot, snap.bb_kv_snap, init_reserve)
-            self.tw_kv_pool.restore_prefix(slot, snap.tw_kv_snap, init_reserve)
-            suf_gpu = suffix_rows.to(self.device)
-            suf_h = self.prefill_backbone_slot(slot, suf_gpu, snap.prefix_len)
-            cat_h = torch.cat((snap.last_hidden, suf_h[:-1]), dim=0)
-            cat_in = torch.cat((snap.last_frame, suf_gpu[:-1]), dim=0)
-            self.prefill_tower_slot(slot, cat_h, cat_in, suf_gpu, snap.prefix_len - 1)
-            last_hidden = suf_h[-1].clone()
-            last_frame = suf_gpu[-1].clone()
-            full_tail = torch.cat((snap.ras_tail, suf_gpu[:, 0]), dim=0)[-RAS_WINDOW:]
-            ras = torch.full((RAS_WINDOW,), -1, dtype=torch.int64, device=self.device)
-            ras[RAS_WINDOW - full_tail.numel() :] = full_tail
-        else:
+            bb_ok = self.bb_kv_pool.restore_prefix(slot, snap.bb_kv_snap, init_reserve)
+            tw_ok = bb_ok and self.tw_kv_pool.restore_prefix(slot, snap.tw_kv_snap, init_reserve)
+            if bb_ok and tw_ok:
+                restored_from_cache = True
+                self.gdn_pool.restore_slot(slot, snap.gdn_snap)
+                suf_gpu = suffix_rows.to(self.device)
+                suf_h = self.prefill_backbone_slot(slot, suf_gpu, snap.prefix_len)
+                cat_h = torch.cat((snap.last_hidden, suf_h[:-1]), dim=0)
+                cat_in = torch.cat((snap.last_frame, suf_gpu[:-1]), dim=0)
+                self.prefill_tower_slot(slot, cat_h, cat_in, suf_gpu, snap.prefix_len - 1)
+                last_hidden = suf_h[-1].clone()
+                last_frame = suf_gpu[-1].clone()
+                full_tail = torch.cat((snap.ras_tail, suf_gpu[:, 0]), dim=0)[-RAS_WINDOW:]
+                ras = torch.full((RAS_WINDOW,), -1, dtype=torch.int64, device=self.device)
+                ras[RAS_WINDOW - full_tail.numel() :] = full_tail
+            else:
+                self._free_slot_resources(slot)
+                if has_active_peers:
+                    raise _KVCapacityDeferredError()
+
+        if not restored_from_cache:
             self._free_slot_resources(slot)
-            self.bb_kv_pool.ensure_slot_tokens(slot, init_reserve)
-            self.tw_kv_pool.ensure_slot_tokens(slot, init_reserve)
+            if not self.bb_kv_pool.ensure_slot_tokens(slot, init_reserve) or not self.tw_kv_pool.ensure_slot_tokens(slot, init_reserve):
+                self._free_slot_resources(slot)
+                if has_active_peers:
+                    raise _KVCapacityDeferredError()
+                raise EngineOverloadedError("Drama 3 PagedKVPool capacity exhausted during admission")
             if pkey and self.prefix_cache_entries > 0 and prefix_rows.shape[0] >= 16:
                 pre_gpu = prefix_rows.to(self.device)
                 pre_h = self.prefill_backbone_slot(slot, pre_gpu, 0)
@@ -1551,9 +1583,28 @@ class Drama3ModelRunner:
             cancelled_out = []
 
         # Ensure PagedKVPool blocks for `pos + 2` before replaying decode graphs
+        kv_exhausted: list[_ActiveSlot] = []
         for s in active:
-            self.bb_kv_pool.ensure_slot_tokens(s.slot, s.pos + 2)
-            self.tw_kv_pool.ensure_slot_tokens(s.slot, s.pos + 2)
+            if not self.bb_kv_pool.ensure_slot_tokens(s.slot, s.pos + 2) or not self.tw_kv_pool.ensure_slot_tokens(s.slot, s.pos + 2):
+                kv_exhausted.append(s)
+        if kv_exhausted:
+            self._sync_active_from_ws(active)
+            empty_codes = torch.zeros((cfg.num_codebooks, 0), dtype=torch.int64)
+            exhausted_ids = {id(s) for s in kv_exhausted}
+            kept_after_kv: list[_ActiveSlot] = []
+            for s in active:
+                if id(s) in exhausted_ids:
+                    if not s.job.future.done():
+                        s.job.future.set_exception(
+                            EngineOverloadedError("Drama 3 PagedKVPool capacity exhausted during decode")
+                        )
+                    cancelled_out.append((s, empty_codes, False))
+                else:
+                    kept_after_kv.append(s)
+            active[:] = kept_after_kv
+            self._cohort_tokens = ()
+            if not active:
+                return cancelled_out
 
         n = len(active)
         bucket = self._pick_bucket(n)
@@ -1714,7 +1765,12 @@ class Drama3ModelRunner:
                         self._sync_active_from_ws(active)
                     slot = free_slots.popleft()
                     try:
-                        active.append(self._admit_job(slot, job))
+                        active.append(self._admit_job(slot, job, has_active_peers=bool(active)))
+                    except _KVCapacityDeferredError:
+                        self._free_slot_resources(slot)
+                        free_slots.appendleft(slot)
+                        retry_queue.appendleft(job)
+                        break
                     except BaseException as exc:
                         self._free_slot_resources(slot)
                         free_slots.appendleft(slot)
@@ -1741,6 +1797,8 @@ class Drama3ModelRunner:
                 for s, codes, stalled in finished:
                     self._free_slot_resources(s.slot)
                     free_slots.append(s.slot)
+                    if s.job.future.done():
+                        continue
                     if s.job.cancel_event.is_set() or s.job.future.cancelled():
                         if not s.job.future.done():
                             s.job.future.cancel()

@@ -237,6 +237,59 @@ def _shared_modded_dac_for(
     return codec
 
 
+def effective_spec_signature(spec: ModelSpec, *, default_cache_dir: Path | None = None) -> str:
+    """Return a canonical JSON fingerprint of all effective load-time options for `spec`."""
+    kind = spec.kind.lower()
+    opts = dict(spec.options)
+    raw_cache = opts.get("cache_dir")
+    cache_dir = Path(raw_cache).expanduser().resolve() if raw_cache else (default_cache_dir.resolve() if default_cache_dir else None)
+    eff: dict[str, Any] = {
+        "kind": kind,
+        "model_path": str(spec.model_path.expanduser().resolve()),
+        "cache_dir": str(cache_dir) if cache_dir is not None else "",
+        "cuda_graphs": bool(opts.get("cuda_graphs", True)),
+    }
+    if opts.get("max_kv_pages"):
+        eff["max_kv_pages"] = int(opts["max_kv_pages"])
+    if kind == "drama3":
+        eff["max_streams"] = int(opts.get("max_streams", 16))
+        eff["max_seq_len"] = int(opts.get("max_seq_len", 4096))
+        eff["prefix_cache_entries"] = max(0, int(opts.get("prefix_cache_entries", 8)))
+    elif kind == "moss":
+        eff["max_streams"] = int(opts.get("max_streams", 8))
+        eff["max_context_tokens"] = int(opts["max_context_tokens"]) if opts.get("max_context_tokens") else None
+        eff["initial_kv_pages"] = int(opts.get("initial_kv_pages", 256))
+        eff["audio_cache_entries"] = int(opts.get("audio_cache_entries", 16))
+    elif kind == "s2pro":
+        eff["max_streams"] = int(opts.get("max_streams", 16))
+        eff["max_seq_len"] = int(opts.get("max_seq_len", 8192))
+        eff["initial_kv_pages"] = int(opts.get("initial_kv_pages", 192))
+        eff["prefix_cache_entries"] = int(opts.get("prefix_cache_entries", 16))
+    elif kind == "qwen_voice":
+        eff["max_streams"] = int(opts.get("max_streams", 16))
+    elif kind == "stable_audio3":
+        t5_dir = opts.get("t5_model_path")
+        eff["t5_model_path"] = str(Path(t5_dir).expanduser().resolve()) if t5_dir else ""
+        eff["max_batch_size"] = int(opts.get("max_batch_size", 4))
+    elif kind == "zonos3":
+        eff["experts_format"] = str(opts.get("experts_format", "auto"))
+        eff["max_streams"] = int(opts.get("max_streams", 8))
+    elif kind == "fish_realtime":
+        atd_dir = opts.get("atd_model_path")
+        eff["atd_model_path"] = str(Path(atd_dir).expanduser().resolve()) if atd_dir else ""
+        eff["load_atd"] = bool(opts.get("load_atd", bool(atd_dir)))
+        eff["max_streams"] = int(opts.get("max_streams", 4))
+        eff["max_seq_len"] = int(opts.get("max_seq_len", 16384))
+        eff["s2pro_model_id"] = str(opts.get("s2pro_model_id") or "fishaudio/s2-pro")
+        eff["atd_session_ttl_s"] = float(opts.get("atd_session_ttl_s", 300.0))
+    elif kind == "haru":
+        eff["max_sessions"] = int(opts.get("max_sessions", 8))
+        eff["max_seq_len"] = int(opts.get("max_seq_len", 8192))
+    else:
+        eff["raw_options"] = opts
+    return json.dumps(eff, sort_keys=True)
+
+
 def build_runner_factory(
     supervisor: ModelSupervisor,
     spec: ModelSpec,
@@ -361,6 +414,7 @@ def build_runner_factory(
                 device=supervisor.device,
                 max_streams=int(opts.get("max_streams", 4)),
                 max_seq_len=int(opts.get("max_seq_len", 16384)),
+                atd_session_ttl_s=float(opts.get("atd_session_ttl_s", 300.0)),
                 supervisor=supervisor,
                 s2pro_model_id=s2_model_id,
                 capture_graphs=capture_graphs,
@@ -393,14 +447,16 @@ def register_model_spec(
     stamp: Callable[[str], None] = lambda _m: None,
 ) -> None:
     est = spec.estimated_footprint_mib or default_estimated_footprint_mib(spec.kind, spec.model_path)
+    sig = effective_spec_signature(spec, default_cache_dir=default_cache_dir)
     factory = build_runner_factory(supervisor, spec, default_cache_dir=default_cache_dir, stamp=stamp)
-    supervisor.register_factory(spec.model_id, factory, estimated_footprint_mib=est)
+    supervisor.register_factory(spec.model_id, factory, estimated_footprint_mib=est, spec_signature=sig)
 
 
 __all__ = [
     "ModelSpec",
     "build_runner_factory",
     "default_estimated_footprint_mib",
+    "effective_spec_signature",
     "hf_hub_dirs",
     "infer_model_kind",
     "is_complete_checkpoint_dir",

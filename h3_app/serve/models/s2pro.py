@@ -409,6 +409,7 @@ class S2ProModelRunner:
         self._graph_pool_gen = -1
 
         self._prefix_cache: collections.OrderedDict[str, _S2ProPrefixEntry] = collections.OrderedDict()
+        self.kv_pool.set_evict_callback(self._evict_oldest_prefix_entry)
         self._req_queue: queue.Queue[_S2ProRequest | None] = queue.Queue()
         self._state_lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
@@ -563,10 +564,16 @@ class S2ProModelRunner:
                 self._capture_decode_graphs()
             self._sleeping = False
 
+    def _evict_oldest_prefix_entry(self) -> bool:
+        if not self._prefix_cache:
+            return False
+        _, entry = self._prefix_cache.popitem(last=False)
+        self.kv_pool.release_prefix_snapshot(entry.kv_snap)
+        return True
+
     def _clear_prefix_cache(self) -> None:
-        while self._prefix_cache:
-            _, entry = self._prefix_cache.popitem()
-            self.kv_pool.release_prefix_snapshot(entry.kv_snap)
+        while self._evict_oldest_prefix_entry():
+            pass
 
     # ------------------------------------------------------------------
     # Checkpoint Loading

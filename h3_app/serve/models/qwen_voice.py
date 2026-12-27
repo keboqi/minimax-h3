@@ -403,6 +403,7 @@ class QwenVoiceDesignRunner:
         self._graph_pool_gen = -1
 
         self._prefix_cache: collections.OrderedDict[str, _QwenPrefixEntry] = collections.OrderedDict()
+        self.kv_pool.set_evict_callback(self._evict_oldest_prefix_entry)
         self._req_queue: queue.Queue[_QwenVoiceRequest | None] = queue.Queue()
         self._state_lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
@@ -488,10 +489,16 @@ class QwenVoiceDesignRunner:
         self.ws = None
         self.kv_pool.drop_all()
 
+    def _evict_oldest_prefix_entry(self) -> bool:
+        if not self._prefix_cache:
+            return False
+        _, entry = self._prefix_cache.popitem(last=False)
+        self.kv_pool.release_prefix_snapshot(entry.kv_snap)
+        return True
+
     def _clear_prefix_cache(self) -> None:
-        while self._prefix_cache:
-            _, entry = self._prefix_cache.popitem()
-            self.kv_pool.release_prefix_snapshot(entry.kv_snap)
+        while self._evict_oldest_prefix_entry():
+            pass
 
     def _weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
