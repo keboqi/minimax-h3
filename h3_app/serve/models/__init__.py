@@ -18,6 +18,7 @@ from .qwen_aligner import QwenForcedAlignTextProcessor, QwenForcedAlignerConfig,
 from .qwen_voice import QwenVoiceConfig, QwenVoiceDesignRunner
 from .s2pro import S2ProEngineConfig, S2ProModelRunner
 from .stable_audio3 import StableAudio3Runner, T5GemmaTextEncoder
+from .unlimited_svg import UnlimitedSVGConfig, UnlimitedSVGRunner
 from .zonos3 import RegisteredVoice, Zonos3SmallRunner, Zonos3Tokenizer
 
 __all__ = [
@@ -47,6 +48,8 @@ __all__ = [
     "S2ProModelRunner",
     "StableAudio3Runner",
     "T5GemmaTextEncoder",
+    "UnlimitedSVGConfig",
+    "UnlimitedSVGRunner",
     "Zonos3SmallRunner",
     "Zonos3Tokenizer",
 ]

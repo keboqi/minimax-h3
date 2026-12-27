@@ -231,6 +231,10 @@ def build_h3_serve_app(
                 for alias_id in ("shinuh/sr-corrnet-ss-1ch-wsj-fix-2spk", "sr-corrnet"):
                     if mid != alias_id:
                         aliases.setdefault(alias_id, mid)
+            if kind == "unlimited_svg":
+                for alias_id in ("baidu/Unlimited-SVG", "unlimited-svg"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
             if kind == "stable_audio3":
                 for alias_id in ("stabilityai/stable-audio-3-medium", "stable-audio-3-medium"):
                     if mid != alias_id:
@@ -1633,6 +1637,97 @@ def build_h3_serve_app(
                 creativities=creativities,
                 scale=default_scale,
                 creativity=default_creativity,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Image-to-SVG Vectorization (`/v1/vision/svg` — Unlimited-SVG)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/vision/svg")
+    async def vision_svg_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"unlimited_svg"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        src, err_resp = _resolve_media_source(
+            body, "request", path_keys=("image_path",), b64_keys=("image", "base64"), kind_noun="image"
+        )
+        if err_resp is not None:
+            return err_resp
+        assert src is not None
+        raw_bytes = src.read_bytes() if isinstance(src, Path) else src
+        temperature = float(body.get("temperature", 0.0))
+        seed = int(body.get("seed", -1))
+        max_new_tokens = int(body.get("max_new_tokens", 30000))
+        image_size = int(body.get("image_size", 2048))
+        prompt = str(body.get("prompt") or "<image> SVG:")
+        preview_raw = str(body.get("preview_path") or "").strip()
+        preview_path = Path(preview_raw) if preview_raw else None
+
+        if bool(body.get("stream", False)):
+            import json as _json
+
+            try:
+                lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            except Exception as exc:
+                return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+            cancel_ev = threading.Event()
+
+            async def _sse_svg():
+                loop = asyncio.get_running_loop()
+                q_async: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
+
+                def _produce() -> None:
+                    try:
+                        for ev in lease.runner.vectorize_stream(  # type: ignore[attr-defined]
+                            raw_bytes,
+                            temperature=temperature,
+                            seed=seed,
+                            max_new_tokens=max_new_tokens,
+                            image_size=image_size,
+                            prompt=prompt,
+                            preview_path=preview_path,
+                            cancel_event=cancel_ev,
+                        ):
+                            loop.call_soon_threadsafe(q_async.put_nowait, ev)
+                        loop.call_soon_threadsafe(q_async.put_nowait, None)
+                    except BaseException as exc:
+                        loop.call_soon_threadsafe(q_async.put_nowait, exc)
+                    finally:
+                        lease.release()
+
+                threading.Thread(target=_produce, daemon=True).start()
+                try:
+                    while True:
+                        item = await q_async.get()
+                        if item is None:
+                            yield "data: [DONE]\n\n"
+                            break
+                        if isinstance(item, BaseException):
+                            yield f"data: {_json.dumps({'type': 'error', 'message': str(item)})}\n\n"
+                            break
+                        yield f"data: {_json.dumps(item)}\n\n"
+                finally:
+                    cancel_ev.set()
+
+            return StreamingResponse(_sse_svg(), media_type="text/event-stream")
+
+        return await _run_leased_json_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.vectorize_http(
+                image_bytes=raw_bytes,
+                temperature=temperature,
+                seed=seed,
+                max_new_tokens=max_new_tokens,
+                image_size=image_size,
+                prompt=prompt,
+                preview_path=preview_path,
                 cancel_event=cancel_ev,
             ),
         )

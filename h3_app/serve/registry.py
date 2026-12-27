@@ -177,6 +177,14 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
     thinker_type = str((cfg.get("thinker_config") or {}).get("model_type") or "").lower()
     if mtype == "nemotron3_diarization" or "nemotron-3-diarization" in mid or "nemotron_diar" in mid:
         return "nemotron_diar"
+    archs = [str(a).lower() for a in (cfg.get("architectures") or ())]
+    if (
+        "unlimitedsvgforcausallm" in archs
+        or "unlimited-svg" in mid
+        or "unlimited_svg" in mid
+        or (mtype == "deepseek_vl_v2" and "svg" in str(model_dir).lower())
+    ):
+        return "unlimited_svg"
     if mtype == "cohere_asr_v2" or "cohere-transcribe" in mid or "cohere_transcribe" in mid:
         return "cohere_transcribe"
     if "forced_aligner" in thinker_type or "forcedaligner" in mid or "forced-aligner" in mid or "timestamp_token_id" in cfg:
@@ -240,6 +248,8 @@ def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
         return 1.0 * 1024.0
     if k == "sr_corrnet":
         return 0.6 * 1024.0
+    if k == "unlimited_svg":
+        return 8.5 * 1024.0
     if k == "stable_audio3":
         return 8.0 * 1024.0
     if k == "zonos3":
@@ -568,6 +578,16 @@ def build_runner_factory(
             from .models.sr_corrnet import SRCorrNetRunner
 
             return SRCorrNetRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                stamp=stamp,
+            )
+
+        if kind == "unlimited_svg":
+            from .models.unlimited_svg import UnlimitedSVGRunner
+
+            return UnlimitedSVGRunner.load(
                 spec.model_path,
                 model_id=spec.model_id,
                 device=supervisor.device,
