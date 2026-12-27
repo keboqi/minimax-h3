@@ -227,6 +227,14 @@ def build_h3_serve_app(
                 for alias_id in ("nvidia/Nemotron-3-Diarization", "nemotron-3-diarization", "nemotron-diar"):
                     if mid != alias_id:
                         aliases.setdefault(alias_id, mid)
+            if kind == "nemotron_transcribe":
+                for alias_id in (
+                    "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4",
+                    "nemotron-3.5-transcribe",
+                    "nemotron-transcribe",
+                ):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
             if kind == "sr_corrnet":
                 for alias_id in ("shinuh/sr-corrnet-ss-1ch-wsj-fix-2spk", "sr-corrnet"):
                     if mid != alias_id:
@@ -1095,7 +1103,7 @@ def build_h3_serve_app(
                 status_code=415, content={"error": {"message": f"Unsupported Content-Type: {ctype or 'missing'}"}}
             )
 
-        allowed = {"zonos3"} if task == "translate" else {"moss", "zonos3", "qwen_asr", "cohere_transcribe"}
+        allowed = {"zonos3"} if task == "translate" else {"moss", "zonos3", "qwen_asr", "cohere_transcribe", "nemotron_transcribe"}
         try:
             mid = _resolve_model_id(params.get("model"), allowed_kinds=allowed)
             with kinds_lock:
@@ -1141,6 +1149,16 @@ def build_h3_serve_app(
                     top_k=top_k,
                     repetition_penalty=rep_pen,
                     max_new_tokens=max_new_tokens,
+                    cancel_event=cancel_ev,
+                )
+            elif kind == "nemotron_transcribe":
+                result = await asyncio.to_thread(
+                    runner.transcribe_http,  # type: ignore[attr-defined]
+                    audio_bytes=audio_source if isinstance(audio_source, bytes) else None,
+                    audio_path=audio_source if isinstance(audio_source, Path) else None,
+                    prompt=prompt,
+                    max_new_tokens=max_new_tokens or 16384,
+                    temperature=temperature,
                     cancel_event=cancel_ev,
                 )
             elif kind == "qwen_asr":

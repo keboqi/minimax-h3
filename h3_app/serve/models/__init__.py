@@ -14,6 +14,7 @@ from .geometry import DepthPro2Runner, MoGe3Runner
 from .haru import HaruDuplexRunner, HaruFrameEmission, HaruMeanFlowHead
 from .hymt2 import HyMT2Config, HyMT2ModelRunner
 from .moss import MossEngineConfig, MossModelRunner
+from .nemotron_transcribe import NemotronTranscribeConfig, NemotronTranscribeRunner
 from .qwen_aligner import QwenForcedAlignTextProcessor, QwenForcedAlignerConfig, QwenForcedAlignerRunner
 from .qwen_voice import QwenVoiceConfig, QwenVoiceDesignRunner
 from .s2pro import S2ProEngineConfig, S2ProModelRunner
@@ -38,6 +39,8 @@ __all__ = [
     "MoGe3Runner",
     "MossEngineConfig",
     "MossModelRunner",
+    "NemotronTranscribeConfig",
+    "NemotronTranscribeRunner",
     "QwenForcedAlignTextProcessor",
     "QwenForcedAlignerConfig",
     "QwenForcedAlignerRunner",

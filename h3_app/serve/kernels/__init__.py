@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .linear_attn import gdn_decode_step, gdn_prefill_slot
+from .mamba2 import mamba2_ssd_prefill, mamba2_ssm_decode_step, rms_norm_gated_grouped
 from .moe import (
     E2M1_TABLE,
     FP8_BLOCK_SIZE,
@@ -78,6 +79,8 @@ __all__ = [
     "gdn_decode_step",
     "gdn_prefill_slot",
     "gemma_rms_norm",
+    "mamba2_ssd_prefill",
+    "mamba2_ssm_decode_step",
     "nvfp4_moe_forward",
     "paged_gqa_decode",
     "paged_kv_write_decode",
@@ -85,6 +88,7 @@ __all__ = [
     "q8_moe_forward",
     "qwen3_rms_norm",
     "rms_norm_gated",
+    "rms_norm_gated_grouped",
     "route_topk_renorm",
     "sample_next_tokens",
     "sample_semantic_ras_gpu",

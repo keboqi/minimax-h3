@@ -177,6 +177,13 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
     thinker_type = str((cfg.get("thinker_config") or {}).get("model_type") or "").lower()
     if mtype == "nemotron3_diarization" or "nemotron-3-diarization" in mid or "nemotron_diar" in mid:
         return "nemotron_diar"
+    if (
+        "nemotron-3.5-transcribe" in mid
+        or "nemotron_transcribe" in mid
+        or (cfg.get("prompt_format") == "nemotron3p5" and "perception" in cfg)
+        or (model_dir / "perception.safetensors").is_file()
+    ):
+        return "nemotron_transcribe"
     archs = [str(a).lower() for a in (cfg.get("architectures") or ())]
     if (
         "unlimitedsvgforcausallm" in archs
@@ -246,6 +253,8 @@ def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
         return 1.2 * 1024.0
     if k == "nemotron_diar":
         return 1.0 * 1024.0
+    if k == "nemotron_transcribe":
+        return 24.0 * 1024.0
     if k == "sr_corrnet":
         return 0.6 * 1024.0
     if k == "unlimited_svg":
@@ -568,6 +577,16 @@ def build_runner_factory(
             from .models.nemotron_diar import NemotronDiarizationRunner
 
             return NemotronDiarizationRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                stamp=stamp,
+            )
+
+        if kind == "nemotron_transcribe":
+            from .models.nemotron_transcribe import NemotronTranscribeRunner
+
+            return NemotronTranscribeRunner.load(
                 spec.model_path,
                 model_id=spec.model_id,
                 device=supervisor.device,
