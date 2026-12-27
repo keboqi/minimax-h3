@@ -17,7 +17,7 @@ from typing import Callable
 
 from h3_app.drama3.serving.server import gpu_memory, persist_caches
 from h3_app.errors import H3Error
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, supports_local_gpu
 
 MODEL_REPO = "OpenMOSS-Team/MOSS-Transcribe-Diarize"
 MODEL_REVISION = "704aa4a9c304e8520be88901e0d1960158ef5b15"
@@ -223,7 +223,7 @@ def transcribe(
     model: str = "",
 ) -> list[dict]:
     """Return timed speaker lines from the selected backend."""
-    if is_cpu_only():
+    if not supports_local_gpu("moss_asr"):
         raise H3Error(CPU_ONLY_MESSAGE)
     selected = resolve_backend(backend)
     checkpoint = resolve_model(model)
@@ -277,7 +277,7 @@ def transcribe_batch(
     """Transcribe multiple `(audio_path, duration_s)` recordings concurrently on unified `h3-serve`."""
     if not audios:
         return []
-    if is_cpu_only():
+    if not supports_local_gpu("moss_asr"):
         raise H3Error(CPU_ONLY_MESSAGE)
     for _path, dur in audios:
         if dur > MAX_SECONDS:

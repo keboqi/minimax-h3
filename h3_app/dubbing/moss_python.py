@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from h3_app import audio_tools
+from h3_app import audio_tools, gpu_runtime
 from h3_app.drama3.serving import server
 from h3_app.workers import env as worker_env
 from h3_requirements import MOSS_PYTHON_READY_MARKER, moss_python_fingerprint, moss_python_install_commands
@@ -25,7 +25,15 @@ def _make_room(duration: float, free_gpu) -> None:
         memory = server.gpu_memory()
         return memory is not None and memory[0] < needed
 
-    for release in (moss.release_all, tools.stop, free_gpu, audio_tools.stop, server.release_all):
+    releases = (
+        moss.release_all,
+        gpu_runtime.release_local_gpu_workers,
+        tools.stop,
+        audio_tools.stop,
+        *([free_gpu] if callable(free_gpu) else ()),
+        server.release_all,
+    )
+    for release in releases:
         if not short():
             break
         release()

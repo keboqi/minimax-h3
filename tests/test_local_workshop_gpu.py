@@ -306,10 +306,10 @@ class LocalStudioCapabilitiesTests(unittest.TestCase):
         self.assertTrue(caps["local_gpu"])
         feats = caps["features"]
         for cap in ("diarization", "dub_tools", "voice_design", "cohere_transcribe",
-                    "kandinsky_imagesr_flash", "stable_audio", "unlimited_svg"):
+                    "moss_asr", "kandinsky_imagesr_flash", "stable_audio", "unlimited_svg"):
             self.assertTrue(feats[cap], f"expected {cap} enabled on 12 GB Local Studio")
         for heavy in ("video_gen", "image_local", "music_gen", "lip_sync", "zonos3_small",
-                      "moss_asr", "nemotron_asr", "podcast_local", "basalt_local"):
+                      "nemotron_asr", "podcast_local", "basalt_local"):
             self.assertFalse(feats[heavy], f"expected {heavy} disabled without ComfyUI / Linux")
 
     def test_local_studio_scales_up_with_24gb_and_comfy(self) -> None:
@@ -370,13 +370,39 @@ class LocalStudioCapabilitiesTests(unittest.TestCase):
                 self.assertTrue(data["local_tools"])
                 self.assertTrue(data["diarization"])
                 self.assertTrue(data["cohere"])
+                self.assertTrue(data["moss"])
                 self.assertTrue(data["align"])
                 pipe_keys = {p["key"] for p in data["pipelines"]}
                 self.assertIn(dub_pipeline.PIPELINE_LOCAL, pipe_keys)
                 self.assertIn(dub_pipeline.PIPELINE_COHERE, pipe_keys)
-                self.assertNotIn(dub_pipeline.PIPELINE_MOSS, pipe_keys)
+                self.assertIn(dub_pipeline.PIPELINE_MOSS, pipe_keys)
             finally:
                 JOBS.store = prev_store
+
+    def test_moss_transcribe_runs_on_local_studio_and_evicts_peer_workers(self) -> None:
+        from h3_app.dubbing import moss, moss_python
+
+        with patch.dict(os.environ, {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "auto", "H3_COMFY_ENABLED": "0"}, clear=False), \
+                patch.object(h3_gpu, "detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)), \
+                patch.object(moss, "supported", return_value=False), \
+                patch.object(moss_python, "transcribe", return_value="[0.0][S01]Hello local studio.[1.2]") as run_py:
+            lines = moss.transcribe(Mock(), Path("clip.wav"), duration=1.2, free_gpu=None)
+        run_py.assert_called_once()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["speaker"], "S01")
+        self.assertEqual(lines[0]["text"], "Hello local studio.")
+
+        events: list[str] = []
+        gpu_runtime.register_local_gpu_worker("test_moss_peer", lambda: events.append("evict_peer"))
+        try:
+            with patch.object(moss_python.server, "gpu_memory", side_effect=[(2000.0, 12288.0, ""), (2000.0, 12288.0, ""), (10000.0, 12288.0, "")]), \
+                    patch.object(moss, "release_all", side_effect=lambda: events.append("moss_release")), \
+                    patch.object(moss_python.tools, "stop", side_effect=lambda: events.append("tools_stop")):
+                moss_python._make_room(5.0, None)
+            self.assertEqual(events, ["moss_release", "evict_peer"])
+        finally:
+            with gpu_runtime._RELEASERS_LOCK:
+                gpu_runtime._LOCAL_WORKERS.pop("test_moss_peer", None)
 
 
 if __name__ == "__main__":
