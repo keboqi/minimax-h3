@@ -26,6 +26,8 @@ from .sidecars import (
     read_sidecar_manifest,
     run_multi_sidecar_graph,
     run_sidecar_graph,
+    try_run_depth_pro2_h3_serve,
+    try_run_moge3_h3_serve,
 )
 from h3_models import (
     DEFAULT_SOUNDSTAGE_DEPTH_MODEL,
@@ -183,6 +185,17 @@ def _estimate_stills_graph(paths: list[Path], depth_model: str, services, runtim
     folder = paths[0].parent
     targets = [artifact_paths(folder, p.name, preset) for p in paths]
     if is_moge3_model(preset):
+        served = try_run_moge3_h3_serve(
+            paths,
+            {"depth_maps": (targets, "depth")},
+            preset=preset,
+            model_filename=MODEL_SPECS[model_key].local_name,
+            outputs="depth",
+            services=services,
+            runtime=runtime,
+        )
+        if served is not None:
+            return served["depth_maps"]
         return run_sidecar_graph(
             paths,
             targets,
@@ -200,6 +213,17 @@ def _estimate_stills_graph(paths: list[Path], depth_model: str, services, runtim
             services=services,
             runtime=runtime,
         )
+    served_dp = try_run_depth_pro2_h3_serve(
+        paths,
+        targets,
+        preset=preset,
+        model_filename=MODEL_SPECS[model_key].local_name,
+        focal_filename=MODEL_SPECS[SOUNDSTAGE_DEPTH_FOCAL_KEY].local_name,
+        services=services,
+        runtime=runtime,
+    )
+    if served_dp is not None:
+        return served_dp
     return run_sidecar_graph(
         paths,
         targets,
@@ -228,6 +252,20 @@ def _estimate_moge3_joint_graph(paths: list[Path], preset: str, services, runtim
     folder = paths[0].parent
     depth_targets = [artifact_paths(folder, p.name, preset) for p in paths]
     normal_targets = [effect_normal.artifact_paths(folder, p.name, preset) for p in paths]
+    served = try_run_moge3_h3_serve(
+        paths,
+        {
+            "depth_maps": (depth_targets, "depth"),
+            "normal_maps": (normal_targets, "normal"),
+        },
+        preset=preset,
+        model_filename=MODEL_SPECS[model_key].local_name,
+        outputs="both",
+        services=services,
+        runtime=runtime,
+    )
+    if served is not None:
+        return served["depth_maps"]
     results = run_multi_sidecar_graph(
         paths,
         {

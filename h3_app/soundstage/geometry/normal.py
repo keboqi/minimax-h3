@@ -21,6 +21,7 @@ from .sidecars import (
     missing_sidecar_stills,
     read_sidecar_manifest,
     run_sidecar_graph,
+    try_run_moge3_h3_serve,
 )
 
 NORMAL_NODE = "H3EstimateMoGe3"
@@ -111,6 +112,17 @@ def _estimate_stills_graph(paths: list[Path], normal_model: str, services, runti
     paths = [Path(p) for p in paths]
     folder = paths[0].parent
     targets = [artifact_paths(folder, p.name, preset) for p in paths]
+    served = try_run_moge3_h3_serve(
+        paths,
+        {"normal_maps": (targets, "normal")},
+        preset=preset,
+        model_filename=MODEL_SPECS[model_key].local_name,
+        outputs="normal",
+        services=services,
+        runtime=runtime,
+    )
+    if served is not None:
+        return served["normal_maps"]
     return run_sidecar_graph(
         paths,
         targets,

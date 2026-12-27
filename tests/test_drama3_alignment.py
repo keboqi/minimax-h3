@@ -220,7 +220,19 @@ class AlignmentTests(unittest.TestCase):
             write_snapshot(result, {"family": "drama3", "settings": {"chunks": chunks, "duration": 8}})
             calls = []
 
-            def run(_op, payload, *_args, **_kwargs):
+            def run(op, payload, *_args, **_kwargs):
+                if op == "align_words":
+                    words_out, errs_out = [], []
+                    for clip in payload["clips"]:
+                        text = clip["text"]
+                        calls.append(text)
+                        if calls == ["Hello"]:
+                            words_out.append(None)
+                            errs_out.append("temporary alignment failure")
+                        else:
+                            words_out.append([{"text": text, "start": .1, "end": .8}])
+                            errs_out.append("")
+                    return {"words": words_out, "errors": errs_out}
                 text = payload["lines"][0]
                 calls.append(text)
                 if calls == ["Hello"]:

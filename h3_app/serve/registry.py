@@ -9,8 +9,6 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-import torch
-
 from .codecs.modded_dac import ModdedDACCodec, load_modded_dac_codec
 from .memory import ManagedModelRunner, ModelSupervisor
 
@@ -18,7 +16,7 @@ from .memory import ManagedModelRunner, ModelSupervisor
 @dataclass
 class ModelSpec:
     model_id: str
-    kind: str  # "drama3" | "moss" | "s2pro" | "qwen_voice" | "stable_audio3" | "zonos3" | "fish_realtime" | "haru"
+    kind: str  # "drama3" | "moss" | "s2pro" | "qwen_voice" | "qwen_aligner" | "hymt2" | "depth_pro2" | "moge3" | "stable_audio3" | "zonos3" | "fish_realtime" | "haru"
     model_path: Path
     estimated_footprint_mib: float = 4096.0
     options: dict[str, Any] = field(default_factory=dict)
@@ -62,9 +60,15 @@ def _has_complete_safetensors(folder: Path) -> bool:
 
 
 def is_complete_checkpoint_dir(folder: Path, kind: str = "") -> bool:
+    k = kind.strip().lower()
+    if k in {"depth_pro2", "moge3"}:
+        if folder.is_file():
+            return folder.suffix.lower() in {".safetensors", ".pt", ".pth"}
+        if folder.is_dir():
+            return any(folder.glob("*.safetensors")) or any(folder.glob("*.pt"))
+        return False
     if not folder.is_dir():
         return False
-    k = kind.strip().lower()
     if k == "zonos3":
         z_dir = folder / "zonos3" if (folder / "zonos3" / "config.json").is_file() else folder
         return (z_dir / "config.json").is_file() and (z_dir / "lm_dense.safetensors").is_file()
@@ -144,6 +148,10 @@ def resolve_local_checkpoint_dir(
 
 def infer_model_kind(model_id: str, model_dir: Path) -> str:
     mid = model_id.lower()
+    if "depthpro2" in mid or "depth_pro_2" in mid or "depthpro2" in str(model_dir).lower():
+        return "depth_pro2"
+    if "moge3" in mid or "moge-3" in mid or "moge_3" in str(model_dir).lower():
+        return "moge3"
     if (model_dir / "zonos3" / "lm_dense.safetensors").is_file() or (model_dir / "lm_dense.safetensors").is_file() or "zonos3" in mid:
         return "zonos3"
     if (model_dir / "model_config.json").is_file() or "stable-audio" in mid:
@@ -156,6 +164,11 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
         except (OSError, ValueError):
             cfg = {}
     mtype = str(cfg.get("model_type") or "").lower()
+    thinker_type = str((cfg.get("thinker_config") or {}).get("model_type") or "").lower()
+    if "forced_aligner" in thinker_type or "forcedaligner" in mid or "forced-aligner" in mid or "timestamp_token_id" in cfg:
+        return "qwen_aligner"
+    if mtype == "hunyuan_v1_dense" or "hy-mt" in mid or "hymt" in mid:
+        return "hymt2"
     if mtype == "fish_qwen3_omni" or "s2-pro" in mid or "s2_pro" in mid:
         return "s2pro"
     if "drama-3" in mid or "drama3" in mid or ("codec.pth" in {p.name for p in model_dir.glob("codec.pth")} and mtype != "fish_qwen3_omni"):
@@ -189,6 +202,14 @@ def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
         return 11.5 * 1024.0
     if k == "qwen_voice":
         return 4.8 * 1024.0
+    if k == "qwen_aligner":
+        return 2.2 * 1024.0
+    if k == "hymt2":
+        return 4.5 * 1024.0
+    if k == "depth_pro2":
+        return 1.6 * 1024.0
+    if k == "moge3":
+        return 2.2 * 1024.0
     if k == "stable_audio3":
         return 8.0 * 1024.0
     if k == "zonos3":
@@ -267,6 +288,18 @@ def effective_spec_signature(spec: ModelSpec, *, default_cache_dir: Path | None 
         eff["prefix_cache_entries"] = int(opts.get("prefix_cache_entries", 16))
     elif kind == "qwen_voice":
         eff["max_streams"] = int(opts.get("max_streams", 16))
+    elif kind == "qwen_aligner":
+        eff["max_batch_size"] = int(opts.get("max_batch_size", 16))
+    elif kind == "hymt2":
+        eff["max_streams"] = int(opts.get("max_streams", 16))
+        eff["max_context_tokens"] = int(opts.get("max_context_tokens", 4096))
+        eff["initial_kv_pages"] = int(opts.get("initial_kv_pages", 256))
+    elif kind == "depth_pro2":
+        eff["preset"] = str(opts.get("preset", "depthpro2-l"))
+        fp = opts.get("focal_path")
+        eff["focal_path"] = str(Path(fp).expanduser().resolve()) if fp else ""
+    elif kind == "moge3":
+        eff["preset"] = str(opts.get("preset", "moge3-vitg"))
     elif kind == "stable_audio3":
         t5_dir = opts.get("t5_model_path")
         eff["t5_model_path"] = str(Path(t5_dir).expanduser().resolve()) if t5_dir else ""
@@ -370,6 +403,55 @@ def build_runner_factory(
                 max_streams=int(opts.get("max_streams", 16)),
                 capture_graphs=capture_graphs,
                 start_worker=True,
+                stamp=stamp,
+            )
+
+        if kind == "qwen_aligner":
+            from .models.qwen_aligner import QwenForcedAlignerRunner
+
+            return QwenForcedAlignerRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_batch_size=int(opts.get("max_batch_size", 16)),
+                stamp=stamp,
+            )
+
+        if kind == "hymt2":
+            from .models.hymt2 import HyMT2ModelRunner
+
+            return HyMT2ModelRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                max_streams=int(opts.get("max_streams", 16)),
+                max_context_tokens=int(opts.get("max_context_tokens", 4096)),
+                initial_kv_pages=int(opts.get("initial_kv_pages", 256)),
+                capture_graphs=capture_graphs,
+                start_worker=True,
+                stamp=stamp,
+            )
+
+        if kind == "depth_pro2":
+            from .models.geometry import DepthPro2Runner
+
+            return DepthPro2Runner.load(
+                spec.model_path,
+                focal_path=opts.get("focal_path"),
+                preset=str(opts.get("preset", "depthpro2-l")),
+                model_id=spec.model_id,
+                device=supervisor.device,
+                stamp=stamp,
+            )
+
+        if kind == "moge3":
+            from .models.geometry import MoGe3Runner
+
+            return MoGe3Runner.load(
+                spec.model_path,
+                preset=str(opts.get("preset", "moge3-vitg")),
+                model_id=spec.model_id,
+                device=supervisor.device,
                 stamp=stamp,
             )
 

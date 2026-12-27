@@ -409,6 +409,7 @@ def repair_result(path, runtime, *, free_gpu, hf_token=None):
         except (KeyError, TypeError, ValueError):
             return False
 
+    pending_repair: list[tuple[int, dict, list[dict], dict, SimpleNamespace, int]] = []
     for number, chunk in enumerate(chunks, 1):
         job = CURRENT_JOB.get()
         if job is not None:
@@ -423,7 +424,6 @@ def repair_result(path, runtime, *, free_gpu, hf_token=None):
         if all(has_words(line) for line in eligible):
             complete += len(eligible)
             continue
-        yield f"Aligning saved speech: chunk {number}/{len(chunks)}; successful timings are reused"
         try:
             placement = chunk.get("alignment")
             if not placement:
@@ -436,23 +436,58 @@ def repair_result(path, runtime, *, free_gpu, hf_token=None):
                 raise ValueError("saved take changed since this result; remix first")
             take = SimpleNamespace(samples=samples, rate=rate, chunk=SimpleNamespace(
                 lines=tuple(line["text"] for line in lines), text=chunk["text"]))
-            bounds, words = align_take(take, root, runtime, free_gpu=free_gpu, hf_token=hf_token)
-            origin, scale = float(placement["start"]), float(placement["scale"])
-            holds = placement.get("holds", [])
-            def placed(value, *, end=False):
-                return origin + shifted_time(value, holds, end=end) * scale
-            for line, (start, end), timed in zip(lines, bounds, words):
-                line["start"] = round(min(duration, placed(start / rate)), 3)
-                line["end"] = round(min(duration, placed(end / rate, end=True)), 3)
-                line["words"] = [{"text": text, "start": round(placed(a), 3),
-                                  "end": round(min(duration, placed(b, end=True)), 3)}
-                                 for text, a, b in timed if placed(a) < duration]
-            chunk["subtitle_timing"] = "aligned"
+            pending_repair.append((number, chunk, lines, placement, take, rate))
         except JobCancelled:
             raise
         except Exception as exc:
             problems.append(f"chunk {number}: {exc}")
-        complete += sum(has_words(line) for line in eligible)
+            complete += sum(has_words(line) for line in eligible)
+
+    if pending_repair:
+        use_batch = align_take is _default_align_take and len(pending_repair) > 1
+        if use_batch:
+            yield (f"Aligning saved speech: {len(pending_repair)} chunk(s) in batch; "
+                   "successful timings are reused")
+            batch_results = align_takes(
+                [item[4] for item in pending_repair],
+                root,
+                runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+            )
+        else:
+            batch_results = None
+
+        for pos, (number, chunk, lines, placement, take, rate) in enumerate(pending_repair):
+            job = CURRENT_JOB.get()
+            if job is not None:
+                job.check()
+            eligible = [line for line in lines if spoken_text(line.get("text", ""))
+                        and float(line.get("start", duration)) < duration]
+            try:
+                if batch_results is not None:
+                    bounds, words, err = batch_results[pos]
+                    if err or bounds is None or words is None:
+                        raise ValueError(err or "Incomplete subtitle alignment")
+                else:
+                    yield f"Aligning saved speech: chunk {number}/{len(chunks)}; successful timings are reused"
+                    bounds, words = align_take(take, root, runtime, free_gpu=free_gpu, hf_token=hf_token)
+                origin, scale = float(placement["start"]), float(placement["scale"])
+                holds = placement.get("holds", [])
+                def placed(value, *, end=False):
+                    return origin + shifted_time(value, holds, end=end) * scale
+                for line, (start, end), timed in zip(lines, bounds, words):
+                    line["start"] = round(min(duration, placed(start / rate)), 3)
+                    line["end"] = round(min(duration, placed(end / rate, end=True)), 3)
+                    line["words"] = [{"text": text, "start": round(placed(a), 3),
+                                      "end": round(min(duration, placed(b, end=True)), 3)}
+                                     for text, a, b in timed if placed(a) < duration]
+                chunk["subtitle_timing"] = "aligned"
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                problems.append(f"chunk {number}: {exc}")
+            complete += sum(has_words(line) for line in eligible)
     settings["word_timing"] = True
     settings["word_alignment"] = {"aligned": complete, "total": total, "problems": problems}
     repair_job = CURRENT_JOB.get()

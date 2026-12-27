@@ -10,14 +10,18 @@ from .fish_realtime import (
     FishLogMelFrontend,
     FishRealtimeRunner,
 )
+from .geometry import DepthPro2Runner, MoGe3Runner
 from .haru import HaruDuplexRunner, HaruFrameEmission, HaruMeanFlowHead
+from .hymt2 import HyMT2Config, HyMT2ModelRunner
 from .moss import MossEngineConfig, MossModelRunner
+from .qwen_aligner import QwenForcedAlignTextProcessor, QwenForcedAlignerConfig, QwenForcedAlignerRunner
 from .qwen_voice import QwenVoiceConfig, QwenVoiceDesignRunner
 from .s2pro import S2ProEngineConfig, S2ProModelRunner
 from .stable_audio3 import StableAudio3Runner, T5GemmaTextEncoder
 from .zonos3 import RegisteredVoice, Zonos3SmallRunner, Zonos3Tokenizer
 
 __all__ = [
+    "DepthPro2Runner",
     "Drama3EngineConfig",
     "Drama3ModelRunner",
     "FishAtdSession",
@@ -28,8 +32,14 @@ __all__ = [
     "HaruDuplexRunner",
     "HaruFrameEmission",
     "HaruMeanFlowHead",
+    "HyMT2Config",
+    "HyMT2ModelRunner",
+    "MoGe3Runner",
     "MossEngineConfig",
     "MossModelRunner",
+    "QwenForcedAlignTextProcessor",
+    "QwenForcedAlignerConfig",
+    "QwenForcedAlignerRunner",
     "QwenVoiceConfig",
     "QwenVoiceDesignRunner",
     "RegisteredVoice",

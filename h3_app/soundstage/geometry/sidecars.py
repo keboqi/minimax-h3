@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Collection
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import os
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
@@ -120,6 +123,174 @@ def group_same_size_batches(folder: Path, names: list[str], batch_size: int) -> 
             batches.append(items[start:start + batch_size])
     batches.extend(singles)
     return batches
+
+
+def try_run_h3_serve_geometry(
+    paths: list[Path],
+    target_groups: dict[str, tuple[list[tuple[Path, Path]], str]],
+    *,
+    kind: str,
+    preset: str,
+    model_id: str,
+    model_path: Path,
+    outputs: str,
+    label: str,
+    services,
+    runtime,
+    options: dict | None = None,
+    estimated_footprint_mib: float = 2048.0,
+) -> dict[str, list[dict]] | None:
+    """Run Depth Pro 2 or MoGe-3 natively on `h3-serve` (`/v1/vision/geometry`) and atomically commit sidecars.
+
+    Returns `None` when `h3-serve` geometry is disabled or local weights are not present (allowing callers
+    to fall back cleanly to the ComfyUI node path).
+    """
+    if not paths or not target_groups:
+        return {key: [] for key in target_groups}
+    if os.environ.get("H3_SERVE_GEOMETRY", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    if runtime is None or getattr(runtime, "comfy_dir", None) is None or getattr(runtime, "script_dir", None) is None:
+        return None
+    from h3_app.serve.client import H3ServeSettings, shared_h3_serve
+    from h3_gpu import supports_local_gpu
+
+    cfg = H3ServeSettings.from_environment(runtime)
+    if not cfg.endpoint_url:
+        if not supports_local_gpu("soundstage_geometry"):
+            return None
+        if not model_path.is_file():
+            return None
+        if kind == "depth_pro2":
+            focal_p = Path((options or {}).get("focal_path") or (model_path.parent / "depthpro2_focal.safetensors"))
+            if not focal_p.is_file():
+                return None
+
+    for targets, _noun in target_groups.values():
+        targets[0][0].parent.mkdir(parents=True, exist_ok=True)
+
+    free_gpu = getattr(getattr(services, "execution", None), "free_memory", None)
+    mgr = shared_h3_serve(runtime)
+    mgr.ensure_model_ready(
+        model_id=model_id,
+        kind=kind,
+        model_path=model_path,
+        estimated_footprint_mib=estimated_footprint_mib,
+        free_gpu=free_gpu,
+        options=dict(options or {}),
+        require_triton=False,
+    )
+
+    def _encode_img(p: Path) -> dict[str, str]:
+        return {"image": base64.b64encode(p.read_bytes()).decode("ascii")}
+
+    if len(paths) >= 4:
+        with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+            images_payload = list(pool.map(_encode_img, paths))
+    else:
+        images_payload = [_encode_img(p) for p in paths]
+
+    check_cancelled()
+    resp = mgr.post_json(
+        "/v1/vision/geometry",
+        {
+            "model": model_id,
+            "images": images_payload,
+            "outputs": outputs,
+            "preset": preset,
+        },
+        timeout=getattr(runtime, "generation_timeout", 600),
+    )
+    if int(resp.status_code) >= 400:
+        raise H3Error(f"h3-serve {label} failed (HTTP {resp.status_code}): {resp.text[:400]}")
+    data = resp.json()
+    check_cancelled()
+
+    results: dict[str, list[dict]] = {}
+    for output_key, (targets, noun) in target_groups.items():
+        entries = data.get(output_key) or []
+        if len(entries) != len(paths):
+            raise H3Error(f"{label} batch {noun} output count did not match requested stills.")
+        committed: list[dict] = []
+        with TemporaryDirectory(dir=targets[0][0].parent) as temporary:
+            scratch = Path(temporary)
+            staged_commits = []
+            for entry, (png_target, json_target) in zip(entries, targets, strict=True):
+                b64_png = entry.get("png_base64")
+                meta = entry.get("meta")
+                if not isinstance(b64_png, str) or not b64_png or not isinstance(meta, dict):
+                    raise H3Error(f"{label} output files were incomplete.")
+                stored_meta = {**meta, "png": png_target.name}
+                tmp_png = scratch / png_target.name
+                tmp_json = scratch / json_target.name
+                tmp_png.write_bytes(base64.b64decode(b64_png))
+                tmp_json.write_text(json.dumps(stored_meta, ensure_ascii=False), encoding="utf-8")
+                staged_commits.append((tmp_png, png_target, tmp_json, json_target, stored_meta))
+            for tmp_png, png_target, tmp_json, json_target, stored_meta in staged_commits:
+                tmp_png.replace(png_target)
+                tmp_json.replace(json_target)
+                committed.append({"png": png_target.name, "meta": stored_meta})
+        results[output_key] = committed
+    return results
+
+
+def try_run_moge3_h3_serve(
+    paths: list[Path],
+    target_groups: dict[str, tuple[list[tuple[Path, Path]], str]],
+    *,
+    preset: str,
+    model_filename: str,
+    outputs: str,
+    services,
+    runtime,
+) -> dict[str, list[dict]] | None:
+    comfy_dir = getattr(runtime, "comfy_dir", None)
+    if comfy_dir is None:
+        return None
+    return try_run_h3_serve_geometry(
+        paths,
+        target_groups,
+        kind="moge3",
+        preset=preset,
+        model_id=f"moge3:{preset}",
+        model_path=Path(comfy_dir) / "models" / "moge_3" / model_filename,
+        outputs=outputs,
+        label="MoGe-3",
+        services=services,
+        runtime=runtime,
+        options={"preset": preset},
+        estimated_footprint_mib=2.2 * 1024.0,
+    )
+
+
+def try_run_depth_pro2_h3_serve(
+    paths: list[Path],
+    targets: list[tuple[Path, Path]],
+    *,
+    preset: str,
+    model_filename: str,
+    focal_filename: str,
+    services,
+    runtime,
+) -> list[dict] | None:
+    comfy_dir = getattr(runtime, "comfy_dir", None)
+    if comfy_dir is None:
+        return None
+    dp_dir = Path(comfy_dir) / "models" / "depth_pro_2"
+    served = try_run_h3_serve_geometry(
+        paths,
+        {"depth_maps": (targets, "depth")},
+        kind="depth_pro2",
+        preset=preset,
+        model_id=f"depthpro2:{preset}",
+        model_path=dp_dir / model_filename,
+        outputs="depth",
+        label="Depth Pro 2",
+        services=services,
+        runtime=runtime,
+        options={"preset": preset, "focal_path": str(dp_dir / focal_filename)},
+        estimated_footprint_mib=1.6 * 1024.0,
+    )
+    return served["depth_maps"] if served is not None else None
 
 
 def run_multi_sidecar_graph(

@@ -12,12 +12,11 @@ from pathlib import Path
 import re
 import struct
 import threading
-import time
 from typing import Any, Callable
 
 import numpy as np
 
-from .memory import EngineOverloadedError, ManagedModelRunner, ModelSupervisor
+from .memory import EngineOverloadedError, ModelSupervisor
 from .registry import (
     ModelSpec,
     default_estimated_footprint_mib,
@@ -186,6 +185,22 @@ def build_h3_serve_app(
                 aliases.setdefault("fishaudio/s2-pro", mid)
             if kind == "qwen_voice":
                 for alias_id in ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "qwen-voicedesign"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "qwen_aligner":
+                for alias_id in ("Qwen/Qwen3-ForcedAligner-0.6B", "qwen3-forced-aligner", "qwen-aligner"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "hymt2":
+                for alias_id in ("tencent/Hy-MT2-1.8B", "hy-mt2-1.8b", "hymt2"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "depth_pro2":
+                for alias_id in ("depthpro2", "depth-pro-2"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
+            if kind == "moge3":
+                for alias_id in ("moge3", "moge-3", "moge3-vitg"):
                     if mid != alias_id:
                         aliases.setdefault(alias_id, mid)
             if kind == "stable_audio3":
@@ -371,7 +386,7 @@ def build_h3_serve_app(
         resolved_dir = resolve_local_checkpoint_dir(raw_path, kind=raw_kind)
         if resolved_dir is None:
             p = Path(raw_path).expanduser()
-            if p.is_dir():
+            if p.is_dir() or (raw_kind in {"depth_pro2", "moge3"} and p.is_file()):
                 resolved_dir = p.resolve()
             else:
                 return JSONResponse(
@@ -1091,6 +1106,149 @@ def build_h3_serve_app(
     async def translations_endpoint(request: Request) -> Response:
         return await _handle_audio_to_text(request, task="translate")
 
+    def _resolve_media_source(
+        item: dict[str, Any],
+        label: str,
+        *,
+        path_keys: tuple[str, ...],
+        b64_keys: tuple[str, ...],
+        kind_noun: str,
+    ) -> tuple[Path | bytes | None, JSONResponse | None]:
+        raw_path = next((str(item.get(k) or "").strip() for k in path_keys if str(item.get(k) or "").strip()), "")
+        raw_b64 = next((str(item.get(k) or "").strip() for k in b64_keys if str(item.get(k) or "").strip()), "")
+        if raw_path:
+            p = Path(raw_path)
+            if not media_policy.is_allowed(p):
+                return None, JSONResponse(
+                    status_code=403,
+                    content={"error": {"message": f"{label} {path_keys[0]} is outside allowed_media_dir"}},
+                )
+            if not p.is_file():
+                return None, JSONResponse(
+                    status_code=400,
+                    content={"error": {"message": f"{label} {path_keys[0]} does not exist: {raw_path}"}},
+                )
+            return p.resolve(), None
+        if raw_b64:
+            try:
+                return decode_inline_audio_field(raw_b64), None
+            except Exception as exc:
+                return None, JSONResponse(
+                    status_code=400,
+                    content={"error": {"message": f"Invalid base64 {kind_noun} in {label}: {exc}"}},
+                )
+        return None, JSONResponse(
+            status_code=400,
+            content={"error": {"message": f"{label} requires `{path_keys[0]}` or base64 `{b64_keys[0]}`"}},
+        )
+
+    async def _run_leased_json_call(
+        request: Request,
+        mid: str,
+        fn: Callable[[Any, threading.Event], Any],
+    ) -> Response:
+        try:
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        cancel_ev = threading.Event()
+        watcher, was_disconnected = _start_disconnect_watcher(request, cancel_ev)
+        try:
+            res = await asyncio.to_thread(fn, lease.runner, cancel_ev)
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            raise
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+            lease.release()
+
+        if was_disconnected():
+            return Response(content="", status_code=499)
+        return JSONResponse(res)
+
+    # ------------------------------------------------------------------
+    # Word-Level Forced Alignment (`/v1/audio/align`)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/audio/align")
+    async def align_audio_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"qwen_aligner"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        raw_clips = body.get("clips")
+        raw_lines = body.get("lines")
+        mode = "clips" if isinstance(raw_clips, list) else ("lines" if isinstance(raw_lines, list) else "single")
+
+        clips_payload: list[dict[str, Any]] = []
+        audio_sources: list[Path | bytes | None] = []
+        single_source: Path | bytes | None = None
+
+        if mode == "clips":
+            for idx, item in enumerate(raw_clips):
+                if not isinstance(item, dict):
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": f"clips[{idx}] must be an object"}},
+                    )
+                src, err_resp = _resolve_media_source(
+                    item, f"clips[{idx}]", path_keys=("audio_path", "audio_file"), b64_keys=("audio", "base64"), kind_noun="audio"
+                )
+                if err_resp is not None:
+                    return err_resp
+                clips_payload.append(item)
+                audio_sources.append(src)
+        else:
+            src, err_resp = _resolve_media_source(
+                body, "request", path_keys=("audio_path", "audio_file"), b64_keys=("audio", "base64"), kind_noun="audio"
+            )
+            if err_resp is not None:
+                return err_resp
+            single_source = src
+            if mode == "single":
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": "Provide `clips`, `lines`, or `text` to align"}},
+                    )
+                clips_payload = [
+                    {
+                        "text": text,
+                        "language": str(body.get("language") or ""),
+                        **({"duration": body["duration"]} if body.get("duration") is not None else {}),
+                    }
+                ]
+                audio_sources = [single_source]
+
+        def _exec(runner: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+            if mode == "lines":
+                assert single_source is not None
+                return runner.align_lines_request(
+                    audio_source=single_source,
+                    lines=[str(ln) for ln in raw_lines],
+                    language=str(body.get("language") or ""),
+                    cancel_event=cancel_ev,
+                )
+            return runner.align_words_request(
+                clips=clips_payload,
+                audio_sources=audio_sources,
+                cancel_event=cancel_ev,
+            )
+
+        return await _run_leased_json_call(request, mid, _exec)
+
     # ------------------------------------------------------------------
     # Sound & Music DiT (`/v1/audio/sfx`)
     # ------------------------------------------------------------------
@@ -1133,13 +1291,86 @@ def build_h3_serve_app(
         return JSONResponse(result)
 
     # ------------------------------------------------------------------
+    # Vision Geometry: Depth Pro 2 & MoGe-3 (`/v1/vision/geometry`)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/vision/geometry")
+    async def vision_geometry_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"depth_pro2", "moge3"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        raw_images = body.get("images")
+        image_sources: list[Path | bytes] = []
+        if isinstance(raw_images, list):
+            for idx, item in enumerate(raw_images):
+                if not isinstance(item, dict):
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": f"images[{idx}] must be an object"}},
+                    )
+                src, err_resp = _resolve_media_source(
+                    item, f"images[{idx}]", path_keys=("image_path",), b64_keys=("image", "base64"), kind_noun="image"
+                )
+                if err_resp is not None:
+                    return err_resp
+                assert src is not None
+                image_sources.append(src)
+        else:
+            src, err_resp = _resolve_media_source(
+                body, "request", path_keys=("image_path",), b64_keys=("image", "base64"), kind_noun="image"
+            )
+            if err_resp is not None:
+                return err_resp
+            assert src is not None
+            image_sources.append(src)
+
+        outputs_mode = str(body.get("outputs") or "depth").strip().lower()
+        preset = str(body.get("preset") or "").strip() or None
+        refine_steps = int(body.get("refine_steps", 3))
+
+        return await _run_leased_json_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.estimate_geometry_http(
+                image_sources=image_sources,
+                outputs=outputs_mode,
+                preset=preset,
+                refine_steps=refine_steps,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Text Translation (`/v1/text/translate`)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/text/translate")
+    async def translate_text_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"hymt2"})
+        except ModelKindMismatchError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+
+        return await _run_leased_json_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.translate_lines_http(body, cancel_event=cancel_ev),
+        )
+
+    # ------------------------------------------------------------------
     # Multimodal Chat Completions (`/v1/chat/completions`)
     # ------------------------------------------------------------------
 
     @app.post("/v1/chat/completions")
     async def chat_completions_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
         try:
-            mid = _resolve_model_id(body.get("model"), allowed_kinds={"fish_realtime", "zonos3"})
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"fish_realtime", "zonos3", "hymt2"})
             lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
             runner = lease.runner
         except ModelKindMismatchError as exc:

@@ -1,8 +1,8 @@
 """Unified lightweight single-process multi-model serving engine (`h3-serve`).
 
 Runs Drama 3, MOSS Transcriber, Fish Audio S2-Pro, Qwen3-TTS VoiceDesign,
-Stable Audio 3 Medium, ZONOS3-Small, Fish Realtime1-Mini, and Haru in one
-shared CUDA context using pure PyTorch + Triton + safetensors + tokenizers.
+Qwen3-ForcedAligner-0.6B, Hy-MT2-1.8B, Depth Pro 2, MoGe-3, Stable Audio 3 Medium,
+ZONOS3-Small, Fish Realtime1-Mini, and Haru in one shared CUDA context.
 """
 
 from __future__ import annotations
