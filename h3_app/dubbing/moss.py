@@ -1,9 +1,8 @@
-"""MOSS-Transcribe-Diarize backends for speaker-aware dubbing transcription.
+"""MOSS-Transcribe-Diarize client for speaker-aware dubbing transcription on unified `h3-serve`.
 
-Unified `h3-serve` (`moss_serve`) is the default managed single-process server (~2–4s cold startup,
-dynamic Paged KV Cache starting at ~4.5 GiB VRAM and growing up to 128K tokens / 90 minutes,
-concurrent multi-stream continuous batching, and <0.5s host-RAM sleep/wake).
-The disposable Python worker (`python`) runs a single recording in `diarization-venv` without a persistent server.
+Unified `h3-serve` (`moss_serve`) runs `MossModelRunner` in a single shared CUDA process (~2–4s cold
+startup, dynamic Paged KV Cache starting at ~4.5 GiB VRAM and growing up to 128K tokens / 90 minutes,
+concurrent multi-stream continuous batching, and `<0.5s` pinned-RAM `/sleep` & `/wake_up`).
 """
 
 from __future__ import annotations
@@ -12,7 +11,6 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-import sys
 from typing import Callable
 
 from h3_app.drama3.serving.server import gpu_memory, persist_caches
@@ -25,11 +23,9 @@ DEFAULT_MODEL = "official"
 DOWNLOAD_GB = 1.9
 MAX_SECONDS = 90 * 60
 BACKEND_MOSS_SERVE = "moss_serve"
-BACKEND_PYTHON = "python"
-ALL_BACKENDS = (BACKEND_MOSS_SERVE, BACKEND_PYTHON)
+ALL_BACKENDS = (BACKEND_MOSS_SERVE,)
 BACKEND_LABELS = {
     BACKEND_MOSS_SERVE: "Unified h3-serve (moss-serve)",
-    BACKEND_PYTHON: "Python",
 }
 FAMILY = "dubbing_analyze"
 SEGMENT_START = re.compile(r"\[(?P<start>\d+(?:\.\d+)?)\]\s*\[(?P<speaker>S\d+)\]", re.IGNORECASE)
@@ -188,27 +184,19 @@ def _make_room(settings, *, duration: float = 0.0) -> None:
 
 
 def supported() -> bool:
-    """Whether managed persistent MOSS serving (`h3-serve`) is enabled by default."""
-    return sys.platform.startswith("linux") or bool(os.getenv("H3_MOSS_NATIVE_URL", "").strip())
+    """Whether managed persistent MOSS serving (`h3-serve`) is available on this host."""
+    return (not is_cpu_only()) or bool(os.getenv("H3_MOSS_NATIVE_URL", "").strip())
 
 
 def backends() -> tuple[str, ...]:
-    if not supported():
-        return (BACKEND_PYTHON,)
-    return (BACKEND_MOSS_SERVE, BACKEND_PYTHON)
+    return (BACKEND_MOSS_SERVE,)
 
 
 def resolve_backend(backend: str = "") -> str:
-    available = backends()
     raw = str(backend or "").strip().lower()
-    if raw in {"sglang", "sglang_omni", "sglang-omni", "h3_serve", "h3-serve"}:
-        raw = BACKEND_MOSS_SERVE if BACKEND_MOSS_SERVE in available else available[0]
-    selected = raw or available[0]
-    if selected not in ALL_BACKENDS:
-        raise H3Error(f"Unknown MOSS backend: {selected}.")
-    if selected == BACKEND_MOSS_SERVE and selected not in available and os.name != "nt":
-        raise H3Error("Unified h3-serve MOSS is unavailable on this host. Choose the Python backend here.")
-    return selected
+    if raw in {"", "moss_serve", "moss-serve", "python", "sglang", "sglang_omni", "sglang-omni", "h3_serve", "h3-serve"}:
+        return BACKEND_MOSS_SERVE
+    raise H3Error(f"Unknown MOSS backend: {raw}.")
 
 
 def transcribe(
@@ -222,29 +210,16 @@ def transcribe(
     backend: str = "",
     model: str = "",
 ) -> list[dict]:
-    """Return timed speaker lines from the selected backend."""
+    """Return timed speaker lines from unified `h3-serve`."""
     if not supports_local_gpu("moss_asr"):
         raise H3Error(CPU_ONLY_MESSAGE)
-    selected = resolve_backend(backend)
+    resolve_backend(backend)
     checkpoint = resolve_model(model)
     if duration > MAX_SECONDS:
         raise H3Error(
             f"MOSS transcribes up to {MAX_SECONDS // 60} minutes at once; this source runs "
             f"{duration / 60:.0f}. Use Qwen3-ASR or Gemini, or trim the source."
         )
-    if selected == BACKEND_PYTHON:
-        from . import moss_python
-
-        raw = moss_python.transcribe(
-            runtime,
-            audio,
-            duration=duration,
-            free_gpu=free_gpu,
-            hf_token=hf_token,
-            report=report,
-            model=checkpoint,
-        )
-        return parse_transcript(raw, duration)
 
     from . import moss_native_server
 

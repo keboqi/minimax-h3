@@ -28,7 +28,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from h3_app.dubbing.moss_engine import build_slaney_mel_filters, decode_audio_to_mono_16k
+from h3_app.serve.audio_io import build_slaney_mel_filters, decode_audio_to_mono_16k
 from h3_app.dubbing.tools_worker import (
     AlignmentTimingError,
     aligned_clip_words,

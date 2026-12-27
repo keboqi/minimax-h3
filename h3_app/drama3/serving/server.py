@@ -270,7 +270,6 @@ class SglangOmniServer:
             TRITON_CACHE_DIR=str(cache / "triton"),
             CUDA_CACHE_PATH=str(cache / "cuda"),
             CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
-            FLASHINFER_WORKSPACE_BASE=str(cache / "flashinfer"),
             XDG_CACHE_HOME=str(cache / "xdg"),
         )
         return env

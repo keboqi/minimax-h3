@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -19,19 +20,6 @@ from typing import Any, Callable
 import torch
 import torch.nn.functional as F
 
-from h3_app.drama3.serving.drama3_engine import (
-    BackboneLayerWeights,
-    Drama3EngineConfig,
-    OPENING_ATTEMPTS,
-    OPENING_FRAMES,
-    STALL_DISTINCT,
-    STALL_TAIL,
-    STALL_WINDOW,
-    TowerLayerWeights,
-    build_prompt_prefix_and_suffix,
-    validate_drama3_caller_text,
-    with_speaker_tag,
-)
 from h3_app.serve.codecs.modded_dac import (
     ModdedDACCodec,
     NUM_CODEBOOKS,
@@ -71,6 +59,255 @@ from h3_app.serve.memory import (
     offload_tensor_refs_to_cpu,
     restore_tensor_refs_to_device,
 )
+
+# ---------------------------------------------------------------------------
+# Reference-Bracket-V1 Prompt Constants, Configuration & Layer Containers
+# ---------------------------------------------------------------------------
+
+TTS_INSTRUCTION = "convert the provided text to speech"
+REFERENCE_INSTRUCTION = "convert the provided text to speech reference to the following:"
+MESSAGE_END = "<|im_end|>\n"
+USER_START = "<|im_start|>user\n"
+GENERATION_START = "<|im_start|>assistant\n<|voice|>"
+STRUCTURAL_TOKENS = (
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|voice|>",
+    "<|text|>",
+    "<|interleave|>",
+    "<|semantic:",
+)
+MAX_SPEAKER_ID = 15
+SPEAKER_IDS = frozenset(str(i) for i in range(MAX_SPEAKER_ID + 1))
+SPEAKER_TAG_RE = re.compile(r"<\|speaker:([0-9]+)\|>")
+UNICODE_WHITE_SPACE = "".join(
+    map(
+        chr,
+        (*range(0x9, 0xE), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000),
+    )
+)
+
+STALL_WINDOW = 96
+STALL_DISTINCT = 24
+STALL_TAIL = 10
+OPENING_FRAMES = 54
+OPENING_ATTEMPTS = 2
+
+
+def validate_drama3_caller_text(text: str, location: str = "input") -> None:
+    if not str(text or "").strip(UNICODE_WHITE_SPACE):
+        raise ValueError(f"{location}: text must not be empty")
+    for token in STRUCTURAL_TOKENS:
+        if token in text:
+            raise ValueError(f"{location}: {token} is reserved for the Drama 3 prompt builder")
+    for marker in re.finditer(r"<\|speaker", text):
+        tag = SPEAKER_TAG_RE.match(text, marker.start())
+        if tag is None or tag.group(1) not in SPEAKER_IDS:
+            raise ValueError(
+                f"{location}: speaker tags must be <|speaker:0|>..<|speaker:{MAX_SPEAKER_ID}|> without leading zeros"
+            )
+
+
+def with_speaker_tag(text: str, default_speaker_id: int = 0) -> str:
+    if SPEAKER_TAG_RE.match(text.lstrip(UNICODE_WHITE_SPACE)) is None:
+        return f"<|speaker:{default_speaker_id}|> {text}"
+    return text
+
+
+def build_prompt_prefix_and_suffix(
+    text: str,
+    references: list[tuple[str, torch.Tensor]],
+    encode_ids: Callable[[str], list[int]],
+    *,
+    semantic_start_id: int,
+    num_codebooks: int = NUM_CODEBOOKS,
+) -> tuple[torch.Tensor, torch.Tensor, str]:
+    """Build `(prefix_rows [P, 1+N], suffix_rows [S, 1+N], prefix_cache_key)` in CPU int64."""
+    validate_drama3_caller_text(text, "input")
+
+    prefix_segments: list[str | torch.Tensor] = [
+        "<|im_start|>system\n",
+        REFERENCE_INSTRUCTION if references else TTS_INSTRUCTION,
+    ]
+    hasher = hashlib.sha256()
+    for idx, (transcript, codes) in enumerate(references, 1):
+        loc = f"references.{idx - 1}"
+        validate_drama3_caller_text(transcript, loc)
+        codes_cpu = codes.to(device="cpu", dtype=torch.int64).contiguous()
+        if codes_cpu.ndim != 2 or codes_cpu.shape[0] != num_codebooks or codes_cpu.shape[1] == 0:
+            raise ValueError(f"{loc}: expected [{num_codebooks}, frames] codes, got {tuple(codes_cpu.shape)}")
+        tagged = with_speaker_tag(transcript, 0)
+        body = tagged.lstrip(UNICODE_WHITE_SPACE)
+        lead_tag = SPEAKER_TAG_RE.match(body)
+        assert lead_tag is not None
+        lead_ws = tagged[: len(tagged) - len(body)]
+        norm_transcript = lead_tag.group(0) + lead_ws + body[lead_tag.end() :]
+        header = f"\n\n[Reference {idx}]\nText: {norm_transcript}\nSpeech: "
+        prefix_segments.extend([header, codes_cpu])
+        hasher.update(header.encode("utf-8"))
+        hasher.update(codes_cpu.numpy().tobytes())
+
+    prefix_segments.extend([MESSAGE_END, USER_START])
+    suffix_segments: list[str | torch.Tensor] = [
+        with_speaker_tag(text, 0),
+        MESSAGE_END,
+        GENERATION_START,
+    ]
+
+    def _to_rows(segs: list[str | torch.Tensor]) -> torch.Tensor:
+        parts: list[torch.Tensor] = []
+        for seg in segs:
+            if isinstance(seg, str):
+                ids = torch.tensor(encode_ids(seg), dtype=torch.int64)
+                rows = torch.zeros((ids.numel(), 1 + num_codebooks), dtype=torch.int64)
+                rows[:, 0] = ids
+                parts.append(rows)
+            else:
+                parts.append(torch.cat((seg[:1] + semantic_start_id, seg), dim=0).T.contiguous())
+        return torch.cat(parts, dim=0)
+
+    prefix_rows = _to_rows(prefix_segments)
+    suffix_rows = _to_rows(suffix_segments)
+    prefix_key = hasher.hexdigest()[:24] if references else ""
+    return prefix_rows, suffix_rows, prefix_key
+
+
+@dataclass(frozen=True)
+class Drama3EngineConfig:
+    vocab_size: int
+    hidden_size: int
+    num_layers: int
+    layer_types: tuple[str, ...]
+    num_attention_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rotary_dim: int
+    rope_theta: float
+    rms_norm_eps: float
+    linear_num_key_heads: int
+    linear_num_value_heads: int
+    linear_key_head_dim: int
+    linear_value_head_dim: int
+    linear_conv_kernel: int
+    num_experts: int
+    num_experts_per_tok: int
+    moe_intermediate_size: int
+    shared_expert_intermediate_size: int
+    eos_token_id: int
+    semantic_start_id: int
+    semantic_end_id: int
+    tower_dim: int
+    tower_heads: int
+    tower_kv_heads: int
+    tower_head_dim: int
+    tower_rotary_dim: int
+    tower_rope_base: float
+    tower_intermediate_size: int
+    tower_norm_eps: float
+    tower_shared_layers: int
+    num_codebooks: int
+    codebook_size: int
+    backbone_codebooks: int
+    quant_kind: str  # "nvfp4" | "fp8" | "bf16"
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Drama3EngineConfig":
+        tc = raw["text_config"]
+        adc = raw["audio_decoder_config"]
+        qcfg = raw.get("quantization_config") or {}
+        qmethod = str(qcfg.get("quant_method") or "").lower()
+        qalgo = str(qcfg.get("quant_algo") or "").upper()
+        if qmethod == "modelopt" or "NVFP4" in qalgo:
+            qkind = "nvfp4"
+        elif qmethod in {"bsgemm-moe", "fp8"}:
+            qkind = "fp8"
+        else:
+            qkind = "bf16"
+        rope_params = tc.get("rope_parameters") or {}
+        partial = float(rope_params.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25)))
+        theta = float(rope_params.get("rope_theta", tc.get("rope_theta", 10_000_000.0)))
+        head_dim = int(tc["head_dim"])
+        t_head_dim = int(adc["head_dim"])
+        return cls(
+            vocab_size=int(tc["vocab_size"]),
+            hidden_size=int(tc["hidden_size"]),
+            num_layers=int(tc["num_hidden_layers"]),
+            layer_types=tuple(tc["layer_types"]),
+            num_attention_heads=int(tc["num_attention_heads"]),
+            num_kv_heads=int(tc["num_key_value_heads"]),
+            head_dim=head_dim,
+            rotary_dim=int(round(head_dim * partial)),
+            rope_theta=theta,
+            rms_norm_eps=float(tc.get("rms_norm_eps", 1e-6)),
+            linear_num_key_heads=int(tc["linear_num_key_heads"]),
+            linear_num_value_heads=int(tc["linear_num_value_heads"]),
+            linear_key_head_dim=int(tc["linear_key_head_dim"]),
+            linear_value_head_dim=int(tc["linear_value_head_dim"]),
+            linear_conv_kernel=int(tc.get("linear_conv_kernel_dim", 4)),
+            num_experts=int(tc["num_experts"]),
+            num_experts_per_tok=int(tc["num_experts_per_tok"]),
+            moe_intermediate_size=int(tc["moe_intermediate_size"]),
+            shared_expert_intermediate_size=int(tc["shared_expert_intermediate_size"]),
+            eos_token_id=int(raw["eos_token_id"]),
+            semantic_start_id=int(raw["semantic_start_token_id"]),
+            semantic_end_id=int(raw["semantic_end_token_id"]),
+            tower_dim=int(adc["dim"]),
+            tower_heads=int(adc["n_head"]),
+            tower_kv_heads=int(adc["n_local_heads"]),
+            tower_head_dim=t_head_dim,
+            tower_rotary_dim=int(round(t_head_dim * float(adc.get("rotary_percent", 0.25)))),
+            tower_rope_base=float(adc.get("rope_base", 10_000_000.0)),
+            tower_intermediate_size=int(adc["intermediate_size"]),
+            tower_norm_eps=float(adc.get("norm_eps", 1e-6)),
+            tower_shared_layers=int(adc["shared_enrichment_layers"]),
+            num_codebooks=int(adc["num_codebooks"]),
+            codebook_size=int(adc["vocab_size"]),
+            backbone_codebooks=int(adc.get("vq_backbone_codebooks", 1)),
+            quant_kind=qkind,
+        )
+
+
+@dataclass
+class BackboneLayerWeights:
+    layer_type: str  # "linear_attention" | "full_attention"
+    attn_layer_idx: int
+    input_norm: torch.Tensor
+    post_attn_norm: torch.Tensor
+    in_proj_all: torch.Tensor | None = None
+    conv_weight: torch.Tensor | None = None
+    g_decay: torch.Tensor | None = None
+    dt_bias: torch.Tensor | None = None
+    gdn_norm: torch.Tensor | None = None
+    out_proj: torch.Tensor | None = None
+    qkv_proj: torch.Tensor | None = None
+    q_norm: torch.Tensor | None = None
+    k_norm: torch.Tensor | None = None
+    o_proj: torch.Tensor | None = None
+    router_and_shared_up: torch.Tensor | None = None
+    shared_down_proj: torch.Tensor | None = None
+    w13_packed: torch.Tensor | None = None
+    w13_scale: torch.Tensor | None = None
+    w13_global: torch.Tensor | None = None
+    w2_packed: torch.Tensor | None = None
+    w2_scale: torch.Tensor | None = None
+    w2_global: torch.Tensor | None = None
+
+
+@dataclass
+class TowerLayerWeights:
+    embedding: torch.Tensor
+    enorm: torch.Tensor
+    hnorm: torch.Tensor
+    eh_proj: torch.Tensor
+    attn_norm: torch.Tensor
+    wqkv: torch.Tensor
+    q_norm: torch.Tensor
+    k_norm: torch.Tensor
+    wo: torch.Tensor
+    ffn_norm: torch.Tensor
+    w13: torch.Tensor
+    w2: torch.Tensor
+    final_norm: torch.Tensor
 
 
 @dataclass
@@ -1347,8 +1584,9 @@ class Drama3ModelRunner:
             return CudaStreamContext(self.device, self._codec_stream)
         return nullcontext()
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, Any]:
         return {
+            "quantization": self.cfg.quant_kind,
             "active_streams": int(self._active_streams),
             "queued_requests": int(self._job_queue.qsize()),
             "prefix_cache_size": len(self._prefix_cache),
@@ -1849,6 +2087,10 @@ class Drama3ModelRunner:
             self._job_queue.put(job)
             try:
                 return fut.result(timeout=timeout)
+            except concurrent.futures.CancelledError:
+                if ev.is_set():
+                    return torch.zeros((self.cfg.num_codebooks, 0), dtype=torch.int64)
+                raise
             except BaseException:
                 ev.set()
                 fut.cancel()
@@ -1901,8 +2143,15 @@ class Drama3ModelRunner:
 
 
 __all__ = [
+    "BackboneLayerWeights",
     "Drama3EngineConfig",
     "Drama3ModelRunner",
+    "OPENING_ATTEMPTS",
+    "OPENING_FRAMES",
+    "STALL_DISTINCT",
+    "STALL_TAIL",
+    "STALL_WINDOW",
+    "TowerLayerWeights",
     "build_prompt_prefix_and_suffix",
     "validate_drama3_caller_text",
     "with_speaker_tag",

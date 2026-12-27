@@ -39,22 +39,17 @@ from h3_app.drama3.serving.server import (
     reclaim_audio_tools,
 )
 from h3_app.errors import H3Error
+from h3_app.serve.client import python_supports_h3_serve, resolve_h3_serve_python
 from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, is_cpu_only
-from h3_requirements import (
-    MOSS_NATIVE_READY_MARKER,
-    moss_native_fingerprint,
-    moss_native_install_commands,
-)
 
-from .moss_native import DEFAULT_MOSS_NATIVE_MODEL, DEFAULT_MOSS_NATIVE_PORT
+DEFAULT_MOSS_NATIVE_MODEL = "OpenMOSS-Team/MOSS-Transcribe-Diarize"
+DEFAULT_MOSS_NATIVE_PORT = 8099
 
 # 1.80 GiB BF16 weights + 1.75 GiB initial 256-page KV pool + ~0.95 GiB CUDA context & workspace.
 MOSS_NATIVE_BASE_FOOTPRINT_GIB = 4.5
 MOSS_WEIGHTS_GIB = 1.9
 MOSS_SLEEP_RAM_MARGIN_GIB = 2.0
-
-_PROBED_PYTHON_CACHE: dict[str, bool] = {}
 
 
 def _venv_python_path(venv_dir: Path) -> Path:
@@ -63,70 +58,13 @@ def _venv_python_path(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
-def _python_supports_moss_native(python_bin: str | Path) -> bool:
-    key = os.path.abspath(os.fspath(python_bin))
-    cached = _PROBED_PYTHON_CACHE.get(key)
-    if cached is not None:
-        return cached
-    if not os.path.isfile(key):
-        return False
-
-    required = ("torch", "safetensors", "tokenizers", "fastapi", "uvicorn", "numpy")
-    need_headers = sys.platform.startswith("linux")
-    is_current = key == os.path.abspath(sys.executable)
-    if is_current:
-        has_headers = (not need_headers) or any(
-            bool(sysconfig.get_path(k)) and (Path(sysconfig.get_path(k)) / "Python.h").is_file()
-            for k in ("include", "platinclude")
-        )
-        has_pkgs = all(importlib.util.find_spec(mod) is not None for mod in required)
-        if has_headers and has_pkgs:
-            if "torch" in sys.modules:
-                ok = bool(getattr(sys.modules["torch"].version, "cuda", None))
-            else:
-                spec = importlib.util.find_spec("torch")
-                ver_file = Path(spec.origin).with_name("version.py") if (spec and spec.origin) else None
-                ok = bool(
-                    ver_file
-                    and ver_file.is_file()
-                    and "cuda = None" not in ver_file.read_text(encoding="utf-8", errors="ignore")
-                )
-            if ok:
-                _PROBED_PYTHON_CACHE[key] = True
-                return True
-
-    header_assert = (
-        "; assert any((pathlib.Path(sysconfig.get_path(k) or '') / 'Python.h').is_file() for k in ('include', 'platinclude'))"
-        if need_headers
-        else ""
-    )
-    probe = (
-        "import pathlib, sysconfig, torch, safetensors, tokenizers, fastapi, uvicorn, numpy; "
-        f"assert bool(torch.version.cuda){header_assert}"
-    )
-    try:
-        subprocess.run(
-            [key, "-c", probe],
-            env=worker_env.worker_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-            check=True,
-        )
-        ok = True
-    except (OSError, subprocess.SubprocessError):
-        ok = False
-    _PROBED_PYTHON_CACHE[key] = ok
-    return ok
-
-
 def resolve_moss_native_python(
     script_dir: Path,
     data_dir: Path,
     *,
     report: Callable[[str], None] = lambda _m: None,
 ) -> Path:
-    """Return the CUDA Python interpreter for `moss-serve` (host/drama3-serve reuse or fallback venv)."""
+    """Return the CUDA Python interpreter for `h3-serve` MOSS (supporting `H3_MOSS_NATIVE_*` overrides)."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
     explicit_py = os.getenv("H3_MOSS_NATIVE_PYTHON", "").strip()
@@ -137,39 +75,13 @@ def resolve_moss_native_python(
         raise H3Error(f"Configured H3_MOSS_NATIVE_PYTHON does not exist: {explicit_py}")
 
     explicit_venv = os.getenv("H3_MOSS_NATIVE_VENV", "").strip()
-    if not explicit_venv:
-        if _python_supports_moss_native(sys.executable):
-            return Path(os.path.abspath(sys.executable))
-        # Zero-install reuse of `drama3-serve`'s fallback venv if already present on disk
-        for cand_venv in (
-            os.getenv("H3_DRAMA3_NATIVE_VENV", "").strip(),
-            str(Path(script_dir) / ".venvs" / "drama3-serve"),
-        ):
-            if not cand_venv:
-                continue
-            cand_py = _venv_python_path(Path(cand_venv))
-            if _python_supports_moss_native(cand_py):
-                return Path(os.path.abspath(cand_py))
-
     if explicit_venv:
-        venv_dir = Path(os.path.abspath(explicit_venv))
-    elif os.getenv("H3_MODAL_COMMIT_VOLUME", "").strip():
-        venv_dir = Path(os.path.abspath(Path(data_dir) / "venv"))
-    else:
-        venv_dir = Path(os.path.abspath(Path(script_dir) / ".venvs" / "moss-serve"))
-
-    return worker_env.prepare_venv(
-        venv_dir,
-        Path(data_dir) / "native_install.log",
-        name="moss_serve",
-        label="MOSS (Native moss-serve)",
-        fingerprint=moss_native_fingerprint(),
-        ready_marker=MOSS_NATIVE_READY_MARKER,
-        install_commands=moss_native_install_commands,
-        timeout=1800,
-        env=worker_env.compiler_env(),
-        report=report,
-    )
+        cand_py = _venv_python_path(Path(os.path.abspath(explicit_venv)))
+        if cand_py.is_file():
+            return cand_py
+    if python_supports_h3_serve(sys.executable, require_triton=False):
+        return Path(os.path.abspath(sys.executable))
+    return resolve_h3_serve_python(script_dir, data_dir, require_triton=False, report=report)
 
 
 @dataclass(frozen=True)

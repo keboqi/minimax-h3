@@ -130,7 +130,13 @@ class WorkerGateTests(unittest.TestCase):
                 mgr.run_request({}, runtime=Mock(), free_gpu=None, release_hook=lambda _: None)
 
     def test_cohere_transcribe_has_local_gpu_capability(self) -> None:
-        self.assertEqual(cohere_transcribe._MANAGER.spec.local_gpu_capability, "cohere_transcribe")
+        self.assertTrue(h3_gpu.supports_local_gpu("cohere_transcribe", {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "1"}))
+        with TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "a.wav"
+            wav.write_bytes(b"RIFF")
+            with patch.dict(os.environ, {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "0", "H3_SERVE_URL": ""}, clear=False):
+                with self.assertRaises(H3Error):
+                    cohere_transcribe.transcribe(Mock(), wav, free_gpu=lambda: None)
 
 
 class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
@@ -167,28 +173,13 @@ class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "1"}, clear=False):
             with self.assertRaises(H3Error):
-                kandinsky_imagesr._worker_for(Mock(), precision="w4a8", free_gpu=None)
+                kandinsky_imagesr._prepare_local_runtime(Mock(), precision="w4a8")
             with TemporaryDirectory() as tmp:
                 rt = Mock(output_dir=Path(tmp), comfy_dir=Path(tmp), script_dir=Path(tmp))
-                with patch.object(kandinsky_imagesr.audio_tools, "prepare", return_value=Path("python")), \
+                with patch("h3_app.serve.client.resolve_h3_serve_python", return_value=Path("python")), \
                         patch.object(kandinsky_imagesr, "_has_comfy_kitchen", return_value=False):
                     with self.assertRaises(H3Error):
-                        kandinsky_imagesr._worker_for(rt, precision="int8", free_gpu=None)
-
-    def test_worker_protocol_echoes_request_id(self) -> None:
-        import io
-        import json
-
-        fake_stdin = io.StringIO(json.dumps({"id": 7, "op": "unload"}) + "\n")
-        fake_stdout = io.StringIO()
-        fake_stderr = io.StringIO()
-        with patch("sys.stdin", fake_stdin), patch("sys.stdout", fake_stdout), patch("sys.stderr", fake_stderr):
-            kandinsky_imagesr_worker.serve("models")
-        lines = [json.loads(line) for line in fake_stdout.getvalue().splitlines() if line.strip()]
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[0]["ready"])
-        self.assertEqual(lines[1]["id"], 7)
-        self.assertTrue(lines[1]["ok"])
+                        kandinsky_imagesr._prepare_local_runtime(rt, precision="int8")
 
     def test_media_kandinsky_flash_local_gpu_uses_runtime_config(self) -> None:
         import json
@@ -379,30 +370,25 @@ class LocalStudioCapabilitiesTests(unittest.TestCase):
             finally:
                 JOBS.store = prev_store
 
-    def test_moss_transcribe_runs_on_local_studio_and_evicts_peer_workers(self) -> None:
-        from h3_app.dubbing import moss, moss_python
+    def test_moss_transcribe_runs_on_local_studio_via_h3_serve(self) -> None:
+        from h3_app.dubbing import moss, moss_native_server
 
+        fake_srv = Mock()
+        fake_srv.transcribe.return_value = {"segments": [{"start": 0.0, "end": 1.2, "text": "[S01]Hello local studio."}]}
+        rt = Mock()
+        rt.comfy_dir = Path("/tmp/ComfyUI")
+        rt.script_dir = Path("/tmp")
         with patch.dict(os.environ, {"H3_LOCAL_STUDIO": "1", "H3_LOCAL_GPU": "auto", "H3_COMFY_ENABLED": "0"}, clear=False), \
                 patch.object(h3_gpu, "detect_local_gpu", return_value=("NVIDIA GeForce RTX 3080 Ti", 12288)), \
-                patch.object(moss, "supported", return_value=False), \
-                patch.object(moss_python, "transcribe", return_value="[0.0][S01]Hello local studio.[1.2]") as run_py:
-            lines = moss.transcribe(Mock(), Path("clip.wav"), duration=1.2, free_gpu=None)
-        run_py.assert_called_once()
+                patch.object(moss, "ensure_model"), \
+                patch.object(moss, "_make_room"), \
+                patch.object(moss_native_server, "shared_native_server", return_value=fake_srv):
+            lines = moss.transcribe(rt, Path("clip.wav"), duration=1.2, free_gpu=lambda: None)
+        fake_srv.ensure_ready.assert_called_once()
+        fake_srv.transcribe.assert_called_once_with(Path("clip.wav"))
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["speaker"], "S01")
         self.assertEqual(lines[0]["text"], "Hello local studio.")
-
-        events: list[str] = []
-        gpu_runtime.register_local_gpu_worker("test_moss_peer", lambda: events.append("evict_peer"))
-        try:
-            with patch.object(moss_python.server, "gpu_memory", side_effect=[(2000.0, 12288.0, ""), (2000.0, 12288.0, ""), (10000.0, 12288.0, "")]), \
-                    patch.object(moss, "release_all", side_effect=lambda: events.append("moss_release")), \
-                    patch.object(moss_python.tools, "stop", side_effect=lambda: events.append("tools_stop")):
-                moss_python._make_room(5.0, None)
-            self.assertEqual(events, ["moss_release", "evict_peer"])
-        finally:
-            with gpu_runtime._RELEASERS_LOCK:
-                gpu_runtime._LOCAL_WORKERS.pop("test_moss_peer", None)
 
 
 if __name__ == "__main__":

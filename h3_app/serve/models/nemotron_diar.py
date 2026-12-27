@@ -29,7 +29,7 @@ from h3_app.dubbing.diarization_worker import (
     derive_exclusive_turns_from_logits,
     detect_overlaps,
 )
-from h3_app.dubbing.moss_engine import build_slaney_mel_filters, decode_audio_to_mono_16k
+from h3_app.serve.audio_io import build_slaney_mel_filters, decode_audio_to_mono_16k
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.models._common import (
     offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,

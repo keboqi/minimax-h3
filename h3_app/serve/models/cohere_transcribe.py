@@ -34,9 +34,10 @@ from h3_app.dubbing.cohere_transcribe_worker import (
     SAMPLE_RATE,
     join_chunk_texts,
     normalize_transcript_mode,
+    normalize_word_chunks,
     resolve_language,
 )
-from h3_app.dubbing.moss_engine import build_slaney_mel_filters, decode_audio_to_mono_16k
+from h3_app.serve.audio_io import build_slaney_mel_filters, decode_audio_to_mono_16k
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.models._common import (
     offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,
@@ -674,25 +675,26 @@ class CohereAsrV2Module(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _split_audio_chunks_energy(
+def _split_audio_chunks_energy_with_offsets(
     waveform: torch.Tensor,
     *,
     sampling_rate: int = SAMPLE_RATE,
     max_audio_clip_s: float = 35.0,
     overlap_chunk_second: float = 5.0,
     min_energy_window_samples: int = 1600,
-) -> list[torch.Tensor]:
+) -> list[tuple[torch.Tensor, float, float]]:
+    total = int(waveform.shape[0])
+    sr_f = float(sampling_rate)
     fast_thresh = max(0.0, max_audio_clip_s - overlap_chunk_second)
-    if waveform.shape[0] / float(sampling_rate) <= fast_thresh:
-        return [waveform]
+    if total / sr_f <= fast_thresh:
+        return [(waveform, 0.0, total / sr_f)] if total > 0 else []
     chunk_size = max(1, int(round(max_audio_clip_s * sampling_rate)))
     ctx_size = max(1, int(round(overlap_chunk_second * sampling_rate)))
-    total = int(waveform.shape[0])
-    chunks: list[torch.Tensor] = []
+    chunks: list[tuple[torch.Tensor, float, float]] = []
     idx = 0
     while idx < total:
         if idx + chunk_size >= total:
-            chunks.append(waveform[idx:total])
+            chunks.append((waveform[idx:total], idx / sr_f, total / sr_f))
             break
         s0 = max(idx, idx + chunk_size - ctx_size)
         s1 = min(idx + chunk_size, total)
@@ -710,9 +712,51 @@ def _split_audio_chunks_energy(
                     min_e = e
                     split_pt = s0 + i
         split_pt = max(idx + 1, min(split_pt, total))
-        chunks.append(waveform[idx:split_pt])
+        chunks.append((waveform[idx:split_pt], idx / sr_f, split_pt / sr_f))
         idx = split_pt
-    return [c for c in chunks if c.shape[0] > 0]
+    return [(c, s, e) for c, s, e in chunks if c.shape[0] > 0]
+
+
+def _split_audio_chunks_energy(
+    waveform: torch.Tensor,
+    *,
+    sampling_rate: int = SAMPLE_RATE,
+    max_audio_clip_s: float = 35.0,
+    overlap_chunk_second: float = 5.0,
+    min_energy_window_samples: int = 1600,
+) -> list[torch.Tensor]:
+    return [
+        c
+        for c, _s, _e in _split_audio_chunks_energy_with_offsets(
+            waveform,
+            sampling_rate=sampling_rate,
+            max_audio_clip_s=max_audio_clip_s,
+            overlap_chunk_second=overlap_chunk_second,
+            min_energy_window_samples=min_energy_window_samples,
+        )
+    ]
+
+
+def _is_chinese_or_japanese_char(char: str) -> bool:
+    cp = ord(char)
+    return (
+        (0x4E00 <= cp <= 0x9FFF)
+        or (0x3400 <= cp <= 0x4DBF)
+        or (0x20000 <= cp <= 0x2A6DF)
+        or (0x2A700 <= cp <= 0x2B73F)
+        or (0x2B820 <= cp <= 0x2CEAF)
+        or (0x2B740 <= cp <= 0x2B81F)
+        or (0xF900 <= cp <= 0xFAFF)
+        or (0x2F800 <= cp <= 0x2FA1F)
+        or (0x3040 <= cp <= 0x30FF)
+        or (0x31F0 <= cp <= 0x31FF)
+        or (0xFF66 <= cp <= 0xFF9F)
+    )
+
+
+def _is_chinese_or_japanese_script(text: str) -> bool:
+    letters = [ch for ch in text if unicodedata.category(ch).startswith("L")]
+    return 2 * sum(_is_chinese_or_japanese_char(ch) for ch in letters) > len(letters)
 
 
 def place_word_boundaries(
@@ -825,6 +869,8 @@ class CohereTranscribeRunner:
         encode_fn: Callable[[str], list[int]],
         decode_fn: Callable[[list[int]], str],
         token_to_id_fn: Callable[[str], int | None],
+        tokenizer: Any | None = None,
+        alignment_tokenizer: Any | None = None,
         device: torch.device | str = "cuda:0",
         dtype: torch.dtype | None = None,
         model_id: str = DEFAULT_COHERE_TRANSCRIBE_MODEL_ID,
@@ -835,6 +881,8 @@ class CohereTranscribeRunner:
         self.encode_fn = encode_fn
         self.decode_fn = decode_fn
         self.token_to_id_fn = token_to_id_fn
+        self.tokenizer = tokenizer
+        self.alignment_tokenizer = alignment_tokenizer
         self.model_id = model_id
         self.device = torch.device(device)
         if dtype is not None:
@@ -949,16 +997,37 @@ class CohereTranscribeRunner:
 
         cfg = CohereAsrV2Config.from_dir(folder)
 
-        if encode_fn is None or decode_fn is None or token_to_id_fn is None:
+        tok = None
+        align_tok = None
+        try:
             from tokenizers import Tokenizer
 
-            tok = Tokenizer.from_file(str(folder / "tokenizer.json"))
+            tok_path = folder / "tokenizer.json"
+            if tok_path.is_file():
+                try:
+                    tok = Tokenizer.from_file(str(tok_path))
+                except Exception:
+                    tok = None
+            align_tok_path = folder / "alignment_tokenizer" / "tokenizer.json"
+            if align_tok_path.is_file():
+                try:
+                    align_tok = Tokenizer.from_file(str(align_tok_path))
+                except Exception:
+                    align_tok = None
+        except Exception:
+            pass
+
+        if encode_fn is None or decode_fn is None or token_to_id_fn is None:
+            if tok is None:
+                from tokenizers import Tokenizer
+
+                tok = Tokenizer.from_file(str(folder / "tokenizer.json"))
             if encode_fn is None:
-                encode_fn = lambda s: list(tok.encode(s, add_special_tokens=False).ids)
+                encode_fn = lambda s, _t=tok: list(_t.encode(s, add_special_tokens=False).ids)
             if decode_fn is None:
-                decode_fn = lambda ids: tok.decode([int(i) for i in ids], skip_special_tokens=True)
+                decode_fn = lambda ids, _t=tok: _t.decode([int(i) for i in ids], skip_special_tokens=True)
             if token_to_id_fn is None:
-                token_to_id_fn = lambda s: tok.token_to_id(s)
+                token_to_id_fn = lambda s, _t=tok: _t.token_to_id(s)
 
         stamp(f"DMA-streaming Cohere Transcribe 2.0 ({cfg.enc_num_layers}L enc + {cfg.dec_num_layers}L dec)")
         module = CohereAsrV2Module(cfg)
@@ -989,6 +1058,8 @@ class CohereTranscribeRunner:
             encode_fn=encode_fn,
             decode_fn=decode_fn,
             token_to_id_fn=token_to_id_fn,
+            tokenizer=tok,
+            alignment_tokenizer=align_tok,
             device=dev,
             dtype=prec,
             model_id=model_id,
@@ -1054,17 +1125,141 @@ class CohereTranscribeRunner:
         start_id = self.token_to_id_fn("▁")
         if start_id is None:
             start_id = self.cfg.decoder_start_token_id
-        lang_tag = f"<|{language_code}|>" if language_code else "<|lang_auto|>"
+        if language_code:
+            lang_candidates: tuple[str, ...] = (f"<|{language_code}|>",)
+        else:
+            lang_candidates = ("<|unklang|>", "<|lang_auto|>")
         mode_tag = "<|clean|>" if transcript_mode == "clean" else "<|verbatim|>"
         prompt_ids = [int(start_id)]
-        for tok_str in ("<|startofcontext|>", "<|startoftranscript|>", lang_tag, mode_tag):
+        for tok_str in ("<|startofcontext|>", "<|startoftranscript|>"):
             tid = self.token_to_id_fn(tok_str)
             if tid is not None:
                 prompt_ids.append(int(tid))
+        for lang_tag in lang_candidates:
+            tid = self.token_to_id_fn(lang_tag)
+            if tid is not None:
+                prompt_ids.append(int(tid))
+                break
+        mode_tid = self.token_to_id_fn(mode_tag)
+        if mode_tid is not None:
+            prompt_ids.append(int(mode_tid))
         if len(prompt_ids) == 1:
             # Fallback to encoding text if special tokens are not in synthetic test vocabs
             prompt_ids.extend(self.encode_fn(f"{language_code or 'auto'} {transcript_mode}"))
         return prompt_ids
+
+    def _split_words_for_alignment(self, text: str, *, no_space: bool) -> list[str]:
+        if self.tokenizer is None:
+            return [ch for ch in text if not ch.isspace()] if no_space else text.split()
+        dec = getattr(self.tokenizer, "decoder", None)
+        if no_space:
+            pieces = list(self.tokenizer.encode(text, add_special_tokens=False).tokens)
+        else:
+            from tokenizers import pre_tokenizers
+
+            splitter = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="never", split=True)
+            norm = getattr(self.tokenizer, "normalizer", None)
+            normalized = norm.normalize_str(text) if norm is not None else text
+            pieces = [w for w, _ in splitter.pre_tokenize_str(normalized)]
+        out: list[str] = []
+        for piece in pieces:
+            if dec is not None:
+                out.append(dec.decode([piece]))
+            else:
+                out.append(piece.replace("▁", " ").strip() or piece)
+        return out
+
+    def _align_row_words(
+        self,
+        text: str,
+        language_code: str | None,
+        ts_logits_1d: torch.Tensor,
+        wb_logits_1d: torch.Tensor | None,
+        valid_mel_frames: int,
+    ) -> list[dict[str, Any]]:
+        if not text or self.alignment_tokenizer is None or valid_mel_frames <= 0:
+            return []
+        try:
+            from torchaudio.functional import forced_align, merge_tokens
+        except Exception:
+            return []
+
+        blank_id = self.alignment_tokenizer.token_to_id("▁")
+        if blank_id is None:
+            blank_id = int(ts_logits_1d.shape[-1]) - 1
+
+        no_space = language_code in _NO_SPACE_LANGS or (
+            language_code is None and _is_chinese_or_japanese_script(text)
+        )
+        words_with_labels: list[tuple[str, list[int]]] = []
+        for word in self._split_words_for_alignment(text, no_space=no_space):
+            folded = unicodedata.normalize("NFKC", word).casefold()
+            lbls = [
+                int(lbl)
+                for lbl in self.alignment_tokenizer.encode(folded, add_special_tokens=False).ids
+                if int(lbl) != int(blank_id)
+            ]
+            words_with_labels.append((word, lbls))
+
+        labels = [lbl for _, w_lbls in words_with_labels for lbl in w_lbls]
+        if not labels:
+            return []
+        repeats = sum(a == b for a, b in zip(labels, labels[1:]))
+        sub = self.cfg.enc_subsampling_factor
+        num_frames = min(int(ts_logits_1d.shape[0]), -(-int(valid_mel_frames) // sub))
+        split = next((parts for parts in (1, 2) if num_frames * parts >= len(labels) + repeats), None)
+        if split is None or num_frames <= 0:
+            return []
+
+        log_probs = ts_logits_1d[:num_frames].detach().float().log_softmax(-1).cpu()
+        if split > 1:
+            log_probs = log_probs.repeat_interleave(split, dim=0)
+        try:
+            frame_labels, frame_scores = forced_align(
+                log_probs[None], torch.tensor([labels], dtype=torch.long), blank=int(blank_id)
+            )
+            step = sub // split
+            label_spans = [
+                (span.start * step, span.end * step)
+                for span in merge_tokens(frame_labels[0], frame_scores[0], blank=int(blank_id))
+            ]
+        except Exception:
+            return []
+
+        span_iter = iter(label_spans)
+        word_spans: list[tuple[str, int, int]] = []
+        for word, w_lbls in words_with_labels:
+            spans = [next(span_iter) for _ in w_lbls]
+            if spans:
+                word_spans.append((word, spans[0][0], spans[-1][1]))
+        if not word_spans:
+            return []
+
+        hop_duration = self.cfg.hop_length / float(self.cfg.sampling_rate)
+        ctc_timed = [
+            (word, start * hop_duration, min(end, valid_mel_frames) * hop_duration)
+            for word, start, end in word_spans
+        ]
+        timed = ctc_timed
+        if wb_logits_1d is not None and valid_mel_frames > 0:
+            wb_slice = wb_logits_1d[: min(int(wb_logits_1d.shape[0]), valid_mel_frames)]
+            if wb_slice.shape[0] > 0:
+                scores = F.logsigmoid(wb_slice.detach().float()).cpu().numpy().astype(np.float64)
+                scores = np.concatenate([scores, scores[-1:]], axis=0)
+                boundaries = place_word_boundaries(
+                    scores[:, 0],
+                    scores[:, 1],
+                    [(float(st), float(en)) for _, st, en in word_spans],
+                    window=48.0,
+                    penalty=0.05,
+                    min_duration=6,
+                )
+                if boundaries is not None and len(boundaries) == len(word_spans):
+                    timed = [
+                        (word, st * hop_duration, en * hop_duration)
+                        for (word, _, _), (st, en) in zip(word_spans, boundaries)
+                    ]
+        return [{"text": w, "timestamp": (round(st, 2), round(en, 2))} for w, st, en in timed]
 
     @torch.inference_mode()
     def _generate_batch(
@@ -1140,6 +1335,7 @@ class CohereTranscribeRunner:
         *,
         language: str | None = None,
         transcript_mode: str = DEFAULT_TRANSCRIPT_MODE,
+        align_words: bool = False,
         max_new_tokens: int = 1024,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
@@ -1148,7 +1344,7 @@ class CohereTranscribeRunner:
             raise ValueError(f"Unsupported Cohere Transcribe 2.0 language: {language!r}")
         mode = normalize_transcript_mode(transcript_mode)
         wav_t = torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32))
-        chunks = _split_audio_chunks_energy(
+        chunk_specs = _split_audio_chunks_energy_with_offsets(
             wav_t,
             sampling_rate=self.cfg.sampling_rate,
             max_audio_clip_s=self.cfg.max_audio_clip_s,
@@ -1156,29 +1352,65 @@ class CohereTranscribeRunner:
             min_energy_window_samples=self.cfg.min_energy_window_samples,
         )
         prompt_ids = self._build_decoder_prompt_ids(lang_code, mode)
+        want_align = bool(align_words and self.module.alignment_head is not None and self.alignment_tokenizer is not None)
 
         with self._state_lock:
             self._active_requests += 1
         try:
             chunk_texts: list[str] = []
+            all_words: list[dict[str, Any]] = []
+            out_chunks: list[dict[str, Any]] = []
             with self._lock:
                 if self._sleeping:
                     raise RuntimeError("CohereTranscribeRunner is sleeping; wake_up() before inference")
-                for b0 in range(0, len(chunks), self.max_batch_size):
+                for b0 in range(0, len(chunk_specs), self.max_batch_size):
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    sub = chunks[b0 : b0 + self.max_batch_size]
-                    feats, mask = self._extract_features(sub)
-                    seqs, _ = self._generate_batch(feats, mask, prompt_ids, max_new_tokens=max_new_tokens)
-                    for ids in seqs:
-                        chunk_texts.append(self.decode_fn(ids).strip())
+                    sub_specs = chunk_specs[b0 : b0 + self.max_batch_size]
+                    sub_wavs = [c for c, _s, _e in sub_specs]
+                    feats, mask = self._extract_features(sub_wavs)
+                    seqs, align_out = self._generate_batch(
+                        feats,
+                        mask,
+                        prompt_ids,
+                        max_new_tokens=max_new_tokens,
+                        return_alignment=want_align,
+                    )
+                    valid_lens = mask.sum(-1).tolist()
+                    for local_i, ids in enumerate(seqs):
+                        c_text = self.decode_fn(ids).strip()
+                        chunk_texts.append(c_text)
+                        _, c_start, c_end = sub_specs[local_i]
+                        c_words: list[dict[str, Any]] = []
+                        if want_align and align_out is not None and c_text:
+                            ts_logits, wb_logits = align_out
+                            raw_chunks = self._align_row_words(
+                                c_text,
+                                lang_code,
+                                ts_logits[local_i],
+                                wb_logits[local_i] if wb_logits is not None else None,
+                                int(valid_lens[local_i]),
+                            )
+                            c_words = normalize_word_chunks(raw_chunks, offset=c_start, duration_limit=c_end)
+                            all_words.extend(c_words)
+                        if align_words:
+                            out_chunks.append({
+                                "start": round(c_start, 3),
+                                "end": round(c_end, 3),
+                                "text": c_text,
+                                "words": c_words,
+                            })
             with self._state_lock:
                 self._total_transcriptions += 1
-            return {
+            res: dict[str, Any] = {
                 "text": join_chunk_texts(chunk_texts, lang_code),
                 "language": lang_code or "",
                 "transcript_mode": mode,
             }
+            if align_words:
+                res["words"] = all_words
+                res["chunks"] = out_chunks
+            return res
         finally:
             with self._state_lock:
                 self._active_requests = max(0, self._active_requests - 1)
@@ -1191,6 +1423,7 @@ class CohereTranscribeRunner:
         clips: list[dict[str, Any]] | None = None,
         language: str | None = None,
         transcript_mode: str = DEFAULT_TRANSCRIPT_MODE,
+        align_words: bool = False,
         max_new_tokens: int = 1024,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
@@ -1203,7 +1436,11 @@ class CohereTranscribeRunner:
                 if raw is None and clip.get("audio_path"):
                     raw = Path(clip["audio_path"]).read_bytes()
                 if not raw:
-                    out_clips.append({"text": "", "language": ""})
+                    empty: dict[str, Any] = {"text": "", "language": ""}
+                    if align_words or clip.get("align_words"):
+                        empty["words"] = []
+                        empty["chunks"] = []
+                    out_clips.append(empty)
                     continue
                 samples, _dur = decode_audio_to_mono_16k(raw)
                 out_clips.append(
@@ -1211,6 +1448,7 @@ class CohereTranscribeRunner:
                         samples,
                         language=clip.get("language", language),
                         transcript_mode=str(clip.get("transcript_mode", transcript_mode) or DEFAULT_TRANSCRIPT_MODE),
+                        align_words=bool(clip.get("align_words", align_words)),
                         max_new_tokens=int(clip.get("max_new_tokens", max_new_tokens)),
                         cancel_event=cancel_event,
                     )
@@ -1227,6 +1465,7 @@ class CohereTranscribeRunner:
             samples,
             language=language,
             transcript_mode=transcript_mode,
+            align_words=align_words,
             max_new_tokens=max_new_tokens,
             cancel_event=cancel_event,
         )

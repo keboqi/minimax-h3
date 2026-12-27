@@ -114,14 +114,9 @@ class TestDiarizationWorkerHelpers(unittest.TestCase):
             ],
         )
 
-    def test_requirements_fingerprint_and_install_commands(self):
-        fp = h3_requirements.diarization_fingerprint()
-        self.assertEqual(len(fp), 64)
-        cmds = h3_requirements.diarization_install_commands(Path("/opt/h3/diarization-venv"))
-        self.assertEqual(cmds[0][:2], ["uv", "venv"])
-        self.assertTrue(any(h3_requirements.COHERE_TRANSCRIBE_TRANSFORMERS_REF in part for cmd in cmds for part in cmd))
-        self.assertTrue(any("pyannote.audio>=4.0,<5" in part for cmd in cmds for part in cmd))
-        self.assertTrue(any("Nemotron3DiarizationProcessor" in part and "Pipeline" in part for cmd in cmds for part in cmd))
+    def test_requirements_model_repo_pins(self):
+        self.assertEqual(h3_requirements.NEMOTRON_DIARIZATION_MODEL_REPO, diarization_worker.NEMOTRON_DIARIZATION_MODEL_ID)
+        self.assertEqual(h3_requirements.WESPEAKER_MODEL_REPO, diarization_worker.WESPEAKER_MODEL_ID)
 
 
 class TestWordAttributionAndLines(unittest.TestCase):

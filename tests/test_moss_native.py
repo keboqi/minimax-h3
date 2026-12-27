@@ -19,11 +19,14 @@ import wave
 
 import numpy as np
 
-from h3_app.dubbing import moss, moss_native, moss_native_server
+from h3_app.dubbing import moss, moss_native_server
+from h3_app.serve.app import build_h3_serve_app, parse_multipart_form_data
+from h3_app.serve.memory import ModelSupervisor
+from h3_app.serve.registry import is_complete_checkpoint_dir, resolve_local_checkpoint_dir
 from h3_requirements import (
-    MOSS_NATIVE_READY_MARKER,
-    moss_native_fingerprint,
-    moss_native_install_commands,
+    DRAMA3_NATIVE_READY_MARKER,
+    drama3_native_fingerprint,
+    drama3_native_install_commands,
 )
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -34,7 +37,8 @@ if HAS_TORCH:
     import torch
     import torch.nn.functional as F
 
-    from h3_app.dubbing import moss_engine, moss_kernels
+    from h3_app.serve import kernels as moss_kernels
+    from h3_app.serve.models import moss as moss_engine
 
 
 def _make_pcm16_wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
@@ -77,10 +81,10 @@ class MossNativeServerConfigTests(unittest.TestCase):
     """Pure-Python configuration, checkpoint discovery, multipart parser, and server lifecycle tests."""
 
     def test_moss_native_requirements_and_commands(self):
-        self.assertEqual(len(moss_native_fingerprint()), 64)
-        linux_cmds = moss_native_install_commands(Path("/opt/h3/moss-serve"))
+        self.assertEqual(len(drama3_native_fingerprint()), 64)
+        linux_cmds = drama3_native_install_commands(Path("/opt/h3/h3-serve"))
         self.assertTrue(any("--managed-python" in cmd for cmd in linux_cmds))
-        self.assertIn(MOSS_NATIVE_READY_MARKER, "h3-moss-serve-ready.txt")
+        self.assertIn(DRAMA3_NATIVE_READY_MARKER, "h3-drama3-serve-ready.txt")
 
     def test_checkpoint_discovery_supports_indexed_and_single_safetensors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,12 +94,12 @@ class MossNativeServerConfigTests(unittest.TestCase):
             ja_dir.mkdir(parents=True)
             (ja_dir / "config.json").write_text("{}", encoding="utf-8")
             (ja_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
-            self.assertFalse(moss_native.is_complete_moss_dir(ja_dir))
+            self.assertFalse(is_complete_checkpoint_dir(ja_dir, "moss"))
             (ja_dir / "model.safetensors").write_bytes(b"stub")
-            self.assertTrue(moss_native.is_complete_moss_dir(ja_dir))
+            self.assertTrue(is_complete_checkpoint_dir(ja_dir, "moss"))
             self.assertEqual(
-                moss_native.resolve_cached_moss_dir(
-                    "jaykwok/MOSS-Transcribe-Diarize-JA-NSFW", extra_roots=(root,)
+                resolve_local_checkpoint_dir(
+                    "jaykwok/MOSS-Transcribe-Diarize-JA-NSFW", kind="moss", extra_roots=(root,)
                 ),
                 ja_dir.resolve(),
             )
@@ -109,10 +113,10 @@ class MossNativeServerConfigTests(unittest.TestCase):
                 json.dumps({"weight_map": {"w": "model-00000-of-00001.safetensors"}}),
                 encoding="utf-8",
             )
-            self.assertFalse(moss_native.is_complete_moss_dir(off_dir))
+            self.assertFalse(is_complete_checkpoint_dir(off_dir, "moss"))
             (off_dir / "model-00000-of-00001.safetensors").write_bytes(b"stub")
-            self.assertTrue(moss_native.is_complete_moss_dir(off_dir))
-            self.assertEqual(moss_native.resolve_cached_moss_dir(off_dir), off_dir.resolve())
+            self.assertTrue(is_complete_checkpoint_dir(off_dir, "moss"))
+            self.assertEqual(resolve_local_checkpoint_dir(off_dir, kind="moss"), off_dir.resolve())
 
     def test_zero_dependency_multipart_parser_extracts_fields_and_file(self):
         boundary = "----MossBoundary987654"
@@ -129,7 +133,7 @@ class MossNativeServerConfigTests(unittest.TestCase):
             "Content-Type: audio/wav\r\n\r\n"
         ).encode("utf-8") + wav_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-        fields, files = moss_native.parse_multipart_form_data(
+        fields, files = parse_multipart_form_data(
             body, f"multipart/form-data; boundary={boundary}"
         )
         self.assertEqual(fields["response_format"], "verbose_json")
@@ -156,17 +160,10 @@ class MossNativeServerConfigTests(unittest.TestCase):
                 self.assertIn("--max-streams", cmd)
                 self.assertIn(str(ja_cfg.model_dir), cmd)
 
-    def test_moss_backends_prioritize_moss_serve_on_linux(self):
-        with patch.object(moss, "supported", return_value=True):
-            self.assertEqual(
-                moss.backends(),
-                (moss.BACKEND_MOSS_SERVE, moss.BACKEND_PYTHON),
-            )
-            self.assertEqual(moss.resolve_backend(""), moss.BACKEND_MOSS_SERVE)
-            self.assertEqual(moss.resolve_backend("sglang"), moss.BACKEND_MOSS_SERVE)
-
-        with patch.object(moss, "supported", return_value=False):
-            self.assertEqual(moss.backends(), (moss.BACKEND_PYTHON,))
+    def test_moss_backends_normalize_legacy_names_to_unified_h3_serve(self):
+        self.assertEqual(moss.backends(), (moss.BACKEND_MOSS_SERVE,))
+        for legacy_name in ("", "moss_serve", "python", "sglang", "sglang_omni", "h3-serve"):
+            self.assertEqual(moss.resolve_backend(legacy_name), moss.BACKEND_MOSS_SERVE)
 
     def test_transcribe_batch_fans_out_across_native_server(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -411,7 +408,7 @@ class MossNativeEngineParityTests(unittest.TestCase):
         seq_embeds[ids_t == cfg.audio_token_id] = adapted
 
         # 3. Full uncached causal Qwen3 forward at each greedy decode step
-        cos_t, sin_t = moss_kernels.build_rope_cache(2048, cfg.head_dim, cfg.rope_theta)
+        cos_t, sin_t = moss_kernels.build_rope_cache(2048, cfg.head_dim, cfg.rope_theta, torch.device("cpu"))
         generated: list[int] = []
         first_logits: torch.Tensor | None = None
         gqa_group = cfg.num_attention_heads // cfg.num_kv_heads
@@ -631,20 +628,23 @@ class MossNativeEngineParityTests(unittest.TestCase):
                 decode_fn=decode_fn,
             )
             try:
-                app = moss_native.build_moss_app(
-                    engine,
-                    model_id="jaykwok/MOSS-Transcribe-Diarize-JA-NSFW",
-                    allowed_media_dir=media_dir,
+                sup = ModelSupervisor(device="cpu")
+                mid = "jaykwok/MOSS-Transcribe-Diarize-JA-NSFW"
+                engine.model_id = mid
+                sup.register_runner(mid, engine)
+                app = build_h3_serve_app(
+                    sup,
+                    model_kinds={mid: "moss"},
+                    allowed_media_dirs=[media_dir],
+                    restrict_media_paths=True,
                 )
                 client = TestClient(app)
 
                 h = client.get("/health").json()
                 self.assertEqual(h["status"], "ok")
                 self.assertFalse(h["sleeping"])
-                self.assertEqual(
-                    client.get("/v1/models").json()["data"][0]["id"],
-                    "jaykwok/MOSS-Transcribe-Diarize-JA-NSFW",
-                )
+                model_ids = [m["id"] for m in client.get("/v1/models").json()["data"]]
+                self.assertIn(mid, model_ids)
 
                 # 1. OpenAI multipart/form-data verbose_json (exact contract used by MossNativeServer)
                 r_mp = client.post(
@@ -686,14 +686,10 @@ class MossNativeEngineParityTests(unittest.TestCase):
                 )
                 self.assertEqual(r_b64.status_code, 200)
 
-                # 4. Sleep / Wake HTTP endpoints
+                # 4. Sleep / Auto-Wake / Wake HTTP endpoints on unified h3-serve
                 self.assertTrue(client.post("/sleep").json()["is_sleeping"])
                 self.assertTrue(client.get("/is_sleeping").json()["is_sleeping"])
-                self.assertEqual(
-                    client.post("/v1/audio/transcriptions", json={"audio_path": str(allowed_wav)}).status_code,
-                    503,
-                )
-                self.assertFalse(client.post("/wake_up").json()["is_sleeping"])
+                # Next request through ModelSupervisor auto-wakes the runner seamlessly
                 self.assertEqual(
                     client.post(
                         "/v1/audio/transcriptions",
@@ -701,6 +697,9 @@ class MossNativeEngineParityTests(unittest.TestCase):
                     ).status_code,
                     200,
                 )
+                self.assertFalse(client.get("/is_sleeping").json()["is_sleeping"])
+                self.assertTrue(client.post("/sleep").json()["is_sleeping"])
+                self.assertFalse(client.post("/wake_up").json()["is_sleeping"])
             finally:
                 engine.stop()
 

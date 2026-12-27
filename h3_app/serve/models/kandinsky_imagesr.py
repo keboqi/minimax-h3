@@ -26,11 +26,11 @@ import torch.nn.functional as F
 from h3_app.imaging.kandinsky_imagesr_worker import (
     DEFAULT_PRECISION,
     FLUX_SCALE_FACTOR,
-    _build_models,
-    _infer_flash_layout,
-    _wavelet_color_transfer,
+    build_models as _build_models,
     compute_sigma,
+    infer_flash_layout as _infer_flash_layout,
     normalize_precision,
+    wavelet_color_transfer as _wavelet_color_transfer,
 )
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.models._common import (

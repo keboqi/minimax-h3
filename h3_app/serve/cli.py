@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> None:
             page_cached = is_file_page_cached(probe_shard)
             fast_ok = os.environ.get("H3_SERVE_FAST_STARTUP", "1").strip().lower() not in {"0", "false", "no", "off"}
             if fast_ok and not page_cached and sys.platform.startswith("linux"):
-                prefetcher = ColdPrefetcher(cand_dir, early_cache_dir, compile_cache_dir=early_compile_dir)
+                prefetcher = ColdPrefetcher([cand_dir], early_cache_dir, compile_cache_dir=early_compile_dir)
 
     try:
         import torch
@@ -123,7 +123,7 @@ def main(argv: list[str] | None = None) -> None:
             default_estimated_footprint_mib,
             infer_model_kind,
             register_model_spec,
-            resolve_local_checkpoint_dir,
+            resolve_checkpoint_target,
         )
 
         args = parse_args(raw_argv)
@@ -168,13 +168,9 @@ def main(argv: list[str] | None = None) -> None:
         model_kinds: dict[str, str] = {}
         eager_ids: list[str] = []
         for idx, (raw_kind, model_id, raw_path) in enumerate(raw_specs):
-            resolved_dir = resolve_local_checkpoint_dir(raw_path, kind=raw_kind)
+            resolved_dir = resolve_checkpoint_target(raw_path, kind=raw_kind)
             if resolved_dir is None:
-                p = Path(raw_path).expanduser()
-                if p.is_dir():
-                    resolved_dir = p.resolve()
-                else:
-                    raise SystemExit(f"[h3-serve] Checkpoint directory is incomplete or missing: {raw_path}")
+                raise SystemExit(f"[h3-serve] Checkpoint directory is incomplete or missing: {raw_path}")
             kind = raw_kind or infer_model_kind(model_id, resolved_dir)
             opts: dict[str, object] = {
                 "cuda_graphs": not args.no_cuda_graphs,

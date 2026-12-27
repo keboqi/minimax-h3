@@ -276,13 +276,15 @@ class ColdPrefetcher:
 
     def __init__(
         self,
-        model_dirs: list[Path] | tuple[Path, ...] = (),
+        model_dirs: Path | list[Path] | tuple[Path, ...] = (),
         cache_dir: Path | None = None,
         *,
         compile_cache_dir: Path | None = None,
         stage1_workers: int | None = None,
         stage2_workers: int = 8,
     ) -> None:
+        if isinstance(model_dirs, Path):
+            model_dirs = (model_dirs,)
         self.stop_event = threading.Event()
         self.stage1_bytes = 0
         self.stage2_bytes = 0

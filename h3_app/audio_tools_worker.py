@@ -7,10 +7,8 @@ and Kandinsky ImageSR 2.0 Flash.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import sys
-import traceback
 
 VOICE_DESIGN_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 STABLE_AUDIO_ID = "stabilityai/stable-audio-3-medium"
@@ -144,33 +142,11 @@ def patch_stable_audio_config(model_config: dict, model_dir: Path) -> dict:
     return model_config
 
 
-def _serve(models_dir: str) -> None:
-    del models_dir
-    out = sys.__stdout__
-    sys.stdout = sys.stderr
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        req_id = req.get("id")
-        try:
-            op = req.get("op")
-            raise ValueError(f"Unsupported audio_tools_worker op {op!r}; VoiceDesign and Stable Audio 3 run in h3-serve.")
-        except Exception as exc:
-            tb = traceback.format_exception_only(type(exc), exc)[-1].strip()
-            out.write(json.dumps({"id": req_id, "ok": False, "error": tb}) + "\n")
-            out.flush()
-
-
 def main(argv: list[str]) -> None:
     if len(argv) == 3 and argv[0] == "download":
         download(argv[1], argv[2])
         return
-    if len(argv) == 2 and argv[0] == "serve":
-        _serve(argv[1])
-        return
-    raise SystemExit("Usage: audio_tools_worker.py download <model> <models_dir> | serve <models_dir>")
+    raise SystemExit("Usage: audio_tools_worker.py download <model> <models_dir>")
 
 
 if __name__ == "__main__":

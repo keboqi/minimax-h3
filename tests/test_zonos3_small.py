@@ -1877,9 +1877,11 @@ def test_voice_design_auto_edge_trim_over_background_noise_and_optional_voice_is
     rt, server = native_design_server
     rate = 44100
 
-    # 1. Verify Voice Isolator worker is upgraded to `inworld/voice-isolator-v1.5` (v1.5.0)
+    # 1. Verify Voice Isolator v1.5 runs natively on unified `h3-serve` (`inworld/voice-isolator-v1.5`)
+    from h3_app.serve.models.voice_isolator import DEFAULT_VOICE_ISOLATOR_MODEL_ID
+
     assert tools_worker.VOICE_ISOLATOR_REPO == "inworld/voice-isolator-v1.5"
-    assert any("inworld-voice-isolation==1.5.0" in req for req in DUB_TOOLS_REQUIREMENTS)
+    assert DEFAULT_VOICE_ISOLATOR_MODEL_ID == "inworld/voice-isolator-v1.5"
 
     # 2. Auto-trim long beginning/ending silence even when slight (-36 dBFS) background hiss + edge click exist
     rng = np.random.default_rng(123)

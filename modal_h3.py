@@ -71,15 +71,10 @@ LOCAL_PROMPTS = LOCAL / "prompts"
 
 DATA = PurePosixPath("/data")
 DRAMA3_SERVING_DATA = DATA / "drama3-serving"
-# Shared Lip-Sync (MuseTalk / LatentSync / TBDub) + Kandinsky ImageSR 2.0 Flash venv.
+# Lip-Sync (MuseTalk / LatentSync / TBDub) isolated venv.
 AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 LIP_SYNC_VENV = AUDIO_TOOLS_VENV
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
-# Shared Transformers 5.24+ speech analysis venv (Cohere Transcribe 2.0 + Nemotron/Pyannote Diarization + MOSS Python).
-DIARIZATION_VENV = ROOT / "diarization-venv"
-COHERE_TRANSCRIBE_VENV = DIARIZATION_VENV
-MOSS_PYTHON_VENV = DIARIZATION_VENV
-UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
 VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
@@ -180,12 +175,6 @@ from h3_requirements import (  # noqa: E402
     DUB_TOOLS_READY_MARKER,
     dub_tools_fingerprint,
     dub_tools_install_commands,
-    DIARIZATION_READY_MARKER,
-    diarization_fingerprint,
-    diarization_install_commands,
-    UNLIMITED_SVG_READY_MARKER,
-    unlimited_svg_fingerprint,
-    unlimited_svg_install_commands,
     VIDU_S3_READY_MARKER,
     vidu_s3_fingerprint,
     vidu_s3_install_commands,
@@ -698,28 +687,20 @@ image = image.run_commands(
     f"echo {nemotron_fingerprint()} > {(NEMOTRON_VENV / NEMOTRON_READY_MARKER).as_posix()}",
 )
 
-# Lip-Sync (MuseTalk 1.5 / LatentSync 1.6 / TBDub) and Kandinsky ImageSR 2.0 Flash share one
-# cached layer (`audio-tools-venv`). VoiceDesign and Stable Audio 3 Medium run in unified `h3-serve`.
+# Lip-Sync (MuseTalk 1.5 / LatentSync 1.6 / TBDub) cached layer (`audio-tools-venv`).
+# VoiceDesign, Stable Audio 3 Medium, Kandinsky ImageSR 2.0 Flash, and Unlimited-SVG run in unified `h3-serve`.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in audio_tools_install_commands(AUDIO_TOOLS_VENV)),
     f"echo {audio_tools_fingerprint()} > "
     f"{(AUDIO_TOOLS_VENV / AUDIO_TOOLS_READY_MARKER).as_posix()}",
 )
 
-# Dub & Translate's audio-separator, OmniVAD, Qwen3-ASR and Hy-MT: qwen-asr's own
-# Transformers pin keeps them in an isolated interpreter. Weights download on first use.
+# Dub & Translate's audio-separator, OmniVAD, and SR-CorrNet DSP layer (`dub-tools-venv`).
+# Qwen3-ASR, Qwen3-ForcedAligner, Hy-MT2, and Inworld Voice Isolator v1.5 run in unified `h3-serve`.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in dub_tools_install_commands(DUB_TOOLS_VENV)),
     f"echo {dub_tools_fingerprint()} > "
     f"{(DUB_TOOLS_VENV / DUB_TOOLS_READY_MARKER).as_posix()}",
-)
-
-# Baidu Unlimited-SVG requires transformers==4.46.3, so it runs in an isolated
-# environment beside ComfyUI. Model weights download lazily on first use.
-image = image.run_commands(
-    *(shlex.join(command) for command in unlimited_svg_install_commands(UNLIMITED_SVG_VENV)),
-    f"echo {unlimited_svg_fingerprint()} > "
-    f"{(UNLIMITED_SVG_VENV / UNLIMITED_SVG_READY_MARKER).as_posix()}",
 )
 
 # Shengshu Vidu S3 (Avatar + Editing) requires Python 3.14 + cp314 attention wheels,
@@ -749,13 +730,6 @@ image = image.run_commands(
     ),
     *(shlex.join(command) for command in basalt_venv_install_commands(BASALT_DIR)),
     f"echo {basalt_fingerprint('linux-x64', BASALT_VERSION)} > {(BASALT_DIR / BASALT_READY_MARKER).as_posix()}",
-)
-
-# Unified Transformers 5.24+ speech analysis layer: Cohere Transcribe 2.0 (`cohere_asr_v2`),
-# Nemotron 3 Diarization + Pyannote + WeSpeaker, and MOSS-Transcribe-Diarize Python fallback.
-image = image.run_commands(
-    *(shlex.join(command) for command in diarization_install_commands(DIARIZATION_VENV)),
-    f"echo {diarization_fingerprint()} > {(DIARIZATION_VENV / DIARIZATION_READY_MARKER).as_posix()}",
 )
 
 def with_project_tailscale(image, secret_name, secret_env="H3_MODAL_TAILSCALE_SECRET"):
@@ -914,11 +888,7 @@ def service_env() -> dict[str, str]:
             "H3_DRAMA3_CACHE": (MODELS / "drama3_cache").as_posix(),
             "H3_AUDIO_TOOLS_VENV": AUDIO_TOOLS_VENV.as_posix(),
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
-            "H3_MOSS_PYTHON_VENV": MOSS_PYTHON_VENV.as_posix(),
-            "H3_COHERE_TRANSCRIBE_VENV": COHERE_TRANSCRIBE_VENV.as_posix(),
-            "H3_DIARIZATION_VENV": DIARIZATION_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
-            "H3_UNLIMITED_SVG_VENV": UNLIMITED_SVG_VENV.as_posix(),
             "H3_VIDU_S3_VENV": VIDU_S3_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),

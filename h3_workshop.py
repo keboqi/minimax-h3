@@ -823,10 +823,6 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
             diarization_worker.NEMOTRON_DIARIZATION_MODEL_ID,
             "NVIDIA Nemotron 3 Diarization (up to 8 speakers)",
         ),
-        "dubbing_pyannote_diarization": _dubbing_hf_spec(
-            diarization_worker.DIARIZATION_MODEL_ID,
-            "Pyannote Speaker Diarization Community-1 (gated)",
-        ),
         "dubbing_wespeaker": _dubbing_hf_spec(
             diarization_worker.WESPEAKER_MODEL_ID,
             "WeSpeaker ResNet34-LM speaker voice embeddings",

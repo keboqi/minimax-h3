@@ -447,41 +447,36 @@ class WorkerHelperTests(unittest.TestCase):
             legacy_srv.ensure_ready.assert_called_once()
             legacy_srv.release.assert_called_once()
 
-    def test_moss_python_routes_and_preserves_timestamps_and_speakers(self):
-        from h3_app.dubbing import moss_native_server, moss_python
+    def test_moss_legacy_backends_normalize_to_h3_serve_and_preserve_transcript_keys(self):
+        from h3_app.dubbing import moss_native_server
 
         runtime = runtime_for(Path("/tmp/h3"))
         audio = Path("speech.wav")
         free_gpu = lambda: None
-        with patch.object(moss, "supported", return_value=False), \
-                patch.object(moss_native_server, "shared_native_server") as server, \
-                patch.object(moss_python, "transcribe", return_value="[0.2][S02]Hello.[1.6]") as python:
-            lines = moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu)
+        fake_srv = unittest.mock.Mock()
+        fake_srv.transcribe.return_value = {"segments": [{"start": 0.2, "end": 1.6, "text": "[S02]Hello."}]}
+        with patch.object(moss, "supports_local_gpu", return_value=True), \
+                patch.object(moss_native_server, "shared_native_server", return_value=fake_srv) as server_fn, \
+                patch.object(moss, "ensure_model"), \
+                patch.object(moss, "_make_room"):
+            lines = moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, backend="python")
             self.assertEqual(lines, [{"start": 0.2, "end": 1.6, "speaker": "S02", "text": "Hello."}])
-            python.assert_called_once_with(runtime, audio, duration=2.0, free_gpu=free_gpu,
-                                           hf_token=None, report=unittest.mock.ANY, model=moss.resolve_model())
             moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, model="ja-nsfw")
-            self.assertEqual(python.call_args.kwargs["model"], moss.resolve_model("ja-nsfw"))
+            self.assertEqual(server_fn.call_args.args[0].model_repo, moss.resolve_model("ja-nsfw").repo)
             with self.assertRaisesRegex(H3Error, "Unknown MOSS backend"):
                 moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, backend="invalid_backend")
-            server.assert_not_called()
 
-    def test_moss_python_transcript_key_leaves_older_sglang_results_reusable(self):
         request = pipeline.AnalyzeRequest("speech.wav", pipeline=pipeline.PIPELINE_MOSS)
         python_request = pipeline.AnalyzeRequest("speech.wav", pipeline=pipeline.PIPELINE_MOSS,
-                                                 moss_backend=moss.BACKEND_PYTHON)
+                                                 moss_backend="python")
         japanese_request = pipeline.AnalyzeRequest("speech.wav", pipeline=pipeline.PIPELINE_MOSS,
                                                    moss_model="ja-nsfw")
-        with patch.object(moss, "supported", return_value=True):
-            old_key = json.loads(pipeline._transcript_key(request))
-            self.assertNotIn("backend", old_key)
-            self.assertEqual(old_key["model"], f"{moss.MODEL_REPO}@{moss.MODEL_REVISION[:12]}")
-            self.assertEqual(json.loads(pipeline._transcript_key(python_request)),
-                             {**old_key, "backend": moss.BACKEND_PYTHON})
-            self.assertEqual(json.loads(pipeline._transcript_key(japanese_request)),
-                             {**old_key, "model": moss.resolve_model("ja-nsfw").identity})
-        with patch.object(moss, "supported", return_value=False):
-            self.assertEqual(pipeline._transcript_key(request), pipeline._transcript_key(python_request))
+        old_key = json.loads(pipeline._transcript_key(request))
+        self.assertNotIn("backend", old_key)
+        self.assertEqual(old_key["model"], f"{moss.MODEL_REPO}@{moss.MODEL_REVISION[:12]}")
+        self.assertEqual(pipeline._transcript_key(request), pipeline._transcript_key(python_request))
+        self.assertEqual(json.loads(pipeline._transcript_key(japanese_request)),
+                         {**old_key, "model": moss.resolve_model("ja-nsfw").identity})
 
     def test_other_jobs_stop_the_worker(self):
         with patch.object(tools, "stop") as stop:

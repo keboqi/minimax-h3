@@ -28,6 +28,7 @@ from typing import Callable
 import requests
 
 from h3_app.errors import H3Error
+from h3_app.serve.client import python_supports_h3_serve
 from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, default_drama3_checkpoint, gpu_profile, is_a100, is_cpu_only
 from h3_requirements import (
@@ -36,8 +37,6 @@ from h3_requirements import (
     drama3_native_install_commands,
 )
 
-from . import checkpoint
-from .drama3_native import DEFAULT_DRAMA3_NATIVE_PORT
 from .server import (
     CHECKPOINTS,
     CUDA_CACHE_MAXSIZE_BYTES,
@@ -49,62 +48,16 @@ from .server import (
     SpeechRequestError,
 )
 
+DEFAULT_DRAMA3_NATIVE_PORT = 8097
+
 NATIVE_CHECKPOINTS = ("nvfp4", "fp8")
 # KV pool (46 KiB/token * 32k tokens ≈ 1.44 GiB) + 30-layer GatedDeltaNet state (16 streams ≈ 0.96 GiB)
 # + folded Modded-DAC codec (~1.0 GiB) + VoicePrefixCache + CUDA graph pool (~1.3 GiB).
 NATIVE_HEADROOM_GIB = 4.7
 
-_PROBED_PYTHON_CACHE: dict[str, bool] = {}
-
 
 def _python_supports_drama3_native(python_bin: str | Path) -> bool:
-    # Preserve venv symlinks (`.../venv/bin/python`) via `abspath` instead of `.resolve()`,
-    # because `.resolve()` dereferences into the base Python dir and loses `pyvenv.cfg` / `site-packages`!
-    key = os.path.abspath(os.fspath(python_bin))
-    cached = _PROBED_PYTHON_CACHE.get(key)
-    if cached is not None:
-        return cached
-    is_current = key == os.path.abspath(sys.executable)
-    if is_current:
-        # Fast in-process check (<1 ms): avoids spawning a throwaway subprocess that cold-imports
-        # `torch + triton + fastapi + uvicorn` (6-10s on fresh Modal container filesystems) twice!
-        required = ("torch", "triton", "safetensors", "tokenizers", "fastapi", "uvicorn", "numpy")
-        has_headers = any(
-            bool(sysconfig.get_path(k)) and (Path(sysconfig.get_path(k)) / "Python.h").is_file()
-            for k in ("include", "platinclude")
-        )
-        has_pkgs = all(importlib.util.find_spec(mod) is not None for mod in required)
-        if has_headers and has_pkgs:
-            if "torch" in sys.modules:
-                ok = bool(getattr(sys.modules["torch"].version, "cuda", None))
-            else:
-                # Confirm CUDA build via `torch/version.py` without importing `libtorch_cuda.so` into Gradio
-                spec = importlib.util.find_spec("torch")
-                ver_file = Path(spec.origin).with_name("version.py") if (spec and spec.origin) else None
-                ok = bool(ver_file and ver_file.is_file() and "cuda = None" not in ver_file.read_text(encoding="utf-8", errors="ignore"))
-            if ok:
-                _PROBED_PYTHON_CACHE[key] = True
-                return True
-
-    probe = (
-        "import pathlib, sysconfig, torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy; "
-        "assert bool(torch.version.cuda); "
-        "assert any((pathlib.Path(sysconfig.get_path(k) or '') / 'Python.h').is_file() for k in ('include', 'platinclude'))"
-    )
-    try:
-        subprocess.run(
-            [key, "-c", probe],
-            env=worker_env.worker_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-            check=True,
-        )
-        ok = True
-    except (OSError, subprocess.SubprocessError):
-        ok = False
-    _PROBED_PYTHON_CACHE[key] = ok
-    return ok
+    return python_supports_h3_serve(python_bin, require_triton=True)
 
 
 def resolve_drama3_native_python(
@@ -360,25 +313,6 @@ class Drama3NativeServer(SglangOmniServer):
         self._log = self.log_path.open("ab", buffering=0)
         command = self.command()
         env = self.server_env()
-        self._checkpoint_helper = None
-        self._checkpoint_baseline = 0
-        is_modal_container = bool(os.getenv("H3_MODAL_COMMIT_VOLUME", "").strip())
-        if (
-            not SNAPSHOT_CAPTURE.is_set()
-            and not is_modal_container
-            and self.cuda_checkpoint
-            and settings.sleep_mode == "auto"
-            and not self._sleep_disabled
-        ):
-            try:
-                helper, ipc = checkpoint.prepare_helper(settings.cache_dir)
-                self._checkpoint_baseline = checkpoint.device_memory()[0]
-                self._checkpoint_helper = helper
-                if ipc:
-                    command = [str(helper), "--launch-job", *command]
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, requests.RequestException) as exc:
-                self._sleep_disabled = True
-                self.log_line(f"Sleep unavailable; using fast stop/restart: {exc}")
         self._uncertain_request = False
         self.log_line(f"Starting {self.label} ({settings.pin.repo}): {' '.join(command)}")
         from .server import StartupTimeline

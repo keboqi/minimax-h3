@@ -485,19 +485,20 @@ class HybridRecurrentPool:
 
 
 def offload_tensor_refs_to_cpu(
-    refs: list[tuple[Any, str]],
+    refs: Any,
     device: torch.device,
     *,
     pin: bool = True,
+    sync_and_empty_cache: bool = True,
 ) -> float:
-    """Move `(owner_obj, attr_name)` GPU tensors to (pinned) host RAM; return offloaded GiB."""
+    """Move `(owner_obj, attr_name_or_index)` GPU tensors to (pinned) host RAM; return offloaded GiB."""
     cpu_dev = torch.device("cpu")
     use_pin = bool(pin and device.type == "cuda")
     seen_ptrs: dict[int, torch.Tensor] = {}
     moved_bytes = 0
     for obj, attr in refs:
         t = obj[attr] if isinstance(attr, int) else getattr(obj, attr, None)
-        if not torch.is_tensor(t):
+        if not torch.is_tensor(t) or t.device.type == "cpu":
             continue
         ptr = t.data_ptr()
         cached = seen_ptrs.get(ptr)
@@ -519,19 +520,24 @@ def offload_tensor_refs_to_cpu(
             obj[attr] = cpu_t
         else:
             setattr(obj, attr, cpu_t)
-    if device.type == "cuda":
+    if sync_and_empty_cache and device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
     return moved_bytes / float(1 << 30)
 
 
-def restore_tensor_refs_to_device(refs: list[tuple[Any, str]], device: torch.device) -> None:
-    """Stream `(owner_obj, attr_name)` tensors from pinned host RAM back to `device` asynchronously."""
+def restore_tensor_refs_to_device(
+    refs: Any,
+    device: torch.device,
+    *,
+    sync: bool = True,
+) -> None:
+    """Stream `(owner_obj, attr_name_or_index)` tensors from pinned host RAM back to `device` asynchronously."""
     non_blocking = device.type == "cuda"
     seen_ptrs: dict[int, torch.Tensor] = {}
     for obj, attr in refs:
         t = obj[attr] if isinstance(attr, int) else getattr(obj, attr, None)
-        if not torch.is_tensor(t):
+        if not torch.is_tensor(t) or t.device == device:
             continue
         ptr = t.data_ptr()
         cached = seen_ptrs.get(ptr)
@@ -547,7 +553,7 @@ def restore_tensor_refs_to_device(refs: list[tuple[Any, str]], device: torch.dev
             obj[attr] = gpu_t
         else:
             setattr(obj, attr, gpu_t)
-    if non_blocking:
+    if sync and non_blocking and torch.cuda.is_available():
         torch.cuda.synchronize(device)
 
 

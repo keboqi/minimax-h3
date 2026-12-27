@@ -1,14 +1,14 @@
 """Managed single-process `h3-serve` daemon & HTTP/WebSocket client (`h3_app.serve.client`).
 
 Coordinates one local `h3-serve` daemon (`127.0.0.1:8090` default, or remote `H3_SERVE_URL`)
-across all 8 consolidated models so switching between Drama 3, MOSS, S2-Pro, Qwen3-TTS VoiceDesign,
-Stable Audio 3, ZONOS3-Small, Fish Realtime1-Mini, and Haru reuses a single CUDA context with
-`<0.5s` pinned-RAM `/sleep` & `/wake_up`.
+across all 22 registered audio, speech, vision, translation, and duplex model runners so switching
+models reuses a single CUDA context with `<0.5s` pinned-RAM `/sleep` & `/wake_up`.
 """
 
 from __future__ import annotations
 
 import atexit
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -63,7 +63,9 @@ H3_SERVE_FAMILIES = frozenset({
     "soundstage_depth",
     "soundstage_normal",
     "kandinsky_imagesr_flash",
+    "unlimited_svg",
     "cohere_transcribe",
+    "diarization",
     "voice_design",
     "stable_audio",
     "zonos3",
@@ -603,6 +605,28 @@ class H3ServeManager:
                 json=payload,
                 timeout=timeout or self.settings.request_timeout,
             )
+        finally:
+            with self._active_lock:
+                self._active_requests -= 1
+
+    @contextlib.contextmanager
+    def post_json_stream(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ):
+        with self._active_lock:
+            self._active_requests += 1
+        try:
+            with self.http().post(
+                f"{self.base_url}{path}",
+                json=payload,
+                timeout=timeout or self.settings.request_timeout,
+                stream=True,
+            ) as resp:
+                yield resp
         finally:
             with self._active_lock:
                 self._active_requests -= 1

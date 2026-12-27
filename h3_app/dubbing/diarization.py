@@ -8,6 +8,7 @@ matching against registered character voices in the shared Voice Library).
 
 from __future__ import annotations
 
+import base64
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import permutations
@@ -22,17 +23,12 @@ import threading
 import time
 from typing import Any, Callable
 
-from h3_app import audio_tools
+import numpy as np
+
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
-from h3_app.workers import env as worker_env
-from h3_app.workers.resident import ResidentWorker, WorkerSlot
+from h3_app.serve.audio_io import decode_audio_to_mono_16k, encode_pcm16_wav
 from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
-from h3_requirements import (
-    DIARIZATION_READY_MARKER as READY_MARKER,
-    diarization_fingerprint as fingerprint,
-    diarization_install_commands as install_commands,
-)
 
 from . import diarization_worker as layout, nemotron, segments as segment_tools, tools, tools_worker
 from .pcm import FITTED_AUDIO_RATE as RATE, read_slice, write_wav
@@ -40,7 +36,6 @@ from .pcm import FITTED_AUDIO_RATE as RATE, read_slice, write_wav
 LOG = logging.getLogger(__name__)
 LABEL = "Speaker diarization & WeSpeaker"
 FAMILY = tools.FAMILY_ANALYZE
-WORKER = Path(__file__).with_name("diarization_worker.py")
 BACKEND_NEMOTRON = layout.BACKEND_NEMOTRON
 BACKENDS = layout.BACKENDS
 DEFAULT_BACKEND = layout.DEFAULT_BACKEND
@@ -71,7 +66,9 @@ OVERLAP_WINDOW_BATCH = 3
 VOICE_GROUP_ALL = ""
 DEFAULT_IDENTITY_SCOPE = "default"
 
-_SLOT = WorkerSlot()
+_STATE_LOCK = threading.Lock()
+_LOADED_MODELS: set[str] = set()
+_LAST_RUNTIME = None
 _BANK_LOCK = threading.Lock()
 _SAFE_SCOPE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -99,56 +96,208 @@ def models_dir(runtime) -> Path:
     return (runtime.comfy_dir / "models").resolve()
 
 
-def prepare(runtime, log: Path, *, report=None) -> Path:
-    venv = Path(os.getenv("H3_DIARIZATION_VENV") or runtime.script_dir / "h3" / "diarization-venv")
-    return worker_env.prepare_venv(
-        venv,
-        log,
-        name="Pyannote & WeSpeaker",
-        label=LABEL,
-        fingerprint=fingerprint(),
-        ready_marker=READY_MARKER,
-        install_commands=install_commands,
-        timeout=2400,
-        report=report,
-    )
-
-
 def stop() -> bool:
-    """Exit the resident diarization worker; returns True if one was running."""
-    return _SLOT.stop()
+    """Sleep any loaded Nemotron Diarization / WeSpeaker runners in `h3-serve`."""
+    from h3_app.serve.client import shared_h3_serve
+
+    with _STATE_LOCK:
+        active = list(_LOADED_MODELS)
+        rt = _LAST_RUNTIME
+        _LOADED_MODELS.clear()
+    if not active or rt is None:
+        return False
+    mgr = shared_h3_serve(rt)
+    slept = False
+    for mid in active:
+        slept = mgr.sleep_model(mid) or slept
+    return slept
 
 
 def release_for_job(family: str) -> None:
-    """Other GPU job families reclaim VRAM by stopping the diarization worker."""
+    """Other GPU job families reclaim VRAM by sleeping the diarization runners."""
     if family not in {FAMILY, tools.FAMILY_ANALYZE, "cohere_transcribe"}:
         stop()
 
 
-def _make_room(worker, free_gpu) -> None:
-    from h3_app.gpu_runtime import gpu_memory, release_idle_servers
+def _record_loaded(runtime, model_id: str) -> None:
+    global _LAST_RUNTIME
+    from h3_app.gpu_runtime import register_local_gpu_worker
+    from h3_app.jobs import JOBS
 
-    def short() -> bool:
-        memory = gpu_memory()
-        return memory is not None and memory[0] < LOAD_HEADROOM_MIB
+    with _STATE_LOCK:
+        _LAST_RUNTIME = runtime
+        _LOADED_MODELS.add(model_id)
+    register_local_gpu_worker("diarization", stop)
+    JOBS.add_gpu_claim_hook(release_for_job)
 
-    if not short():
-        return
-    tools.stop()
-    if not short():
-        return
-    audio_tools.stop()
-    from . import cohere_transcribe
-    from h3_app.gpu_runtime import release_local_gpu_workers
 
-    cohere_transcribe.stop()
-    release_local_gpu_workers(keep="diarization")
-    if not short():
-        return
-    if free_gpu is not None:
-        free_gpu()
-    if short():
-        release_idle_servers()
+def _ensure_h3_serve_diar_model(
+    mgr,
+    runtime,
+    *,
+    repo_id: str,
+    kind: str,
+    label: str,
+    footprint_mib: float,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> None:
+    if mgr.settings.endpoint_url:
+        model_path = Path(repo_id)
+    else:
+        try:
+            model_path = tools._resolve_or_download_hf_weights(
+                repo_id,
+                kind,
+                label,
+                runtime,
+                hf_token=hf_token,
+                report=report,
+            )
+        except Exception as exc:
+            raise H3Error(layout._gated_hint(repo_id, exc)) from exc
+    mgr.ensure_model_ready(
+        model_id=repo_id,
+        kind=kind,
+        model_path=model_path,
+        estimated_footprint_mib=footprint_mib,
+        free_gpu=free_gpu,
+        progress=report,
+        require_triton=False,
+    )
+    _record_loaded(runtime, repo_id)
+
+
+def _valid_embedding_chunk(samples: np.ndarray) -> np.ndarray | None:
+    min_samples = int(layout.MIN_EMBEDDING_SECONDS * layout.SAMPLE_RATE)
+    if samples.size < int(0.25 * layout.SAMPLE_RATE):
+        return None
+    if not np.isfinite(samples).all():
+        return None
+    if float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) < 1e-4:
+        return None
+    if samples.size < min_samples:
+        samples = np.pad(samples, (0, min_samples - samples.size))
+    return samples
+
+
+def _embed_waveforms_via_h3_serve(
+    mgr,
+    runtime,
+    waveforms: list[np.ndarray],
+    *,
+    wespeaker_model: str,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> list[list[float] | None]:
+    if not waveforms:
+        return []
+    _ensure_h3_serve_diar_model(
+        mgr,
+        runtime,
+        repo_id=wespeaker_model,
+        kind="wespeaker",
+        label=f"WeSpeaker ({wespeaker_model})",
+        footprint_mib=0.8 * 1024.0,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+    )
+    clips_payload = [
+        {"audio": base64.b64encode(encode_pcm16_wav(wav, layout.SAMPLE_RATE)).decode("ascii")}
+        for wav in waveforms
+    ]
+    body = tools._post_h3_serve_json(
+        mgr,
+        "/v1/audio/embeddings",
+        {"model": wespeaker_model, "clips": clips_payload, "normalize": True},
+        label="WeSpeaker embeddings",
+        timeout=runtime.generation_timeout,
+    )
+    raw_embs = list(body.get("embeddings") or ())
+    out: list[list[float] | None] = []
+    for vec in raw_embs:
+        if isinstance(vec, list) and vec:
+            out.append(layout._l2_normalize([float(x) for x in vec]))
+        else:
+            out.append(None)
+    return out
+
+
+def _extract_speaker_embeddings_via_h3_serve(
+    mgr,
+    runtime,
+    samples: np.ndarray,
+    turns: list[dict[str, Any]],
+    overlaps: list[dict[str, Any]],
+    *,
+    wespeaker_model: str,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, list[float]]:
+    speakers = list(dict.fromkeys(t["speaker"] for t in turns))
+    batch_wavs: list[np.ndarray] = []
+    batch_meta: list[tuple[str, float]] = []
+
+    for speaker in speakers:
+        spans = layout.solo_spans_for(turns, speaker, overlaps, min_duration=layout.MIN_EMBEDDING_SECONDS)
+        if not spans:
+            spans = [
+                (float(t["start"]), float(t["end"]))
+                for t in turns
+                if t["speaker"] == speaker and float(t["end"]) - float(t["start"]) >= layout.MIN_EMBEDDING_SECONDS
+            ]
+        if not spans:
+            own = [(float(t["start"]), float(t["end"])) for t in turns if t["speaker"] == speaker]
+            if own:
+                best = max(own, key=lambda pair: pair[1] - pair[0])
+                if best[1] - best[0] >= 0.25:
+                    spans = [best]
+        spans.sort(key=lambda pair: -(pair[1] - pair[0]))
+        budget = layout.MAX_SPEAKER_EMBED_SECONDS
+        for start, end in spans:
+            if budget <= 0:
+                break
+            seg_end = min(end, start + budget)
+            a = max(0, int(round(start * layout.SAMPLE_RATE)))
+            b = min(len(samples), int(round(seg_end * layout.SAMPLE_RATE)))
+            raw_len = (b - a) / float(layout.SAMPLE_RATE)
+            chunk = _valid_embedding_chunk(samples[a:b])
+            if chunk is not None:
+                weight = max(0.25, raw_len)
+                batch_wavs.append(chunk)
+                batch_meta.append((speaker, weight))
+                budget -= weight
+
+    if not batch_wavs:
+        return {}
+
+    report("Extracting WeSpeaker voice embeddings (h3-serve)")
+    raw_vecs = _embed_waveforms_via_h3_serve(
+        mgr,
+        runtime,
+        batch_wavs,
+        wespeaker_model=wespeaker_model,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+    )
+    by_spk: dict[str, list[tuple[np.ndarray, float]]] = defaultdict(list)
+    for (spk, weight), vec in zip(batch_meta, raw_vecs):
+        if vec is not None:
+            by_spk[spk].append((np.asarray(vec, dtype=np.float32), weight))
+
+    embeddings: dict[str, list[float]] = {}
+    for spk, items in by_spk.items():
+        total_w = sum(w for _, w in items)
+        centroid = sum(v * w for v, w in items) / max(total_w, 1e-6)
+        normed = layout._l2_normalize(centroid.tolist())
+        if normed is not None:
+            embeddings[spk] = normed
+    return embeddings
 
 
 def run(
@@ -160,58 +309,150 @@ def run(
     hf_token: str | None = None,
     report: Callable[[str], None] = lambda _message: None,
 ) -> dict[str, Any]:
-    """Send one request to the resident Pyannote + WeSpeaker worker."""
-    if not supports_local_gpu("diarization"):
+    """Execute `diarize` or `embed_clips` via unified `h3-serve` (`NemotronDiarizationRunner` + `WeSpeakerRunner`)."""
+    from h3_app.gpu_runtime import persist_caches
+    from h3_app.serve.client import shared_h3_serve
+
+    if not os.getenv("H3_SERVE_URL", "").strip() and not supports_local_gpu("diarization"):
         raise H3Error(CPU_ONLY_MESSAGE)
-    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
-    from h3_app.jobs import JOBS
 
-    register_local_gpu_worker("diarization", stop)
+    mgr = shared_h3_serve(runtime)
 
-    JOBS.add_gpu_claim_hook(release_for_job)
-    with _SLOT.lock:
-        logs = log_dir(runtime)
-        if _SLOT.running() is None:
-            python = prepare(runtime, logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log", report=report)
-            models = models_dir(runtime)
-            env = {
-                "HF_HOME": str(layout.models_root(models) / "hf"),
-                "HF_XET_HIGH_PERFORMANCE": "1",
-                **({"HF_TOKEN": hf_token} if hf_token else {}),
+    if op == "diarize":
+        audio_path = Path(str(payload["audio"]))
+        if not audio_path.is_file():
+            raise H3Error(f"Audio file not found for diarization: {audio_path}")
+        backend = normalize_backend(payload.get("backend"))
+        d_model = layout.diarization_model_id(str(payload.get("diarization_model") or ""), backend=backend)
+        w_model = layout.wespeaker_model_id(str(payload.get("wespeaker_model") or ""))
+        extract_embeddings = bool(payload.get("extract_embeddings", True))
+
+        samples, _sha = decode_audio_to_mono_16k(audio_path.read_bytes())
+        duration = float(len(samples)) / float(layout.SAMPLE_RATE)
+        if samples.size == 0:
+            return {
+                "backend": backend,
+                "turns": [],
+                "exclusive_turns": [],
+                "overlaps": [],
+                "activity": {},
+                "embeddings": {},
+                "embedding_model": w_model,
+                "diarization_model": d_model,
+                "duration": 0.0,
             }
-            _SLOT.worker = ResidentWorker(
-                python,
-                WORKER,
-                models,
-                logs / f"worker_{time.strftime('%Y%m%d-%H%M%S')}.log",
-                env=env,
-                label=LABEL,
+
+        _ensure_h3_serve_diar_model(
+            mgr,
+            runtime,
+            repo_id=d_model,
+            kind="nemotron_diar",
+            label=f"Nemotron 3 Diarization ({d_model})",
+            footprint_mib=1.5 * 1024.0,
+            free_gpu=free_gpu,
+            hf_token=hf_token,
+            report=report,
+        )
+        report(f"Detecting speakers and overlaps with {backend_label(backend)} (h3-serve)")
+        diar_body = tools._post_h3_serve_json(
+            mgr,
+            "/v1/audio/diarize",
+            {"model": d_model, **tools._encode_align_audio_field(mgr, audio_path)},
+            label="Nemotron 3 Diarization",
+            timeout=runtime.generation_timeout,
+        )
+        turns = layout.normalize_turns(list(diar_body.get("turns") or ()), duration=duration)
+        exclusive_turns = layout.normalize_turns(list(diar_body.get("exclusive_turns") or ()), duration=duration)
+        if not exclusive_turns and turns:
+            exclusive_turns = layout.derive_exclusive_turns(turns)
+        overlaps = layout.detect_overlaps(turns)
+        activity = layout.speaker_activity(turns)
+
+        embeddings: dict[str, list[float]] = {}
+        if extract_embeddings and turns:
+            embeddings = _extract_speaker_embeddings_via_h3_serve(
+                mgr,
+                runtime,
+                samples,
+                turns,
+                overlaps,
+                wespeaker_model=w_model,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
             )
-        worker = _SLOT.worker
+        persist_caches()
+        return {
+            "backend": backend,
+            "turns": turns,
+            "exclusive_turns": exclusive_turns,
+            "overlaps": overlaps,
+            "activity": activity,
+            "embeddings": embeddings,
+            "embedding_model": w_model,
+            "diarization_model": d_model,
+            "duration": round(duration, 3),
+        }
 
-        def make_room_and_request():
-            report("Making GPU room for speaker diarization")
-            _make_room(worker, free_gpu)
-            backend = normalize_backend(payload.get("backend"))
-            step = {
-                "diarize": f"Detecting speakers and overlaps with {backend_label(backend)}",
-                "embed_clips": "Extracting WeSpeaker voice embeddings",
-            }.get(op, op)
-            report(step)
-            print(f"[{LABEL}] {step}; worker log: {worker.log_path}", flush=True)
+    if op == "embed_clips":
+        w_model = layout.wespeaker_model_id(str(payload.get("wespeaker_model") or ""))
+        clips = list(payload.get("clips") or ())
+        if not clips:
+            return {"embeddings": [], "model": w_model}
 
-            def worker_progress(message: str) -> None:
-                print(f"[{LABEL}] {message}", flush=True)
-                report(message)
+        valid_wavs: list[np.ndarray] = []
+        valid_indices: list[int] = []
+        min_full_samples = int(layout.MIN_EMBEDDING_SECONDS * layout.SAMPLE_RATE)
+        for idx, clip in enumerate(clips):
+            try:
+                if isinstance(clip, dict):
+                    c_path = Path(str(clip["path"]))
+                    start = clip.get("start")
+                    end = clip.get("end")
+                else:
+                    c_path = Path(str(clip))
+                    start = end = None
+                if not c_path.is_file():
+                    continue
+                samples, _dur = decode_audio_to_mono_16k(c_path.read_bytes())
+                if start is not None or end is not None:
+                    a = max(0, int(round(float(start or 0.0) * layout.SAMPLE_RATE)))
+                    b = (
+                        min(len(samples), int(round(float(end) * layout.SAMPLE_RATE)))
+                        if end is not None
+                        else len(samples)
+                    )
+                    samples = samples[a:b]
+                if 0 < samples.size < min_full_samples:
+                    samples = np.pad(samples, (0, min_full_samples - samples.size))
+                if (
+                    samples.size >= min_full_samples
+                    and np.isfinite(samples).all()
+                    and float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) >= 1e-4
+                ):
+                    valid_wavs.append(samples)
+                    valid_indices.append(idx)
+            except Exception:
+                continue
 
-            request = {"op": op, **payload}
-            if hf_token and "hf_token" not in request:
-                request["hf_token"] = hf_token
-            return worker.request(request, runtime.generation_timeout, report=worker_progress)
+        out: list[list[float] | None] = [None] * len(clips)
+        if valid_wavs:
+            report(f"Extracting WeSpeaker embeddings for {len(valid_wavs)} voice clip(s) (h3-serve)")
+            vecs = _embed_waveforms_via_h3_serve(
+                mgr,
+                runtime,
+                valid_wavs,
+                wespeaker_model=w_model,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            )
+            for idx, vec in zip(valid_indices, vecs):
+                out[idx] = vec
+        persist_caches()
+        return {"embeddings": out, "model": w_model}
 
-        reply = _SLOT.reaping(worker, make_room_and_request)
-    persist_caches()
-    return reply
+    raise H3Error(f"Unsupported diarization operation: {op!r}")
 
 
 def diarize(

@@ -19,22 +19,18 @@ import torch
 import torch.nn.functional as F
 
 from h3_app.drama3.serving import config as d3_config, generate, native_server, server, speech
-from h3_app.drama3.serving.drama3_codec import (
+from h3_app.serve.app import NO_AUDIO_FRAMES, build_h3_serve_app
+from h3_app.serve.codecs.modded_dac import (
     FRAME_LENGTH,
     NUM_CODEBOOKS,
     ReferenceCodesCache,
     SAMPLE_RATE,
+    encode_float32_wav,
+    ensure_folded_codec_safetensors,
     fold_codec_weight_norm,
 )
-from h3_app.drama3.serving.drama3_engine import (
-    Drama3BulkLoader,
-    Drama3EngineConfig,
-    Drama3NativeEngine,
-    EngineOverloadedError,
-    build_prompt_prefix_and_suffix,
-    encode_float32_wav,
-)
-from h3_app.drama3.serving.drama3_kernels import (
+from h3_app.serve.io import ColdPrefetcher, HOT_FILES_MANIFEST, PinnedBulkLoader
+from h3_app.serve.kernels import (
     RAS_WINDOW,
     apply_partial_rope,
     build_rope_cache,
@@ -51,14 +47,17 @@ from h3_app.drama3.serving.drama3_kernels import (
     slot_gqa_decode,
     slot_kv_write_decode,
 )
-from h3_app.drama3.serving.drama3_native import (
-    DEFAULT_DRAMA3_NATIVE_MODEL,
-    NO_AUDIO_FRAMES,
-    build_drama3_app,
-    is_complete_drama3_dir,
-    resolve_cached_drama3_dir,
+from h3_app.serve.memory import EngineOverloadedError, ModelSupervisor
+from h3_app.serve.models.drama3 import (
+    Drama3EngineConfig,
+    Drama3ModelRunner,
+    _SpeechJob,
+    build_prompt_prefix_and_suffix,
 )
+from h3_app.serve.registry import is_complete_checkpoint_dir, resolve_local_checkpoint_dir
 from h3_requirements import DRAMA3_NVFP4_HF_REPO, DRAMA3_NVFP4_HF_REVISION, drama3_native_install_commands
+
+DEFAULT_DRAMA3_NATIVE_MODEL = DRAMA3_NVFP4_HF_REPO
 
 
 def _pack_test_nvfp4(codes_u8: torch.Tensor) -> torch.Tensor:
@@ -486,12 +485,12 @@ class EngineBulkLoaderAndHttpAppTests(unittest.TestCase):
             root = Path(tmp)
             dir_contig = _build_synthetic_nvfp4_checkpoint(root / "contig", contiguous_experts=True)
             dir_split = _build_synthetic_nvfp4_checkpoint(root / "split", contiguous_experts=False)
-            self.assertTrue(is_complete_drama3_dir(dir_contig))
-            self.assertEqual(resolve_cached_drama3_dir(dir_contig), dir_contig.resolve())
+            self.assertTrue(is_complete_checkpoint_dir(dir_contig, "drama3"))
+            self.assertEqual(resolve_local_checkpoint_dir(dir_contig, kind="drama3"), dir_contig.resolve())
 
             with patch("tokenizers.Tokenizer.from_file", return_value=_FakeTokenizer()):
-                eng_a = Drama3NativeEngine.load(dir_contig, device="cpu", max_streams=4, max_seq_len=256, load_codec=False, capture_graphs=False, start_worker=False)
-                eng_b = Drama3NativeEngine.load(dir_split, device="cpu", max_streams=4, max_seq_len=256, load_codec=False, capture_graphs=False, start_worker=False)
+                eng_a = Drama3ModelRunner.load(dir_contig, device="cpu", max_streams=4, max_seq_len=256, load_codec=False, capture_graphs=False, start_worker=False)
+                eng_b = Drama3ModelRunner.load(dir_split, device="cpu", max_streams=4, max_seq_len=256, load_codec=False, capture_graphs=False, start_worker=False)
             eng_a.codec = _FakeCodec()
             eng_b.codec = _FakeCodec()
             eng_a.ref_cache = ReferenceCodesCache(root / "ref_cache")
@@ -505,7 +504,6 @@ class EngineBulkLoaderAndHttpAppTests(unittest.TestCase):
 
             # Verify VoicePrefixCache hit produces identical hidden state and KV caches as cold prefill
             ref_codes = torch.ones((NUM_CODEBOOKS, 4), dtype=torch.int64)
-            from h3_app.drama3.serving.drama3_engine import _SpeechJob
 
             job1 = _SpeechJob("First line.", [("Ref transcript.", ref_codes)], 8, 1.0, 0.9, 0, 123, concurrent.futures.Future())
             job2 = _SpeechJob("Second line.", [("Ref transcript.", ref_codes)], 8, 1.0, 0.9, 0, 123, concurrent.futures.Future())
@@ -540,13 +538,22 @@ class EngineBulkLoaderAndHttpAppTests(unittest.TestCase):
             outside_wav = root / "outside.wav"
             outside_wav.write_bytes(ref_wav.read_bytes())
 
-            app = build_drama3_app(eng_a, model_id=DEFAULT_DRAMA3_NATIVE_MODEL, allowed_media_dir=media_dir)
+            sup = ModelSupervisor(device="cpu")
+            eng_a.model_id = DEFAULT_DRAMA3_NATIVE_MODEL
+            sup.register_runner(DEFAULT_DRAMA3_NATIVE_MODEL, eng_a)
+            app = build_h3_serve_app(
+                sup,
+                model_kinds={DEFAULT_DRAMA3_NATIVE_MODEL: "drama3"},
+                allowed_media_dirs=[media_dir],
+                restrict_media_paths=True,
+            )
             client = TestClient(app)
-            health_json = client.get("/health").json()
+            health_json = client.get("/health", params={"model": DEFAULT_DRAMA3_NATIVE_MODEL}).json()
             self.assertEqual(health_json["quantization"], "nvfp4")
             self.assertIn("active_streams", health_json)
             self.assertIn("prefix_cache_size", health_json)
-            self.assertEqual(client.get("/v1/models").json()["data"][0]["id"], DEFAULT_DRAMA3_NATIVE_MODEL)
+            model_ids = [m["id"] for m in client.get("/v1/models").json()["data"]]
+            self.assertIn(DEFAULT_DRAMA3_NATIVE_MODEL, model_ids)
 
             # Queue overload backpressure returns HTTP 503 with Retry-After
             with patch.object(eng_a, "synthesize_wav", side_effect=EngineOverloadedError("queue full")):
@@ -728,7 +735,6 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
     def test_folded_codec_cache_is_mtime_and_path_independent_and_fuse_flock_safe(self):
         import errno
         import sys as _sys
-        from h3_app.drama3.serving.drama3_codec import ensure_folded_codec_safetensors
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -762,8 +768,6 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
                 self.assertEqual(load_spy.call_count, 1)
 
     def test_cold_prefetcher_skips_stale_python_manifest_and_ensure_model_commits_volume(self):
-        from h3_app.drama3.serving.drama3_native import Drama3ColdPrefetcher, HOT_FILES_MANIFEST
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ckpt = _build_synthetic_nvfp4_checkpoint(root / "ckpt")
@@ -779,7 +783,7 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
                 json.dumps({"version": 1, "python": "/nonexistent/old/python", "files": [[str(stale_so), 2]]}),
                 encoding="utf-8",
             )
-            pf = Drama3ColdPrefetcher(ckpt, shared_cache, compile_cache_dir=compile_cache, stage1_workers=2, stage2_workers=1)
+            pf = ColdPrefetcher([ckpt], shared_cache, compile_cache_dir=compile_cache, stage1_workers=2, stage2_workers=1)
             pf.stop()
             # Ensure `ensure_model` calls `persist_caches()` after writing `.h3-complete`
             runtime = SimpleNamespace(script_dir=root, comfy_dir=root / "ComfyUI")
@@ -793,7 +797,6 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
             persist_spy.assert_called_once()
 
     def test_venv_symlink_preserved_modal_skips_checkpoint_helper_and_row_slice_loader(self):
-        from h3_app.drama3.serving.drama3_engine import Drama3BulkLoader
         from safetensors.torch import save_file
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,7 +844,7 @@ class ManagedNativeServerAndDefaultsTests(unittest.TestCase):
                 },
                 str(st_path),
             )
-            bulk = Drama3BulkLoader(torch.device("cpu"), chunk_bytes=4096, readers=4, slots=4)
+            bulk = PinnedBulkLoader(torch.device("cpu"), chunk_bytes=4096, readers=4, slots=4)
             try:
                 scalars = bulk.load_f32_scalars_cpu(st_path, ["s1", "s0"])
                 self.assertAlmostEqual(scalars["s0"], 1.25, places=6)

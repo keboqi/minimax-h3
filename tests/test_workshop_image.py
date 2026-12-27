@@ -57,7 +57,7 @@ class WorkshopImageIsolationTests(unittest.TestCase):
         build = next(i for i, call in enumerate(calls) if call[0] == "run_function")
         self.assertLess(first_copy, build)
         commands = [cmd for call in calls[:first_copy] if call[0] == "run_commands" for cmd in call.args]
-        for worker in ("MOSS_PYTHON", "VLLM_OMNI", "COHERE_TRANSCRIBE", "DIARIZATION", "BASALT"):
+        for worker in ("AUDIO_TOOLS", "DUB_TOOLS", "NEMOTRON", "VIDU_S3", "BASALT"):
             self.assertTrue(any(cmd.endswith("/" + ns[worker + "_READY_MARKER"]) for cmd in commands), worker)
         for i, call in enumerate(calls):
             if call[0] in ("add_local_file", "add_local_dir"):

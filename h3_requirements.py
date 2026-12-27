@@ -67,33 +67,9 @@ NEMOTRON_IMAGE_REF = "8f0d8e2d26814d815adbc1d93a3935e5faf417c7"
 # Kandinsky 6.0 Video SR standalone ComfyUI custom nodes (under comfyui/ subdirectory).
 KANDINSKY_VSR_REPO = "https://github.com/kandinskylab/kandinsky-video-sr.git"
 KANDINSKY_VSR_REF = "45594943c2929538392ca3bf6272621b6dc7740c"
-# Baidu Unlimited-SVG (DeepSeek-OCR / MoE) requires transformers==4.46.3 and
-# tokenizers==0.20.3, so it runs in its own isolated venv beside ComfyUI.
+# Baidu Unlimited-SVG (DeepSeek-OCR / MoE) runs directly inside unified zero-transformers `h3-serve`.
 UNLIMITED_SVG_HF_REPO = "baidu/Unlimited-SVG"
 UNLIMITED_SVG_HF_REVISION = "b75458ab68df9088cbb3ad64db7ea59ac6d062d6"
-UNLIMITED_SVG_READY_MARKER = "h3-unlimited-svg-ready.txt"
-UNLIMITED_SVG_PYTHON = "3.12"
-UNLIMITED_SVG_REQUIREMENTS = (
-    f"torch=={TORCH_VERSION}",
-    f"torchvision=={TORCHVISION_VERSION}",
-    "transformers==4.46.3",
-    "tokenizers==0.20.3",
-    "safetensors>=0.8",
-    "Pillow>=10.0,<14",
-    "einops>=0.8.2",
-    "addict>=2.4.0",
-    "easydict>=1.14",
-    "accelerate>=1.0",
-    "requests>=2.32",
-    "huggingface-hub==0.36.0",
-    "hf-xet>=1.1",
-)
-UNLIMITED_SVG_SMOKE = (
-    "import torch, torchvision, transformers, tokenizers, safetensors, einops, addict, easydict, accelerate, huggingface_hub; "
-    "from PIL import Image, ImageOps; "
-    "assert torch.version.cuda, 'Unlimited-SVG installed CPU-only Torch'; "
-    "assert transformers.__version__ == '4.46.3'"
-)
 # Shengshu Vidu S3 (Avatar + Editing): requires Python 3.14, PyTorch 2.11+cu130,
 # NumPy >=2.2.1, Transformers 4.57.x, and prebuilt cp314 SageAttention/FlashAttention wheels,
 # so it runs in its own isolated venv beside ComfyUI (single-GPU staged inference).
@@ -398,38 +374,6 @@ def drama3_native_install_commands(venv: str | Path, uv: str | list[str] = "uv")
     ]
 
 
-MOSS_NATIVE_READY_MARKER = "h3-moss-serve-ready.txt"
-MOSS_NATIVE_PYTHON = DRAMA3_NATIVE_PYTHON
-MOSS_NATIVE_REQUIREMENTS = DRAMA3_NATIVE_REQUIREMENTS
-MOSS_NATIVE_SMOKE = (
-    "import torch, safetensors, tokenizers, fastapi, uvicorn, numpy, requests, filelock; "
-    "assert torch.version.cuda, 'moss-serve installed CPU-only Torch'"
-)
-
-
-def moss_native_fingerprint() -> str:
-    """Identifies a fallback standalone moss-serve environment when host Python lacks CUDA Torch."""
-    import hashlib
-
-    pins = "|".join((MOSS_NATIVE_PYTHON, *MOSS_NATIVE_REQUIREMENTS, TORCH_INDEX, MOSS_NATIVE_SMOKE))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def moss_native_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install steps for the lightweight Native moss-serve fallback environment (Linux & Windows CUDA)."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    windows = isinstance(base, PureWindowsPath)
-    python = str(base / ("Scripts/python.exe" if windows else "bin/python"))
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--managed-python", "--python", MOSS_NATIVE_PYTHON, "--seed", str(base)],
-        [*uv, "pip", "install", "--python", python, "--compile-bytecode",
-         "--extra-index-url", TORCH_INDEX, "--index-strategy", "unsafe-best-match",
-         *MOSS_NATIVE_REQUIREMENTS],
-        [python, "-c", MOSS_NATIVE_SMOKE],
-    ]
-
-
 NEMOTRON_READY_MARKER = "h3-nemotron-ready.txt"
 NEMOTRON_PYTHON = "3.13"
 # NVIDIA's NVFP4 recipe installs NeMo Speech's locked vLLM stack (vLLM 0.32, CUDA 13) from main;
@@ -591,53 +535,44 @@ def audio_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -
     ]
 
 
-# MOSS-Transcribe-Diarize Python fallback, Cohere Transcribe 2.0 (`cohere_asr_v2`),
-# Nemotron 3 Diarization, Pyannote 4, and WeSpeaker all share one Transformers 5.24+
-# CUDA 13 environment (`diarization-venv`).
-MOSS_PYTHON_VERSION = "3.12"
-MOSS_PYTHON_REVISION = "61bc29cd4120be7b5d3b761b64cd5dff57263642"
+# Cohere Transcribe 2.0, Nemotron 3 Diarization, WeSpeaker, and MOSS-Transcribe-Diarize
+# all run natively inside unified zero-transformers `h3-serve`.
 COHERE_TRANSCRIBE_HF_REPO = "CohereLabs/cohere-transcribe-2.0"
 COHERE_TRANSCRIBE_HF_REVISION = "48365bd792a8542f8a833ee468c261106a9dc80d"
-COHERE_TRANSCRIBE_TRANSFORMERS_REPO = "https://github.com/huggingface/transformers.git"
-COHERE_TRANSCRIBE_TRANSFORMERS_REF = "581cb5576f975c0d36a1d05a23ea41d0b5b7cc16"
-COHERE_TRANSCRIBE_PYTHON = "3.12"
+NEMOTRON_DIARIZATION_MODEL_REPO = "nvidia/Nemotron-3-Diarization"
+WESPEAKER_MODEL_REPO = "pyannote/wespeaker-voxceleb-resnet34-LM"
 
 
 DUB_TOOLS_READY_MARKER = "h3-dub-tools-ready.txt"
 DUB_TOOLS_PYTHON = "3.12"
 SR_CORRNET_REVISION = "7340365b9cc9a021bf7d400f52fce4b88593b67a"
-# Dub & Translate's audio-separator, OmniVAD, Qwen3-ASR + ForcedAligner and Hy-MT share
-# one interpreter. qwen-asr pins Transformers 4.57.6 (and audio-separator needs NumPy 2),
-# so neither fits ComfyUI's environment or the VoiceDesign/Stable Audio one.
+# Dub & Translate's lightweight DSP environment (`dub-tools-venv`): `audio-separator`
+# (BS-RoFormer / Mel-Band-RoFormer / UVR-MDX-NET), `OmniVAD` (`detect_speech`), and
+# `SR-CorrNet` (`separate_overlap`). Qwen3-ASR, ForcedAligner, Hy-MT2, and Inworld Voice
+# Isolator v1.5 all run natively inside unified zero-transformers `h3-serve`.
 DUB_TOOLS_REQUIREMENTS = (
-    "qwen-asr==0.0.6",
     "sr-corrnet-ss @ https://github.com/dmlguq456/SR_CorrNet_SS/archive/"
     f"{SR_CORRNET_REVISION}.tar.gz",
     "omnivad==0.2.13",
     "audio-separator==0.48.0",
     # audio-separator imports audioread but no longer gets it: librosa 0.11 made it optional.
     "audioread==3.1.0",
-    "inworld-voice-isolation==1.5.0",
     "onnxruntime>=1.17",
     f"torch=={TORCH_VERSION}",
     f"torchaudio=={TORCHAUDIO_VERSION}",
-    "huggingface-hub>=0.34,<1",
+    "huggingface-hub>=0.34,<2",
     "hf-xet>=1.1",
     "librosa>=0.10",
     "soundfile",
 )
 DUB_TOOLS_SMOKE = (
     "import torch, soundfile, librosa, hf_xet; "
-    "from qwen_asr import Qwen3ASRModel; "
     "from sr_corrnet import SSInference; "
     "from omnivad import OmniVAD; "
     "from audio_separator.separator import Separator; "
     "from audio_separator.separator.architectures import mdx_separator, mdxc_separator; "
-    "from inworld.voice_isolation import VoiceIsolator; "
-    "from transformers import AutoModelForCausalLM; "
     "assert torch.version.cuda, 'Dubbing tools installed CPU-only Torch'; "
-    "assert callable(Qwen3ASRModel.transcribe) and callable(SSInference.process_waveform) "
-    "and callable(VoiceIsolator.isolate)"
+    "assert callable(SSInference.process_waveform)"
 )
 
 
@@ -660,91 +595,6 @@ def dub_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> 
          "--index-strategy", "unsafe-best-match", *DUB_TOOLS_REQUIREMENTS],
         [python, "-c", DUB_TOOLS_SMOKE],
     ]
-
-
-# Unified Transformers 5.24+ speech analysis environment (`diarization-venv`):
-# Cohere Transcribe 2.0 (`cohere_asr_v2`), Nemotron 3 Diarization, Pyannote 4 + WeSpeaker,
-# and MOSS-Transcribe-Diarize Python fallback all share this single CUDA 13 venv.
-NEMOTRON_DIARIZATION_MODEL_REPO = "nvidia/Nemotron-3-Diarization"
-DIARIZATION_MODEL_REPO = "pyannote/speaker-diarization-community-1"
-WESPEAKER_MODEL_REPO = "pyannote/wespeaker-voxceleb-resnet34-LM"
-DIARIZATION_READY_MARKER = "h3-diarization-ready.txt"
-DIARIZATION_PYTHON = "3.12"
-DIARIZATION_REQUIREMENTS = (
-    f"torch=={TORCH_VERSION}",
-    f"torchaudio=={TORCHAUDIO_VERSION}",
-    f"transformers @ git+{COHERE_TRANSCRIBE_TRANSFORMERS_REPO}@{COHERE_TRANSCRIBE_TRANSFORMERS_REF}",
-    "moss-transcribe-diarize @ https://github.com/OpenMOSS/MOSS-Transcribe-Diarize"
-    f"/archive/{MOSS_PYTHON_REVISION}.tar.gz",
-    "omnivad==0.2.13",
-    "onnxruntime>=1.17",
-    "accelerate>=0.34",
-    "safetensors>=0.8",
-    "pyannote.audio>=4.0,<5",
-    "huggingface-hub>=1.5",
-    "hf-xet>=1.1",
-    "numpy>=1.26",
-    "scipy>=1.13",
-    "soundfile",
-    "librosa>=0.11.0",
-)
-DIARIZATION_SMOKE = (
-    "import torch, torchaudio, soundfile, librosa, scipy, hf_xet; "
-    "from omnivad import OmniVAD; "
-    "from torchaudio.functional import forced_align, merge_tokens; "
-    "from transformers import AutoModelForAudioFrameClassification, AutoModelForCausalLM, "
-    "AutoModelForSpeechSeq2Seq, AutoProcessor, CohereAsrV2ForConditionalGeneration, "
-    "CohereAsrV2Processor, Nemotron3DiarizationProcessor; "
-    "from pyannote.audio import Pipeline, Model, Inference; "
-    "from moss_transcribe_diarize.inference_utils import generate_transcription; "
-    "assert torch.version.cuda, 'ASR/Diarization tools installed CPU-only Torch'; "
-    "assert callable(CohereAsrV2Processor.apply_transcription_request) "
-    "and callable(CohereAsrV2Processor.align_word_timestamps); "
-    "assert callable(Nemotron3DiarizationProcessor.extract_speaker_dict); "
-    "assert callable(Pipeline.from_pretrained) and callable(Model.from_pretrained)"
-)
-
-
-def diarization_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal unified ASR + Diarization + MOSS environment."""
-    import hashlib
-
-    pins = "|".join((
-        DIARIZATION_PYTHON,
-        COHERE_TRANSCRIBE_TRANSFORMERS_REPO,
-        COHERE_TRANSCRIBE_TRANSFORMERS_REF,
-        *DIARIZATION_REQUIREMENTS,
-        TORCH_INDEX,
-        DIARIZATION_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def diarization_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install Cohere Transcribe 2.0 + Nemotron/Pyannote Diarization + MOSS Python in one CUDA Torch venv."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--python", DIARIZATION_PYTHON, "--seed", str(base)],
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *DIARIZATION_REQUIREMENTS],
-        [python, "-c", DIARIZATION_SMOKE],
-    ]
-
-
-# Backward-compatible aliases (Cohere Transcribe 2.0 and MOSS Python share `diarization-venv`).
-COHERE_TRANSCRIBE_READY_MARKER = DIARIZATION_READY_MARKER
-COHERE_TRANSCRIBE_REQUIREMENTS = DIARIZATION_REQUIREMENTS
-COHERE_TRANSCRIBE_SMOKE = DIARIZATION_SMOKE
-cohere_transcribe_fingerprint = diarization_fingerprint
-cohere_transcribe_install_commands = diarization_install_commands
-
-MOSS_PYTHON_READY_MARKER = DIARIZATION_READY_MARKER
-MOSS_PYTHON_REQUIREMENTS = DIARIZATION_REQUIREMENTS
-MOSS_PYTHON_SMOKE = DIARIZATION_SMOKE
-moss_python_fingerprint = diarization_fingerprint
-moss_python_install_commands = diarization_install_commands
 
 
 LIP_SYNC_READY_MARKER = AUDIO_TOOLS_READY_MARKER
@@ -788,34 +638,6 @@ def lip_sync_src_dirs(venv: str | Path) -> tuple[Path, Path, Path, Path]:
 # Backward-compatible aliases (Lip-Sync shares `audio-tools-venv`).
 lip_sync_fingerprint = audio_tools_fingerprint
 lip_sync_install_commands = audio_tools_install_commands
-
-
-def unlimited_svg_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal Unlimited-SVG environment."""
-    import hashlib
-
-    pins = "|".join((
-        UNLIMITED_SVG_PYTHON,
-        UNLIMITED_SVG_HF_REPO,
-        UNLIMITED_SVG_HF_REVISION,
-        *UNLIMITED_SVG_REQUIREMENTS,
-        TORCH_INDEX,
-        UNLIMITED_SVG_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def unlimited_svg_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install Baidu Unlimited-SVG in an isolated transformers==4.46.3 venv."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--python", UNLIMITED_SVG_PYTHON, "--seed", str(base)],
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *UNLIMITED_SVG_REQUIREMENTS],
-        [python, "-c", UNLIMITED_SVG_SMOKE],
-    ]
 
 
 def vidu_s3_src_dir(venv: str | Path) -> Path | PurePath:
@@ -1160,20 +982,12 @@ def selftest() -> None:
     assert any("git" in cmd and LATENTSYNC_REPO in cmd for cmd in cmds)
     assert any("git" in cmd and TBDUB_REPO in cmd for cmd in cmds)
     assert any("diffusers==0.32.2" in cmd for cmd in cmds)
-    assert len(unlimited_svg_fingerprint()) == 64
-    svg_cmds = unlimited_svg_install_commands(Path("/opt/h3/unlimited-svg-venv"))
-    assert svg_cmds[0][:2] == ["uv", "venv"]
-    assert any("transformers==4.46.3" in cmd for cmd in svg_cmds)
     assert len(amphionlive_fingerprint()) == 64
     amp_cmds = amphionlive_install_commands(Path("/opt/h3/amphionlive-venv"))
     assert amp_cmds[0][:2] == ["uv", "venv"]
     assert any(AMPHIONLIVE_REPO in cmd for cmd in amp_cmds)
     assert any(AMPHIONLIVE_DOTS_REPO in cmd for cmd in amp_cmds)
     assert any(AMPHIONLIVE_NEMO_SPEC in cmd for cmd in amp_cmds)
-    assert len(cohere_transcribe_fingerprint()) == 64
-    cohere_cmds = cohere_transcribe_install_commands(Path("/opt/h3/cohere-transcribe-venv"))
-    assert cohere_cmds[0][:2] == ["uv", "venv"]
-    assert any(COHERE_TRANSCRIBE_TRANSFORMERS_REF in part for cmd in cohere_cmds for part in cmd)
     print("h3_requirements selftest OK")
 
 

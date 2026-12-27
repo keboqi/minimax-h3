@@ -1,0 +1,227 @@
+"""Vision (geometry, image SR, Unlimited-SVG), text translation, chat completions, and full-duplex WebSocket routes (`h3_app.serve.routes.vision_text`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+from fastapi import Body, FastAPI, Request, WebSocket
+from fastapi.responses import JSONResponse, Response
+
+from ..http_utils import GatewayContext
+from ..memory import EngineOverloadedError
+
+
+def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
+    supervisor = ctx.supervisor
+
+    @app.post("/v1/vision/geometry")
+    async def vision_geometry_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        mid, err = ctx.resolve_for_endpoint(body.get("model"), allowed_kinds={"depth_pro2", "moge3"})
+        if err is not None:
+            return err
+        assert mid is not None
+
+        image_sources, _items, err_resp = ctx.resolve_media_batch(
+            body,
+            list_key="images",
+            path_keys=("image_path",),
+            b64_keys=("image", "base64"),
+            kind_noun="image",
+        )
+        if err_resp is not None:
+            return err_resp
+        assert image_sources is not None
+
+        outputs_mode = str(body.get("outputs") or "depth").strip().lower()
+        preset = str(body.get("preset") or "").strip() or None
+        refine_steps = int(body.get("refine_steps", 3))
+
+        return await ctx.run_leased_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.estimate_geometry_http(
+                image_sources=image_sources,
+                outputs=outputs_mode,
+                preset=preset,
+                refine_steps=refine_steps,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    @app.post("/v1/vision/upscale")
+    async def vision_upscale_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        mid, err = ctx.resolve_for_endpoint(body.get("model"), allowed_kinds={"kandinsky_imagesr"})
+        if err is not None:
+            return err
+        assert mid is not None
+
+        default_scale = float(body.get("scale", 2.0))
+        default_creativity = float(body.get("creativity", 4.0))
+        image_sources, items, err_resp = ctx.resolve_media_batch(
+            body,
+            list_key="images",
+            path_keys=("image_path",),
+            b64_keys=("image", "base64"),
+            kind_noun="image",
+        )
+        if err_resp is not None:
+            return err_resp
+        assert image_sources is not None and items is not None
+        scales = [float(item.get("scale", default_scale)) for item in items]
+        creativities = [float(item.get("creativity", default_creativity)) for item in items]
+
+        return await ctx.run_leased_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.upscale_images_http(
+                image_sources=image_sources,
+                scales=scales,
+                creativities=creativities,
+                scale=default_scale,
+                creativity=default_creativity,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    @app.post("/v1/vision/svg")
+    async def vision_svg_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        mid, err = ctx.resolve_for_endpoint(body.get("model"), allowed_kinds={"unlimited_svg"})
+        if err is not None:
+            return err
+        assert mid is not None
+
+        src, err_resp = ctx.resolve_media_source(
+            body,
+            "request",
+            path_keys=("image_path",),
+            b64_keys=("image", "base64"),
+            kind_noun="image",
+        )
+        if err_resp is not None:
+            return err_resp
+        assert src is not None
+        raw_bytes = src.read_bytes() if isinstance(src, Path) else src
+        temperature = float(body.get("temperature", 0.0))
+        seed = int(body.get("seed", -1))
+        max_new_tokens = int(body.get("max_new_tokens", 30000))
+        image_size = int(body.get("image_size", 2048))
+        prompt = str(body.get("prompt") or "<image> SVG:")
+        preview_raw = str(body.get("preview_path") or "").strip()
+        preview_path = Path(preview_raw) if preview_raw else None
+
+        if bool(body.get("stream", False)):
+            try:
+                lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            except Exception as exc:
+                return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+            return ctx.sse_from_sync_iter(
+                lambda cancel_ev: lease.runner.vectorize_stream(  # type: ignore[attr-defined]
+                    raw_bytes,
+                    temperature=temperature,
+                    seed=seed,
+                    max_new_tokens=max_new_tokens,
+                    image_size=image_size,
+                    prompt=prompt,
+                    preview_path=preview_path,
+                    cancel_event=cancel_ev,
+                ),
+                on_finish=lease.release,
+                serialize=json.dumps,
+                emit_error_event=True,
+            )
+
+        return await ctx.run_leased_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.vectorize_http(
+                image_bytes=raw_bytes,
+                temperature=temperature,
+                seed=seed,
+                max_new_tokens=max_new_tokens,
+                image_size=image_size,
+                prompt=prompt,
+                preview_path=preview_path,
+                cancel_event=cancel_ev,
+            ),
+        )
+
+    @app.post("/v1/text/translate")
+    async def translate_text_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        mid, err = ctx.resolve_for_endpoint(body.get("model"), allowed_kinds={"hymt2"})
+        if err is not None:
+            return err
+        assert mid is not None
+        return await ctx.run_leased_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.translate_lines_http(body, cancel_event=cancel_ev),
+        )
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        mid, err = ctx.resolve_for_endpoint(
+            body.get("model"),
+            allowed_kinds={"fish_realtime", "zonos3", "hymt2"},
+        )
+        if err is not None:
+            return err
+        assert mid is not None
+        try:
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            runner = lease.runner
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+        if bool(body.get("stream", False)) and hasattr(runner, "chat_completions_stream_http"):
+            return ctx.sse_from_sync_iter(
+                lambda cancel_ev: runner.chat_completions_stream_http(body=body, cancel_event=cancel_ev),  # type: ignore[attr-defined]
+                on_finish=lease.release,
+            )
+
+        cancel_ev = threading.Event()
+        watcher, was_disconnected = ctx.start_disconnect_watcher(request, cancel_ev)
+        try:
+            res = await asyncio.to_thread(
+                runner.chat_completions_http,  # type: ignore[attr-defined]
+                body=body,
+                cancel_event=cancel_ev,
+            )
+        except EngineOverloadedError as exc:
+            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        finally:
+            cancel_ev.set()
+            watcher.cancel()
+            lease.release()
+
+        if was_disconnected():
+            return Response(content=b"", status_code=499)
+        return JSONResponse(res)
+
+    async def _run_realtime_ws(ws: WebSocket, *, allowed_kinds: set[str]) -> None:
+        model_param = ws.query_params.get("model", "")
+        try:
+            mid = ctx.resolve_model_id(model_param, allowed_kinds=allowed_kinds)
+            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+        except Exception as exc:
+            await ws.close(code=1011, reason=str(exc)[:120])
+            return
+        try:
+            await lease.runner.handle_realtime_websocket(ws)  # type: ignore[attr-defined]
+        finally:
+            lease.release()
+
+    @app.websocket("/v1/realtime")
+    async def realtime_websocket(ws: WebSocket) -> None:
+        await _run_realtime_ws(ws, allowed_kinds={"haru", "amphion_live"})
+
+    @app.websocket("/ws/amphionlive")
+    async def amphionlive_websocket(ws: WebSocket) -> None:
+        await _run_realtime_ws(ws, allowed_kinds={"amphion_live"})

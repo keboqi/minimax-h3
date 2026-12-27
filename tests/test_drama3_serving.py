@@ -332,7 +332,6 @@ class ServerTests(unittest.TestCase):
             env = server.SglangOmniServer(self.settings).server_env()
         cache = self.settings.runtime_dir / "cache"
         for key, folder in (
-            ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
             ("XDG_CACHE_HOME", "xdg"),
             ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
             ("TRITON_CACHE_DIR", "triton"),

@@ -193,9 +193,11 @@ class CpuStudioTests(unittest.TestCase):
 
     def test_gpu_only_actions_fail_fast_under_cpu_only(self):
         import h3_prompt_rewriter
-        from h3_app import audio_tools, model_service
-        from h3_app.drama3.serving import environment as drama3_env, generate as drama3_generate
-        from h3_app.dubbing import cohere_transcribe, moss, nemotron, tools as dub_tools
+        from h3_app import audio_tools, model_service, unlimited_svg
+        from h3_app.drama3.serving import generate as drama3_generate, native_server
+        from h3_app.dubbing import cohere_transcribe, diarization, moss, nemotron, tools as dub_tools
+        from h3_app.imaging import kandinsky_imagesr
+        from h3_app.serve.client import resolve_h3_serve_python
         from h3_app.generation import h3 as h3_generation
         from h3_app.generation.requests import H3Request
         from h3_app.model_types import ModelConfig
@@ -224,11 +226,13 @@ class CpuStudioTests(unittest.TestCase):
             clip_wav = root / "clip.wav"
             clip_wav.write_bytes(b"RIFF")
 
+            # Without ComfyUI attached (`H3_CPU_ONLY=1` or Local Studio), `free_comfy_vram` is a no-op without HTTP calls.
+            self.assertIsNone(app.free_comfy_vram(timeout=1.0))
+
             for fn in (
                 lambda: app.wait_for_comfy(timeout=1.0),
                 lambda: app.submit_prompt({}, "client"),
                 lambda: app.object_info(),
-                lambda: app.free_comfy_vram(timeout=1.0),
                 lambda: model_service.ensure_models(("text_encoder",), runtime=runtime),
                 lambda: model_service.ensure_ltx25_models(runtime=runtime),
                 lambda: model_service.ensure_trt_video_vae_engine(dummy_models, runtime=runtime, release_backend=no_free),
@@ -237,13 +241,17 @@ class CpuStudioTests(unittest.TestCase):
                     name="Test", label="Test", fingerprint="fp", ready_marker=".ready",
                     install_commands=lambda *_args: [], timeout=10,
                 ),
+                lambda: resolve_h3_serve_python(root, root),
                 lambda: audio_tools.run("voice_design", {}, runtime, free_gpu=no_free),
                 lambda: audio_tools.preload("voice_design", runtime, free_gpu=no_free),
                 lambda: dub_tools.run("separate", {}, runtime, free_gpu=no_free),
-                lambda: drama3_env.prepare(root / "sglang-venv"),
-                lambda: list(drama3_generate._ready_server(None, None, "SGLang-Omni", no_free, None)),
+                lambda: native_server.resolve_drama3_native_python(root, root),
+                lambda: list(drama3_generate._ready_native_server(None, None, "Drama 3 (h3-serve)", no_free, None)),
                 lambda: moss.transcribe(runtime, root / "clip.wav", duration=1.0, free_gpu=no_free),
                 lambda: cohere_transcribe.transcribe(runtime, clip_wav, free_gpu=no_free),
+                lambda: diarization.run("diarize", {"audio": str(clip_wav)}, runtime, free_gpu=no_free),
+                lambda: kandinsky_imagesr.upscale_images([("a", clip_wav)], runtime=runtime),
+                lambda: unlimited_svg.run(input_path=clip_wav, output_path=root / "o.svg", runtime=runtime, free_gpu=no_free),
                 lambda: nemotron.prepare(root / "nemotron-venv"),
                 lambda: nemotron.transcribe(runtime, root / "clip.wav", duration=1.0, free_gpu=no_free),
             ):

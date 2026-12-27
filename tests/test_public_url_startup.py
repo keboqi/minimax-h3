@@ -42,6 +42,7 @@ class PublicUrlStartupTests(unittest.TestCase):
                 MODELS_CONFIG=root / "models.json",
                 SERVER_ATTENTION_BACKEND="sol", SERVER_DENSE_ATTENTION_BACKEND="comfy-kitchen",
                 build_ui=Mock(return_value=demo), build_server=Mock(),
+                comfy_enabled=lambda: True,
                 public_url_settings=public_url_settings, start_gradio_share=start_gradio_share,
                 threading=SimpleNamespace(Event=Mock(return_value=Mock(is_set=Mock(return_value=False))), Thread=Mock(return_value=thread)),
                 signal=Mock(),
@@ -451,9 +452,9 @@ class PublicUrlStartupTests(unittest.TestCase):
         tree = ast.parse((ROOT / "modal_h3.py").read_text(encoding="utf-8"))
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "service_env")
         namespace = dict(os=os, ROOT=ROOT, COMFY=ROOT, CONFIG=ROOT, OUTPUT=ROOT, DATA=ROOT, COMFY_PORT=8188,
-                         DRAMA3_SGLANG_VENV=ROOT, DRAMA3_SGLANG_DATA=ROOT, AUDIO_TOOLS_VENV=ROOT, DUB_TOOLS_VENV=ROOT,
-                         MOSS_PYTHON_VENV=ROOT, COHERE_TRANSCRIBE_VENV=ROOT, DIARIZATION_VENV=ROOT, LIP_SYNC_VENV=ROOT,
-                         UNLIMITED_SVG_VENV=ROOT, VIDU_S3_VENV=ROOT, NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT,
+                         DRAMA3_SERVING_DATA=ROOT, AUDIO_TOOLS_VENV=ROOT, DUB_TOOLS_VENV=ROOT,
+                         LIP_SYNC_VENV=ROOT,
+                         VIDU_S3_VENV=ROOT, NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT,
                          VLLM_OMNI_VENV=ROOT, ZONOS3_DATA=ROOT, HARU_SERVING_DATA=ROOT,
                          SGLANG_OMNI_VENV=ROOT, BASALT_DIR=ROOT, BASALT_DATA=ROOT, GPT_IMAGE_SECRET_ENVS=(),
                          MODELS=ROOT, VOL="test-volume")
@@ -463,9 +464,7 @@ class PublicUrlStartupTests(unittest.TestCase):
         self.assertEqual(environment["GRADIO_SHARE"], "false")
         self.assertEqual(environment["H3_AUDIO_TOOLS_VENV"], ROOT.as_posix())
         self.assertEqual(environment["H3_DUB_TOOLS_VENV"], ROOT.as_posix())
-        self.assertEqual(environment["H3_MOSS_PYTHON_VENV"], ROOT.as_posix())
-        self.assertEqual(environment["H3_COHERE_TRANSCRIBE_VENV"], ROOT.as_posix())
-        self.assertEqual(environment["H3_DIARIZATION_VENV"], ROOT.as_posix())
+        self.assertEqual(environment["H3_LIP_SYNC_VENV"], ROOT.as_posix())
 
     def test_run_h3_enables_both_cloudflare_and_gradio_share_by_default(self):
         launcher = (ROOT / "run_h3.sh").read_text(encoding="utf-8")

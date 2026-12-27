@@ -395,6 +395,8 @@ class Worker:
             return self.align_words(request)
         if op == "transcribe":
             return self.transcribe(request)
+        if op == "detect_speech":
+            return self.detect_speech(request)
         if op == "translate":
             return self.translate(request)
         if op == "unload":
@@ -830,6 +832,22 @@ class Worker:
             if close is not None:
                 close()
         return [(max(0.0, s), min(duration, e)) for s, e in result.get("timestamps") or [] if e > s]
+
+    def detect_speech(self, request: dict) -> dict:
+        import librosa
+        import numpy as np
+
+        self.progress("Detecting speech turns with OmniVAD")
+        samples, _rate = librosa.load(request["audio"], sr=ASR_RATE, mono=True)
+        samples = np.ascontiguousarray(samples, dtype=np.float32)
+        duration = len(samples) / ASR_RATE
+        if len(samples) == 0:
+            return {"spans": [], "duration": 0.0}
+        merge_gap = max(0.0, float(request.get("merge_gap", VAD_MERGE_GAP)))
+        min_span = max(0.0, float(request.get("min_span_seconds", MIN_SPAN_SECONDS)))
+        spans = merge_spans(self._speech_spans(samples, duration), merge_gap)
+        spans = [[round(s, 3), round(e, 3)] for s, e in spans if e - s >= min_span]
+        return {"spans": spans, "duration": round(duration, 3)}
 
     def transcribe(self, request: dict) -> dict:
         self.progress("Loading audio for Qwen3 speech detection")

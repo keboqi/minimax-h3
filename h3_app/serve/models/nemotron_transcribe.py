@@ -30,7 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from h3_app.dubbing.moss_engine import decode_audio_to_mono_16k
+from h3_app.serve.audio_io import decode_audio_to_mono_16k
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
     apply_neox_rope,

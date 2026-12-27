@@ -116,7 +116,7 @@ def download(models_dir: str, precision: str = DEFAULT_PRECISION) -> None:
         raise RuntimeError(f"Kandinsky ImageSR 2.0 Flash ({prec}) download finished without required model files.")
 
 
-def _build_models():
+def build_models():
     """Define pure-PyTorch FLUX.1 VAE and Kandinsky ImageSR 2.0 Flash 2B DiT."""
     import torch
     import torch.nn as nn
@@ -672,7 +672,10 @@ def _build_models():
     return FluxAutoencoderKL, KandinskyImageSRFlashModel, _prepare_quantized_state_dict
 
 
-def _wavelet_color_transfer(target: "torch.Tensor", reference: "torch.Tensor", levels: int = 5) -> "torch.Tensor":
+_build_models = build_models
+
+
+def wavelet_color_transfer(target: "torch.Tensor", reference: "torch.Tensor", levels: int = 5) -> "torch.Tensor":
     """Wavelet low-frequency color transfer matching ComfyUI's ColorTransfer(method='wavelet').
 
     ``target`` and ``reference`` are ``[1, 3, H, W]`` float32 tensors in ``[0, 1]``.
@@ -704,7 +707,10 @@ def _wavelet_color_transfer(target: "torch.Tensor", reference: "torch.Tensor", l
     return (high_t + low_r).clamp(0.0, 1.0)
 
 
-def _infer_flash_layout(state_dict: dict) -> tuple[tuple[int, int], ...]:
+_wavelet_color_transfer = wavelet_color_transfer
+
+
+def infer_flash_layout(state_dict: dict) -> tuple[tuple[int, int], ...]:
     count = 0
     while f"visual_transformer_blocks.{count}.self_attention.qkv.bias" in state_dict:
         count += 1
@@ -719,212 +725,17 @@ def _infer_flash_layout(state_dict: dict) -> tuple[tuple[int, int], ...]:
     )
 
 
-class Worker:
-    def __init__(self, models_dir: Path):
-        self.models_dir = Path(models_dir)
-        self.dit = None
-        self.vae = None
-        self.loaded_precision: str | None = None
-
-    @property
-    def loaded(self) -> list[str]:
-        if self.dit is not None and self.vae is not None and self.loaded_precision:
-            return [f"kandinsky_imagesr_flash:{self.loaded_precision}"]
-        return []
-
-    def _ensure_loaded(self, precision: str = DEFAULT_PRECISION):
-        prec = normalize_precision(precision)
-        if self.dit is not None and self.vae is not None and self.loaded_precision == prec:
-            return
-        import gc
-        import torch
-        from safetensors.torch import load_file
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("Kandinsky ImageSR 2.0 Flash requires an available CUDA GPU.")
-        if prec == "int8":
-            try:
-                import comfy_kitchen as _ck  # noqa: F401
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Kandinsky ImageSR 2.0 Flash INT8 ConvRot requires comfy-kitchen in the worker environment."
-                ) from exc
-        dit_file = dit_path(self.models_dir, prec)
-        vae_file = vae_path(self.models_dir)
-        if not dit_file.is_file() or not vae_file.is_file():
-            raise RuntimeError(f"Kandinsky ImageSR 2.0 Flash ({prec}) weights are not downloaded yet.")
-
-        if self.dit is not None and self.loaded_precision != prec:
-            self.dit = None
-            self.loaded_precision = None
-            gc.collect()
-            torch.cuda.empty_cache()
-
-        FluxAutoencoderKL, KandinskyImageSRFlashModel, prepare_quant = _build_models()
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-
-        if self.vae is None:
-            print(f"[kandinsky-flash] Loading FLUX.1 VAE from {vae_file}...", file=sys.stderr, flush=True)
-            vae_sd = load_file(str(vae_file), device="cpu")
-            vae = FluxAutoencoderKL()
-            vae.load_state_dict(vae_sd, strict=True)
-            vae.eval().to(device="cuda", dtype=dtype)
-            del vae_sd
-            self.vae = vae
-
-        print(f"[kandinsky-flash] Loading Flash 2B DiT ({prec}) from {dit_file}...", file=sys.stderr, flush=True)
-        dit_sd = load_file(str(dit_file), device="cpu")
-        layout = _infer_flash_layout(dit_sd)
-        model_dim = int(dit_sd["visual_embeddings.in_layer.bias"].shape[0])
-        dit = KandinskyImageSRFlashModel(layout, model_dim=model_dim)
-        dit_sd = prepare_quant(dit, dit_sd)
-        dit.load_state_dict(dit_sd, strict=True, assign=True)
-        dit.eval()
-        # Move modules to CUDA: cast all floating-point parameters to active dtype (bf16/fp16)
-        # while preserving int8 weights and float32 weight_scale buffers.
-        for _name, param in dit.named_parameters():
-            if param.dtype.is_floating_point:
-                param.data = param.data.to(device="cuda", dtype=dtype)
-            else:
-                param.data = param.data.to(device="cuda")
-        for _name, buf in dit.named_buffers():
-            buf.data = buf.data.to(device="cuda")
-        del dit_sd
-
-        self.dit = dit
-        self.loaded_precision = prec
-        print(f"[kandinsky-flash] Loaded {prec} ({len(layout)} blocks, act={dtype}).", file=sys.stderr, flush=True)
-
-    def _upscale_one(
-        self, source_path: str, output_path: str, *, scale: float, creativity: float, precision: str = DEFAULT_PRECISION
-    ) -> dict:
-        import numpy as np
-        from PIL import Image, ImageOps
-        import torch
-
-        self._ensure_loaded(precision)
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        sigma = compute_sigma(scale, creativity)
-
-        with Image.open(source_path) as raw:
-            img = ImageOps.exif_transpose(raw).convert("RGB")
-            orig_w, orig_h = img.size
-            target_w = max(8, int(round(orig_w * float(scale))))
-            target_h = max(8, int(round(orig_h * float(scale))))
-            scaled = img.resize((target_w, target_h), Image.Resampling.BICUBIC)
-
-        # Pad to multiple of 8 for FLUX.1 VAE, then crop back after decode.
-        pad_w = (8 - (target_w % 8)) % 8
-        pad_h = (8 - (target_h % 8)) % 8
-        arr = np.asarray(scaled, dtype=np.float32) / 255.0
-        ref_t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device="cuda", dtype=torch.float32)
-        if pad_w or pad_h:
-            enc_in = torch.nn.functional.pad(ref_t, (0, pad_w, 0, pad_h), mode="reflect")
-        else:
-            enc_in = ref_t
-        enc_in = (enc_in * 2.0 - 1.0).to(dtype=dtype)
-
-        with torch.inference_mode():
-            latent = self.vae.encode_tiled(enc_in)
-            x = (latent * FLUX_SCALE_FACTOR).to(dtype=dtype)
-            t_tensor = torch.tensor([sigma * 1000.0], device="cuda", dtype=torch.float32)
-            vel = self.dit(x, t_tensor)
-            denoised = (x - sigma * vel).to(dtype=dtype)
-            decoded = self.vae.decode_tiled((denoised / FLUX_SCALE_FACTOR).to(dtype=dtype))
-            out_t = ((decoded.float() + 1.0) * 0.5).clamp(0.0, 1.0)[:, :, :target_h, :target_w]
-            colored = _wavelet_color_transfer(out_t, ref_t)
-            out_np = (colored[0].permute(1, 2, 0).mul(255.0).round().clamp(0, 255).byte().cpu().numpy())
-
-        out_file = Path(output_path)
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(out_np, mode="RGB").save(out_file, format="PNG")
-        return {"output": str(out_file), "width": target_w, "height": target_h}
-
-    def handle(self, request: dict) -> dict:
-        op = request.get("op")
-        precision = normalize_precision(request.get("precision"))
-        if op == "load":
-            self._ensure_loaded(precision)
-            return {"ok": True, "loaded": self.loaded}
-        if op == "unload":
-            self.dit = None
-            self.vae = None
-            self.loaded_precision = None
-            try:
-                import gc
-                import torch
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
-            return {"ok": True, "loaded": self.loaded}
-        if op == "upscale":
-            scale = float(request.get("scale", 2.0))
-            creativity = float(request.get("creativity", 4.0))
-            items = request.get("items")
-            if isinstance(items, list):
-                results = []
-                for item in items:
-                    res = self._upscale_one(
-                        str(item["source"]),
-                        str(item["output"]),
-                        scale=float(item.get("scale", scale)),
-                        creativity=float(item.get("creativity", creativity)),
-                        precision=precision,
-                    )
-                    results.append({"key": item.get("key", ""), **res})
-                return {"ok": True, "results": results, "loaded": self.loaded}
-            res = self._upscale_one(
-                str(request["source"]),
-                str(request["output"]),
-                scale=scale,
-                creativity=creativity,
-                precision=precision,
-            )
-            return {"ok": True, **res, "loaded": self.loaded}
-        raise ValueError(f"Unknown Kandinsky ImageSR Flash operation: {op}")
-
-
-def serve(models_dir: str) -> None:
-    protocol = sys.stdout
-    sys.stdout = sys.stderr
-    worker = Worker(Path(models_dir))
-
-    def send(payload: dict) -> None:
-        protocol.write(json.dumps(payload) + "\n")
-        protocol.flush()
-
-    send({"ready": True, "loaded": worker.loaded})
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        req_id = req.get("id")
-        try:
-            reply = worker.handle(req)
-        except Exception as exc:
-            traceback.print_exc(file=sys.stderr)
-            send({"id": req_id, "ok": False, "error": str(exc), "loaded": worker.loaded})
-        else:
-            send({"id": req_id, **reply})
+_infer_flash_layout = infer_flash_layout
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 3:
-        print("Usage: kandinsky_imagesr_worker.py <download|serve> <models_dir> [precision]", file=sys.stderr)
+    if len(argv) < 3 or argv[1] != "download":
+        print("Usage: kandinsky_imagesr_worker.py download <models_dir> [precision]", file=sys.stderr)
         return 2
-    cmd, models_dir = argv[1], argv[2]
-    if cmd == "download":
-        precision = argv[3] if len(argv) > 3 else DEFAULT_PRECISION
-        download(models_dir, precision)
-        return 0
-    if cmd == "serve":
-        serve(models_dir)
-        return 0
-    print(f"Unknown command: {cmd}", file=sys.stderr)
-    return 2
+    models_dir = argv[2]
+    precision = argv[3] if len(argv) > 3 else DEFAULT_PRECISION
+    download(models_dir, precision)
+    return 0
 
 
 if __name__ == "__main__":

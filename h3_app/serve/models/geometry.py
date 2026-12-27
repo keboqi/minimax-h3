@@ -22,6 +22,12 @@ from PIL import Image
 import torch
 
 from h3_app.serve.io import PinnedBulkLoader
+from h3_app.serve.models._common import (
+    cuda_sync,
+    cuda_sync_and_empty_cache,
+    offload_module_to_pinned_cpu,
+    restore_module_to_device,
+)
 
 DEFAULT_DEPTH_PRO2_MODEL_ID = "apple/DepthPro2-L"
 DEFAULT_MOGE3_MODEL_ID = "Ruicheng/moge-3-vitg"
@@ -258,46 +264,6 @@ def _decode_images_parallel(sources: list[Path | bytes]) -> list[np.ndarray]:
     return _map_parallel(sources, _load_rgb_array, min_parallel=3)
 
 
-def _offload_module(module: torch.nn.Module, device: torch.device) -> None:
-    if device.type == "cuda":
-        # Move parameters & buffers to pinned CPU RAM for `<0.15s` H2D wake.
-        for sub in module.modules():
-            for name, param in list(sub._parameters.items()):
-                if param is not None:
-                    cpu_t = param.data.detach().to("cpu", copy=True)
-                    try:
-                        cpu_t = cpu_t.pin_memory()
-                    except RuntimeError:
-                        pass
-                    param.data = cpu_t
-            for name, buf in list(sub._buffers.items()):
-                if buf is not None:
-                    cpu_t = buf.detach().to("cpu", copy=True)
-                    try:
-                        cpu_t = cpu_t.pin_memory()
-                    except RuntimeError:
-                        pass
-                    sub._buffers[name] = cpu_t
-        torch.cuda.synchronize(device)
-        torch.cuda.empty_cache()
-    else:
-        module.to("cpu")
-
-
-def _restore_module(module: torch.nn.Module, device: torch.device) -> None:
-    if device.type == "cuda":
-        for sub in module.modules():
-            for name, param in list(sub._parameters.items()):
-                if param is not None:
-                    param.data = param.data.to(device, non_blocking=True)
-            for name, buf in list(sub._buffers.items()):
-                if buf is not None:
-                    sub._buffers[name] = buf.to(device, non_blocking=True)
-        torch.cuda.synchronize(device)
-    else:
-        module.to(device)
-
-
 # ---------------------------------------------------------------------------
 # Shared Base Geometry Runner (`ManagedModelRunner`)
 # ---------------------------------------------------------------------------
@@ -351,7 +317,8 @@ class _BaseGeometryRunner:
                     return
                 if self._active_requests > 0:
                     raise RuntimeError(f"Cannot sleep {type(self).__name__} while requests are active")
-            _offload_module(self.model, self.device)
+            offload_module_to_pinned_cpu(self.model, self.device)
+            cuda_sync_and_empty_cache(self.device)
             with self._state_lock:
                 self._sleeping = True
 
@@ -360,7 +327,8 @@ class _BaseGeometryRunner:
             with self._state_lock:
                 if not self._sleeping:
                     return
-            _restore_module(self.model, self.device)
+            restore_module_to_device(self.model, self.device)
+            cuda_sync(self.device)
             with self._state_lock:
                 self._sleeping = False
 
@@ -369,8 +337,7 @@ class _BaseGeometryRunner:
             self.model = None  # type: ignore[assignment]
             with self._state_lock:
                 self._sleeping = True
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
+            cuda_sync_and_empty_cache(self.device)
 
 
 # ---------------------------------------------------------------------------

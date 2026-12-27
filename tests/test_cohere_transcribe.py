@@ -21,9 +21,8 @@ from h3_app.dubbing import (
 )
 from h3_app.errors import H3Error
 from h3_requirements import (
-    COHERE_TRANSCRIBE_TRANSFORMERS_REF,
-    cohere_transcribe_fingerprint,
-    cohere_transcribe_install_commands,
+    COHERE_TRANSCRIBE_HF_REPO,
+    COHERE_TRANSCRIBE_HF_REVISION,
 )
 from h3_ui.dubbing import page_payloads, presenters
 
@@ -107,13 +106,9 @@ class CohereWorkerHelpersTests(unittest.TestCase):
                 target.write_bytes(b"ok")
             self.assertTrue(worker_mod.weights_ready(models))
 
-    def test_requirements_fingerprint_and_install_commands(self):
-        self.assertEqual(len(cohere_transcribe_fingerprint()), 64)
-        cmds = cohere_transcribe_install_commands(Path("/opt/h3/cohere-transcribe-venv"))
-        self.assertEqual(cmds[0][:2], ["uv", "venv"])
-        self.assertTrue(any(COHERE_TRANSCRIBE_TRANSFORMERS_REF in arg for cmd in cmds for arg in cmd))
-        self.assertTrue(any("omnivad==" in arg for cmd in cmds for arg in cmd))
-        self.assertTrue(any("onnxruntime" in arg for cmd in cmds for arg in cmd))
+    def test_requirements_repo_and_revision_pins(self):
+        self.assertEqual(COHERE_TRANSCRIBE_HF_REPO, worker_mod.MODEL_ID)
+        self.assertEqual(COHERE_TRANSCRIBE_HF_REVISION, worker_mod.MODEL_REVISION)
 
     def test_merge_spans_and_language_inference_for_auto_detect(self):
         self.assertEqual(
@@ -129,212 +124,120 @@ class CohereWorkerHelpersTests(unittest.TestCase):
         self.assertEqual(worker_mod.infer_language_from_text("12345"), "")
 
     def test_worker_transcribe_batches_chunks_and_shifts_word_offsets(self):
-        class FakeTensor:
-            def __init__(self, arr):
-                self.arr = np.asarray(arr)
+        from unittest.mock import MagicMock
 
-            @property
-            def shape(self):
-                return self.arr.shape
-
-            def __getitem__(self, item):
-                return FakeTensor(self.arr[item])
-
-            def sum(self, axis=-1):
-                return FakeTensor(self.arr.sum(axis=axis))
-
-            def float(self):
-                return FakeTensor(self.arr.astype(np.float32))
-
-            def __mul__(self, other):
-                return FakeTensor(self.arr * other)
-
-            def max(self):
-                return FakeTensor(self.arr.max())
-
-            def item(self):
-                return self.arr.item()
-
-            def tolist(self):
-                return self.arr.tolist()
-
-            def to(self, **_kwargs):
-                return self
-
-        class FakeNoGrad:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-        class FakeModel:
-            device = "cuda:0"
-            dtype = "bf16"
-
-            def __init__(self):
-                self.batch_sizes = []
-
-            def generate(self, *, input_features, attention_mask, decoder_input_ids, return_alignment_logits=False):
-                n = input_features.shape[0]
-                self.batch_sizes.append(n)
-                seqs = [[i] for i in range(n)]
-                if return_alignment_logits:
-                    return SimpleNamespace(sequences=seqs, alignment_logits=f"logits-{n}")
-                return seqs
-
-        class FakeProcessor:
-            def __init__(self):
-                self.feature_extractor = SimpleNamespace(hop_length=160, sampling_rate=16000)
-                self.chunk_calls = 0
-
-            def apply_transcription_request(self, samples, *, language, transcript_mode):
-                self.last_request = (len(samples), language, transcript_mode)
-                # 3 chunks: 100 frames (1.0s), 100 frames (1.0s), 50 frames (0.5s) -> 2.5s total
-                mask = np.zeros((3, 100), dtype=np.int64)
-                mask[0, :100] = 1
-                mask[1, :100] = 1
-                mask[2, :50] = 1
-                return {
-                    "input_features": FakeTensor(np.zeros((3, 100, 128), dtype=np.float32)),
-                    "attention_mask": FakeTensor(mask),
-                    "decoder_input_ids": FakeTensor(np.zeros((3, 6), dtype=np.int64)),
-                }
-
-            def decode(self, sequences, skip_special_tokens=True):
-                texts = [["First chunk.", "Second chunk."], ["Third."]][self.chunk_calls]
-                self.chunk_calls += 1
-                return texts[:len(sequences)]
-
-            def align_word_timestamps(self, batch_texts, _logits, _mask, language=None):
-                out = []
-                for text in batch_texts:
-                    parts = text.split()
-                    out.append({
-                        "text": text,
-                        "chunks": [{"text": p, "timestamp": (0.1 + i * 0.3, 0.3 + i * 0.3)} for i, p in enumerate(parts)],
-                    })
-                return out
-
-        fake_torch = SimpleNamespace(inference_mode=FakeNoGrad)
         with TemporaryDirectory() as tmp:
-            wav = _tone_wav(Path(tmp) / "clip.wav", seconds=2.5)
-            worker = worker_mod.Worker(Path(tmp))
-            fake_model = FakeModel()
-            fake_proc = FakeProcessor()
-            with patch.dict(sys.modules, {"torch": fake_torch}), \
-                 patch.object(worker, "load_model", return_value=(fake_model, fake_proc)), \
-                 patch.object(worker, "_load_audio", return_value=np.zeros(int(2.5 * 16000), dtype=np.float32)):
-                reply = worker.transcribe({
-                    "audio": str(wav),
-                    "language": "en",
-                    "transcript_mode": "clean",
-                    "align_words": True,
-                    "use_vad": False,
-                    "batch_size": 2,
-                })
-        self.assertEqual(fake_model.batch_sizes, [2, 1])
-        self.assertEqual(fake_proc.last_request[1:], ("en", "clean"))
+            root = Path(tmp)
+            wav = _tone_wav(root / "clip.wav", seconds=2.5)
+            runtime = SimpleNamespace(
+                script_dir=root,
+                comfy_dir=root / "ComfyUI",
+                output_dir=root / "out",
+                generation_timeout=60,
+            )
+            fake_mgr = MagicMock()
+            fake_mgr.settings.endpoint_url = "http://127.0.0.1:8090"
+            fake_resp = MagicMock(status_code=200)
+            fake_resp.json.return_value = {
+                "clips": [
+                    {
+                        "text": "First chunk. Second chunk. Third.",
+                        "language": "en",
+                        "chunks": [
+                            {
+                                "start": 0.0,
+                                "end": 1.0,
+                                "text": "First chunk.",
+                                "words": [
+                                    {"text": "First", "start": 0.1, "end": 0.3},
+                                    {"text": "chunk.", "start": 0.4, "end": 0.6},
+                                ],
+                            },
+                            {
+                                "start": 1.0,
+                                "end": 2.0,
+                                "text": "Second chunk.",
+                                "words": [
+                                    {"text": "Second", "start": 1.1, "end": 1.3},
+                                    {"text": "chunk.", "start": 1.4, "end": 1.6},
+                                ],
+                            },
+                            {
+                                "start": 2.0,
+                                "end": 2.5,
+                                "text": "Third.",
+                                "words": [{"text": "Third.", "start": 2.1, "end": 2.3}],
+                            },
+                        ],
+                    }
+                ]
+            }
+            fake_mgr.post_json.return_value = fake_resp
+            with patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr), patch(
+                "h3_app.gpu_runtime.persist_caches"
+            ):
+                reply = cohere_transcribe.transcribe(
+                    runtime,
+                    wav,
+                    language="en",
+                    transcript_mode="clean",
+                    align_words=True,
+                    use_vad=False,
+                    free_gpu=lambda: None,
+                )
+        req_payload = fake_mgr.post_json.call_args.args[1]
+        self.assertEqual((req_payload["language"], req_payload["transcript_mode"]), ("en", "clean"))
         self.assertEqual(reply["text"], "First chunk. Second chunk. Third.")
         self.assertEqual(reply["language"], "English")
         self.assertEqual(len(reply["words"]), 5)
-        # Chunk 2 starts at 1.0s, chunk 3 starts at 2.0s.
         self.assertEqual(reply["words"][2]["start"], 1.1)
         self.assertEqual(reply["words"][4]["start"], 2.1)
         self.assertEqual([s["text"] for s in reply["segments"]], ["First chunk.", "Second chunk.", "Third."])
         self.assertEqual(len(reply["groups"]), 3)
 
     def test_worker_transcribe_uses_omnivad_by_default_to_separate_turns(self):
-        class FakeTensor:
-            def __init__(self, arr):
-                self.arr = np.asarray(arr)
+        from unittest.mock import MagicMock
 
-            @property
-            def shape(self):
-                return self.arr.shape
-
-            def __getitem__(self, item):
-                return FakeTensor(self.arr[item])
-
-            def sum(self, axis=-1):
-                return FakeTensor(self.arr.sum(axis=axis))
-
-            def float(self):
-                return FakeTensor(self.arr.astype(np.float32))
-
-            def __mul__(self, other):
-                return FakeTensor(self.arr * other)
-
-            def max(self):
-                return FakeTensor(self.arr.max())
-
-            def item(self):
-                return self.arr.item()
-
-            def tolist(self):
-                return self.arr.tolist()
-
-            def to(self, **_kwargs):
-                return self
-
-        class FakeNoGrad:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-        class FakeModel:
-            device = "cuda:0"
-            dtype = "bf16"
-
-            def generate(self, *, input_features, attention_mask, decoder_input_ids, return_alignment_logits=False):
-                n = input_features.shape[0]
-                return SimpleNamespace(sequences=[[i] for i in range(n)], alignment_logits=f"logits-{n}")
-
-        class FakeProcessor:
-            def __init__(self):
-                self.feature_extractor = SimpleNamespace(hop_length=160, sampling_rate=16000)
-
-            def apply_transcription_request(self, clips, *, language, transcript_mode):
-                self.clip_count = len(clips)
-                # Two VAD clips: 1.0s (100 frames) and 1.2s (120 frames)
-                mask = np.zeros((2, 120), dtype=np.int64)
-                mask[0, :100] = 1
-                mask[1, :120] = 1
-                return {
-                    "input_features": FakeTensor(np.zeros((2, 120, 128), dtype=np.float32)),
-                    "attention_mask": FakeTensor(mask),
-                    "decoder_input_ids": FakeTensor(np.zeros((2, 6), dtype=np.int64)),
-                    "audio_chunk_index": [(0, None), (1, None)],
-                }
-
-            def decode(self, sequences, skip_special_tokens=True):
-                return ["This is speaker one", "And that is speaker two"]
-
-            def align_word_timestamps(self, batch_texts, _logits, _mask, language=None):
-                out = []
-                for text in batch_texts:
-                    parts = text.split()
-                    out.append({
-                        "text": text,
-                        "chunks": [{"text": p, "timestamp": (0.05 + i * 0.18, 0.2 + i * 0.18)} for i, p in enumerate(parts)],
-                    })
-                return out
-
-        fake_torch = SimpleNamespace(inference_mode=FakeNoGrad)
         with TemporaryDirectory() as tmp:
-            wav = _tone_wav(Path(tmp) / "turns.wav", seconds=4.0)
-            worker = worker_mod.Worker(Path(tmp))
-            fake_proc = FakeProcessor()
-            # Two turns separated by 0.5s pause (> 0.35s default merge_gap), no sentence punctuation.
-            with patch.dict(sys.modules, {"torch": fake_torch}), \
-                 patch.object(worker, "load_model", return_value=(FakeModel(), fake_proc)), \
-                 patch.object(worker, "_load_audio", return_value=np.zeros(4 * 16000, dtype=np.float32)), \
-                 patch.object(worker, "_speech_spans", return_value=[(0.2, 1.2), (1.7, 2.9)]) as vad_mock:
-                reply = worker.transcribe({"audio": str(wav), "language": None})
+            root = Path(tmp)
+            wav = _tone_wav(root / "turns.wav", seconds=4.0)
+            runtime = SimpleNamespace(
+                script_dir=root,
+                comfy_dir=root / "ComfyUI",
+                output_dir=root / "out",
+                generation_timeout=60,
+            )
+            fake_mgr = MagicMock()
+            fake_mgr.settings.endpoint_url = "http://127.0.0.1:8090"
+            fake_resp = MagicMock(status_code=200)
+            fake_resp.json.return_value = {
+                "clips": [
+                    {
+                        "text": "This is speaker one",
+                        "words": [
+                            {"text": w, "start": round(0.05 + i * 0.18, 3), "end": round(0.2 + i * 0.18, 3)}
+                            for i, w in enumerate("This is speaker one".split())
+                        ],
+                    },
+                    {
+                        "text": "And that is speaker two",
+                        "words": [
+                            {"text": w, "start": round(0.05 + i * 0.18, 3), "end": round(0.2 + i * 0.18, 3)}
+                            for i, w in enumerate("And that is speaker two".split())
+                        ],
+                    },
+                ]
+            }
+            fake_mgr.post_json.return_value = fake_resp
+            with patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr), patch(
+                "h3_app.gpu_runtime.persist_caches"
+            ), patch.object(
+                cohere_transcribe, "_detect_speech_spans", return_value=[(0.2, 1.2), (1.7, 2.9)]
+            ) as vad_mock:
+                reply = cohere_transcribe.transcribe(runtime, wav, language=None, free_gpu=lambda: None)
         vad_mock.assert_called_once()
-        self.assertEqual(fake_proc.clip_count, 2)
+        req_payload = fake_mgr.post_json.call_args.args[1]
+        self.assertEqual(len(req_payload["clips"]), 2)
         self.assertEqual(reply["spans"], 2)
         self.assertEqual(reply["language"], "English")
         self.assertEqual([s["text"] for s in reply["segments"]], ["This is speaker one", "And that is speaker two"])
@@ -602,8 +505,17 @@ class CohereIntegrationTests(unittest.TestCase):
                 seen_lock_paths.append(Path(path))
                 yield
 
+            fake_worker = SimpleNamespace(
+                alive=lambda: True,
+                key=None,
+                wait_ready=lambda **_kw: None,
+                request=lambda *_a, **_kw: [{"words": []}],
+                close=lambda: None,
+            )
+
             with patch.object(refinement, "check_runtime", return_value=("node", "npm")), \
                  patch.object(refinement, "_run", side_effect=fake_run), \
+                 patch.object(refinement, "_ResidentAlignWorker", return_value=fake_worker), \
                  patch("h3_app.workers.env.setup_lock", side_effect=fake_lock), \
                  patch("h3_app.gpu_runtime.persist_caches"):
                 out = refinement.refine(wav, [{"words": [], "language_code": "en"}], root, timeout=30)

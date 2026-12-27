@@ -7,6 +7,11 @@ from typing import Any, Callable, Iterable
 
 import torch
 
+from ..memory import (
+    offload_tensor_refs_to_cpu,
+    restore_tensor_refs_to_device as _restore_refs_to_device,
+)
+
 
 def _module_tensor_refs(module: torch.nn.Module) -> list[tuple[dict[str, Any], str]]:
     """Collect `(owner_dict, key)` refs for every parameter and buffer in `module`."""
@@ -29,10 +34,14 @@ def offload_module_to_pinned_cpu(module: torch.nn.Module, device: torch.device) 
     seen: dict[int, torch.Tensor] = {}
     for container, key in _module_tensor_refs(module):
         t = container[key]
+        if t.device.type == "cpu":
+            continue
         ptr = t.data_ptr()
         cached = seen.get(ptr)
         if cached is not None:
-            container[key] = torch.nn.Parameter(cached, requires_grad=False) if isinstance(t, torch.nn.Parameter) else cached
+            container[key] = (
+                torch.nn.Parameter(cached, requires_grad=False) if isinstance(t, torch.nn.Parameter) else cached
+            )
             continue
         moved_bytes += t.numel() * t.element_size()
         cpu_t = t.detach().to(cpu_dev, copy=True)
@@ -52,10 +61,14 @@ def restore_module_to_device(module: torch.nn.Module, device: torch.device) -> N
     seen: dict[int, torch.Tensor] = {}
     for container, key in _module_tensor_refs(module):
         t = container[key]
+        if t.device == device:
+            continue
         ptr = t.data_ptr()
         cached = seen.get(ptr)
         if cached is not None:
-            container[key] = torch.nn.Parameter(cached, requires_grad=False) if isinstance(t, torch.nn.Parameter) else cached
+            container[key] = (
+                torch.nn.Parameter(cached, requires_grad=False) if isinstance(t, torch.nn.Parameter) else cached
+            )
             continue
         gpu_t = t.to(device, non_blocking=non_blocking)
         seen[ptr] = gpu_t
@@ -63,49 +76,19 @@ def restore_module_to_device(module: torch.nn.Module, device: torch.device) -> N
 
 
 def offload_tensor_refs_to_pinned_cpu(
-    refs: Iterable[tuple[Any, str]],
+    refs: Iterable[tuple[Any, Any]],
     device: torch.device,
 ) -> float:
-    """Move `(owner, attr)` tensor attributes into pinned host RAM (preserving tied pointers)."""
-    use_pin = device.type == "cuda"
-    moved_bytes = 0
-    seen: dict[int, torch.Tensor] = {}
-    for owner, attr in refs:
-        t = getattr(owner, attr)
-        if t is None or t.device.type == "cpu":
-            continue
-        ptr = t.data_ptr()
-        cached = seen.get(ptr)
-        if cached is not None:
-            setattr(owner, attr, cached)
-            continue
-        moved_bytes += t.numel() * t.element_size()
-        cpu_t = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=use_pin)
-        cpu_t.copy_(t, non_blocking=False)
-        seen[ptr] = cpu_t
-        setattr(owner, attr, cpu_t)
-    return moved_bytes / float(1 << 30)
+    """Move `(owner, attr_or_index)` tensor attributes into pinned host RAM (preserving tied pointers)."""
+    return offload_tensor_refs_to_cpu(refs, device, pin=True, sync_and_empty_cache=False)
 
 
 def restore_tensor_refs_to_device(
-    refs: Iterable[tuple[Any, str]],
+    refs: Iterable[tuple[Any, Any]],
     device: torch.device,
 ) -> None:
-    """Restore `(owner, attr)` tensor attributes onto `device` via non-blocking DMA."""
-    non_blocking = device.type == "cuda"
-    seen: dict[int, torch.Tensor] = {}
-    for owner, attr in refs:
-        t = getattr(owner, attr)
-        if t is None or t.device == device:
-            continue
-        ptr = t.data_ptr()
-        cached = seen.get(ptr)
-        if cached is not None:
-            setattr(owner, attr, cached)
-            continue
-        gpu_t = t.to(device, non_blocking=non_blocking)
-        seen[ptr] = gpu_t
-        setattr(owner, attr, gpu_t)
+    """Restore `(owner, attr_or_index)` tensor attributes onto `device` via non-blocking DMA."""
+    _restore_refs_to_device(refs, device, sync=False)
 
 
 def cuda_sync(device: torch.device) -> None:
@@ -119,7 +102,11 @@ def cuda_sync_and_empty_cache(device: torch.device) -> None:
         torch.cuda.empty_cache()
 
 
-def load_hf_tokenizer(model_dir: Path) -> tuple[Callable[[str], list[int]], Callable[[list[int]], str]]:
+def load_hf_tokenizer(
+    model_dir: Path,
+    *,
+    skip_special_tokens: bool = True,
+) -> tuple[Callable[[str], list[int]], Callable[[list[int]], str]]:
     """Load a HuggingFace `tokenizer.json` directly via `tokenizers.Tokenizer` (zero `transformers`)."""
     from tokenizers import Tokenizer
 
@@ -127,12 +114,14 @@ def load_hf_tokenizer(model_dir: Path) -> tuple[Callable[[str], list[int]], Call
     if not tok_path.is_file():
         raise FileNotFoundError(f"Missing tokenizer.json in {model_dir}")
     tok = Tokenizer.from_file(str(tok_path))
+    if not hasattr(tok, "encode") and hasattr(tok, "compile"):
+        tok = tok.compile()
 
     def encode_fn(text: str) -> list[int]:
         return list(tok.encode(text, add_special_tokens=False).ids)
 
     def decode_fn(ids: list[int]) -> str:
-        return tok.decode(ids, skip_special_tokens=True)
+        return tok.decode(ids, skip_special_tokens=skip_special_tokens)
 
     return encode_fn, decode_fn
 
