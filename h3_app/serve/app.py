@@ -227,6 +227,10 @@ def build_h3_serve_app(
                 for alias_id in ("nvidia/Nemotron-3-Diarization", "nemotron-3-diarization", "nemotron-diar"):
                     if mid != alias_id:
                         aliases.setdefault(alias_id, mid)
+            if kind == "sr_corrnet":
+                for alias_id in ("shinuh/sr-corrnet-ss-1ch-wsj-fix-2spk", "sr-corrnet"):
+                    if mid != alias_id:
+                        aliases.setdefault(alias_id, mid)
             if kind == "stable_audio3":
                 for alias_id in ("stabilityai/stable-audio-3-medium", "stable-audio-3-medium"):
                     if mid != alias_id:
@@ -410,7 +414,7 @@ def build_h3_serve_app(
         resolved_dir = resolve_local_checkpoint_dir(raw_path, kind=raw_kind)
         if resolved_dir is None:
             p = Path(raw_path).expanduser()
-            if p.is_dir() or (raw_kind in {"depth_pro2", "moge3", "kandinsky_imagesr", "wespeaker", "voice_isolator"} and p.is_file()):
+            if p.is_dir() or (raw_kind in {"depth_pro2", "moge3", "kandinsky_imagesr", "wespeaker", "voice_isolator", "sr_corrnet"} and p.is_file()):
                 resolved_dir = p.resolve()
             else:
                 return JSONResponse(
@@ -1319,7 +1323,9 @@ def build_h3_serve_app(
     @app.post("/v1/audio/separate")
     async def audio_separate_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
         try:
-            mid = _resolve_model_id(body.get("model"), allowed_kinds={"voice_isolator"})
+            mid = _resolve_model_id(body.get("model"), allowed_kinds={"voice_isolator", "sr_corrnet"})
+            with kinds_lock:
+                kind = kinds_map.get(mid, "")
         except ModelKindMismatchError as exc:
             return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
         except KeyError as exc:
@@ -1346,6 +1352,18 @@ def build_h3_serve_app(
                 return err_resp
             assert src is not None
             audio_sources.append(src)
+
+        if kind == "sr_corrnet":
+            speaker_count = int(body.get("speaker_count", 2))
+            return await _run_leased_json_call(
+                request,
+                mid,
+                lambda runner, cancel_ev: runner.separate_http(
+                    audio_sources=audio_sources,
+                    speaker_count=speaker_count,
+                    cancel_event=cancel_ev,
+                ),
+            )
 
         return_backing = bool(body.get("return_backing", True))
         return await _run_leased_json_call(

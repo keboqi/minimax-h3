@@ -958,10 +958,6 @@ def _transcript_key(request: AnalyzeRequest) -> str:
             settings["match_voices"] = True
             settings["voice_group"] = str(request.voice_group or "").strip()
             settings["identity_scope"] = diarization.normalize_scope(request.identity_scope)
-        if diar_backend == diarization.BACKEND_PYANNOTE and int(request.min_speakers or 0) > 0:
-            settings["min_speakers"] = int(request.min_speakers)
-        if diar_backend == diarization.BACKEND_PYANNOTE and int(request.max_speakers or 0) > 0:
-            settings["max_speakers"] = int(request.max_speakers)
     return json.dumps(settings, sort_keys=True)
 
 

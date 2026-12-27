@@ -61,7 +61,7 @@ def _has_complete_safetensors(folder: Path) -> bool:
 
 def is_complete_checkpoint_dir(folder: Path, kind: str = "") -> bool:
     k = kind.strip().lower()
-    if k in {"depth_pro2", "moge3", "kandinsky_imagesr", "wespeaker", "voice_isolator"}:
+    if k in {"depth_pro2", "moge3", "kandinsky_imagesr", "wespeaker", "voice_isolator", "sr_corrnet"}:
         if folder.is_file():
             return folder.suffix.lower() in {".safetensors", ".pt", ".pth", ".bin", ".ckpt"}
         if folder.is_dir():
@@ -160,6 +160,8 @@ def infer_model_kind(model_id: str, model_dir: Path) -> str:
         return "wespeaker"
     if "voice-isolator" in mid or "voice_isolator" in mid or "voice-isolator" in str(model_dir).lower():
         return "voice_isolator"
+    if "sr-corrnet" in mid or "sr_corrnet" in mid or "corrnet" in str(model_dir).lower():
+        return "sr_corrnet"
     if (model_dir / "zonos3" / "lm_dense.safetensors").is_file() or (model_dir / "lm_dense.safetensors").is_file() or "zonos3" in mid:
         return "zonos3"
     if (model_dir / "model_config.json").is_file() or "stable-audio" in mid:
@@ -236,6 +238,8 @@ def default_estimated_footprint_mib(kind: str, model_dir: Path) -> float:
         return 1.2 * 1024.0
     if k == "nemotron_diar":
         return 1.0 * 1024.0
+    if k == "sr_corrnet":
+        return 0.6 * 1024.0
     if k == "stable_audio3":
         return 8.0 * 1024.0
     if k == "zonos3":
@@ -554,6 +558,16 @@ def build_runner_factory(
             from .models.nemotron_diar import NemotronDiarizationRunner
 
             return NemotronDiarizationRunner.load(
+                spec.model_path,
+                model_id=spec.model_id,
+                device=supervisor.device,
+                stamp=stamp,
+            )
+
+        if kind == "sr_corrnet":
+            from .models.sr_corrnet import SRCorrNetRunner
+
+            return SRCorrNetRunner.load(
                 spec.model_path,
                 model_id=spec.model_id,
                 device=supervisor.device,

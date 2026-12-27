@@ -24,12 +24,10 @@ import traceback
 from typing import Any
 
 BACKEND_NEMOTRON = "nemotron"
-BACKEND_PYANNOTE = "pyannote"
-BACKENDS = (BACKEND_NEMOTRON, BACKEND_PYANNOTE)
+BACKENDS = (BACKEND_NEMOTRON,)
 DEFAULT_BACKEND = BACKEND_NEMOTRON
 
 NEMOTRON_DIARIZATION_MODEL_ID = "nvidia/Nemotron-3-Diarization"
-DIARIZATION_MODEL_ID = "pyannote/speaker-diarization-community-1"
 WESPEAKER_MODEL_ID = "pyannote/wespeaker-voxceleb-resnet34-LM"
 SAMPLE_RATE = 16000
 NEMOTRON_FRAME_SECONDS = 0.01
@@ -47,12 +45,8 @@ def models_root(models_dir: str | Path) -> Path:
 
 
 def normalize_backend(value: str | None) -> str:
-    cleaned = str(value or DEFAULT_BACKEND).strip().lower()
-    if cleaned in {"nemotron", "nemotron3", "nemotron-3", "nemotron-3-diarization", "sortformer"}:
-        return BACKEND_NEMOTRON
-    if cleaned in {"pyannote", "pyannote-community-1", "community-1"}:
-        return BACKEND_PYANNOTE
-    return DEFAULT_BACKEND
+    del value
+    return BACKEND_NEMOTRON
 
 
 def nemotron_diarization_model_id(explicit: str = "") -> str:
@@ -64,9 +58,8 @@ def nemotron_diarization_model_id(explicit: str = "") -> str:
 
 
 def diarization_model_id(explicit: str = "", *, backend: str = DEFAULT_BACKEND) -> str:
-    if normalize_backend(backend) == BACKEND_NEMOTRON:
-        return nemotron_diarization_model_id(explicit)
-    return str(explicit or "").strip() or os.getenv("H3_PYANNOTE_DIARIZATION_MODEL", "").strip() or DIARIZATION_MODEL_ID
+    del backend
+    return nemotron_diarization_model_id(explicit)
 
 
 def wespeaker_model_id(explicit: str = "") -> str:
@@ -485,27 +478,6 @@ class Worker:
         exclusive_turns = derive_exclusive_turns_from_logits(turns, logits_2d)
         return turns, exclusive_turns
 
-    def _pyannote(self, model_id: str, token: str | None = None):
-        key = f"pyannote:{model_id}"
-        if key in self.models:
-            return self.models[key]
-        from pyannote.audio import Pipeline
-
-        self.progress(f"Loading or downloading Pyannote diarization ({model_id})")
-        auth = token or os.getenv("HF_TOKEN") or None
-        try:
-            try:
-                pipe = Pipeline.from_pretrained(model_id, token=auth)
-            except TypeError:
-                pipe = Pipeline.from_pretrained(model_id, use_auth_token=auth)
-        except Exception as exc:
-            raise RuntimeError(_gated_hint(model_id, exc)) from exc
-        if pipe is None:
-            raise RuntimeError(_gated_hint(model_id, RuntimeError("Pipeline.from_pretrained returned None")))
-        pipe.to(self.device())
-        self.models[key] = pipe
-        return pipe
-
     def _wespeaker(self, model_id: str, token: str | None = None):
         key = f"wespeaker:{model_id}"
         if key in self.models:
@@ -601,15 +573,6 @@ class Worker:
                     embeddings[speaker] = normed
         return embeddings
 
-    @staticmethod
-    def _annotation_to_turns(annotation, duration: float) -> list[dict[str, Any]]:
-        if annotation is None:
-            return []
-        raw: list[dict[str, Any]] = []
-        for turn, _track, speaker in annotation.itertracks(yield_label=True):
-            raw.append({"start": float(turn.start), "end": float(turn.end), "speaker": str(speaker)})
-        return normalize_turns(raw, duration=duration)
-
     def diarize(self, request: dict[str, Any]) -> dict[str, Any]:
         audio_path = Path(str(request["audio"]))
         if not audio_path.is_file():
@@ -621,11 +584,7 @@ class Worker:
         token = str(request.get("hf_token") or "").strip() or None
         extract_embeddings = bool(request.get("extract_embeddings", True))
 
-        self.progress(
-            "Loading audio for Nemotron 3 Diarization"
-            if backend == BACKEND_NEMOTRON
-            else "Loading audio for Pyannote speaker diarization"
-        )
+        self.progress("Loading audio for Nemotron 3 Diarization")
         samples = self._load_audio(audio_path)
         duration = len(samples) / SAMPLE_RATE
         if len(samples) == 0:
@@ -641,38 +600,7 @@ class Worker:
                 "duration": 0.0,
             }
 
-        if backend == BACKEND_NEMOTRON:
-            turns, exclusive_turns = self._diarize_nemotron(samples, duration, d_model, token=token)
-        else:
-            pipe = self._pyannote(d_model, token=token)
-            self.progress("Detecting speakers and overlaps with Pyannote")
-            kwargs: dict[str, Any] = {}
-            min_spk = int(request.get("min_speakers") or 0)
-            max_spk = int(request.get("max_speakers") or 0)
-            if min_spk > 0:
-                kwargs["min_speakers"] = min_spk
-            if max_spk > 0:
-                kwargs["max_speakers"] = max(max_spk, min_spk) if min_spk > 0 else max_spk
-
-            torch = self.torch()
-            waveform = torch.from_numpy(samples).unsqueeze(0)
-            with torch.inference_mode():
-                output = pipe({"waveform": waveform, "sample_rate": SAMPLE_RATE}, **kwargs)
-
-            # pyannote.audio 4.x returns DiarizeOutput; 3.x returns Annotation directly.
-            if hasattr(output, "speaker_diarization"):
-                full_ann = output.speaker_diarization
-                excl_ann = getattr(output, "exclusive_speaker_diarization", None)
-            else:
-                full_ann = output
-                excl_ann = None
-
-            turns = self._annotation_to_turns(full_ann, duration)
-            exclusive_turns = (
-                self._annotation_to_turns(excl_ann, duration)
-                if excl_ann is not None
-                else derive_exclusive_turns(turns)
-            )
+        turns, exclusive_turns = self._diarize_nemotron(samples, duration, d_model, token=token)
         overlaps = detect_overlaps(turns)
         activity = speaker_activity(turns)
 

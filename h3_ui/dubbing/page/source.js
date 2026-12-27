@@ -265,8 +265,7 @@ function transcription(app) {
             <div class="indent stack-10">
               <label class="field inline">Speaker diarizer
                 <select data-setting="diarization_backend" data-redraw>${(app.boot.diarization_backends || [
-                  {key: "nemotron", label: "Nemotron 3 Diarization (default · open · up to 8 speakers)"},
-                  {key: "pyannote", label: "Pyannote Community 1 (requires gated HF token)"},
+                  {key: "nemotron", label: "Nemotron 3 Diarization (open · up to 8 speakers)"},
                 ]).map((b) => `
                   <option value="${esc(b.key)}" ${b.key === (s.diarization_backend || "nemotron") ? "selected" : ""}>${esc(b.label)}</option>`).join("")}</select>
               </label>

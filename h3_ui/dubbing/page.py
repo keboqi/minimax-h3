@@ -315,8 +315,7 @@ def install_dubbing_page(
             "cohere_pipeline": pipeline.PIPELINE_COHERE,
             "diarization_pipelines": [pipeline.PIPELINE_LOCAL, pipeline.PIPELINE_COHERE],
             "diarization_backends": [
-                {"key": diarization.BACKEND_NEMOTRON, "label": "Nemotron 3 Diarization (default · open · up to 8 speakers)"},
-                {"key": diarization.BACKEND_PYANNOTE, "label": "Pyannote Community 1 (requires gated HF token)"},
+                {"key": diarization.BACKEND_NEMOTRON, "label": "Nemotron 3 Diarization (open · up to 8 speakers)"},
             ],
             "default_diarization_backend": diarization.DEFAULT_BACKEND,
             "voice_groups": voice_library.list_groups(runtime()),

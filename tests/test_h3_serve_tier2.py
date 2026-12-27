@@ -33,6 +33,7 @@ from h3_app.serve.models.nemotron_diar import (
     NemotronDiarizationRunner,
     logits_to_speaker_turns,
 )
+from h3_app.serve.models.sr_corrnet import SRCorrNetRunner
 from h3_app.serve.models.voice_isolator import (
     VoiceIsolatorConfig,
     VoiceIsolatorModule,
@@ -260,6 +261,68 @@ class TestNemotronDiarizationH3Serve(unittest.TestCase):
             r2 = client.post("/v1/audio/diarize", json={"model": "nemotron-diar", "audio": w_b64})
             self.assertEqual(r2.status_code, 200)
             self.assertEqual(r2.json()["turns"], j1["turns"])
+            runner.stop()
+
+
+class _DummySRCorrNetModule(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.gain = torch.nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+
+
+class _DummySSInference:
+    def __init__(self) -> None:
+        self.engine = type("Eng", (), {"fs": 16000, "model": _DummySRCorrNetModule()})()
+
+    def process_waveform(self, wav_t: torch.Tensor, n_spks: torch.Tensor) -> dict:
+        n = int(n_spks.item())
+        g = self.engine.model.gain
+        return {"waveforms": [wav_t * (g / float(i + 1)) for i in range(n)]}
+
+
+class TestSRCorrNetH3Serve(unittest.TestCase):
+    def test_registry_separate_overlap_and_sleep_wake(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="h3-srcorr-") as td:
+            root = Path(td)
+            ckpt_dir = root / "sr-corrnet-ss"
+            ckpt_dir.mkdir()
+            (ckpt_dir / "model.pt").write_bytes(b"stub")
+            self.assertTrue(is_complete_checkpoint_dir(ckpt_dir, "sr_corrnet"))
+            self.assertEqual(infer_model_kind("shinuh/sr-corrnet-ss-1ch-wsj-fix-2spk", ckpt_dir), "sr_corrnet")
+
+            runner = SRCorrNetRunner(_DummySSInference(), device="cpu")
+            sup = ModelSupervisor(device="cpu")
+            sup.register_runner(runner.model_id, runner)
+            app = build_h3_serve_app(
+                sup,
+                model_kinds={runner.model_id: "sr_corrnet"},
+                allowed_media_dirs=[root / "allowed"],
+                restrict_media_paths=True,
+            )
+            client = TestClient(app)
+
+            w_b64 = base64.b64encode(_make_wav_bytes(0.4, 240.0)).decode("ascii")
+            r1 = client.post(
+                "/v1/audio/separate",
+                json={"model": "sr-corrnet", "audio": w_b64, "speaker_count": 3},
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            j1 = r1.json()
+            self.assertEqual(len(j1["stems_wav_base64"]), 3)
+            self.assertTrue(base64.b64decode(j1["stems_wav_base64"][0]).startswith(b"RIFF"))
+
+            # Sleep -> Wake parity
+            self.assertEqual(client.post("/sleep").status_code, 200)
+            self.assertTrue(runner.is_sleeping)
+            self.assertEqual(client.post("/wake_up").status_code, 200)
+            self.assertFalse(runner.is_sleeping)
+
+            r2 = client.post(
+                "/v1/audio/separate",
+                json={"model": "sr-corrnet", "audio": w_b64, "speaker_count": 3},
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.json()["stems_wav_base64"], j1["stems_wav_base64"])
             runner.stop()
 
 

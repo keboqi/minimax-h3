@@ -386,7 +386,7 @@ class TestOverlapSeparationAndPipelines(unittest.TestCase):
                     "activity": {"SPEAKER_00": [[0.1, 2.0]], "SPEAKER_01": [[2.2, 4.2]]},
                     "embeddings": {"SPEAKER_00": alice_vec, "SPEAKER_01": bob_vec},
                     "embedding_model": diarization_worker.WESPEAKER_MODEL_ID,
-                    "diarization_model": diarization_worker.DIARIZATION_MODEL_ID,
+                    "diarization_model": diarization_worker.NEMOTRON_DIARIZATION_MODEL_ID,
                     "duration": 5.0,
                 }
 
@@ -415,20 +415,9 @@ class TestOverlapSeparationAndPipelines(unittest.TestCase):
                 )
                 self.assertTrue(req_diar.diarize_speakers)
                 self.assertEqual(req_diar.diarization_backend, diarization.BACKEND_NEMOTRON)
-                req_pyannote = pipeline.AnalyzeRequest(
-                    str(wav),
-                    pipeline=pipeline.PIPELINE_LOCAL,
-                    source_language="English",
-                    target_language="French",
-                    translate=False,
-                    separate=False,
-                    refine_timestamps=False,
-                    diarization_backend=diarization.BACKEND_PYANNOTE,
-                    match_voices=True,
-                    identity_scope="show-a",
-                )
+                # Legacy saved "pyannote" backend normalizes cleanly to Nemotron 3 Diarization.
+                self.assertEqual(diarization.normalize_backend("pyannote"), diarization.BACKEND_NEMOTRON)
                 self.assertNotEqual(pipeline._transcript_key(req_plain), pipeline._transcript_key(req_diar))
-                self.assertNotEqual(pipeline._transcript_key(req_diar), pipeline._transcript_key(req_pyannote))
 
                 with patch.object(pipeline, "_ffmpeg", side_effect=lambda _args, target, **_kw: _tone_wav(target, 5.0)), \
                      patch.object(pipeline, "probe_audio_seconds", return_value=5.0), \
@@ -564,7 +553,7 @@ class TestOverlapSeparationAndPipelines(unittest.TestCase):
         )
         self.assertIn("Nemotron 3 Diarization", default_steps[1][2])
 
-        pyannote_steps = presenters.plan_steps(
+        cohere_steps = presenters.plan_steps(
             separate=True,
             separator_model="Balanced (BS-Roformer)",
             reuse=True,
@@ -573,13 +562,13 @@ class TestOverlapSeparationAndPipelines(unittest.TestCase):
             translator=pipeline.TRANSLATOR_HYMT,
             target_language="Japanese",
             diarize_speakers=True,
-            diarization_backend="pyannote",
+            diarization_backend="nemotron",
             separate_overlaps=True,
             match_voices=True,
         )
-        self.assertIn("Pyannote", pyannote_steps[1][2])
-        self.assertIn("SR-CorrNet", pyannote_steps[1][2])
-        self.assertIn("WeSpeaker", pyannote_steps[1][2])
+        self.assertIn("Nemotron 3 Diarization", cohere_steps[1][2])
+        self.assertIn("SR-CorrNet", cohere_steps[1][2])
+        self.assertIn("WeSpeaker", cohere_steps[1][2])
 
 
 if __name__ == "__main__":

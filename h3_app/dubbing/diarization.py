@@ -42,12 +42,10 @@ LABEL = "Speaker diarization & WeSpeaker"
 FAMILY = tools.FAMILY_ANALYZE
 WORKER = Path(__file__).with_name("diarization_worker.py")
 BACKEND_NEMOTRON = layout.BACKEND_NEMOTRON
-BACKEND_PYANNOTE = layout.BACKEND_PYANNOTE
 BACKENDS = layout.BACKENDS
 DEFAULT_BACKEND = layout.DEFAULT_BACKEND
 BACKEND_LABELS = {
     BACKEND_NEMOTRON: "Nemotron 3 Diarization",
-    BACKEND_PYANNOTE: "Pyannote Community 1",
 }
 LOAD_HEADROOM_MIB = 3 * 1024
 REVISION = 2
@@ -1381,7 +1379,6 @@ def apply_diarization_and_identity(
 __all__ = [
     "BACKEND_LABELS",
     "BACKEND_NEMOTRON",
-    "BACKEND_PYANNOTE",
     "BACKENDS",
     "DEFAULT_BACKEND",
     "DEFAULT_IDENTITY_SCOPE",
