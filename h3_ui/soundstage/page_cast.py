@@ -60,10 +60,11 @@ VOICE_FIELDS = {"save_name": str, "description": str, "preview_text": str, "lang
 SOUND_FIELDS = {"save_name": str, "description": str, "duration": int}
 SOUND_RANGES = {"duration": (1, 47)}
 CAST_SETTINGS = {"voice_engine": str, "asr_model": str, "skip_existing": bool, "skip_existing_sounds": bool,
-                 "speaker_group": str, "isolate_voices": bool, "voice_takes": int, "sound_takes": int}
+                 "speaker_group": str, "isolate_voices": bool, "voice_takes": int, "sound_takes": int,
+                 "music_takes": int}
 CAST_DEFAULTS = {"voice_engine": ENGINE_QWEN, "asr_model": DEFAULT_DRAMA3_ASR, "skip_existing": True,
                  "skip_existing_sounds": True, "speaker_group": "Global", "isolate_voices": False,
-                 "voice_takes": 1, "sound_takes": 1}
+                 "voice_takes": 1, "sound_takes": 1, "music_takes": 1}
 # What a cast run makes: one voice, all voices, one sound, one transcript, or everything missing.
 VOICE, VOICES, SOUND, SOUNDS, TRANSCRIBE, PREPARE = "voice", "voices", "sound", "sounds", "transcribe", "prepare"
 
@@ -92,6 +93,8 @@ class CastJobs:
 
 def _setting(data: dict, key: str):
     current = data.get(key)
+    if current is None and key == "music_takes":
+        current = data.get("sound_takes")
     return CAST_DEFAULTS[key] if current is None else current
 
 
@@ -329,7 +332,10 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
 
         def change(data):
             group_before = _setting(data, "speaker_group")
+            if "sound_takes" in body and "music_takes" not in body and data.get("music_takes") is None:
+                data["music_takes"] = _setting(data, "music_takes")
             apply_fields(data, body, CAST_SETTINGS, choices={"voice_takes": (1, 2, 3), "sound_takes": (1, 2, 3),
+                                                            "music_takes": (1, 2, 3),
                                                             "voice_engine": VOICE_DESIGN_ENGINES,
                                                             "asr_model": DRAMA3_ASR_CHOICES})
             if _setting(data, "speaker_group") != group_before:

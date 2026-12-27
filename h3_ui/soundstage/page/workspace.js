@@ -1881,7 +1881,7 @@ export function startWorkspace() {
       renderCastLists();
     });
     $("cast-music-head")?.addEventListener("dblclick", (event) => {
-      if (event.target.closest("label, input")) return;
+      if (event.target.closest("label, input, select")) return;
       event.preventDefault();
       window.getSelection?.()?.removeAllRanges();
       focusTimelineMusic();
@@ -2395,7 +2395,11 @@ export function startWorkspace() {
       pulseElement(details);
       const selects = details.querySelectorAll("select");
       if (which === "voice" && selects[0]) selects[0].focus({preventScroll: true});
-      else if (which === "sfx") $("sound_takes")?.focus({preventScroll: true});
+      else if (which === "sfx") {
+        layout.ensureCastSection("sound");
+        pulseElement($("cast-sounds-card"));
+        $("sound_takes")?.focus({preventScroll: true});
+      }
       else if (which === "asr" && selects[1]) selects[1].focus({preventScroll: true});
     }
   }

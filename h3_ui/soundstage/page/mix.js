@@ -2381,6 +2381,16 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     const autoVfx = $("auto-vfx-layers");
     if (autoVfx) autoVfx.checked = Boolean(settings.auto_vfx_layers);
     $("auto-save").checked = settings.auto_save_speakers;
+    const speechTakesEl = $("speech_takes");
+    if (speechTakesEl) {
+      const current = Number(settings.speech_takes || 1);
+      if (typeof document === "undefined" || document.activeElement !== speechTakesEl) {
+        speechTakesEl.replaceChildren(...[1, 2, 3].map((n) =>
+          h("option", {value: String(n), selected: n === current}, String(n))));
+        speechTakesEl.value = String(current);
+      }
+      speechTakesEl.onchange = (event) => saveSettings({speech_takes: Number(event.target.value)});
+    }
     // Leave the sliders alone while one is being dragged or typed in.
     if ($("speech-settings").contains(document.activeElement)) return;
     const sliders = [
@@ -2394,7 +2404,6 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       ["top_p", "Top-p", isZonos3 ? "0.69 is recommended for ZONOS3-Small." : (isS2Pro ? "0.8 is recommended for S2 Pro." : "")],
       ["top_k", "Top-k", isZonos3 ? "80 is recommended for ZONOS3-Small." : (isS2Pro ? "1–30 for S2 Pro (30 recommended; 0 = uncapped)." : "0 keeps all candidates. Small caps can make speech stall at pauses.")],
       ["parallel", "Parallel requests", "Lines go out in parallel with their speaker's clip."],
-      ["speech_takes", "Takes per line", "Generate 1–3 performances for each new or regenerated line. Google Decision scores them and picks the best usable take. Regenerate existing lines to get more takes."],
       ["retries", "Retries per chunk", "Extra attempts for failed audio checks, separate from takes per line."],
       ["max_frames", "Maximum audio frames per take", "21.5 frames a second; 8192 is about 6.3 minutes. Only limits a take that runs on."],
     ];

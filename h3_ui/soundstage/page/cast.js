@@ -737,17 +737,26 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
   function renderGeneratorSettings() {
     const settings = state.project.cast_settings;
     const save = (key, parse = (event) => event.target.value) => (event) => saveCastSettings({[key]: parse(event)});
-    const takes = (key, label) => field(label, h("select", {id: key, onchange: save(key, (event) => Number(event.target.value))},
-      [1, 2, 3].map((n) => h("option", {value: String(n), selected: n === (settings[key] || 1)}, String(n)))));
+    const syncTake = (key, fallback = 1) => {
+      const select = $(key);
+      if (!select) return;
+      const current = Number(settings[key] || fallback);
+      if (typeof document === "undefined" || document.activeElement !== select) {
+        select.replaceChildren(...[1, 2, 3].map((n) =>
+          h("option", {value: String(n), selected: n === current}, String(n))));
+        select.value = String(current);
+      }
+      select.onchange = save(key, (event) => Number(event.target.value));
+    };
+    syncTake("voice_takes", 1);
+    syncTake("sound_takes", 1);
+    syncTake("music_takes", settings.sound_takes || 1);
     $("generator-settings").replaceChildren(
       field("Voice generator", h("select", {onchange: save("voice_engine")},
         state.boot.voice_engines.map((engine) => h("option", {selected: engine === settings.voice_engine}, engine)))),
       h("p", {class: "muted small"}, "Qwen3-TTS VoiceDesign designs sequentially from a description; Drama 3 (SGLang-Omni) and ZONOS3-Small (vLLM-Omni / zonos3-serve / Remote API) design multiple cast voices in parallel."),
       field("Transcript model", h("select", {onchange: save("asr_model")},
         state.boot.asr_models.map((model) => h("option", {selected: model === settings.asr_model}, model)))),
-      takes("voice_takes", "Voice design takes per speaker"),
-      takes("sound_takes", "Takes per sound or music track"),
-      h("p", {class: "muted small"}, "Google Decision scores each take. The best take is applied automatically, or the first usable take if scoring is unavailable. Preview and switch takes in the project at any time."),
       h("label", {class: "check"}, h("input", {type: "checkbox", checked: Boolean(settings.isolate_voices),
         onchange: save("isolate_voices", (event) => event.target.checked)}),
         "Clean generated voices with Inworld Voice Isolator v1.5"),

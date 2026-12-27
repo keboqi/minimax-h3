@@ -38,13 +38,13 @@ test("Cast keeps checked sound slots across filters and sends numeric take count
   all.onclick();
   assert.deepEqual(calls, [["sounds", null, {slots: [2]}], ["sounds", null, {regenerate_all: true}]]);
   cast.renderGeneratorSettings();
-  for (const key of ["voice_takes", "sound_takes"]) {
-    const select = controls.get(key);
+  for (const key of ["voice_takes", "sound_takes", "music_takes"]) {
+    const select = $(key);
     assert.deepEqual(select.children.map((option) => option.value), ["1", "2", "3"]);
     assert.equal(select.children[0].selected, true);
     select.onchange({target: {value: "3"}});
   }
-  assert.deepEqual(settings, [{voice_takes: 3}, {sound_takes: 3}]);
+  assert.deepEqual(settings, [{voice_takes: 3}, {sound_takes: 3}, {music_takes: 3}]);
 });
 
 test("Take history shows preview, score, automatic choice and manual selection separately", () => {

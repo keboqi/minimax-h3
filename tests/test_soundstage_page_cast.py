@@ -309,6 +309,14 @@ class SoundstagePageCastTests(CastFixture):
         self.patch_slot("voice", 0, description="Bright", preview_text="Hello!")
         self.ok(self.client.patch(f"{API}/project/cast-settings", params=NAME,
                                   json={"voice_takes": 2, "sound_takes": 3}))
+        # Updating sound_takes does not overwrite music_takes, and music_takes can be set independently.
+        cast_cfg = self.ok(self.client.get(f"{API}/project", params=NAME))["cast_settings"]
+        self.assertEqual(cast_cfg["sound_takes"], 3)
+        self.assertEqual(cast_cfg["music_takes"], 1)
+        self.assertIn("error", self.client.patch(f"{API}/project/cast-settings", params=NAME,
+                                                 json={"music_takes": 4}).json())
+        self.ok(self.client.patch(f"{API}/project/cast-settings", params=NAME, json={"music_takes": 2}))
+        self.assertEqual(self.ok(self.client.get(f"{API}/project", params=NAME))["cast_settings"]["music_takes"], 2)
         self.handlers.generate_soundstage_sounds = SoundstageHandlers.generate_soundstage_sounds.__get__(self.handlers)
         clip = write_wav(self.made / "rain.wav")
         with (patch("h3_app.stable_audio.generate_sound_references", return_value=[clip]) as make,

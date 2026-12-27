@@ -278,7 +278,7 @@ def generate_track(
                 path = Path(output)
         return path
 
-    count = take_count(data, "sound")
+    count = take_count(data, "music") if data.get("music_takes") is not None else take_count(data, "sound")
     paths = []
     clips.mkdir(parents=True, exist_ok=True)
     saved = False
