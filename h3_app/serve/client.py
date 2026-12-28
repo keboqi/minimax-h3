@@ -84,7 +84,7 @@ def python_supports_h3_serve(python_bin: str | Path, *, require_triton: bool = F
     if not os.path.isfile(exe_path):
         return False
 
-    required = ["torch", "safetensors", "tokenizers", "fastapi", "uvicorn", "numpy"]
+    required = ["torch", "safetensors", "tokenizers", "fastapi", "uvicorn", "numpy", "PIL"]
     if require_triton and sys.platform.startswith("linux"):
         required.append("triton")
     need_headers = bool(require_triton and sys.platform.startswith("linux"))
@@ -704,16 +704,17 @@ class H3ServeManager:
                 try:
                     if os.name == "posix":
                         os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=15)
                     else:
-                        proc.terminate()
-                    proc.wait(timeout=15)
+                        worker_env.reap(proc)
                 except Exception:
                     try:
                         if os.name == "posix":
                             os.killpg(proc.pid, signal.SIGKILL)
+                            proc.wait(timeout=5)
                         else:
                             proc.kill()
-                        proc.wait(timeout=5)
+                            proc.wait(timeout=5)
                     except Exception:
                         pass
             if self._session is not None:

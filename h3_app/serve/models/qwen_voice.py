@@ -31,6 +31,7 @@ from h3_app.serve.codecs.modded_dac import encode_pcm16_wav
 from h3_app.serve.codecs.qwen_12hz import QWEN_TTS_SAMPLE_RATE, Qwen12HzSpeechDecoder
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    HAS_TRITON,
     PAGE_SIZE,
     apply_neox_rope,
     build_rope_cache,
@@ -374,7 +375,7 @@ class QwenVoiceDesignRunner:
         self.initial_kv_pages = max(16, int(initial_kv_pages))
         self.prefix_cache_entries = max(0, int(prefix_cache_entries))
         self.max_pending_requests = max(self.max_streams * 4, 64)
-        self._capture_graphs_enabled = bool(capture_graphs and device.type == "cuda")
+        self._capture_graphs_enabled = bool(capture_graphs and device.type == "cuda" and HAS_TRITON)
 
         self.talker_cos: torch.Tensor | None = None
         self.talker_sin: torch.Tensor | None = None
@@ -889,6 +890,7 @@ class QwenVoiceDesignRunner:
         finally:
             self.kv_pool.free_slot(scratch)
 
+    @torch.inference_mode()
     def _run_talker_decode_bucket(self, bsz: int) -> None:
         assert self.ws is not None
         if self._graphs and self._graph_pool_gen != self.kv_pool.generation:

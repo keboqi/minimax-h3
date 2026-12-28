@@ -201,22 +201,23 @@ class PagedKVPool:
         self._allocate_initial()
 
     def _allocate_initial(self) -> None:
-        if self.num_layers == 0:
-            self.k_pool = torch.empty((0, 0, PAGE_SIZE, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.device)
-            self.v_pool = torch.empty_like(self.k_pool)
-            self.num_pages = 0
+        with torch.inference_mode(False), torch.no_grad():
+            if self.num_layers == 0:
+                self.k_pool = torch.empty((0, 0, PAGE_SIZE, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.device)
+                self.v_pool = torch.empty_like(self.k_pool)
+                self.num_pages = 0
+                self.generation += 1
+                return
+            shape = (self.num_layers, self.initial_pages, PAGE_SIZE, self.num_kv_heads, self.head_dim)
+            self.k_pool = torch.zeros(shape, dtype=self.dtype, device=self.device)
+            self.v_pool = torch.zeros(shape, dtype=self.dtype, device=self.device)
+            self.num_pages = self.initial_pages
+            self.free_pages = collections.deque(range(self.initial_pages))
+            self.page_refcounts = [0] * self.initial_pages
+            self.block_table.fill_(-1)
+            for s in range(self.total_slots):
+                self.slot_pages[s].clear()
             self.generation += 1
-            return
-        shape = (self.num_layers, self.initial_pages, PAGE_SIZE, self.num_kv_heads, self.head_dim)
-        self.k_pool = torch.zeros(shape, dtype=self.dtype, device=self.device)
-        self.v_pool = torch.zeros(shape, dtype=self.dtype, device=self.device)
-        self.num_pages = self.initial_pages
-        self.free_pages = collections.deque(range(self.initial_pages))
-        self.page_refcounts = [0] * self.initial_pages
-        self.block_table.fill_(-1)
-        for s in range(self.total_slots):
-            self.slot_pages[s].clear()
-        self.generation += 1
 
     def drop_all(self) -> None:
         self.k_pool = None
@@ -230,12 +231,13 @@ class PagedKVPool:
 
     def restore_initial(self, device: torch.device) -> None:
         self.device = device
-        self.block_table = torch.full(
-            (self.total_slots, self.max_blocks_per_stream),
-            -1,
-            dtype=torch.int32,
-            device=device,
-        )
+        with torch.inference_mode(False), torch.no_grad():
+            self.block_table = torch.full(
+                (self.total_slots, self.max_blocks_per_stream),
+                -1,
+                dtype=torch.int32,
+                device=device,
+            )
         self._allocate_initial()
 
     def set_evict_callback(self, cb: Callable[[], bool] | None) -> None:
@@ -275,10 +277,11 @@ class PagedKVPool:
             return
         old_pages = self.num_pages
         shape = (self.num_layers, new_pages, PAGE_SIZE, self.num_kv_heads, self.head_dim)
-        new_k = torch.zeros(shape, dtype=self.dtype, device=self.device)
-        new_v = torch.zeros(shape, dtype=self.dtype, device=self.device)
-        new_k[:, :old_pages].copy_(self.k_pool)
-        new_v[:, :old_pages].copy_(self.v_pool)
+        with torch.inference_mode(False), torch.no_grad():
+            new_k = torch.zeros(shape, dtype=self.dtype, device=self.device)
+            new_v = torch.zeros(shape, dtype=self.dtype, device=self.device)
+            new_k[:, :old_pages].copy_(self.k_pool)
+            new_v[:, :old_pages].copy_(self.v_pool)
         self.k_pool = new_k
         self.v_pool = new_v
         self.free_pages.extend(range(old_pages, new_pages))

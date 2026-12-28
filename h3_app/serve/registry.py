@@ -7,10 +7,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from .codecs.modded_dac import ModdedDACCodec, load_modded_dac_codec
-from .memory import ManagedModelRunner, ModelSupervisor
+if TYPE_CHECKING:
+    from .codecs.modded_dac import ModdedDACCodec
+    from .memory import ManagedModelRunner, ModelSupervisor
 
 _SINGLE_FILE_SUFFIXES = frozenset({".safetensors", ".pt", ".pth", ".bin", ".ckpt"})
 _SINGLE_FILE_GLOBS = ("*.safetensors", "*.pt", "*.bin", "*.ckpt")
@@ -26,8 +27,8 @@ class ModelSpec:
 
 
 RunnerLoader = Callable[
-    [ModelSupervisor, ModelSpec, Path | None, bool, Callable[[str], None]],
-    ManagedModelRunner,
+    ["ModelSupervisor", ModelSpec, Path | None, bool, Callable[[str], None]],
+    "ManagedModelRunner",
 ]
 
 
@@ -150,6 +151,8 @@ def _shared_modded_dac_for(
     asset_key = f"modded_dac:{sig}"
 
     def _build() -> ModdedDACCodec:
+        from .codecs.modded_dac import load_modded_dac_codec
+
         return load_modded_dac_codec(codec_pth, supervisor.device, cache_dir=cache_dir)
 
     codec: ModdedDACCodec = supervisor.get_shared_asset(asset_key, _build)
@@ -1020,7 +1023,9 @@ def build_runner_factory(
     opts = dict(spec.options)
     raw_cache = opts.get("cache_dir")
     cache_dir = Path(raw_cache) if raw_cache else default_cache_dir
-    capture_graphs = bool(opts.get("cuda_graphs", True))
+    from .kernels import HAS_TRITON
+
+    capture_graphs = bool(opts.get("cuda_graphs", True)) and HAS_TRITON
     normalized_spec = ModelSpec(
         model_id=spec.model_id,
         kind=kind,

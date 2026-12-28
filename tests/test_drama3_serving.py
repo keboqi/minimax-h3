@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 import tempfile
 import unittest
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -204,6 +204,11 @@ class EnvironmentTests(unittest.TestCase):
         commands = drama3_native_install_commands(PurePosixPath("/v"), uv)
         self.assertEqual(commands[0][:4], [uv[0], "-m", "uv", "venv"])
         self.assertEqual(commands[1][:4], [uv[0], "-m", "uv", "pip"])
+        self.assertEqual(commands[1][commands[1].index("--python") + 1], "/v/bin/python")
+        win_commands = drama3_native_install_commands(PureWindowsPath(r"D:\repo\.venvs\h3-serve"), "uv")
+        self.assertEqual(win_commands[1][win_commands[1].index("--python") + 1], r"D:\repo\.venvs\h3-serve\Scripts\python.exe")
+        self.assertEqual(win_commands[2][0], r"D:\repo\.venvs\h3-serve\Scripts\python.exe")
+        self.assertIn("sys.platform.startswith('linux')", win_commands[2][2])
         with patch.object(worker_env.shutil, "which", return_value=None), \
                 patch("importlib.util.find_spec", return_value=None):
             self.assertIsNone(environment.uv_command())

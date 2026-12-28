@@ -32,6 +32,7 @@ from h3_app.serve.codecs.modded_dac import (
 from h3_app.serve.io import CudaStreamContext, PinnedBulkLoader
 from h3_app.serve.kernels import (
     CODEBOOK_TOP_K,
+    HAS_TRITON,
     MIN_TEMPERATURE,
     PAGE_SIZE,
     RAS_WINDOW,
@@ -425,7 +426,7 @@ class Drama3ModelRunner:
         self.initial_kv_pages = max(16, int(initial_kv_pages))
         self.prefix_cache_entries = max(0, int(prefix_cache_entries))
         self.max_pending_requests = max(self.max_streams, int(max_pending_requests))
-        self.capture_graphs = bool(capture_graphs and self.device.type == "cuda")
+        self.capture_graphs = bool(capture_graphs and self.device.type == "cuda" and HAS_TRITON)
 
         self.embed_tokens: torch.Tensor | None = None
         self.final_norm: torch.Tensor | None = None

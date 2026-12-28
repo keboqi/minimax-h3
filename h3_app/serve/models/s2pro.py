@@ -41,6 +41,7 @@ from h3_app.serve.codecs.modded_dac import (
 )
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    HAS_TRITON,
     PAGE_SIZE,
     apply_partial_rope,
     build_rope_cache,
@@ -376,7 +377,7 @@ class S2ProModelRunner:
         self.initial_kv_pages = max(16, int(initial_kv_pages))
         self.prefix_cache_entries = max(0, int(prefix_cache_entries))
         self.max_pending_requests = max(self.max_streams, int(max_pending_requests))
-        self._capture_graphs_enabled = bool(capture_graphs and device.type == "cuda")
+        self._capture_graphs_enabled = bool(capture_graphs and device.type == "cuda" and HAS_TRITON)
 
         self.vq_scale = 1.0 / math.sqrt(cfg.num_codebooks + 1)
         self.slow_cos: torch.Tensor | None = None
@@ -1043,6 +1044,7 @@ class S2ProModelRunner:
         finally:
             self.kv_pool.free_slot(scratch)
 
+    @torch.inference_mode()
     def _run_decode_bucket(self, active_bsz: int) -> None:
         assert self.ws is not None
         if self._graphs and self._graph_pool_gen != self.kv_pool.generation:

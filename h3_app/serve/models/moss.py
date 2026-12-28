@@ -33,6 +33,7 @@ import torch.nn.functional as F
 from h3_app.serve.audio_io import build_slaney_mel_filters, decode_audio_to_mono_16k
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    HAS_TRITON,
     PAGE_SIZE,
     apply_neox_rope,
     build_rope_cache,
@@ -581,7 +582,7 @@ class MossModelRunner:
             int(max_context_tokens or cfg.max_position_embeddings),
             int(cfg.max_position_embeddings),
         )
-        self.capture_graphs = bool(capture_graphs and device.type == "cuda")
+        self.capture_graphs = bool(capture_graphs and device.type == "cuda" and HAS_TRITON)
         self.max_pending_requests = max(1, int(max_pending_requests))
         self.eos_set = frozenset(cfg.eos_token_ids)
 

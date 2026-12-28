@@ -32,6 +32,7 @@ from h3_app.dubbing.tools_worker import (
 )
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    HAS_TRITON,
     apply_audio_codebook_rep_penalty,
     apply_neox_rope,
     build_rope_cache,
@@ -227,7 +228,7 @@ class HyMT2ModelRunner:
         self.decode_fn = decode_fn
         self.max_streams = max(1, int(max_streams))
         self.max_context_tokens = max(512, int(max_context_tokens))
-        self.capture_graphs = bool(capture_graphs and device.type == "cuda")
+        self.capture_graphs = bool(capture_graphs and device.type == "cuda" and HAS_TRITON)
 
         self.embed_tokens_w = embed_tokens_w
         self.layers = layers

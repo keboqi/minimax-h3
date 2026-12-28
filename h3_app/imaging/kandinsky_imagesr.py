@@ -183,7 +183,8 @@ def upscale_images(
     from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
     from h3_app.jobs import JOBS
     from h3_app.serve.client import shared_h3_serve
-    from h3_app.serve.models.kandinsky_imagesr import DEFAULT_KANDINSKY_IMAGESR_MODEL_ID
+
+    DEFAULT_KANDINSKY_IMAGESR_MODEL_ID = "kandinskylab/Kandinsky-ImageSR-2.0-Flash"
 
     resolved_prec = _validate_precision(precision)
     if not os.getenv("H3_SERVE_URL", "").strip() and not supports_local_gpu("kandinsky_imagesr_flash"):

@@ -120,19 +120,24 @@ DRAMA3_NATIVE_PYTHON = "3.12"
 DRAMA3_NATIVE_REQUIREMENTS = (
     f"torch=={TORCH_VERSION}",
     "safetensors>=0.8",
-    "tokenizers>=0.21",
+    "tokenizers>=0.21,<1",
     "fastapi>=0.115",
     "uvicorn>=0.32",
     f"numpy=={NUMPY_VERSION}",
+    "pillow<13",
     "huggingface-hub>=1.5,<2",
     "hf-xet>=1.1",
     "requests>=2.32",
     "filelock>=3.13",
 )
 DRAMA3_NATIVE_SMOKE = (
-    "import pathlib, sysconfig, torch, triton, safetensors, tokenizers, fastapi, uvicorn, numpy, requests, filelock; "
-    "assert torch.version.cuda, 'drama3-serve installed CPU-only Torch'; "
-    "assert (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file(), "
+    "import importlib, pathlib, sys, sysconfig, torch, safetensors, tokenizers, fastapi, uvicorn, numpy, PIL, requests, filelock\n"
+    "assert torch.version.cuda, 'drama3-serve installed CPU-only Torch'\n"
+    "assert hasattr(tokenizers.Tokenizer, 'encode') and hasattr(tokenizers.models.BPE, 'from_file'), "
+    "'h3-serve requires tokenizers 0.x API'\n"
+    "if sys.platform.startswith('linux'):\n"
+    "    importlib.import_module('triton')\n"
+    "    assert (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file(), "
     "'drama3-serve Python lacks Python.h required by Triton CUDA driver JIT'"
 )
 # Fish Audio S2-Pro (4.5B Dual-AR TTS) served natively by unified `h3-serve` (~9.1 GB weights).
@@ -360,9 +365,9 @@ def drama3_native_fingerprint() -> str:
 
 
 def drama3_native_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install steps for the lightweight Native drama3-serve fallback environment (Linux only)."""
+    """Install steps for the lightweight Native h3-serve / drama3-serve fallback environment."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / "bin" / "python")
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv = [uv] if isinstance(uv, str) else list(uv)
     return [
         # --managed-python ensures Python.h is always present for Triton's CudaUtils JIT even without apt python3-dev.
