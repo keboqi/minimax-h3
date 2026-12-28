@@ -127,6 +127,70 @@ class _DummyRunner:
                 self._active -= 1
 
 
+class ModelSupervisorTests(unittest.TestCase):
+    def test_acquire_during_reconfiguration_uses_new_factory(self) -> None:
+        sup = ModelSupervisor(device="cpu")
+        old = _DummyRunner("old")
+        new = _DummyRunner("new")
+        sup.register_factory("voice", lambda: old, spec_signature="v1")
+        self.assertIs(sup.acquire("voice"), old)
+        stopping = threading.Event()
+        acquiring = threading.Event()
+
+        def acquire():
+            acquiring.set()
+            return sup.acquire("voice")
+
+        def stop():
+            stopping.set()
+            self.assertTrue(acquiring.wait(3))
+
+        with patch.object(old, "stop", side_effect=stop), ThreadPoolExecutor(max_workers=2) as pool:
+            update = pool.submit(
+                sup.register_factory, "voice", lambda: new, spec_signature="v2", reconfigure=True,
+            )
+            self.assertTrue(stopping.wait(3))
+            request = pool.submit(acquire)
+            update.result(timeout=3)
+            self.assertIs(request.result(timeout=3), new)
+        self.assertEqual(sup.get_spec_signature("voice"), "v2")
+
+    def test_leases_belong_to_one_load_even_when_factory_reuses_runner(self) -> None:
+        sup = ModelSupervisor(device="cpu")
+        runner = _DummyRunner("voice")
+        sup.register_factory("voice", lambda: runner)
+        stale = sup.acquire_lease("voice")
+        self.assertTrue(sup.unload_model("voice", force=True))
+        self.assertEqual(sup.lease_count("voice"), 0)
+        self.assertEqual(sup.status_snapshot()["models"]["voice"], {"state": "unloaded"})
+
+        with sup.lease("voice"):
+            stale.release()
+            other = sup.acquire_lease("voice")
+            other.release()
+            other.release()
+            self.assertEqual(sup.lease_count("voice"), 1)
+            self.assertEqual(sup.busy_models(), ["voice"])
+            self.assertEqual(sup.sleep_all(), [])
+        self.assertFalse(sup.is_model_busy("voice"))
+
+    def test_eviction_skips_leased_models_and_respects_recent_wake(self) -> None:
+        sup = ModelSupervisor(device="cpu")
+        sup.register_runner("busy", _DummyRunner("busy"))
+        with sup.lease("busy"), patch(
+            "h3_app.serve.memory.query_cuda_free_total_mib",
+            side_effect=[(0, 4096), (1024, 4096), (1024, 4096)],
+        ), patch("h3_app.serve.memory.available_host_ram_gib", return_value=8):
+            for mid in ("recent", "idle"):
+                sup.register_runner(mid, _DummyRunner(mid))
+            sup.wake_model("recent")
+            sup.release_vram(1024)
+        states = sup.status_snapshot()["models"]
+        self.assertEqual(states["idle"]["state"], "sleeping")
+        self.assertEqual(states["recent"]["state"], "ready")
+        self.assertEqual(states["busy"]["state"], "ready")
+
+
 class H3ServeReviewFixesTests(unittest.TestCase):
     def test_finding1_strict_model_resolution_and_kind_enforcement(self) -> None:
         sup = ModelSupervisor(device="cpu")

@@ -13,8 +13,6 @@ Replaces multi-process `sgl-omni serve` with a single-process PyTorch + Triton r
 
 from __future__ import annotations
 
-import collections
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -22,7 +20,6 @@ import math
 from pathlib import Path
 import queue
 import threading
-import time
 from typing import Any, Callable, Iterator
 
 import numpy as np
@@ -42,7 +39,6 @@ from h3_app.serve.codecs.modded_dac import (
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
     HAS_TRITON,
-    PAGE_SIZE,
     apply_partial_rope,
     build_rope_cache,
     fused_silu_mul,
@@ -52,10 +48,12 @@ from h3_app.serve.kernels import (
     paged_kv_write_prefill,
     qwen3_rms_norm,
 )
+from h3_app.serve.cuda_graphs import WorkspaceGraphs
+from h3_app.serve.prefix_cache import PrefixCache
+from h3_app.serve.sched import DeferAdmission, SlotScheduler, finish_request
 from h3_app.serve.memory import (
     EngineOverloadedError,
     PagedKVPool,
-    PrefixKVSnapshot,
     offload_tensor_refs_to_cpu,
     restore_tensor_refs_to_device,
 )
@@ -162,12 +160,6 @@ class _FastLayerWeights:
     ffn_norm_w: torch.Tensor
     gate_up_w: torch.Tensor
     w2_w: torch.Tensor
-
-
-@dataclass
-class _S2ProPrefixEntry:
-    prefix_len: int
-    kv_snap: PrefixKVSnapshot
 
 
 class _S2ProWorkspace:
@@ -404,25 +396,22 @@ class S2ProModelRunner:
             dtype=dtype,
             reserve_scratch_slot=True,
         )
-        self.ws: _S2ProWorkspace | None = _S2ProWorkspace(
-            cfg, self.max_streams, self.kv_pool.scratch_slot, device, dtype
-        )
-        self._graphs: dict[int, Any] = {}
-        self._graph_pool_gen = -1
-
-        self._prefix_cache: collections.OrderedDict[str, _S2ProPrefixEntry] = collections.OrderedDict()
-        self.kv_pool.set_evict_callback(self._evict_oldest_prefix_entry)
-        self._req_queue: queue.Queue[_S2ProRequest | None] = queue.Queue()
+        self.ws: _S2ProWorkspace | None = self._new_workspace()
+        self._graphs = WorkspaceGraphs(self.kv_pool, self._decode_step_eager)
+        self._prefix_cache = PrefixCache[int](self.prefix_cache_entries, self.kv_pool)
         self._state_lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
         self._codec_lock = threading.Lock()
         self._sleeping = False
-        self._stopped = False
         self._active_count = 0
-        self._worker_thread: threading.Thread | None = None
+        self._scheduler = SlotScheduler[_S2ProRequest, _ActiveStream](
+            name="h3-s2pro", slots=self.max_streams, max_pending=self.max_pending_requests,
+            runner_lock=self._lifecycle_lock, admit=self._admit_request, step=self._step_streams,
+            release=self.kv_pool.free_slot, finish=self._complete_request,
+        )
 
         if self._capture_graphs_enabled:
-            self._capture_decode_graphs()
+            self._graphs.capture_workspace(self.ws)
 
     def _rebuild_runtime_constants(self) -> None:
         cfg = self.cfg
@@ -458,7 +447,7 @@ class S2ProModelRunner:
     @property
     def active_requests(self) -> int:
         with self._state_lock:
-            return int(self._active_count)
+            return max(self._active_count, self._scheduler.active_count)
 
     def footprint_mib(self) -> float:
         # ~9.12 GiB BF16 weights + (~1.0 GiB codec if owned) + ~1.8 GiB KV/workspace
@@ -469,35 +458,22 @@ class S2ProModelRunner:
         return {
             "sleeping": self._sleeping,
             "active_requests": self.active_requests,
-            "queued_requests": int(self._req_queue.qsize()),
+            "queued_requests": self._scheduler.queued_count(),
             "prefix_cache_size": len(self._prefix_cache),
             "kv_pages_allocated": int(self.kv_pool.num_pages),
             "max_streams": self.max_streams,
         }
 
     def start_worker(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stopped = False
-        self._worker_thread = threading.Thread(
-            target=self._scheduler_loop,
-            name=f"h3-serve-s2pro-{self.model_id}",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        self._scheduler.start()
 
     def stop(self) -> None:
-        self._stopped = True
-        self._req_queue.put(None)
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=5.0)
-        self._worker_thread = None
-        self._clear_prefix_cache()
-        self._graphs.clear()
-        self.ws = None
+        self._scheduler.stop()
+        self._prefix_cache.clear()
+        self.release_workspace()
         self.kv_pool.drop_all()
 
-    def _weight_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "embed_tokens_w"),
             (self, "lm_head_w"),
@@ -521,15 +497,25 @@ class S2ProModelRunner:
             )
         return refs
 
+    @torch.inference_mode(False)
+    def _new_workspace(self) -> _S2ProWorkspace:
+        return _S2ProWorkspace(self.cfg, self.max_streams, self.kv_pool.scratch_slot, self.device, self.dtype)
+
+    def release_workspace(self) -> bool:
+        if self.ws is None:
+            return False
+        self._graphs.clear()
+        self.ws = None
+        return True
+
     def sleep(self) -> None:
         with self._lifecycle_lock:
             if self._sleeping:
                 return
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep S2-Pro while requests are in flight.")
-            self._clear_prefix_cache()
-            self._graphs.clear()
-            self.ws = None
+            self._prefix_cache.clear()
+            self.release_workspace()
             self.kv_pool.drop_all()
             for attr in (
                 "slow_cos",
@@ -544,7 +530,7 @@ class S2ProModelRunner:
                 "ras_range",
             ):
                 setattr(self, attr, None)
-            offload_tensor_refs_to_cpu(self._weight_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             if self._owns_codec and self.device.type == "cuda":
                 self.codec.to("cpu")
                 torch.cuda.empty_cache()
@@ -554,28 +540,15 @@ class S2ProModelRunner:
         with self._lifecycle_lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self._weight_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             if self._owns_codec:
                 self.codec.to(self.device)
             self._rebuild_runtime_constants()
             self.kv_pool.restore_initial(self.device)
-            self.ws = _S2ProWorkspace(
-                self.cfg, self.max_streams, self.kv_pool.scratch_slot, self.device, self.dtype
-            )
+            self.ws = self._new_workspace()
             if self._capture_graphs_enabled:
-                self._capture_decode_graphs()
+                self._graphs.capture_workspace(self.ws)
             self._sleeping = False
-
-    def _evict_oldest_prefix_entry(self) -> bool:
-        if not self._prefix_cache:
-            return False
-        _, entry = self._prefix_cache.popitem(last=False)
-        self.kv_pool.release_prefix_snapshot(entry.kv_snap)
-        return True
-
-    def _clear_prefix_cache(self) -> None:
-        while self._evict_oldest_prefix_entry():
-            pass
 
     # ------------------------------------------------------------------
     # Checkpoint Loading
@@ -820,32 +793,33 @@ class S2ProModelRunner:
         last_h = qwen3_rms_norm(h[-1:], self.slow_norm_w, cfg.norm_eps)
         return last_h
 
-    def _sample_and_decode_codebooks(self, last_hidden: torch.Tensor, bsz: int) -> None:
+    def _sample_and_decode_codebooks(self, last_hidden: torch.Tensor, bsz: int, *, row_start: int = 0) -> None:
         """Sample semantic token with RAS + rep-penalty and run 10-step Fast-AR codebook tower for `bsz` rows."""
         assert self.ws is not None
         assert self.semantic_bias is not None and self.fast_cos is not None and self.fast_sin is not None
         assert self.fast_pos_table is not None and self.rep_positions is not None
         assert self.top_k_positions is not None and self.ras_range is not None
         ws = self.ws
+        rows = slice(row_start, row_start + bsz)
         cfg = self.cfg
 
         head_w = self.embed_tokens_w if self.lm_head_w is None else self.lm_head_w
         logits = F.linear(last_hidden, head_w)
         biased_logits = (logits + self.semantic_bias).to(torch.bfloat16).to(torch.float32)
 
-        count = ws.prev_token_count[:bsz]
+        count = ws.prev_token_count[rows]
         idx_base = (count.unsqueeze(1) - self.ras_range.unsqueeze(0)).clamp(min=0)
-        last4 = torch.gather(ws.prev_tokens[:bsz], 1, idx_base)
+        last4 = torch.gather(ws.prev_tokens[rows], 1, idx_base)
         sorted_last4 = torch.sort(last4, dim=-1).values
         has_dup = (sorted_last4[:, 1:] == sorted_last4[:, :-1]).any(dim=-1)
         use_ras = has_dup & (count >= 4)
 
-        temperature = torch.where(use_ras, ws.ras_temperature[:bsz], ws.temperature[:bsz]).unsqueeze(1)
-        top_p = torch.where(use_ras, ws.ras_top_p[:bsz], ws.top_p[:bsz]).unsqueeze(1)
+        temperature = torch.where(use_ras, ws.ras_temperature[rows], ws.temperature[rows]).unsqueeze(1)
+        top_p = torch.where(use_ras, ws.ras_top_p[rows], ws.top_p[rows]).unsqueeze(1)
 
-        prev = ws.prev_tokens[:bsz]
+        prev = ws.prev_tokens[rows]
         scores = torch.gather(biased_logits, dim=-1, index=prev)
-        rep_pen = ws.rep_penalty[:bsz].unsqueeze(1)
+        rep_pen = ws.rep_penalty[rows].unsqueeze(1)
         penalized = torch.where(scores < 0.0, scores * rep_pen, scores / rep_pen)
         valid_mask = self.rep_positions.unsqueeze(0) < count.unsqueeze(1)
         scores = torch.where(valid_mask, penalized, scores)
@@ -853,9 +827,9 @@ class S2ProModelRunner:
 
         top_k_logits, top_k_indices = torch.topk(biased_logits, S2PRO_GRAPH_TOP_K, dim=-1)
         effective_k = torch.where(
-            ws.top_k[:bsz] > 0,
-            ws.top_k[:bsz].clamp(max=S2PRO_GRAPH_TOP_K),
-            torch.full_like(ws.top_k[:bsz], S2PRO_GRAPH_TOP_K),
+            ws.top_k[rows] > 0,
+            ws.top_k[rows].clamp(max=S2PRO_GRAPH_TOP_K),
+            torch.full_like(ws.top_k[rows], S2PRO_GRAPH_TOP_K),
         )
         per_k_mask = self.top_k_positions.unsqueeze(0) >= effective_k.unsqueeze(1)
         top_k_logits = top_k_logits.masked_fill(per_k_mask, -float("inf"))
@@ -867,7 +841,7 @@ class S2ProModelRunner:
         probs = F.softmax(top_k_logits / temperature.clamp(min=1e-5), dim=-1)
         cdf = torch.cumsum(probs, dim=-1)
         cdf[:, -1] = 1.0
-        choice = torch.searchsorted(cdf, ws.uniform_u[:bsz].clamp(min=0.0, max=0.9999999), right=False).clamp(
+        choice = torch.searchsorted(cdf, ws.uniform_u[rows].clamp(min=0.0, max=0.9999999), right=False).clamp(
             max=S2PRO_GRAPH_TOP_K - 1
         )
         semantic_token = top_k_indices.gather(-1, choice).squeeze(-1)
@@ -877,43 +851,44 @@ class S2ProModelRunner:
             fast_x = F.linear(last_hidden, self.project_in_w, self.project_in_b)
         else:
             fast_x = last_hidden
-        self._fast_ar_step(fast_x, bsz, codebook_idx=0)
+        self._fast_ar_step(fast_x, bsz, codebook_idx=0, row_start=row_start)
 
         is_eos = semantic_token == cfg.eos_token_id
         sem_id = (semantic_token - cfg.semantic_start_token_id).clamp(min=0, max=cfg.codebook_size - 1)
         sem_id = torch.where(is_eos, torch.zeros_like(sem_id), sem_id)
         cb_hidden = F.embedding(sem_id, self.fast_embeddings_w)
 
-        ws.output_codes[:bsz, 0] = semantic_token
-        ws.output_codes[:bsz, 1] = sem_id
+        ws.output_codes[rows, 0] = semantic_token
+        ws.output_codes[rows, 1] = sem_id
 
         for cb_idx in range(1, cfg.num_codebooks):
-            fast_out = self._fast_ar_step(cb_hidden, bsz, codebook_idx=cb_idx)
+            fast_out = self._fast_ar_step(cb_hidden, bsz, codebook_idx=cb_idx, row_start=row_start)
             cb_logits = F.linear(qwen3_rms_norm(fast_out, self.fast_norm_w, cfg.fast_norm_eps), self.fast_output_w)
             cb_tok = torch.argmax(cb_logits[:, : cfg.codebook_size], dim=-1)
             cb_hidden = F.embedding(cb_tok, self.fast_embeddings_w)
-            ws.output_codes[:bsz, cb_idx + 1] = cb_tok
+            ws.output_codes[rows, cb_idx + 1] = cb_tok
 
         # Advance per-row GPU state in-place for next Slow-AR decode step
-        ws.input_ids[:bsz].copy_(semantic_token)
-        ws.vq_codes[:bsz].copy_(ws.output_codes[:bsz, 1:])
-        ws.vq_mask[:bsz].copy_(~is_eos)
+        ws.input_ids[rows].copy_(semantic_token)
+        ws.vq_codes[rows].copy_(ws.output_codes[rows, 1:])
+        ws.vq_mask[rows].copy_(~is_eos)
 
-        previous = ws.prev_tokens[:bsz]
+        previous = ws.prev_tokens[rows]
         insert_at = count.clamp(max=S2PRO_REP_HISTORY_LEN - 1).unsqueeze(1)
         appended = previous.scatter(1, insert_at, semantic_token.unsqueeze(1))
         shifted = torch.cat((previous[:, 1:], semantic_token.unsqueeze(1)), dim=1)
         updated = torch.where((count >= S2PRO_REP_HISTORY_LEN).unsqueeze(1), shifted, appended)
-        ws.prev_tokens[:bsz].copy_(torch.where(is_eos.unsqueeze(1), previous, updated))
-        ws.prev_token_count[:bsz].copy_(
+        ws.prev_tokens[rows].copy_(torch.where(is_eos.unsqueeze(1), previous, updated))
+        ws.prev_token_count[rows].copy_(
             torch.where(is_eos, count, (count + 1).clamp(max=S2PRO_REP_HISTORY_LEN))
         )
 
-    def _fast_ar_step(self, x: torch.Tensor, bsz: int, *, codebook_idx: int) -> torch.Tensor:
+    def _fast_ar_step(self, x: torch.Tensor, bsz: int, *, codebook_idx: int, row_start: int = 0) -> torch.Tensor:
         """Run 1 intra-frame step (`codebook_idx in 0..9`) across all 4 Fast-AR layers for `bsz` rows."""
         assert self.ws is not None and self.fast_cos is not None and self.fast_sin is not None
         assert self.fast_pos_table is not None
         ws = self.ws
+        rows = slice(row_start, row_start + bsz)
         cfg = self.cfg
         q_size = cfg.fast_n_head * cfg.fast_head_dim
         kv_size = cfg.fast_n_local_heads * cfg.fast_head_dim
@@ -934,11 +909,11 @@ class S2ProModelRunner:
             q = apply_partial_rope(q, self.fast_cos, self.fast_sin, pos_vec, cfg.fast_head_dim, interleaved=True)
             k = apply_partial_rope(k, self.fast_cos, self.fast_sin, pos_vec, cfg.fast_head_dim, interleaved=True)
 
-            ws.fast_k_cache[l_idx, :bsz, codebook_idx].copy_(k)
-            ws.fast_v_cache[l_idx, :bsz, codebook_idx].copy_(v)
+            ws.fast_k_cache[l_idx, rows, codebook_idx].copy_(k)
+            ws.fast_v_cache[l_idx, rows, codebook_idx].copy_(v)
 
-            k_ctx = ws.fast_k_cache[l_idx, :bsz, :cache_end]  # [B, L_c, Hkv, D]
-            v_ctx = ws.fast_v_cache[l_idx, :bsz, :cache_end]
+            k_ctx = ws.fast_k_cache[l_idx, rows, :cache_end]  # [B, L_c, Hkv, D]
+            v_ctx = ws.fast_v_cache[l_idx, rows, :cache_end]
             attn = F.scaled_dot_product_attention(
                 q.unsqueeze(2),  # [B, Hq, 1, D]
                 k_ctx.transpose(1, 2),  # [B, Hkv, L_c, D]
@@ -1009,112 +984,43 @@ class S2ProModelRunner:
         last_h = qwen3_rms_norm(h, self.slow_norm_w, cfg.norm_eps)
         self._sample_and_decode_codebooks(last_h, bsz)
 
-    @torch.inference_mode()
-    def _capture_decode_graphs(self) -> None:
-        if self.device.type != "cuda" or self.ws is None:
-            return
-        self._graphs.clear()
-        ws = self.ws
-        scratch = self.kv_pool.scratch_slot
-        self.kv_pool.ensure_slot_tokens(scratch, PAGE_SIZE)
-        buckets = sorted({b for b in (1, 2, 4, 8, 16, self.max_streams) if b <= self.max_streams})
-        ws.slot_ids.fill_(scratch)
-        ws.positions.fill_(-1)
-        ws.seq_lens.zero_()
-        ws.vq_mask.zero_()
-        ws.prev_token_count.zero_()
-
-        s = torch.cuda.Stream(device=self.device)
-        s.wait_stream(torch.cuda.current_stream(self.device))
-        graph_pool = None
-        try:
-            with torch.cuda.stream(s):
-                for b in buckets:
-                    for _ in range(2):
-                        self._decode_step_eager(b)
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=graph_pool, stream=s):
-                        self._decode_step_eager(b)
-                    if graph_pool is None:
-                        graph_pool = g.pool()
-                    self._graphs[b] = g
-            torch.cuda.current_stream(self.device).wait_stream(s)
-            self._graph_pool_gen = self.kv_pool.generation
-        except Exception:
-            self._graphs.clear()
-        finally:
-            self.kv_pool.free_slot(scratch)
-
-    @torch.inference_mode()
-    def _run_decode_bucket(self, active_bsz: int) -> None:
-        assert self.ws is not None
-        if self._graphs and self._graph_pool_gen != self.kv_pool.generation:
-            self._capture_decode_graphs()
-        if self._graphs:
-            bucket = next((b for b in sorted(self._graphs) if b >= active_bsz), None)
-            if bucket is not None:
-                if bucket > active_bsz:
-                    self.ws.slot_ids[active_bsz:bucket].fill_(self.kv_pool.scratch_slot)
-                    self.ws.positions[active_bsz:bucket].fill_(-1)
-                    self.ws.seq_lens[active_bsz:bucket].zero_()
-                    self.ws.vq_mask[active_bsz:bucket].zero_()
-                self._graphs[bucket].replay()
-                return
-        self._decode_step_eager(active_bsz)
-
     # ------------------------------------------------------------------
     # Continuous-Batching Scheduler Loop
     # ------------------------------------------------------------------
 
-    def _draw_uniform(self, rng: torch.Generator | None) -> float:
-        if rng is not None:
-            return float(torch.rand((1,), generator=rng, dtype=torch.float32).item())
-        return float(torch.rand((1,), dtype=torch.float32).item())
-
     @torch.inference_mode()
-    def _admit_request(self, req: _S2ProRequest, slot: int, row: int) -> _ActiveStream | None:
+    def _admit_request(
+        self, req: _S2ProRequest, slots: tuple[int, ...], peers: list[_ActiveStream],
+    ) -> _ActiveStream | None:
+        if req.cancel_event is not None and req.cancel_event.is_set():
+            return None
+        if self.ws is None:
+            self.ws = self._new_workspace()
+        if not peers and self._graphs.stale:
+            self._graphs.capture_workspace(self.ws)
+        slot = slots[0]
         assert self.ws is not None
         ws = self.ws
-        if req.cancel_event is not None and req.cancel_event.is_set():
-            req.done_event.set()
-            if req.stream_queue is not None:
-                req.stream_queue.put(None)
-            return None
-
+        row = len(peers)
         total_prompt = len(req.prefix_ids) + len(req.suffix_ids)
         total_needed = min(self.max_seq_len, total_prompt + req.max_new_tokens + 4)
         if total_prompt + 2 >= self.max_seq_len:
-            req.error = ValueError(f"S2-Pro prompt length ({total_prompt}) exceeds max_seq_len ({self.max_seq_len}).")
-            req.done_event.set()
-            if req.stream_queue is not None:
-                req.stream_queue.put(req.error)
-            return None
+            raise ValueError(f"S2-Pro prompt length ({total_prompt}) exceeds max_seq_len ({self.max_seq_len}).")
 
-        rng: torch.Generator | None = None
-        if req.seed is not None and int(req.seed) >= 0:
-            rng = torch.Generator(device="cpu")
-            rng.manual_seed(int(req.seed))
+        rng = torch.Generator().manual_seed(int(req.seed)) if req.seed is not None and int(req.seed) >= 0 else None
 
-        start_pos = 0
-        cached = self._prefix_cache.get(req.prefix_key) if (req.prefix_key and self.prefix_cache_entries > 0) else None
-        if cached is not None:
-            self._prefix_cache.move_to_end(req.prefix_key)  # type: ignore[arg-type]
-            if not self.kv_pool.restore_prefix(slot, cached.kv_snap, total_needed):
-                return None
-            start_pos = cached.prefix_len
-        else:
+        prefix_len = len(req.prefix_ids)
+        start_pos = self._prefix_cache.restore(req.prefix_key, slot, prefix_len, total_needed)
+        if start_pos is None:
+            start_pos = 0
             if not self.kv_pool.ensure_slot_tokens(slot, total_needed):
-                return None
+                raise DeferAdmission
             if req.prefix_ids:
                 pref_emb = self._build_prefill_embeds(req.prefix_ids, req.prefix_vq_mask, req.prefix_vq_codes)
                 self._prefill_slot(slot, 0, pref_emb)
                 start_pos = len(req.prefix_ids)
-                if req.prefix_key and self.prefix_cache_entries > 0:
-                    while len(self._prefix_cache) >= self.prefix_cache_entries:
-                        _, evicted = self._prefix_cache.popitem(last=False)
-                        self.kv_pool.release_prefix_snapshot(evicted.kv_snap)
-                    snap = self.kv_pool.capture_prefix(slot, start_pos)
-                    self._prefix_cache[req.prefix_key] = _S2ProPrefixEntry(prefix_len=start_pos, kv_snap=snap)
+                if req.prefix_key:
+                    self._prefix_cache.capture(req.prefix_key, slot, (start_pos,), start_pos)
 
         suf_emb = self._build_prefill_embeds(req.suffix_ids, None, None)
         last_h = self._prefill_slot(slot, start_pos, suf_emb)
@@ -1129,52 +1035,11 @@ class S2ProModelRunner:
         ws.ras_top_p[row] = 0.9
         ws.prev_tokens[row].zero_()
         ws.prev_token_count[row] = 0
-        ws.uniform_u[row, 0] = self._draw_uniform(rng)
+        ws.uniform_u[row, 0] = torch.rand((), generator=rng, dtype=torch.float32).item()
 
-        # Sample step 0 on temporary slice `row:row+1` by running row 0 if row == 0 or swapping
-        if row == 0:
-            self._sample_and_decode_codebooks(last_h, 1)
-            first_out = ws.output_codes[0].detach().cpu()
-        else:
-            # Save row 0 sampling state, run 1-row sample+fastAR on row 0, copy result into `row`
-            saved = (
-                ws.temperature[0].clone(),
-                ws.top_p[0].clone(),
-                ws.top_k[0].clone(),
-                ws.rep_penalty[0].clone(),
-                ws.prev_tokens[0].clone(),
-                ws.prev_token_count[0].clone(),
-                ws.input_ids[0].clone(),
-                ws.vq_codes[0].clone(),
-                ws.vq_mask[0].clone(),
-                ws.output_codes[0].clone(),
-            )
-            ws.temperature[0] = ws.temperature[row]
-            ws.top_p[0] = ws.top_p[row]
-            ws.top_k[0] = ws.top_k[row]
-            ws.rep_penalty[0] = ws.rep_penalty[row]
-            ws.prev_tokens[0].zero_()
-            ws.prev_token_count[0] = 0
-            ws.uniform_u[0, 0] = ws.uniform_u[row, 0]
-            self._sample_and_decode_codebooks(last_h, 1)
-            first_out = ws.output_codes[0].detach().cpu()
-            ws.input_ids[row].copy_(ws.input_ids[0])
-            ws.vq_codes[row].copy_(ws.vq_codes[0])
-            ws.vq_mask[row].copy_(ws.vq_mask[0])
-            ws.prev_tokens[row].copy_(ws.prev_tokens[0])
-            ws.prev_token_count[row].copy_(ws.prev_token_count[0])
-            (
-                ws.temperature[0],
-                ws.top_p[0],
-                ws.top_k[0],
-                ws.rep_penalty[0],
-                ws.prev_tokens[0],
-                ws.prev_token_count[0],
-                ws.input_ids[0],
-                ws.vq_codes[0],
-                ws.vq_mask[0],
-                ws.output_codes[0],
-            ) = saved
+        # Prefill directly into the new row without disturbing a live peer's sampling state.
+        self._sample_and_decode_codebooks(last_h, 1, row_start=row)
+        first_out = ws.output_codes[row].detach().cpu()
 
         stream = _ActiveStream(req=req, slot=slot, pos=cur_pos, rng=rng)
         if int(first_out[0].item()) == self.cfg.eos_token_id or req.max_new_tokens <= 1:
@@ -1195,23 +1060,17 @@ class S2ProModelRunner:
         unstreamed = total - stream.streamed_count
         stride = stream.req.stream_chunk_frames or (40 if stream.streamed_count == 0 else 45)
         if (not final and unstreamed < stride) or unstreamed <= 0:
-            if final:
-                q.put(None)
             return
         chunk = torch.stack(stream.frames[stream.streamed_count : total], dim=1)  # [10, T_chunk]
         stream.streamed_count = total
         q.put(chunk)
-        if final:
-            q.put(None)
 
     def _finish_stream(self, stream: _ActiveStream) -> None:
-        self.kv_pool.free_slot(stream.slot)
         if stream.frames:
             stream.req.result_codes = torch.stack(stream.frames, dim=1)  # [num_codebooks, T]
         else:
             stream.req.result_codes = torch.empty((self.cfg.num_codebooks, 0), dtype=torch.int64)
         self._maybe_emit_stream_chunk(stream, final=True)
-        stream.req.done_event.set()
 
     def _pack_row(self, dst: int, src: int) -> None:
         if dst == src or self.ws is None:
@@ -1233,130 +1092,42 @@ class S2ProModelRunner:
         ):
             buf[dst].copy_(buf[src])
 
-    def _scheduler_loop(self) -> None:
-        active: list[_ActiveStream] = []
-        free_slots: collections.deque[int] = collections.deque(range(self.max_streams))
-        deferred: collections.deque[_S2ProRequest] = collections.deque()
+    @staticmethod
+    def _complete_request(req: _S2ProRequest, error: BaseException | None) -> None:
+        finish_request(req, error)
+        if req.stream_queue is not None:
+            req.stream_queue.put(req.error)
 
-        while not self._stopped:
-            if not active and not deferred:
-                try:
-                    item = self._req_queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                deferred.append(item)
+    def _step_streams(self, active: list[_ActiveStream]) -> list[_ActiveStream]:
+        assert self.ws is not None
+        ws = self.ws
+        for row, st in enumerate(active):
+            if not self.kv_pool.ensure_slot_tokens(st.slot, st.pos + 1):
+                active.pop().req.error = EngineOverloadedError("S2-Pro KV cache capacity reached.")
+                return active
+            ws.slot_ids[row] = st.slot
+            ws.positions[row] = st.pos
+            ws.seq_lens[row] = st.pos + 1
+            ws.uniform_u[row, 0] = torch.rand((), generator=st.rng, dtype=torch.float32).item()
 
-            while True:
-                try:
-                    nxt = self._req_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if nxt is None:
-                    self._stopped = True
-                    break
-                deferred.append(nxt)
-            if self._stopped:
-                break
-
-            with self._lifecycle_lock:
-                if self._sleeping:
-                    time.sleep(0.01)
-                    continue
-
-                while deferred and free_slots and len(active) < self.max_streams:
-                    req = deferred.popleft()
-                    slot = free_slots.popleft()
-                    try:
-                        admitted = self._admit_request(req, slot, len(active))
-                    except BaseException as exc:
-                        self.kv_pool.free_slot(slot)
-                        free_slots.append(slot)
-                        req.error = exc
-                        if req.stream_queue is not None:
-                            req.stream_queue.put(exc)
-                        req.done_event.set()
-                        continue
-                    if admitted is None:
-                        free_slots.append(slot)
-                        if not req.done_event.is_set():
-                            # KV capacity tight: wait until active stream finishes
-                            deferred.appendleft(req)
-                            break
-                    else:
-                        active.append(admitted)
-
-                if not active or self.ws is None:
-                    continue
-
-                ws = self.ws
-                bsz = len(active)
-                can_step = True
-                for row, st in enumerate(active):
-                    if not self.kv_pool.ensure_slot_tokens(st.slot, st.pos + 1):
-                        # Preempt newest stream if KV pool hits ceiling
-                        victim = active.pop()
-                        self.kv_pool.free_slot(victim.slot)
-                        free_slots.append(victim.slot)
-                        victim.req.error = EngineOverloadedError("S2-Pro KV cache capacity reached.")
-                        if victim.req.stream_queue is not None:
-                            victim.req.stream_queue.put(victim.req.error)
-                        victim.req.done_event.set()
-                        can_step = False
-                        break
-                    ws.slot_ids[row] = st.slot
-                    ws.positions[row] = st.pos
-                    ws.seq_lens[row] = st.pos + 1
-                    ws.uniform_u[row, 0] = self._draw_uniform(st.rng)
-
-                if not can_step or not active:
-                    continue
-
-                bsz = len(active)
-                try:
-                    self._run_decode_bucket(bsz)
-                except BaseException as exc:
-                    for st in active:
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        st.req.error = exc
-                        if st.req.stream_queue is not None:
-                            st.req.stream_queue.put(exc)
-                        st.req.done_event.set()
-                    active.clear()
-                    continue
-                step_out = ws.output_codes[:bsz].detach().cpu()
-
-                survivors: list[tuple[int, _ActiveStream]] = []
-                for row, st in enumerate(active):
-                    st.pos += 1
-                    sem_tok = int(step_out[row, 0].item())
-                    cancelled = st.req.cancel_event is not None and st.req.cancel_event.is_set()
-                    if cancelled:
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        if st.req.stream_queue is not None:
-                            st.req.stream_queue.put(None)
-                        st.req.done_event.set()
-                        continue
-                    if sem_tok == self.cfg.eos_token_id:
-                        free_slots.append(st.slot)
-                        self._finish_stream(st)
-                        continue
-                    st.frames.append(step_out[row, 1:].clone())
-                    self._maybe_emit_stream_chunk(st, final=False)
-                    if len(st.frames) >= st.req.max_new_tokens or (st.pos + 1) >= self.max_seq_len:
-                        free_slots.append(st.slot)
-                        self._finish_stream(st)
-                        continue
-                    survivors.append((row, st))
-
-                new_active: list[_ActiveStream] = []
-                for new_row, (old_row, st) in enumerate(survivors):
-                    self._pack_row(new_row, old_row)
-                    new_active.append(st)
-                active = new_active
+        self._graphs.run(ws, len(active))
+        step_out = ws.output_codes[:len(active)].detach().cpu()
+        survivors = []
+        for row, st in enumerate(active):
+            st.pos += 1
+            if st.req.cancel_event is not None and st.req.cancel_event.is_set():
+                continue
+            if int(step_out[row, 0].item()) == self.cfg.eos_token_id:
+                self._finish_stream(st)
+                continue
+            st.frames.append(step_out[row, 1:].clone())
+            self._maybe_emit_stream_chunk(st, final=False)
+            if len(st.frames) >= st.req.max_new_tokens or st.pos + 1 >= self.max_seq_len:
+                self._finish_stream(st)
+                continue
+            self._pack_row(len(survivors), row)
+            survivors.append(st)
+        return survivors
 
     # ------------------------------------------------------------------
     # Reference Encoding & Public Synthesis API
@@ -1422,8 +1193,6 @@ class S2ProModelRunner:
         if not clean.strip():
             raise ValueError("input text must not be empty")
         eff_top_k = validate_s2pro_top_k(top_k)
-        if self._req_queue.qsize() >= self.max_pending_requests:
-            raise EngineOverloadedError("S2-Pro request queue is full; retry shortly.")
         if self._sleeping:
             self.wake_up()
         self.start_worker()
@@ -1453,7 +1222,7 @@ class S2ProModelRunner:
             stream_chunk_frames=stream_chunk_frames,
             cancel_event=cancel_event,
         )
-        self._req_queue.put(req)
+        self._scheduler.enqueue([req])
         return req
 
     def synthesize_wav(
@@ -1525,6 +1294,7 @@ class S2ProModelRunner:
         if stream_chunk_frames is not None and stream_chunk_frames < 1:
             raise ValueError("stream_chunk_frames must be positive")
         completed = False
+        cancel_event = cancel_event or threading.Event()
         with self._state_lock:
             self._active_count += 1
         try:
@@ -1584,7 +1354,7 @@ class S2ProModelRunner:
                 else:
                     prev_tail = fresh
         finally:
-            if not completed and cancel_event is not None:
+            if not completed:
                 cancel_event.set()
             with self._state_lock:
                 self._active_count -= 1

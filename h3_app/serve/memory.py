@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
-import collections
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import partial
+from itertools import count
 from pathlib import Path
 import threading
-import time
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 import torch
 
-from .kernels import PAGE_SIZE
+from .cache_pools import (
+    EngineOverloadedError,
+    HybridRecurrentPool,
+    PagedKVPool,
+    PrefixKVSnapshot,
+    RecurrentPrefixSnapshot,
+)
 
 
-class EngineOverloadedError(RuntimeError):
-    """Raised when a model runner's pending request queue exceeds `max_pending_requests`."""
+class ModelBusyError(RuntimeError):
+    """A requested model change would interrupt an active request."""
 
 
 # ---------------------------------------------------------------------------
@@ -138,351 +145,6 @@ def query_cuda_free_total_mib(device: torch.device | str = "cuda:0") -> tuple[fl
 
 
 # ---------------------------------------------------------------------------
-# Copy-on-Write Dynamic Block-Table Paged KV Pool
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class PrefixKVSnapshot:
-    prefix_len: int
-    shared_full_pages: tuple[int, ...]  # refcounted physical page IDs for `prefix_len // PAGE_SIZE` full blocks
-    tail_tokens: int  # `prefix_len % PAGE_SIZE` (`0..PAGE_SIZE - 1`)
-    tail_k: torch.Tensor | None  # `[num_layers, tail_tokens, HKV, D]` when `tail_tokens > 0`
-    tail_v: torch.Tensor | None
-
-
-class PagedKVPool:
-    """Dynamic block-table Paged KV pool (`[num_layers, num_pages, PAGE_SIZE, kv_heads, head_dim]`) with CoW prefixes."""
-
-    def __init__(
-        self,
-        *,
-        num_layers: int,
-        num_kv_heads: int,
-        head_dim: int,
-        max_streams: int,
-        max_context_tokens: int,
-        initial_pages: int,
-        device: torch.device,
-        dtype: torch.dtype,
-        reserve_scratch_slot: bool = False,
-        max_pages: int | None = None,
-        evict_cb: Callable[[], bool] | None = None,
-    ) -> None:
-        self.num_layers = int(num_layers)
-        self.num_kv_heads = int(num_kv_heads)
-        self.head_dim = int(head_dim)
-        self.max_streams = int(max_streams)
-        self.scratch_slot = self.max_streams if reserve_scratch_slot else 0
-        self.total_slots = self.max_streams + (1 if reserve_scratch_slot else 0)
-        self.max_blocks_per_stream = (int(max_context_tokens) + PAGE_SIZE - 1) // PAGE_SIZE
-        if max_pages is not None and int(max_pages) > 0:
-            self.max_total_pages = int(max_pages)
-        else:
-            self.max_total_pages = max(int(initial_pages), self.max_blocks_per_stream * max(1, self.total_slots))
-        self.initial_pages = max(1, min(int(initial_pages), self.max_total_pages))
-        self.device = device
-        self.dtype = dtype
-        self._evict_cb: Callable[[], bool] | None = evict_cb
-
-        self.k_pool: torch.Tensor | None = None
-        self.v_pool: torch.Tensor | None = None
-        self.num_pages = 0
-        self.free_pages: collections.deque[int] = collections.deque()
-        self.page_refcounts: list[int] = []
-        self.slot_pages: list[list[int]] = [[] for _ in range(self.total_slots)]
-        self.block_table = torch.full(
-            (self.total_slots, self.max_blocks_per_stream),
-            -1,
-            dtype=torch.int32,
-            device=device,
-        )
-        self.generation = 0
-        self._allocate_initial()
-
-    def _allocate_initial(self) -> None:
-        with torch.inference_mode(False), torch.no_grad():
-            if self.num_layers == 0:
-                self.k_pool = torch.empty((0, 0, PAGE_SIZE, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.device)
-                self.v_pool = torch.empty_like(self.k_pool)
-                self.num_pages = 0
-                self.generation += 1
-                return
-            shape = (self.num_layers, self.initial_pages, PAGE_SIZE, self.num_kv_heads, self.head_dim)
-            self.k_pool = torch.zeros(shape, dtype=self.dtype, device=self.device)
-            self.v_pool = torch.zeros(shape, dtype=self.dtype, device=self.device)
-            self.num_pages = self.initial_pages
-            self.free_pages = collections.deque(range(self.initial_pages))
-            self.page_refcounts = [0] * self.initial_pages
-            self.block_table.fill_(-1)
-            for s in range(self.total_slots):
-                self.slot_pages[s].clear()
-            self.generation += 1
-
-    def drop_all(self) -> None:
-        self.k_pool = None
-        self.v_pool = None
-        self.num_pages = 0
-        self.free_pages.clear()
-        self.page_refcounts.clear()
-        for s in range(self.total_slots):
-            self.slot_pages[s].clear()
-        self.generation += 1
-
-    def restore_initial(self, device: torch.device) -> None:
-        self.device = device
-        with torch.inference_mode(False), torch.no_grad():
-            self.block_table = torch.full(
-                (self.total_slots, self.max_blocks_per_stream),
-                -1,
-                dtype=torch.int32,
-                device=device,
-            )
-        self._allocate_initial()
-
-    def set_evict_callback(self, cb: Callable[[], bool] | None) -> None:
-        self._evict_cb = cb
-
-    def available_pages(self) -> int:
-        if self.num_layers == 0:
-            return 1 << 30
-        return len(self.free_pages) + max(0, self.max_total_pages - self.num_pages)
-
-    def needed_additional_pages(self, slot: int, total_tokens: int) -> int:
-        if self.num_layers == 0:
-            return 0
-        needed_blocks = (int(total_tokens) + PAGE_SIZE - 1) // PAGE_SIZE
-        if needed_blocks > self.max_blocks_per_stream:
-            raise ValueError(
-                f"Sequence length {total_tokens} exceeds max context ({self.max_blocks_per_stream * PAGE_SIZE})."
-            )
-        return max(0, needed_blocks - len(self.slot_pages[slot]))
-
-    def can_satisfy(self, add_pages: int) -> bool:
-        if self.num_layers == 0 or add_pages <= len(self.free_pages):
-            return True
-        deficit = add_pages - len(self.free_pages)
-        return (self.num_pages + deficit) <= self.max_total_pages
-
-    def reclaim_until_satisfiable(self, add_pages: int) -> bool:
-        while not self.can_satisfy(add_pages) and self._evict_cb is not None:
-            if not self._evict_cb():
-                break
-        return self.can_satisfy(add_pages)
-
-    def _grow_to(self, target_pages: int) -> None:
-        assert self.k_pool is not None and self.v_pool is not None
-        new_pages = min(self.max_total_pages, max(target_pages, self.num_pages + max(64, self.num_pages // 2)))
-        if new_pages <= self.num_pages:
-            return
-        old_pages = self.num_pages
-        shape = (self.num_layers, new_pages, PAGE_SIZE, self.num_kv_heads, self.head_dim)
-        with torch.inference_mode(False), torch.no_grad():
-            new_k = torch.zeros(shape, dtype=self.dtype, device=self.device)
-            new_v = torch.zeros(shape, dtype=self.dtype, device=self.device)
-            new_k[:, :old_pages].copy_(self.k_pool)
-            new_v[:, :old_pages].copy_(self.v_pool)
-        self.k_pool = new_k
-        self.v_pool = new_v
-        self.free_pages.extend(range(old_pages, new_pages))
-        self.page_refcounts.extend([0] * (new_pages - old_pages))
-        self.num_pages = new_pages
-        self.generation += 1
-
-    def _alloc_page(self) -> int:
-        if not self.free_pages:
-            self._grow_to(self.num_pages + 64)
-        pid = self.free_pages.popleft()
-        self.page_refcounts[pid] = 1
-        return pid
-
-    def _decref_page(self, pid: int) -> None:
-        if 0 <= pid < len(self.page_refcounts):
-            self.page_refcounts[pid] -= 1
-            if self.page_refcounts[pid] <= 0:
-                self.page_refcounts[pid] = 0
-                self.free_pages.append(pid)
-
-    def ensure_slot_tokens(self, slot: int, total_tokens: int) -> bool:
-        if self.num_layers == 0:
-            return True
-        needed_blocks = (int(total_tokens) + PAGE_SIZE - 1) // PAGE_SIZE
-        if needed_blocks > self.max_blocks_per_stream:
-            raise ValueError(
-                f"Sequence length {total_tokens} exceeds max context ({self.max_blocks_per_stream * PAGE_SIZE})."
-            )
-        cur_blocks = len(self.slot_pages[slot])
-        add = needed_blocks - cur_blocks
-        if add <= 0:
-            return True
-        if add > len(self.free_pages):
-            if not self.reclaim_until_satisfiable(add):
-                return False
-            if add > len(self.free_pages):
-                self._grow_to(self.num_pages + (add - len(self.free_pages)))
-        new_ids = [self._alloc_page() for _ in range(add)]
-        self.slot_pages[slot].extend(new_ids)
-        self.block_table[slot, cur_blocks:needed_blocks] = torch.tensor(
-            new_ids, dtype=torch.int32, device=self.device
-        )
-        return True
-
-    def free_slot(self, slot: int) -> None:
-        pages = self.slot_pages[slot]
-        if not pages:
-            return
-        n = len(pages)
-        for pid in pages:
-            self._decref_page(pid)
-        pages.clear()
-        self.block_table[slot, :n] = -1
-
-    def capture_prefix(self, slot: int, prefix_len: int) -> PrefixKVSnapshot:
-        """Pin full `PAGE_SIZE` prefix blocks zero-copy via refcounting and snapshot only the `<64`-token tail."""
-        if self.num_layers == 0 or prefix_len <= 0:
-            return PrefixKVSnapshot(prefix_len=0, shared_full_pages=(), tail_tokens=0, tail_k=None, tail_v=None)
-        assert self.k_pool is not None and self.v_pool is not None
-        full_blocks = prefix_len // PAGE_SIZE
-        tail_tokens = prefix_len % PAGE_SIZE
-        shared = tuple(self.slot_pages[slot][:full_blocks])
-        for pid in shared:
-            self.page_refcounts[pid] += 1
-        tail_k = None
-        tail_v = None
-        if tail_tokens > 0:
-            tail_pid = self.slot_pages[slot][full_blocks]
-            tail_k = self.k_pool[:, tail_pid, :tail_tokens].clone()
-            tail_v = self.v_pool[:, tail_pid, :tail_tokens].clone()
-        return PrefixKVSnapshot(
-            prefix_len=prefix_len,
-            shared_full_pages=shared,
-            tail_tokens=tail_tokens,
-            tail_k=tail_k,
-            tail_v=tail_v,
-        )
-
-    def release_prefix_snapshot(self, snap: PrefixKVSnapshot) -> None:
-        for pid in snap.shared_full_pages:
-            self._decref_page(pid)
-
-    def restore_prefix(self, slot: int, snap: PrefixKVSnapshot, total_needed_tokens: int) -> bool:
-        """Bind refcounted prefix pages into `slot` zero-copy and allocate private pages for tail + suffix."""
-        self.free_slot(slot)
-        if self.num_layers == 0:
-            return True
-        assert self.k_pool is not None and self.v_pool is not None
-        total_blocks = (max(snap.prefix_len, int(total_needed_tokens)) + PAGE_SIZE - 1) // PAGE_SIZE
-        full_blocks = len(snap.shared_full_pages)
-        private_needed = max(0, total_blocks - full_blocks)
-        # Pin shared pages first so `_evict_cb` cannot recycle `snap`'s own pages while reclaiming `private_needed`!
-        for pid in snap.shared_full_pages:
-            self.page_refcounts[pid] += 1
-        if private_needed > len(self.free_pages):
-            if not self.reclaim_until_satisfiable(private_needed):
-                for pid in snap.shared_full_pages:
-                    self._decref_page(pid)
-                return False
-            if private_needed > len(self.free_pages):
-                self._grow_to(self.num_pages + (private_needed - len(self.free_pages)))
-        priv_ids = [self._alloc_page() for _ in range(private_needed)]
-        if snap.tail_tokens > 0 and priv_ids and snap.tail_k is not None and snap.tail_v is not None:
-            first_priv = priv_ids[0]
-            self.k_pool[:, first_priv, : snap.tail_tokens].copy_(snap.tail_k)
-            self.v_pool[:, first_priv, : snap.tail_tokens].copy_(snap.tail_v)
-        all_ids = [*snap.shared_full_pages, *priv_ids]
-        self.slot_pages[slot].extend(all_ids)
-        if all_ids:
-            self.block_table[slot, : len(all_ids)] = torch.tensor(all_ids, dtype=torch.int32, device=self.device)
-        return True
-
-
-# ---------------------------------------------------------------------------
-# Hybrid Recurrent State Pool (GatedDeltaNet / SSM)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class RecurrentPrefixSnapshot:
-    conv: torch.Tensor
-    recurrent: torch.Tensor
-
-
-class HybridRecurrentPool:
-    """Slot-indexed `(conv_state, recurrent_state)` pool for GatedDeltaNet / hybrid recurrent layers."""
-
-    def __init__(
-        self,
-        *,
-        num_layers: int,
-        max_slots: int,
-        conv_dim: int,
-        conv_kernel: int,
-        num_value_heads: int,
-        value_head_dim: int,
-        key_head_dim: int,
-        device: torch.device,
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        self.num_layers = int(num_layers)
-        self.max_slots = int(max_slots)
-        self.scratch_slot = self.max_slots
-        self.total_slots = self.max_slots + 1
-        self.conv_dim = int(conv_dim)
-        self.conv_hist = max(1, int(conv_kernel) - 1)
-        self.num_value_heads = int(num_value_heads)
-        self.value_head_dim = int(value_head_dim)
-        self.key_head_dim = int(key_head_dim)
-        self.device = device
-        self.dtype = dtype
-        self.conv: torch.Tensor | None = None
-        self.recurrent: torch.Tensor | None = None
-        self._allocate()
-
-    def _allocate(self) -> None:
-        if self.num_layers == 0:
-            self.conv = torch.empty((0,), dtype=self.dtype, device=self.device)
-            self.recurrent = torch.empty((0,), dtype=torch.float32, device=self.device)
-            return
-        self.conv = torch.zeros(
-            (self.num_layers, self.total_slots, self.conv_dim, self.conv_hist),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        self.recurrent = torch.zeros(
-            (self.num_layers, self.total_slots, self.num_value_heads, self.value_head_dim, self.key_head_dim),
-            dtype=torch.float32,
-            device=self.device,
-        )
-
-    def reset_slot(self, slot: int) -> None:
-        if self.num_layers > 0 and self.conv is not None and self.recurrent is not None:
-            self.conv[:, slot].zero_()
-            self.recurrent[:, slot].zero_()
-
-    def capture_slot(self, slot: int) -> RecurrentPrefixSnapshot | None:
-        if self.num_layers == 0 or self.conv is None or self.recurrent is None:
-            return None
-        return RecurrentPrefixSnapshot(
-            conv=self.conv[:, slot].clone(),
-            recurrent=self.recurrent[:, slot].clone(),
-        )
-
-    def restore_slot(self, slot: int, snap: RecurrentPrefixSnapshot | None) -> None:
-        if self.num_layers == 0 or snap is None or self.conv is None or self.recurrent is None:
-            return
-        self.conv[:, slot].copy_(snap.conv)
-        self.recurrent[:, slot].copy_(snap.recurrent)
-
-    def drop_all(self) -> None:
-        self.conv = None
-        self.recurrent = None
-
-    def restore_initial(self, device: torch.device) -> None:
-        self.device = device
-        self._allocate()
-
-
-# ---------------------------------------------------------------------------
 # Universal Pinned-RAM Weight Offload Helper & Multi-Model Supervisor
 # ---------------------------------------------------------------------------
 
@@ -580,19 +242,89 @@ class ManagedModelRunner(Protocol):
     def stats(self) -> dict[str, Any]: ...
 
 
+@dataclass
+class _LoadedModel:
+    """State that expires when a runner is unloaded, even if its factory remains."""
+
+    runner: ManagedModelRunner
+    last_used: int
+    pools: tuple[PagedKVPool, ...] = ()
+    leases: set[object] = field(default_factory=set)
+    _weights_mib: float | None = None
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.leases) or self.runner.active_requests > 0
+
+    def reclaim(self, stage: str) -> bool:
+        if stage == "prefix":
+            cache = getattr(self.runner, "_prefix_cache", None)
+            if not cache:
+                return False
+            cache.clear()
+            return True
+        if stage == "kv":
+            trimmed = False
+            for pool in self.pools:
+                trimmed |= pool.trim_idle()
+            return trimmed
+        if stage == "workspace":
+            release = getattr(self.runner, "release_workspace", None)
+            return release is not None and release()
+        graphs = getattr(self.runner, "_graphs", None)
+        if graphs is None or not graphs.captured:
+            return False
+        graphs.clear()
+        return True
+
+    def resident_weights_mib(self) -> float | None:
+        """Storage behind the runner's offload list, including tied weights only once."""
+        refs = getattr(self.runner, "weight_refs", None)
+        if refs is None:
+            return None
+        if self.runner.is_sleeping:
+            return 0.0
+        if self._weights_mib is not None:
+            return self._weights_mib
+        sizes = {}
+        for owner, attr in refs():
+            tensor = owner[attr] if isinstance(attr, int) or isinstance(owner, dict) else getattr(owner, attr, None)
+            if torch.is_tensor(tensor) and tensor.is_cuda:
+                storage = tensor.untyped_storage()
+                sizes[storage.data_ptr()] = storage.nbytes()
+        self._weights_mib = round(sum(sizes.values()) / (1 << 20), 3)
+        return self._weights_mib
+
+    def snapshot(self) -> dict[str, Any]:
+        ws = getattr(self.runner, "ws", None)
+        workspace = sum(
+            t.nbytes for t in getattr(ws, "__dict__", {}).values() if torch.is_tensor(t) and t.is_cuda
+        )
+        graphs = getattr(self.runner, "_graphs", None)
+        return {
+            "resident_weights_mib": self.resident_weights_mib(),
+            "kv_capacity_mib": round(sum(p.page_bytes * p.num_pages for p in self.pools) / (1 << 20), 3),
+            "workspace_mib": round(workspace / (1 << 20), 3),
+            "graph_estimate_mib": round(getattr(graphs, "capture_bytes", 0) / (1 << 20), 3),
+            "state": "sleeping" if self.runner.is_sleeping else "ready",
+            "active_requests": max(int(self.runner.active_requests), len(self.leases)),
+            "active_leases": len(self.leases),
+            "footprint_mib": round(self.runner.footprint_mib(), 1),
+            **self.runner.stats(),
+        }
+
+
 class RunnerLease:
-    """Active request lease preventing `ModelSupervisor` from sleeping or unloading `runner`."""
+    """Active request lease preventing sleep or unload of the acquired runner."""
 
     def __init__(self, supervisor: "ModelSupervisor", model_id: str, runner: ManagedModelRunner) -> None:
         self._supervisor = supervisor
         self.model_id = model_id
         self.runner = runner
-        self._released = False
+        self._token = object()
 
     def release(self) -> None:
-        if not self._released:
-            self._released = True
-            self._supervisor._release_lease(self.model_id)
+        self._supervisor._release_lease(self.model_id, self._token)
 
     def __enter__(self) -> ManagedModelRunner:
         return self.runner
@@ -604,14 +336,19 @@ class RunnerLease:
 class ModelSupervisor:
     """Co-hosts multiple `ManagedModelRunner` plugins in one CUDA context with LRU sleep/wake VRAM eviction."""
 
-    def __init__(self, device: torch.device | str = "cuda:0", *, safety_margin_mib: float = 1024.0) -> None:
+    def __init__(
+        self, device: torch.device | str = "cuda:0", *,
+        safety_margin_mib: float = 1024.0, prefill_reserve_mib: float = 256.0,
+    ) -> None:
         self.device = torch.device(device)
-        self.safety_margin_mib = float(safety_margin_mib)
+        self.safety_margin_mib = max(0.0, float(safety_margin_mib))
+        self.prefill_reserve_mib = max(0.0, float(prefill_reserve_mib))
+        self._budget_lock = threading.Lock()
+        self._pending_mib = 0.0
         self._lock = threading.RLock()
         self._factories: dict[str, tuple[float, Callable[[], ManagedModelRunner]]] = {}
-        self._runners: dict[str, ManagedModelRunner] = {}
-        self._last_used: dict[str, float] = {}
-        self._leases: dict[str, int] = {}
+        self._loaded: dict[str, _LoadedModel] = {}
+        self._access_order = count()  # Strict LRU ordering even within one clock tick.
         self._spec_signatures: dict[str, str] = {}
         self._shared_assets: dict[str, Any] = {}
 
@@ -630,16 +367,42 @@ class ModelSupervisor:
         *,
         estimated_footprint_mib: float = 4096.0,
         spec_signature: str | None = None,
+        reconfigure: bool = False,
     ) -> None:
+        """For hot registration, compare and replace without exposing the old factory to new requests."""
+        estimate = float(estimated_footprint_mib)
         with self._lock:
-            self._factories[model_id] = (float(estimated_footprint_mib), factory)
+            if reconfigure and model_id in self._loaded:
+                if self._spec_signatures.get(model_id) == spec_signature:
+                    return
+                if self._loaded[model_id].busy:
+                    raise ModelBusyError(
+                        f"Model {model_id!r} is currently busy with active requests and cannot be reconfigured in-flight."
+                    )
+                self.unload_model(model_id)
+            self._factories[model_id] = (estimate, factory)
             if spec_signature is not None:
                 self._spec_signatures[model_id] = spec_signature
 
+    def _track(self, model_id: str, runner: ManagedModelRunner) -> _LoadedModel:
+        pool = getattr(runner, "kv_pool", None)
+        pools = getattr(runner, "kv_pools", (pool,) if pool is not None else ())
+        if self.device.type == "cuda":
+            reserve = partial(self._reserve, model_id)
+            for pool in pools:
+                pool.reserve_growth = reserve
+            scheduler = getattr(runner, "_scheduler", None)
+            if self.prefill_reserve_mib and hasattr(scheduler, "reserve_prefill"):
+                scheduler.reserve_prefill = partial(reserve, self.prefill_reserve_mib)
+        return _LoadedModel(runner, next(self._access_order), pools)
+
     def register_runner(self, model_id: str, runner: ManagedModelRunner, *, spec_signature: str | None = None) -> None:
         with self._lock:
-            self._runners[model_id] = runner
-            self._last_used[model_id] = time.monotonic()
+            current = self._loaded.get(model_id)
+            if current is not None and current.runner is runner:
+                current.last_used = next(self._access_order)
+            else:
+                self._loaded[model_id] = self._track(model_id, runner)
             if spec_signature is not None:
                 self._spec_signatures[model_id] = spec_signature
 
@@ -649,134 +412,197 @@ class ModelSupervisor:
 
     def lease_count(self, model_id: str) -> int:
         with self._lock:
-            return int(self._leases.get(model_id, 0))
+            model = self._loaded.get(model_id)
+            return len(model.leases) if model else 0
 
     def is_model_busy(self, model_id: str) -> bool:
         with self._lock:
-            if self._leases.get(model_id, 0) > 0:
-                return True
-            runner = self._runners.get(model_id)
-            return bool(runner is not None and runner.active_requests > 0)
+            model = self._loaded.get(model_id)
+            return model is not None and model.busy
 
     def busy_models(self) -> list[str]:
         with self._lock:
-            return sorted(mid for mid in self._runners if self.is_model_busy(mid))
+            return sorted(mid for mid, model in self._loaded.items() if model.busy)
 
-    def _release_lease(self, model_id: str) -> None:
+    def _release_lease(self, model_id: str, token: object) -> None:
         with self._lock:
-            cur = self._leases.get(model_id, 0)
-            if cur <= 1:
-                self._leases.pop(model_id, None)
-            else:
-                self._leases[model_id] = cur - 1
-            if model_id in self._runners:
-                self._last_used[model_id] = time.monotonic()
+            model = self._loaded.get(model_id)
+            # Duplicate releases and leases from a prior load are harmless.
+            if model is not None and token in model.leases:
+                model.leases.remove(token)
+                model.last_used = next(self._access_order)
 
     def get_loaded(self, model_id: str) -> ManagedModelRunner | None:
         with self._lock:
-            return self._runners.get(model_id)
+            model = self._loaded.get(model_id)
+            return model.runner if model else None
 
     def registered_models(self) -> list[str]:
         with self._lock:
-            return sorted(set(self._factories) | set(self._runners))
+            return sorted(self._factories.keys() | self._loaded.keys())
+
+    def _idle_models(self, exclude: set[str]) -> list[tuple[str, _LoadedModel]]:
+        return [
+            (mid, model)
+            for mid, model in self._loaded.items()
+            if mid not in exclude and not model.runner.is_sleeping and not model.busy
+        ]
+
+    def _try_reserve(self, minimum: float, preferred: float) -> float | None:
+        with self._budget_lock:
+            mem = query_cuda_free_total_mib(self.device)
+            if mem is None:
+                return None
+            available = mem[0] - self._pending_mib - self.safety_margin_mib
+            if available < minimum:
+                return None
+            granted = preferred if available >= preferred else minimum
+            self._pending_mib += granted
+            return granted
+
+    @contextmanager
+    def _reserve(self, model_id: str, minimum: float, preferred: float | None = None) -> Iterator[float]:
+        minimum = max(0.0, minimum)
+        preferred = max(minimum, preferred or minimum)
+        if self.device.type != "cuda":
+            yield preferred
+            return
+        granted = self._try_reserve(minimum, preferred)
+        # Scheduler threads may hold a runner lock. Never block them on a
+        # lifecycle operation that could itself be waiting for that runner.
+        if granted is None and self._lock.acquire(blocking=False):
+            try:
+                with self._budget_lock:
+                    target = minimum + self.safety_margin_mib + self._pending_mib
+                self._evict_lru_until_free(target, exclude={model_id})
+                granted = self._try_reserve(minimum, preferred)
+            finally:
+                self._lock.release()
+        if granted is None:
+            raise EngineOverloadedError(f"Cannot reserve {minimum:.1f} MiB of VRAM for {model_id}")
+        try:
+            yield granted
+        except torch.cuda.OutOfMemoryError as exc:
+            raise EngineOverloadedError(f"CUDA allocation failed for {model_id} despite VRAM reservation") from exc
+        finally:
+            with self._budget_lock:
+                self._pending_mib -= granted
 
     def _evict_lru_until_free(self, need_free_mib: float, *, exclude: set[str]) -> float:
         mem = query_cuda_free_total_mib(self.device)
         if mem is None or mem[0] >= need_free_mib:
             return mem[0] if mem is not None else 0.0
 
-        candidates = sorted(
-            (
-                (self._last_used.get(mid, 0.0), mid, r)
-                for mid, r in self._runners.items()
-                if mid not in exclude and not r.is_sleeping and not self.is_model_busy(mid)
-            ),
-            key=lambda item: item[0],
-        )
+        candidates = [mid for mid, _ in sorted(self._idle_models(exclude), key=lambda item: item[1].last_used)]
+        # Return cached allocator blocks before disturbing an idle model.
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+            mem = query_cuda_free_total_mib(self.device)
+            if mem is None or mem[0] >= need_free_mib:
+                return mem[0] if mem else 0.0
+        for stage in ("prefix", "kv", "graphs", "workspace"):
+            for mid in candidates:
+                model = self._loaded[mid]
+                if model.busy or not model.reclaim(stage):
+                    continue
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                mem = query_cuda_free_total_mib(self.device)
+                if mem is not None and mem[0] >= need_free_mib:
+                    return mem[0]
         ram_avail = available_host_ram_gib()
-        for _ts, mid, runner in candidates:
+        for mid in candidates:
+            model = self._loaded[mid]
+            if model.busy:
+                continue
+            runner = model.runner
             est_gib = runner.footprint_mib() / 1024.0
-            if ram_avail is None or ram_avail >= (est_gib + 2.0):
+            can_offload = ram_avail is None or ram_avail >= (est_gib + 2.0)
+            if can_offload:
                 try:
                     runner.sleep()
+                except Exception:
+                    can_offload = False
+                else:
                     if ram_avail is not None:
                         ram_avail = max(0.0, ram_avail - est_gib)
-                except Exception:
-                    runner.stop()
-                    self._runners.pop(mid, None)
-            else:
+            if not can_offload:
                 runner.stop()
-                self._runners.pop(mid, None)
+                self._loaded.pop(mid, None)
+                del model, runner
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
             mem = query_cuda_free_total_mib(self.device)
             if mem is not None and mem[0] >= need_free_mib:
                 return mem[0]
         mem = query_cuda_free_total_mib(self.device)
         return mem[0] if mem is not None else 0.0
 
-    def acquire(self, model_id: str) -> ManagedModelRunner:
-        """Return an awake `ManagedModelRunner` for `model_id`, sleeping LRU idle peers if VRAM is tight."""
-        with self._lock:
-            runner = self._runners.get(model_id)
-            if runner is not None:
-                if runner.is_sleeping:
-                    needed = runner.footprint_mib() + self.safety_margin_mib
-                    self._evict_lru_until_free(needed, exclude={model_id})
-                    runner.wake_up()
-                self._last_used[model_id] = time.monotonic()
-                return runner
+    def _wake(self, model_id: str, model: _LoadedModel) -> None:
+        if model.runner.is_sleeping:
+            with self._reserve(model_id, model.runner.footprint_mib()):
+                model.runner.wake_up()
+                model._weights_mib = None
+        model.last_used = next(self._access_order)
 
-            entry = self._factories.get(model_id)
-            if entry is None:
-                raise KeyError(f"Unknown model_id {model_id!r} in h3-serve")
-            est_mib, factory = entry
-            self._evict_lru_until_free(est_mib + self.safety_margin_mib, exclude={model_id})
-            runner = factory()
-            self._runners[model_id] = runner
-            self._last_used[model_id] = time.monotonic()
-            return runner
+    def _acquire_locked(self, model_id: str) -> _LoadedModel:
+        model = self._loaded.get(model_id)
+        if model is not None:
+            self._wake(model_id, model)
+            return model
+
+        entry = self._factories.get(model_id)
+        if entry is None:
+            raise KeyError(f"Unknown model_id {model_id!r} in h3-serve")
+        est_mib, factory = entry
+        with self._reserve(model_id, est_mib):
+            model = self._track(model_id, factory())
+        self._loaded[model_id] = model
+        return model
+
+    def acquire(self, model_id: str) -> ManagedModelRunner:
+        """Return an awake runner, sleeping idle peers if VRAM is tight."""
+        with self._lock:
+            return self._acquire_locked(model_id).runner
 
     def acquire_lease(self, model_id: str) -> RunnerLease:
-        """Atomically acquire an awake runner and reserve an active request lease against eviction/unload."""
+        """Reserve the runner before releasing the supervisor lock."""
         with self._lock:
-            runner = self.acquire(model_id)
-            self._leases[model_id] = self._leases.get(model_id, 0) + 1
-            return RunnerLease(self, model_id, runner)
+            model = self._acquire_locked(model_id)
+            lease = RunnerLease(self, model_id, model.runner)
+            model.leases.add(lease._token)
+            return lease
 
     def lease(self, model_id: str) -> RunnerLease:
         return self.acquire_lease(model_id)
 
     def sleep_model(self, model_id: str) -> bool:
         with self._lock:
-            runner = self._runners.get(model_id)
-            if runner is None:
+            model = self._loaded.get(model_id)
+            if model is None:
                 return False
-            if self.is_model_busy(model_id):
+            if model.busy:
                 raise RuntimeError(f"Cannot sleep {model_id!r} while requests are active.")
-            runner.sleep()
+            model.runner.sleep()
             return True
 
     def wake_model(self, model_id: str) -> bool:
         with self._lock:
-            runner = self._runners.get(model_id)
-            if runner is None:
+            model = self._loaded.get(model_id)
+            if model is None:
                 return False
-            if runner.is_sleeping:
-                self._evict_lru_until_free(runner.footprint_mib() + self.safety_margin_mib, exclude={model_id})
-                runner.wake_up()
-            self._last_used[model_id] = time.monotonic()
+            self._wake(model_id, model)
             return True
 
     def unload_model(self, model_id: str, *, force: bool = False) -> bool:
         with self._lock:
-            if model_id not in self._runners:
+            model = self._loaded.get(model_id)
+            if model is None:
                 return False
-            if not force and self.is_model_busy(model_id):
+            if not force and model.busy:
                 raise RuntimeError(f"Cannot unload {model_id!r} while requests are active.")
-            runner = self._runners.pop(model_id, None)
-            self._last_used.pop(model_id, None)
-        if runner is None:
-            return False
-        runner.stop()
+            del self._loaded[model_id]
+        model.runner.stop()
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
         return True
@@ -785,11 +611,9 @@ class ModelSupervisor:
         excl = exclude or set()
         slept: list[str] = []
         with self._lock:
-            for mid, runner in list(self._runners.items()):
-                if mid in excl or runner.is_sleeping or self.is_model_busy(mid):
-                    continue
+            for mid, model in self._idle_models(excl):
                 try:
-                    runner.sleep()
+                    model.runner.sleep()
                     slept.append(mid)
                 except Exception:
                     pass
@@ -816,9 +640,8 @@ class ModelSupervisor:
 
     def stop_all(self) -> None:
         with self._lock:
-            runners = list(self._runners.values())
-            self._runners.clear()
-            self._last_used.clear()
+            runners = [model.runner for model in self._loaded.values()]
+            self._loaded.clear()
             self._shared_assets.clear()
         for r in runners:
             try:
@@ -833,20 +656,13 @@ class ModelSupervisor:
             mem = query_cuda_free_total_mib(self.device)
             models_info: dict[str, Any] = {}
             for mid in self.registered_models():
-                runner = self._runners.get(mid)
-                if runner is None:
-                    models_info[mid] = {"state": "unloaded"}
-                else:
-                    leases = self._leases.get(mid, 0)
-                    models_info[mid] = {
-                        "state": "sleeping" if runner.is_sleeping else "ready",
-                        "active_requests": max(int(runner.active_requests), leases),
-                        "active_leases": leases,
-                        "footprint_mib": round(runner.footprint_mib(), 1),
-                        **runner.stats(),
-                    }
+                model = self._loaded.get(mid)
+                models_info[mid] = model.snapshot() if model else {"state": "unloaded"}
             return {
                 "device": str(self.device),
+                "pending_vram_mib": round(self._pending_mib, 3),
+                "safety_margin_mib": self.safety_margin_mib,
+                "prefill_reserve_mib": self.prefill_reserve_mib,
                 "free_vram_mib": round(mem[0], 1) if mem else None,
                 "total_vram_mib": round(mem[1], 1) if mem else None,
                 "models": models_info,
@@ -857,6 +673,7 @@ __all__ = [
     "EngineOverloadedError",
     "HybridRecurrentPool",
     "ManagedModelRunner",
+    "ModelBusyError",
     "ModelSupervisor",
     "PagedKVPool",
     "PrefixKVSnapshot",

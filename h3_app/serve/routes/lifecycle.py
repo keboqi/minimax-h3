@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any
 
 from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from ..execution import overloaded_response
 from ..http_utils import GatewayContext
+from ..memory import EngineOverloadedError, ModelBusyError
 from ..registry import (
     ModelSpec,
     default_estimated_footprint_mib,
-    effective_spec_signature,
     infer_model_kind,
     register_model_spec,
     resolve_checkpoint_target,
@@ -34,6 +36,7 @@ async def _extract_target_model(request: Request) -> str:
 
 def register_lifecycle_routes(app: FastAPI, ctx: GatewayContext) -> None:
     supervisor = ctx.supervisor
+    registration_lock = threading.Lock()
 
     @app.get("/health")
     async def health(model: str | None = None) -> Response:
@@ -125,9 +128,6 @@ def register_lifecycle_routes(app: FastAPI, ctx: GatewayContext) -> None:
         options = body.get("options") if isinstance(body.get("options"), dict) else {}
         eager_load = bool(body.get("load", False))
         allowed_media = str(body.get("allowed_media_dir") or "").strip()
-        if allowed_media:
-            ctx.media_policy.add_dir(allowed_media)
-
         if not model_id or not raw_path:
             return JSONResponse(status_code=400, content={"error": {"message": "model_id and model_path are required"}})
         resolved_dir = resolve_checkpoint_target(raw_path, kind=raw_kind)
@@ -146,33 +146,25 @@ def register_lifecycle_routes(app: FastAPI, ctx: GatewayContext) -> None:
                 estimated_footprint_mib=est_mib,
                 options=dict(options),
             )
-            new_sig = effective_spec_signature(spec, default_cache_dir=ctx.default_cache_dir)
-            old_sig = supervisor.get_spec_signature(model_id)
-            existing = supervisor.get_loaded(model_id)
-            if existing is not None and old_sig != new_sig:
-                if supervisor.is_model_busy(model_id):
-                    return JSONResponse(
-                        status_code=409,
-                        content={
-                            "error": {
-                                "message": (
-                                    f"Model {model_id!r} is currently busy with active requests and cannot be "
-                                    "reconfigured in-flight."
-                                )
-                            }
-                        },
-                    )
-                await asyncio.to_thread(supervisor.unload_model, model_id)
-                existing = None
-            if existing is None:
-                register_model_spec(supervisor, spec, default_cache_dir=ctx.default_cache_dir, stamp=ctx.stamp)
-            ctx.record_kind(model_id, kind)
-            if eager_load:
-                def _warm_load() -> None:
-                    with supervisor.lease(model_id):
-                        pass
 
-                await asyncio.to_thread(_warm_load)
+            def register() -> None:
+                # Publish kind and alias changes in the same order as factory changes.
+                with registration_lock:
+                    register_model_spec(
+                        supervisor, spec, default_cache_dir=ctx.default_cache_dir, stamp=ctx.stamp, reconfigure=True,
+                    )
+                    ctx.record_kind(model_id, kind)
+                    if allowed_media:
+                        ctx.media_policy.add_dir(allowed_media)
+                    if eager_load:
+                        with supervisor.lease(model_id):
+                            pass
+
+            await asyncio.to_thread(register)
+        except EngineOverloadedError as exc:
+            return overloaded_response(exc)
+        except ModelBusyError as exc:
+            return JSONResponse(status_code=409, content={"error": {"message": str(exc)}})
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
@@ -223,6 +215,8 @@ def register_lifecycle_routes(app: FastAPI, ctx: GatewayContext) -> None:
             return JSONResponse({"status": "awake", "is_sleeping": False, "woke": woke})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except EngineOverloadedError as exc:
+            return overloaded_response(exc)
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
@@ -287,6 +281,8 @@ def register_lifecycle_routes(app: FastAPI, ctx: GatewayContext) -> None:
             return JSONResponse({"status": "ready", "model": resolved})
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
+        except EngineOverloadedError as exc:
+            return overloaded_response(exc)
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 

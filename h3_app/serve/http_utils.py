@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
-import json
 from pathlib import Path
 import re
 import threading
 from typing import Any, Callable
 
 from .audio_io import float_wav_to_pcm16_bytes
-from .memory import EngineOverloadedError, ModelSupervisor
+from . import execution
+from .memory import ModelSupervisor, RunnerLease
 from .registry import kind_aliases
 
 NO_AUDIO_FRAMES = "generated no audio frames"
@@ -139,6 +138,8 @@ class GatewayContext:
 
     def record_kind(self, model_id: str, kind: str) -> None:
         with self._kinds_lock:
+            if model_id in self._kinds_map and self._kinds_map[model_id] != kind:
+                self._aliases = {alias: mid for alias, mid in self._aliases.items() if mid != model_id}
             self._kinds_map[model_id] = kind
             for alias_id in kind_aliases(kind):
                 if model_id != alias_id:
@@ -224,72 +225,10 @@ class GatewayContext:
         except KeyError as exc:
             return None, JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
 
-    @staticmethod
-    def start_disconnect_watcher(request: Any, cancel_ev: threading.Event) -> tuple[asyncio.Task[None], Callable[[], bool]]:
-        disconnected = False
+    sse_from_sync_iter = staticmethod(execution.sse_from_sync_iter)
 
-        async def _watch() -> None:
-            nonlocal disconnected
-            while not cancel_ev.is_set():
-                try:
-                    if await request.is_disconnected():
-                        disconnected = True
-                        cancel_ev.set()
-                        return
-                except Exception:
-                    return
-                await asyncio.sleep(0.25)
-
-        return asyncio.create_task(_watch()), (lambda: disconnected)
-
-    @staticmethod
-    def sse_from_sync_iter(
-        make_iter: Callable[[threading.Event], Any],
-        *,
-        on_finish: Callable[[], None],
-        serialize: Callable[[Any], str] | None = None,
-        emit_error_event: bool = False,
-    ) -> Any:
-        from fastapi.responses import StreamingResponse
-
-        cancel_ev = threading.Event()
-
-        async def _sse_gen():
-            loop = asyncio.get_running_loop()
-            q_async: asyncio.Queue[Any] = asyncio.Queue()
-
-            def _put(val: Any) -> None:
-                if not loop.is_closed():
-                    loop.call_soon_threadsafe(q_async.put_nowait, val)
-
-            def _produce() -> None:
-                try:
-                    for item in make_iter(cancel_ev):
-                        _put(item)
-                    _put(None)
-                except BaseException as exc:
-                    _put(exc)
-                finally:
-                    on_finish()
-
-            threading.Thread(target=_produce, daemon=True).start()
-            try:
-                while True:
-                    item = await q_async.get()
-                    if item is None:
-                        yield "data: [DONE]\n\n"
-                        break
-                    if isinstance(item, BaseException):
-                        if emit_error_event:
-                            yield f"data: {json.dumps({'type': 'error', 'message': str(item)})}\n\n"
-                            break
-                        raise item
-                    payload = serialize(item) if serialize is not None else str(item)
-                    yield f"data: {payload}\n\n"
-            finally:
-                cancel_ev.set()
-
-        return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+    async def acquire_lease(self, mid: str) -> RunnerLease:
+        return await execution.acquire_lease(self.supervisor, mid)
 
     def resolve_media_source(
         self,
@@ -437,38 +376,11 @@ class GatewayContext:
         fn: Callable[[Any, threading.Event], Any],
         *,
         binary_media_type: str | None = None,
+        stream: Callable[[RunnerLease], Any] | None = None,
     ) -> Any:
-        """Acquire a model lease, run `fn(runner, cancel_ev)` in a worker thread with disconnect watching, and format HTTP response."""
-        from fastapi.responses import JSONResponse, Response
-
-        try:
-            lease = await asyncio.to_thread(self.supervisor.acquire_lease, mid)
-        except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
-
-        cancel_ev = threading.Event()
-        watcher, was_disconnected = self.start_disconnect_watcher(request, cancel_ev)
-        try:
-            res = await asyncio.to_thread(fn, lease.runner, cancel_ev)
-        except asyncio.CancelledError:
-            cancel_ev.set()
-            raise
-        except EngineOverloadedError as exc:
-            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
-        except ValueError as exc:
-            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
-        except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
-        finally:
-            cancel_ev.set()
-            watcher.cancel()
-            lease.release()
-
-        if was_disconnected():
-            return Response(content=b"" if binary_media_type else "", status_code=499)
-        if binary_media_type and isinstance(res, (bytes, bytearray)):
-            return Response(content=bytes(res), media_type=binary_media_type)
-        return JSONResponse(res)
+        return await execution.run_leased_call(
+            self.supervisor, request, mid, fn, binary_media_type=binary_media_type, stream=stream,
+        )
 
 
 __all__ = [

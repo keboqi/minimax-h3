@@ -21,13 +21,11 @@ tasks in one co-resident runner (zero `zonos3`, `vllm_omni`, `sglang_omni`, or `
 from __future__ import annotations
 
 from bisect import bisect_right
-import collections
 from dataclasses import dataclass, field
 import hashlib
 import json
 import math
 from pathlib import Path
-import queue
 import re
 import threading
 import time
@@ -58,11 +56,13 @@ from ..kernels.paged_attn import (
     paged_kv_write_decode,
     paged_kv_write_prefill,
 )
+from ._chat_stream import ChatTokenStream
+from ..prefix_cache import PrefixCache
+from ..sched import DeferAdmission, SlotScheduler, finish_request
 from ..memory import (
     EngineOverloadedError,
     HybridRecurrentPool,
     PagedKVPool,
-    PrefixKVSnapshot,
     RecurrentPrefixSnapshot,
     offload_tensor_refs_to_cpu,
     restore_tensor_refs_to_device,
@@ -372,9 +372,7 @@ class RegisteredVoice:
 
 @dataclass
 class _Zonos3PrefixSnapshot:
-    key: str
     seq_len: int
-    kv_snap: PrefixKVSnapshot
     recurrent_snap: RecurrentPrefixSnapshot | None
     last_hidden: torch.Tensor  # [1, dim]
 
@@ -413,7 +411,7 @@ class _Zonos3ActiveJob:
     stop_id: int = 40967
     seed: int | None = None
     cancel_event: threading.Event | None = None
-    on_text_token: Callable[[int], None] | None = None
+    stream: ChatTokenStream | None = None
 
     # Runtime state managed by worker thread
     main_slot: int = -1
@@ -558,16 +556,15 @@ class Zonos3SmallRunner:
 
         self._voices: dict[str, RegisteredVoice] = {}
         self._voices_lock = threading.Lock()
-        self._prefix_cache: collections.OrderedDict[str, _Zonos3PrefixSnapshot] = collections.OrderedDict()
-        self._prefix_lock = threading.Lock()
-        self.kv_pool.set_evict_callback(self._evict_oldest_prefix_snapshot)
+        self._prefix_cache = PrefixCache[_Zonos3PrefixSnapshot](self.prefix_cache_entries, self.kv_pool)
 
-        self._pending: queue.Queue[_Zonos3ActiveJob] = queue.Queue()
-        self._active: list[_Zonos3ActiveJob] = []
-        self._free_slots: collections.deque[int] = collections.deque(range(self.max_streams))
         self._gpu_lock = threading.RLock()
-        self._stop_ev = threading.Event()
-        self._worker_thread: threading.Thread | None = None
+        self._scheduler = SlotScheduler[_Zonos3ActiveJob, _Zonos3ActiveJob](
+            name="h3-zonos3", slots=self.max_streams, max_pending=64,
+            runner_lock=self._gpu_lock, admit=self._admit, step=self._step_active_batch,
+            release=self.kv_pool.free_slot, finish=self._complete,
+            slots_needed=lambda job: 1 + len(job.twin_programs),
+        )
         self._sleeping = False
 
         if self.voices_dir is not None and self.voices_dir.is_dir():
@@ -583,7 +580,7 @@ class Zonos3SmallRunner:
 
     @property
     def active_requests(self) -> int:
-        return len(self._active) + self._pending.qsize()
+        return self._scheduler.active_count
 
     def footprint_mib(self) -> float:
         if self.experts_format == "nvfp4":
@@ -596,8 +593,8 @@ class Zonos3SmallRunner:
         return {
             "sleeping": self._sleeping,
             "experts_format": self.experts_format,
-            "active_streams": len(self._active),
-            "queued_requests": self._pending.qsize(),
+            "active_streams": self._scheduler.running_count,
+            "queued_requests": self._scheduler.queued_count(),
             "registered_voices": len(self._voices),
             "prefix_cache_size": len(self._prefix_cache),
             "kv_allocated_pages": self.kv_pool.num_pages - len(self.kv_pool.free_pages),
@@ -605,36 +602,13 @@ class Zonos3SmallRunner:
         }
 
     def start_worker(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stop_ev.clear()
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name=f"h3-serve-zonos3-{self.model_id}",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        self._scheduler.start()
 
     def stop(self) -> None:
-        self._stop_ev.set()
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=3.0)
-        self._worker_thread = None
-        self._clear_prefix_cache()
+        self._scheduler.stop()
+        self._prefix_cache.clear()
 
-    def _evict_oldest_prefix_snapshot(self) -> bool:
-        with self._prefix_lock:
-            if not self._prefix_cache:
-                return False
-            _, snap = self._prefix_cache.popitem(last=False)
-        self.kv_pool.release_prefix_snapshot(snap.kv_snap)
-        return True
-
-    def _clear_prefix_cache(self) -> None:
-        while self._evict_oldest_prefix_snapshot():
-            pass
-
-    def _weight_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, Any]] = [
             *self.wave_encoder.weight_refs(),
             *self.refcomp.weight_refs(),
@@ -691,17 +665,17 @@ class Zonos3SmallRunner:
                 return
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep Zonos3SmallRunner while requests are active.")
-            self._clear_prefix_cache()
+            self._prefix_cache.clear()
             self.kv_pool.drop_all()
             self.recurrent_pool.drop_all()
-            offload_tensor_refs_to_cpu(self._weight_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
     def wake_up(self) -> None:
         with self._gpu_lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self._weight_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.wave_encoder.device = self.device
             self.refcomp.device = self.device
             self.codec_decoder.device = self.device
@@ -1544,15 +1518,8 @@ class Zonos3SmallRunner:
     ) -> tuple[int, torch.Tensor]:
         """Prefill `prog` into `slot`, reusing/populating CoW `_prefix_cache` when `prog.prefix_cache_key` is set."""
         total_len = int(prog.tokens.shape[0])
-        snap: _Zonos3PrefixSnapshot | None = None
-        if prog.prefix_cache_key and 0 < prog.prefix_cache_cut <= total_len and self.prefix_cache_entries > 0:
-            with self._prefix_lock:
-                found = self._prefix_cache.get(prog.prefix_cache_key)
-                if found is not None and found.seq_len == prog.prefix_cache_cut:
-                    self._prefix_cache.move_to_end(prog.prefix_cache_key)
-                    snap = found
-
-        if snap is not None and self.kv_pool.restore_prefix(slot, snap.kv_snap, total_len):
+        snap = self._prefix_cache.restore(prog.prefix_cache_key, slot, prog.prefix_cache_cut, total_len)
+        if snap is not None:
             self.recurrent_pool.restore_slot(slot, snap.recurrent_snap)
             if total_len == snap.seq_len:
                 return total_len, snap.last_hidden.clone()
@@ -1573,23 +1540,12 @@ class Zonos3SmallRunner:
         if prog.prefix_cache_key and 0 < prog.prefix_cache_cut <= total_len and self.prefix_cache_entries > 0:
             cut = prog.prefix_cache_cut
             hid_pfx = self.prefill_slot(slot, emb_all[:cut], start_pos=0)
-            kv_snap = self.kv_pool.capture_prefix(slot, cut)
-            rec_snap = self.recurrent_pool.capture_slot(slot)
-            new_snap = _Zonos3PrefixSnapshot(
-                key=prog.prefix_cache_key,
+            state = _Zonos3PrefixSnapshot(
                 seq_len=cut,
-                kv_snap=kv_snap,
-                recurrent_snap=rec_snap,
+                recurrent_snap=self.recurrent_pool.capture_slot(slot),
                 last_hidden=hid_pfx[-1:].clone(),
             )
-            with self._prefix_lock:
-                old = self._prefix_cache.pop(prog.prefix_cache_key, None)
-                if old is not None:
-                    self.kv_pool.release_prefix_snapshot(old.kv_snap)
-                while len(self._prefix_cache) >= self.prefix_cache_entries:
-                    _, evicted = self._prefix_cache.popitem(last=False)
-                    self.kv_pool.release_prefix_snapshot(evicted.kv_snap)
-                self._prefix_cache[prog.prefix_cache_key] = new_snap
+            self._prefix_cache.capture(prog.prefix_cache_key, slot, (cut,), state)
 
             if cut == total_len:
                 return total_len, hid_pfx[-1:].clone()
@@ -1599,74 +1555,46 @@ class Zonos3SmallRunner:
         hid = self.prefill_slot(slot, emb_all, start_pos=0)
         return total_len, hid[-1:].clone()
 
-    def _release_job_resources(self, job: _Zonos3ActiveJob) -> None:
-        if job.main_slot >= 0:
-            self.kv_pool.free_slot(job.main_slot)
-            self._free_slots.append(job.main_slot)
-            job.main_slot = -1
-        for tw in job.twins:
-            if tw.slot >= 0:
-                self.kv_pool.free_slot(tw.slot)
-                self._free_slots.append(tw.slot)
-                tw.slot = -1
+    @staticmethod
+    def _complete(job: _Zonos3ActiveJob, error: BaseException | None) -> None:
+        job.main_slot = -1
         job.twins.clear()
+        finish_request(job, error)
+        if job.stream is not None:
+            job.stream.finish(job.error)
 
-    def _admit_job(self, job: _Zonos3ActiveJob) -> bool:
-        needed_slots = 1 + len(job.twin_programs)
-        if len(self._free_slots) < needed_slots:
-            return False
+    def _admit(
+        self, job: _Zonos3ActiveJob, slots: tuple[int, ...], peers: list[_Zonos3ActiveJob],
+    ) -> _Zonos3ActiveJob | None:
         if job.cancel_event is not None and job.cancel_event.is_set():
-            job.error = RuntimeError("Cancelled before prefill")
-            job.done_event.set()
-            return True
-
-        if self._active:
+            raise RuntimeError("Cancelled before prefill")
+        if self._sleeping:
+            self.wake_up()
+        if peers:
             all_progs = [job.program, *(tp for _, tp in job.twin_programs)]
             est_pages = sum(
                 (min(self.max_seq_len, int(p.tokens.shape[0]) + min(64, job.max_steps)) + PAGE_SIZE - 1) // PAGE_SIZE
                 for p in all_progs
             )
             if not self.kv_pool.reclaim_until_satisfiable(est_pages):
-                return False
+                raise DeferAdmission
 
-        main_slot = self._free_slots.popleft()
-        job.main_slot = main_slot
-        try:
-            seed_val = int(job.seed) if job.seed is not None else int(uuid.uuid4().int & 0x7FFFFFFF)
-            rng = torch.Generator(device="cpu")
-            rng.manual_seed(seed_val)
-            job.rng = rng
-            job.recent_audio = torch.full((96, 6), -1, dtype=torch.int64, device="cpu")
+        job.main_slot = slots[0]
+        seed = int(job.seed) if job.seed is not None else int(uuid.uuid4().int & 0x7FFFFFFF)
+        job.rng = torch.Generator(device="cpu").manual_seed(seed)
+        job.recent_audio = torch.full((96, 6), -1, dtype=torch.int64, device="cpu")
+        job.seq_len, job.last_hidden = self._prefill_program_into_slot(job.main_slot, job.program)
+        for slot, (scale, program) in zip(slots[1:], job.twin_programs, strict=True):
+            twin = _Zonos3TwinState(slot=slot, seq_len=0, scale=float(scale))
+            twin.seq_len, twin.last_hidden = self._prefill_program_into_slot(slot, program)
+            job.twins.append(twin)
+        return job if self._sample_and_advance_job(job) else None
 
-            slen, last_h = self._prefill_program_into_slot(main_slot, job.program)
-            job.seq_len = slen
-            job.last_hidden = last_h
-
-            for scale, t_prog in job.twin_programs:
-                t_slot = self._free_slots.popleft()
-                tw_state = _Zonos3TwinState(slot=t_slot, seq_len=0, scale=float(scale))
-                job.twins.append(tw_state)
-                t_slen, t_h = self._prefill_program_into_slot(t_slot, t_prog)
-                tw_state.seq_len = t_slen
-                tw_state.last_hidden = t_h
-
-            self._sample_and_advance_job(job)
-            if job.done_event.is_set():
-                self._release_job_resources(job)
-            else:
-                self._active.append(job)
-        except BaseException as exc:
-            self._release_job_resources(job)
-            job.error = exc
-            job.done_event.set()
-        return True
-
-    def _sample_and_advance_job(self, job: _Zonos3ActiveJob) -> None:
+    def _sample_and_advance_job(self, job: _Zonos3ActiveJob) -> bool:
         assert job.last_hidden is not None
         if job.cancel_event is not None and job.cancel_event.is_set():
             job.error = RuntimeError("Request cancelled")
-            job.done_event.set()
-            return
+            return False
 
         if job.mode == "audio":
             main_logits = F.linear(job.last_hidden, self.head_audio).view(self.n_codebooks, self.audio_vocab)
@@ -1680,12 +1608,10 @@ class Zonos3SmallRunner:
             job.sampled_audio_rows.append(sampled_cb)
             cur_row_idx = len(job.sampled_audio_rows) - 1
             if job.audio_end_frame is not None and cur_row_idx >= job.audio_end_frame + (self.n_codebooks - 1):
-                job.done_event.set()
-                return
+                return False
             if job.seq_len + 1 >= self.max_seq_len:
                 job.audio_end_frame = max(0, cur_row_idx - (self.n_codebooks - 1))
-                job.done_event.set()
-                return
+                return False
             # CRITICAL: Feed sampled codebooks verbatim back into next step (NO forced AUDIO_PAD!)
             next_row = torch.tensor([*sampled_cb, self.tokenizer.text_pad_id], dtype=torch.int64)
             job.next_input_row = next_row
@@ -1693,134 +1619,82 @@ class Zonos3SmallRunner:
             raw_t = F.linear(job.last_hidden, self.head_text)
             tok_id = self._sample_text_step(job, raw_t)
             if tok_id == job.stop_id or tok_id == self.tokenizer.eos_id:
-                job.done_event.set()
-                return
+                return False
             job.sampled_text_ids.append(tok_id)
-            if job.on_text_token is not None:
-                job.on_text_token(tok_id)
+            if job.stream is not None:
+                job.stream.push(tok_id)
             if len(job.sampled_text_ids) >= job.max_steps or (job.seq_len + 1) >= self.max_seq_len:
-                job.done_event.set()
-                return
+                return False
             next_row = torch.tensor(
                 [*([self.audio_pad_id] * self.n_codebooks), tok_id],
                 dtype=torch.int64,
             )
             job.next_input_row = next_row
+        return True
 
-    def _step_active_batch(self) -> None:
-        if not self._active:
-            return
-        try:
-            rows_cpu: list[torch.Tensor] = []
-            slots_list: list[int] = []
-            pos_list: list[int] = []
-            stream_map: list[tuple[_Zonos3ActiveJob, _Zonos3TwinState | None]] = []
+    def _step_active_batch(self, active: list[_Zonos3ActiveJob]) -> list[_Zonos3ActiveJob]:
+        rows_cpu: list[torch.Tensor] = []
+        slots_list: list[int] = []
+        pos_list: list[int] = []
+        stream_map: list[tuple[_Zonos3ActiveJob, _Zonos3TwinState | None]] = []
 
-            for job in list(self._active):
-                if job.cancel_event is not None and job.cancel_event.is_set():
-                    self._active.remove(job)
-                    self._release_job_resources(job)
-                    job.error = RuntimeError("Request cancelled")
-                    job.done_event.set()
-                    continue
-                assert job.next_input_row is not None
-                if not self.kv_pool.ensure_slot_tokens(job.main_slot, job.seq_len + 1) or any(
-                    not self.kv_pool.ensure_slot_tokens(tw.slot, tw.seq_len + 1) for tw in job.twins
-                ):
-                    self._active.remove(job)
-                    self._release_job_resources(job)
-                    job.error = EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during decode")
-                    job.done_event.set()
-                    continue
-                rows_cpu.append(job.next_input_row)
-                slots_list.append(job.main_slot)
-                pos_list.append(job.seq_len)
-                stream_map.append((job, None))
+        live = []
+        for job in active:
+            if job.cancel_event is not None and job.cancel_event.is_set():
+                job.error = RuntimeError("Request cancelled")
+                continue
+            assert job.next_input_row is not None
+            if not self.kv_pool.ensure_slot_tokens(job.main_slot, job.seq_len + 1) or any(
+                not self.kv_pool.ensure_slot_tokens(tw.slot, tw.seq_len + 1) for tw in job.twins
+            ):
+                job.error = EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during decode")
+                continue
+            live.append(job)
+            rows_cpu.append(job.next_input_row)
+            slots_list.append(job.main_slot)
+            pos_list.append(job.seq_len)
+            stream_map.append((job, None))
 
-                for tw in job.twins:
-                    rows_cpu.append(job.next_input_row)  # identical token row fed to every CFG twin!
-                    slots_list.append(tw.slot)
-                    pos_list.append(tw.seq_len)
-                    stream_map.append((job, tw))
+            for tw in job.twins:
+                rows_cpu.append(job.next_input_row)  # identical token row fed to every CFG twin!
+                slots_list.append(tw.slot)
+                pos_list.append(tw.seq_len)
+                stream_map.append((job, tw))
 
-            if not stream_map:
-                return
+        if not stream_map:
+            return []
 
-            tok_batch = torch.stack(rows_cpu, dim=0)
-            x_batch = self.embed_rows(tok_batch)
-            slot_tensor = torch.tensor(slots_list, dtype=torch.int32, device=self.device)
-            pos_tensor = torch.tensor(pos_list, dtype=torch.int32, device=self.device)
+        tok_batch = torch.stack(rows_cpu, dim=0)
+        x_batch = self.embed_rows(tok_batch)
+        slot_tensor = torch.tensor(slots_list, dtype=torch.int32, device=self.device)
+        pos_tensor = torch.tensor(pos_list, dtype=torch.int32, device=self.device)
 
-            hidden_batch = self.decode_step_batch(
-                x_batch,
-                slot_ids=slot_tensor,
-                positions=pos_tensor,
-            )
+        hidden_batch = self.decode_step_batch(
+            x_batch,
+            slot_ids=slot_tensor,
+            positions=pos_tensor,
+        )
 
-            for idx, (job, tw) in enumerate(stream_map):
-                if tw is None:
-                    job.seq_len += 1
-                    job.last_hidden = hidden_batch[idx : idx + 1]
-                else:
-                    tw.seq_len += 1
-                    tw.last_hidden = hidden_batch[idx : idx + 1]
+        for idx, (job, tw) in enumerate(stream_map):
+            if tw is None:
+                job.seq_len += 1
+                job.last_hidden = hidden_batch[idx : idx + 1]
+            else:
+                tw.seq_len += 1
+                tw.last_hidden = hidden_batch[idx : idx + 1]
 
-            for job in list(self._active):
-                self._sample_and_advance_job(job)
-                if job.done_event.is_set():
-                    self._active.remove(job)
-                    self._release_job_resources(job)
-        except BaseException as exc:
-            for job in list(self._active):
-                self._active.remove(job)
-                self._release_job_resources(job)
+        survivors = []
+        for job in live:
+            try:
+                if self._sample_and_advance_job(job):
+                    survivors.append(job)
+            except Exception as exc:
                 job.error = exc
-                job.done_event.set()
-
-    def _worker_loop(self) -> None:
-        deferred: list[_Zonos3ActiveJob] = []
-        while not self._stop_ev.is_set():
-            if not self._active and not deferred:
-                try:
-                    first = self._pending.get(timeout=0.05)
-                except queue.Empty:
-                    continue
-                deferred.append(first)
-
-            while True:
-                try:
-                    deferred.append(self._pending.get_nowait())
-                except queue.Empty:
-                    break
-
-            with self._gpu_lock:
-                if self._sleeping:
-                    self.wake_up()
-                still_waiting: list[_Zonos3ActiveJob] = []
-                for idx, job in enumerate(deferred):
-                    if not self._admit_job(job):
-                        still_waiting.extend(deferred[idx:])
-                        break
-                deferred = still_waiting
-                if self._active:
-                    self._step_active_batch()
-            if deferred and not self._active:
-                time.sleep(0.002)
+        return survivors
 
     def _execute_job(self, job: _Zonos3ActiveJob) -> _Zonos3ActiveJob:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            if self._pending.qsize() >= 64:
-                raise EngineOverloadedError("Zonos3SmallRunner request queue is full")
-            self._pending.put(job)
-            job.done_event.wait()
-        else:
-            with self._gpu_lock:
-                if self._sleeping:
-                    self.wake_up()
-                if not self._admit_job(job):
-                    raise EngineOverloadedError("Not enough stream slots for Zonos3 request + CFG twins")
-                while self._active:
-                    self._step_active_batch()
+        self._scheduler.submit_or_run_inline(job)
+        job.done_event.wait()
         if job.error is not None:
             raise job.error
         return job
@@ -2420,12 +2294,9 @@ class Zonos3SmallRunner:
 
         return {"text": " ".join(pieces).strip()}
 
-    def chat_completions_http(
-        self,
-        *,
-        body: dict[str, Any],
-        cancel_event: threading.Event | None = None,
-    ) -> dict[str, Any]:
+    def _chat_job(
+        self, body: dict[str, Any], cancel_event: threading.Event | None, stream: ChatTokenStream | None = None,
+    ) -> _Zonos3ActiveJob:
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("messages must be a non-empty list")
@@ -2436,7 +2307,7 @@ class Zonos3SmallRunner:
         temperature = float(body.get("temperature", 0.0))
         top_p = float(body.get("top_p", 1.0))
         top_k = max(0, int(body.get("top_k", 0) or 0))
-        raw_seed = body.get("seed")
+        raw_seed = body.get("seed") if stream is None else None
         seed = int(raw_seed) if raw_seed is not None and int(raw_seed) >= 0 else None
 
         with self._gpu_lock:
@@ -2445,7 +2316,7 @@ class Zonos3SmallRunner:
             prog = self.build_chat_program(messages=messages, task=task, pauses=pauses)
 
         mask_name = "TRANSCRIPT" if task == "asr" else "PLAIN"
-        job = _Zonos3ActiveJob(
+        return _Zonos3ActiveJob(
             req_id=uuid.uuid4().hex[:12],
             mode="text",
             program=prog,
@@ -2459,13 +2330,22 @@ class Zonos3SmallRunner:
             stop_id=self.tokenizer.tok_end,
             seed=seed,
             cancel_event=cancel_event,
+            stream=stream,
         )
+
+    def chat_completions_http(
+        self,
+        *,
+        body: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        job = self._chat_job(body, cancel_event)
         self._execute_job(job)
         text_out = self.tokenizer.decode_model_ids(job.sampled_text_ids)
         choice: dict[str, Any] = {
             "index": 0,
             "message": {"role": "assistant", "content": text_out},
-            "finish_reason": "length" if len(job.sampled_text_ids) >= max_tokens else "stop",
+            "finish_reason": "length" if len(job.sampled_text_ids) >= job.max_steps else "stop",
         }
         if bool(body.get("return_token_ids", False)):
             choice["token_ids"] = list(job.sampled_text_ids)
@@ -2476,9 +2356,9 @@ class Zonos3SmallRunner:
             "model": self.model_id,
             "choices": [choice],
             "usage": {
-                "prompt_tokens": int(prog.tokens.shape[0]),
+                "prompt_tokens": int(job.program.tokens.shape[0]),
                 "completion_tokens": len(job.sampled_text_ids),
-                "total_tokens": int(prog.tokens.shape[0]) + len(job.sampled_text_ids),
+                "total_tokens": int(job.program.tokens.shape[0]) + len(job.sampled_text_ids),
             },
         }
 
@@ -2488,79 +2368,10 @@ class Zonos3SmallRunner:
         body: dict[str, Any],
         cancel_event: threading.Event | None = None,
     ) -> Iterator[str]:
-        messages = body.get("messages")
-        if not isinstance(messages, list) or not messages:
-            raise ValueError("messages must be a non-empty list")
-        ct_kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
-        task = str(body.get("task") or ct_kw.get("task") or "chat").strip().lower()
-        pauses = bool(body.get("pauses") or ct_kw.get("pauses") or False)
-        max_tokens = max(1, min(4096, int(body.get("max_tokens") or 1024)))
-        temperature = float(body.get("temperature", 0.0))
-        top_p = float(body.get("top_p", 1.0))
-        top_k = max(0, int(body.get("top_k", 0) or 0))
-
-        with self._gpu_lock:
-            if self._sleeping:
-                self.wake_up()
-            prog = self.build_chat_program(messages=messages, task=task, pauses=pauses)
-
-        tok_q: queue.Queue[int | None] = queue.Queue()
-        req_id = uuid.uuid4().hex[:12]
-        job = _Zonos3ActiveJob(
-            req_id=req_id,
-            mode="text",
-            program=prog,
-            twin_programs=[],
-            max_steps=max_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            repetition_penalty=1.0,
-            text_mask_name="TRANSCRIPT" if task == "asr" else "PLAIN",
-            stop_id=self.tokenizer.tok_end,
-            cancel_event=cancel_event,
-            on_text_token=tok_q.put,
-        )
-
-        def _run() -> None:
-            try:
-                self._execute_job(job)
-            finally:
-                tok_q.put(None)
-
-        threading.Thread(target=_run, daemon=True).start()
-        created = int(time.time())
-        emitted_text = ""
-        all_ids: list[int] = []
-        while True:
-            tid = tok_q.get()
-            if tid is None:
-                break
-            all_ids.append(tid)
-            full_now = self.tokenizer.decode_model_ids(all_ids)
-            if len(full_now) > len(emitted_text):
-                delta = full_now[len(emitted_text) :]
-                emitted_text = full_now
-                yield json.dumps(
-                    {
-                        "id": f"chatcmpl-{req_id}",
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": self.model_id,
-                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                    }
-                )
-        if job.error is not None:
-            raise job.error
-        yield json.dumps(
-            {
-                "id": f"chatcmpl-{req_id}",
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": self.model_id,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            }
-        )
+        stream = ChatTokenStream(cancel_event)
+        job = self._chat_job(body, stream.cancel, stream)
+        self._scheduler.enqueue([job])
+        yield from stream.chunks(self.model_id, job.req_id, self.tokenizer.decode_model_ids)
 
 
 __all__ = [

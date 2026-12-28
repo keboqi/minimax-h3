@@ -72,6 +72,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=int(os.environ.get("H3_SERVE_PORT", str(DEFAULT_H3_SERVE_PORT))))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--safety-margin-mib", type=float, default=1024.0)
+    parser.add_argument("--prefill-reserve-mib", type=float, default=256.0, help="Temporary VRAM budget per slot admission")
     parser.add_argument("--max-streams", type=int, default=0, help="Override per-model max_streams when > 0")
     parser.add_argument("--max-seq-len", type=int, default=0)
     parser.add_argument("--prefix-cache-entries", type=int, default=-1, help="Override prefix cache size when >= 0")
@@ -142,7 +143,9 @@ def main(argv: list[str] | None = None) -> None:
             torch.cuda.set_device(dev)
 
         cache_dir = args.cache_dir.expanduser().resolve() if args.cache_dir else early_cache_dir
-        supervisor = ModelSupervisor(device=dev, safety_margin_mib=args.safety_margin_mib)
+        supervisor = ModelSupervisor(
+            device=dev, safety_margin_mib=args.safety_margin_mib, prefill_reserve_mib=args.prefill_reserve_mib,
+        )
 
         raw_specs: list[tuple[str, str, str]] = []
         if args.model_path:

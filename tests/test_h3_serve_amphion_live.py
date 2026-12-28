@@ -191,13 +191,15 @@ def test_amphion_s2pro_stream_drains_before_reply_done() -> None:
             self.boundaries = []
 
         def _submit_request(self, **kwargs):
-            stream = _ActiveStream(req=SimpleNamespace(**kwargs), slot=0, pos=0, rng=None)
+            req = SimpleNamespace(**kwargs, done_event=threading.Event(), error=None)
+            stream = _ActiveStream(req=req, slot=0, pos=0, rng=None)
             for i in range(25):
                 stream.frames.append(torch.tensor([i]))
                 self._maybe_emit_stream_chunk(stream, final=False)
                 if stream.streamed_count == i + 1:
                     self.boundaries.append(i + 1)
-            self._maybe_emit_stream_chunk(stream, final=True)
+            self._finish_stream(stream)
+            self._complete_request(req, None)
 
         def _decode_codes_to_audio(self, codes):
             return np.repeat(codes[0].numpy().astype(np.float32) / 32, FRAME_LENGTH)

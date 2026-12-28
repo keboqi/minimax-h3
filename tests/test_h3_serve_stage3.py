@@ -1030,19 +1030,22 @@ class H3ServeStage3Tests(unittest.TestCase):
                     z_runner = supervisor.get_loaded("Zyphra/ZONOS3-Small")
                     self.assertGreaterEqual(z_runner.stats()["prefix_cache_size"], 1)  # type: ignore[union-attr]
 
-                    # 3. SSE streaming on Fish Realtime1-Mini `/v1/chat/completions`
-                    sse_resp = client.post(
-                        "/v1/chat/completions",
-                        json={
-                            "model": "fishaudio/realtime1-mini-thinker",
-                            "messages": [{"role": "user", "content": "Hello studio"}],
-                            "max_tokens": 4,
-                            "temperature": 0.0,
-                            "stream": True,
-                        },
-                    )
-                    self.assertEqual(sse_resp.status_code, 200)
-                    self.assertIn("data: [DONE]", sse_resp.text)
+                    # Both chat runners stream directly from the decode scheduler.
+                    for model in ("fishaudio/realtime1-mini-thinker", "Zyphra/ZONOS3-Small"):
+                        sse_resp = client.post(
+                            "/v1/chat/completions",
+                            json={
+                                "model": model,
+                                "messages": [{"role": "user", "content": "Hello studio"}],
+                                "max_tokens": 4,
+                                "temperature": 0.0,
+                                "stream": True,
+                            },
+                        )
+                        self.assertEqual(sse_resp.status_code, 200)
+                        self.assertEqual(sse_resp.text.count("data: [DONE]"), 1)
+                        self.assertIn('"finish_reason": "stop"', sse_resp.text)
+                        self.assertFalse(supervisor.is_model_busy(model))
 
                     # 4. `/sleep` -> `/wake_up` byte-for-byte deterministic parity for BOTH models!
                     self.assertEqual(client.post("/sleep").status_code, 200)

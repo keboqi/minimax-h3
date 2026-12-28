@@ -2,21 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
-import threading
 from typing import Any
 
 from fastapi import Body, FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
 
 from ..http_utils import GatewayContext
-from ..memory import EngineOverloadedError
+from ..memory import RunnerLease
 
 
 def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
-    supervisor = ctx.supervisor
 
     @app.post("/v1/vision/geometry")
     async def vision_geometry_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
@@ -113,11 +110,7 @@ def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
         preview_raw = str(body.get("preview_path") or "").strip()
         preview_path = Path(preview_raw) if preview_raw else None
 
-        if bool(body.get("stream", False)):
-            try:
-                lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
-            except Exception as exc:
-                return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+        def svg_stream(lease: RunnerLease) -> Response:
             return ctx.sse_from_sync_iter(
                 lambda cancel_ev: lease.runner.vectorize_stream(  # type: ignore[attr-defined]
                     raw_bytes,
@@ -147,6 +140,7 @@ def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
                 preview_path=preview_path,
                 cancel_event=cancel_ev,
             ),
+            stream=svg_stream if body.get("stream") else None,
         )
 
     @app.post("/v1/text/translate")
@@ -170,46 +164,26 @@ def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
         if err is not None:
             return err
         assert mid is not None
-        try:
-            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
-            runner = lease.runner
-        except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 
-        if bool(body.get("stream", False)) and hasattr(runner, "chat_completions_stream_http"):
+        def chat_stream(lease: RunnerLease) -> Response | None:
+            if not hasattr(lease.runner, "chat_completions_stream_http"):
+                return None
             return ctx.sse_from_sync_iter(
-                lambda cancel_ev: runner.chat_completions_stream_http(body=body, cancel_event=cancel_ev),  # type: ignore[attr-defined]
+                lambda cancel: lease.runner.chat_completions_stream_http(body=body, cancel_event=cancel),
                 on_finish=lease.release,
             )
 
-        cancel_ev = threading.Event()
-        watcher, was_disconnected = ctx.start_disconnect_watcher(request, cancel_ev)
-        try:
-            res = await asyncio.to_thread(
-                runner.chat_completions_http,  # type: ignore[attr-defined]
-                body=body,
-                cancel_event=cancel_ev,
-            )
-        except EngineOverloadedError as exc:
-            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
-        except ValueError as exc:
-            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
-        except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
-        finally:
-            cancel_ev.set()
-            watcher.cancel()
-            lease.release()
-
-        if was_disconnected():
-            return Response(content=b"", status_code=499)
-        return JSONResponse(res)
+        return await ctx.run_leased_call(
+            request, mid,
+            lambda runner, cancel: runner.chat_completions_http(body=body, cancel_event=cancel),
+            stream=chat_stream if body.get("stream") else None,
+        )
 
     async def _run_realtime_ws(ws: WebSocket, *, allowed_kinds: set[str]) -> None:
         model_param = ws.query_params.get("model", "")
         try:
             mid = ctx.resolve_model_id(model_param, allowed_kinds=allowed_kinds)
-            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
+            lease = await ctx.acquire_lease(mid)
         except Exception as exc:
             print(f"[h3-serve] WebSocket reject {ws.url.path} (model={model_param!r}): {exc}", flush=True)
             try:

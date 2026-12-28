@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
-import queue
 import re
 import threading
 import time
@@ -45,6 +44,8 @@ from h3_app.serve.kernels import (
     qwen3_rms_norm,
     sample_next_tokens,
 )
+from h3_app.serve.cuda_graphs import TokenGraphs, bucket_sizes
+from h3_app.serve.sched import DeferAdmission, SlotScheduler, finish_request
 from h3_app.serve.memory import (
     EngineOverloadedError,
     PagedKVPool,
@@ -416,18 +417,6 @@ class _ActiveStream:
     seen_mask: torch.Tensor | None = None
 
 
-@dataclass
-class _DecodeGraphBucket:
-    batch_size: int
-    pool_generation: int
-    graph: Any
-    static_tokens: torch.Tensor
-    static_slots: torch.Tensor
-    static_positions: torch.Tensor
-    static_seq_lens: torch.Tensor
-    static_logits: torch.Tensor
-
-
 def postprocess_moss_text(raw_text: str) -> str:
     return _SPECIAL_TOKEN_RE.sub("", str(raw_text or "")).strip()
 
@@ -621,17 +610,18 @@ class MossModelRunner:
         self._max_kv_splits = 32
         self._splitk_mid_o: torch.Tensor | None = None
         self._splitk_mid_lse: torch.Tensor | None = None
-        self._graph_pool_handle: Any = None
-        self._decode_graphs: dict[int, _DecodeGraphBucket] = {}
+        self._graphs = TokenGraphs(self.kv_pool, position_dtype=torch.int32)
         if device.type == "cuda":
             self._alloc_splitk_workspace()
 
         self._state_lock = threading.RLock()
         self._sleeping = False
         self._active_requests = 0
-        self._req_queue: queue.Queue[_PendingRequest | None] = queue.Queue()
-        self._stop_event = threading.Event()
-        self._worker_thread: threading.Thread | None = None
+        self._scheduler = SlotScheduler[_PendingRequest, _ActiveStream](
+            name="h3-moss", slots=self.max_streams, max_pending=self.max_pending_requests,
+            admit=self._admit_stream, step=self._step_streams,
+            release=self.kv_pool.free_slot, finish=self._complete_request,
+        )
 
     @property
     def active_requests(self) -> int:
@@ -650,7 +640,7 @@ class MossModelRunner:
     def stats(self) -> dict[str, Any]:
         return {
             "active_requests": self.active_requests,
-            "queued_requests": int(self._req_queue.qsize()),
+            "queued_requests": self._scheduler.queued_count(),
             "audio_cache_size": len(self._audio_cache),
             "kv_pages_allocated": int(self.kv_pool.num_pages),
         }
@@ -795,7 +785,7 @@ class MossModelRunner:
         return runner
 
     def _alloc_splitk_workspace(self) -> None:
-        max_b = self._bucket_sizes()[-1]
+        max_b = self.max_streams
         self._splitk_mid_o = torch.empty(
             (max_b, self.cfg.num_attention_heads, self._max_kv_splits, self.cfg.head_dim),
             dtype=torch.float32,
@@ -807,13 +797,7 @@ class MossModelRunner:
             device=self.device,
         )
 
-    def _bucket_sizes(self) -> tuple[int, ...]:
-        sizes = [b for b in (1, 2, 4, 8, 16, 32) if b <= self.max_streams]
-        if not sizes or sizes[-1] != self.max_streams:
-            sizes.append(self.max_streams)
-        return tuple(sizes)
-
-    def _iter_weight_attrs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "whisper_conv1_w"),
             (self, "whisper_conv1_b"),
@@ -850,13 +834,12 @@ class MossModelRunner:
             if self._active_requests > 0:
                 raise RuntimeError("MOSS engine is busy with active transcription requests; sleep refused.")
             if self.device.type == "cuda":
-                self._decode_graphs.clear()
-                self._graph_pool_handle = None
+                self._graphs.clear()
                 self._splitk_mid_o = None
                 self._splitk_mid_lse = None
                 self.kv_pool.drop_all()
                 self.frontend.to(torch.device("cpu"))
-                offload_tensor_refs_to_cpu(self._iter_weight_attrs(), self.device, pin=True)
+                offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
     def wake_up(self) -> None:
@@ -865,7 +848,7 @@ class MossModelRunner:
             if not self._sleeping:
                 return
             if self.device.type == "cuda":
-                restore_tensor_refs_to_device(self._iter_weight_attrs(), self.device)
+                restore_tensor_refs_to_device(self.weight_refs(), self.device)
                 self.frontend.to(self.device)
                 self.kv_pool.restore_initial(self.device)
                 self._alloc_splitk_workspace()
@@ -875,24 +858,11 @@ class MossModelRunner:
             self._sleeping = False
 
     def start(self) -> None:
-        with self._state_lock:
-            if self._worker_thread is not None and self._worker_thread.is_alive():
-                return
-            self._stop_event.clear()
-            self._worker_thread = threading.Thread(
-                target=self._scheduler_loop,
-                name="moss-native-scheduler",
-                daemon=True,
-            )
-            self._worker_thread.start()
+        self._scheduler.start()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        self._req_queue.put(None)
-        t = self._worker_thread
-        if t is not None and t.is_alive():
-            t.join(timeout=5.0)
-        self._worker_thread = None
+        self._scheduler.stop()
+        self._graphs.clear()
 
     @torch.inference_mode()
     def encode_audio_features(
@@ -1166,95 +1136,25 @@ class MossModelRunner:
         x = qwen3_rms_norm(x, self.final_norm_w, eps)
         return F.linear(x, self.lm_head_w)
 
-    def _capture_decode_bucket(self, bucket_size: int) -> _DecodeGraphBucket:
-        dev = self.device
-        static_tokens = torch.zeros((bucket_size,), dtype=torch.long, device=dev)
-        static_slots = torch.zeros((bucket_size,), dtype=torch.int32, device=dev)
-        static_positions = torch.full((bucket_size,), -1, dtype=torch.int32, device=dev)
-        static_seq_lens = torch.zeros((bucket_size,), dtype=torch.int32, device=dev)
-
-        if self._graph_pool_handle is None:
-            self._graph_pool_handle = torch.cuda.graph_pool_handle()
-
-        s = torch.cuda.Stream(device=dev)
-        s.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(s), torch.inference_mode():
-            for _ in range(2):
-                _ = self._decode_forward_eager(static_tokens, static_slots, static_positions, static_seq_lens)
-        torch.cuda.current_stream(dev).wait_stream(s)
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph, pool=self._graph_pool_handle, stream=s):
-            static_logits = self._decode_forward_eager(
-                static_tokens,
-                static_slots,
-                static_positions,
-                static_seq_lens,
-            )
-        torch.cuda.synchronize(dev)
-        bucket = _DecodeGraphBucket(
-            batch_size=bucket_size,
-            pool_generation=self.kv_pool.generation,
-            graph=graph,
-            static_tokens=static_tokens,
-            static_slots=static_slots,
-            static_positions=static_positions,
-            static_seq_lens=static_seq_lens,
-            static_logits=static_logits,
-        )
-        self._decode_graphs[bucket_size] = bucket
-        return bucket
-
     def _capture_all_decode_buckets(self) -> None:
-        self._decode_graphs.clear()
-        self._graph_pool_handle = None
-        for bsz in self._bucket_sizes():
-            self._capture_decode_bucket(bsz)
+        self._graphs.capture_tokens(bucket_sizes(self.max_streams), lambda _: self._decode_forward_eager)
 
     def _run_decode_batch(self, streams: list[_ActiveStream]) -> torch.Tensor:
-        n = len(streams)
-        if not self.capture_graphs:
-            toks = torch.tensor([st.last_token_id for st in streams], dtype=torch.long, device=self.device)
-            slots = torch.tensor([st.slot for st in streams], dtype=torch.int32, device=self.device)
-            pos = torch.tensor([st.seq_len for st in streams], dtype=torch.int32, device=self.device)
-            slens = torch.tensor([st.seq_len + 1 for st in streams], dtype=torch.int32, device=self.device)
-            return self._decode_forward_eager(toks, slots, pos, slens)
+        if self._graphs.stale:
+            self._capture_all_decode_buckets()
+        return self._graphs.run(
+            [st.last_token_id for st in streams],
+            [st.slot for st in streams],
+            [st.seq_len for st in streams],
+            [st.seq_len + 1 for st in streams],
+            self._decode_forward_eager,
+        )
 
-        bucket_sz = next((b for b in self._bucket_sizes() if b >= n), n)
-        bucket = self._decode_graphs.get(bucket_sz)
-        if bucket is None or bucket.pool_generation != self.kv_pool.generation:
-            if bucket is not None and bucket.pool_generation != self.kv_pool.generation:
-                self._decode_graphs.clear()
-                self._graph_pool_handle = None
-            bucket = self._capture_decode_bucket(bucket_sz)
-
-        tok_cpu = [st.last_token_id for st in streams] + [0] * (bucket_sz - n)
-        slot_cpu = [st.slot for st in streams] + [0] * (bucket_sz - n)
-        pos_cpu = [st.seq_len for st in streams] + [-1] * (bucket_sz - n)
-        len_cpu = [st.seq_len + 1 for st in streams] + [0] * (bucket_sz - n)
-
-        bucket.static_tokens.copy_(torch.tensor(tok_cpu, dtype=torch.long))
-        bucket.static_slots.copy_(torch.tensor(slot_cpu, dtype=torch.int32))
-        bucket.static_positions.copy_(torch.tensor(pos_cpu, dtype=torch.int32))
-        bucket.static_seq_lens.copy_(torch.tensor(len_cpu, dtype=torch.int32))
-        bucket.graph.replay()
-        return bucket.static_logits[:n]
-
-    def _finish_stream(
-        self,
-        st: _ActiveStream,
-        free_slots: collections.deque[int],
-        *,
-        reason: str = "stop",
-        error: BaseException | None = None,
-    ) -> None:
-        self.kv_pool.free_slot(st.slot)
-        free_slots.append(st.slot)
-        st.prompt_embeds = None
-        st.seen_mask = None
-        st.req.finish_reason = reason
-        st.req.error = error
-        st.req.done_event.set()
+    @staticmethod
+    def _complete_request(req: _PendingRequest, error: BaseException | None) -> None:
+        if error is not None or req.error is not None:
+            req.finish_reason = "error"
+        finish_request(req, error)
 
     def _sample_for_stream(self, st: _ActiveStream, logits_1d: torch.Tensor) -> int:
         seen = st.seen_mask.unsqueeze(0) if st.seen_mask is not None else None
@@ -1268,179 +1168,109 @@ class MossModelRunner:
                 seen_token_masks=seen,
             )[0].item()
         )
-        if st.seen_mask is not None and 0 <= tok < st.seen_mask.numel():
-            st.seen_mask[tok] = True
         return tok
 
-    def _scheduler_loop(self) -> None:
-        free_slots: collections.deque[int] = collections.deque(range(self.max_streams))
-        waiting: collections.deque[_PendingRequest] = collections.deque()
-        prefilling: list[_ActiveStream] = []
-        decoding: list[_ActiveStream] = []
+    def _admit_stream(
+        self, req: _PendingRequest, slots: tuple[int, ...], peers: list[_ActiveStream],
+    ) -> _ActiveStream | None:
+        if req.cancel_event is not None and req.cancel_event.is_set():
+            req.finish_reason = "cancelled"
+            return None
+        slot = slots[0]
+        needed = len(req.prompt_ids) + min(64, req.max_new_tokens)
+        if not self.kv_pool.ensure_slot_tokens(slot, needed):
+            raise DeferAdmission
+        embeds = self.build_prompt_embeddings(req.prompt_ids, req.audio_embeds)
+        req.audio_embeds = torch.empty((0,), device=self.device)
+        seen = None
+        if abs(req.repetition_penalty - 1.0) > 1e-6:
+            seen = torch.zeros((self.cfg.vocab_size,), dtype=torch.bool, device=self.device)
+            seen[torch.tensor(req.prompt_ids, dtype=torch.long, device=self.device)] = True
+        return _ActiveStream(slot=slot, req=req, prompt_embeds=embeds, prompt_len=len(req.prompt_ids), seen_mask=seen)
 
-        while not self._stop_event.is_set():
-            if not waiting and not prefilling and not decoding:
-                try:
-                    item = self._req_queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                waiting.append(item)
+    def _accept_token(self, st: _ActiveStream, token: int) -> bool:
+        if st.seen_mask is not None and 0 <= token < st.seen_mask.numel():
+            st.seen_mask[token] = True
+        if token in self.eos_set:
+            return False
+        st.req.output_ids.append(token)
+        st.last_token_id = token
+        if len(st.req.output_ids) >= st.req.max_new_tokens or st.seq_len + 1 >= self.max_context_tokens:
+            st.req.finish_reason = "length"
+            return False
+        return True
 
-            while True:
-                try:
-                    item = self._req_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if item is None:
-                    self._stop_event.set()
-                    break
-                waiting.append(item)
+    def _prefill_next_chunk(self, st: _ActiveStream) -> bool:
+        assert st.prompt_embeds is not None
+        start = st.prefilled_len
+        end = min(st.prompt_len, start + PREFILL_CHUNK_SIZE)
+        logits = self._prefill_chunk(
+            st.slot, st.prompt_embeds[start:end], start, compute_last_logits=end == st.prompt_len,
+        )
+        st.prefilled_len = st.seq_len = end
+        if end < st.prompt_len:
+            return True
+        st.prompt_embeds = None
+        assert logits is not None
+        return self._accept_token(st, self._sample_for_stream(st, logits[0]))
 
-            if self._stop_event.is_set():
-                break
+    def _decode_tokens(self, batch: list[_ActiveStream]) -> list[int]:
+        logits = self._run_decode_batch(batch)
+        seen = None
+        if any(st.seen_mask is not None for st in batch):
+            seen = torch.stack([
+                st.seen_mask if st.seen_mask is not None
+                else torch.zeros((self.cfg.vocab_size,), dtype=torch.bool, device=self.device)
+                for st in batch
+            ])
+        return sample_next_tokens(
+            logits,
+            temperatures=[st.req.temperature for st in batch],
+            top_ks=[st.req.top_k for st in batch],
+            top_ps=[st.req.top_p for st in batch],
+            repetition_penalties=[st.req.repetition_penalty for st in batch],
+            seen_token_masks=seen,
+        ).tolist()
 
-            while waiting and free_slots:
-                cand = waiting[0]
-                if cand.cancel_event is not None and cand.cancel_event.is_set():
-                    waiting.popleft()
-                    cand.finish_reason = "cancelled"
-                    cand.done_event.set()
-                    continue
-                init_pages = (len(cand.prompt_ids) + min(64, cand.max_new_tokens) + PAGE_SIZE - 1) // PAGE_SIZE
-                if not self.kv_pool.can_satisfy(init_pages):
-                    break
-                waiting.popleft()
-                slot = free_slots.popleft()
-                try:
-                    self.kv_pool.ensure_slot_tokens(slot, len(cand.prompt_ids) + min(64, cand.max_new_tokens))
-                    p_embeds = self.build_prompt_embeddings(cand.prompt_ids, cand.audio_embeds)
-                    cand.audio_embeds = torch.empty((0,), device=self.device)
-                    seen_mask = None
-                    if abs(cand.repetition_penalty - 1.0) > 1e-6:
-                        seen_mask = torch.zeros((self.cfg.vocab_size,), dtype=torch.bool, device=self.device)
-                        seen_mask[torch.tensor(cand.prompt_ids, dtype=torch.long, device=self.device)] = True
-                    prefilling.append(
-                        _ActiveStream(
-                            slot=slot,
-                            req=cand,
-                            prompt_embeds=p_embeds,
-                            prompt_len=len(cand.prompt_ids),
-                            seen_mask=seen_mask,
-                        )
-                    )
-                except BaseException as exc:
-                    self.kv_pool.free_slot(slot)
-                    free_slots.append(slot)
-                    cand.error = exc
-                    cand.done_event.set()
-
-            if prefilling:
-                st = prefilling[0]
-                if st.req.cancel_event is not None and st.req.cancel_event.is_set():
-                    prefilling.pop(0)
-                    self._finish_stream(st, free_slots, reason="cancelled")
-                else:
-                    try:
-                        assert st.prompt_embeds is not None
-                        c_start = st.prefilled_len
-                        c_end = min(st.prompt_len, c_start + PREFILL_CHUNK_SIZE)
-                        is_last = c_end >= st.prompt_len
-                        logits = self._prefill_chunk(
-                            st.slot,
-                            st.prompt_embeds[c_start:c_end],
-                            c_start,
-                            compute_last_logits=is_last,
-                        )
-                        st.prefilled_len = c_end
-                        st.seq_len = c_end
-                        if is_last:
-                            prefilling.pop(0)
-                            st.prompt_embeds = None
-                            assert logits is not None
-                            first_tok = self._sample_for_stream(st, logits[0])
-                            if first_tok in self.eos_set:
-                                self._finish_stream(st, free_slots, reason="stop")
-                            else:
-                                st.req.output_ids.append(first_tok)
-                                st.last_token_id = first_tok
-                                if len(st.req.output_ids) >= st.req.max_new_tokens or st.seq_len + 1 >= self.max_context_tokens:
-                                    self._finish_stream(st, free_slots, reason="length")
-                                else:
-                                    decoding.append(st)
-                    except BaseException as exc:
-                        prefilling.pop(0)
-                        self._finish_stream(st, free_slots, reason="error", error=exc)
-
-            if decoding:
-                ready_decode: list[_ActiveStream] = []
-                for st in list(decoding):
-                    if st.req.cancel_event is not None and st.req.cancel_event.is_set():
-                        decoding.remove(st)
-                        self._finish_stream(st, free_slots, reason="cancelled")
+    def _step_streams(self, active: list[_ActiveStream]) -> list[_ActiveStream]:
+        # Run one prefill chunk alongside a decode tick so long clips cannot monopolize the GPU.
+        prefilled = False
+        waiting = []
+        ready = []
+        for st in active:
+            if st.req.cancel_event is not None and st.req.cancel_event.is_set():
+                st.req.finish_reason = "cancelled"
+                continue
+            try:
+                if st.prompt_embeds is not None and not prefilled:
+                    prefilled = True
+                    if not self._prefill_next_chunk(st):
                         continue
-                    try:
-                        if not self.kv_pool.ensure_slot_tokens(st.slot, st.seq_len + 1):
-                            continue
-                        ready_decode.append(st)
-                    except BaseException as exc:
-                        decoding.remove(st)
-                        self._finish_stream(st, free_slots, reason="error", error=exc)
+                if st.prompt_embeds is not None or not self.kv_pool.ensure_slot_tokens(st.slot, st.seq_len + 1):
+                    waiting.append(st)
+                else:
+                    ready.append(st)
+            except Exception as exc:
+                st.req.error = exc
 
-                if ready_decode:
-                    try:
-                        batch_logits = self._run_decode_batch(ready_decode)
-                        has_rep = any(abs(st.req.repetition_penalty - 1.0) > 1e-6 for st in ready_decode)
-                        seen_batch = None
-                        if has_rep:
-                            seen_batch = torch.stack(
-                                [
-                                    st.seen_mask
-                                    if st.seen_mask is not None
-                                    else torch.zeros((self.cfg.vocab_size,), dtype=torch.bool, device=self.device)
-                                    for st in ready_decode
-                                ],
-                                dim=0,
-                            )
-                        next_toks = sample_next_tokens(
-                            batch_logits,
-                            temperatures=[st.req.temperature for st in ready_decode],
-                            top_ks=[st.req.top_k for st in ready_decode],
-                            top_ps=[st.req.top_p for st in ready_decode],
-                            repetition_penalties=[st.req.repetition_penalty for st in ready_decode],
-                            seen_token_masks=seen_batch,
-                        ).tolist()
+        if not ready:
+            if waiting and not prefilled and len(waiting) == len(active):
+                # No other request can free pages. Retire the newest stream to make progress.
+                waiting.pop().req.error = EngineOverloadedError("MOSS KV pool exhausted during decode")
+            return waiting
 
-                        for st, tok_val in zip(ready_decode, next_toks):
-                            tok = int(tok_val)
-                            st.seq_len += 1
-                            if st.seen_mask is not None and 0 <= tok < st.seen_mask.numel():
-                                st.seen_mask[tok] = True
-                            if tok in self.eos_set:
-                                decoding.remove(st)
-                                self._finish_stream(st, free_slots, reason="stop")
-                            else:
-                                st.req.output_ids.append(tok)
-                                st.last_token_id = tok
-                                if (
-                                    len(st.req.output_ids) >= st.req.max_new_tokens
-                                    or st.seq_len + 1 >= self.max_context_tokens
-                                ):
-                                    decoding.remove(st)
-                                    self._finish_stream(st, free_slots, reason="length")
-                    except BaseException as exc:
-                        for st in ready_decode:
-                            if st in decoding:
-                                decoding.remove(st)
-                            self._finish_stream(st, free_slots, reason="error", error=exc)
-
-        for st in [*prefilling, *decoding]:
-            self._finish_stream(st, free_slots, reason="cancelled", error=RuntimeError("Engine stopped"))
-        while waiting:
-            r = waiting.popleft()
-            r.error = RuntimeError("Engine stopped")
-            r.done_event.set()
+        continuing = []
+        try:
+            tokens = self._decode_tokens(ready)
+            for st, token in zip(ready, tokens, strict=True):
+                st.seq_len += 1
+                if self._accept_token(st, int(token)):
+                    continuing.append(st)
+        except Exception as exc:
+            for st in ready:
+                st.req.error = exc
+            return waiting
+        return continuing + waiting
 
     def resolve_max_new_tokens(
         self,
@@ -1482,11 +1312,6 @@ class MossModelRunner:
         """Transcribe `audio` (thread-safe; concurrent callers dynamically batch on GPU)."""
         if not (0.0 < float(repetition_penalty) <= 2.0):
             raise ValueError("repetition_penalty must be in (0, 2].")
-        if self._req_queue.qsize() >= self.max_pending_requests:
-            raise EngineOverloadedError(
-                f"MOSS server queue is full ({self.max_pending_requests} pending transcriptions)."
-            )
-
         with self._state_lock:
             if self._sleeping:
                 raise RuntimeError("MOSS engine is asleep; call /wake_up before transcribing.")
@@ -1514,7 +1339,7 @@ class MossModelRunner:
                 repetition_penalty=float(repetition_penalty),
                 cancel_event=cancel_event,
             )
-            self._req_queue.put(pending)
+            self._scheduler.enqueue([pending])
             pending.done_event.wait()
             if pending.error is not None:
                 raise pending.error

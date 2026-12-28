@@ -459,6 +459,27 @@ class H3ServeStage1Tests(unittest.TestCase):
                     cur_emb = F.embedding(torch.tensor([rtok], dtype=torch.int64), raw_w["audio_decoder.embeddings.weight"])
 
                 self.assertEqual(runner_cbs, ref_cbs)
+
+                # A new prefill must not modify the current peer's workspace.
+                ws = runner.ws
+                with torch.inference_mode():
+                    ws.output_codes[:2].fill_(-1)
+                    ws.fast_k_cache[:, 0].fill_(-2)
+                    ws.fast_v_cache[:, 0].fill_(-3)
+                    ws.prev_tokens[0].fill_(7)
+                    ws.prev_token_count[0] = 5
+                    ws.prev_tokens[1].zero_()
+                    ws.prev_token_count[1] = 0
+                    ws.temperature[1] = ws.top_p[1] = ws.rep_penalty[1] = 1.0
+                    ws.top_k[1] = 1
+                    ws.uniform_u[1, 0] = 0.5
+                    runner._sample_and_decode_codebooks(last_h_ref, 1, row_start=1)
+                    self.assertTrue((ws.output_codes[1] >= 0).all())
+                    self.assertTrue((ws.output_codes[0] == -1).all())
+                    self.assertTrue((ws.fast_k_cache[:, 0] == -2).all())
+                    self.assertTrue((ws.fast_v_cache[:, 0] == -3).all())
+                    self.assertTrue((ws.prev_tokens[0] == 7).all())
+                    self.assertEqual(ws.prev_token_count[0].item(), 5)
             finally:
                 runner.stop()
 
@@ -486,7 +507,7 @@ class H3ServeStage1Tests(unittest.TestCase):
             stack = ExitStack()
             try:
                 codec_loader_spy = stack.enter_context(
-                    patch("h3_app.serve.registry.load_modded_dac_codec", return_value=shared_dac)
+                    patch("h3_app.serve.codecs.modded_dac.load_modded_dac_codec", return_value=shared_dac)
                 )
                 from h3_app.serve.registry import _shared_modded_dac_for
 
@@ -674,6 +695,19 @@ class H3ServeStage1Tests(unittest.TestCase):
                     # 4. Verify `/sleep` + `/wake_up` preserves deterministic bit-exact S2-Pro & Drama 3 outputs!
                     baseline_s2 = _call_s2pro(1)
                     baseline_d3 = _call_drama3()
+
+                    # Simulate pressure that relents only after both idle workspaces are gone.
+                    def free_memory(_device):
+                        released = s2_runner.ws is None and d3_runner.ws is None
+                        return (512 if released else 0, 1024)
+
+                    with patch("h3_app.serve.memory.query_cuda_free_total_mib", side_effect=free_memory):
+                        self.assertEqual(supervisor.release_vram(512)["free_mib"], 512)
+                    self.assertFalse(s2_runner.is_sleeping or d3_runner.is_sleeping)
+                    self.assertEqual(s2_runner.kv_pool.num_pages, 0)
+                    self.assertTrue(all(pool.num_pages == 0 for pool in d3_runner.kv_pools))
+                    self.assertEqual(baseline_s2, _call_s2pro(1))
+                    self.assertEqual(baseline_d3, _call_drama3())
 
                     sleep_r = client.post("/sleep")
                     self.assertEqual(sleep_r.status_code, 200)

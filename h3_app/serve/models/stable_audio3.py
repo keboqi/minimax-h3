@@ -530,7 +530,7 @@ class StableAudio3Runner:
         with self._prompt_lock:
             self._prompt_cache.clear()
 
-    def _weight_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             *self.t5_encoder.weight_refs(),
             *self.pretransform.weight_refs(),
@@ -592,14 +592,14 @@ class StableAudio3Runner:
                 raise RuntimeError("Cannot sleep StableAudio3Runner while requests are active.")
             with self._prompt_lock:
                 self._prompt_cache.clear()
-            offload_tensor_refs_to_cpu(self._weight_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
     def wake_up(self) -> None:
         with self._gpu_lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self._weight_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.t5_encoder.device = self.device
             self.t5_encoder.rebuild_rope()
             self.pretransform.device = self.device

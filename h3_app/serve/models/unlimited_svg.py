@@ -662,7 +662,7 @@ class UnlimitedSVGRunner:
                 "kv_pages_allocated": int(self.kv_pool.num_pages),
             }
 
-    def _decoder_tensor_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "embed_tokens_w"),
             (self, "final_norm_w"),
@@ -711,7 +711,7 @@ class UnlimitedSVGRunner:
             if self._sleeping:
                 return
             offload_module_to_pinned_cpu(self.vision, self.device)
-            offload_tensor_refs_to_pinned_cpu(self._decoder_tensor_refs(), self.device)
+            offload_tensor_refs_to_pinned_cpu(self.weight_refs(), self.device)
             self._rope_cos = self._rope_cos.to("cpu")
             self._rope_sin = self._rope_sin.to("cpu")
             self.kv_pool.drop_all()
@@ -724,7 +724,7 @@ class UnlimitedSVGRunner:
             if not self._sleeping:
                 return
             restore_module_to_device(self.vision, self.device)
-            restore_tensor_refs_to_device(self._decoder_tensor_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self._rope_cos = self._rope_cos.to(self.device, non_blocking=True)
             self._rope_sin = self._rope_sin.to(self.device, non_blocking=True)
             self.kv_pool.restore_initial(self.device)
@@ -917,7 +917,7 @@ class UnlimitedSVGRunner:
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
-        self.kv_pool.ensure_slot_tokens(slot, seq_len)
+        self.kv_pool.require_slot_tokens(slot, seq_len)
         slot_pages = self.kv_pool.block_table[slot]
         cos = self._rope_cos[:seq_len]
         sin = self._rope_sin[:seq_len]
@@ -956,7 +956,7 @@ class UnlimitedSVGRunner:
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
-        self.kv_pool.ensure_slot_tokens(slot, pos + 1)
+        self.kv_pool.require_slot_tokens(slot, pos + 1)
 
         tok_t = torch.tensor([token_id], dtype=torch.long, device=self.device)
         h = F.embedding(tok_t, self.embed_tokens_w)  # [1, H]

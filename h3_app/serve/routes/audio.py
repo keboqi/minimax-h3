@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 import threading
 from typing import Any
@@ -15,13 +14,11 @@ from ..http_utils import (
     decode_inline_audio_field,
     parse_multipart_form_data,
 )
-from ..memory import EngineOverloadedError
 
 _ASR_KINDS = frozenset({"moss", "zonos3", "qwen_asr", "cohere_transcribe", "nemotron_transcribe"})
 
 
 def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
-    supervisor = ctx.supervisor
 
     async def _handle_audio_to_text(request: Request, *, task: str) -> Response:
         ctype = (request.headers.get("content-type") or "").lower()
@@ -112,12 +109,6 @@ def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
         kind = ctx.kind_of(mid)
 
         try:
-            lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
-            runner = lease.runner
-        except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
-
-        try:
             prompt = str(params.get("prompt") or "")
             language = str(params.get("language") or "auto")
             resp_fmt = str(
@@ -131,15 +122,11 @@ def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
             raw_max_tok = params.get("max_new_tokens")
             max_new_tokens = int(raw_max_tok) if raw_max_tok not in (None, "") else None
         except (TypeError, ValueError) as exc:
-            lease.release()
             return JSONResponse(status_code=400, content={"error": {"message": f"Invalid parameter: {exc}"}})
 
-        cancel_ev = threading.Event()
-        watcher, was_disconnected = ctx.start_disconnect_watcher(request, cancel_ev)
-        try:
+        def transcribe(runner: Any, cancel_ev: threading.Event) -> Response:
             if kind == "moss":
-                result = await asyncio.to_thread(
-                    runner.transcribe,  # type: ignore[attr-defined]
+                result = runner.transcribe(
                     audio_source,
                     prompt=prompt,
                     language=language,
@@ -151,8 +138,7 @@ def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
                     cancel_event=cancel_ev,
                 )
             elif kind == "nemotron_transcribe":
-                result = await asyncio.to_thread(
-                    runner.transcribe_http,  # type: ignore[attr-defined]
+                result = runner.transcribe_http(
                     audio_bytes=audio_source if isinstance(audio_source, bytes) else None,
                     audio_path=audio_source if isinstance(audio_source, Path) else None,
                     prompt=prompt,
@@ -161,8 +147,7 @@ def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
                     cancel_event=cancel_ev,
                 )
             elif kind == "qwen_asr":
-                result = await asyncio.to_thread(
-                    runner.transcribe_http,  # type: ignore[attr-defined]
+                result = runner.transcribe_http(
                     audio_bytes=audio_source if isinstance(audio_source, bytes) and "_clips" not in params else None,
                     audio_path=audio_source if isinstance(audio_source, Path) else None,
                     clips=params.get("_clips"),
@@ -179,8 +164,7 @@ def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
                     if isinstance(raw_align, str)
                     else bool(raw_align)
                 )
-                result = await asyncio.to_thread(
-                    runner.transcribe_http,  # type: ignore[attr-defined]
+                result = runner.transcribe_http(
                     audio_bytes=audio_source if isinstance(audio_source, bytes) and "_clips" not in params else None,
                     audio_path=audio_source if isinstance(audio_source, Path) else None,
                     clips=params.get("_clips"),
@@ -191,34 +175,19 @@ def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
                     cancel_event=cancel_ev,
                 )
             else:
-                result = await asyncio.to_thread(
-                    runner.transcribe_or_translate_http,  # type: ignore[attr-defined]
+                result = runner.transcribe_or_translate_http(
                     audio_source=audio_source,
                     params=params,
                     task=task,
                     cancel_event=cancel_ev,
                 )
-        except asyncio.CancelledError:
-            cancel_ev.set()
-            raise
-        except EngineOverloadedError as exc:
-            return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
-        except ValueError as exc:
-            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
-        except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
-        finally:
-            cancel_ev.set()
-            watcher.cancel()
-            lease.release()
+            if resp_fmt == "text":
+                return PlainTextResponse(str(result.get("text") or ""))
+            if resp_fmt == "json":
+                return JSONResponse({"text": str(result.get("text") or "")})
+            return JSONResponse(result)
 
-        if was_disconnected():
-            return Response(content="", status_code=499)
-        if resp_fmt == "text":
-            return PlainTextResponse(str(result.get("text") or ""))
-        if resp_fmt == "json":
-            return JSONResponse({"text": str(result.get("text") or "")})
-        return JSONResponse(result)
+        return await ctx.run_leased_call(request, mid, transcribe)
 
     @app.post("/v1/audio/transcriptions")
     async def transcriptions_endpoint(request: Request) -> Response:

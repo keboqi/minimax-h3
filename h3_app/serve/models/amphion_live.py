@@ -415,7 +415,7 @@ class AmphionLiveRunner:
                 "max_sessions": int(self.max_sessions),
             }
 
-    def _all_tensor_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "embed_tokens_w"),
             (self, "final_norm_w"),
@@ -453,7 +453,7 @@ class AmphionLiveRunner:
         with self._lock:
             if self._sleeping:
                 return
-            offload_tensor_refs_to_pinned_cpu(self._all_tensor_refs(), self.device)
+            offload_tensor_refs_to_pinned_cpu(self.weight_refs(), self.device)
             if self.audio_yield_head is not None:
                 offload_module_to_pinned_cpu(self.audio_yield_head, self.device)
             if self.encoder is not None:
@@ -471,7 +471,7 @@ class AmphionLiveRunner:
         with self._lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self._all_tensor_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             if self.audio_yield_head is not None:
                 restore_module_to_device(self.audio_yield_head, self.device)
             if self.encoder is not None:
@@ -726,7 +726,7 @@ class AmphionLiveRunner:
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
         if self.num_attn_layers > 0:
-            self.kv_pool.ensure_slot_tokens(slot, seq_len)
+            self.kv_pool.require_slot_tokens(slot, seq_len)
             slot_pages = self.kv_pool.block_table[slot]
         pos_ids = torch.arange(seq_len, device=self.device, dtype=torch.long)
 
@@ -973,7 +973,7 @@ class AmphionLiveRunner:
                 eos_id = int(self.cfg.eos_token_id)
                 try:
                     if self.num_attn_layers > 0:
-                        self.kv_pool.ensure_slot_tokens(slot, prompt_len + max_gen)
+                        self.kv_pool.require_slot_tokens(slot, prompt_len + max_gen)
                     logits = self._prefill(embeds, slot=slot)
                     for step in range(max_gen):
                         if cancel_event is not None and cancel_event.is_set():

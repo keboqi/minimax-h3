@@ -16,7 +16,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-import queue
 import threading
 from typing import Any, Callable
 
@@ -37,8 +36,8 @@ from h3_app.serve.kernels import (
     qwen3_rms_norm,
     sample_top_k_top_p_gpu,
 )
+from h3_app.serve.sched.continuous import ContinuousBatchScheduler
 from h3_app.serve.memory import (
-    EngineOverloadedError,
     PagedKVPool,
     offload_tensor_refs_to_cpu,
     restore_tensor_refs_to_device,
@@ -316,6 +315,9 @@ def merge_languages(langs: list[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+_MAX_PENDING_CHUNKS = 128
+
+
 @dataclass
 class _AsrRequest:
     samples: np.ndarray
@@ -434,9 +436,17 @@ class QwenASRModelRunner:
         self._sleeping = False
         self._active_requests = 0
         self._total_transcriptions = 0
-        self._req_queue: queue.Queue[_AsrRequest | None] = queue.Queue()
-        self._stop_worker = threading.Event()
-        self._worker_thread: threading.Thread | None = None
+        self._scheduler = ContinuousBatchScheduler[_AsrRequest, _ActiveAsrStream](
+            name="h3-serve-qwen-asr",
+            slots=self.max_streams,
+            runner_lock=self._lock,
+            prefill=self._admit_stream,
+            prepare=self._prepare_stream,
+            decode=self._decode_tokens,
+            advance=self._advance_stream,
+            release=self.kv_pool.free_slot,
+            max_pending=_MAX_PENDING_CHUNKS,
+        )
 
         if start_worker:
             self.start()
@@ -466,15 +476,7 @@ class QwenASRModelRunner:
         self._rope_sin = sin
 
     def start(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stop_worker.clear()
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name="h3-serve-qwen-asr",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        self._scheduler.start()
 
     # ------------------------------------------------------------------
     # ManagedModelRunner Protocol
@@ -498,13 +500,13 @@ class QwenASRModelRunner:
         with self._state_lock:
             return {
                 "active_requests": int(self._active_requests),
-                "queued_requests": int(self._req_queue.qsize()),
+                "queued_requests": self._scheduler.queued_count(),
                 "total_transcriptions": int(self._total_transcriptions),
                 "kv_pages_allocated": int(self.kv_pool.num_pages),
                 "max_streams": int(self.max_streams),
             }
 
-    def _weight_tensor_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "conv2d1_w"),
             (self, "conv2d1_b"),
@@ -551,7 +553,7 @@ class QwenASRModelRunner:
             self._audio_pos_emb = None
             self._rope_cos = None
             self._rope_sin = None
-            offload_tensor_refs_to_cpu(self._weight_tensor_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             with self._state_lock:
                 self._sleeping = True
             if self.device.type == "cuda":
@@ -562,19 +564,14 @@ class QwenASRModelRunner:
             with self._state_lock:
                 if not self._sleeping:
                     return
-            restore_tensor_refs_to_device(self._weight_tensor_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.kv_pool.restore_initial(self.device)
             self._init_buffers(self.device)
             with self._state_lock:
                 self._sleeping = False
 
     def stop(self) -> None:
-        self._stop_worker.set()
-        self._req_queue.put(None)
-        th = self._worker_thread
-        self._worker_thread = None
-        if th is not None and th.is_alive():
-            th.join(timeout=5.0)
+        self._scheduler.stop()
         with self._lock:
             self.kv_pool.drop_all()
             self.audio_layers.clear()
@@ -951,122 +948,44 @@ class QwenASRModelRunner:
         )
         return int(tok[0].item())
 
-    def _worker_loop(self) -> None:
-        eos_set = set(self.cfg.eos_token_ids)
-        active: list[_ActiveAsrStream] = []
-        free_slots: list[int] = list(range(self.max_streams))
+    def _admit_stream(self, req: _AsrRequest, slot: int) -> _ActiveAsrStream | None:
+        if self._sleeping:
+            raise RuntimeError("QwenASRModelRunner is sleeping; wake_up() before inference")
+        audio_emb = self._encode_audio(self._extract_log_mel(req.samples))
+        prompt, offset = self._build_prompt_ids(int(audio_emb.shape[0]), req.context, req.force_language)
+        logits = self._prefill_slot(slot, prompt, audio_emb, offset)
+        token = self._sample_token(logits, req)
+        if token in self.cfg.eos_token_ids or req.max_new_tokens <= 1:
+            req.output_ids = [] if token in self.cfg.eos_token_ids else [token]
+            return None
+        return _ActiveAsrStream(slot, req, len(prompt), token, [token])
 
-        while not self._stop_worker.is_set() or active:
-            if not active:
-                try:
-                    item = self._req_queue.get(timeout=0.05)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                pending: list[_AsrRequest] = [item]
-            else:
-                pending = []
+    def _prepare_stream(self, stream: _ActiveAsrStream) -> bool:
+        cancel = stream.req.cancel_event
+        if cancel is not None and cancel.is_set():
+            return False
+        needed = stream.seq_len + 2
+        if needed >= self.max_context_tokens or not self.kv_pool.ensure_slot_tokens(stream.slot, needed):
+            stream.req.output_ids = stream.generated
+            return False
+        return True
 
-            while free_slots and len(pending) < len(free_slots):
-                try:
-                    nxt = self._req_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if nxt is None:
-                    self._stop_worker.set()
-                    break
-                pending.append(nxt)
+    def _decode_tokens(self, streams: list[_ActiveAsrStream]) -> list[int]:
+        logits = self._decode_batch(streams)
+        if all(st.req.temperature <= 1e-5 for st in streams):
+            # One device-to-host synchronization for the whole greedy batch.
+            return logits.argmax(dim=-1).tolist()
+        return [self._sample_token(row, st.req) for row, st in zip(logits, streams, strict=True)]
 
-            for req in pending:
-                if req.cancel_event is not None and req.cancel_event.is_set():
-                    req.done.set()
-                    continue
-                slot = free_slots.pop(0)
-                try:
-                    with self._lock:
-                        if self._sleeping:
-                            raise RuntimeError("QwenASRModelRunner is sleeping; wake_up() before inference")
-                        log_mel = self._extract_log_mel(req.samples)
-                        audio_emb = self._encode_audio(log_mel)
-                        prompt_ids, audio_off = self._build_prompt_ids(
-                            int(audio_emb.shape[0]), req.context, req.force_language
-                        )
-                        first_logits = self._prefill_slot(slot, prompt_ids, audio_emb, audio_off)
-                        first_tok = self._sample_token(first_logits, req)
-                    if first_tok in eos_set or req.max_new_tokens <= 1:
-                        req.output_ids = [] if first_tok in eos_set else [first_tok]
-                        with self._lock:
-                            self.kv_pool.free_slot(slot)
-                        free_slots.append(slot)
-                        req.done.set()
-                    else:
-                        active.append(
-                            _ActiveAsrStream(
-                                slot=slot,
-                                req=req,
-                                seq_len=len(prompt_ids),
-                                last_token=first_tok,
-                                generated=[first_tok],
-                            )
-                        )
-                except BaseException as exc:
-                    with self._lock:
-                        self.kv_pool.free_slot(slot)
-                    free_slots.append(slot)
-                    req.error = exc
-                    req.done.set()
-
-            if not active:
-                continue
-
-            # Ensure KV capacity for next decode step
-            still_active: list[_ActiveAsrStream] = []
-            with self._lock:
-                for st in active:
-                    if st.req.cancel_event is not None and st.req.cancel_event.is_set():
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        st.req.done.set()
-                        continue
-                    if st.seq_len + 2 >= self.max_context_tokens or not self.kv_pool.ensure_slot_tokens(st.slot, st.seq_len + 2):
-                        st.req.output_ids = list(st.generated)
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        st.req.done.set()
-                        continue
-                    still_active.append(st)
-
-                if not still_active:
-                    active = []
-                    continue
-
-                try:
-                    logits_batch = self._decode_batch(still_active)
-                except BaseException as exc:
-                    for st in still_active:
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        st.req.error = exc
-                        st.req.done.set()
-                    active = []
-                    continue
-
-            next_active: list[_ActiveAsrStream] = []
-            for idx, st in enumerate(still_active):
-                tok = self._sample_token(logits_batch[idx], st.req)
-                st.seq_len += 1
-                if tok in eos_set or len(st.generated) >= st.req.max_new_tokens:
-                    st.req.output_ids = list(st.generated)
-                    with self._lock:
-                        self.kv_pool.free_slot(st.slot)
-                    free_slots.append(st.slot)
-                    st.req.done.set()
-                else:
-                    st.generated.append(tok)
-                    st.last_token = tok
-                    next_active.append(st)
-            active = next_active
+    def _advance_stream(self, stream: _ActiveAsrStream, token: int) -> bool:
+        stream.seq_len += 1
+        if token not in self.cfg.eos_token_ids:
+            stream.generated.append(token)
+        if token in self.cfg.eos_token_ids or len(stream.generated) >= stream.req.max_new_tokens:
+            stream.req.output_ids = stream.generated
+            return False
+        stream.last_token = token
+        return True
 
     # ------------------------------------------------------------------
     # Public Transcription APIs
@@ -1084,9 +1003,6 @@ class QwenASRModelRunner:
         top_p: float = 0.9,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        if self._req_queue.qsize() >= 128:
-            raise EngineOverloadedError("QwenASRModelRunner queue is overloaded")
-
         forced_lang = asr_language(language) if language else ""
         force_arg = forced_lang or None
         chunks = split_audio_into_chunks(samples, sr=self.cfg.sampling_rate)
@@ -1106,15 +1022,14 @@ class QwenASRModelRunner:
                     top_p=float(top_p),
                     cancel_event=cancel_event,
                 )
-                self._req_queue.put(req)
                 reqs.append(req)
 
+            # Long recordings may span more chunks than the queue can hold.
+            for offset in range(0, len(reqs), _MAX_PENDING_CHUNKS):
+                self._scheduler.submit_many(reqs[offset : offset + _MAX_PENDING_CHUNKS])
             langs: list[str] = []
             texts: list[str] = []
             for req in reqs:
-                req.done.wait()
-                if req.error is not None:
-                    raise req.error
                 raw_txt = self.decode_fn(req.output_ids)
                 lang, txt = parse_asr_output(raw_txt, user_language=force_arg)
                 langs.append(lang)

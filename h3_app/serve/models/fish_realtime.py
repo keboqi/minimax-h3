@@ -28,7 +28,6 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
-import queue
 import re
 import threading
 import time
@@ -41,17 +40,13 @@ import torch.nn.functional as F
 
 from ..codecs.modded_dac import decode_audio_bytes_mono
 from ..io import PinnedBulkLoader
-from ..kernels.linear_attn import gdn_decode_step, gdn_prefill_slot
+from ._qwen35 import Qwen35Backbone
 from ..kernels.moe import bf16_moe_forward, dequantize_nvfp4_reference, nvfp4_moe_forward, route_topk_renorm
-from ..kernels.norm_rope import apply_partial_rope, build_rope_cache, gemma_rms_norm
 from ..kernels.paged_attn import (
     PAGE_SIZE,
-    gather_paged_kv,
-    paged_gqa_decode,
-    paged_kv_write_decode,
-    paged_kv_write_prefill,
 )
-from ..kernels.sampling import sample_top_k_top_p_gpu
+from ._chat_stream import ChatTokenStream
+from ..sched import DeferAdmission, SlotScheduler, finish_request
 from ..memory import (
     EngineOverloadedError,
     HybridRecurrentPool,
@@ -808,9 +803,21 @@ class _FishQwen35LayerWeights:
     sh_down_nvfp4: _NVFP4Linear | None = None
     sh_gate_scalar_w: torch.Tensor | None = None
 
+    def project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            _lin_or_nvfp4(x, self.q_proj_w, self.q_proj_nvfp4),
+            _lin_or_nvfp4(x, self.k_proj_w, self.k_proj_nvfp4),
+            _lin_or_nvfp4(x, self.v_proj_w, self.v_proj_nvfp4),
+        )
 
-class _FishQwen35Backbone:
+    def project_output(self, x: torch.Tensor) -> torch.Tensor:
+        return _lin_or_nvfp4(x, self.o_proj_w, self.o_proj_nvfp4)
+
+
+class _FishQwen35Backbone(Qwen35Backbone):
     """Shared Qwen3.5 hybrid GDN + gated-GQA backbone for ATD (32L dense) and Thinker (40L MoE)."""
+
+    gdn_qk_eps = 1e-12
 
     def __init__(
         self,
@@ -860,30 +867,7 @@ class _FishQwen35Backbone:
         self.max_streams = int(max_streams)
         self.max_seq_len = int(max_seq_len)
 
-        self.rope_cos, self.rope_sin = build_rope_cache(
-            self.max_seq_len + 64,
-            self.rotary_dim,
-            self.rope_theta,
-            self.device,
-            dtype=self.dtype,
-        )
-        max_splits = 32
-        self._splitk_o = torch.empty(
-            (self.max_streams, self.num_heads, max_splits, self.head_dim),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self._splitk_lse = torch.empty(
-            (self.max_streams, self.num_heads, max_splits),
-            dtype=torch.float32,
-            device=self.device,
-        )
-
-    def rebuild_rope(self, min_len: int | None = None) -> None:
-        target = max(self.max_seq_len + 64, int(min_len or 0))
-        self.rope_cos, self.rope_sin = build_rope_cache(
-            target, self.rotary_dim, self.rope_theta, self.device, dtype=self.dtype
-        )
+        self._init_attention(self.max_streams)
 
     def weight_refs(self) -> list[tuple[Any, str]]:
         tied = self.lm_head_w.data_ptr() == self.embed_w.data_ptr()
@@ -1174,197 +1158,6 @@ class _FishQwen35Backbone:
         sh_h = F.silu(_lin_or_nvfp4(u, lw.sh_gate_w, lw.sh_gate_nvfp4)) * _lin_or_nvfp4(u, lw.sh_up_w, lw.sh_up_nvfp4)
         shared = sh_gate * _lin_or_nvfp4(sh_h, lw.sh_down_w, lw.sh_down_nvfp4)
         return (routed.float() + shared.float()).to(u.dtype)
-
-    def prefill_slot(
-        self,
-        slot: int,
-        x_in: torch.Tensor,
-        *,
-        start_pos: int = 0,
-    ) -> torch.Tensor:
-        """Prefill `x_in` `[T, hidden]` into `slot`, returning post-final-norm `[T, hidden]`."""
-        seq_len = int(x_in.shape[0])
-        if seq_len == 0:
-            return torch.empty((0, self.hidden_size), dtype=self.dtype, device=self.device)
-        end_pos = start_pos + seq_len
-        if end_pos > self.rope_cos.shape[0]:
-            self.rebuild_rope(end_pos + 256)
-
-        if not self.kv_pool.ensure_slot_tokens(slot, end_pos):
-            raise EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during prefill")
-        slot_pages = self.kv_pool.block_table[slot]
-        pos = torch.arange(start_pos, end_pos, dtype=torch.int32, device=self.device)
-        x = x_in.to(device=self.device, dtype=self.dtype)
-        q_total = self.num_heads * self.head_dim
-        assert self.kv_pool.k_pool is not None and self.kv_pool.v_pool is not None
-        assert self.recurrent_pool.conv is not None and self.recurrent_pool.recurrent is not None
-
-        for lw in self.layers:
-            u = gemma_rms_norm(x, lw.in_norm_w, eps=self.rms_norm_eps)
-            if lw.is_full_attn:
-                assert lw.q_norm_w is not None and lw.k_norm_w is not None
-                # Per-head `[Q(head_dim), Gate(head_dim)]` interleaving!
-                qg = _lin_or_nvfp4(u, lw.q_proj_w, lw.q_proj_nvfp4).view(seq_len, self.num_heads, 2 * self.head_dim)
-                q_raw, gate = qg.chunk(2, dim=-1)
-                k_raw = _lin_or_nvfp4(u, lw.k_proj_w, lw.k_proj_nvfp4).view(seq_len, self.num_kv_heads, self.head_dim)
-                v_raw = _lin_or_nvfp4(u, lw.v_proj_w, lw.v_proj_nvfp4).view(seq_len, self.num_kv_heads, self.head_dim).contiguous()
-
-                qn = gemma_rms_norm(q_raw.contiguous(), lw.q_norm_w, eps=self.rms_norm_eps)
-                kn = gemma_rms_norm(k_raw.contiguous(), lw.k_norm_w, eps=self.rms_norm_eps)
-                qr = apply_partial_rope(qn, self.rope_cos, self.rope_sin, pos, self.rotary_dim, interleaved=False)
-                kr = apply_partial_rope(kn, self.rope_cos, self.rope_sin, pos, self.rotary_dim, interleaved=False)
-
-                k_pool = self.kv_pool.k_pool[lw.attn_ord]
-                v_pool = self.kv_pool.v_pool[lw.attn_ord]
-                paged_kv_write_prefill(k_pool, v_pool, kr, v_raw, slot_pages, start_pos=start_pos)
-
-                if start_pos == 0:
-                    k_full, v_full = kr, v_raw
-                else:
-                    k_full, v_full = gather_paged_kv(k_pool, v_pool, slot_pages, end_pos)
-
-                if self.num_kv_heads != self.num_heads:
-                    rep = self.num_heads // self.num_kv_heads
-                    k_exp = k_full.repeat_interleave(rep, dim=1)
-                    v_exp = v_full.repeat_interleave(rep, dim=1)
-                else:
-                    k_exp, v_exp = k_full, v_full
-
-                qh = qr.transpose(0, 1).unsqueeze(0)
-                kh = k_exp.transpose(0, 1).unsqueeze(0)
-                vh = v_exp.transpose(0, 1).unsqueeze(0)
-                if start_pos == 0:
-                    ao = F.scaled_dot_product_attention(qh, kh, vh, is_causal=True, dropout_p=0.0)
-                else:
-                    q_p = torch.arange(start_pos, end_pos, device=self.device)[:, None]
-                    k_p = torch.arange(0, end_pos, device=self.device)[None, :]
-                    cmask = torch.where(
-                        k_p <= q_p,
-                        torch.zeros((seq_len, end_pos), dtype=self.dtype, device=self.device),
-                        torch.full((seq_len, end_pos), float("-inf"), dtype=self.dtype, device=self.device),
-                    )
-                    ao = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=cmask, dropout_p=0.0)
-                ao_flat = ao.squeeze(0).transpose(0, 1).reshape(seq_len, q_total)
-                gated = (ao_flat.float() * torch.sigmoid(gate.reshape(seq_len, q_total).float())).to(self.dtype)
-                attn_delta = _lin_or_nvfp4(gated, lw.o_proj_w, lw.o_proj_nvfp4)
-            else:
-                assert lw.in_qkv_w is not None and lw.in_z_w is not None and lw.in_b_w is not None and lw.in_a_w is not None
-                assert lw.conv1d_w is not None and lw.g_decay is not None and lw.dt_bias is not None
-                assert lw.gdn_norm_w is not None and lw.gdn_out_w is not None
-                qkv = F.linear(u, lw.in_qkv_w)
-                z = F.linear(u, lw.in_z_w)
-                b_in = F.linear(u, lw.in_b_w)
-                a_in = F.linear(u, lw.in_a_w)
-                gdn_o = gdn_prefill_slot(
-                    qkv,
-                    z,
-                    b_in,
-                    a_in,
-                    self.recurrent_pool.conv[lw.gdn_ord],
-                    self.recurrent_pool.recurrent[lw.gdn_ord],
-                    slot,
-                    lw.conv1d_w,
-                    lw.g_decay,
-                    lw.dt_bias,
-                    lw.gdn_norm_w,
-                    num_key_heads=self.lin_key_heads,
-                    num_value_heads=self.lin_val_heads,
-                    head_dim=self.lin_head_dim,
-                    eps=self.rms_norm_eps,
-                )
-                attn_delta = F.linear(gdn_o, lw.gdn_out_w)
-
-            x = (x.float() + attn_delta.float()).to(self.dtype)
-            u_ffn = gemma_rms_norm(x, lw.post_norm_w, eps=self.rms_norm_eps)
-            ffn_delta = self._ffn(lw, u_ffn)
-            x = (x.float() + ffn_delta.float()).to(self.dtype)
-
-        return gemma_rms_norm(x, self.final_norm_w, eps=self.rms_norm_eps)
-
-    def decode_step_batch(
-        self,
-        x_in: torch.Tensor,
-        *,
-        slot_ids: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        """Batched 1-token decode step for `B` streams (`[B, hidden]` -> `[B, hidden]`)."""
-        bsz = int(x_in.shape[0])
-        max_p = int(positions.max().item()) + 1
-        if max_p > self.rope_cos.shape[0]:
-            self.rebuild_rope(max_p + 256)
-        for s_val, p_val in zip(slot_ids.tolist(), positions.tolist()):
-            if not self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1):
-                raise EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during decode")
-
-        seq_lens = (positions + 1).to(torch.int32)
-        x = x_in.to(device=self.device, dtype=self.dtype)
-        q_total = self.num_heads * self.head_dim
-        assert self.kv_pool.k_pool is not None and self.kv_pool.v_pool is not None
-        assert self.recurrent_pool.conv is not None and self.recurrent_pool.recurrent is not None
-
-        for lw in self.layers:
-            u = gemma_rms_norm(x, lw.in_norm_w, eps=self.rms_norm_eps)
-            if lw.is_full_attn:
-                assert lw.q_norm_w is not None and lw.k_norm_w is not None
-                qg = _lin_or_nvfp4(u, lw.q_proj_w, lw.q_proj_nvfp4).view(bsz, self.num_heads, 2 * self.head_dim)
-                q_raw, gate = qg.chunk(2, dim=-1)
-                k_raw = _lin_or_nvfp4(u, lw.k_proj_w, lw.k_proj_nvfp4).view(bsz, self.num_kv_heads, self.head_dim)
-                v_raw = _lin_or_nvfp4(u, lw.v_proj_w, lw.v_proj_nvfp4).view(bsz, self.num_kv_heads, self.head_dim).contiguous()
-
-                qn = gemma_rms_norm(q_raw.contiguous(), lw.q_norm_w, eps=self.rms_norm_eps)
-                kn = gemma_rms_norm(k_raw.contiguous(), lw.k_norm_w, eps=self.rms_norm_eps)
-                qr = apply_partial_rope(qn, self.rope_cos, self.rope_sin, positions, self.rotary_dim, interleaved=False)
-                kr = apply_partial_rope(kn, self.rope_cos, self.rope_sin, positions, self.rotary_dim, interleaved=False)
-
-                k_pool = self.kv_pool.k_pool[lw.attn_ord]
-                v_pool = self.kv_pool.v_pool[lw.attn_ord]
-                paged_kv_write_decode(k_pool, v_pool, kr, v_raw, self.kv_pool.block_table, slot_ids, positions)
-                ao = paged_gqa_decode(
-                    qr,
-                    k_pool,
-                    v_pool,
-                    self.kv_pool.block_table,
-                    slot_ids,
-                    seq_lens,
-                    workspace=(self._splitk_o[:bsz], self._splitk_lse[:bsz]),
-                )
-                ao_flat = ao.reshape(bsz, q_total)
-                gated = (ao_flat.float() * torch.sigmoid(gate.reshape(bsz, q_total).float())).to(self.dtype)
-                attn_delta = _lin_or_nvfp4(gated, lw.o_proj_w, lw.o_proj_nvfp4)
-            else:
-                assert lw.in_qkv_w is not None and lw.in_z_w is not None and lw.in_b_w is not None and lw.in_a_w is not None
-                assert lw.conv1d_w is not None and lw.g_decay is not None and lw.dt_bias is not None
-                assert lw.gdn_norm_w is not None and lw.gdn_out_w is not None
-                qkv = F.linear(u, lw.in_qkv_w)
-                z = F.linear(u, lw.in_z_w)
-                b_in = F.linear(u, lw.in_b_w)
-                a_in = F.linear(u, lw.in_a_w)
-                gdn_o = gdn_decode_step(
-                    qkv,
-                    z,
-                    b_in,
-                    a_in,
-                    self.recurrent_pool.conv[lw.gdn_ord],
-                    self.recurrent_pool.recurrent[lw.gdn_ord],
-                    slot_ids,
-                    lw.conv1d_w,
-                    lw.g_decay,
-                    lw.dt_bias,
-                    lw.gdn_norm_w,
-                    num_key_heads=self.lin_key_heads,
-                    num_value_heads=self.lin_val_heads,
-                    head_dim=self.lin_head_dim,
-                    eps=self.rms_norm_eps,
-                )
-                attn_delta = F.linear(gdn_o, lw.gdn_out_w)
-
-            x = (x.float() + attn_delta.float()).to(self.dtype)
-            u_ffn = gemma_rms_norm(x, lw.post_norm_w, eps=self.rms_norm_eps)
-            ffn_delta = self._ffn(lw, u_ffn)
-            x = (x.float() + ffn_delta.float()).to(self.dtype)
-
-        return gemma_rms_norm(x, self.final_norm_w, eps=self.rms_norm_eps)
 
 
 # ---------------------------------------------------------------------------
@@ -1727,7 +1520,7 @@ class _FishThinkerRequest:
     eos_token_id: int
     seed: int | None = None
     cancel_event: threading.Event | None = None
-    on_token: Callable[[int], None] | None = None
+    stream: ChatTokenStream | None = None
 
     slot: int = -1
     block_table: list[int] = field(default_factory=list)
@@ -1780,13 +1573,13 @@ class FishRealtimeRunner:
         self.audio_tokens_per_block = int(audio_tokens_per_block)
         self.default_enable_thinking = bool(default_enable_thinking)
         self.atd_detector = atd_detector
+        self.kv_pools = (self.backbone.kv_pool,)
+        if atd_detector is not None:
+            self.kv_pools += (atd_detector.backbone.kv_pool,)
         self.atd_session_ttl_s = max(0.0, float(atd_session_ttl_s))
         self.supervisor = supervisor
         self.s2pro_model_id = str(s2pro_model_id)
 
-        self._pending: queue.Queue[_FishThinkerRequest] = queue.Queue()
-        self._active: list[_FishThinkerRequest] = []
-        self._free_slots: collections.deque[int] = collections.deque(range(self.backbone.max_streams))
         self._atd_sessions: dict[str, FishAtdSession] = {}
         self._atd_free_slots: collections.deque[int] = (
             collections.deque(range(self.atd_detector.backbone.max_streams))
@@ -1794,8 +1587,11 @@ class FishRealtimeRunner:
             else collections.deque()
         )
         self._gpu_lock = threading.RLock()
-        self._stop_ev = threading.Event()
-        self._worker_thread: threading.Thread | None = None
+        self._scheduler = SlotScheduler[_FishThinkerRequest, _FishThinkerRequest](
+            name="h3-fish_realtime", slots=self.backbone.max_streams, max_pending=64,
+            runner_lock=self._gpu_lock, admit=self._admit, step=self._step_active_batch,
+            release=self.backbone.kv_pool.free_slot, finish=self._complete,
+        )
         self._sleeping = False
 
     # ------------------------------------------------------------------
@@ -1808,7 +1604,7 @@ class FishRealtimeRunner:
 
     @property
     def active_requests(self) -> int:
-        return len(self._active) + self._pending.qsize()
+        return self._scheduler.active_count
 
     def footprint_mib(self) -> float:
         base = 69.5 * 1024.0
@@ -1819,8 +1615,8 @@ class FishRealtimeRunner:
     def stats(self) -> dict[str, Any]:
         return {
             "sleeping": self._sleeping,
-            "active_streams": len(self._active),
-            "queued_requests": self._pending.qsize(),
+            "active_streams": self._scheduler.running_count,
+            "queued_requests": self._scheduler.queued_count(),
             "has_atd": self.atd_detector is not None,
             "atd_sessions": len(self._atd_sessions),
             "kv_allocated_pages": self.backbone.kv_pool.num_pages - len(self.backbone.kv_pool.free_pages),
@@ -1828,15 +1624,7 @@ class FishRealtimeRunner:
         }
 
     def start_worker(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stop_ev.clear()
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name=f"h3-serve-fish-rt-{self.model_id}",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        self._scheduler.start()
 
     def _reset_all_atd_sessions(self) -> None:
         for sess in list(self._atd_sessions.values()):
@@ -1872,13 +1660,10 @@ class FishRealtimeRunner:
         return len(expired_ids)
 
     def stop(self) -> None:
-        self._stop_ev.set()
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=3.0)
-        self._worker_thread = None
+        self._scheduler.stop()
         self._reset_all_atd_sessions()
 
-    def _weight_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             *self.mel_frontend.weight_refs(),
             *self.audio_encoder.weight_refs(),
@@ -1900,14 +1685,14 @@ class FishRealtimeRunner:
             if self.atd_detector is not None:
                 self.atd_detector.backbone.kv_pool.drop_all()
                 self.atd_detector.backbone.recurrent_pool.drop_all()
-            offload_tensor_refs_to_cpu(self._weight_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
     def wake_up(self) -> None:
         with self._gpu_lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self._weight_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.backbone.kv_pool.restore_initial(self.device)
             self.backbone.recurrent_pool.restore_initial(self.device)
             self.backbone.rebuild_rope()
@@ -2198,163 +1983,76 @@ class FishRealtimeRunner:
         pick_col = int(torch.argmax(hit.to(torch.int32), dim=-1).item()) if bool(hit.any()) else 0
         return int(idxs[0, pick_col].item())
 
-    def _release_req(self, req: _FishThinkerRequest) -> None:
-        if req.slot >= 0:
-            self.backbone.kv_pool.free_slot(req.slot)
-            self._free_slots.append(req.slot)
-            req.slot = -1
+    @staticmethod
+    def _complete(req: _FishThinkerRequest, error: BaseException | None) -> None:
+        req.slot = -1
+        finish_request(req, error)
+        if req.stream is not None:
+            req.stream.finish(req.error)
 
-    def _admit_req(self, req: _FishThinkerRequest) -> bool:
-        if not self._free_slots:
-            return False
+    def _admit(
+        self, req: _FishThinkerRequest, slots: tuple[int, ...], peers: list[_FishThinkerRequest],
+    ) -> _FishThinkerRequest | None:
         if req.cancel_event is not None and req.cancel_event.is_set():
-            req.error = RuntimeError("Cancelled before prefill")
-            req.done_event.set()
-            return True
-
+            raise RuntimeError("Cancelled before prefill")
+        if self._sleeping:
+            self.wake_up()
         plen = int(req.prompt_embeds.shape[0])
-        if self._active:
-            est_toks = min(self.backbone.max_seq_len, plen + min(128, req.max_new_tokens))
-            est_pages = (est_toks + PAGE_SIZE - 1) // PAGE_SIZE
-            if not self.backbone.kv_pool.can_satisfy(est_pages):
-                return False
+        if peers:
+            estimate = min(self.backbone.max_seq_len, plen + min(128, req.max_new_tokens))
+            if not self.backbone.kv_pool.can_satisfy((estimate + PAGE_SIZE - 1) // PAGE_SIZE):
+                raise DeferAdmission
+        req.slot = slots[0]
+        seed = int(req.seed) if req.seed is not None else int(uuid.uuid4().int & 0x7FFFFFFF)
+        req.rng = torch.Generator(device="cpu").manual_seed(seed)
+        self.backbone.recurrent_pool.reset_slot(req.slot)
+        if not self.backbone.kv_pool.ensure_slot_tokens(req.slot, plen):
+            raise DeferAdmission
+        hid = self.backbone.prefill_slot(req.slot, req.prompt_embeds, start_pos=0)
+        req.seq_len = plen
+        logits = F.linear(hid[-1:], self.backbone.lm_head_w)
+        return req if self._accept_token(req, logits) else None
 
-        slot = self._free_slots.popleft()
-        req.slot = slot
-        try:
-            seed_val = int(req.seed) if req.seed is not None else int(uuid.uuid4().int & 0x7FFFFFFF)
-            rng = torch.Generator(device="cpu")
-            rng.manual_seed(seed_val)
-            req.rng = rng
+    def _accept_token(self, req: _FishThinkerRequest, logits: torch.Tensor) -> bool:
+        tok = self._sample_next_token(logits, req)
+        if tok == req.eos_token_id:
+            return False
+        req.generated_ids.append(tok)
+        if req.stream is not None:
+            req.stream.push(tok)
+        req.next_token_id = tok
+        return len(req.generated_ids) < req.max_new_tokens and req.seq_len + 1 < self.backbone.max_seq_len
 
-            self.backbone.kv_pool.free_slot(slot)
-            self.backbone.recurrent_pool.reset_slot(slot)
-            if not self.backbone.kv_pool.ensure_slot_tokens(slot, plen):
-                if self._active:
-                    self._release_req(req)
-                    return False
-                raise EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during admission")
-            hid = self.backbone.prefill_slot(slot, req.prompt_embeds, start_pos=0)
-            req.seq_len = plen
-
-            logits = F.linear(hid[-1:], self.backbone.lm_head_w)
-            tok = self._sample_next_token(logits, req)
-            if tok == req.eos_token_id:
-                self._release_req(req)
-                req.done_event.set()
-                return True
-            req.generated_ids.append(tok)
-            if req.on_token is not None:
-                req.on_token(tok)
-            if len(req.generated_ids) >= req.max_new_tokens or (req.seq_len + 1) >= self.backbone.max_seq_len:
-                self._release_req(req)
-                req.done_event.set()
-                return True
-            req.next_token_id = tok
-            self._active.append(req)
-        except BaseException as exc:
-            self._release_req(req)
-            req.error = exc
-            req.done_event.set()
-        return True
-
-    def _step_active_batch(self) -> None:
-        if not self._active:
-            return
-        try:
-            live: list[_FishThinkerRequest] = []
-            for req in list(self._active):
-                if req.cancel_event is not None and req.cancel_event.is_set():
-                    self._active.remove(req)
-                    self._release_req(req)
-                    req.error = RuntimeError("Request cancelled")
-                    req.done_event.set()
-                    continue
-                if not self.backbone.kv_pool.ensure_slot_tokens(req.slot, req.seq_len + 1):
-                    self._active.remove(req)
-                    self._release_req(req)
-                    req.error = EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during decode")
-                    req.done_event.set()
-                    continue
+    def _step_active_batch(self, active: list[_FishThinkerRequest]) -> list[_FishThinkerRequest]:
+        live = []
+        for req in active:
+            if req.cancel_event is not None and req.cancel_event.is_set():
+                req.error = RuntimeError("Request cancelled")
+            elif not self.backbone.kv_pool.ensure_slot_tokens(req.slot, req.seq_len + 1):
+                req.error = EngineOverloadedError("Fish Realtime PagedKVPool capacity exhausted during decode")
+            else:
                 live.append(req)
-
-            if not live:
-                return
-
-            tok_ids = torch.tensor([r.next_token_id for r in live], dtype=torch.long, device=self.device)
-            x_in = F.embedding(tok_ids, self.backbone.embed_w)
-            slot_t = torch.tensor([r.slot for r in live], dtype=torch.int32, device=self.device)
-            pos_t = torch.tensor([r.seq_len for r in live], dtype=torch.int32, device=self.device)
-
-            hid = self.backbone.decode_step_batch(x_in, slot_ids=slot_t, positions=pos_t)
-            logits = F.linear(hid, self.backbone.lm_head_w)
-
-            for idx, req in enumerate(live):
-                req.seq_len += 1
-                tok = self._sample_next_token(logits[idx : idx + 1], req)
-                if tok == req.eos_token_id:
-                    self._active.remove(req)
-                    self._release_req(req)
-                    req.done_event.set()
-                    continue
-                req.generated_ids.append(tok)
-                if req.on_token is not None:
-                    req.on_token(tok)
-                if len(req.generated_ids) >= req.max_new_tokens or (req.seq_len + 1) >= self.backbone.max_seq_len:
-                    self._active.remove(req)
-                    self._release_req(req)
-                    req.done_event.set()
-                    continue
-                req.next_token_id = tok
-        except BaseException as exc:
-            for req in list(self._active):
-                self._active.remove(req)
-                self._release_req(req)
+        if not live:
+            return []
+        tok_ids = torch.tensor([r.next_token_id for r in live], dtype=torch.long, device=self.device)
+        x_in = F.embedding(tok_ids, self.backbone.embed_w)
+        slot_t = torch.tensor([r.slot for r in live], dtype=torch.int32, device=self.device)
+        pos_t = torch.tensor([r.seq_len for r in live], dtype=torch.int32, device=self.device)
+        hid = self.backbone.decode_step_batch(x_in, slot_ids=slot_t, positions=pos_t)
+        logits = F.linear(hid, self.backbone.lm_head_w)
+        survivors = []
+        for idx, req in enumerate(live):
+            req.seq_len += 1
+            try:
+                if self._accept_token(req, logits[idx : idx + 1]):
+                    survivors.append(req)
+            except Exception as exc:
                 req.error = exc
-                req.done_event.set()
-
-    def _worker_loop(self) -> None:
-        deferred: list[_FishThinkerRequest] = []
-        while not self._stop_ev.is_set():
-            if not self._active and not deferred:
-                try:
-                    deferred.append(self._pending.get(timeout=0.05))
-                except queue.Empty:
-                    continue
-            while True:
-                try:
-                    deferred.append(self._pending.get_nowait())
-                except queue.Empty:
-                    break
-
-            with self._gpu_lock:
-                if self._sleeping:
-                    self.wake_up()
-                still: list[_FishThinkerRequest] = []
-                for idx, req in enumerate(deferred):
-                    if not self._admit_req(req):
-                        still.extend(deferred[idx:])
-                        break
-                deferred = still
-                if self._active:
-                    self._step_active_batch()
-            if deferred and not self._active:
-                time.sleep(0.002)
+        return survivors
 
     def _run_thinker_request(self, req: _FishThinkerRequest) -> _FishThinkerRequest:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            if self._pending.qsize() >= 64:
-                raise EngineOverloadedError("FishRealtimeRunner request queue is full")
-            self._pending.put(req)
-            req.done_event.wait()
-        else:
-            with self._gpu_lock:
-                if self._sleeping:
-                    self.wake_up()
-                if not self._admit_req(req):
-                    raise EngineOverloadedError("No stream slots available in FishRealtimeRunner")
-                while self._active:
-                    self._step_active_batch()
+        self._scheduler.submit_or_run_inline(req)
+        req.done_event.wait()
         if req.error is not None:
             raise req.error
         return req
@@ -2446,7 +2144,7 @@ class FishRealtimeRunner:
                 enable_thinking=bool(enable_thinking) if enable_thinking is not None else None,
             )
 
-        tok_q: queue.Queue[int | None] = queue.Queue()
+        stream = ChatTokenStream(cancel_event)
         req_id = uuid.uuid4().hex[:12]
         req = _FishThinkerRequest(
             req_id=req_id,
@@ -2456,49 +2154,11 @@ class FishRealtimeRunner:
             top_p=top_p,
             top_k=top_k,
             eos_token_id=self.eos_token_id,
-            cancel_event=cancel_event,
-            on_token=tok_q.put,
+            cancel_event=stream.cancel,
+            stream=stream,
         )
-
-        def _bg() -> None:
-            try:
-                self._run_thinker_request(req)
-            finally:
-                tok_q.put(None)
-
-        threading.Thread(target=_bg, daemon=True).start()
-        created = int(time.time())
-        emitted = ""
-        seen: list[int] = []
-        while True:
-            tid = tok_q.get()
-            if tid is None:
-                break
-            seen.append(tid)
-            full_now = self._decode_tokens(seen)
-            if len(full_now) > len(emitted):
-                delta = full_now[len(emitted) :]
-                emitted = full_now
-                yield json.dumps(
-                    {
-                        "id": f"chatcmpl-{req_id}",
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": self.model_id,
-                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                    }
-                )
-        if req.error is not None:
-            raise req.error
-        yield json.dumps(
-            {
-                "id": f"chatcmpl-{req_id}",
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": self.model_id,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            }
-        )
+        self._scheduler.enqueue([req])
+        yield from stream.chunks(self.model_id, req_id, self._decode_tokens)
 
     def synthesize_reply_with_coresident_s2pro(
         self,
@@ -2521,16 +2181,16 @@ class FishRealtimeRunner:
         spoken = extract_speakable_thinker_reply(raw_reply)
         if not spoken or self.supervisor is None:
             return spoken, b""
-        s2_runner = self.supervisor.acquire(self.s2pro_model_id)
-        wav_bytes = s2_runner.synthesize_wav(  # type: ignore[attr-defined]
-            text=spoken,
-            references=references or [],
-            max_new_tokens=min(2048, max(256, len(spoken) * 6)),
-            temperature=tts_temperature,
-            top_p=tts_top_p,
-            top_k=tts_top_k,
-            cancel_event=cancel_event,
-        )
+        with self.supervisor.lease(self.s2pro_model_id) as s2_runner:
+            wav_bytes = s2_runner.synthesize_wav(  # type: ignore[attr-defined]
+                text=spoken,
+                references=references or [],
+                max_new_tokens=min(2048, max(256, len(spoken) * 6)),
+                temperature=tts_temperature,
+                top_p=tts_top_p,
+                top_k=tts_top_k,
+                cancel_event=cancel_event,
+            )
         return spoken, wav_bytes
 
     def step_atd_http(self, body: dict[str, Any]) -> dict[str, Any]:

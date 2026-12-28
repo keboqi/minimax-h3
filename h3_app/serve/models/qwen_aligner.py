@@ -14,11 +14,10 @@ Implements `Qwen/Qwen3-ForcedAligner-0.6B` natively on PyTorch + Triton + Rust `
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import queue
 import re
 import threading
 from typing import Any, Callable, Sequence
@@ -40,6 +39,7 @@ from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import apply_neox_rope, build_rope_cache, fused_silu_mul, qwen3_rms_norm
 from h3_app.serve.memory import offload_tensor_refs_to_cpu, restore_tensor_refs_to_device
 from h3_app.serve.models.qwen_voice import build_qwen3_tts_tokenizer
+from h3_app.serve.sched import CohortScheduler
 
 DEFAULT_QWEN_ALIGNER_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B"
 DEFAULT_ALIGNER_BATCH_SIZE = 16
@@ -462,9 +462,6 @@ class _AlignWorkItem:
     text: str
     language: str
     cancel_event: threading.Event | None
-    done: threading.Event = field(default_factory=threading.Event)
-    result: list[dict[str, Any]] | None = None
-    error: BaseException | None = None
 
 
 class QwenForcedAlignerRunner:
@@ -542,14 +539,13 @@ class QwenForcedAlignerRunner:
         self._active_requests = 0
         self._align_calls = 0
         self._coalesced_batches = 0
-        self._req_queue: queue.Queue[_AlignWorkItem | None] = queue.Queue()
-        self._stop_worker = threading.Event()
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name="h3-serve-qwen-aligner",
-            daemon=True,
+        self._scheduler = CohortScheduler[_AlignWorkItem, list[dict[str, Any]]](
+            name="qwen-aligner",
+            plan_fn=lambda _: (None, self.max_batch_size, 0.0),
+            infer_fn=self._align_microbatch,
+            coalesce_window_s=0.0,
+            max_pending=None,
         )
-        self._worker_thread.start()
 
     def _init_buffers(self, device: torch.device) -> None:
         mel_np = build_slaney_mel_filters(
@@ -597,13 +593,13 @@ class QwenForcedAlignerRunner:
         with self._state_lock:
             return {
                 "active_requests": int(self._active_requests),
-                "queued_items": int(self._req_queue.qsize()),
+                "queued_items": self._scheduler.queued_count(),
                 "align_calls": int(self._align_calls),
                 "coalesced_batches": int(self._coalesced_batches),
                 "max_batch_size": int(self.max_batch_size),
             }
 
-    def _weight_tensor_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "conv2d1_w"),
             (self, "conv2d1_b"),
@@ -664,7 +660,7 @@ class QwenForcedAlignerRunner:
             self._audio_pos_emb = None
             self._rope_cos = None
             self._rope_sin = None
-            offload_tensor_refs_to_cpu(self._weight_tensor_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             with self._state_lock:
                 self._sleeping = True
             if self.device.type == "cuda":
@@ -675,18 +671,15 @@ class QwenForcedAlignerRunner:
             with self._state_lock:
                 if not self._sleeping:
                     return
-            restore_tensor_refs_to_device(self._weight_tensor_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self._init_buffers(self.device)
             with self._state_lock:
                 self._sleeping = False
 
     def stop(self) -> None:
-        self._stop_worker.set()
-        self._req_queue.put(None)
-        if self._worker_thread.is_alive() and threading.current_thread() is not self._worker_thread:
-            self._worker_thread.join(timeout=5.0)
+        self._scheduler.stop()
         with self._lock:
-            for obj, attr in self._weight_tensor_refs():
+            for obj, attr in self.weight_refs():
                 if hasattr(obj, attr):
                     setattr(obj, attr, None)
             self.audio_layers.clear()
@@ -1049,29 +1042,36 @@ class QwenForcedAlignerRunner:
             out_bins.append(logits.argmax(dim=-1).to("cpu"))
         return out_bins
 
+    def _align_microbatch(self, items: list[_AlignWorkItem]) -> list[list[dict[str, Any]]]:
+        with self._lock:
+            if self._sleeping:
+                raise RuntimeError("QwenForcedAlignerRunner is sleeping; wake_up() before inference")
+            results = self._run_microbatch_locked(items)
+        with self._state_lock:
+            self._align_calls += len(items)
+            self._coalesced_batches += 1
+        return results
+
     @torch.inference_mode()
-    def _run_microbatch_locked(self, items: list[_AlignWorkItem]) -> None:
-        """Execute one coalesced micro-batch of up to `max_batch_size` clips on the GPU."""
-        active_items: list[_AlignWorkItem] = []
+    def _run_microbatch_locked(self, items: list[_AlignWorkItem]) -> list[list[dict[str, Any]]]:
+        """Keep empty and cancelled clips in their original result positions."""
+        results: list[list[dict[str, Any]]] = [[] for _ in items]
+        indices: list[int] = []
         word_lists: list[list[str]] = []
         mels: list[torch.Tensor] = []
 
-        for item in items:
+        for index, item in enumerate(items):
             if item.cancel_event is not None and item.cancel_event.is_set():
-                item.result = []
-                item.done.set()
                 continue
             wlist = self.text_processor.split_words(item.text, item.language)
             if not wlist:
-                item.result = []
-                item.done.set()
                 continue
             mels.append(self._extract_mel(item.samples))
             word_lists.append(wlist)
-            active_items.append(item)
+            indices.append(index)
 
-        if not active_items:
-            return
+        if not indices:
+            return results
 
         audio_embs = self._encode_audio_batch(mels)
         start_emb = self.embed_tokens_w[self.cfg.audio_start_token_id].unsqueeze(0)
@@ -1097,41 +1097,10 @@ class QwenForcedAlignerRunner:
             ts_positions.append(ts_pos)
 
         bin_lists = self._forward_thinker_batch(seq_embeds, ts_positions)
-        for item, wlist, bins in zip(active_items, word_lists, bin_lists):
+        for index, wlist, bins in zip(indices, word_lists, bin_lists, strict=True):
             ts_ms = bins.numpy().astype(np.float64) * self.cfg.timestamp_segment_time
-            item.result = self.text_processor.parse_timestamp(wlist, ts_ms)
-            item.done.set()
-
-    def _worker_loop(self) -> None:
-        """Background micro-batcher coalescing concurrent alignment requests into GPU batches."""
-        while not self._stop_worker.is_set():
-            first = self._req_queue.get()
-            if first is None:
-                return
-            batch: list[_AlignWorkItem] = [first]
-            while len(batch) < self.max_batch_size:
-                try:
-                    nxt = self._req_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if nxt is None:
-                    self._stop_worker.set()
-                    break
-                batch.append(nxt)
-
-            try:
-                with self._lock:
-                    if self._sleeping:
-                        raise RuntimeError("QwenForcedAlignerRunner is sleeping; wake_up() before inference")
-                    self._run_microbatch_locked(batch)
-                with self._state_lock:
-                    self._align_calls += len(batch)
-                    self._coalesced_batches += 1
-            except BaseException as exc:
-                for item in batch:
-                    if not item.done.is_set():
-                        item.error = exc
-                        item.done.set()
+            results[index] = self.text_processor.parse_timestamp(wlist, ts_ms)
+        return results
 
     def align_batch_samples(
         self,
@@ -1156,15 +1125,8 @@ class QwenForcedAlignerRunner:
                 _AlignWorkItem(samples=s, text=t, language=lang, cancel_event=cancel_event)
                 for s, t, lang in zip(samples_list, texts, languages)
             ]
-            for item in work_items:
-                self._req_queue.put(item)
-            results: list[list[dict[str, Any]]] = []
-            for item in work_items:
-                item.done.wait()
-                if item.error is not None:
-                    raise item.error
-                results.append(item.result if item.result is not None else [])
-            return results
+            results, _ = self._scheduler.submit_many(work_items)
+            return [result if result is not None else [] for result in results]
         finally:
             with self._state_lock:
                 self._active_requests = max(0, self._active_requests - 1)

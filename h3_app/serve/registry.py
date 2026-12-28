@@ -866,7 +866,9 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
         matches=lambda mid, _mdir, _cfg: "realtime1" in mid or "fish_realtime" in mid,
         estimate_footprint_mib=lambda mdir: (
             26.5 * 1024.0
-            if (mdir is not None and ("nvfp4" in mdir.name.lower() or bool(_read_config_json(mdir).get("quantization_config"))))
+            if mdir is not None and (
+                "nvfp4" in mdir.name.lower() or _read_json_dict(mdir / "config.json").get("quantization_config")
+            )
             else 70.0 * 1024.0
         ),
         signature_options=lambda opts: {
@@ -1058,11 +1060,14 @@ def register_model_spec(
     *,
     default_cache_dir: Path | None = None,
     stamp: Callable[[str], None] = lambda _m: None,
+    reconfigure: bool = False,
 ) -> None:
     est = spec.estimated_footprint_mib or default_estimated_footprint_mib(spec.kind, spec.model_path)
     sig = effective_spec_signature(spec, default_cache_dir=default_cache_dir)
     factory = build_runner_factory(supervisor, spec, default_cache_dir=default_cache_dir, stamp=stamp)
-    supervisor.register_factory(spec.model_id, factory, estimated_footprint_mib=est, spec_signature=sig)
+    supervisor.register_factory(
+        spec.model_id, factory, estimated_footprint_mib=est, spec_signature=sig, reconfigure=reconfigure,
+    )
 
 
 __all__ = [

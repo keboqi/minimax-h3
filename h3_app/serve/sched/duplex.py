@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import collections
+from concurrent.futures import Future
 from dataclasses import dataclass, field
-import queue
-import threading
 import time
-from typing import Any, Callable, Generic, TypeVar
+from typing import Callable, Generic, TypeVar
 
 import numpy as np
 import torch
 
 from ..memory import EngineOverloadedError
+from ._worker import SchedulerWorker
 
 TReq = TypeVar("TReq")
 TRes = TypeVar("TRes")
@@ -157,15 +157,13 @@ class HaruStreamDetokenizer:
 
 @dataclass
 class _DuplexTicket(Generic[TReq, TRes]):
-    kind: str  # "prefill_step" | "decode_frame"
     session_key: str
     payload: TReq
-    done: threading.Event = field(default_factory=threading.Event)
-    result: TRes | None = None
-    error: BaseException | None = None
+    future: Future[TRes] = field(default_factory=Future)
+    enqueued_at: float = field(default_factory=time.perf_counter)
 
 
-class DuplexFrameScheduler(Generic[TReq, TRes]):
+class DuplexFrameScheduler(SchedulerWorker, Generic[TReq, TRes]):
     """Coalesces concurrent 7.5 Hz duplex frame ticks (e.g. dual-host cross-wired podcast pairs) into a
     single batched GPU pass while interleaving chunked session prefills between frame ticks."""
 
@@ -179,129 +177,105 @@ class DuplexFrameScheduler(Generic[TReq, TRes]):
         max_batch_size: int = 16,
         max_pending: int = 128,
     ) -> None:
-        self.name = name
+        super().__init__(name, prefix="h3-duplex-")
         self._step_batch_fn = step_batch_fn
         self._prefill_chunk_fn = prefill_chunk_fn
         self.coalesce_window_s = max(0.0, float(coalesce_window_s))
         self.max_batch_size = max(1, int(max_batch_size))
-        self.max_pending = max(4, int(max_pending))
+        self.max_pending = max(1, int(max_pending))
+        self._decode_q: collections.deque[_DuplexTicket[TReq, TRes]] = collections.deque()
+        self._prefill_q: collections.deque[_DuplexTicket[TReq, TRes]] = collections.deque()
+        self._in_flight = 0
 
-        self._decode_q: queue.Queue[_DuplexTicket[TReq, TRes]] = queue.Queue()
-        self._prefill_q: queue.Queue[_DuplexTicket[TReq, TRes]] = queue.Queue()
-        self._stop_ev = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()
-
-    def start(self) -> None:
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stop_ev.clear()
-            self._thread = threading.Thread(target=self._loop, name=f"h3-duplex-{self.name}", daemon=True)
-            self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_ev.set()
-        with self._lock:
-            th = self._thread
-            self._thread = None
-        if th is not None and th.is_alive():
-            th.join(timeout=3.0)
+    def _cancel_pending(self) -> None:
+        for queue in (self._decode_q, self._prefill_q):
+            while queue:
+                queue.popleft().future.set_exception(RuntimeError(f"{self.name} scheduler stopped"))
 
     def queued_count(self) -> int:
-        return self._decode_q.qsize() + self._prefill_q.qsize()
+        with self._condition:
+            return len(self._decode_q) + len(self._prefill_q)
+
+    @property
+    def active_count(self) -> int:
+        with self._condition:
+            return self._in_flight + self.queued_count()
 
     def submit_decode(self, session_key: str, payload: TReq) -> TRes:
-        self.start()
-        if self.queued_count() >= self.max_pending:
-            raise EngineOverloadedError(f"DuplexFrameScheduler ({self.name}) is overloaded")
-        tk = _DuplexTicket[TReq, TRes](kind="decode_frame", session_key=session_key, payload=payload)
-        self._decode_q.put(tk)
-        tk.done.wait()
-        if tk.error is not None:
-            raise tk.error
-        assert tk.result is not None
-        return tk.result
+        return self._submit(session_key, payload, decode=True)
 
     def submit_prefill_chunk(self, session_key: str, payload: TReq) -> TRes:
-        self.start()
-        if self.queued_count() >= self.max_pending:
-            raise EngineOverloadedError(f"DuplexFrameScheduler ({self.name}) is overloaded")
-        tk = _DuplexTicket[TReq, TRes](kind="prefill_step", session_key=session_key, payload=payload)
-        self._prefill_q.put(tk)
-        tk.done.wait()
-        if tk.error is not None:
-            raise tk.error
-        assert tk.result is not None
-        return tk.result
+        return self._submit(session_key, payload, decode=False)
 
-    def _drain_decode_cohort(self) -> list[_DuplexTicket[TReq, TRes]]:
-        batch: list[_DuplexTicket[TReq, TRes]] = []
-        seen_sessions: set[str] = set()
-        deferred: list[_DuplexTicket[TReq, TRes]] = []
+    def _submit(self, session_key: str, payload: TReq, *, decode: bool) -> TRes:
+        with self._condition:
+            self.start()
+            if self.queued_count() >= self.max_pending:
+                raise EngineOverloadedError(f"DuplexFrameScheduler ({self.name}) is overloaded")
+            ticket = _DuplexTicket[TReq, TRes](session_key, payload)
+            queue = self._decode_q if decode else self._prefill_q
+            queue.append(ticket)
+            self._condition.notify()
+        return ticket.future.result()
 
-        try:
-            first = self._decode_q.get_nowait()
-        except queue.Empty:
-            return []
+    def _next_batch(self) -> tuple[bool, list[_DuplexTicket[TReq, TRes]]]:
+        with self._condition:
+            self._condition.wait_for(lambda: self._stopped or self._decode_q or self._prefill_q)
+            if self._stopped:
+                return False, []
+            if not self._decode_q:
+                self._in_flight = 1
+                return False, [self._prefill_q.popleft()]
 
-        batch.append(first)
-        seen_sessions.add(first.session_key)
-        deadline = time.perf_counter() + self.coalesce_window_s
-        while len(batch) < self.max_batch_size:
-            rem = deadline - time.perf_counter()
-            if rem <= 0.0:
-                while len(batch) < self.max_batch_size:
-                    try:
-                        cand = self._decode_q.get_nowait()
-                    except queue.Empty:
-                        break
-                    if cand.session_key in seen_sessions:
-                        deferred.append(cand)
-                    else:
-                        batch.append(cand)
-                        seen_sessions.add(cand.session_key)
-                break
-            try:
-                cand = self._decode_q.get(timeout=min(0.001, rem))
-            except queue.Empty:
-                continue
-            if cand.session_key in seen_sessions:
-                deferred.append(cand)
-            else:
-                batch.append(cand)
-                seen_sessions.add(cand.session_key)
-
-        for d in deferred:
-            self._decode_q.put(d)
-        return batch
+            deadline = self._decode_q[0].enqueued_at + self.coalesce_window_s
+            while True:
+                # Leave duplicates in place so later ticks cannot overtake them.
+                sessions: set[str] = set()
+                selected = []
+                for index, ticket in enumerate(self._decode_q):
+                    if ticket.session_key not in sessions:
+                        sessions.add(ticket.session_key)
+                        selected.append(index)
+                        if len(selected) == self.max_batch_size:
+                            break
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0 or len(selected) == self.max_batch_size:
+                    break
+                self._condition.wait(remaining)
+                if self._stopped:
+                    return False, []
+            batch = [self._decode_q[i] for i in selected]
+            for i in reversed(selected):
+                del self._decode_q[i]
+            self._in_flight = len(batch)
+            return True, batch
 
     def _loop(self) -> None:
-        while not self._stop_ev.is_set():
-            # Always prioritize live 7.5 Hz decode ticks over background prefill chunks!
-            decode_batch = self._drain_decode_cohort()
-            if decode_batch:
-                try:
-                    outputs = self._step_batch_fn([t.payload for t in decode_batch])
-                    for tk, res in zip(decode_batch, outputs):
-                        tk.result = res
-                        tk.done.set()
-                except BaseException as exc:
-                    for tk in decode_batch:
-                        tk.error = exc
-                        tk.done.set()
-                continue
+        while True:
+            decode, batch = self._next_batch()
+            if not batch:
+                return
+            try:
+                self._execute(decode, batch)
+            finally:
+                with self._condition:
+                    self._in_flight = 0
+                del batch
 
-            try:
-                pf_tk = self._prefill_q.get(timeout=0.01)
-            except queue.Empty:
-                continue
-            try:
-                pf_tk.result = self._prefill_chunk_fn(pf_tk.payload)
-                pf_tk.done.set()
-            except BaseException as exc:
-                pf_tk.error = exc
-                pf_tk.done.set()
+    def _execute(self, decode: bool, batch: list[_DuplexTicket[TReq, TRes]]) -> None:
+        try:
+            if decode:
+                outputs = self._step_batch_fn([t.payload for t in batch])
+            else:
+                outputs = [self._prefill_chunk_fn(batch[0].payload)]
+            if len(outputs) != len(batch):
+                raise RuntimeError(f"{self.name} returned {len(outputs)} outputs for {len(batch)} frames")
+        except BaseException as exc:
+            for ticket in batch:
+                ticket.future.set_exception(exc)
+        else:
+            for ticket, result in zip(batch, outputs):
+                ticket.future.set_result(result)
 
 
 __all__ = [

@@ -1,0 +1,198 @@
+"""Request ownership and transport adapters for synchronous model runners."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from contextvars import copy_context
+import json
+import threading
+from typing import Any, Callable, Iterable
+
+from .memory import EngineOverloadedError, ModelSupervisor, RunnerLease
+
+
+def overloaded_response(exc: EngineOverloadedError) -> Any:
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
+
+
+async def acquire_lease(supervisor: ModelSupervisor, mid: str) -> RunnerLease:
+    """Return a lease to the caller or release it if loading outlives the request."""
+    pending = asyncio.get_running_loop().run_in_executor(
+        None, copy_context().run, supervisor.acquire_lease, mid,
+    )
+
+    def release_unclaimed(done: asyncio.Future[RunnerLease]) -> None:
+        if not done.cancelled() and done.exception() is None:
+            done.result().release()
+
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        pending.add_done_callback(release_unclaimed)
+        raise
+
+
+async def _watch_disconnect(request: Any, cancel: threading.Event) -> bool:
+    while not cancel.is_set():
+        try:
+            if await request.is_disconnected():
+                cancel.set()
+                return True
+        except Exception:
+            return False
+        await asyncio.sleep(0.25)
+    return False
+
+
+async def run_leased_call(
+    supervisor: ModelSupervisor,
+    request: Any,
+    mid: str,
+    fn: Callable[[Any, threading.Event], Any],
+    *,
+    binary_media_type: str | None = None,
+    stream: Callable[[RunnerLease], Any] | None = None,
+) -> Any:
+    """Transfer ownership to a stream or keep the lease until the worker exits."""
+    from fastapi.responses import JSONResponse, Response
+
+    try:
+        lease = await acquire_lease(supervisor, mid)
+    except EngineOverloadedError as exc:
+        return overloaded_response(exc)
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+
+    cancel = threading.Event()
+    watcher = None
+    transferred = False
+
+    def invoke() -> Any:
+        with lease as runner:
+            if not cancel.is_set():
+                return fn(runner, cancel)
+            return None
+
+    try:
+        if stream is not None:
+            response = stream(lease)
+            if response is not None:
+                transferred = True
+                return response
+        if request is not None:
+            watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+        # A cancelled await must not cancel a queued worker before it can release.
+        pending = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke)
+        transferred = True
+        try:
+            result = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            pending.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
+        if watcher is not None and watcher.done() and watcher.result():
+            return Response(status_code=499)
+        if isinstance(result, Response):
+            return result
+        if binary_media_type and isinstance(result, (bytes, bytearray)):
+            return Response(content=bytes(result), media_type=binary_media_type)
+        return JSONResponse(result)
+    except EngineOverloadedError as exc:
+        return overloaded_response(exc)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
+    finally:
+        cancel.set()
+        if watcher is not None:
+            watcher.cancel()
+        if not transferred:
+            lease.release()
+
+
+def stream_response(
+    make_iter: Callable[[threading.Event], Iterable[Any]],
+    *,
+    media_type: str,
+    on_finish: Callable[[], None],
+) -> Any:
+    """Run one producer per stream, bounding queued chunks including pending loop callbacks."""
+    from fastapi.responses import StreamingResponse
+
+    cancel = threading.Event()
+    slots = threading.Semaphore(8)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    end = object()
+    started = False
+
+    async def chunks():
+        nonlocal started
+        loop = asyncio.get_running_loop()
+
+        def produce() -> None:
+            terminal: Any = end
+            try:
+                for chunk in make_iter(cancel):
+                    slots.acquire()
+                    if cancel.is_set():
+                        break
+                    loop.call_soon_threadsafe(queue.put_nowait, chunk)
+            except BaseException as exc:
+                terminal = exc
+            finally:
+                on_finish()
+                if not cancel.is_set():
+                    with suppress(RuntimeError):  # The event loop may already have closed.
+                        loop.call_soon_threadsafe(queue.put_nowait, terminal)
+
+        threading.Thread(target=produce, daemon=True, name="h3-stream").start()
+        started = True
+        try:
+            while True:
+                chunk = await queue.get()
+                if chunk is end:
+                    return
+                if isinstance(chunk, BaseException):
+                    raise chunk
+                slots.release()
+                yield chunk
+        finally:
+            cancel.set()
+            slots.release()
+
+    class Stream(StreamingResponse):
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                # Sending headers or a chunk can fail outside the iterator.
+                if started:
+                    await self.body_iterator.aclose()
+                else:
+                    on_finish()
+
+    return Stream(chunks(), media_type=media_type)
+
+
+def sse_from_sync_iter(
+    make_iter: Callable[[threading.Event], Iterable[Any]],
+    *,
+    on_finish: Callable[[], None],
+    serialize: Callable[[Any], str] | None = None,
+    emit_error_event: bool = False,
+) -> Any:
+    def events(cancel: threading.Event):
+        try:
+            for item in make_iter(cancel):
+                yield f"data: {(serialize or str)(item)}\n\n"
+        except Exception as exc:
+            if not emit_error_event:
+                raise
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
+        yield "data: [DONE]\n\n"
+
+    return stream_response(events, media_type="text/event-stream", on_finish=on_finish)

@@ -1108,7 +1108,7 @@ class NemotronTranscribeRunner:
                 "has_ctc_head": bool(self.ctc_head is not None),
             }
 
-    def _all_tensor_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs = self.perception.tensor_refs()
         if self.ctc_head is not None:
             refs.extend(self.ctc_head.tensor_refs())
@@ -1161,7 +1161,7 @@ class NemotronTranscribeRunner:
         with self._lock:
             if self._sleeping:
                 return
-            offload_tensor_refs_to_pinned_cpu(self._all_tensor_refs(), self.device)
+            offload_tensor_refs_to_pinned_cpu(self.weight_refs(), self.device)
             self.kv_pool.drop_all()
             self._mamba_conv_states.clear()
             self._mamba_ssm_states.clear()
@@ -1173,7 +1173,7 @@ class NemotronTranscribeRunner:
         with self._lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self._all_tensor_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.kv_pool.restore_initial(self.device)
             self._alloc_mamba_states(self.device)
             cuda_sync(self.device)
@@ -1603,7 +1603,7 @@ class NemotronTranscribeRunner:
         conv_dim = self._conv_dim
 
         if self.num_attn_layers > 0:
-            self.kv_pool.ensure_slot_tokens(slot, seq_len)
+            self.kv_pool.require_slot_tokens(slot, seq_len)
             slot_pages = self.kv_pool.block_table[slot]
         pos_ids = torch.arange(seq_len, device=self.device, dtype=torch.long)
 
@@ -1676,7 +1676,7 @@ class NemotronTranscribeRunner:
         conv_dim = self._conv_dim
 
         if self.num_attn_layers > 0:
-            self.kv_pool.ensure_slot_tokens(slot, pos + 1)
+            self.kv_pool.require_slot_tokens(slot, pos + 1)
         tok_t = torch.tensor([token_id], dtype=torch.long, device=self.device)
         h = F.embedding(tok_t, self.embed_tokens_w)  # [1, H]
         active_slots = torch.tensor([slot], dtype=torch.int32, device=self.device)

@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -37,17 +37,11 @@ import torch
 import torch.nn.functional as F
 
 from ..codecs.modded_dac import decode_audio_bytes_mono
-from ..codecs.vibevoice import HARU_FRAME_SAMPLES, HARU_SAMPLE_RATE, VibeVoiceCodec, VibeVoiceCodecState
+from ..codecs.vibevoice import HARU_SAMPLE_RATE, VibeVoiceCodec, VibeVoiceCodecState
 from ..io import PinnedBulkLoader
-from ..kernels.linear_attn import gdn_decode_step, gdn_prefill_slot
+from ._qwen35 import Qwen35Backbone
 from ..kernels.moe import nvfp4_moe_forward
-from ..kernels.norm_rope import apply_partial_rope, build_rope_cache, gemma_rms_norm, qwen3_rms_norm
-from ..kernels.paged_attn import (
-    gather_paged_kv,
-    paged_gqa_decode,
-    paged_kv_write_decode,
-    paged_kv_write_prefill,
-)
+from ..kernels.norm_rope import qwen3_rms_norm
 from ..memory import (
     EngineOverloadedError,
     HybridRecurrentPool,
@@ -320,6 +314,16 @@ class _HaruBackboneLayerWeights:
     sh_down_w: torch.Tensor | None = None
     sh_gate_scalar_w: torch.Tensor | None = None
 
+    def project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            F.linear(x, self.q_proj_w),
+            F.linear(x, self.k_proj_w),
+            F.linear(x, self.v_proj_w),
+        )
+
+    def project_output(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.o_proj_w)
+
 
 # ---------------------------------------------------------------------------
 # Duplex Session State & Scheduler Tickets
@@ -381,8 +385,10 @@ class HaruFrameEmission:
 # ---------------------------------------------------------------------------
 
 
-class HaruDuplexRunner:
+class HaruDuplexRunner(Qwen35Backbone):
     """Unified `h3-serve` runner for `Haru-4B` & `Haru-122B-A10B-Preview-NVFP4` (`WS /v1/realtime`)."""
+
+    gdn_qk_eps = 1e-6
 
     def __init__(
         self,
@@ -470,24 +476,7 @@ class HaruDuplexRunner:
         self.max_sessions = max(2, int(max_sessions))
         self.max_seq_len = int(max_seq_len)
 
-        self.rope_cos, self.rope_sin = build_rope_cache(
-            self.max_seq_len + 64,
-            self.rotary_dim,
-            self.rope_theta,
-            self.device,
-            dtype=self.dtype,
-        )
-        max_splits = 32
-        self._splitk_o = torch.empty(
-            (self.max_sessions, self.num_heads, max_splits, self.head_dim),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self._splitk_lse = torch.empty(
-            (self.max_sessions, self.num_heads, max_splits),
-            dtype=torch.float32,
-            device=self.device,
-        )
+        self._init_attention(self.max_sessions)
 
         # Cached steady-state silence latent (`codec.encode(zeros(16 * frame_samples))[0, -1].float()`)
         with torch.inference_mode():
@@ -519,7 +508,7 @@ class HaruDuplexRunner:
     @property
     def active_requests(self) -> int:
         with self._sess_lock:
-            return len(self._sessions) + self.scheduler.queued_count()
+            return len(self._sessions) + self.scheduler.active_count
 
     def footprint_mib(self) -> float:
         return (76.5 if self.is_moe else 10.0) * 1024.0
@@ -547,7 +536,7 @@ class HaruDuplexRunner:
                     self.kv_pool.free_slot(sess.slot)
                     self._free_slots.append(sess.slot)
 
-    def _weight_refs(self) -> list[tuple[Any, Any]]:
+    def weight_refs(self) -> list[tuple[Any, Any]]:
         tied = self.lm_head_w.data_ptr() == self.embed_w.data_ptr()
         refs: list[tuple[Any, Any]] = [
             *self.codec.weight_refs(),
@@ -622,22 +611,20 @@ class HaruDuplexRunner:
                 raise RuntimeError("Cannot sleep HaruDuplexRunner while duplex sessions are active.")
             self.kv_pool.drop_all()
             self.recurrent_pool.drop_all()
-            offload_tensor_refs_to_cpu(self._weight_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
     def wake_up(self) -> None:
         with self._gpu_lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self._weight_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.codec.device = self.device
             self.head.device = self.device
             self.head.rebuild_constants()
             self.kv_pool.restore_initial(self.device)
             self.recurrent_pool.restore_initial(self.device)
-            self.rope_cos, self.rope_sin = build_rope_cache(
-                self.max_seq_len + 64, self.rotary_dim, self.rope_theta, self.device, dtype=self.dtype
-            )
+            self.rebuild_rope()
             self._sleeping = False
 
     # ------------------------------------------------------------------
@@ -964,186 +951,6 @@ class HaruDuplexRunner:
         shared = F.linear(F.silu(F.linear(m_in, lw.sh_gate_w)) * F.linear(m_in, lw.sh_up_w), lw.sh_down_w)
         shared_gate = torch.sigmoid(F.linear(m_in, lw.sh_gate_scalar_w).float())
         return (routed.float() + shared_gate * shared.float()).to(m_in.dtype)
-
-    def prefill_slot(self, slot: int, x_in: torch.Tensor, *, start_pos: int = 0) -> torch.Tensor:
-        seq_len = int(x_in.shape[0])
-        if seq_len == 0:
-            return torch.empty((0, self.hidden_size), dtype=self.dtype, device=self.device)
-        end_pos = start_pos + seq_len
-        if end_pos > self.rope_cos.shape[0]:
-            self.rope_cos, self.rope_sin = build_rope_cache(
-                end_pos + 256, self.rotary_dim, self.rope_theta, self.device, dtype=self.dtype
-            )
-        if not self.kv_pool.ensure_slot_tokens(slot, end_pos):
-            raise EngineOverloadedError("Haru PagedKVPool capacity exhausted during prefill")
-        slot_pages = self.kv_pool.block_table[slot]
-        pos = torch.arange(start_pos, end_pos, dtype=torch.int32, device=self.device)
-        x = x_in.to(device=self.device, dtype=self.dtype)
-        q_total = self.num_heads * self.head_dim
-        assert self.kv_pool.k_pool is not None and self.kv_pool.v_pool is not None
-        assert self.recurrent_pool.conv is not None and self.recurrent_pool.recurrent is not None
-
-        for lw in self.layers:
-            u = gemma_rms_norm(x, lw.in_norm_w, eps=self.rms_norm_eps)
-            if lw.is_full_attn:
-                assert lw.q_proj_w is not None and lw.k_proj_w is not None and lw.v_proj_w is not None
-                assert lw.o_proj_w is not None and lw.q_norm_w is not None and lw.k_norm_w is not None
-                qg = F.linear(u, lw.q_proj_w).view(seq_len, self.num_heads, 2 * self.head_dim)
-                q_raw, gate = qg.chunk(2, dim=-1)
-                k_raw = F.linear(u, lw.k_proj_w).view(seq_len, self.num_kv_heads, self.head_dim)
-                v_raw = F.linear(u, lw.v_proj_w).view(seq_len, self.num_kv_heads, self.head_dim).contiguous()
-
-                qn = gemma_rms_norm(q_raw.contiguous(), lw.q_norm_w, eps=self.rms_norm_eps)
-                kn = gemma_rms_norm(k_raw.contiguous(), lw.k_norm_w, eps=self.rms_norm_eps)
-                qr = apply_partial_rope(qn, self.rope_cos, self.rope_sin, pos, self.rotary_dim, interleaved=False)
-                kr = apply_partial_rope(kn, self.rope_cos, self.rope_sin, pos, self.rotary_dim, interleaved=False)
-
-                k_pool = self.kv_pool.k_pool[lw.attn_ord]
-                v_pool = self.kv_pool.v_pool[lw.attn_ord]
-                paged_kv_write_prefill(k_pool, v_pool, kr, v_raw, slot_pages, start_pos=start_pos)
-                if start_pos == 0:
-                    k_full, v_full = kr, v_raw
-                else:
-                    k_full, v_full = gather_paged_kv(k_pool, v_pool, slot_pages, end_pos)
-
-                if self.num_kv_heads != self.num_heads:
-                    rep = self.num_heads // self.num_kv_heads
-                    k_exp = k_full.repeat_interleave(rep, dim=1)
-                    v_exp = v_full.repeat_interleave(rep, dim=1)
-                else:
-                    k_exp, v_exp = k_full, v_full
-
-                qh = qr.transpose(0, 1).unsqueeze(0)
-                kh = k_exp.transpose(0, 1).unsqueeze(0)
-                vh = v_exp.transpose(0, 1).unsqueeze(0)
-                if start_pos == 0:
-                    ao = F.scaled_dot_product_attention(qh, kh, vh, is_causal=True, dropout_p=0.0)
-                else:
-                    q_p = torch.arange(start_pos, end_pos, device=self.device)[:, None]
-                    k_p = torch.arange(0, end_pos, device=self.device)[None, :]
-                    cmask = torch.where(
-                        k_p <= q_p,
-                        torch.zeros((seq_len, end_pos), dtype=self.dtype, device=self.device),
-                        torch.full((seq_len, end_pos), float("-inf"), dtype=self.dtype, device=self.device),
-                    )
-                    ao = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=cmask, dropout_p=0.0)
-                ao_flat = ao.squeeze(0).transpose(0, 1).reshape(seq_len, q_total)
-                gated = (ao_flat.float() * torch.sigmoid(gate.reshape(seq_len, q_total).float())).to(self.dtype)
-                attn_delta = F.linear(gated, lw.o_proj_w)
-            else:
-                assert lw.in_qkv_w is not None and lw.in_z_w is not None and lw.in_b_w is not None and lw.in_a_w is not None
-                assert lw.conv1d_w is not None and lw.g_decay is not None and lw.dt_bias is not None
-                assert lw.gdn_norm_w is not None and lw.gdn_out_w is not None
-                gdn_o = gdn_prefill_slot(
-                    F.linear(u, lw.in_qkv_w),
-                    F.linear(u, lw.in_z_w),
-                    F.linear(u, lw.in_b_w),
-                    F.linear(u, lw.in_a_w),
-                    self.recurrent_pool.conv[lw.gdn_ord],
-                    self.recurrent_pool.recurrent[lw.gdn_ord],
-                    slot,
-                    lw.conv1d_w,
-                    lw.g_decay,
-                    lw.dt_bias,
-                    lw.gdn_norm_w,
-                    num_key_heads=self.lin_key_heads,
-                    num_value_heads=self.lin_val_heads,
-                    head_dim=self.lin_head_dim,
-                    eps=self.rms_norm_eps,
-                    qk_eps=1e-6,
-                )
-                attn_delta = F.linear(gdn_o, lw.gdn_out_w)
-
-            x = (x.float() + attn_delta.float()).to(self.dtype)
-            m_in = gemma_rms_norm(x, lw.post_norm_w, eps=self.rms_norm_eps)
-            ffn_delta = self._ffn(lw, m_in)
-            x = (x.float() + ffn_delta.float()).to(self.dtype)
-
-        return gemma_rms_norm(x, self.final_norm_w, eps=self.rms_norm_eps)
-
-    def decode_step_batch(
-        self,
-        x_in: torch.Tensor,
-        *,
-        slot_ids: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        bsz = int(x_in.shape[0])
-        max_p = int(positions.max().item()) + 1
-        if max_p > self.rope_cos.shape[0]:
-            self.rope_cos, self.rope_sin = build_rope_cache(
-                max_p + 256, self.rotary_dim, self.rope_theta, self.device, dtype=self.dtype
-            )
-        for s_val, p_val in zip(slot_ids.tolist(), positions.tolist()):
-            if not self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1):
-                raise EngineOverloadedError("Haru PagedKVPool capacity exhausted during decode")
-
-        seq_lens = (positions + 1).to(torch.int32)
-        x = x_in.to(device=self.device, dtype=self.dtype)
-        q_total = self.num_heads * self.head_dim
-        assert self.kv_pool.k_pool is not None and self.kv_pool.v_pool is not None
-        assert self.recurrent_pool.conv is not None and self.recurrent_pool.recurrent is not None
-
-        for lw in self.layers:
-            u = gemma_rms_norm(x, lw.in_norm_w, eps=self.rms_norm_eps)
-            if lw.is_full_attn:
-                assert lw.q_proj_w is not None and lw.k_proj_w is not None and lw.v_proj_w is not None
-                assert lw.o_proj_w is not None and lw.q_norm_w is not None and lw.k_norm_w is not None
-                qg = F.linear(u, lw.q_proj_w).view(bsz, self.num_heads, 2 * self.head_dim)
-                q_raw, gate = qg.chunk(2, dim=-1)
-                k_raw = F.linear(u, lw.k_proj_w).view(bsz, self.num_kv_heads, self.head_dim)
-                v_raw = F.linear(u, lw.v_proj_w).view(bsz, self.num_kv_heads, self.head_dim).contiguous()
-
-                qn = gemma_rms_norm(q_raw.contiguous(), lw.q_norm_w, eps=self.rms_norm_eps)
-                kn = gemma_rms_norm(k_raw.contiguous(), lw.k_norm_w, eps=self.rms_norm_eps)
-                qr = apply_partial_rope(qn, self.rope_cos, self.rope_sin, positions, self.rotary_dim, interleaved=False)
-                kr = apply_partial_rope(kn, self.rope_cos, self.rope_sin, positions, self.rotary_dim, interleaved=False)
-
-                k_pool = self.kv_pool.k_pool[lw.attn_ord]
-                v_pool = self.kv_pool.v_pool[lw.attn_ord]
-                paged_kv_write_decode(k_pool, v_pool, kr, v_raw, self.kv_pool.block_table, slot_ids, positions)
-                ao = paged_gqa_decode(
-                    qr,
-                    k_pool,
-                    v_pool,
-                    self.kv_pool.block_table,
-                    slot_ids,
-                    seq_lens,
-                    workspace=(self._splitk_o[:bsz], self._splitk_lse[:bsz]),
-                )
-                ao_flat = ao.reshape(bsz, q_total)
-                gated = (ao_flat.float() * torch.sigmoid(gate.reshape(bsz, q_total).float())).to(self.dtype)
-                attn_delta = F.linear(gated, lw.o_proj_w)
-            else:
-                assert lw.in_qkv_w is not None and lw.in_z_w is not None and lw.in_b_w is not None and lw.in_a_w is not None
-                assert lw.conv1d_w is not None and lw.g_decay is not None and lw.dt_bias is not None
-                assert lw.gdn_norm_w is not None and lw.gdn_out_w is not None
-                gdn_o = gdn_decode_step(
-                    F.linear(u, lw.in_qkv_w),
-                    F.linear(u, lw.in_z_w),
-                    F.linear(u, lw.in_b_w),
-                    F.linear(u, lw.in_a_w),
-                    self.recurrent_pool.conv[lw.gdn_ord],
-                    self.recurrent_pool.recurrent[lw.gdn_ord],
-                    slot_ids,
-                    lw.conv1d_w,
-                    lw.g_decay,
-                    lw.dt_bias,
-                    lw.gdn_norm_w,
-                    num_key_heads=self.lin_key_heads,
-                    num_value_heads=self.lin_val_heads,
-                    head_dim=self.lin_head_dim,
-                    eps=self.rms_norm_eps,
-                    qk_eps=1e-6,
-                )
-                attn_delta = F.linear(gdn_o, lw.gdn_out_w)
-
-            x = (x.float() + attn_delta.float()).to(self.dtype)
-            m_in = gemma_rms_norm(x, lw.post_norm_w, eps=self.rms_norm_eps)
-            ffn_delta = self._ffn(lw, m_in)
-            x = (x.float() + ffn_delta.float()).to(self.dtype)
-
-        return gemma_rms_norm(x, self.final_norm_w, eps=self.rms_norm_eps)
 
     @staticmethod
     def _trim_reference_pcm(pcm_24k: np.ndarray, sr: int) -> np.ndarray:

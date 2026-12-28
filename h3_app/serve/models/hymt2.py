@@ -14,7 +14,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-import queue
 import threading
 import time
 from typing import Any, Callable
@@ -43,6 +42,8 @@ from h3_app.serve.kernels import (
     qwen3_rms_norm,
     sample_top_k_top_p_gpu,
 )
+from h3_app.serve.cuda_graphs import TokenForward, TokenGraphs, bucket_sizes
+from h3_app.serve.sched.continuous import ContinuousBatchScheduler
 from h3_app.serve.memory import (
     EngineOverloadedError,
     PagedKVPool,
@@ -54,7 +55,6 @@ DEFAULT_HYMT2_MODEL_ID = "tencent/Hy-MT2-1.8B"
 DEFAULT_MAX_STREAMS = 16
 DEFAULT_MAX_CONTEXT_TOKENS = 4096
 DEFAULT_INITIAL_KV_PAGES = 256
-DECODE_BUCKETS = (1, 2, 4, 8, 16)
 
 
 # ---------------------------------------------------------------------------
@@ -250,17 +250,24 @@ class HyMT2ModelRunner:
         self._rope_sin: torch.Tensor | None = None
         self._init_rope(device)
 
-        self._graph_cache: dict[int, tuple[Any, dict[str, torch.Tensor]]] = {}
-        self._graph_kv_gen = -1
+        self._graphs = TokenGraphs(self.kv_pool, position_dtype=torch.long)
 
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._sleeping = False
         self._active_requests = 0
         self._total_generations = 0
-        self._req_queue: queue.Queue[_GenRequest | None] = queue.Queue()
-        self._stop_worker = threading.Event()
-        self._worker_thread: threading.Thread | None = None
+        self._scheduler = ContinuousBatchScheduler[_GenRequest, _ActiveStream](
+            name="h3-serve-hymt2",
+            slots=self.max_streams,
+            runner_lock=self._lock,
+            prefill=self._admit_stream,
+            prepare=self._prepare_stream,
+            decode=self._decode_tokens,
+            advance=self._advance_stream,
+            release=self.kv_pool.free_slot,
+            max_pending=None,
+        )
 
         if self.capture_graphs:
             self._capture_decode_buckets()
@@ -279,15 +286,7 @@ class HyMT2ModelRunner:
         self._rope_sin = sin
 
     def start(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stop_worker.clear()
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name="h3-serve-hymt2",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        self._scheduler.start()
 
     # ------------------------------------------------------------------
     # ManagedModelRunner Protocol
@@ -311,13 +310,13 @@ class HyMT2ModelRunner:
         with self._state_lock:
             return {
                 "active_requests": int(self._active_requests),
-                "queued_requests": int(self._req_queue.qsize()),
+                "queued_requests": self._scheduler.queued_count(),
                 "total_generations": int(self._total_generations),
                 "kv_pages_allocated": int(self.kv_pool.num_pages),
                 "max_streams": int(self.max_streams),
             }
 
-    def _weight_tensor_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "embed_tokens_w"),
             (self, "final_norm_w"),
@@ -336,12 +335,11 @@ class HyMT2ModelRunner:
                     return
                 if self._active_requests > 0:
                     raise RuntimeError("Cannot sleep HyMT2ModelRunner while requests are active")
-            self._graph_cache.clear()
-            self._graph_kv_gen = -1
+            self._graphs.clear()
             self.kv_pool.drop_all()
             self._rope_cos = None
             self._rope_sin = None
-            offload_tensor_refs_to_cpu(self._weight_tensor_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             with self._state_lock:
                 self._sleeping = True
             if self.device.type == "cuda":
@@ -352,7 +350,7 @@ class HyMT2ModelRunner:
             with self._state_lock:
                 if not self._sleeping:
                     return
-            restore_tensor_refs_to_device(self._weight_tensor_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self._init_rope(self.device)
             self.kv_pool.restore_initial(self.device)
             if self.capture_graphs:
@@ -361,15 +359,11 @@ class HyMT2ModelRunner:
                 self._sleeping = False
 
     def stop(self) -> None:
-        self._stop_worker.set()
-        self._req_queue.put(None)
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            if threading.current_thread() is not self._worker_thread:
-                self._worker_thread.join(timeout=5.0)
+        self._scheduler.stop()
         with self._lock:
-            self._graph_cache.clear()
+            self._graphs.clear()
             self.kv_pool.drop_all()
-            for obj, attr in self._weight_tensor_refs():
+            for obj, attr in self.weight_refs():
                 if hasattr(obj, attr):
                     setattr(obj, attr, None)
             self.layers.clear()
@@ -604,44 +598,16 @@ class HyMT2ModelRunner:
         hidden = qwen3_rms_norm(hidden, self.final_norm_w, cfg.rms_norm_eps)
         return F.linear(hidden, self.lm_head_w)
 
-    def _capture_decode_buckets(self) -> None:
-        if self.device.type != "cuda":
-            return
-        self._graph_cache.clear()
-        self._graph_kv_gen = self.kv_pool.generation
-        buckets = [b for b in DECODE_BUCKETS if b <= self.max_streams]
-        if self.max_streams not in buckets:
-            buckets.append(self.max_streams)
+    def _graph_forward(self, size: int) -> TokenForward:
         cfg = self.cfg
-        for bsz in buckets:
-            tok_buf = torch.zeros((bsz,), dtype=torch.long, device=self.device)
-            slot_buf = torch.zeros((bsz,), dtype=torch.int32, device=self.device)
-            pos_buf = torch.full((bsz,), -1, dtype=torch.long, device=self.device)
-            seq_buf = torch.zeros((bsz,), dtype=torch.int32, device=self.device)
-            mid_o = torch.empty((bsz, cfg.num_attention_heads, 32, cfg.head_dim), dtype=torch.float32, device=self.device)
-            mid_lse = torch.empty((bsz, cfg.num_attention_heads, 32), dtype=torch.float32, device=self.device)
-            attn_out = torch.empty((bsz, cfg.num_attention_heads, cfg.head_dim), dtype=self.dtype, device=self.device)
+        shape = (size, cfg.num_attention_heads)
+        mid_o = torch.empty((*shape, 32, cfg.head_dim), dtype=torch.float32, device=self.device)
+        mid_lse = torch.empty((*shape, 32), dtype=torch.float32, device=self.device)
+        attn_out = torch.empty((*shape, cfg.head_dim), dtype=self.dtype, device=self.device)
+        return lambda *inputs: self._decode_forward(*inputs, workspace=(mid_o, mid_lse), attn_out_buf=attn_out)
 
-            # Warmup
-            for _ in range(2):
-                _ = self._decode_forward(tok_buf, slot_buf, pos_buf, seq_buf, workspace=(mid_o, mid_lse), attn_out_buf=attn_out)
-            torch.cuda.synchronize(self.device)
-
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                logits_out = self._decode_forward(
-                    tok_buf, slot_buf, pos_buf, seq_buf, workspace=(mid_o, mid_lse), attn_out_buf=attn_out
-                )
-            self._graph_cache[bsz] = (
-                graph,
-                {
-                    "tok": tok_buf,
-                    "slot": slot_buf,
-                    "pos": pos_buf,
-                    "seq": seq_buf,
-                    "logits": logits_out,
-                },
-            )
+    def _capture_decode_buckets(self) -> None:
+        self._graphs.capture_tokens(bucket_sizes(self.max_streams, 16), self._graph_forward)
 
     def _run_decode_step(
         self,
@@ -650,25 +616,9 @@ class HyMT2ModelRunner:
         positions: list[int],
         seq_lens: list[int],
     ) -> torch.Tensor:
-        bsz = len(token_ids)
-        if self.capture_graphs and self._graph_kv_gen == self.kv_pool.generation:
-            bucket = next((b for b in sorted(self._graph_cache) if b >= bsz), None)
-            if bucket is not None:
-                graph, bufs = self._graph_cache[bucket]
-                pad = bucket - bsz
-                bufs["tok"].copy_(torch.tensor(token_ids + [0] * pad, dtype=torch.long, device=self.device))
-                bufs["slot"].copy_(torch.tensor(slots + [0] * pad, dtype=torch.int32, device=self.device))
-                bufs["pos"].copy_(torch.tensor(positions + [-1] * pad, dtype=torch.long, device=self.device))
-                bufs["seq"].copy_(torch.tensor(seq_lens + [0] * pad, dtype=torch.int32, device=self.device))
-                graph.replay()
-                return bufs["logits"][:bsz]
-
-        return self._decode_forward(
-            torch.tensor(token_ids, dtype=torch.long, device=self.device),
-            torch.tensor(slots, dtype=torch.int32, device=self.device),
-            torch.tensor(positions, dtype=torch.long, device=self.device),
-            torch.tensor(seq_lens, dtype=torch.int32, device=self.device),
-        )
+        if self._graphs.stale:
+            self._capture_decode_buckets()
+        return self._graphs.run(token_ids, slots, positions, seq_lens, self._decode_forward)
 
     # ------------------------------------------------------------------
     # Sampling & Continuous-Batching Scheduler
@@ -695,141 +645,49 @@ class HyMT2ModelRunner:
         sampled = sample_top_k_top_p_gpu(logits, temps, top_ks, top_ps)
         return sampled.to("cpu").tolist()
 
-    def _worker_loop(self) -> None:
-        active: list[_ActiveStream] = []
-        free_slots: list[int] = list(range(self.max_streams))
-        pending: list[_GenRequest] = []
-        eos_set = set(self.cfg.eos_token_ids)
+    def _admit_stream(self, req: _GenRequest, slot: int) -> _ActiveStream | None:
+        if self._sleeping:
+            raise RuntimeError("HyMT2ModelRunner is sleeping; wake_up() before inference")
+        prompt = req.prompt_ids[: self.max_context_tokens - 1]
+        logits = self._prefill_slot(slot, prompt)
+        stream = _ActiveStream(slot, req, len(prompt), 0, [], list(prompt))
+        token = self._sample_next_tokens(logits, [stream])[0]
+        return stream if self._accept_token(stream, token) else None
 
-        while not self._stop_worker.is_set():
-            if not active and not pending:
-                item = self._req_queue.get()
-                if item is None:
-                    return
-                pending.append(item)
+    def _prepare_stream(self, stream: _ActiveStream) -> bool:
+        cancel = stream.req.cancel_event
+        if cancel is not None and cancel.is_set():
+            stream.req.output_ids = stream.generated
+            return False
+        if not self.kv_pool.ensure_slot_tokens(stream.slot, stream.seq_len + 1):
+            raise EngineOverloadedError("Hy-MT2 KV pool exhausted")
+        return True
 
-            # Drain any additional queued requests
-            while True:
-                try:
-                    item = self._req_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if item is None:
-                    self._stop_worker.set()
-                    break
-                pending.append(item)
+    def _decode_tokens(self, streams: list[_ActiveStream]) -> list[int]:
+        logits = self._run_decode_step(
+            [st.last_token for st in streams],
+            [st.slot for st in streams],
+            [st.seq_len for st in streams],
+            [st.seq_len + 1 for st in streams],
+        )
+        return self._sample_next_tokens(logits, streams)
 
-            with self._lock:
-                if self._sleeping:
-                    for req in pending:
-                        req.error = RuntimeError("HyMT2ModelRunner is sleeping; wake_up() before inference")
-                        req.done.set()
-                    pending.clear()
-                    continue
+    def _advance_stream(self, stream: _ActiveStream, token: int) -> bool:
+        stream.seq_len += 1
+        return self._accept_token(stream, token)
 
-                # 1. Admit pending requests into free slots (prefill + first token)
-                admitted_idx = 0
-                while admitted_idx < len(pending) and free_slots:
-                    req = pending[admitted_idx]
-                    admitted_idx += 1
-                    if req.cancel_event is not None and req.cancel_event.is_set():
-                        req.done.set()
-                        continue
-                    slot = free_slots.pop(0)
-                    try:
-                        p_ids = req.prompt_ids[: self.max_context_tokens - 1]
-                        logits = self._prefill_slot(slot, p_ids)
-                        st = _ActiveStream(
-                            slot=slot,
-                            req=req,
-                            seq_len=len(p_ids),
-                            last_token=0,
-                            generated=[],
-                            seen_tokens=list(p_ids),
-                        )
-                        next_tok = self._sample_next_tokens(logits, [st])[0]
-                        if next_tok in eos_set or req.max_new_tokens <= 1 or st.seq_len + 1 >= self.max_context_tokens:
-                            if next_tok not in eos_set:
-                                st.generated.append(next_tok)
-                            req.output_ids = st.generated
-                            req.done.set()
-                            self.kv_pool.free_slot(slot)
-                            free_slots.append(slot)
-                            with self._state_lock:
-                                self._total_generations += 1
-                        else:
-                            st.generated.append(next_tok)
-                            st.seen_tokens.append(next_tok)
-                            st.last_token = next_tok
-                            active.append(st)
-                    except BaseException as exc:
-                        self.kv_pool.free_slot(slot)
-                        free_slots.append(slot)
-                        req.error = exc
-                        req.done.set()
-                if admitted_idx:
-                    del pending[:admitted_idx]
-
-                if not active:
-                    continue
-
-                # 2. Ensure KV capacity and run one batched decode step across all active streams
-                still_active: list[_ActiveStream] = []
-                for st in active:
-                    if st.req.cancel_event is not None and st.req.cancel_event.is_set():
-                        st.req.output_ids = st.generated
-                        st.req.done.set()
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        continue
-                    if not self.kv_pool.ensure_slot_tokens(st.slot, st.seq_len + 1):
-                        st.req.error = EngineOverloadedError("Hy-MT2 KV pool exhausted")
-                        st.req.done.set()
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        continue
-                    still_active.append(st)
-                active = still_active
-                if not active:
-                    continue
-
-                if self.capture_graphs and self._graph_kv_gen != self.kv_pool.generation:
-                    self._capture_decode_buckets()
-
-                toks = [st.last_token for st in active]
-                slots = [st.slot for st in active]
-                positions = [st.seq_len for st in active]
-                seq_lens = [st.seq_len + 1 for st in active]
-                try:
-                    logits = self._run_decode_step(toks, slots, positions, seq_lens)
-                    next_tokens = self._sample_next_tokens(logits, active)
-                except BaseException as exc:
-                    for st in active:
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        st.req.error = exc
-                        st.req.done.set()
-                    active.clear()
-                    continue
-
-                next_active: list[_ActiveStream] = []
-                for st, nt in zip(active, next_tokens):
-                    st.seq_len += 1
-                    if nt in eos_set or len(st.generated) + 1 >= st.req.max_new_tokens or st.seq_len + 1 >= self.max_context_tokens:
-                        if nt not in eos_set:
-                            st.generated.append(nt)
-                        st.req.output_ids = st.generated
-                        st.req.done.set()
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        with self._state_lock:
-                            self._total_generations += 1
-                    else:
-                        st.generated.append(nt)
-                        st.seen_tokens.append(nt)
-                        st.last_token = nt
-                        next_active.append(st)
-                active = next_active
+    def _accept_token(self, stream: _ActiveStream, token: int) -> bool:
+        eos = token in self.cfg.eos_token_ids
+        if not eos:
+            stream.generated.append(token)
+        if eos or len(stream.generated) >= stream.req.max_new_tokens or stream.seq_len + 1 >= self.max_context_tokens:
+            stream.req.output_ids = stream.generated
+            with self._state_lock:
+                self._total_generations += 1
+            return False
+        stream.seen_tokens.append(token)
+        stream.last_token = token
+        return True
 
     # ------------------------------------------------------------------
     # Prompt Formatting & Public Generation APIs
@@ -889,15 +747,8 @@ class HyMT2ModelRunner:
                 )
                 for pids in prompts_ids
             ]
-            for req in reqs:
-                self._req_queue.put(req)
-            out: list[str] = []
-            for req in reqs:
-                req.done.wait()
-                if req.error is not None:
-                    raise req.error
-                out.append(self.decode_fn(req.output_ids))
-            return out
+            self._scheduler.submit_many(reqs)
+            return [self.decode_fn(req.output_ids) for req in reqs]
         finally:
             with self._state_lock:
                 self._active_requests = max(0, self._active_requests - 1)

@@ -13,17 +13,13 @@ Implements `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` natively on PyTorch + Triton +
 from __future__ import annotations
 
 import base64
-import collections
 from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
-import queue
 import threading
-import time
 from typing import Any, Callable
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -32,7 +28,6 @@ from h3_app.serve.codecs.qwen_12hz import QWEN_TTS_SAMPLE_RATE, Qwen12HzSpeechDe
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
     HAS_TRITON,
-    PAGE_SIZE,
     apply_neox_rope,
     build_rope_cache,
     fused_silu_mul,
@@ -42,10 +37,12 @@ from h3_app.serve.kernels import (
     paged_kv_write_prefill,
     qwen3_rms_norm,
 )
+from h3_app.serve.cuda_graphs import WorkspaceGraphs
+from h3_app.serve.prefix_cache import PrefixCache
+from h3_app.serve.sched import DeferAdmission, SlotScheduler, finish_request
 from h3_app.serve.memory import (
     EngineOverloadedError,
     PagedKVPool,
-    PrefixKVSnapshot,
     offload_tensor_refs_to_cpu,
     restore_tensor_refs_to_device,
 )
@@ -221,12 +218,6 @@ class _QwenAttnLayerWeights:
 
 
 @dataclass
-class _QwenPrefixEntry:
-    prefix_len: int
-    kv_snap: PrefixKVSnapshot
-
-
-@dataclass
 class _QwenVoiceRequest:
     prefix_key: str | None
     prefix_embeds_fn: Callable[[], torch.Tensor]
@@ -397,25 +388,22 @@ class QwenVoiceDesignRunner:
             dtype=dtype,
             reserve_scratch_slot=True,
         )
-        self.ws: _QwenVoiceWorkspace | None = _QwenVoiceWorkspace(
-            cfg, self.max_streams, self.kv_pool.scratch_slot, device, dtype
-        )
-        self._graphs: dict[int, Any] = {}
-        self._graph_pool_gen = -1
-
-        self._prefix_cache: collections.OrderedDict[str, _QwenPrefixEntry] = collections.OrderedDict()
-        self.kv_pool.set_evict_callback(self._evict_oldest_prefix_entry)
-        self._req_queue: queue.Queue[_QwenVoiceRequest | None] = queue.Queue()
+        self.ws: _QwenVoiceWorkspace | None = self._new_workspace()
+        self._graphs = WorkspaceGraphs(self.kv_pool, self._talker_decode_eager)
+        self._prefix_cache = PrefixCache[int](self.prefix_cache_entries, self.kv_pool)
         self._state_lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
         self._decoder_lock = threading.Lock()
         self._sleeping = False
-        self._stopped = False
         self._active_count = 0
-        self._worker_thread: threading.Thread | None = None
+        self._scheduler = SlotScheduler[_QwenVoiceRequest, _ActiveVoiceStream](
+            name="h3-qwen_voice", slots=self.max_streams, max_pending=self.max_pending_requests,
+            runner_lock=self._lifecycle_lock, admit=self._admit_request, step=self._step_streams,
+            release=self.kv_pool.free_slot, finish=finish_request,
+        )
 
         if self._capture_graphs_enabled:
-            self._capture_talker_graphs()
+            self._graphs.capture_workspace(self.ws)
 
     def _project_text_ids(self, ids_1d: torch.Tensor) -> torch.Tensor:
         raw = F.embedding(ids_1d, self.text_embedding_w)
@@ -462,46 +450,22 @@ class QwenVoiceDesignRunner:
         return {
             "sleeping": self._sleeping,
             "active_requests": self.active_requests,
-            "queued_requests": int(self._req_queue.qsize()),
+            "queued_requests": self._scheduler.queued_count(),
             "prefix_cache_size": len(self._prefix_cache),
             "kv_pages_allocated": int(self.kv_pool.num_pages),
             "max_streams": self.max_streams,
         }
 
     def start_worker(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stopped = False
-        self._worker_thread = threading.Thread(
-            target=self._scheduler_loop,
-            name=f"h3-serve-qwen-voice-{self.model_id}",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        self._scheduler.start()
 
     def stop(self) -> None:
-        self._stopped = True
-        self._req_queue.put(None)
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=5.0)
-        self._worker_thread = None
-        self._clear_prefix_cache()
-        self._graphs.clear()
-        self.ws = None
+        self._scheduler.stop()
+        self._prefix_cache.clear()
+        self.release_workspace()
         self.kv_pool.drop_all()
 
-    def _evict_oldest_prefix_entry(self) -> bool:
-        if not self._prefix_cache:
-            return False
-        _, entry = self._prefix_cache.popitem(last=False)
-        self.kv_pool.release_prefix_snapshot(entry.kv_snap)
-        return True
-
-    def _clear_prefix_cache(self) -> None:
-        while self._evict_oldest_prefix_entry():
-            pass
-
-    def _weight_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "text_embedding_w"),
             (self, "codec_embedding_w"),
@@ -522,15 +486,25 @@ class QwenVoiceDesignRunner:
             )
         return refs
 
+    @torch.inference_mode(False)
+    def _new_workspace(self) -> _QwenVoiceWorkspace:
+        return _QwenVoiceWorkspace(self.cfg, self.max_streams, self.kv_pool.scratch_slot, self.device, self.dtype)
+
+    def release_workspace(self) -> bool:
+        if self.ws is None:
+            return False
+        self._graphs.clear()
+        self.ws = None
+        return True
+
     def sleep(self) -> None:
         with self._lifecycle_lock:
             if self._sleeping:
                 return
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep QwenVoiceDesignRunner while requests are active.")
-            self._clear_prefix_cache()
-            self._graphs.clear()
-            self.ws = None
+            self._prefix_cache.clear()
+            self.release_workspace()
             self.kv_pool.drop_all()
             for attr in ("talker_cos", "talker_sin", "cp_cos", "cp_sin", "_tts_bos_emb", "_tts_eos_emb", "_tts_pad_emb"):
                 setattr(self, attr, None)
@@ -545,7 +519,7 @@ class QwenVoiceDesignRunner:
                 for t in self.cp_lm_heads
             ]
             self.speech_decoder.offload_lists_to_cpu(pin=pin)
-            offload_tensor_refs_to_cpu(self._weight_refs(), self.device, pin=True)
+            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
     def wake_up(self) -> None:
@@ -553,7 +527,7 @@ class QwenVoiceDesignRunner:
             if not self._sleeping:
                 return
             nb = self.device.type == "cuda"
-            restore_tensor_refs_to_device(self._weight_refs(), self.device)
+            restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.cp_codec_embeds = [t.to(self.device, non_blocking=nb) for t in self.cp_codec_embeds]
             self.cp_lm_heads = [t.to(self.device, non_blocking=nb) for t in self.cp_lm_heads]
             self.speech_decoder.restore_lists_to_device(self.device)
@@ -562,11 +536,9 @@ class QwenVoiceDesignRunner:
                 torch.cuda.synchronize(self.device)
             self._rebuild_runtime_constants()
             self.kv_pool.restore_initial(self.device)
-            self.ws = _QwenVoiceWorkspace(
-                self.cfg, self.max_streams, self.kv_pool.scratch_slot, self.device, self.dtype
-            )
+            self.ws = self._new_workspace()
             if self._capture_graphs_enabled:
-                self._capture_talker_graphs()
+                self._graphs.capture_workspace(self.ws)
             self._sleeping = False
 
     # ------------------------------------------------------------------
@@ -857,55 +829,6 @@ class QwenVoiceDesignRunner:
 
         ws.last_hidden[:bsz].copy_(qwen3_rms_norm(h, self.talker_norm_w, cfg.rms_norm_eps))
 
-    @torch.inference_mode()
-    def _capture_talker_graphs(self) -> None:
-        if self.device.type != "cuda" or self.ws is None:
-            return
-        self._graphs.clear()
-        ws = self.ws
-        scratch = self.kv_pool.scratch_slot
-        self.kv_pool.ensure_slot_tokens(scratch, PAGE_SIZE)
-        buckets = sorted({b for b in (1, 2, 4, 8, 16, self.max_streams) if b <= self.max_streams})
-        ws.slot_ids.fill_(scratch)
-        ws.positions.fill_(-1)
-        ws.seq_lens.zero_()
-        s = torch.cuda.Stream(device=self.device)
-        s.wait_stream(torch.cuda.current_stream(self.device))
-        pool = None
-        try:
-            with torch.cuda.stream(s):
-                for b in buckets:
-                    for _ in range(2):
-                        self._talker_decode_eager(b)
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=pool, stream=s):
-                        self._talker_decode_eager(b)
-                    if pool is None:
-                        pool = g.pool()
-                    self._graphs[b] = g
-            torch.cuda.current_stream(self.device).wait_stream(s)
-            self._graph_pool_gen = self.kv_pool.generation
-        except Exception:
-            self._graphs.clear()
-        finally:
-            self.kv_pool.free_slot(scratch)
-
-    @torch.inference_mode()
-    def _run_talker_decode_bucket(self, bsz: int) -> None:
-        assert self.ws is not None
-        if self._graphs and self._graph_pool_gen != self.kv_pool.generation:
-            self._capture_talker_graphs()
-        if self._graphs:
-            bucket = next((b for b in sorted(self._graphs) if b >= bsz), None)
-            if bucket is not None:
-                if bucket > bsz:
-                    self.ws.slot_ids[bsz:bucket].fill_(self.kv_pool.scratch_slot)
-                    self.ws.positions[bsz:bucket].fill_(-1)
-                    self.ws.seq_lens[bsz:bucket].zero_()
-                self._graphs[bucket].replay()
-                return
-        self._talker_decode_eager(bsz)
-
     def _sample_talker_c0(
         self,
         past_hidden_1d: torch.Tensor,
@@ -1051,47 +974,39 @@ class QwenVoiceDesignRunner:
     # ------------------------------------------------------------------
 
     @torch.inference_mode()
-    def _admit_request(self, req: _QwenVoiceRequest, slot: int) -> _ActiveVoiceStream | None:
+    def _admit_request(
+        self, req: _QwenVoiceRequest, slots: tuple[int, ...], peers: list[_ActiveVoiceStream],
+    ) -> _ActiveVoiceStream | None:
         if req.cancel_event is not None and req.cancel_event.is_set():
-            req.done_event.set()
             return None
-
+        if self.ws is None:
+            self.ws = self._new_workspace()
+        if not peers and self._graphs.stale:
+            self._graphs.capture_workspace(self.ws)
+        slot = slots[0]
         pref_emb = req.prefix_embeds_fn()
         suf_emb = req.suffix_embeds_fn()
         total_prompt = int(pref_emb.shape[0] + suf_emb.shape[0])
         total_needed = min(self.max_seq_len, total_prompt + req.max_new_tokens + 4)
         if total_prompt + 4 >= self.max_seq_len:
-            req.error = ValueError(f"Qwen3-TTS prompt ({total_prompt}) exceeds max_seq_len ({self.max_seq_len}).")
-            req.done_event.set()
-            return None
+            raise ValueError(f"Qwen3-TTS prompt ({total_prompt}) exceeds max_seq_len ({self.max_seq_len}).")
 
-        start_pos = 0
-        cached = self._prefix_cache.get(req.prefix_key) if (req.prefix_key and self.prefix_cache_entries > 0) else None
-        if cached is not None:
-            self._prefix_cache.move_to_end(req.prefix_key)  # type: ignore[arg-type]
-            if not self.kv_pool.restore_prefix(slot, cached.kv_snap, total_needed):
-                return None
-            start_pos = cached.prefix_len
-        else:
+        prefix_len = int(pref_emb.shape[0])
+        start_pos = self._prefix_cache.restore(req.prefix_key, slot, prefix_len, total_needed)
+        if start_pos is None:
+            start_pos = 0
             if not self.kv_pool.ensure_slot_tokens(slot, total_needed):
-                return None
+                raise DeferAdmission
             if pref_emb.shape[0] > 0:
                 self._prefill_talker_slot(slot, 0, pref_emb)
                 start_pos = int(pref_emb.shape[0])
-                if req.prefix_key and self.prefix_cache_entries > 0:
-                    while len(self._prefix_cache) >= self.prefix_cache_entries:
-                        _, evicted = self._prefix_cache.popitem(last=False)
-                        self.kv_pool.release_prefix_snapshot(evicted.kv_snap)
-                    snap = self.kv_pool.capture_prefix(slot, start_pos)
-                    self._prefix_cache[req.prefix_key] = _QwenPrefixEntry(prefix_len=start_pos, kv_snap=snap)
+                if req.prefix_key:
+                    self._prefix_cache.capture(req.prefix_key, slot, (start_pos,), start_pos)
 
         last_h = self._prefill_talker_slot(slot, start_pos, suf_emb)  # [1, 2048]
         cur_pos = start_pos + int(suf_emb.shape[0])
 
-        rng: torch.Generator | None = None
-        if req.seed is not None and int(req.seed) >= 0:
-            rng = torch.Generator(device="cpu")
-            rng.manual_seed(int(req.seed))
+        rng = torch.Generator().manual_seed(int(req.seed)) if req.seed is not None and int(req.seed) >= 0 else None
 
         c0_history: list[int] = []
         c0 = self._sample_talker_c0(
@@ -1106,18 +1021,14 @@ class QwenVoiceDesignRunner:
         )
         c0_history.append(c0)
         if c0 == self.cfg.codec_eos_token_id:
-            self.kv_pool.free_slot(slot)
             req.result_codes = torch.empty((0, self.cfg.num_code_groups), dtype=torch.int64)
-            req.done_event.set()
             return None
 
         frames_cpu, next_emb = self._predict_subtalker_15_batched(
             last_h, torch.tensor([c0], dtype=torch.int64, device=self.device), [rng]
         )
         if req.max_new_tokens <= 1:
-            self.kv_pool.free_slot(slot)
             req.result_codes = frames_cpu
-            req.done_event.set()
             return None
 
         return _ActiveVoiceStream(
@@ -1131,150 +1042,56 @@ class QwenVoiceDesignRunner:
             frames=[frames_cpu[0]],
         )
 
-    def _scheduler_loop(self) -> None:
-        active: list[_ActiveVoiceStream] = []
-        free_slots: collections.deque[int] = collections.deque(range(self.max_streams))
-        deferred: collections.deque[_QwenVoiceRequest] = collections.deque()
+    def _step_streams(self, active: list[_ActiveVoiceStream]) -> list[_ActiveVoiceStream]:
+        assert self.ws is not None
+        ws = self.ws
+        for row, st in enumerate(active):
+            if not self.kv_pool.ensure_slot_tokens(st.slot, st.pos + 1):
+                active.pop().req.error = EngineOverloadedError("QwenVoiceDesign KV pool exhausted.")
+                return active
+            ws.slot_ids[row] = st.slot
+            ws.positions[row] = st.pos
+            ws.seq_lens[row] = st.pos + 1
+            ws.in_embeds[row].copy_(st.next_embed[0])
 
-        while not self._stopped:
-            if not active and not deferred:
-                try:
-                    item = self._req_queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                deferred.append(item)
+        self._graphs.run(ws, len(active))
+        hidden = ws.last_hidden[:len(active)].clone()
+        continuing = []
+        rows = []
+        codes = []
+        for row, st in enumerate(active):
+            st.pos += 1
+            if st.req.cancel_event is not None and st.req.cancel_event.is_set():
+                continue
+            c0 = self._sample_talker_c0(
+                hidden[row], c0_history=st.c0_history, step_idx=st.step_idx,
+                temperature=st.req.temperature, top_k=st.req.top_k, top_p=st.req.top_p,
+                repetition_penalty=st.req.repetition_penalty, rng=st.rng,
+            )
+            st.c0_history.append(c0)
+            st.step_idx += 1
+            if c0 == self.cfg.codec_eos_token_id:
+                st.req.result_codes = torch.stack(st.frames, dim=0)
+                continue
+            continuing.append(st)
+            rows.append(hidden[row])
+            codes.append(c0)
 
-            while True:
-                try:
-                    nxt = self._req_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if nxt is None:
-                    self._stopped = True
-                    break
-                deferred.append(nxt)
-            if self._stopped:
-                break
-
-            with self._lifecycle_lock:
-                if self._sleeping:
-                    time.sleep(0.01)
-                    continue
-
-                while deferred and free_slots and len(active) < self.max_streams:
-                    req = deferred.popleft()
-                    slot = free_slots.popleft()
-                    try:
-                        st = self._admit_request(req, slot)
-                    except BaseException as exc:
-                        self.kv_pool.free_slot(slot)
-                        free_slots.append(slot)
-                        req.error = exc
-                        req.done_event.set()
-                        continue
-                    if st is None:
-                        free_slots.append(slot)
-                        if not req.done_event.is_set():
-                            deferred.appendleft(req)
-                            break
-                    else:
-                        active.append(st)
-
-                if not active or self.ws is None:
-                    continue
-
-                ws = self.ws
-                bsz = len(active)
-                can_step = True
-                for row, st in enumerate(active):
-                    if not self.kv_pool.ensure_slot_tokens(st.slot, st.pos + 1):
-                        victim = active.pop()
-                        self.kv_pool.free_slot(victim.slot)
-                        free_slots.append(victim.slot)
-                        victim.req.error = EngineOverloadedError("QwenVoiceDesign KV pool exhausted.")
-                        victim.req.done_event.set()
-                        can_step = False
-                        break
-                    ws.slot_ids[row] = st.slot
-                    ws.positions[row] = st.pos
-                    ws.seq_lens[row] = st.pos + 1
-                    ws.in_embeds[row].copy_(st.next_embed[0])
-
-                if not can_step or not active:
-                    continue
-
-                bsz = len(active)
-                try:
-                    self._run_talker_decode_bucket(bsz)
-                    h_batch = ws.last_hidden[:bsz].clone()
-                    continuing: list[_ActiveVoiceStream] = []
-                    cont_h: list[torch.Tensor] = []
-                    cont_c0: list[int] = []
-                    cont_rngs: list[torch.Generator | None] = []
-
-                    for row, st in enumerate(active):
-                        st.pos += 1
-                        if st.req.cancel_event is not None and st.req.cancel_event.is_set():
-                            self.kv_pool.free_slot(st.slot)
-                            free_slots.append(st.slot)
-                            st.req.done_event.set()
-                            continue
-                        c0 = self._sample_talker_c0(
-                            h_batch[row],
-                            c0_history=st.c0_history,
-                            step_idx=st.step_idx,
-                            temperature=st.req.temperature,
-                            top_k=st.req.top_k,
-                            top_p=st.req.top_p,
-                            repetition_penalty=st.req.repetition_penalty,
-                            rng=st.rng,
-                        )
-                        st.c0_history.append(c0)
-                        st.step_idx += 1
-                        if c0 == self.cfg.codec_eos_token_id:
-                            self.kv_pool.free_slot(st.slot)
-                            free_slots.append(st.slot)
-                            st.req.result_codes = (
-                                torch.stack(st.frames, dim=0)
-                                if st.frames
-                                else torch.empty((0, self.cfg.num_code_groups), dtype=torch.int64)
-                            )
-                            st.req.done_event.set()
-                            continue
-                        continuing.append(st)
-                        cont_h.append(h_batch[row])
-                        cont_c0.append(c0)
-                        cont_rngs.append(st.rng)
-
-                    if continuing:
-                        frames_b, next_embs_b = self._predict_subtalker_15_batched(
-                            torch.stack(cont_h, dim=0),
-                            torch.tensor(cont_c0, dtype=torch.int64, device=self.device),
-                            cont_rngs,
-                        )
-                        next_active: list[_ActiveVoiceStream] = []
-                        for idx, st in enumerate(continuing):
-                            st.frames.append(frames_b[idx])
-                            st.next_embed = next_embs_b[idx : idx + 1]
-                            if len(st.frames) >= st.req.max_new_tokens or (st.pos + 1) >= self.max_seq_len:
-                                self.kv_pool.free_slot(st.slot)
-                                free_slots.append(st.slot)
-                                st.req.result_codes = torch.stack(st.frames, dim=0)
-                                st.req.done_event.set()
-                            else:
-                                next_active.append(st)
-                        active = next_active
-                    else:
-                        active = []
-                except BaseException as exc:
-                    for st in active:
-                        self.kv_pool.free_slot(st.slot)
-                        free_slots.append(st.slot)
-                        st.req.error = exc
-                        st.req.done_event.set()
-                    active.clear()
+        if not continuing:
+            return []
+        frames, embeds = self._predict_subtalker_15_batched(
+            torch.stack(rows, dim=0), torch.tensor(codes, dtype=torch.int64, device=self.device),
+            [st.rng for st in continuing],
+        )
+        survivors = []
+        for idx, st in enumerate(continuing):
+            st.frames.append(frames[idx])
+            st.next_embed = embeds[idx : idx + 1]
+            if len(st.frames) >= st.req.max_new_tokens or st.pos + 1 >= self.max_seq_len:
+                st.req.result_codes = torch.stack(st.frames, dim=0)
+            else:
+                survivors.append(st)
+        return survivors
 
     # ------------------------------------------------------------------
     # Public & HTTP Synthesis APIs
@@ -1319,8 +1136,6 @@ class QwenVoiceDesignRunner:
     ) -> list[bytes]:
         if not items:
             return []
-        if self._req_queue.qsize() + len(items) > self.max_pending_requests:
-            raise EngineOverloadedError("QwenVoiceDesign queue is full; retry shortly.")
         if self._sleeping:
             self.wake_up()
         self.start_worker()
@@ -1358,11 +1173,12 @@ class QwenVoiceDesignRunner:
                     cancel_event=cancel_event,
                 )
                 reqs.append(r)
-                self._req_queue.put(r)
 
-            codes_list: list[torch.Tensor] = []
+            self._scheduler.enqueue(reqs)
             for r in reqs:
                 r.done_event.wait()
+            codes_list: list[torch.Tensor] = []
+            for r in reqs:
                 if r.error is not None:
                     raise r.error
                 codes_list.append(

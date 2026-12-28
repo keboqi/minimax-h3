@@ -1,4 +1,4 @@
-"""Adaptive server-side micro-batch cohort scheduler for DiT / diffusion / flow models (`h3_app.serve.sched.cohort`)."""
+"""Compatible micro-batches for alignment, diffusion and flow models (`h3_app.serve.sched.cohort`)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 import threading
 import time
 from typing import Any, Callable, Generic, TypeVar
+
+from ..memory import EngineOverloadedError
+from ._worker import SchedulerWorker
 
 TReq = TypeVar("TReq")
 TRes = TypeVar("TRes")
@@ -20,12 +23,17 @@ class _CohortTicket(Generic[TReq, TRes]):
     max_batch: int
     cost: float
     cancel_event: threading.Event | None
-    future: concurrent.futures.Future
-    enqueued_at: float = field(default_factory=time.monotonic)
+    future: concurrent.futures.Future[TRes] = field(default_factory=concurrent.futures.Future)
+    enqueued_at: float = 0.0
+
+    def live(self) -> bool:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            self.future.cancel()
+        return not self.future.done()
 
 
-class DiffusionCohortScheduler(Generic[TReq, TRes]):
-    """Coalesces concurrent DiT/flow requests arriving within `coalesce_window_s` into compatible GPU batches.
+class CohortScheduler(SchedulerWorker, Generic[TReq, TRes]):
+    """Coalesces concurrent requests arriving within `coalesce_window_s` into compatible GPU batches.
 
     - Single idle requests with `coalesce_window_s <= 0` or full cohorts dispatch immediately.
     - Requests arriving while an earlier GPU batch is executing accumulate and merge automatically
@@ -41,51 +49,30 @@ class DiffusionCohortScheduler(Generic[TReq, TRes]):
         plan_fn: Callable[[TReq], tuple[Any, int, float]],
         infer_fn: Callable[[list[TReq]], list[TRes]],
         coalesce_window_s: float = 0.003,
-        max_pending: int = 128,
+        max_pending: int | None = 128,
     ) -> None:
-        self.name = name
+        super().__init__(name, prefix="h3-cohort-")
         self._plan_fn = plan_fn
         self._infer_fn = infer_fn
         self.coalesce_window_s = max(0.0, float(coalesce_window_s))
-        self.max_pending = max(1, int(max_pending))
+        self.max_pending = None if max_pending is None else max(1, int(max_pending))
 
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
         self._queue: collections.deque[_CohortTicket[TReq, TRes]] = collections.deque()
-        self._stop = False
         self._active_items = 0
-        self._worker: threading.Thread | None = None
 
     @property
     def active_count(self) -> int:
-        with self._lock:
+        with self._condition:
             return self._active_items + len(self._queue)
 
     def queued_count(self) -> int:
-        with self._lock:
+        with self._condition:
             return len(self._queue)
 
-    def start(self) -> None:
-        with self._lock:
-            if self._worker is not None and self._worker.is_alive():
-                return
-            self._stop = False
-            self._worker = threading.Thread(target=self._loop, name=f"h3-cohort-{self.name}", daemon=True)
-            self._worker.start()
-
-    def stop(self) -> None:
-        with self._lock:
-            self._stop = True
-            self._cond.notify_all()
-            worker = self._worker
-            self._worker = None
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=5.0)
-        with self._lock:
-            while self._queue:
-                t = self._queue.popleft()
-                if not t.future.done():
-                    t.future.set_exception(RuntimeError(f"{self.name} scheduler stopped"))
+    def _cancel_pending(self) -> None:
+        while self._queue:
+            ticket = self._queue.popleft()
+            ticket.future.set_exception(RuntimeError(f"{self.name} scheduler stopped"))
 
     def submit_many(
         self,
@@ -97,42 +84,38 @@ class DiffusionCohortScheduler(Generic[TReq, TRes]):
         """Submit `items` (preserving order), coalescing with concurrent callers on the GPU worker."""
         if not items:
             return [], []
-        self.start()
-        futs: list[tuple[int, concurrent.futures.Future]] = []
         outputs: list[TRes | None] = [None] * len(items)
         errors: list[str] = [""] * len(items)
+        # Plan before publishing any work. A failed plan must never run a partial batch.
+        planned: list[tuple[int, _CohortTicket[TReq, TRes]]] = []
+        for idx, item in enumerate(items):
+            try:
+                key, limit, cost = self._plan_fn(item)
+                ticket = _CohortTicket[TReq, TRes](item, key, max(1, int(limit)), float(cost), cancel_event)
+                planned.append((idx, ticket))
+            except Exception as exc:
+                if not keep_going:
+                    raise
+                errors[idx] = f"{type(exc).__name__}: {exc}"
 
-        with self._lock:
-            if len(self._queue) + len(items) > self.max_pending:
-                from h3_app.serve.memory import EngineOverloadedError
-
+        if not planned:
+            return outputs, errors
+        with self._condition:
+            self.start()
+            if self.max_pending is not None:
+                self._remove_cancelled()
+            if self.max_pending is not None and len(self._queue) + len(planned) > self.max_pending:
                 raise EngineOverloadedError(f"{self.name} queue is full ({self.max_pending} pending items)")
-            for idx, item in enumerate(items):
-                try:
-                    gkey, limit, cost = self._plan_fn(item)
-                except Exception as exc:
-                    if not keep_going:
-                        raise
-                    errors[idx] = f"{type(exc).__name__}: {exc}"
-                    continue
-                fut: concurrent.futures.Future = concurrent.futures.Future()
-                self._queue.append(
-                    _CohortTicket(
-                        item=item,
-                        group_key=gkey,
-                        max_batch=max(1, int(limit)),
-                        cost=float(cost),
-                        cancel_event=cancel_event,
-                        future=fut,
-                    )
-                )
-                futs.append((idx, fut))
-            self._cond.notify_all()
+            now = time.perf_counter()
+            for _, ticket in planned:
+                ticket.enqueued_at = now
+                self._queue.append(ticket)
+            self._condition.notify()
 
         first_exc: BaseException | None = None
-        for idx, fut in futs:
+        for idx, ticket in planned:
             try:
-                outputs[idx] = fut.result()
+                outputs[idx] = ticket.future.result()
             except Exception as exc:
                 if keep_going:
                     errors[idx] = f"{type(exc).__name__}: {exc}"
@@ -142,82 +125,40 @@ class DiffusionCohortScheduler(Generic[TReq, TRes]):
             raise first_exc
         return outputs, errors
 
+    def _remove_cancelled(self) -> None:
+        self._queue = collections.deque(t for t in self._queue if t.live())
+
     def _pop_next_cohort(self) -> list[_CohortTicket[TReq, TRes]]:
-        with self._lock:
-            while True:
-                while self._queue and (
-                    self._queue[0].future.cancelled()
-                    or (self._queue[0].cancel_event is not None and self._queue[0].cancel_event.is_set())
-                ):
-                    t = self._queue.popleft()
-                    if not t.future.done():
-                        t.future.cancel()
-                if self._stop:
-                    return []
-                if self._queue:
-                    break
-                self._cond.wait(timeout=0.1)
-
-            head = self._queue[0]
-            if self.coalesce_window_s > 0 and head.max_batch > 1:
-                deadline = head.enqueued_at + self.coalesce_window_s
-                while True:
-                    matching = sum(
-                        1
-                        for t in self._queue
-                        if t.group_key == head.group_key
-                        and not t.future.cancelled()
-                        and not (t.cancel_event is not None and t.cancel_event.is_set())
-                    )
-                    if matching >= head.max_batch or self._stop:
-                        break
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    self._cond.wait(timeout=rem)
-
-            # Re-pop head and gather up to `head.max_batch` compatible items sorted by cost
-            while self._queue and (
-                self._queue[0].future.cancelled()
-                or (self._queue[0].cancel_event is not None and self._queue[0].cancel_event.is_set())
-            ):
-                t = self._queue.popleft()
-                if not t.future.done():
-                    t.future.cancel()
-            if not self._queue or self._stop:
-                return []
-
-            first = self._queue.popleft()
-            cohort = [first]
-            if first.max_batch > 1:
-                kept: collections.deque[_CohortTicket[TReq, TRes]] = collections.deque()
-                while self._queue:
-                    cand = self._queue.popleft()
-                    if cand.future.cancelled() or (cand.cancel_event is not None and cand.cancel_event.is_set()):
-                        if not cand.future.done():
-                            cand.future.cancel()
-                        continue
-                    if cand.group_key == first.group_key and len(cohort) < first.max_batch:
-                        cohort.append(cand)
-                    else:
-                        kept.append(cand)
-                while kept:
-                    self._queue.appendleft(kept.pop())
-
-            cohort.sort(key=lambda t: t.cost)
-            self._active_items = len(cohort)
-            return cohort
+        with self._condition:
+            while not self._stopped:
+                while self._queue and not self._queue[0].live():
+                    self._queue.popleft()
+                if not self._queue:
+                    self._condition.wait()
+                    continue
+                head = self._queue[0]
+                # Long and short generations can share a key but have different GPU limits.
+                selected = []
+                for index, ticket in enumerate(self._queue):
+                    if ticket.group_key == head.group_key and ticket.max_batch == head.max_batch and ticket.live():
+                        selected.append(index)
+                        if len(selected) == head.max_batch:
+                            break
+                remaining = head.enqueued_at + self.coalesce_window_s - time.perf_counter()
+                if not selected:
+                    continue
+                if len(selected) < head.max_batch and remaining > 0:
+                    self._condition.wait(remaining)
+                    continue
+                cohort = [self._queue[i] for i in selected]
+                for i in reversed(selected):
+                    del self._queue[i]
+                self._active_items = len(cohort)
+                return sorted(cohort, key=lambda ticket: ticket.cost)
+            return []
 
     def _execute_recursive(self, cohort: list[_CohortTicket[TReq, TRes]]) -> None:
-        live = [
-            t
-            for t in cohort
-            if not t.future.cancelled() and not (t.cancel_event is not None and t.cancel_event.is_set())
-        ]
-        live_ids = {id(t) for t in live}
-        for t in cohort:
-            if id(t) not in live_ids and not t.future.done():
-                t.future.cancel()
+        live = [ticket for ticket in cohort if ticket.live()]
         if not live:
             return
         try:
@@ -239,15 +180,23 @@ class DiffusionCohortScheduler(Generic[TReq, TRes]):
                 ticket.future.set_result(res)
 
     def _loop(self) -> None:
-        while not self._stop:
+        while True:
             cohort = self._pop_next_cohort()
             if not cohort:
-                continue
+                return
             try:
                 self._execute_recursive(cohort)
+            except BaseException as exc:
+                for ticket in cohort:
+                    if not ticket.future.done():
+                        ticket.future.set_exception(exc)
             finally:
-                with self._lock:
+                with self._condition:
                     self._active_items = 0
+                del cohort
 
 
-__all__ = ["DiffusionCohortScheduler"]
+# Compatibility for existing diffusion runners and external imports.
+DiffusionCohortScheduler = CohortScheduler
+
+__all__ = ["CohortScheduler", "DiffusionCohortScheduler"]

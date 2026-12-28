@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
-import queue
 import re
 import threading
 import time
@@ -51,11 +49,13 @@ from h3_app.serve.kernels import (
     sample_semantic_ras_gpu,
     sample_top_k_top_p_gpu,
 )
+from h3_app.serve.cuda_graphs import DecodeGraphs, bucket_sizes
+from h3_app.serve.prefix_cache import PrefixCache
+from h3_app.serve.sched import DeferAdmission, SlotScheduler
 from h3_app.serve.memory import (
     EngineOverloadedError,
     HybridRecurrentPool,
     PagedKVPool,
-    PrefixKVSnapshot,
     RecurrentPrefixSnapshot,
     offload_tensor_refs_to_cpu,
     restore_tensor_refs_to_device,
@@ -315,8 +315,6 @@ class TowerLayerWeights:
 class _Drama3PrefixSnapshot:
     prefix_len: int
     gdn_snap: RecurrentPrefixSnapshot | None
-    bb_kv_snap: PrefixKVSnapshot
-    tw_kv_snap: PrefixKVSnapshot
     last_hidden: torch.Tensor
     last_frame: torch.Tensor
     ras_tail: torch.Tensor
@@ -369,10 +367,6 @@ class _Drama3Workspace:
         self.host_out_frames = torch.zeros((max_batch, 1 + cfg.num_codebooks), dtype=torch.int64, pin_memory=pin)
 
 
-class _KVCapacityDeferredError(Exception):
-    """Internal signal asking `_scheduler_loop` to defer admission until active streams free KV pages."""
-
-
 @dataclass
 class _SpeechJob:
     text: str
@@ -385,6 +379,9 @@ class _SpeechJob:
     future: concurrent.futures.Future
     attempt: int = 0
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    codes: torch.Tensor | None = None
+    stalled: bool = False
+    error: BaseException | None = None
 
 
 @dataclass
@@ -499,23 +496,19 @@ class Drama3ModelRunner:
             dtype=dtype,
             reserve_scratch_slot=True,
         )
-        self.ws: _Drama3Workspace | None = _Drama3Workspace(
-            cfg, self.max_streams, self.gdn_pool.scratch_slot, self.device, dtype
-        )
+        self.ws: _Drama3Workspace | None = self._new_workspace()
 
         self.codec: ModdedDACCodec | None = None
         self._owns_codec = True
         self.tokenizer: Any = None
         self.ref_cache: ReferenceCodesCache | None = None
 
-        self._prefix_cache: collections.OrderedDict[str, _Drama3PrefixSnapshot] = collections.OrderedDict()
-        self.bb_kv_pool.set_evict_callback(self._evict_oldest_prefix_snapshot)
-        self.tw_kv_pool.set_evict_callback(self._evict_oldest_prefix_snapshot)
-        self._tower_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self._backbone_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self._captured_bb_gen = -1
-        self._captured_tw_gen = -1
-        self._graph_buckets: tuple[int, ...] = ()
+        self._prefix_cache = PrefixCache[_Drama3PrefixSnapshot](
+            self.prefix_cache_entries, self.bb_kv_pool, self.tw_kv_pool,
+        )
+        self.kv_pools = (self.bb_kv_pool, self.tw_kv_pool)
+        self._graphs = DecodeGraphs(self.bb_kv_pool, self.tw_kv_pool, self.gdn_pool)
+        self._graph_buckets = bucket_sizes(self.max_streams)
         self._cohort_tokens: tuple[int, ...] = ()
 
         self._sched_stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
@@ -524,11 +517,14 @@ class Drama3ModelRunner:
         self._state_lock = threading.RLock()
         self._sleeping = False
         self._inflight_calls = 0
-        self._active_streams = 0
-        self._job_queue: queue.Queue[_SpeechJob | None] = queue.Queue()
-        self._worker_thread: threading.Thread | None = None
         self._codec_lock = threading.Lock()
-        self._stop_event = threading.Event()
+        self._scheduler = SlotScheduler[_SpeechJob, _ActiveSlot](
+            name="h3-drama3", slots=self.max_streams, max_pending=self.max_pending_requests,
+            worker_context=self._scheduler_context,
+            admit=self._admit_stream, step=self._decode_streams,
+            release=self._free_slot_resources, finish=self._complete_job, retry=self._retry_opening,
+            cancelled=lambda job: job.future.cancelled() or job.cancel_event.is_set(),
+        )
 
     # ------------------------------------------------------------------
     # Loading
@@ -914,13 +910,13 @@ class Drama3ModelRunner:
     @property
     def active_requests(self) -> int:
         with self._state_lock:
-            return int(self._inflight_calls)
+            return max(self._inflight_calls, self._scheduler.active_count)
 
     def footprint_mib(self) -> float:
         weights_gib = 23.8 if self.cfg.quant_kind == "nvfp4" else (41.5 if self.cfg.quant_kind == "fp8" else 72.0)
         return (weights_gib + 3.5) * 1024.0
 
-    def _iter_weight_refs(self) -> list[tuple[Any, str]]:
+    def weight_refs(self) -> list[tuple[Any, str]]:
         refs: list[tuple[Any, str]] = [
             (self, "embed_tokens"),
             (self, "final_norm"),
@@ -966,27 +962,26 @@ class Drama3ModelRunner:
                     refs.append((lw, attr))
         return refs
 
-    def _evict_oldest_prefix_snapshot(self) -> bool:
-        if not self._prefix_cache:
-            return False
-        _, snap = self._prefix_cache.popitem(last=False)
-        self.bb_kv_pool.release_prefix_snapshot(snap.bb_kv_snap)
-        self.tw_kv_pool.release_prefix_snapshot(snap.tw_kv_snap)
-        return True
+    @torch.inference_mode(False)
+    def _new_workspace(self) -> _Drama3Workspace:
+        return _Drama3Workspace(self.cfg, self.max_streams, self.gdn_pool.scratch_slot, self.device, self.dtype)
 
-    def _clear_prefix_cache(self) -> None:
-        while self._evict_oldest_prefix_snapshot():
-            pass
+    def release_workspace(self) -> bool:
+        if self.ws is None:
+            return False
+        self._graphs.clear()
+        self._cohort_tokens = ()
+        self.ws = None
+        return True
 
     def sleep(self) -> None:
         with self._state_lock:
             if self._sleeping:
                 return
-            if self._inflight_calls > 0 or self._active_streams > 0:
+            if self._inflight_calls > 0 or self._scheduler.active_count > 0:
                 raise RuntimeError("Drama 3 runner is busy with active speech requests; sleep refused.")
-            self._clear_prefix_cache()
-            self._tower_graphs.clear()
-            self._backbone_graphs.clear()
+            self._prefix_cache.clear()
+            self._graphs.clear()
             self._cohort_tokens = ()
             if self.device.type == "cuda":
                 self.bb_kv_pool.drop_all()
@@ -994,7 +989,7 @@ class Drama3ModelRunner:
                 self.gdn_pool.drop_all()
                 self.ws = None
                 # Handle list index refs (`codebook_heads`) alongside attr refs
-                attr_refs = [(o, a) for o, a in self._iter_weight_refs() if isinstance(a, str)]
+                attr_refs = [(o, a) for o, a in self.weight_refs() if isinstance(a, str)]
                 offload_tensor_refs_to_cpu(attr_refs, self.device, pin=True)
                 self.codebook_heads = [h.detach().to("cpu", copy=True).pin_memory() for h in self.codebook_heads]
                 if self._owns_codec and self.codec is not None:
@@ -1008,7 +1003,7 @@ class Drama3ModelRunner:
             if not self._sleeping:
                 return
             if self.device.type == "cuda":
-                attr_refs = [(o, a) for o, a in self._iter_weight_refs() if isinstance(a, str)]
+                attr_refs = [(o, a) for o, a in self.weight_refs() if isinstance(a, str)]
                 restore_tensor_refs_to_device(attr_refs, self.device)
                 self.codebook_heads = [h.to(self.device, non_blocking=True) for h in self.codebook_heads]
                 if self._owns_codec and self.codec is not None:
@@ -1016,7 +1011,7 @@ class Drama3ModelRunner:
                 self.gdn_pool.restore_initial(self.device)
                 self.bb_kv_pool.restore_initial(self.device)
                 self.tw_kv_pool.restore_initial(self.device)
-                self.ws = _Drama3Workspace(self.cfg, self.max_streams, self.gdn_pool.scratch_slot, self.device, self.dtype)
+                self.ws = self._new_workspace()
                 torch.cuda.synchronize(self.device)
                 if self.capture_graphs:
                     self.warmup_and_capture()
@@ -1503,73 +1498,56 @@ class Drama3ModelRunner:
     def warmup_and_capture(self, buckets: tuple[int, ...] | None = None) -> None:
         if self.device.type != "cuda" or self.ws is None:
             return
-        if buckets is None:
-            cand = [b for b in (1, 2, 4, 8, 16, 32) if b <= self.max_streams]
-            if self.max_streams not in cand:
-                cand.append(self.max_streams)
-            buckets = tuple(sorted(cand))
-        self._graph_buckets = buckets
-        self._tower_graphs.clear()
-        self._backbone_graphs.clear()
-
+        if buckets is not None:
+            self._graph_buckets = buckets
+        self._graphs.clear()
+        self._cohort_tokens = ()
         scratch = self.gdn_pool.scratch_slot
         with torch.cuda.device(self.device):
-            dummy_rows = torch.zeros((16, 1 + self.cfg.num_codebooks), dtype=torch.int64, device=self.device)
-            dummy_rows[:, 0] = self.cfg.semantic_start_id
-            self.gdn_pool.reset_slot(scratch)
-            self.bb_kv_pool.ensure_slot_tokens(scratch, 32)
-            self.tw_kv_pool.ensure_slot_tokens(scratch, 32)
-            h_pre = self.prefill_backbone_slot(scratch, dummy_rows, 0)
-            self.prefill_tower_slot(scratch, h_pre[:-1], dummy_rows[:-1], dummy_rows[1:], 0)
+            try:
+                if not self.bb_kv_pool.ensure_slot_tokens(scratch, 32):
+                    return
+                if not self.tw_kv_pool.ensure_slot_tokens(scratch, 32):
+                    return
+                self._capture_phases(scratch)
+            finally:
+                self._free_slot_resources(scratch)
 
-            pool = torch.cuda.graph_pool_handle()
-            capture_stream = self._sched_stream or torch.cuda.Stream(self.device)
-            ws = self.ws
-            ws.slot_ids.fill_(scratch)
-            ws.positions.fill_(15)
-            ws.seq_lens.fill_(16)
-            ws.hidden.zero_()
-            ws.in_frames.zero_()
-            ws.in_frames[:, 0] = self.cfg.semantic_start_id
-            ws.ras_window.fill_(-1)
-            ws.temperature.fill_(1.0)
-            ws.top_k.fill_(0)
-            ws.top_p.fill_(0.9)
+    def _capture_phases(self, scratch: int) -> None:
+        assert self.ws is not None
+        dummy = torch.zeros((16, 1 + self.cfg.num_codebooks), dtype=torch.int64, device=self.device)
+        dummy[:, 0] = self.cfg.semantic_start_id
+        self.gdn_pool.reset_slot(scratch)
+        hidden = self.prefill_backbone_slot(scratch, dummy, 0)
+        self.prefill_tower_slot(scratch, hidden[:-1], dummy[:-1], dummy[1:], 0)
+        ws = self.ws
+        ws.slot_ids.fill_(scratch)
+        ws.positions.fill_(15)
+        ws.seq_lens.fill_(16)
+        ws.hidden.zero_()
+        ws.in_frames.zero_()
+        ws.in_frames[:, 0] = self.cfg.semantic_start_id
+        ws.ras_window.fill_(-1)
+        ws.temperature.fill_(1.0)
+        ws.top_k.fill_(0)
+        ws.top_p.fill_(0.9)
 
-            largest = max(buckets)
-            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(capture_stream):
-                self._decode_tower_body(largest)
-                self._decode_backbone_body(largest)
-            capture_stream.synchronize()
-
-            for b in reversed(buckets):
-                g_tw = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_tw, pool=pool, stream=capture_stream):
-                    self._decode_tower_body(b)
-                g_bb = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_bb, pool=pool, stream=capture_stream):
-                    self._decode_backbone_body(b)
-                self._tower_graphs[b] = g_tw
-                self._backbone_graphs[b] = g_bb
-
-            torch.cuda.current_stream(self.device).wait_stream(capture_stream)
-            self.gdn_pool.reset_slot(scratch)
-            self.bb_kv_pool.free_slot(scratch)
-            self.tw_kv_pool.free_slot(scratch)
-            self._captured_bb_gen = self.bb_kv_pool.generation
-            self._captured_tw_gen = self.tw_kv_pool.generation
-            torch.cuda.synchronize(self.device)
-
-    def _pick_bucket(self, count: int) -> int | None:
-        if not self.capture_graphs:
-            return None
-        if self._captured_bb_gen != self.bb_kv_pool.generation or self._captured_tw_gen != self.tw_kv_pool.generation:
-            self.warmup_and_capture(self._graph_buckets or None)
-        for b in self._graph_buckets:
-            if b >= count:
-                return b
-        return None
+        stream = self._sched_stream or torch.cuda.Stream(self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            largest = max(self._graph_buckets)
+            self._decode_tower_body(largest)
+            self._decode_backbone_body(largest)
+        stream.synchronize()
+        self._graphs.capture(
+            tuple(reversed(self._graph_buckets)),
+            lambda size: {
+                "tower": lambda: self._decode_tower_body(size),
+                "backbone": lambda: self._decode_backbone_body(size),
+            },
+            stream=stream, warmups=0,
+        )
+        torch.cuda.synchronize(self.device)
 
     # ------------------------------------------------------------------
     # Codec, Prefix Cache & Continuous Scheduler
@@ -1588,8 +1566,8 @@ class Drama3ModelRunner:
     def stats(self) -> dict[str, Any]:
         return {
             "quantization": self.cfg.quant_kind,
-            "active_streams": int(self._active_streams),
-            "queued_requests": int(self._job_queue.qsize()),
+            "active_streams": self._scheduler.running_count,
+            "queued_requests": self._scheduler.queued_count(),
             "prefix_cache_size": len(self._prefix_cache),
             "ref_cache_size": len(self.ref_cache._mem) if self.ref_cache is not None else 0,
             "kv_pages_allocated": int(self.bb_kv_pool.num_pages + self.tw_kv_pool.num_pages),
@@ -1656,42 +1634,33 @@ class Drama3ModelRunner:
         init_reserve = total_prompt_len + min(64, job.max_new_tokens)
         peer_reserve = total_prompt_len + min(256, job.max_new_tokens)
 
-        snap = self._prefix_cache.get(pkey) if (pkey and self.prefix_cache_entries > 0) else None
+        prefix_len = int(prefix_rows.shape[0])
         if has_active_peers:
-            shared_full = len(snap.bb_kv_snap.shared_full_pages) if (snap is not None and snap.prefix_len == prefix_rows.shape[0]) else 0
-            est_blocks = max(1, ((peer_reserve + PAGE_SIZE - 1) // PAGE_SIZE) - shared_full)
-            if not self.bb_kv_pool.reclaim_until_satisfiable(est_blocks) or not self.tw_kv_pool.reclaim_until_satisfiable(est_blocks):
-                raise _KVCapacityDeferredError()
+            shared = self._prefix_cache.shared_pages(pkey, prefix_len)
+            blocks = (peer_reserve + PAGE_SIZE - 1) // PAGE_SIZE
+            for pool, pages in zip((self.bb_kv_pool, self.tw_kv_pool), shared):
+                if not pool.reclaim_until_satisfiable(max(1, blocks - pages)):
+                    raise DeferAdmission()
 
-        restored_from_cache = False
-        if snap is not None and snap.prefix_len == prefix_rows.shape[0]:
-            self._prefix_cache.move_to_end(pkey)
-            bb_ok = self.bb_kv_pool.restore_prefix(slot, snap.bb_kv_snap, init_reserve)
-            tw_ok = bb_ok and self.tw_kv_pool.restore_prefix(slot, snap.tw_kv_snap, init_reserve)
-            if bb_ok and tw_ok:
-                restored_from_cache = True
-                self.gdn_pool.restore_slot(slot, snap.gdn_snap)
-                suf_gpu = suffix_rows.to(self.device)
-                suf_h = self.prefill_backbone_slot(slot, suf_gpu, snap.prefix_len)
-                cat_h = torch.cat((snap.last_hidden, suf_h[:-1]), dim=0)
-                cat_in = torch.cat((snap.last_frame, suf_gpu[:-1]), dim=0)
-                self.prefill_tower_slot(slot, cat_h, cat_in, suf_gpu, snap.prefix_len - 1)
-                last_hidden = suf_h[-1].clone()
-                last_frame = suf_gpu[-1].clone()
-                full_tail = torch.cat((snap.ras_tail, suf_gpu[:, 0]), dim=0)[-RAS_WINDOW:]
-                ras = torch.full((RAS_WINDOW,), -1, dtype=torch.int64, device=self.device)
-                ras[RAS_WINDOW - full_tail.numel() :] = full_tail
-            else:
-                self._free_slot_resources(slot)
-                if has_active_peers:
-                    raise _KVCapacityDeferredError()
-
-        if not restored_from_cache:
+        snap = self._prefix_cache.restore(pkey, slot, prefix_len, init_reserve)
+        if snap is not None:
+            self.gdn_pool.restore_slot(slot, snap.gdn_snap)
+            suf_gpu = suffix_rows.to(self.device)
+            suf_h = self.prefill_backbone_slot(slot, suf_gpu, snap.prefix_len)
+            cat_h = torch.cat((snap.last_hidden, suf_h[:-1]), dim=0)
+            cat_in = torch.cat((snap.last_frame, suf_gpu[:-1]), dim=0)
+            self.prefill_tower_slot(slot, cat_h, cat_in, suf_gpu, snap.prefix_len - 1)
+            last_hidden = suf_h[-1].clone()
+            last_frame = suf_gpu[-1].clone()
+            full_tail = torch.cat((snap.ras_tail, suf_gpu[:, 0]), dim=0)[-RAS_WINDOW:]
+            ras = torch.full((RAS_WINDOW,), -1, dtype=torch.int64, device=self.device)
+            ras[RAS_WINDOW - full_tail.numel() :] = full_tail
+        else:
             self._free_slot_resources(slot)
             if not self.bb_kv_pool.ensure_slot_tokens(slot, init_reserve) or not self.tw_kv_pool.ensure_slot_tokens(slot, init_reserve):
                 self._free_slot_resources(slot)
                 if has_active_peers:
-                    raise _KVCapacityDeferredError()
+                    raise DeferAdmission()
                 raise EngineOverloadedError("Drama 3 PagedKVPool capacity exhausted during admission")
             if pkey and self.prefix_cache_entries > 0 and prefix_rows.shape[0] >= 16:
                 pre_gpu = prefix_rows.to(self.device)
@@ -1704,21 +1673,11 @@ class Drama3ModelRunner:
                 snap_new = _Drama3PrefixSnapshot(
                     prefix_len=int(pre_gpu.shape[0]),
                     gdn_snap=self.gdn_pool.capture_slot(slot),
-                    bb_kv_snap=self.bb_kv_pool.capture_prefix(slot, int(pre_gpu.shape[0])),
-                    tw_kv_snap=self.tw_kv_pool.capture_prefix(slot, max(0, int(pre_gpu.shape[0]) - 1)),
                     last_hidden=pre_h[-1:].clone(),
                     last_frame=pre_gpu[-1:].clone(),
                     ras_tail=pre_ras.clone(),
                 )
-                old_existing = self._prefix_cache.pop(pkey, None)
-                if old_existing is not None:
-                    self.bb_kv_pool.release_prefix_snapshot(old_existing.bb_kv_snap)
-                    self.tw_kv_pool.release_prefix_snapshot(old_existing.tw_kv_snap)
-                self._prefix_cache[pkey] = snap_new
-                while len(self._prefix_cache) > self.prefix_cache_entries:
-                    _, evicted = self._prefix_cache.popitem(last=False)
-                    self.bb_kv_pool.release_prefix_snapshot(evicted.bb_kv_snap)
-                    self.tw_kv_pool.release_prefix_snapshot(evicted.tw_kv_snap)
+                self._prefix_cache.capture(pkey, slot, (prefix_len, prefix_len - 1), snap_new)
 
                 suf_gpu = suffix_rows.to(self.device)
                 suf_h = self.prefill_backbone_slot(slot, suf_gpu, pre_gpu.shape[0])
@@ -1833,10 +1792,7 @@ class Drama3ModelRunner:
             kept_after_kv: list[_ActiveSlot] = []
             for s in active:
                 if id(s) in exhausted_ids:
-                    if not s.job.future.done():
-                        s.job.future.set_exception(
-                            EngineOverloadedError("Drama 3 PagedKVPool capacity exhausted during decode")
-                        )
+                    s.job.error = EngineOverloadedError("Drama 3 PagedKVPool capacity exhausted during decode")
                     cancelled_out.append((s, empty_codes, False))
                 else:
                     kept_after_kv.append(s)
@@ -1846,7 +1802,7 @@ class Drama3ModelRunner:
                 return cancelled_out
 
         n = len(active)
-        bucket = self._pick_bucket(n)
+        bucket = self._graphs.select(n)
         run_b = bucket if bucket is not None else n
         cur_tokens = tuple(id(s) for s in active)
         if cur_tokens != self._cohort_tokens:
@@ -1862,8 +1818,8 @@ class Drama3ModelRunner:
             if ws.cb_noise.shape[1] > 0:
                 ws.cb_noise[:n].exponential_(1.0)
 
-        if bucket is not None and bucket in self._tower_graphs:
-            self._tower_graphs[bucket].replay()
+        if bucket is not None:
+            self._graphs.replay(bucket, "tower")
         else:
             self._decode_tower_body(run_b)
 
@@ -1912,8 +1868,8 @@ class Drama3ModelRunner:
             ws.in_frames[:n].copy_(ws.out_frames[:n])
             ws.ras_window[:n, :-1].copy_(ws.ras_window[:n, 1:].clone())
             ws.ras_window[:n, -1].copy_(ws.out_frames[:n, 0])
-            if bucket is not None and bucket in self._backbone_graphs:
-                self._backbone_graphs[bucket].replay()
+            if bucket is not None:
+                self._graphs.replay(bucket, "backbone")
             else:
                 self._decode_backbone_body(run_b)
             self._cohort_tokens = cur_tokens
@@ -1923,7 +1879,7 @@ class Drama3ModelRunner:
             for s, idx in zip(continuing, cont_indices):
                 s.last_frame = sampled_gpu[idx]
                 s.ras_window = torch.cat((prev_ras[idx, 1:], sampled_gpu[idx, :1]), dim=0)
-            b_bb = self._pick_bucket(nc)
+            b_bb = self._graphs.select(nc)
             run_bb = b_bb if b_bb is not None else nc
             scratch = self.gdn_pool.scratch_slot
             for i, s in enumerate(continuing):
@@ -1938,8 +1894,8 @@ class Drama3ModelRunner:
             ws.positions[:run_bb].copy_(ws.host_positions[:run_bb], non_blocking=nb)
             ws.seq_lens[:run_bb].copy_(ws.host_seq_lens[:run_bb], non_blocking=nb)
             torch.stack([s.last_frame for s in continuing], dim=0, out=ws.in_frames[:nc])
-            if b_bb is not None and b_bb in self._backbone_graphs:
-                self._backbone_graphs[b_bb].replay()
+            if b_bb is not None:
+                self._graphs.replay(b_bb, "backbone")
             else:
                 self._decode_backbone_body(run_bb)
             for i, s in enumerate(continuing):
@@ -1952,104 +1908,64 @@ class Drama3ModelRunner:
         return finished
 
     def start(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._cohort_tokens = ()
-        self._worker_thread = threading.Thread(target=self._scheduler_loop, name="h3-drama3-sched", daemon=True)
-        self._worker_thread.start()
+        self._scheduler.start()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        self._job_queue.put(None)
-        if self._worker_thread is not None:
-            self._worker_thread.join(timeout=10.0)
-            self._worker_thread = None
-        self._active_streams = 0
+        self._scheduler.stop()
+        self._graphs.clear()
         self._cohort_tokens = ()
-        self._clear_prefix_cache()
+        self._prefix_cache.clear()
 
-    def _scheduler_loop(self) -> None:
+    @contextmanager
+    def _scheduler_context(self):
         ctx = (
             CudaStreamContext(self.device, self._sched_stream)
-            if (self.device.type == "cuda" and self._sched_stream is not None)
+            if self.device.type == "cuda" and self._sched_stream is not None
             else nullcontext()
         )
-        free_slots: collections.deque[int] = collections.deque(range(self.max_streams))
-        active: list[_ActiveSlot] = []
-        retry_queue: collections.deque[_SpeechJob] = collections.deque()
-
         with ctx, torch.inference_mode():
-            while not self._stop_event.is_set():
-                while free_slots:
-                    if retry_queue:
-                        job: _SpeechJob | None = retry_queue.popleft()
-                    else:
-                        try:
-                            job = self._job_queue.get(timeout=0.05) if not active else self._job_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                    if job is None:
-                        for s in active:
-                            self._free_slot_resources(s.slot)
-                            if not s.job.future.done():
-                                s.job.future.set_exception(RuntimeError("h3-serve drama3 shutting down"))
-                        self._active_streams = 0
-                        return
-                    if job.future.cancelled() or job.cancel_event.is_set():
-                        if not job.future.done():
-                            job.future.cancel()
-                        continue
-                    if active and self._cohort_tokens:
-                        self._sync_active_from_ws(active)
-                    slot = free_slots.popleft()
-                    try:
-                        active.append(self._admit_job(slot, job, has_active_peers=bool(active)))
-                    except _KVCapacityDeferredError:
-                        self._free_slot_resources(slot)
-                        free_slots.appendleft(slot)
-                        retry_queue.appendleft(job)
-                        break
-                    except BaseException as exc:
-                        self._free_slot_resources(slot)
-                        free_slots.appendleft(slot)
-                        if not job.future.done():
-                            job.future.set_exception(exc)
+            yield
 
-                self._active_streams = len(active)
-                if not active:
-                    continue
+    def _admit_stream(self, job: _SpeechJob, slots: tuple[int, ...], peers: list[_ActiveSlot]) -> _ActiveSlot:
+        if self.ws is None:
+            self.ws = self._new_workspace()
+        if not peers and self._graphs.stale:
+            self.warmup_and_capture()
+        if peers and self._cohort_tokens:
+            self._sync_active_from_ws(peers)
+        return self._admit_job(slots[0], job, has_active_peers=bool(peers))
 
-                try:
-                    finished = self._step_active_slots(active)
-                except BaseException as exc:
-                    self._cohort_tokens = ()
-                    for s in active:
-                        self._free_slot_resources(s.slot)
-                        free_slots.append(s.slot)
-                        if not s.job.future.done():
-                            s.job.future.set_exception(exc)
-                    active.clear()
-                    self._active_streams = 0
-                    continue
+    def _decode_streams(self, active: list[_ActiveSlot]) -> list[_ActiveSlot]:
+        try:
+            for stream, codes, stalled in self._step_active_slots(active):
+                stream.job.codes = codes
+                stream.job.stalled = stalled
+        except BaseException:
+            self._cohort_tokens = ()
+            raise
+        return active
 
-                for s, codes, stalled in finished:
-                    self._free_slot_resources(s.slot)
-                    free_slots.append(s.slot)
-                    if s.job.future.done():
-                        continue
-                    if s.job.cancel_event.is_set() or s.job.future.cancelled():
-                        if not s.job.future.done():
-                            s.job.future.cancel()
-                        continue
-                    num_frames = int(codes.shape[1])
-                    if num_frames < OPENING_FRAMES and (num_frames == 0 or stalled) and s.job.attempt + 1 < OPENING_ATTEMPTS:
-                        s.job.attempt += 1
-                        retry_queue.append(s.job)
-                        continue
-                    if not s.job.future.done():
-                        s.job.future.set_result(codes)
-                self._active_streams = len(active)
+    @staticmethod
+    def _retry_opening(job: _SpeechJob) -> bool:
+        if job.error is not None or job.codes is None or job.cancel_event.is_set() or job.future.done():
+            return False
+        frames = int(job.codes.shape[1])
+        if frames < OPENING_FRAMES and (frames == 0 or job.stalled) and job.attempt + 1 < OPENING_ATTEMPTS:
+            job.attempt += 1
+            job.codes = None
+            job.stalled = False
+            return True
+        return False
+
+    @staticmethod
+    def _complete_job(job: _SpeechJob, error: BaseException | None) -> None:
+        if job.cancel_event.is_set():
+            job.future.cancel()
+        elif job.future.set_running_or_notify_cancel():
+            if error is not None or job.error is not None:
+                job.future.set_exception(error or job.error)
+            else:
+                job.future.set_result(job.codes)
 
     def generate_codes(
         self,
@@ -2064,8 +1980,6 @@ class Drama3ModelRunner:
         timeout: float = 600.0,
         cancel_event: threading.Event | None = None,
     ) -> torch.Tensor:
-        if self._job_queue.qsize() >= self.max_pending_requests:
-            raise EngineOverloadedError(f"Drama 3 queue is full ({self.max_pending_requests} pending requests)")
         with self._state_lock:
             if self._sleeping:
                 raise RuntimeError("Drama 3 runner is asleep; call wake_up() before generating speech.")
@@ -2085,7 +1999,7 @@ class Drama3ModelRunner:
                 future=fut,
                 cancel_event=ev,
             )
-            self._job_queue.put(job)
+            self._scheduler.enqueue([job])
             try:
                 return fut.result(timeout=timeout)
             except concurrent.futures.CancelledError:
