@@ -242,7 +242,8 @@
     { id: "AmphionLive/AmphionLive-1.0-0.6B", label: "AmphionLive-1.0 0.6B (1 GPU · ~13 GiB · lightweight)" },
   ];
   const DEFAULT_FISH_REALTIME_MODELS = [
-    { id: "fishaudio/realtime1-mini-thinker", label: "Fish Audio Realtime1-Mini (Thinker 35B-A3B + S2-Pro + ATD · ~90 GiB BF16)" },
+    { id: "prithivMLmods/realtime1-mini-thinker-NVFP4", label: "Fish Audio Realtime1-Mini NVFP4 (Thinker 35B-A3B NVFP4 + S2-Pro + ATD · ~38 GiB)" },
+    { id: "fishaudio/realtime1-mini-thinker", label: "Fish Audio Realtime1-Mini BF16 (Thinker 35B-A3B BF16 + S2-Pro + ATD · ~90 GiB)" },
   ];
   const FISH_REALTIME_CONTEXT_OPTIONS = [
     { tokens: 8192, label: "8K (~5 min audio · compact)" },
@@ -359,10 +360,10 @@
   };
 
   const DEFAULT_SERVING_BACKENDS = [
-    { id: "haru_vllm", label: "vLLM-Omni / haru_vllm (Managed Full-Duplex)", default_port: 8098 },
+    { id: "haru_vllm", label: "Haru (h3-serve · Managed Full-Duplex)", default_port: 8090 },
     { id: "haru_llama", label: "haru_llama (GGUF CPU-Split · ~18 GiB)", default_port: 8097 },
-    { id: "amphion_live", label: "AmphionLive-1.0 (Full-Duplex · 13–29 GiB)", default_port: 8765 },
-    { id: "fish_realtime1_mini", label: "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · SGLang-Omni)", default_port: 8093 },
+    { id: "amphion_live", label: "AmphionLive-1.0 (h3-serve · Full-Duplex · 13–29 GiB)", default_port: 8090 },
+    { id: "fish_realtime1_mini", label: "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · h3-serve)", default_port: 8090 },
     { id: "gemini_live", label: "Gemini Live 1 (Cloud API · No GPU · Timed Beats)", default_port: 443, cloud: true },
     { id: "gemini_live_duplex", label: "Gemini Live Duplex 1 (Cloud API · Full-Duplex · Tier 1+ for 2 Hosts)", default_port: 443, cloud: true },
   ];
@@ -375,7 +376,7 @@
       return "amphion_live";
     }
     const fishList = [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)];
-    if (fishList.some((m) => m.id === clean) || /^fishaudio\/realtime1-mini/i.test(clean)) {
+    if (fishList.some((m) => m.id === clean) || /realtime1-mini/i.test(clean)) {
       return "fish_realtime1_mini";
     }
     if (/^gemini-live-duplex/i.test(clean)) {
@@ -2065,17 +2066,17 @@
         groups.push(h("option", { value: curModel, selected: true, text: curModel }));
       }
       groups.push(
-        h("optgroup", { label: "Haru (vLLM-Omni / GGUF)" },
+        h("optgroup", { label: "Haru (h3-serve / GGUF)" },
           ...haruOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
         ),
       );
       groups.push(
-        h("optgroup", { label: "AmphionLive-1.0 (Full-Duplex)" },
+        h("optgroup", { label: "AmphionLive-1.0 (h3-serve · Full-Duplex)" },
           ...ampOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
         ),
       );
       groups.push(
-        h("optgroup", { label: "Fish Audio Realtime1-Mini (SGLang-Omni)" },
+        h("optgroup", { label: "Fish Audio Realtime1-Mini (h3-serve)" },
           ...fishOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
         ),
       );

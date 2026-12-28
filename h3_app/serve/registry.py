@@ -861,10 +861,14 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
     ),
     ModelKindDescriptor(
         kind="fish_realtime",
-        aliases=("fishaudio/realtime1-mini-thinker",),
+        aliases=("fishaudio/realtime1-mini-thinker", "prithivMLmods/realtime1-mini-thinker-NVFP4"),
         check_complete=_has_config_and_safetensors,
         matches=lambda mid, _mdir, _cfg: "realtime1" in mid or "fish_realtime" in mid,
-        estimate_footprint_mib=lambda _dir: 70.0 * 1024.0,
+        estimate_footprint_mib=lambda mdir: (
+            26.5 * 1024.0
+            if (mdir is not None and ("nvfp4" in mdir.name.lower() or bool(_read_config_json(mdir).get("quantization_config"))))
+            else 70.0 * 1024.0
+        ),
         signature_options=lambda opts: {
             "atd_model_path": _opt_path_str(opts.get("atd_model_path")),
             "load_atd": bool(opts.get("load_atd", bool(opts.get("atd_model_path")))),

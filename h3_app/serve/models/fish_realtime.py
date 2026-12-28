@@ -42,7 +42,7 @@ import torch.nn.functional as F
 from ..codecs.modded_dac import decode_audio_bytes_mono
 from ..io import PinnedBulkLoader
 from ..kernels.linear_attn import gdn_decode_step, gdn_prefill_slot
-from ..kernels.moe import bf16_moe_forward, route_topk_renorm
+from ..kernels.moe import bf16_moe_forward, dequantize_nvfp4_reference, nvfp4_moe_forward, route_topk_renorm
 from ..kernels.norm_rope import apply_partial_rope, build_rope_cache, gemma_rms_norm
 from ..kernels.paged_attn import (
     PAGE_SIZE,
@@ -708,6 +708,54 @@ class SessionResetPolicy:
 
 
 @dataclass
+class _NVFP4Linear:
+    """W4A16 NVFP4 linear projection (`compressed-tensors` or `modelopt`)."""
+
+    packed: torch.Tensor       # [out, in // 2] uint8
+    scale: torch.Tensor        # [out, in // 16] float8_e4m3fn
+    global_scale: torch.Tensor # scalar float32 multiplier (1 / weight_global_scale for compressed-tensors)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = dequantize_nvfp4_reference(self.packed, self.scale, self.global_scale, out_dtype=x.dtype)
+        return F.linear(x, w)
+
+    def tensor_refs(self) -> list[tuple[Any, str]]:
+        return [(self, "packed"), (self, "scale"), (self, "global_scale")]
+
+
+def _nvfp4_global_mult(raw: dict[str, torch.Tensor], prefix: str) -> torch.Tensor:
+    """Return scalar FP32 multiplier: `1 / weight_global_scale` (compressed-tensors) or `weight_scale_2` (ModelOpt)."""
+    gs = raw.pop(f"{prefix}.weight_global_scale", None)
+    if gs is not None:
+        val = gs.float().reshape(())
+        return (1.0 / val.clamp_min(1e-12)).to(dtype=torch.float32, device=val.device)
+    s2 = raw.pop(f"{prefix}.weight_scale_2")
+    return s2.float().reshape(())
+
+
+def _take_dense_or_nvfp4(
+    raw: dict[str, torch.Tensor],
+    prefix: str,
+) -> tuple[torch.Tensor | None, _NVFP4Linear | None]:
+    """Pop either a dense `weight` tensor or an NVFP4 `(weight_packed, weight_scale, global_scale)` projection."""
+    if f"{prefix}.weight_packed" in raw:
+        raw.pop(f"{prefix}.input_global_scale", None)
+        return None, _NVFP4Linear(
+            packed=raw.pop(f"{prefix}.weight_packed"),
+            scale=raw.pop(f"{prefix}.weight_scale"),
+            global_scale=_nvfp4_global_mult(raw, prefix),
+        )
+    return raw.pop(f"{prefix}.weight"), None
+
+
+def _lin_or_nvfp4(x: torch.Tensor, w: torch.Tensor | None, q: _NVFP4Linear | None) -> torch.Tensor:
+    if q is not None:
+        return q.forward(x)
+    assert w is not None
+    return F.linear(x, w)
+
+
+@dataclass
 class _FishQwen35LayerWeights:
     layer_idx: int
     is_full_attn: bool
@@ -721,6 +769,10 @@ class _FishQwen35LayerWeights:
     k_proj_w: torch.Tensor | None = None
     v_proj_w: torch.Tensor | None = None
     o_proj_w: torch.Tensor | None = None
+    q_proj_nvfp4: _NVFP4Linear | None = None
+    k_proj_nvfp4: _NVFP4Linear | None = None
+    v_proj_nvfp4: _NVFP4Linear | None = None
+    o_proj_nvfp4: _NVFP4Linear | None = None
     q_norm_w: torch.Tensor | None = None
     k_norm_w: torch.Tensor | None = None
     # Linear-attention (`is_full_attn == False`)
@@ -741,9 +793,19 @@ class _FishQwen35LayerWeights:
     router_w: torch.Tensor | None = None
     experts_gate_up: torch.Tensor | None = None
     experts_down: torch.Tensor | None = None
+    # Stacked NVFP4 routed experts (`compressed-tensors` `nvfp4-pack-quantized`)
+    experts_w13_packed: torch.Tensor | None = None
+    experts_w13_scale: torch.Tensor | None = None
+    experts_w13_global: torch.Tensor | None = None
+    experts_w2_packed: torch.Tensor | None = None
+    experts_w2_scale: torch.Tensor | None = None
+    experts_w2_global: torch.Tensor | None = None
     sh_gate_w: torch.Tensor | None = None
     sh_up_w: torch.Tensor | None = None
     sh_down_w: torch.Tensor | None = None
+    sh_gate_nvfp4: _NVFP4Linear | None = None
+    sh_up_nvfp4: _NVFP4Linear | None = None
+    sh_down_nvfp4: _NVFP4Linear | None = None
     sh_gate_scalar_w: torch.Tensor | None = None
 
 
@@ -860,6 +922,12 @@ class _FishQwen35Backbone:
                 "router_w",
                 "experts_gate_up",
                 "experts_down",
+                "experts_w13_packed",
+                "experts_w13_scale",
+                "experts_w13_global",
+                "experts_w2_packed",
+                "experts_w2_scale",
+                "experts_w2_global",
                 "sh_gate_w",
                 "sh_up_w",
                 "sh_down_w",
@@ -867,6 +935,18 @@ class _FishQwen35Backbone:
             ):
                 if getattr(lw, attr) is not None:
                     refs.append((lw, attr))
+            for q_attr in (
+                "q_proj_nvfp4",
+                "k_proj_nvfp4",
+                "v_proj_nvfp4",
+                "o_proj_nvfp4",
+                "sh_gate_nvfp4",
+                "sh_up_nvfp4",
+                "sh_down_nvfp4",
+            ):
+                q_lin = getattr(lw, q_attr)
+                if q_lin is not None:
+                    refs.extend(q_lin.tensor_refs())
         return refs
 
     @classmethod
@@ -934,10 +1014,10 @@ class _FishQwen35Backbone:
                 post_norm_w=raw.pop(f"{lp}.post_attention_layernorm.weight"),
             )
             if is_full:
-                lw.q_proj_w = raw.pop(f"{lp}.self_attn.q_proj.weight")
-                lw.k_proj_w = raw.pop(f"{lp}.self_attn.k_proj.weight")
-                lw.v_proj_w = raw.pop(f"{lp}.self_attn.v_proj.weight")
-                lw.o_proj_w = raw.pop(f"{lp}.self_attn.o_proj.weight")
+                lw.q_proj_w, lw.q_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.q_proj")
+                lw.k_proj_w, lw.k_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.k_proj")
+                lw.v_proj_w, lw.v_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.v_proj")
+                lw.o_proj_w, lw.o_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.o_proj")
                 lw.q_norm_w = raw.pop(f"{lp}.self_attn.q_norm.weight")
                 lw.k_norm_w = raw.pop(f"{lp}.self_attn.k_norm.weight")
                 attn_ord += 1
@@ -956,11 +1036,48 @@ class _FishQwen35Backbone:
 
             if is_moe:
                 lw.router_w = raw.pop(f"{lp}.mlp.gate.weight")
-                lw.experts_gate_up = raw.pop(f"{lp}.mlp.experts.gate_up_proj")
-                lw.experts_down = raw.pop(f"{lp}.mlp.experts.down_proj")
-                lw.sh_gate_w = raw.pop(f"{lp}.mlp.shared_expert.gate_proj.weight")
-                lw.sh_up_w = raw.pop(f"{lp}.mlp.shared_expert.up_proj.weight")
-                lw.sh_down_w = raw.pop(f"{lp}.mlp.shared_expert.down_proj.weight")
+                if f"{lp}.mlp.experts.0.gate_proj.weight_packed" in raw:
+                    num_ex = int(lw.router_w.shape[0])
+                    g_p, g_s, g_g = [], [], []
+                    u_p, u_s, u_g = [], [], []
+                    d_p, d_s, d_g = [], [], []
+                    for ei in range(num_ex):
+                        ep = f"{lp}.mlp.experts.{ei}"
+                        raw.pop(f"{ep}.gate_proj.input_global_scale", None)
+                        raw.pop(f"{ep}.up_proj.input_global_scale", None)
+                        raw.pop(f"{ep}.down_proj.input_global_scale", None)
+                        g_p.append(raw.pop(f"{ep}.gate_proj.weight_packed"))
+                        g_s.append(raw.pop(f"{ep}.gate_proj.weight_scale"))
+                        g_g.append(_nvfp4_global_mult(raw, f"{ep}.gate_proj"))
+                        u_p.append(raw.pop(f"{ep}.up_proj.weight_packed"))
+                        u_s.append(raw.pop(f"{ep}.up_proj.weight_scale"))
+                        u_g.append(_nvfp4_global_mult(raw, f"{ep}.up_proj"))
+                        d_p.append(raw.pop(f"{ep}.down_proj.weight_packed"))
+                        d_s.append(raw.pop(f"{ep}.down_proj.weight_scale"))
+                        d_g.append(_nvfp4_global_mult(raw, f"{ep}.down_proj"))
+                    # Interleave even=gate, odd=up along row dim to match `nvfp4_moe_forward(..., gate_first=True)`
+                    gp_st = torch.stack(g_p, dim=0)
+                    up_st = torch.stack(u_p, dim=0)
+                    gs_st = torch.stack(g_s, dim=0)
+                    us_st = torch.stack(u_s, dim=0)
+                    lw.experts_w13_packed = torch.stack((gp_st, up_st), dim=2).reshape(
+                        num_ex, 2 * gp_st.shape[1], gp_st.shape[2]
+                    ).contiguous()
+                    lw.experts_w13_scale = torch.stack((gs_st, us_st), dim=2).reshape(
+                        num_ex, 2 * gs_st.shape[1], gs_st.shape[2]
+                    ).contiguous()
+                    lw.experts_w13_global = torch.stack(
+                        (torch.stack(g_g, dim=0), torch.stack(u_g, dim=0)), dim=1
+                    ).contiguous()
+                    lw.experts_w2_packed = torch.stack(d_p, dim=0).contiguous()
+                    lw.experts_w2_scale = torch.stack(d_s, dim=0).contiguous()
+                    lw.experts_w2_global = torch.stack(d_g, dim=0).contiguous()
+                else:
+                    lw.experts_gate_up = raw.pop(f"{lp}.mlp.experts.gate_up_proj")
+                    lw.experts_down = raw.pop(f"{lp}.mlp.experts.down_proj")
+                lw.sh_gate_w, lw.sh_gate_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.gate_proj")
+                lw.sh_up_w, lw.sh_up_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.up_proj")
+                lw.sh_down_w, lw.sh_down_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.down_proj")
                 lw.sh_gate_scalar_w = raw.pop(f"{lp}.mlp.shared_expert_gate.weight")
             else:
                 lw.gate_proj_w = raw.pop(f"{lp}.mlp.gate_proj.weight")
@@ -1019,22 +1136,43 @@ class _FishQwen35Backbone:
             assert lw.gate_proj_w is not None and lw.up_proj_w is not None and lw.down_proj_w is not None
             return F.linear(F.silu(F.linear(u, lw.gate_proj_w)) * F.linear(u, lw.up_proj_w), lw.down_proj_w)
 
-        assert lw.router_w is not None and lw.experts_gate_up is not None and lw.experts_down is not None
-        assert lw.sh_gate_w is not None and lw.sh_up_w is not None and lw.sh_down_w is not None
-        assert lw.sh_gate_scalar_w is not None
+        assert lw.router_w is not None and lw.sh_gate_scalar_w is not None
         k_eff = min(self.moe_topk, int(lw.router_w.shape[0]))
         topk_ids, topk_weights = route_topk_renorm(F.linear(u, lw.router_w), k_eff)
-        routed = bf16_moe_forward(
-            u,
-            topk_ids,
-            topk_weights,
-            lw.experts_gate_up,
-            lw.experts_down,
-            interleaved=False,
-            gate_first=True,
-        )
+        if lw.experts_w13_packed is not None:
+            assert (
+                lw.experts_w13_scale is not None
+                and lw.experts_w13_global is not None
+                and lw.experts_w2_packed is not None
+                and lw.experts_w2_scale is not None
+                and lw.experts_w2_global is not None
+            )
+            routed = nvfp4_moe_forward(
+                u,
+                topk_ids,
+                topk_weights,
+                lw.experts_w13_packed,
+                lw.experts_w13_scale,
+                lw.experts_w13_global,
+                lw.experts_w2_packed,
+                lw.experts_w2_scale,
+                lw.experts_w2_global,
+                gate_first=True,
+            )
+        else:
+            assert lw.experts_gate_up is not None and lw.experts_down is not None
+            routed = bf16_moe_forward(
+                u,
+                topk_ids,
+                topk_weights,
+                lw.experts_gate_up,
+                lw.experts_down,
+                interleaved=False,
+                gate_first=True,
+            )
         sh_gate = torch.sigmoid(F.linear(u, lw.sh_gate_scalar_w).float()).to(u.dtype)
-        shared = sh_gate * F.linear(F.silu(F.linear(u, lw.sh_gate_w)) * F.linear(u, lw.sh_up_w), lw.sh_down_w)
+        sh_h = F.silu(_lin_or_nvfp4(u, lw.sh_gate_w, lw.sh_gate_nvfp4)) * _lin_or_nvfp4(u, lw.sh_up_w, lw.sh_up_nvfp4)
+        shared = sh_gate * _lin_or_nvfp4(sh_h, lw.sh_down_w, lw.sh_down_nvfp4)
         return (routed.float() + shared.float()).to(u.dtype)
 
     def prefill_slot(
@@ -1064,13 +1202,12 @@ class _FishQwen35Backbone:
         for lw in self.layers:
             u = gemma_rms_norm(x, lw.in_norm_w, eps=self.rms_norm_eps)
             if lw.is_full_attn:
-                assert lw.q_proj_w is not None and lw.k_proj_w is not None and lw.v_proj_w is not None
-                assert lw.o_proj_w is not None and lw.q_norm_w is not None and lw.k_norm_w is not None
+                assert lw.q_norm_w is not None and lw.k_norm_w is not None
                 # Per-head `[Q(head_dim), Gate(head_dim)]` interleaving!
-                qg = F.linear(u, lw.q_proj_w).view(seq_len, self.num_heads, 2 * self.head_dim)
+                qg = _lin_or_nvfp4(u, lw.q_proj_w, lw.q_proj_nvfp4).view(seq_len, self.num_heads, 2 * self.head_dim)
                 q_raw, gate = qg.chunk(2, dim=-1)
-                k_raw = F.linear(u, lw.k_proj_w).view(seq_len, self.num_kv_heads, self.head_dim)
-                v_raw = F.linear(u, lw.v_proj_w).view(seq_len, self.num_kv_heads, self.head_dim).contiguous()
+                k_raw = _lin_or_nvfp4(u, lw.k_proj_w, lw.k_proj_nvfp4).view(seq_len, self.num_kv_heads, self.head_dim)
+                v_raw = _lin_or_nvfp4(u, lw.v_proj_w, lw.v_proj_nvfp4).view(seq_len, self.num_kv_heads, self.head_dim).contiguous()
 
                 qn = gemma_rms_norm(q_raw.contiguous(), lw.q_norm_w, eps=self.rms_norm_eps)
                 kn = gemma_rms_norm(k_raw.contiguous(), lw.k_norm_w, eps=self.rms_norm_eps)
@@ -1109,7 +1246,7 @@ class _FishQwen35Backbone:
                     ao = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=cmask, dropout_p=0.0)
                 ao_flat = ao.squeeze(0).transpose(0, 1).reshape(seq_len, q_total)
                 gated = (ao_flat.float() * torch.sigmoid(gate.reshape(seq_len, q_total).float())).to(self.dtype)
-                attn_delta = F.linear(gated, lw.o_proj_w)
+                attn_delta = _lin_or_nvfp4(gated, lw.o_proj_w, lw.o_proj_nvfp4)
             else:
                 assert lw.in_qkv_w is not None and lw.in_z_w is not None and lw.in_b_w is not None and lw.in_a_w is not None
                 assert lw.conv1d_w is not None and lw.g_decay is not None and lw.dt_bias is not None
@@ -1169,12 +1306,11 @@ class _FishQwen35Backbone:
         for lw in self.layers:
             u = gemma_rms_norm(x, lw.in_norm_w, eps=self.rms_norm_eps)
             if lw.is_full_attn:
-                assert lw.q_proj_w is not None and lw.k_proj_w is not None and lw.v_proj_w is not None
-                assert lw.o_proj_w is not None and lw.q_norm_w is not None and lw.k_norm_w is not None
-                qg = F.linear(u, lw.q_proj_w).view(bsz, self.num_heads, 2 * self.head_dim)
+                assert lw.q_norm_w is not None and lw.k_norm_w is not None
+                qg = _lin_or_nvfp4(u, lw.q_proj_w, lw.q_proj_nvfp4).view(bsz, self.num_heads, 2 * self.head_dim)
                 q_raw, gate = qg.chunk(2, dim=-1)
-                k_raw = F.linear(u, lw.k_proj_w).view(bsz, self.num_kv_heads, self.head_dim)
-                v_raw = F.linear(u, lw.v_proj_w).view(bsz, self.num_kv_heads, self.head_dim).contiguous()
+                k_raw = _lin_or_nvfp4(u, lw.k_proj_w, lw.k_proj_nvfp4).view(bsz, self.num_kv_heads, self.head_dim)
+                v_raw = _lin_or_nvfp4(u, lw.v_proj_w, lw.v_proj_nvfp4).view(bsz, self.num_kv_heads, self.head_dim).contiguous()
 
                 qn = gemma_rms_norm(q_raw.contiguous(), lw.q_norm_w, eps=self.rms_norm_eps)
                 kn = gemma_rms_norm(k_raw.contiguous(), lw.k_norm_w, eps=self.rms_norm_eps)
@@ -1195,7 +1331,7 @@ class _FishQwen35Backbone:
                 )
                 ao_flat = ao.reshape(bsz, q_total)
                 gated = (ao_flat.float() * torch.sigmoid(gate.reshape(bsz, q_total).float())).to(self.dtype)
-                attn_delta = F.linear(gated, lw.o_proj_w)
+                attn_delta = _lin_or_nvfp4(gated, lw.o_proj_w, lw.o_proj_nvfp4)
             else:
                 assert lw.in_qkv_w is not None and lw.in_z_w is not None and lw.in_b_w is not None and lw.in_a_w is not None
                 assert lw.conv1d_w is not None and lw.g_decay is not None and lw.dt_bias is not None
@@ -1833,6 +1969,13 @@ class FishRealtimeRunner:
             encode_text_fn = lambda s: [int(i) for i in tk.encode(s, add_special_tokens=False).ids]
             decode_tokens_fn = lambda ids: tk.decode([int(i) for i in ids], skip_special_tokens=False)
 
+        def _fish_dtype_for(name: str, src_dt: torch.dtype) -> torch.dtype:
+            if name.endswith(".weight_scale") or src_dt == getattr(torch, "float8_e4m3fn", None):
+                return src_dt
+            if name.endswith(".weight_global_scale") or name.endswith(".weight_scale_2"):
+                return torch.float32
+            return target_dtype if src_dt.is_floating_point else src_dt
+
         stamp("DMA-streaming Fish Realtime1-Mini Thinker (40L Qwen3.5-MoE + 32L Causal Audio Encoder)")
         with PinnedBulkLoader(dev) as bulk:
             # Skip `mtp.*` 783 tensors unless explicitly needed (saves ~1.65 GiB VRAM & load I/O)
@@ -1843,7 +1986,7 @@ class FishRealtimeRunner:
                 raw, _ = bulk.load_sharded_dir_to_device(
                     folder,
                     keys=keep_keys,
-                    dtype_for=lambda _n, src_dt: target_dtype if src_dt.is_floating_point else src_dt,
+                    dtype_for=_fish_dtype_for,
                 )
             else:
                 st_p = folder / "model.safetensors"
@@ -1852,7 +1995,7 @@ class FishRealtimeRunner:
                 raw, _ = bulk.load_tensors_to_device(
                     st_p,
                     keep_keys,
-                    dtype_for=lambda _n, src_dt: target_dtype if src_dt.is_floating_point else src_dt,
+                    dtype_for=_fish_dtype_for,
                 )
 
             mel_fe = FishLogMelFrontend(

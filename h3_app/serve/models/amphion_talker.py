@@ -286,10 +286,30 @@ class AmphionTalkerBridge:
         # 1. Prefer co-resident S2-Pro in h3-serve when available (bit-exact zero-shot voice cloning!)
         if self._supervisor is not None:
             lease = None
+            target_mid: str | None = None
             try:
-                if self._s2pro_model_id in getattr(self._supervisor, "_specs", {}):
-                    lease = self._supervisor.acquire_lease(self._s2pro_model_id)
-            except Exception:
+                if hasattr(self._supervisor, "registered_models"):
+                    reg = list(self._supervisor.registered_models())
+                else:
+                    reg = list(getattr(self._supervisor, "_specs", {}).keys())
+                if self._s2pro_model_id in reg:
+                    target_mid = self._s2pro_model_id
+                else:
+                    for cand in reg:
+                        low = str(cand).lower()
+                        if "s2-pro" in low or "s2pro" in low:
+                            target_mid = cand
+                            break
+                if target_mid is not None:
+                    lease = self._supervisor.acquire_lease(target_mid)
+                else:
+                    print(
+                        f"[amphion-talker] Co-resident S2-Pro ({self._s2pro_model_id!r}) not registered on supervisor "
+                        f"(registered: {reg}); falling back to DotsTalker.",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[amphion-talker] Could not acquire S2-Pro lease ({target_mid!r}): {exc}", flush=True)
                 lease = None
             if lease is not None:
                 try:

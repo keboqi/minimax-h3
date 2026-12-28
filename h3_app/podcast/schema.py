@@ -343,6 +343,9 @@ _FISH_REALTIME_MODEL_ALIASES = {
     "fish-realtime1-mini": FISH_REALTIME_DEFAULT_MODEL,
     "fishaudio/realtime1-mini": FISH_REALTIME_DEFAULT_MODEL,
     "fishaudio/realtime1-mini-thinker": FISH_REALTIME_DEFAULT_MODEL,
+    "realtime1-mini-nvfp4": "prithivMLmods/realtime1-mini-thinker-NVFP4",
+    "realtime1-mini-thinker-nvfp4": "prithivMLmods/realtime1-mini-thinker-NVFP4",
+    "prithivmlmods/realtime1-mini-thinker-nvfp4": "prithivMLmods/realtime1-mini-thinker-NVFP4",
 }
 
 

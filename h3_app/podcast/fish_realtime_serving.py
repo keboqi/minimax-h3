@@ -86,10 +86,16 @@ _UNSPEAKABLE_TAGS = ("think", "tool", "function", "parameter")
 _SPEAKER_PREFIX_RE = re.compile(r"^\s*(?:host\s*[ab]|speaker\s*\d+|assistant)\s*[:：]\s*", re.IGNORECASE)
 _MD_DECORATION_RE = re.compile(r"[*_`#]+")
 
+FISH_REALTIME_THINKER_NVFP4_HF_REPO = "prithivMLmods/realtime1-mini-thinker-NVFP4"
+
 FISH_REALTIME_MODEL_PRESETS: tuple[dict[str, str], ...] = (
     {
+        "id": FISH_REALTIME_THINKER_NVFP4_HF_REPO,
+        "label": "Fish Audio Realtime1-Mini NVFP4 (Thinker 35B-A3B NVFP4 + S2-Pro + ATD · ~38 GiB)",
+    },
+    {
         "id": FISH_REALTIME_THINKER_HF_REPO,
-        "label": "Fish Audio Realtime1-Mini (Thinker 35B-A3B + S2-Pro + ATD · ~90 GiB BF16)",
+        "label": "Fish Audio Realtime1-Mini BF16 (Thinker 35B-A3B BF16 + S2-Pro + ATD · ~90 GiB)",
     },
 )
 
@@ -995,7 +1001,14 @@ class ManagedFishRealtimeServer:
         self.sleeping = False
         self._sleep_enabled = False
         self._h3_serve_url: str | None = None
+        self._loaded_model_id: str | None = None
         self.s2pro_server: s2pro_serving.S2ProServer | None = None
+
+    def _active_model_id(self) -> str:
+        raw = str(getattr(self.config, "model_path", "") or "").strip()
+        if raw and not Path(raw).is_dir():
+            return raw
+        return self._loaded_model_id or FISH_REALTIME_THINKER_HF_REPO
 
     def running(self) -> bool:
         if self._h3_serve_url is not None:
@@ -1003,7 +1016,30 @@ class ManagedFishRealtimeServer:
         return False
 
     def _thinker_healthy(self, timeout: float = 2.0) -> bool:
-        base = self._h3_serve_url or fish_http_base_url(self.config.endpoint_url, self.config.port)
+        if not self.config.endpoint_url:
+            if not self._h3_serve_url:
+                return False
+            try:
+                resp = requests.get(f"{self._h3_serve_url}/v1/models", timeout=timeout)
+                if resp.status_code != 200:
+                    return False
+                data = resp.json()
+                entries = data.get("data") if isinstance(data, dict) else None
+                if not isinstance(entries, list):
+                    return False
+                want_id = self._active_model_id()
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("kind") == "fish_realtime" or item.get("id") == want_id:
+                        state = str(item.get("state") or "").lower()
+                        if state in {"sleeping", "unloaded"} or item.get("sleeping") is True:
+                            return False
+                        return True
+                return False
+            except Exception:
+                return False
+        base = fish_http_base_url(self.config.endpoint_url, self.config.port)
         for path in ("/v1/models", "/health"):
             try:
                 if requests.get(f"{base}{path}", timeout=timeout).ok:
@@ -1095,12 +1131,15 @@ class ManagedFishRealtimeServer:
                 remote=False,
             )
             mgr = shared_h3_serve(self.runtime)
-            report("Loading Fish Realtime1-Mini Thinker into unified h3-serve…")
+            target_mid = self._active_model_id()
+            is_nvfp4 = "nvfp4" in target_mid.lower() or "fp4" in str(thinker_dir).lower()
+            est_mib = (26.5 if is_nvfp4 else 69.5) * 1024.0
+            report(f"Loading Fish Realtime1-Mini Thinker ({target_mid}) into unified h3-serve…")
             mgr.ensure_model_ready(
-                model_id=FISH_REALTIME_THINKER_HF_REPO,
+                model_id=target_mid,
                 kind="fish_realtime",
                 model_path=thinker_dir,
-                estimated_footprint_mib=69.5 * 1024.0,
+                estimated_footprint_mib=est_mib,
                 options={
                     "atd_model_path": str(atd_dir),
                     "max_seq_len": int(ctx_tokens),
@@ -1110,6 +1149,7 @@ class ManagedFishRealtimeServer:
                 progress=report,
                 require_triton=False,
             )
+            self._loaded_model_id = target_mid
             self._h3_serve_url = mgr.base_url
             _set_active_thinker_url(mgr.base_url)
             report("Loading co-resident Fish Audio S2-Pro TTS in unified h3-serve…")
@@ -1124,7 +1164,7 @@ class ManagedFishRealtimeServer:
                 from h3_app.serve.client import shared_h3_serve
 
                 mgr = shared_h3_serve(self.runtime)
-                mgr.sleep_model(FISH_REALTIME_THINKER_HF_REPO)
+                mgr.sleep_model(self._active_model_id())
                 if self.s2pro_server is not None:
                     mgr.sleep_model(s2pro_serving.S2_PRO_HF_REPO)
                 self.sleeping = True
@@ -1143,7 +1183,7 @@ class ManagedFishRealtimeServer:
                 from h3_app.serve.client import shared_h3_serve
 
                 mgr = shared_h3_serve(self.runtime)
-                mgr.wake_model(FISH_REALTIME_THINKER_HF_REPO)
+                mgr.wake_model(self._active_model_id())
                 if self.s2pro_server is not None:
                     mgr.wake_model(s2pro_serving.S2_PRO_HF_REPO)
                 self.sleeping = False
@@ -1160,9 +1200,10 @@ class ManagedFishRealtimeServer:
                 try:
                     from h3_app.serve.client import shared_h3_serve
 
-                    shared_h3_serve(self.runtime).unload_model(FISH_REALTIME_THINKER_HF_REPO)
+                    shared_h3_serve(self.runtime).unload_model(self._active_model_id())
                 except Exception:
                     pass
+                self._loaded_model_id = None
             if self.s2pro_server is not None:
                 self.s2pro_server.stop()
                 if active_s2pro_server() is self.s2pro_server:
