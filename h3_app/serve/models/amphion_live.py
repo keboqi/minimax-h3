@@ -354,6 +354,12 @@ class AmphionLiveRunner:
         self._sleeping = False
         self._active_requests = 0
         self._total_turns = 0
+        # Reusable 1-element device buffers to avoid per-token H2D allocations in `_decode_step`
+        self._dec_tok = torch.zeros((1,), dtype=torch.long, device=device)
+        self._dec_slot = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._dec_pos = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._dec_pos_long = torch.zeros((1,), dtype=torch.long, device=device)
+        self._dec_seq = torch.zeros((1,), dtype=torch.int32, device=device)
         self._free_slots: deque[int] = deque(range(self.max_sessions))
 
     def _alloc_gdn_states(self, device: torch.device) -> None:
@@ -473,6 +479,11 @@ class AmphionLiveRunner:
                 self.talker.wake_up()
             self.kv_pool.restore_initial(self.device)
             self._alloc_gdn_states(self.device)
+            self._dec_tok = self._dec_tok.to(self.device)
+            self._dec_slot = self._dec_slot.to(self.device)
+            self._dec_pos = self._dec_pos.to(self.device)
+            self._dec_pos_long = self._dec_pos_long.to(self.device)
+            self._dec_seq = self._dec_seq.to(self.device)
             cuda_sync(self.device)
             with self._state_lock:
                 self._sleeping = False
@@ -776,14 +787,16 @@ class AmphionLiveRunner:
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
-        if self.num_attn_layers > 0:
-            self.kv_pool.ensure_slot_tokens(slot, pos + 1)
-        tok_t = torch.tensor([token_id], dtype=torch.long, device=self.device)
-        h = F.embedding(tok_t, self.embed_tokens_w)  # [1, H]
-        active_slots = torch.tensor([slot], dtype=torch.int32, device=self.device)
-        positions = torch.tensor([pos], dtype=torch.int32, device=self.device)
-        pos_long = torch.tensor([pos], dtype=torch.long, device=self.device)
-        seq_lens = torch.tensor([pos + 1], dtype=torch.int32, device=self.device)
+        self._dec_tok.fill_(int(token_id))
+        self._dec_slot.fill_(int(slot))
+        self._dec_pos.fill_(int(pos))
+        self._dec_pos_long.fill_(int(pos))
+        self._dec_seq.fill_(int(pos) + 1)
+        h = F.embedding(self._dec_tok, self.embed_tokens_w)  # [1, H]
+        active_slots = self._dec_slot
+        positions = self._dec_pos
+        pos_long = self._dec_pos_long
+        seq_lens = self._dec_seq
 
         for layer in self.layers:
             normed = self._rmsnorm(h, layer.input_norm_w)
@@ -880,6 +893,8 @@ class AmphionLiveRunner:
                 out_ids: list[int] = []
                 control_ids = {self.cfg.eos_token_id}
                 try:
+                    if self.num_attn_layers > 0:
+                        self.kv_pool.ensure_slot_tokens(slot, prompt_len + max_gen)
                     logits = self._prefill(embeds, slot=slot)
                     for step in range(max_gen):
                         if cancel_event is not None and cancel_event.is_set():
@@ -945,6 +960,20 @@ class AmphionLiveRunner:
             return f"{system_prompt}\n{user_msg}".strip() or "Hello"
 
         _THINK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
+        _CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?。！？\n])\s+|(?<=[,;—:])\s+")
+
+        def _split_speakable_clauses(full_text: str) -> list[str]:
+            """Split a reply into natural low-latency speakable clauses (first clause short for fast TTFA)."""
+            parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(full_text.strip()) if p.strip()]
+            if not parts:
+                return []
+            merged: list[str] = []
+            for p in parts:
+                if merged and len(merged[-1]) < (28 if len(merged) == 1 else 64):
+                    merged[-1] = f"{merged[-1]} {p}"
+                else:
+                    merged.append(p)
+            return merged
 
         async def _emit_reply(user_msg: str, max_tok: int = 96) -> None:
             nonlocal turns
@@ -960,17 +989,41 @@ class AmphionLiveRunner:
             if reply_text:
                 history_notes.append(reply_text)
                 await ws.send_text(json.dumps({"type": "reply.text", "delta": reply_text}))
-                wav_48k = await asyncio.to_thread(
-                    self.talker.synthesize_pcm_48k,
-                    reply_text,
-                    voice_cond,
-                )
-                if wav_48k is not None and wav_48k.size > 0:
-                    pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
-                    for off in range(0, pcm16.size, PATCH_SAMPLES_48K):
-                        chunk = pcm16[off : off + PATCH_SAMPLES_48K]
-                        if chunk.size > 0:
-                            await ws.send_bytes(chunk.tobytes())
+                # Stream 48 kHz PCM16 chunks to the WebSocket immediately as S2-Pro generates them (low TTFA!)
+                loop = asyncio.get_running_loop()
+                chunk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+                clauses = _split_speakable_clauses(reply_text)
+
+                def _produce_audio() -> None:
+                    try:
+                        pcm_tail = np.zeros(0, dtype=np.int16)
+                        for clause in clauses:
+                            for wav_48k in self.talker.synthesize_stream_48k(clause, voice_cond):
+                                if wav_48k is None or wav_48k.size == 0:
+                                    continue
+                                pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
+                                buf = np.concatenate((pcm_tail, pcm16)) if pcm_tail.size else pcm16
+                                off = 0
+                                while off + PATCH_SAMPLES_48K <= buf.size:
+                                    loop.call_soon_threadsafe(
+                                        chunk_q.put_nowait,
+                                        buf[off : off + PATCH_SAMPLES_48K].tobytes(),
+                                    )
+                                    off += PATCH_SAMPLES_48K
+                                pcm_tail = buf[off:]
+                        if pcm_tail.size > 0:
+                            loop.call_soon_threadsafe(chunk_q.put_nowait, pcm_tail.tobytes())
+                    finally:
+                        loop.call_soon_threadsafe(chunk_q.put_nowait, None)
+
+                prod_thread = threading.Thread(target=_produce_audio, daemon=True)
+                prod_thread.start()
+                while True:
+                    pcm_bytes = await chunk_q.get()
+                    if pcm_bytes is None:
+                        break
+                    await ws.send_bytes(pcm_bytes)
+                prod_thread.join(timeout=1.0)
             elapsed_ms = round((time.monotonic() - t_turn) * 1000.0, 1)
             await ws.send_text(json.dumps({"type": "reply.done", "tokens": res["tokens"]}))
             await ws.send_text(

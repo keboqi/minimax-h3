@@ -271,19 +271,19 @@ class AmphionTalkerBridge:
         xvec = self._dots.extract_speaker_embedding(arr) if self._dots is not None else None
         return VoiceConditioning(ref_wav_bytes=wav_bytes, ref_pcm_16k=arr, xvec=xvec)
 
-    def synthesize_pcm_48k(
+    def synthesize_stream_48k(
         self,
         text: str,
         voice_cond: Optional[VoiceConditioning] = None,
         *,
         cancel_event: Optional[threading.Event] = None,
-    ) -> np.ndarray:
-        """Synthesize `text` into 48 kHz mono float32 waveform using Dots.TTS or co-resident S2-Pro."""
+    ):
+        """Yield 48 kHz mono float32 waveform chunks as soon as S2-Pro (or Dots.TTS) produces them."""
         clean = str(text or "").strip()
         if not clean:
-            return np.zeros(0, dtype=np.float32)
+            return
 
-        # 1. Prefer co-resident S2-Pro in h3-serve when available (bit-exact zero-shot voice cloning!)
+        # 1. Prefer co-resident S2-Pro in h3-serve when available (bit-exact streaming zero-shot voice cloning!)
         if self._supervisor is not None:
             lease = None
             target_mid: str | None = None
@@ -319,21 +319,27 @@ class AmphionTalkerBridge:
                         if (voice_cond is not None and voice_cond.ref_wav_bytes)
                         else None
                     )
+                    max_tok = min(1024, max(128, len(clean) * 8))
                     if hasattr(runner, "synthesize_stream"):
-                        chunks = [
-                            np.asarray(c, dtype=np.float32).reshape(-1)
-                            for c in runner.synthesize_stream(
-                                text=clean,
-                                references=refs,
-                                cancel_event=cancel_event,
-                            )
-                        ]
-                        arr = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
                         sr = int(getattr(runner, "sample_rate", DEFAULT_DAC_SAMPLE_RATE))
-                    elif hasattr(runner, "synthesize_wav"):
+                        for chunk in runner.synthesize_stream(
+                            text=clean,
+                            references=refs,
+                            max_new_tokens=max_tok,
+                            cancel_event=cancel_event,
+                        ):
+                            arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+                            if arr.size == 0:
+                                continue
+                            if sr != TALKER_OUTPUT_SR:
+                                arr = resample_1d(arr, sr, TALKER_OUTPUT_SR)
+                            yield arr
+                        return
+                    if hasattr(runner, "synthesize_wav"):
                         wav_bytes = runner.synthesize_wav(
                             text=clean,
                             references=refs,
+                            max_new_tokens=max_tok,
                             response_format="wav",
                             cancel_event=cancel_event,
                         )
@@ -347,7 +353,9 @@ class AmphionTalkerBridge:
                         arr = np.asarray(wav_np, dtype=np.float32).reshape(-1)
                     if int(sr) != TALKER_OUTPUT_SR and arr.size > 0:
                         arr = resample_1d(arr, int(sr), TALKER_OUTPUT_SR)
-                    return arr
+                    if arr.size > 0:
+                        yield arr
+                    return
                 except Exception as exc:
                     print(f"[amphion-talker] Co-resident S2-Pro synthesis failed: {exc}", flush=True)
                 finally:
@@ -355,9 +363,20 @@ class AmphionTalkerBridge:
 
         # 2. Native DotsTalkerRunner when loaded
         if self._dots is not None:
-            return self._dots.synthesize_pcm_48k(clean, voice_cond=voice_cond, cancel_event=cancel_event)
+            arr = self._dots.synthesize_pcm_48k(clean, voice_cond=voice_cond, cancel_event=cancel_event)
+            if arr.size > 0:
+                yield arr
 
-        return np.zeros(0, dtype=np.float32)
+    def synthesize_pcm_48k(
+        self,
+        text: str,
+        voice_cond: Optional[VoiceConditioning] = None,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> np.ndarray:
+        """Synthesize `text` into 48 kHz mono float32 waveform using co-resident S2-Pro or Dots.TTS."""
+        chunks = list(self.synthesize_stream_48k(text, voice_cond=voice_cond, cancel_event=cancel_event))
+        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
     def sleep(self) -> None:
         if self._dots is not None:
