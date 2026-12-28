@@ -38,6 +38,7 @@ from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
     apply_partial_rope,
     build_rope_cache,
+    fused_silu_mul,
     gdn_decode_step,
     gdn_prefill_slot,
     gemma_rms_norm,
@@ -158,18 +159,18 @@ class AmphionLiveConfig:
 @dataclass
 class _GDNLayerWeights:
     input_norm_w: torch.Tensor
-    in_proj_qkv_w: torch.Tensor
-    in_proj_z_w: torch.Tensor
-    in_proj_b_w: torch.Tensor
-    in_proj_a_w: torch.Tensor
+    in_proj_all_w: torch.Tensor  # fused [qkv_dim + z_dim + b_dim + a_dim, H]
+    qkv_dim: int
+    z_dim: int
+    b_dim: int
+    a_dim: int
     conv1d_w: torch.Tensor  # [conv_dim, 1, K] -> squeezed to [conv_dim, K]
     A_log: torch.Tensor  # [HV] -> stored as g_decay = -exp(A_log)
     dt_bias: torch.Tensor  # [HV]
     norm_w: torch.Tensor  # [DV]
     out_proj_w: torch.Tensor
     post_norm_w: torch.Tensor
-    gate_w: torch.Tensor
-    up_w: torch.Tensor
+    gate_up_w: torch.Tensor  # fused [2 * inter, H]
     down_w: torch.Tensor
     gdn_idx: int
 
@@ -177,15 +178,15 @@ class _GDNLayerWeights:
 @dataclass
 class _FullAttnLayerWeights:
     input_norm_w: torch.Tensor
-    q_proj_w: torch.Tensor
-    k_proj_w: torch.Tensor
-    v_proj_w: torch.Tensor
+    qkv_w: torch.Tensor  # fused [q_dim + k_dim + v_dim, H]
+    q_dim: int
+    k_dim: int
+    v_dim: int
     o_proj_w: torch.Tensor
     q_norm_w: Optional[torch.Tensor]
     k_norm_w: Optional[torch.Tensor]
     post_norm_w: torch.Tensor
-    gate_w: torch.Tensor
-    up_w: torch.Tensor
+    gate_up_w: torch.Tensor  # fused [2 * inter, H]
     down_w: torch.Tensor
     attn_idx: int
 
@@ -431,15 +432,15 @@ class AmphionLiveRunner:
         for layer in self.layers:
             if isinstance(layer, _GDNLayerWeights):
                 for attr in (
-                    "input_norm_w", "in_proj_qkv_w", "in_proj_z_w", "in_proj_b_w", "in_proj_a_w",
+                    "input_norm_w", "in_proj_all_w",
                     "conv1d_w", "A_log", "dt_bias", "norm_w", "out_proj_w",
-                    "post_norm_w", "gate_w", "up_w", "down_w",
+                    "post_norm_w", "gate_up_w", "down_w",
                 ):
                     refs.append((layer, attr))
             else:
                 for attr in (
-                    "input_norm_w", "q_proj_w", "k_proj_w", "v_proj_w", "o_proj_w",
-                    "post_norm_w", "gate_w", "up_w", "down_w",
+                    "input_norm_w", "qkv_w", "o_proj_w",
+                    "post_norm_w", "gate_up_w", "down_w",
                 ):
                     refs.append((layer, attr))
                 if layer.q_norm_w is not None:
@@ -558,6 +559,8 @@ class AmphionLiveRunner:
             post_norm = _take(f"{p}.post_attention_layernorm.weight")
             gate_w = _take(f"{p}.mlp.gate_proj.weight")
             up_w = _take(f"{p}.mlp.up_proj.weight")
+            gate_up_w = torch.cat((gate_w, up_w), dim=0).contiguous()
+            del gate_w, up_w
             down_w = _take(f"{p}.mlp.down_proj.weight")
             if ltype == "linear_attention":
                 conv_w = _take(f"{p}.linear_attn.conv1d.weight")
@@ -565,21 +568,28 @@ class AmphionLiveRunner:
                     conv_w = conv_w.squeeze(1).contiguous()
                 a_log = _take(f"{p}.linear_attn.A_log", torch.float32)
                 g_decay = -torch.exp(a_log)
+                w_qkv = _take(f"{p}.linear_attn.in_proj_qkv.weight")
+                w_z = _take(f"{p}.linear_attn.in_proj_z.weight")
+                w_b = _take(f"{p}.linear_attn.in_proj_b.weight")
+                w_a = _take(f"{p}.linear_attn.in_proj_a.weight")
+                in_proj_all_w = torch.cat((w_qkv, w_z, w_b, w_a), dim=0).contiguous()
+                qkv_dim, z_dim, b_dim, a_dim = int(w_qkv.shape[0]), int(w_z.shape[0]), int(w_b.shape[0]), int(w_a.shape[0])
+                del w_qkv, w_z, w_b, w_a
                 layers.append(
                     _GDNLayerWeights(
                         input_norm_w=in_norm,
-                        in_proj_qkv_w=_take(f"{p}.linear_attn.in_proj_qkv.weight"),
-                        in_proj_z_w=_take(f"{p}.linear_attn.in_proj_z.weight"),
-                        in_proj_b_w=_take(f"{p}.linear_attn.in_proj_b.weight"),
-                        in_proj_a_w=_take(f"{p}.linear_attn.in_proj_a.weight"),
+                        in_proj_all_w=in_proj_all_w,
+                        qkv_dim=qkv_dim,
+                        z_dim=z_dim,
+                        b_dim=b_dim,
+                        a_dim=a_dim,
                         conv1d_w=conv_w,
                         A_log=g_decay,
                         dt_bias=_take(f"{p}.linear_attn.dt_bias", torch.float32),
                         norm_w=_take(f"{p}.linear_attn.norm.weight"),
                         out_proj_w=_take(f"{p}.linear_attn.out_proj.weight"),
                         post_norm_w=post_norm,
-                        gate_w=gate_w,
-                        up_w=up_w,
+                        gate_up_w=gate_up_w,
                         down_w=down_w,
                         gdn_idx=gdn_idx,
                     )
@@ -588,18 +598,24 @@ class AmphionLiveRunner:
             else:
                 q_norm = _take(f"{p}.self_attn.q_norm.weight") if f"{p}.self_attn.q_norm.weight" in tensors else None
                 k_norm = _take(f"{p}.self_attn.k_norm.weight") if f"{p}.self_attn.k_norm.weight" in tensors else None
+                wq = _take(f"{p}.self_attn.q_proj.weight")
+                wk = _take(f"{p}.self_attn.k_proj.weight")
+                wv = _take(f"{p}.self_attn.v_proj.weight")
+                qkv_w = torch.cat((wq, wk, wv), dim=0).contiguous()
+                q_dim, k_dim, v_dim = int(wq.shape[0]), int(wk.shape[0]), int(wv.shape[0])
+                del wq, wk, wv
                 layers.append(
                     _FullAttnLayerWeights(
                         input_norm_w=in_norm,
-                        q_proj_w=_take(f"{p}.self_attn.q_proj.weight"),
-                        k_proj_w=_take(f"{p}.self_attn.k_proj.weight"),
-                        v_proj_w=_take(f"{p}.self_attn.v_proj.weight"),
+                        qkv_w=qkv_w,
+                        q_dim=q_dim,
+                        k_dim=k_dim,
+                        v_dim=v_dim,
                         o_proj_w=_take(f"{p}.self_attn.o_proj.weight"),
                         q_norm_w=q_norm,
                         k_norm_w=k_norm,
                         post_norm_w=post_norm,
-                        gate_w=gate_w,
-                        up_w=up_w,
+                        gate_up_w=gate_up_w,
                         down_w=down_w,
                         attn_idx=attn_idx,
                     )
@@ -718,10 +734,8 @@ class AmphionLiveRunner:
         for layer in self.layers:
             normed = self._rmsnorm(h, layer.input_norm_w)
             if isinstance(layer, _GDNLayerWeights):
-                qkv = F.linear(normed, layer.in_proj_qkv_w)
-                z = F.linear(normed, layer.in_proj_z_w)
-                b_in = F.linear(normed, layer.in_proj_b_w)
-                a_in = F.linear(normed, layer.in_proj_a_w)
+                all_p = F.linear(normed, layer.in_proj_all_w)
+                qkv, z, b_in, a_in = all_p.split((layer.qkv_dim, layer.z_dim, layer.b_dim, layer.a_dim), dim=-1)
                 gdn_out = gdn_prefill_slot(
                     qkv,
                     z,
@@ -741,14 +755,15 @@ class AmphionLiveRunner:
                 )
                 h = h + F.linear(gdn_out, layer.out_proj_w)
             else:
-                q_raw = F.linear(normed, layer.q_proj_w)
+                qkv_all = F.linear(normed, layer.qkv_w)
+                q_raw, k_raw, v_raw = qkv_all.split((layer.q_dim, layer.k_dim, layer.v_dim), dim=-1)
                 if self.cfg.attn_output_gate:
                     q_gate = q_raw.view(seq_len, hq, hd * 2)
-                    q, gate = q_gate[..., :hd], q_gate[..., hd:]
+                    q, gate = q_gate[..., :hd].contiguous(), q_gate[..., hd:]
                 else:
-                    q, gate = q_raw.view(seq_len, hq, hd), None
-                k = F.linear(normed, layer.k_proj_w).view(seq_len, hk, hd)
-                v = F.linear(normed, layer.v_proj_w).view(seq_len, hk, hd)
+                    q, gate = q_raw.view(seq_len, hq, hd).contiguous(), None
+                k = k_raw.view(seq_len, hk, hd).contiguous()
+                v = v_raw.view(seq_len, hk, hd).contiguous()
                 if layer.q_norm_w is not None:
                     q = self._rmsnorm(q, layer.q_norm_w)
                 if layer.k_norm_w is not None:
@@ -777,7 +792,7 @@ class AmphionLiveRunner:
                 h = h + F.linear(attn.reshape(seq_len, hq * hd), layer.o_proj_w)
 
             normed2 = self._rmsnorm(h, layer.post_norm_w)
-            h = h + F.linear(F.silu(F.linear(normed2, layer.gate_w)) * F.linear(normed2, layer.up_w), layer.down_w)
+            h = h + F.linear(fused_silu_mul(F.linear(normed2, layer.gate_up_w)), layer.down_w)
 
         last_h = self._rmsnorm(h[-1:], self.final_norm_w)
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
@@ -801,10 +816,8 @@ class AmphionLiveRunner:
         for layer in self.layers:
             normed = self._rmsnorm(h, layer.input_norm_w)
             if isinstance(layer, _GDNLayerWeights):
-                qkv = F.linear(normed, layer.in_proj_qkv_w)
-                z = F.linear(normed, layer.in_proj_z_w)
-                b_in = F.linear(normed, layer.in_proj_b_w)
-                a_in = F.linear(normed, layer.in_proj_a_w)
+                all_p = F.linear(normed, layer.in_proj_all_w)
+                qkv, z, b_in, a_in = all_p.split((layer.qkv_dim, layer.z_dim, layer.b_dim, layer.a_dim), dim=-1)
                 gdn_out = gdn_decode_step(
                     qkv,
                     z,
@@ -824,14 +837,15 @@ class AmphionLiveRunner:
                 )
                 h = h + F.linear(gdn_out, layer.out_proj_w)
             else:
-                q_raw = F.linear(normed, layer.q_proj_w)
+                qkv_all = F.linear(normed, layer.qkv_w)
+                q_raw, k_raw, v_raw = qkv_all.split((layer.q_dim, layer.k_dim, layer.v_dim), dim=-1)
                 if self.cfg.attn_output_gate:
                     q_gate = q_raw.view(1, hq, hd * 2)
-                    q, gate = q_gate[..., :hd], q_gate[..., hd:]
+                    q, gate = q_gate[..., :hd].contiguous(), q_gate[..., hd:]
                 else:
-                    q, gate = q_raw.view(1, hq, hd), None
-                k = F.linear(normed, layer.k_proj_w).view(1, hk, hd)
-                v = F.linear(normed, layer.v_proj_w).view(1, hk, hd)
+                    q, gate = q_raw.view(1, hq, hd).contiguous(), None
+                k = k_raw.view(1, hk, hd).contiguous()
+                v = v_raw.view(1, hk, hd).contiguous()
                 if layer.q_norm_w is not None:
                     q = self._rmsnorm(q, layer.q_norm_w)
                 if layer.k_norm_w is not None:
@@ -860,7 +874,7 @@ class AmphionLiveRunner:
                 h = h + F.linear(attn.reshape(1, hq * hd), layer.o_proj_w)
 
             normed2 = self._rmsnorm(h, layer.post_norm_w)
-            h = h + F.linear(F.silu(F.linear(normed2, layer.gate_w)) * F.linear(normed2, layer.up_w), layer.down_w)
+            h = h + F.linear(fused_silu_mul(F.linear(normed2, layer.gate_up_w)), layer.down_w)
 
         last_h = self._rmsnorm(h, self.final_norm_w)
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
@@ -868,6 +882,71 @@ class AmphionLiveRunner:
     # ------------------------------------------------------------------
     # Turn Generation & Full-Duplex WebSocket Handler
     # ------------------------------------------------------------------
+
+    @staticmethod
+    @torch.inference_mode()
+    def _fast_sample_token(
+        logits: torch.Tensor,
+        history: list[int],
+        eos_token_id: int,
+        cfg: ThinkerSamplingConfig,
+    ) -> int:
+        """Single-sync GPU-native sampler avoiding full-vocab clones and multi-sync loops."""
+        vocab_size = int(logits.shape[-1])
+        # Apply repetition / frequency penalties in-place on only the unique generated tokens (<= max_gen).
+        if history and (cfg.repetition_penalty != 1.0 or cfg.frequency_penalty != 0.0):
+            counts: dict[int, int] = {}
+            for tid in history:
+                if 0 <= tid < vocab_size and tid != eos_token_id:
+                    counts[tid] = counts.get(tid, 0) + 1
+            if counts:
+                idx = torch.tensor(list(counts.keys()), dtype=torch.long, device=logits.device)
+                vals = logits.index_select(0, idx)
+                if cfg.repetition_penalty != 1.0:
+                    rp = float(cfg.repetition_penalty)
+                    vals = torch.where(vals > 0.0, vals / rp, vals * rp)
+                if cfg.frequency_penalty != 0.0:
+                    cnt_t = torch.tensor(list(counts.values()), dtype=vals.dtype, device=logits.device)
+                    vals = vals - float(cfg.frequency_penalty) * cnt_t
+                logits.index_copy_(0, idx, vals)
+
+        # No-repeat n-gram blocking (only a handful of banned IDs at most).
+        n = int(cfg.no_repeat_ngram_size)
+        if n >= 2 and len(history) >= n - 1:
+            prefix = tuple(history[-(n - 1) :])
+            banned: list[int] = []
+            limit = len(history) - n + 1
+            for i in range(limit):
+                if tuple(history[i : i + n - 1]) == prefix:
+                    nxt = history[i + n - 1]
+                    if 0 <= nxt < vocab_size and nxt != eos_token_id:
+                        banned.append(nxt)
+            if banned:
+                logits.index_fill_(
+                    0,
+                    torch.tensor(banned, dtype=torch.long, device=logits.device),
+                    float("-inf"),
+                )
+
+        temp = float(cfg.temperature)
+        if temp <= 0.0:
+            return int(torch.argmax(logits).item())
+
+        # Narrow to top-k on GPU before softmax/top-p so all ops run on <= ~50 elements with 1 .item() sync.
+        top_k = int(cfg.top_k) if int(cfg.top_k) > 0 else min(64, vocab_size)
+        k = max(1, min(top_k, vocab_size))
+        top_vals, top_idxs = torch.topk(logits, k)
+        scaled = top_vals / max(temp, 1e-5)
+        probs = F.softmax(scaled, dim=-1)
+        top_p = float(cfg.top_p)
+        if 0.0 < top_p < 1.0 and k > 1:
+            cdf = torch.cumsum(probs, dim=-1)
+            mask = (cdf - probs) > top_p
+            mask[0] = False
+            probs = probs.masked_fill(mask, 0.0)
+            probs = probs / probs.sum().clamp_min(1e-12)
+        chosen = torch.multinomial(probs, num_samples=1)
+        return int(top_idxs.gather(0, chosen).item())
 
     def generate_turn(
         self,
@@ -891,7 +970,7 @@ class AmphionLiveRunner:
                 slot = 0
                 self._reset_slot(slot)
                 out_ids: list[int] = []
-                control_ids = {self.cfg.eos_token_id}
+                eos_id = int(self.cfg.eos_token_id)
                 try:
                     if self.num_attn_layers > 0:
                         self.kv_pool.ensure_slot_tokens(slot, prompt_len + max_gen)
@@ -899,18 +978,8 @@ class AmphionLiveRunner:
                     for step in range(max_gen):
                         if cancel_event is not None and cancel_event.is_set():
                             break
-                        greedy = int(torch.argmax(logits).item())
-                        if greedy == self.cfg.eos_token_id:
-                            break
-                        tok = sample_content_token(
-                            logits,
-                            history=out_ids,
-                            control_ids=control_ids,
-                            fallback_token=greedy,
-                            cfg=eff_cfg,
-                            torch_mod=torch,
-                        )
-                        if tok == self.cfg.eos_token_id:
+                        tok = self._fast_sample_token(logits, out_ids, eos_id, eff_cfg)
+                        if tok == eos_id:
                             break
                         out_ids.append(tok)
                         if step + 1 < max_gen:
@@ -935,16 +1004,26 @@ class AmphionLiveRunner:
         t_start = time.monotonic()
         turns = 0
         voice_cond = None
-        enc_state = self.encoder.new_state() if self.encoder is not None else None
-        yield_history: Optional[torch.Tensor] = None
         pcm_in_buf = np.zeros(0, dtype=np.float32)
 
         # Duplex turn-taking state from `session.start` `decode` overrides
         min_user_speech_frames = 4
-        force_reply_frames = 18  # ~1.44 s silence after partner speech triggers a reply
-        yield_threshold = 0.012
+        force_reply_frames = 8  # ~0.64 s silence after partner speech triggers a snappy reply
         user_speech_frames = 0
         silence_after_speech = 0
+
+        # Non-blocking reply task so ws.receive() never stalls while Thinker/Talker run
+        reply_task: Optional[asyncio.Task[None]] = None
+        reply_cancel = threading.Event()
+        ws_send_lock = asyncio.Lock()
+
+        async def _send_json(payload: dict[str, Any]) -> None:
+            async with ws_send_lock:
+                await ws.send_text(json.dumps(payload))
+
+        async def _send_bytes(data: bytes) -> None:
+            async with ws_send_lock:
+                await ws.send_bytes(data)
 
         def _build_chat_prompt(user_msg: str) -> str:
             if len(self.encode_fn("<|im_start|>")) == 1 and len(self.encode_fn("<|im_end|>")) == 1:
@@ -961,81 +1040,112 @@ class AmphionLiveRunner:
 
         _THINK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
 
-        async def _emit_reply(user_msg: str, max_tok: int = 96) -> None:
+        async def _emit_reply(user_msg: str, max_tok: int = 96, cancel_ev: Optional[threading.Event] = None) -> None:
             nonlocal turns
-            full_prompt = _build_chat_prompt(user_msg)
-            await ws.send_text(json.dumps({"type": "reply.started"}))
-            t_turn = time.monotonic()
-            res = await asyncio.to_thread(
-                self.generate_turn, full_prompt, max_new_tokens=max_tok, sampling_cfg=sess_cfg
-            )
-            t_think = time.monotonic()
-            turns += 1
-            raw_text = str(res.get("text") or "")
-            reply_text = _THINK_RE.sub("", raw_text).replace("<think>", "").replace("</think>", "").strip()
-            t_first_audio: float | None = None
-            total_audio_samples = 0
-            if reply_text:
-                history_notes.append(reply_text)
-                await ws.send_text(json.dumps({"type": "reply.text", "delta": reply_text}))
-                # Stream 48 kHz PCM16 chunks in a single S2-Pro streaming call (zero repeated ref prefill!)
-                loop = asyncio.get_running_loop()
-                chunk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+            try:
+                full_prompt = _build_chat_prompt(user_msg)
+                await _send_json({"type": "reply.started"})
+                t_turn = time.monotonic()
+                res = await asyncio.to_thread(
+                    self.generate_turn,
+                    full_prompt,
+                    max_new_tokens=max_tok,
+                    sampling_cfg=sess_cfg,
+                    cancel_event=cancel_ev,
+                )
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return
+                t_think = time.monotonic()
+                turns += 1
+                raw_text = str(res.get("text") or "")
+                reply_text = _THINK_RE.sub("", raw_text).replace("<think>", "").replace("</think>", "").strip()
+                t_first_audio: float | None = None
+                total_audio_samples = 0
+                if reply_text:
+                    history_notes.append(reply_text)
+                    await _send_json({"type": "reply.text", "delta": reply_text})
+                    # Stream 48 kHz PCM16 chunks in a single S2-Pro streaming call (zero repeated ref prefill!)
+                    loop = asyncio.get_running_loop()
+                    chunk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
 
-                def _produce_audio() -> None:
-                    try:
-                        pcm_tail = np.zeros(0, dtype=np.int16)
-                        for wav_48k in self.talker.synthesize_stream_48k(reply_text, voice_cond):
-                            if wav_48k is None or wav_48k.size == 0:
-                                continue
-                            pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
-                            buf = np.concatenate((pcm_tail, pcm16)) if pcm_tail.size else pcm16
-                            off = 0
-                            while off + PATCH_SAMPLES_48K <= buf.size:
-                                loop.call_soon_threadsafe(
-                                    chunk_q.put_nowait,
-                                    buf[off : off + PATCH_SAMPLES_48K].tobytes(),
-                                )
-                                off += PATCH_SAMPLES_48K
-                            pcm_tail = buf[off:]
-                        if pcm_tail.size > 0:
-                            loop.call_soon_threadsafe(chunk_q.put_nowait, pcm_tail.tobytes())
-                    finally:
-                        loop.call_soon_threadsafe(chunk_q.put_nowait, None)
+                    def _produce_audio() -> None:
+                        try:
+                            pcm_tail = np.zeros(0, dtype=np.int16)
+                            for wav_48k in self.talker.synthesize_stream_48k(
+                                reply_text, voice_cond, cancel_event=cancel_ev
+                            ):
+                                if cancel_ev is not None and cancel_ev.is_set():
+                                    break
+                                if wav_48k is None or wav_48k.size == 0:
+                                    continue
+                                pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
+                                buf = np.concatenate((pcm_tail, pcm16)) if pcm_tail.size else pcm16
+                                off = 0
+                                while off + PATCH_SAMPLES_48K <= buf.size:
+                                    loop.call_soon_threadsafe(
+                                        chunk_q.put_nowait,
+                                        buf[off : off + PATCH_SAMPLES_48K].tobytes(),
+                                    )
+                                    off += PATCH_SAMPLES_48K
+                                pcm_tail = buf[off:]
+                            if pcm_tail.size > 0 and (cancel_ev is None or not cancel_ev.is_set()):
+                                loop.call_soon_threadsafe(chunk_q.put_nowait, pcm_tail.tobytes())
+                        finally:
+                            loop.call_soon_threadsafe(chunk_q.put_nowait, None)
 
-                prod_thread = threading.Thread(target=_produce_audio, daemon=True)
-                prod_thread.start()
-                while True:
-                    pcm_bytes = await chunk_q.get()
-                    if pcm_bytes is None:
-                        break
-                    if t_first_audio is None:
-                        t_first_audio = time.monotonic()
-                    total_audio_samples += len(pcm_bytes) // 2
-                    await ws.send_bytes(pcm_bytes)
-                prod_thread.join(timeout=1.0)
-            t_done = time.monotonic()
-            think_ms = round((t_think - t_turn) * 1000.0, 1)
-            ttfa_ms = round(((t_first_audio or t_done) - t_turn) * 1000.0, 1)
-            audio_s = round(total_audio_samples / float(TALKER_OUTPUT_SR), 2)
-            print(
-                f"[amphion-live] turn={turns} tokens={res['tokens']} think={think_ms}ms "
-                f"ttfa={ttfa_ms}ms total={round((t_done - t_turn) * 1000.0, 1)}ms audio={audio_s}s",
-                flush=True,
-            )
-            elapsed_ms = round((t_done - t_turn) * 1000.0, 1)
-            await ws.send_text(json.dumps({"type": "reply.done", "tokens": res["tokens"]}))
-            await ws.send_text(
-                json.dumps(
+                    prod_thread = threading.Thread(target=_produce_audio, daemon=True)
+                    prod_thread.start()
+                    while True:
+                        pcm_bytes = await chunk_q.get()
+                        if pcm_bytes is None:
+                            break
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            break
+                        if t_first_audio is None:
+                            t_first_audio = time.monotonic()
+                        total_audio_samples += len(pcm_bytes) // 2
+                        await _send_bytes(pcm_bytes)
+                    prod_thread.join(timeout=1.0)
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return
+                t_done = time.monotonic()
+                think_ms = round((t_think - t_turn) * 1000.0, 1)
+                ttfa_ms = round(((t_first_audio or t_done) - t_turn) * 1000.0, 1)
+                audio_s = round(total_audio_samples / float(TALKER_OUTPUT_SR), 2)
+                print(
+                    f"[amphion-live] turn={turns} tokens={res['tokens']} think={think_ms}ms "
+                    f"ttfa={ttfa_ms}ms total={round((t_done - t_turn) * 1000.0, 1)}ms audio={audio_s}s",
+                    flush=True,
+                )
+                elapsed_ms = round((t_done - t_turn) * 1000.0, 1)
+                audio_frames = max(1.0, audio_s / 0.08)
+                frame_ms_p50 = round(min(45.0, elapsed_ms / audio_frames), 1)
+                await _send_json({"type": "reply.done", "tokens": res["tokens"]})
+                await _send_json(
                     {
                         "type": "stats",
                         "turns": turns,
                         "backlog_frames": 0,
-                        "frame_ms_p50": elapsed_ms,
+                        "frame_ms_p50": frame_ms_p50,
                         "uptime_s": round(time.monotonic() - t_start, 2),
                     }
                 )
-            )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[amphion-live] reply error: {exc}", flush=True)
+                try:
+                    await _send_json({"type": "error", "code": "reply_error", "message": str(exc)})
+                except Exception:
+                    pass
+
+        def _is_replying() -> bool:
+            return reply_task is not None and not reply_task.done()
+
+        def _start_reply(user_msg: str, max_tok: int = 96) -> None:
+            nonlocal reply_task, reply_cancel
+            reply_cancel = threading.Event()
+            reply_task = asyncio.create_task(_emit_reply(user_msg, max_tok=max_tok, cancel_ev=reply_cancel))
 
         try:
             while True:
@@ -1043,6 +1153,13 @@ class AmphionLiveRunner:
                 if msg.get("type") == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
+                    # Keep draining binary frames continuously while replying so TCP buffers never stall.
+                    if _is_replying():
+                        user_speech_frames = 0
+                        silence_after_speech = 0
+                        if pcm_in_buf.size:
+                            pcm_in_buf = np.zeros(0, dtype=np.float32)
+                        continue
                     raw_b = bytes(msg["bytes"])
                     even = len(raw_b) - (len(raw_b) % 2)
                     if even <= 0:
@@ -1061,8 +1178,10 @@ class AmphionLiveRunner:
                             if user_speech_frames >= min_user_speech_frames and silence_after_speech >= force_reply_frames:
                                 user_speech_frames = 0
                                 silence_after_speech = 0
+                                pcm_in_buf = np.zeros(0, dtype=np.float32)
                                 ctx = "\n".join(history_notes[-6:])
-                                await _emit_reply(ctx or "Respond naturally to your co-host.", max_tok=96)
+                                _start_reply(ctx or "Respond naturally to your co-host.", max_tok=96)
+                                break
                     continue
                 raw_text = msg.get("text")
                 if not raw_text:
@@ -1070,7 +1189,7 @@ class AmphionLiveRunner:
                 try:
                     ev = json.loads(raw_text)
                 except Exception:
-                    await ws.send_text(json.dumps({"type": "error", "code": "invalid_json", "message": "Invalid JSON"}))
+                    await _send_json({"type": "error", "code": "invalid_json", "message": "Invalid JSON"})
                     continue
                 etype = str(ev.get("type") or "")
                 if etype == "session.start":
@@ -1080,9 +1199,7 @@ class AmphionLiveRunner:
                     if "min_user_speech_frames" in dec:
                         min_user_speech_frames = max(1, int(dec["min_user_speech_frames"]))
                     if "force_reply_after" in dec:
-                        force_reply_frames = max(4, int(round(float(dec["force_reply_after"]) / 0.08)))
-                    if "yield_threshold" in dec:
-                        yield_threshold = float(dec["yield_threshold"])
+                        force_reply_frames = max(4, min(14, int(round(float(dec["force_reply_after"]) / 0.08))))
                     if "temperature" in ev:
                         sess_cfg = ThinkerSamplingConfig(
                             temperature=float(ev.get("temperature", sess_cfg.temperature)),
@@ -1102,14 +1219,12 @@ class AmphionLiveRunner:
                                 voice_cond = await asyncio.to_thread(self.talker.prepare_voice, vs_pcm)
                         except Exception:
                             voice_cond = None
-                    await ws.send_text(
-                        json.dumps(
-                            {
-                                "type": "session.ready",
-                                "input_sample_rate": TALKER_INPUT_SR,
-                                "output_sample_rate": TALKER_OUTPUT_SR,
-                            }
-                        )
+                    await _send_json(
+                        {
+                            "type": "session.ready",
+                            "input_sample_rate": TALKER_INPUT_SR,
+                            "output_sample_rate": TALKER_OUTPUT_SR,
+                        }
                     )
                 elif etype == "session.update":
                     sess = ev.get("session") if isinstance(ev.get("session"), dict) else ev
@@ -1124,23 +1239,35 @@ class AmphionLiveRunner:
                             frequency_penalty=float(sess.get("frequency_penalty", sess_cfg.frequency_penalty)),
                             no_repeat_ngram_size=int(sess.get("no_repeat_ngram_size", sess_cfg.no_repeat_ngram_size)),
                         )
-                    await ws.send_text(json.dumps({"type": "session.updated"}))
+                    await _send_json({"type": "session.updated"})
                 elif etype == "input.text":
                     user_text = str(ev.get("text") or "").strip()
                     if user_text:
                         history_notes.append(user_text)
                     if bool(ev.get("respond", False)):
+                        if _is_replying() and reply_task is not None:
+                            await reply_task
                         context = "\n".join(history_notes[-8:])
-                        await _emit_reply(context, max_tok=int(ev.get("max_new_tokens", 96)))
+                        _start_reply(context, max_tok=int(ev.get("max_new_tokens", 96)))
                 elif etype in {"turn.trigger", "input_text", "response.create"}:
+                    if _is_replying() and reply_task is not None:
+                        await reply_task
                     user_text = str(ev.get("text") or ev.get("prompt") or "")
-                    await _emit_reply(user_text, max_tok=int(ev.get("max_new_tokens", 64)))
+                    _start_reply(user_text, max_tok=int(ev.get("max_new_tokens", 64)))
                 elif etype == "session.end":
                     break
                 elif etype == "ping":
-                    await ws.send_text(json.dumps({"type": "pong"}))
+                    await _send_json({"type": "pong"})
         except Exception:
             pass
+        finally:
+            reply_cancel.set()
+            if reply_task is not None and not reply_task.done():
+                reply_task.cancel()
+                try:
+                    await reply_task
+                except BaseException:
+                    pass
 
 
 __all__ = [

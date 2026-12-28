@@ -231,9 +231,9 @@
   }
 
   const DEFAULT_HARU_MODELS = [
-    { id: "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", label: "Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)" },
-    { id: "higurashi-ai/Haru-4B", label: "Haru-4B (1 GPU · ~10 GiB · haru_vllm)" },
-    { id: "higurashi-ai/Haru-122B-A10B-Preview", label: "Haru-122B BF16 (4×80 GB GPUs · haru_vllm)" },
+    { id: "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", label: "Haru-122B NVFP4 (1 Blackwell 96 GB GPU · h3-serve)" },
+    { id: "higurashi-ai/Haru-4B", label: "Haru-4B (1 GPU · ~10 GiB · h3-serve)" },
+    { id: "higurashi-ai/Haru-122B-A10B-Preview", label: "Haru-122B BF16 (4×80 GB GPUs · h3-serve)" },
   ];
   const DEFAULT_AMPHION_MODELS = [
     { id: "AmphionLive/AmphionLive-1.0-9B", label: "AmphionLive-1.0 9B (1 GPU · ~28 GiB BF16 / ~26 GiB NF4)" },
@@ -444,7 +444,7 @@
         ? "Fish Realtime1-Mini"
         : (isGeminiLiveBackend(backend)
           ? "Gemini Live 1"
-          : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "vLLM")));
+          : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "h3-serve")));
     const sel = $("retry-takes");
     if (sel) sel.value = noRetry ? "1_no_retry" : String(n);
     const hint = $("retry-takes-hint");
@@ -637,7 +637,7 @@
           ? "Thinker Endpoint URL (blank = local managed fish_realtime1_mini)"
           : (gemLive || gemDuplex
             ? "Custom WebSocket Endpoint (optional · blank = Google Gemini API)"
-            : "Endpoint URL (blank = local managed haru_vllm)"));
+            : "Endpoint URL (blank = local managed h3-serve)"));
     }
     const urlInput = $("serving-url");
     if (urlInput) {
@@ -2221,7 +2221,7 @@
     const prevId = state.sceneIdx > 0 ? scenes[state.sceneIdx - 1].scene_id : null;
     const parCount = Number(state.project.serving?.parallel_scenes || 2);
     $("render-chain-strip").textContent = parCount > 1 && state.project.serving?.backend === "haru_vllm"
-      ? `vLLM-Omni ${parCount}× parallel (${parCount * 2} duplex sessions · 0 extra VRAM) → [20 s Preset Anchor] → ${sc.scene_id} [${effLang}] → 5 PAD + 30 ms fade`
+      ? `h3-serve ${parCount}× parallel (${parCount * 2} duplex sessions · 0 extra VRAM) → [20 s Preset Anchor] → ${sc.scene_id} [${effLang}] → 5 PAD + 30 ms fade`
       : prevId
         ? `[20 s Shared Preset Anchor] + [3.5 s tail of ${prevId}] → ${sc.scene_id} [${effLang}] → 5 mutual PAD frames + 30 ms cosine fade`
         : `[20 s Shared Preset Anchor] (Cold start) → ${sc.scene_id} [${effLang}] → 5 mutual PAD frames + 30 ms cosine fade`;
@@ -4361,7 +4361,7 @@
     await persistProject({ serving: state.project.serving });
     const sessLbl = isAmphionBackend()
       ? "AmphionLive"
-      : (isFishRealtimeBackend() ? "Fish Realtime1-Mini" : "vLLM");
+      : (isFishRealtimeBackend() ? "Fish Realtime1-Mini" : "h3-serve");
     toast(`Batch concurrency set to ${state.project.serving.parallel_scenes}× chapter(s) (${state.project.serving.parallel_scenes * 2} ${sessLbl} sessions).`);
   }));
 

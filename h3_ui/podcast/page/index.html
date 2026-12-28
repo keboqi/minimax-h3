@@ -105,7 +105,7 @@
           </div>
           <div class="vram-stages">
             <div class="vram-row"><span>Step 1–2 · LLM + Voice Design</span><span class="mono">0–24 GB · auto-unloads</span></div>
-            <div class="vram-row"><span id="vram-engine-row-label">Step 3 · Haru (haru_vllm)</span><span class="mono" id="vram-haru-state">evicted</span></div>
+            <div class="vram-row"><span id="vram-engine-row-label">Step 3 · Haru (h3-serve)</span><span class="mono" id="vram-haru-state">evicted</span></div>
             <div class="vram-row"><span>Step 4 · Stem ASR + Stable Audio SFX / BGM</span><span class="mono">6–16 GB · post-evict</span></div>
             <div class="vram-row"><span>Step 5 · 4-Bus Mix &amp; Export</span><span class="mono">CPU · 0 GB</span></div>
           </div>
@@ -135,7 +135,7 @@
             <select id="serving-backend"></select>
           </label>
           <label class="field">
-            <span class="label" id="serving-url-label">Endpoint URL (blank = local managed haru_vllm)</span>
+            <span class="label" id="serving-url-label">Endpoint URL (blank = local managed h3-serve)</span>
             <input type="url" id="serving-url" placeholder="http://127.0.0.1:8098">
           </label>
           <div class="grid-2">
@@ -155,9 +155,9 @@
             <span class="label">Model path / HF repo</span>
             <input type="text" id="serving-model" list="haru-model-presets" placeholder="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">
             <datalist id="haru-model-presets">
-              <option value="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)</option>
-              <option value="higurashi-ai/Haru-4B">Haru-4B (1 GPU · ~10 GiB · haru_vllm)</option>
-              <option value="higurashi-ai/Haru-122B-A10B-Preview">Haru-122B BF16 (4x80 GB · haru_vllm)</option>
+              <option value="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">Haru-122B NVFP4 (1 Blackwell 96 GB GPU · h3-serve)</option>
+              <option value="higurashi-ai/Haru-4B">Haru-4B (1 GPU · ~10 GiB · h3-serve)</option>
+              <option value="higurashi-ai/Haru-122B-A10B-Preview">Haru-122B BF16 (4x80 GB · h3-serve)</option>
               <option value="AmphionLive/AmphionLive-1.0-9B">AmphionLive-1.0 9B (1 GPU · ~28 GiB BF16 / ~26 GiB NF4)</option>
               <option value="AmphionLive/AmphionLive-1.0-4B">AmphionLive-1.0 4B (1 GPU · ~20 GiB BF16 / ~18 GiB NF4)</option>
               <option value="AmphionLive/AmphionLive-1.0-1.7B">AmphionLive-1.0 1.7B (1 GPU · ~15 GiB BF16 / ~13 GiB NF4)</option>
@@ -852,9 +852,9 @@
                   <select id="retry-takes" aria-label="Parallel retake count">
                     <option value="1_no_retry">1 Take (Single generate · no retry)</option>
                     <option value="1" selected>1 Take (Standard · auto-QC retry)</option>
-                    <option value="2">2 Takes in Parallel (4 vLLM sessions · keeps best)</option>
-                    <option value="3">3 Takes in Parallel (6 vLLM sessions · keeps best)</option>
-                    <option value="4">4 Takes in Parallel (8 vLLM sessions · keeps best)</option>
+                    <option value="2">2 Takes in Parallel (4 h3-serve sessions · keeps best)</option>
+                    <option value="3">3 Takes in Parallel (6 h3-serve sessions · keeps best)</option>
+                    <option value="4">4 Takes in Parallel (8 h3-serve sessions · keeps best)</option>
                   </select>
                 </label>
                 <details class="disclosure-inline" id="retry-advanced-drawer">
