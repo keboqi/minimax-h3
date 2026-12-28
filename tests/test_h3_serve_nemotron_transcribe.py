@@ -340,6 +340,9 @@ def test_nemotron_transcribe_diarizer_and_ctc_head_load_sleep_wake(tmp_path: Pat
     spk_bias = torch.full((n_spk,), -4.0)
     spk_bias[0] = 4.0
     perc[f"{dp}.sortformer_modules.single_hidden_to_spks.bias"] = spk_bias
+    # High-resolution 8x subpixel_upsample Conv1d [tf_d * 8, tf_d, 3]
+    perc[f"{dp}.sortformer_modules.subpixel_upsample.weight"] = torch.randn(diar_d * 8, diar_d, 3) * 0.02
+    perc[f"{dp}.sortformer_modules.subpixel_upsample.bias"] = torch.zeros(diar_d * 8)
     perc["perception.encoder.diar_norm.weight"] = torch.ones(n_spk)
     perc["perception.encoder.diar_norm.bias"] = torch.zeros(n_spk)
     save_file(perc, str(model_dir / "perception.safetensors"))

@@ -1266,7 +1266,29 @@ class ManagedAmphionServer:
         return self.process is not None and self.process.poll() is None
 
     def healthy(self, timeout: float = 2.0) -> bool:
-        http_base = self._h3_serve_url or amphion_http_base_url(self.config.endpoint_url, self.config.port)
+        if not self.config.endpoint_url:
+            if not self._h3_serve_url:
+                return False
+            try:
+                resp = requests.get(f"{self._h3_serve_url}/v1/models", timeout=timeout)
+                if resp.status_code != 200:
+                    return False
+                data = resp.json()
+                entries = data.get("data") if isinstance(data, dict) else None
+                if not isinstance(entries, list):
+                    return False
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("kind") == "amphion_live" or item.get("id") == self.config.model_path:
+                        state = str(item.get("state") or "").lower()
+                        if state in {"sleeping", "unloaded"} or item.get("sleeping") is True:
+                            return False
+                        return True
+                return False
+            except Exception:
+                return False
+        http_base = amphion_http_base_url(self.config.endpoint_url, self.config.port)
         for path in ("/health", "/healthz", "/status"):
             try:
                 resp = requests.get(f"{http_base}{path}", timeout=timeout)

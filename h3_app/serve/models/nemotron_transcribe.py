@@ -492,6 +492,8 @@ class _EmbeddedSortformerDiarizer:
         single_h2spks_b: torch.Tensor,
         diar_norm_w: torch.Tensor,
         diar_norm_b: torch.Tensor,
+        subpixel_w: Optional[torch.Tensor] = None,
+        subpixel_b: Optional[torch.Tensor] = None,
         asr_d_model: int,
         subsampling_factor: int,
         spk_kernel_scale: float,
@@ -513,6 +515,13 @@ class _EmbeddedSortformerDiarizer:
         self.single_h2spks_b = single_h2spks_b
         self.diar_norm_w = diar_norm_w
         self.diar_norm_b = diar_norm_b
+        self.subpixel_w = subpixel_w
+        self.subpixel_b = subpixel_b
+        self.upsample_factor = (
+            max(1, int(subpixel_w.shape[0]) // int(subpixel_w.shape[1]))
+            if subpixel_w is not None and subpixel_w.ndim == 3 and int(subpixel_w.shape[1]) > 0
+            else 1
+        )
         self.d_model = int(pre_encode_w.shape[0])
         self.n_heads = int(n_heads)
         self.n_spk = int(diar_norm_w.shape[0])
@@ -534,6 +543,10 @@ class _EmbeddedSortformerDiarizer:
             (self, "diar_norm_w"), (self, "diar_norm_b"),
             (self, "diar_kernel"), (self, "_rope_cos"), (self, "_rope_sin"),
         ]
+        if self.subpixel_w is not None:
+            refs.append((self, "subpixel_w"))
+        if self.subpixel_b is not None:
+            refs.append((self, "subpixel_b"))
         for layer in self.layers:
             for attr in (
                 "norm1_w", "norm1_b", "w_qkv_w", "out_proj_w", "out_proj_b",
@@ -574,9 +587,28 @@ class _EmbeddedSortformerDiarizer:
             x = x + F.linear(F.gelu(F.linear(h2, layer.ffn_0_w, layer.ffn_0_b)), layer.ffn_3_w, layer.ffn_3_b)
 
         enc = F.layer_norm(x, (self.d_model,), self.final_norm_w, self.final_norm_b)
-        h = F.linear(enc, self.encoder_proj_w, self.encoder_proj_b)
+        h = F.linear(enc, self.encoder_proj_w, self.encoder_proj_b)  # [T_sub, tf_d_model]
+        if self.subpixel_w is not None and self.upsample_factor > 1:
+            up = F.conv1d(h.transpose(0, 1).unsqueeze(0), self.subpixel_w, self.subpixel_b, padding=1)
+            h = up.squeeze(0).transpose(0, 1).reshape(t_sub, self.upsample_factor, -1).reshape(t_sub * self.upsample_factor, -1)
+        # Exact SortformerModules.forward_speaker_logits: ReLU -> first_hidden_to_hidden -> ReLU -> single_hidden_to_spks
+        h = F.relu(h)
         h = F.relu(F.linear(h, self.first_h2h_w, self.first_h2h_b))
-        return torch.sigmoid(F.linear(h, self.single_h2spks_w, self.single_h2spks_b))  # [T_sub, 8]
+        probs = torch.sigmoid(F.linear(h, self.single_h2spks_w, self.single_h2spks_b))
+        if self.upsample_factor > 1:
+            # Exact SortformerModules.downsample_preds back to 80 ms ASR frame grid
+            probs = (
+                F.avg_pool1d(
+                    probs.transpose(0, 1).unsqueeze(0),
+                    kernel_size=self.upsample_factor,
+                    stride=self.upsample_factor,
+                    ceil_mode=True,
+                    count_include_pad=False,
+                )
+                .squeeze(0)
+                .transpose(0, 1)
+            )
+        return probs  # [T_sub, 8]
 
     def fuse(self, normalized_asr: torch.Tensor, spk_probs: torch.Tensor) -> torch.Tensor:
         t_asr = normalized_asr.shape[0]
@@ -1252,12 +1284,28 @@ class NemotronTranscribeRunner:
                         ffn_3_b=_take(f"{dp}.ffn.net.3.bias"),
                     )
                 )
+            pe_cfg = top_cfg.get("pe_encoder_config") or {}
             perc_enc_cfg = top_cfg.get("perception", {}).get("encoder", {})
-            diar_enc_cfg = perc_enc_cfg.get("diarization_model", {}).get("encoder", {})
+            diar_enc_cfg = (
+                pe_cfg.get("diarization_model_cfg", {}).get("encoder", {})
+                or perc_enc_cfg.get("diarization_model", {}).get("encoder", {})
+            )
             diar_pre_w = _take(f"{diar_prefix}.encoder.pre_encode.proj.weight")
             diar_d = int(diar_pre_w.shape[0])
             diar_n_heads = int(diar_enc_cfg.get("n_heads", 8 if diar_d >= 64 else max(1, diar_d // 8)))
-            spk_kernel_scale = float(perc_enc_cfg.get("spk_kernel_scale", 1.0))
+            spk_kernel_scale = float(
+                pe_cfg.get("spk_kernel_scale", perc_enc_cfg.get("spk_kernel_scale", top_cfg.get("spk_kernel_scale", 1.0)))
+            )
+            subpixel_w = (
+                _take(f"{diar_prefix}.sortformer_modules.subpixel_upsample.weight")
+                if f"{diar_prefix}.sortformer_modules.subpixel_upsample.weight" in tensors
+                else None
+            )
+            subpixel_b = (
+                _take(f"{diar_prefix}.sortformer_modules.subpixel_upsample.bias")
+                if f"{diar_prefix}.sortformer_modules.subpixel_upsample.bias" in tensors
+                else None
+            )
             diarizer = _EmbeddedSortformerDiarizer(
                 pre_encode_w=diar_pre_w,
                 embed_norm_w=_take(f"{diar_prefix}.encoder.embed_norm.weight"),
@@ -1273,6 +1321,8 @@ class NemotronTranscribeRunner:
                 single_h2spks_b=_take(f"{diar_prefix}.sortformer_modules.single_hidden_to_spks.bias"),
                 diar_norm_w=_take("perception.encoder.diar_norm.weight"),
                 diar_norm_b=_take("perception.encoder.diar_norm.bias"),
+                subpixel_w=subpixel_w,
+                subpixel_b=subpixel_b,
                 asr_d_model=cfg.asr_d_model,
                 subsampling_factor=cfg.asr_subsampling_factor,
                 spk_kernel_scale=spk_kernel_scale,
@@ -1751,9 +1801,16 @@ class NemotronTranscribeRunner:
                 repeat_run = 0
                 last_tok = -1
                 try:
+                    ae_f = audio_emb.float()
+                    diar_info = (
+                        f"diar_active={(spk_probs_np > 0.5).mean():.3f}"
+                        if spk_probs_np is not None
+                        else "diar=none"
+                    )
                     print(
                         f"[nemotron-transcribe] Perception done in {t_enc - t0:.2f}s "
-                        f"({audio_emb.shape[0]} audio frames); prefilling {prompt_len} tokens...",
+                        f"({audio_emb.shape[0]} frames, emb_std={ae_f.std().item():.3f}, {diar_info}); "
+                        f"prefilling {prompt_len} tokens...",
                         flush=True,
                     )
                     logits = self._prefill(embeds, slot=slot)

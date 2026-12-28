@@ -211,7 +211,13 @@ def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
             mid = ctx.resolve_model_id(model_param, allowed_kinds=allowed_kinds)
             lease = await asyncio.to_thread(supervisor.acquire_lease, mid)
         except Exception as exc:
-            await ws.close(code=1011, reason=str(exc)[:120])
+            print(f"[h3-serve] WebSocket reject {ws.url.path} (model={model_param!r}): {exc}", flush=True)
+            try:
+                await ws.accept()
+                await ws.send_text(json.dumps({"type": "error", "code": "ws_init_failed", "message": str(exc)}))
+                await ws.close(code=1011, reason=str(exc)[:120])
+            except Exception:
+                pass
             return
         try:
             await lease.runner.handle_realtime_websocket(ws)  # type: ignore[attr-defined]
