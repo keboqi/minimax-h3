@@ -276,7 +276,16 @@ def test_nemotron_transcribe_load_sleep_wake_and_http(tmp_path: Path) -> None:
     b64_wav = base64.b64encode(_make_wav_bytes(0.4)).decode("ascii")
     r = client.post(
         "/v1/audio/transcriptions",
-        json={"model": "nemotron-3.5-transcribe", "audio": b64_wav, "max_new_tokens": 5},
+        json={
+            "model": "nemotron-3.5-transcribe",
+            "audio": b64_wav,
+            "max_new_tokens": 5,
+            "response_format": "verbose_json",
+        },
     )
     assert r.status_code == 200, r.text
-    assert "text" in r.json()
+    payload = r.json()
+    assert "text" in payload
+    assert isinstance(payload.get("choices"), list)
+    assert isinstance(payload.get("ctc_timestamps"), dict)
+    assert isinstance(payload["ctc_timestamps"].get("words"), list)

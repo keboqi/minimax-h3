@@ -751,6 +751,7 @@ class AmphionLiveRunner:
 
         await ws.accept()
         system_prompt = ""
+        history_notes: list[str] = []
         sess_cfg = self.sampling_cfg
         t_start = time.monotonic()
         turns = 0
@@ -760,7 +761,7 @@ class AmphionLiveRunner:
                 if msg.get("type") == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
-                    # Streaming PCM16 audio frames accepted cleanly
+                    # Streaming 16 kHz PCM16 audio frames accepted cleanly
                     continue
                 raw_text = msg.get("text")
                 if not raw_text:
@@ -771,7 +772,28 @@ class AmphionLiveRunner:
                     await ws.send_text(json.dumps({"type": "error", "code": "invalid_json", "message": "Invalid JSON"}))
                     continue
                 etype = str(ev.get("type") or "")
-                if etype == "session.update":
+                if etype == "session.start":
+                    if "instructions" in ev or "system_prompt" in ev:
+                        system_prompt = str(ev.get("instructions") or ev.get("system_prompt") or "")
+                    if "temperature" in ev:
+                        sess_cfg = ThinkerSamplingConfig(
+                            temperature=float(ev.get("temperature", sess_cfg.temperature)),
+                            top_k=int(ev.get("top_k", sess_cfg.top_k)),
+                            top_p=float(ev.get("top_p", sess_cfg.top_p)),
+                            repetition_penalty=float(ev.get("repetition_penalty", sess_cfg.repetition_penalty)),
+                            frequency_penalty=float(ev.get("frequency_penalty", sess_cfg.frequency_penalty)),
+                            no_repeat_ngram_size=int(ev.get("no_repeat_ngram_size", sess_cfg.no_repeat_ngram_size)),
+                        )
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "session.ready",
+                                "input_sample_rate": 16000,
+                                "output_sample_rate": 48000,
+                            }
+                        )
+                    )
+                elif etype == "session.update":
                     sess = ev.get("session") if isinstance(ev.get("session"), dict) else ev
                     if "instructions" in sess or "system_prompt" in sess:
                         system_prompt = str(sess.get("instructions") or sess.get("system_prompt") or "")
@@ -785,6 +807,34 @@ class AmphionLiveRunner:
                             no_repeat_ngram_size=int(sess.get("no_repeat_ngram_size", sess_cfg.no_repeat_ngram_size)),
                         )
                     await ws.send_text(json.dumps({"type": "session.updated"}))
+                elif etype == "input.text":
+                    user_text = str(ev.get("text") or "").strip()
+                    if user_text:
+                        history_notes.append(user_text)
+                    if bool(ev.get("respond", False)):
+                        context = "\n".join(history_notes[-8:])
+                        full_prompt = f"{system_prompt}\n{context}".strip() or "Hello"
+                        max_tok = int(ev.get("max_new_tokens", 96))
+                        await ws.send_text(json.dumps({"type": "reply.started"}))
+                        res = await asyncio.to_thread(
+                            self.generate_turn, full_prompt, max_new_tokens=max_tok, sampling_cfg=sess_cfg
+                        )
+                        turns += 1
+                        if res["text"]:
+                            history_notes.append(res["text"])
+                            await ws.send_text(json.dumps({"type": "reply.text", "delta": res["text"]}))
+                        await ws.send_text(json.dumps({"type": "reply.done", "tokens": res["tokens"]}))
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "stats",
+                                    "turns": turns,
+                                    "backlog_frames": 0,
+                                    "frame_ms_p50": 0.0,
+                                    "uptime_s": round(time.monotonic() - t_start, 2),
+                                }
+                            )
+                        )
                 elif etype in {"turn.trigger", "input_text", "response.create"}:
                     user_text = str(ev.get("text") or ev.get("prompt") or "")
                     full_prompt = f"{system_prompt}\n{user_text}".strip() or "Hello"
@@ -800,6 +850,8 @@ class AmphionLiveRunner:
                     await ws.send_text(
                         json.dumps({"type": "stats", "turns": turns, "uptime_s": round(time.monotonic() - t_start, 2)})
                     )
+                elif etype == "session.end":
+                    break
                 elif etype == "ping":
                     await ws.send_text(json.dumps({"type": "pong"}))
         except Exception:

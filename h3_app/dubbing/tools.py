@@ -5,9 +5,10 @@ GPU neural speech/text models run natively in unified single-process `h3-serve`:
 - `Qwen3-ForcedAligner-0.6B` (`align_lines`, `align_words`) via `POST /v1/audio/align`
 - `Tencent Hy-MT2-1.8B` (`translate`) via `POST /v1/text/translate`
 - `Inworld Voice Isolator v1.5` (`isolate_voice`, `separate` in Speech Denoise mode) via `POST /v1/audio/separate`
+- `SR-CorrNet` (`separate_overlap`) via `POST /v1/audio/separate`
 
-Only `audio-separator` (BS-RoFormer / Mel-Band-RoFormer / UVR-MDX-NET), `OmniVAD` (`detect_speech`),
-and `SR-CorrNet` (`separate_overlap`) run in `dub-tools-venv`.
+Only `audio-separator` (BS-RoFormer / Mel-Band-RoFormer / UVR-MDX-NET) and `OmniVAD` (`detect_speech`)
+run in `dub-tools-venv`.
 """
 
 from __future__ import annotations
@@ -63,6 +64,7 @@ ASR_FOOTPRINT_MIB = 4.8 * 1024.0
 ALIGNER_FOOTPRINT_MIB = 2.2 * 1024.0
 HYMT2_FOOTPRINT_MIB = 4.5 * 1024.0
 VOICE_ISOLATOR_FOOTPRINT_MIB = 1.2 * 1024.0
+SR_CORRNET_FOOTPRINT_MIB = 0.6 * 1024.0
 _INLINE_AUDIO_LIMIT_BYTES = 32 * 1024 * 1024
 _H3_SERVE_LOCK = threading.Lock()
 _H3_SERVE_LOADED_RUNTIME = None
@@ -839,6 +841,111 @@ def _run_transcribe_stems_via_h3_serve(
     return {"words": found}
 
 
+def _resolve_or_download_sr_corrnet_weights(
+    runtime,
+    *,
+    repo: str,
+    revision: str,
+    hf_token: str | None = None,
+    report=None,
+) -> Path:
+    target = layout.models_root(models_dir(runtime)) / "sr_corrnet" / repo.replace("/", "--")
+    marker = target / ".h3-complete"
+    if marker.is_file() and (target / "config.yaml").is_file() and (target / "model.pt").is_file():
+        return target
+    target.mkdir(parents=True, exist_ok=True)
+    if report is not None:
+        report(f"Downloading SR-CorrNet ({repo}) (first use only)")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    from huggingface_hub import hf_hub_download
+
+    for fname in ("config.yaml", "model.pt"):
+        hf_hub_download(
+            repo_id=repo,
+            filename=fname,
+            revision=revision,
+            local_dir=str(target),
+            token=hf_token or None,
+        )
+    marker.write_text(f"{repo}@{revision}\n", encoding="utf-8")
+    return target
+
+
+def _run_separate_overlap_via_h3_serve(
+    payload: dict,
+    runtime,
+    *,
+    free_gpu,
+    hf_token: str | None = None,
+    report=None,
+) -> dict:
+    """Execute `SR-CorrNet` overlapping-speaker separation on unified `h3-serve` (`POST /v1/audio/separate`)."""
+    from h3_app.serve.client import shared_h3_serve
+
+    report = report or (lambda _message: None)
+    count = int(payload["speaker_count"])
+    if count not in layout.OVERLAP_MODELS:
+        raise H3Error(f"SR-CorrNet supports 2–4 overlapping speakers (got {count}).")
+    repo, revision = layout.OVERLAP_MODELS[count]
+    windows = [str(w) for w in (payload.get("windows") or ())]
+    if not windows:
+        return {"stems": []}
+
+    mgr = shared_h3_serve(runtime)
+    model_path = (
+        Path(repo)
+        if mgr.settings.endpoint_url
+        else _resolve_or_download_sr_corrnet_weights(
+            runtime, repo=repo, revision=revision, hf_token=hf_token, report=report
+        )
+    )
+    mgr.ensure_model_ready(
+        model_id=repo,
+        kind="sr_corrnet",
+        model_path=model_path,
+        estimated_footprint_mib=SR_CORRNET_FOOTPRINT_MIB,
+        free_gpu=free_gpu,
+        progress=report,
+        require_triton=False,
+    )
+    _record_h3_serve_model(runtime, repo)
+
+    results: list[list[str] | None] = [None] * len(windows)
+    valid_indices: list[int] = []
+    valid_clips: list[dict] = []
+    for idx, audio_str in enumerate(windows):
+        src = Path(audio_str)
+        if not src.is_file():
+            continue
+        valid_indices.append(idx)
+        valid_clips.append({"audio": base64.b64encode(src.read_bytes()).decode("ascii")})
+
+    if valid_clips:
+        report(f"Isolating overlapping voices ({count} speakers) with SR-CorrNet (h3-serve)")
+        body = _post_h3_serve_json(
+            mgr,
+            "/v1/audio/separate",
+            {"model": repo, "clips": valid_clips, "speaker_count": count},
+            label="SR-CorrNet overlap separation",
+            timeout=runtime.generation_timeout,
+        )
+        reply_clips = list(body.get("clips") or ())
+        for idx, entry in zip(valid_indices, reply_clips):
+            raw_stems = list(entry.get("stems_wav_base64") or ())
+            if len(raw_stems) != count:
+                results[idx] = []
+                continue
+            src = Path(windows[idx])
+            saved: list[str] = []
+            for s_idx, b64 in enumerate(raw_stems):
+                dst = src.with_suffix(f".stem{s_idx}.wav")
+                _save_wav_bytes_atomic(dst, base64.b64decode(b64))
+                saved.append(str(dst))
+            results[idx] = saved
+
+    return {"stems": results}
+
+
 def _run_worker_op(
     op: str,
     payload: dict,
@@ -848,7 +955,7 @@ def _run_worker_op(
     hf_token: str | None = None,
     report=None,
 ) -> dict:
-    """Send a DSP/separation request (`separate`, `separate_overlap`, `detect_speech`) to `dub-tools-venv`."""
+    """Send a DSP/separation request (`separate`, `detect_speech`) to `dub-tools-venv`."""
     from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
     from h3_app.jobs import JOBS
 
@@ -922,6 +1029,10 @@ def run(
     if op == "isolate_voice" or (op == "separate" and payload.get("model") == layout.VOICE_ISOLATOR_MODEL):
         return _run_voice_isolator_via_h3_serve(
             op, payload, runtime, free_gpu=free_gpu, hf_token=hf_token, report=report
+        )
+    if op == "separate_overlap":
+        return _run_separate_overlap_via_h3_serve(
+            payload, runtime, free_gpu=free_gpu, hf_token=hf_token, report=report
         )
     if op == "transcribe":
         return _run_transcribe_via_h3_serve(

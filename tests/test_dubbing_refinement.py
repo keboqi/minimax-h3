@@ -28,24 +28,6 @@ def group():
 
 
 class RefinementTests(unittest.TestCase):
-    def test_qwen_returns_chunk_word_times_with_recording_offsets(self):
-        worker = object.__new__(tools_worker.Worker)
-        item = SimpleNamespace(text="Hello!", start_time=0.2, end_time=0.8)
-        missing_time = SimpleNamespace(text="ignored", start_time=None, end_time=None)
-        result = SimpleNamespace(text="Hello!", language="English", time_stamps=[item, missing_time])
-        asr = Mock()
-        asr.transcribe.return_value = [result, result]
-        fake_librosa = SimpleNamespace(load=lambda *a, **k: (np.zeros(16000 * 20), 16000))
-        with patch.dict(sys.modules, {"librosa": fake_librosa}), \
-                patch.object(worker, "_asr", return_value=asr), \
-                patch.object(worker, "_speech_spans", return_value=[(10, 12), (15, 16)]):
-            reply = worker.transcribe({"audio": "speech.wav", "aligner": True, "word_details": True})
-        clips = asr.transcribe.call_args.kwargs["audio"]
-        self.assertEqual([len(samples) / rate for samples, rate in clips], [2, 1])
-        self.assertTrue(asr.transcribe.call_args.kwargs["return_time_stamps"])
-        self.assertEqual([g["words"][0]["start"] for g in reply["groups"]], [10.2, 15.2])
-        self.assertEqual(reply["segments"], [line for g in reply["groups"] for line in g["lines"]])
-
     def test_cuts_use_first_and_last_word_without_changing_text_or_speakers(self):
         original = group()
         words = deepcopy(original["words"])

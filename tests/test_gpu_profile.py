@@ -222,7 +222,7 @@ print(json.dumps(dict(
             if profile != 'default':
                 self.assertEqual(data['attention'], ["PyTorch", "SLA", "Auto"])
 
-    def test_datacenter_profiles_skip_sm120_wheel_and_gate_nemotron(self):
+    def test_datacenter_profiles_skip_sm120_wheel_and_support_nemotron_via_h3_serve(self):
         import setup_h3
         from h3_app.dubbing import nemotron
         for profile in ("l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
@@ -230,8 +230,7 @@ print(json.dumps(dict(
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertFalse(setup_h3.ensure_sageattention(Path("unused")))
                 run.assert_not_called()
-                with patch.object(nemotron.os, 'name', 'posix'):
-                    self.assertEqual(nemotron.supported(), profile in {'b200', 'b300'})
+                self.assertTrue(nemotron.supported())
 
     def test_datacenter_auto_never_selects_sol_and_sla_uses_pytorch_dense(self):
         from h3_app import catalog, policy

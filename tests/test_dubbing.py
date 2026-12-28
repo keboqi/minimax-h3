@@ -242,53 +242,6 @@ class WorkerHelperTests(unittest.TestCase):
             self.assertFalse(tools_worker.invalid_translation(reply, source))
         self.assertFalse(tools_worker.invalid_translation("根据背景，我们决定出发。", "根据背景，我们决定出发。"))
 
-    def translation_worker(self, replies):
-        class Encoded(dict):
-            def to(self, _device):
-                return self
-
-        tokenizer = unittest.mock.Mock(pad_token_id=0)
-        tokenizer.side_effect = lambda prompts, **_kw: Encoded(
-            input_ids=np.zeros((len(prompts), 2)), attention_mask=np.ones((len(prompts), 2)))
-        tokenizer.decode.side_effect = replies
-        model = unittest.mock.Mock(device="cpu")
-        model.generate.side_effect = lambda **kw: np.zeros((len(kw["input_ids"]), 3))
-        worker = object.__new__(tools_worker.Worker)
-        worker._translator = lambda: (tokenizer, model)
-        worker.torch = lambda: SimpleNamespace(inference_mode=nullcontext)
-        worker.progress = unittest.mock.Mock()
-        return worker, tokenizer, model
-
-    def test_hy_mt_retries_only_bad_lines_without_context(self):
-        worker, tokenizer, model = self.translation_worker([
-            "1. Plus tôt\n2. Bonjour", "根据提供的背景信息，可以翻译为：……", "下一代已经在孕育之中了。"])
-        result = worker.translate({"texts": ["Hello", "", "The next generation is developing."],
-                                   "contexts": ["earlier line", "", "previous line"],
-                                   "notes": "Keep the tone.", "target_language": "Chinese"})
-        self.assertEqual(result["texts"], ["Bonjour", "", "下一代已经在孕育之中了。"])
-        prompts = [call.args[0][0]["content"] for call in tokenizer.apply_chat_template.call_args_list]
-        self.assertIn("[Translation Notes - Reference Only]\nKeep the tone.\n[/Translation Notes]", prompts[0])
-        self.assertIn("[Source Text]\n1. earlier line\n2. Hello\n[/Source Text]", prompts[0])
-        self.assertIn("1. previous line", prompts[1])
-        self.assertNotIn("previous line", prompts[2])
-        self.assertNotIn("Keep the tone.", prompts[2])
-        self.assertIn("[Source Text]\nThe next generation is developing.\n[/Source Text]", prompts[2])
-        self.assertEqual([call.kwargs["do_sample"] for call in model.generate.call_args_list], [True, False])
-
-    def test_hy_mt_keeps_repeated_commentary_or_empty_results_for_review(self):
-        for replies in (["Here is the translation: Hi", "Here is the translation: Hi"], ["", ""],
-                        ["Here is the translation: Hi", ""]):
-            with self.subTest(replies=replies):
-                worker, _tokenizer, model = self.translation_worker(replies)
-                self.assertEqual(worker.translate({"texts": ["", "Hello"]}),
-                                 {"texts": ["", replies[1] or replies[0]]})
-                self.assertEqual(model.generate.call_count, 2)
-
-    def test_hy_mt_accepts_translation_without_retry(self):
-        worker, _tokenizer, model = self.translation_worker(["Bonjour"])
-        self.assertEqual(worker.translate({"texts": ["Hello", ""]}), {"texts": ["Bonjour", ""]})
-        self.assertEqual(model.generate.call_count, 1)
-
     def test_player_identifies_missing_word_timing_per_track(self):
         from h3_ui.dubbing.player import player_html
 
@@ -315,15 +268,15 @@ class WorkerHelperTests(unittest.TestCase):
     def test_worker_protocol_reports_failures_and_keeps_serving(self):
         replies = []
         stream = SimpleNamespace(write=replies.append, flush=lambda: None)
-        with TemporaryDirectory() as models, patch.object(tools_worker.Worker, "translate",
-                                                          return_value={"texts": ["x"]}):
+        with TemporaryDirectory() as models, patch.object(tools_worker.Worker, "detect_speech",
+                                                          return_value={"spans": [[0.0, 1.0]], "duration": 1.0}):
             tools_worker.serve(models, requests=[json.dumps({"id": 1, "op": "bogus"}),
-                                                 json.dumps({"id": 2, "op": "translate", "texts": ["a"]})],
+                                                 json.dumps({"id": 2, "op": "detect_speech", "audio": "a.wav"})],
                                replies=stream)
         first, second = (json.loads(line) for line in replies)
         self.assertFalse(first["ok"])
         self.assertIn("Unknown dubbing tools request", first["error"])
-        self.assertEqual(second, {"id": 2, "loaded": [], "ok": True, "texts": ["x"]})
+        self.assertEqual(second, {"id": 2, "loaded": [], "ok": True, "spans": [[0.0, 1.0]], "duration": 1.0})
 
     def test_first_use_install_compiles_with_gcc_when_clang_is_missing(self):
         from h3_app.workers import env as worker_env
@@ -2637,40 +2590,6 @@ class DubRenderTests(Workspace):
         with patch.object(pipeline.tools, "run", side_effect=fake_tools):
             list(pipeline.retranslate(session.id, None, request, runtime=self.runtime, free_gpu=lambda: None))
         self.assertEqual(calls[0]["style"], pipeline.TRANSLATION_STYLES["Teens"])
-
-    def test_hymt_retry_keeps_the_style_and_drops_the_notes(self):
-        prompts = []
-
-        class Encoded(dict):
-            def to(self, _device):
-                return self
-
-        class Tokenizer:
-            pad_token_id = 0
-
-            def apply_chat_template(self, messages, **_kwargs):
-                prompts.append(messages[0]["content"])
-                return messages[0]["content"]
-
-            def __call__(self, batch, **_kwargs):
-                return Encoded(input_ids=np.zeros((len(batch), 1), dtype=int),
-                               attention_mask=np.ones((len(batch), 1), dtype=int))
-
-            def decode(self, *_args, **_kwargs):
-                return "" if len(prompts) == 1 else "Bonjour"  # the first attempt fails its check
-
-        model = SimpleNamespace(device="cpu", generate=lambda input_ids, **_kwargs: input_ids)
-        worker = tools_worker.Worker.__new__(tools_worker.Worker)
-        worker.progress = lambda _message: None
-        worker.torch = lambda: SimpleNamespace(inference_mode=nullcontext)
-        worker._translator = lambda: (Tokenizer(), model)
-        reply = worker.translate({"texts": ["Hello"], "target_language": "French", "notes": "Keep Mei.",
-                                  "style": "formal"})
-        self.assertEqual(reply["texts"], ["Bonjour"])
-        self.assertEqual(len(prompts), 2)
-        self.assertTrue(all("conform to [formal]" in prompt for prompt in prompts))
-        self.assertIn("Keep Mei.", prompts[0])
-        self.assertNotIn("Keep Mei.", prompts[1])
 
     def test_workshop_analysis_leaves_separation_and_hymt_to_studio(self):
         video = self.make_video()

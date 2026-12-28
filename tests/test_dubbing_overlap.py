@@ -100,26 +100,6 @@ class OverlapTests(unittest.TestCase):
         self.assertEqual(overlap.attribute(window, expected, [second, words("Go find that key", 1.4)]), {"B": 0})
         self.assertEqual(overlap.attribute(window, expected, [second, first + second]), {"B": 0})
 
-    def test_stem_asr_runs_without_expected_text_and_checks_word_times(self):
-        with TemporaryDirectory() as tmp:
-            worker = tools_worker.Worker(Path(tmp))
-            good = SimpleNamespace(text="Find the key.", time_stamps=[
-                SimpleNamespace(text=item["text"], start_time=item["start"], end_time=item["end"])
-                for item in words("Find the key")
-            ])
-            bad = SimpleNamespace(text="This is unrelated.", time_stamps=good.time_stamps)
-            with patch.object(worker, "_asr") as asr, patch.dict(
-                    "sys.modules", {"soundfile": SimpleNamespace(info=lambda _: SimpleNamespace(duration=3.0))}), \
-                    patch.object(tools_worker.traceback, "print_exc"):
-                asr.return_value.transcribe.side_effect = [[good, bad, None], RuntimeError("ASR failed")]
-                result = worker.transcribe_stems({"clips": ["first.wav", "second.wav", "third.wav"],
-                                                  "language": "English"})
-            asr.assert_called_once_with(True)
-            self.assertEqual(asr.return_value.transcribe.call_args_list[0].kwargs,
-                             {"audio": ["first.wav", "second.wav", "third.wav"],
-                              "language": "English", "return_time_stamps": True})
-            self.assertEqual(result["words"], [words("Find the key"), [], None])
-
     def test_preview_and_full_plan_share_references_and_fall_back_after_audio_or_edit_changes(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -293,23 +273,3 @@ class OverlapTests(unittest.TestCase):
         self.assertEqual(tools_worker.alignment_language("en-US"), "English")
         self.assertEqual(tools_worker.alignment_language("zh-HK"), "Cantonese")
         self.assertIsNone(tools_worker.alignment_language("ar"))
-
-        seen_languages = []
-
-        class _FakeASR:
-            def transcribe(self, *, audio, language=None, return_time_stamps=False):
-                seen_languages.append((language, return_time_stamps))
-                return [SimpleNamespace(text="Hello", language=language or "English", time_stamps=[])]
-
-        fake_librosa = SimpleNamespace(
-            load=lambda _path, sr=16000, mono=True: (np.zeros(sr, dtype=np.float32), sr)
-        )
-        with TemporaryDirectory() as tmp:
-            worker = tools_worker.Worker(Path(tmp))
-            with patch.dict(sys.modules, {"librosa": fake_librosa}), \
-                 patch.object(worker, "_speech_spans", return_value=[(0.0, 1.0)]), \
-                 patch.object(worker, "_asr", return_value=_FakeASR()):
-                worker.transcribe({"audio": "clip.wav", "language": "en", "aligner": True})
-                worker.transcribe({"audio": "clip.wav", "language": "zh", "aligner": True})
-                worker.transcribe({"audio": "clip.wav", "language": "auto", "aligner": False})
-        self.assertEqual(seen_languages, [("English", True), ("Chinese", True), (None, False)])

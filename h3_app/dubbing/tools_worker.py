@@ -1,10 +1,9 @@
 """Standalone entry point: run only with the isolated dubbing tools interpreter.
 
-``serve`` keeps audio-separator, OmniVAD + Qwen3-ASR (with its ForcedAligner)
-and Hy-MT resident: each loads on its first request and stays in VRAM until the
-parent stops the process. qwen-asr pins Transformers 4.57.6, which conflicts with
-both ComfyUI's environment and the VoiceDesign/Stable Audio one, so these models
-live in their own interpreter.
+``serve`` keeps only the lightweight DSP tools (`audio-separator` RoFormer and
+`OmniVAD` speech detection) resident in `dub-tools-venv`. All GPU neural models
+(Qwen3-ASR, Qwen3-ForcedAligner, Hy-MT2, Inworld Voice Isolator, SR-CorrNet)
+run natively in unified `h3-serve`.
 
 Requests arrive one JSON line at a time on stdin; replies go to the original
 stdout and everything the libraries print goes to stderr (the log). Weights are
@@ -383,22 +382,8 @@ class Worker:
         op = request.get("op")
         if op == "separate":
             return self.separate(request)
-        if op == "isolate_voice":
-            return self.isolate_voice(request)
-        if op == "separate_overlap":
-            return self.separate_overlap(request)
-        if op == "transcribe_stems":
-            return self.transcribe_stems(request)
-        if op == "align_lines":
-            return self.align_lines(request)
-        if op == "align_words":
-            return self.align_words(request)
-        if op == "transcribe":
-            return self.transcribe(request)
         if op == "detect_speech":
             return self.detect_speech(request)
-        if op == "translate":
-            return self.translate(request)
         if op == "unload":
             self.unload(request.get("model"))
             return {}
@@ -411,146 +396,12 @@ class Worker:
         if self.torch().cuda.is_available():
             self.torch().cuda.empty_cache()
 
-    # -- vocal separation & voice isolation ---------------------------------
-
-    def _load_voice_isolator(self):
-        from inworld import voice_isolation
-
-        key = f"voice_isolator:{VOICE_ISOLATOR_REPO}"
-        isolator = self.models.get(key)
-        if isolator is None:
-            self.progress("Loading or downloading Inworld Voice Isolator")
-            for name in [name for name in self.models if name.startswith("separator:")]:
-                self.unload(name)
-            torch = self.torch()
-            precision = "bf16" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "fp32"
-            try:
-                isolator = voice_isolation.VoiceIsolator(
-                    VOICE_ISOLATOR_REPO,
-                    device=self.device(),
-                    precision=precision,
-                    mode="offline",
-                )
-            except (ValueError, RuntimeError):
-                # Fallback only if a pre-baked container still carries inworld-voice-isolation 1.0.0
-                isolator = voice_isolation.VoiceIsolator(
-                    VOICE_ISOLATOR_FALLBACK_REPO,
-                    device=self.device(),
-                    precision=precision,
-                    mode="offline",
-                )
-            self.models[key] = isolator
-        return isolator
-
-    @staticmethod
-    def _load_mono_for_isolator(path: str):
-        """Read any audio/video file as (mono float32 torch.Tensor [T], sample_rate)."""
-        import subprocess
-        import numpy as np
-        import soundfile
-        import torch
-
-        try:
-            data, sample_rate = soundfile.read(path, dtype="float32", always_2d=True)
-            mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
-            return torch.from_numpy(np.ascontiguousarray(mono, dtype=np.float32)), int(sample_rate)
-        except Exception:
-            proc = subprocess.run(
-                [
-                    "ffmpeg", "-v", "error", "-i", str(path),
-                    "-vn", "-ac", "1", "-ar", str(VOICE_ISOLATOR_RATE),
-                    "-f", "f32le", "pipe:1",
-                ],
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0 or not proc.stdout:
-                detail = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
-                raise RuntimeError(f"Could not decode audio for Voice Isolator: {detail or path}")
-            mono = np.frombuffer(proc.stdout, dtype=np.float32).copy()
-            return torch.from_numpy(mono), VOICE_ISOLATOR_RATE
-
-    @staticmethod
-    def _save_isolated_audio(voice_isolation, dst: Path, wav, sample_rate: int) -> None:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.stem}.", suffix=".tmp.wav", dir=str(dst.parent))
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            voice_isolation.save_audio(str(tmp_path), wav, sample_rate, subtype="PCM_16")
-            os.replace(tmp_path, dst)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-    def _isolate_to_stems(self, source: str, output_dir: Path) -> dict:
-        from inworld import voice_isolation
-
-        isolator = self._load_voice_isolator()
-        self.progress("Denoising speech with Inworld Voice Isolator")
-        wav, sample_rate = self._load_mono_for_isolator(source)
-        if wav.numel() == 0:
-            raise RuntimeError("Audio file contains no samples.")
-        if sample_rate != VOICE_ISOLATOR_RATE:
-            wav = voice_isolation.resample(wav, sample_rate, VOICE_ISOLATOR_RATE)
-            sample_rate = VOICE_ISOLATOR_RATE
-        voice = isolator.isolate(wav, sample_rate, output_sample_rate=sample_rate)
-        voice = voice.to(dtype=wav.dtype, device=wav.device)
-        if voice.numel() > wav.numel():
-            voice = voice[:wav.numel()]
-        elif voice.numel() < wav.numel():
-            voice = self.torch().nn.functional.pad(voice, (0, wav.numel() - voice.numel()))
-        background = wav - voice
-        vocals_path = output_dir / "vocals.wav"
-        backing_path = output_dir / "backing.wav"
-        self._save_isolated_audio(voice_isolation, vocals_path, voice, sample_rate)
-        self._save_isolated_audio(voice_isolation, backing_path, background, sample_rate)
-        return {"vocals": str(vocals_path), "backing": str(backing_path)}
-
-    def isolate_voice(self, request: dict) -> dict:
-        """Denoise one or more mono/stereo speech clips with Inworld Voice Isolator."""
-        import numpy as np
-        from inworld import voice_isolation
-
-        clips = request.get("clips")
-        if clips is None and request.get("input") and request.get("output"):
-            clips = [{"input": request["input"], "output": request["output"]}]
-        if not clips:
-            return {"outputs": []}
-        isolator = self._load_voice_isolator()
-        total = len(clips)
-        outputs: list[str | None] = []
-        for idx, item in enumerate(clips, start=1):
-            src = str(item["input"])
-            dst = Path(item["output"])
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            self.progress(f"Denoising speaker reference {idx}/{total} with Inworld Voice Isolator")
-            wav, sample_rate = self._load_mono_for_isolator(src)
-            if wav.numel() < max(1, sample_rate // 10):
-                outputs.append(None)
-                continue
-            arr = wav.numpy()
-            if not np.isfinite(arr).all() or float(arr.std()) < 1e-5:
-                outputs.append(None)
-                continue
-            raw_out_sr = item.get("output_sample_rate")
-            out_rate = int(raw_out_sr) if raw_out_sr else VOICE_ISOLATOR_RATE
-            if sample_rate != VOICE_ISOLATOR_RATE:
-                wav = voice_isolation.resample(wav, sample_rate, VOICE_ISOLATOR_RATE)
-                sample_rate = VOICE_ISOLATOR_RATE
-            voice = isolator.isolate(wav, sample_rate, output_sample_rate=out_rate)
-            voice = voice.to(dtype=wav.dtype, device=wav.device)
-            self._save_isolated_audio(voice_isolation, dst, voice, out_rate)
-            outputs.append(str(dst))
-        return {"outputs": outputs}
+    # -- vocal separation (audio-separator) ---------------------------------
 
     def separate(self, request: dict) -> dict:
         requested = request.get("model")
         output_dir = Path(request["output_dir"])
         output_dir.mkdir(parents=True, exist_ok=True)
-        if requested == VOICE_ISOLATOR_MODEL:
-            return self._isolate_to_stems(request["input"], output_dir)
-
         from audio_separator.separator import Separator
 
         model = SEPARATOR_MODELS.get(requested, SEPARATOR_MODELS["Balanced (BS-Roformer)"])
@@ -558,11 +409,13 @@ class Worker:
         separator = self.models.get(key)
         if separator is None:
             self.progress("Loading or downloading the vocal separation model")
-            # One separator at a time; another model replaces it.
-            for name in [name for name in self.models if name.startswith(("separator:", "voice_isolator:"))]:
+            for name in [name for name in self.models if name.startswith("separator:")]:
                 self.unload(name)
-            separator = Separator(model_file_dir=str(self.root / "audio-separator"), output_dir=str(output_dir),
-                                  output_format="WAV")
+            separator = Separator(
+                model_file_dir=str(self.root / "audio-separator"),
+                output_dir=str(output_dir),
+                output_format="WAV",
+            )
             separator.load_model(model_filename=model)
             self.models[key] = separator
         separator.output_dir = str(output_dir)
@@ -582,242 +435,7 @@ class Worker:
             raise RuntimeError(f"audio-separator returned unexpected stems: {files}")
         return found
 
-    def separate_overlap(self, request: dict) -> dict:
-        import yaml
-        from huggingface_hub import hf_hub_download
-        from sr_corrnet import SSInference
-
-        count = int(request["speaker_count"])
-        repo, revision = OVERLAP_MODELS[count]
-        key = f"sr-corrnet:{repo}"
-        if key not in self.models:
-            self.progress(f"Loading or downloading SR-CorrNet for {count} speakers")
-            for name in self.loaded:
-                if name.startswith("sr-corrnet:"):
-                    self.unload(name)
-            config_path = Path(hf_hub_download(repo, "config.yaml", revision=revision))
-            weights = hf_hub_download(repo, "model.pt", revision=revision)
-            # Upstream opens YAML paths with the locale encoding. The published configs are UTF-8.
-            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            self.models[key] = SSInference.from_pretrained(config=config, checkpoint_path=weights, device=self.device())
-        paths = []
-        for audio in request["windows"]:
-            try:
-                paths.append(self._separate_overlap_window(self.models[key], count, audio))
-            except (OSError, RuntimeError, ValueError):
-                traceback.print_exc()
-                paths.append(None)
-        return {"stems": paths}
-
-    def _separate_overlap_window(self, model, count: int, audio: str) -> list[str]:
-        import librosa
-        import numpy as np
-        import soundfile
-
-        rate = model.engine.fs
-        samples, _ = librosa.load(audio, sr=rate, mono=True)
-        if len(samples) < rate // 4 or not np.isfinite(samples).all():
-            return []
-        scale = float(samples.std())
-        if scale < 1e-4:
-            return []
-        torch = self.torch()
-        with torch.inference_mode():
-            stems = model.process_waveform(torch.from_numpy(samples), n_spks=torch.tensor(count))["waveforms"]
-        if len(stems) != count:
-            return []
-        paths = []
-        for index, stem in enumerate(stems):
-            pcm = stem.detach().float().cpu().numpy()
-            # iSTFT can drop up to a hop from the end. Keep all stems on the input time grid.
-            if pcm.ndim != 1 or abs(len(pcm) - len(samples)) > rate * .05 or not np.isfinite(pcm).all():
-                return []
-            # The waveform API normalizes the mixture internally. Restore its approximate level.
-            pcm = librosa.util.fix_length(pcm, size=len(samples)) * scale
-            if np.sqrt(np.mean(pcm ** 2)) < .001:
-                return []
-            pcm /= max(1.0, float(np.max(np.abs(pcm))) / .98)
-            path = Path(audio).with_suffix(f".stem{index}.wav")
-            soundfile.write(path, pcm, rate, subtype="PCM_16")
-            paths.append(str(path))
-        return paths
-
-    def transcribe_stems(self, request: dict) -> dict:
-        import soundfile
-
-        clips = request["clips"]
-        resolved = alignment_language(request.get("language"))
-        if resolved is None:
-            return {"words": [[] for _ in clips]}
-        language = resolved or None
-        model = self._asr(True)
-
-        def words(result, duration: float) -> list[dict]:
-            stamps = getattr(result, "time_stamps", None)
-            items = list(getattr(stamps, "items", None) or stamps or [])
-            if not items or not str(result.text or "").strip():
-                return []
-            return aligned_clip_words(result.text, [
-                {"text": str(item.text), "start": float(item.start_time), "end": float(item.end_time)}
-                for item in items
-            ], duration)
-
-        try:
-            results = model.transcribe(audio=clips, language=language, return_time_stamps=True)
-        except Exception:
-            # One unsupported language or bad stem should not discard the rest of the batch.
-            results = [None] * len(clips)
-        found = []
-        for index, clip in enumerate(clips):
-            try:
-                result = results[index] if index < len(results) else None
-                if result is None:
-                    result = model.transcribe(audio=clip, language=language, return_time_stamps=True)[0]
-                duration = soundfile.info(clip).duration
-            except (OSError, RuntimeError, TypeError, ValueError, IndexError):
-                traceback.print_exc()
-                found.append(None)
-                continue
-            try:
-                found.append(words(result, duration))
-            except (TypeError, ValueError, AttributeError):
-                found.append([])
-        return {"words": found}
-
-    # -- transcription ------------------------------------------------------
-
-    def _asr(self, aligner: bool):
-        # A loaded model with the aligner also serves text-only requests.
-        for key in ("asr+aligner",) if aligner else ("asr", "asr+aligner"):
-            if key in self.models:
-                return self.models[key]
-        from huggingface_hub import snapshot_download
-        from qwen_asr import Qwen3ASRModel
-
-        self.progress("Loading or downloading Qwen3-ASR" + (" and Qwen3-ForcedAligner" if aligner else ""))
-        self.unload("asr")
-        key = "asr+aligner" if aligner else "asr"
-        kwargs = {"dtype": self.dtype(), "device_map": self.device()}
-        model = Qwen3ASRModel.from_pretrained(
-            snapshot_download(ASR_ID), max_inference_batch_size=ASR_BATCH, max_new_tokens=4096,
-            forced_aligner=snapshot_download(ALIGNER_ID) if aligner else None,
-            forced_aligner_kwargs=kwargs if aligner else None, **kwargs)
-        self.models[key] = model
-        return model
-
-    def align_lines(self, request: dict) -> dict:
-        """Align the supplied script, rather than an ASR paraphrase, to a tidied take."""
-        model = self._asr(True)
-        requested = str(request.get("language") or "").strip()
-        language = alignment_language(requested)
-        if language is None:
-            raise ValueError(f"Word alignment does not support language: {requested}")
-        if not language:
-            language = model.transcribe(audio=request["audio"], return_time_stamps=False)[0].language
-        if not language or "," in language:
-            raise ValueError("Cannot align an unknown or mixed language take")
-        result = model.forced_aligner.align(audio=request["audio"],
-                                            text=" ".join(request["lines"]), language=language)[0]
-        items = [{"text": item.text, "start": item.start_time, "end": item.end_time} for item in result]
-        words = aligned_line_words(request["lines"], items)
-        return {"bounds": [(line[0]["start"], line[-1]["end"]) for line in words], "words": words,
-                "language": language}
-
-    def align_words(self, request: dict) -> dict:
-        """Word timing for many short clips, each with its own text; None where a clip cannot be aligned."""
-        model = self._asr(True)
-        clips = list(request.get("clips") or [])
-        out: list[list[dict] | None] = [None] * len(clips)
-        errors = [""] * len(clips)
-        resolved_languages = [""] * len(clips)
-        for first in range(0, len(clips), ASR_BATCH):
-            batch = list(range(first, min(first + ASR_BATCH, len(clips))))
-            self.progress(f"Timing words in clips {first + 1}-{batch[-1] + 1} of {len(clips)}")
-            languages = []
-            detect = []
-            for position, index in enumerate(batch):
-                requested = str(clips[index].get("language") or "").strip()
-                resolved = alignment_language(requested)
-                if resolved is None:
-                    languages.append("")
-                    errors[index] = f"Word alignment does not support language: {requested}"
-                elif resolved == "":
-                    languages.append("")
-                    detect.append((position, index))
-                else:
-                    languages.append(resolved)
-            try:
-                detected = model.transcribe(audio=[clips[index]["audio"] for _, index in detect],
-                                            return_time_stamps=False) if detect else []
-            except Exception:
-                # A batch failure must not prevent the other clips from aligning.
-                detected = []
-                for _, index in detect:
-                    try:
-                        detected.append(model.transcribe(audio=clips[index]["audio"], return_time_stamps=False)[0])
-                    except Exception as exc:
-                        detected.append(None)
-                        errors[index] = f"Language detection failed: {exc}"
-            for (position, _), result in zip(detect, detected):
-                languages[position] = str(getattr(result, "language", "") or "")
-            for index, language in zip(batch, languages):
-                resolved_languages[index] = language
-                if not language or "," in language:
-                    errors[index] = errors[index] or f"Cannot align unknown or mixed language ({language or 'not detected'})"
-            ready = [(index, language) for index, language in zip(batch, languages)
-                     if language and "," not in language and normalized_text(clips[index].get("text", ""))]
-            try:
-                results = model.forced_aligner.align(
-                    audio=[clips[index]["audio"] for index, _ in ready],
-                    text=[clips[index]["text"] for index, _ in ready],
-                    language=[language for _, language in ready]) if ready else []
-            except Exception:
-                traceback.print_exc()
-                results = []
-
-            def validate(result, text, duration=None, offset=0):
-                items = [{"text": item.text, "start": item.start_time, "end": item.end_time} for item in result]
-                if offset:
-                    items = [{**word, "start": word["start"] - offset, "end": word["end"] - offset} for word in items]
-                return (aligned_clip_words(text, items, float(duration)) if duration is not None
-                        else aligned_line_words([text], items)[0])
-
-            for position, (index, language) in enumerate(ready):
-                duration = clips[index].get("duration")
-                try:
-                    out[index] = validate(results[position], clips[index]["text"], duration)
-                except (ValueError, TypeError, AttributeError, IndexError):
-                    # Retry invalid batch results individually too, not just batch exceptions.
-                    try:
-                        result = model.forced_aligner.align(audio=clips[index]["audio"],
-                                                           text=clips[index]["text"], language=language)[0]
-                        out[index] = validate(result, clips[index]["text"], duration)
-                    except AlignmentTimingError as exc:
-                        # Re-running the same clip is deterministic. A short silent
-                        # margin changes the aligner's acoustic window, not the speech.
-                        try:
-                            import numpy as np
-                            import wave
-
-                            with wave.open(str(clips[index]["audio"]), "rb") as source:
-                                rate = source.getframerate()
-                                channels = source.getnchannels()
-                                if source.getsampwidth() != 2:
-                                    raise ValueError("Padded alignment requires PCM16 audio")
-                                samples = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2").astype(np.float32) / 32768
-                                if channels > 1:
-                                    samples = samples.reshape(-1, channels).mean(axis=1)
-                            pad = round(.24 * rate)
-                            padded = np.pad(samples, (pad, pad))
-                            result = model.forced_aligner.align(audio=(padded, rate), text=clips[index]["text"],
-                                                               language=language)[0]
-                            out[index] = validate(result, clips[index]["text"],
-                                                  duration if duration is not None else len(samples) / rate, pad / rate)
-                        except Exception as padded_error:
-                            errors[index] = f"Word alignment failed: {exc}; padded retry: {padded_error}"
-                    except Exception as exc:
-                        errors[index] = f"Word alignment failed: {exc}"
-        return {"words": out, "errors": errors, "languages": resolved_languages}
+    # -- speech activity detection (OmniVAD) --------------------------------
 
     @staticmethod
     def _speech_spans(audio_16k, duration: float) -> list[tuple[float, float]]:
@@ -825,8 +443,12 @@ class Worker:
 
         vad = OmniVAD()
         try:
-            result = vad.detect(audio_16k, sample_rate=ASR_RATE, chunk_seconds=600 if duration > 600 else 0,
-                                overlap_seconds=2.0)
+            result = vad.detect(
+                audio_16k,
+                sample_rate=ASR_RATE,
+                chunk_seconds=600 if duration > 600 else 0,
+                overlap_seconds=2.0,
+            )
         finally:
             close = getattr(vad, "close", None)
             if close is not None:
@@ -848,131 +470,6 @@ class Worker:
         spans = merge_spans(self._speech_spans(samples, duration), merge_gap)
         spans = [[round(s, 3), round(e, 3)] for s, e in spans if e - s >= min_span]
         return {"spans": spans, "duration": round(duration, 3)}
-
-    def transcribe(self, request: dict) -> dict:
-        self.progress("Loading audio for Qwen3 speech detection")
-        import librosa
-        import numpy as np
-
-        samples, _rate = librosa.load(request["audio"], sr=ASR_RATE, mono=True)
-        samples = np.ascontiguousarray(samples, dtype=np.float32)
-        duration = len(samples) / ASR_RATE
-        aligner = bool(request.get("aligner", True))
-        requested_language = str(request.get("language") or "").strip()
-        resolved_language = asr_language(requested_language)
-        language = (resolved_language if resolved_language is not None else requested_language) or None
-        self.progress("Detecting speech with OmniVAD")
-        spans = merge_spans(self._speech_spans(samples, duration), float(request.get("merge_gap", VAD_MERGE_GAP)))
-        spans = [(s, e) for s, e in spans if e - s >= MIN_SPAN_SECONDS]
-        if not spans:
-            return {"segments": [], "language": "", "spans": 0}
-        asr = self._asr(aligner)
-        segments, languages, groups = [], [], []
-        for first in range(0, len(spans), ASR_BATCH):
-            batch = spans[first:first + ASR_BATCH]
-            self.progress(f"Transcribing speech chunks {first + 1}-{first + len(batch)} of {len(spans)}"
-                          + (" with word timing" if aligner else ""))
-            clips = [(samples[int(s * ASR_RATE):int(e * ASR_RATE)], ASR_RATE) for s, e in batch]
-            try:
-                results = asr.transcribe(audio=clips, language=language, return_time_stamps=aligner)
-            except Exception:
-                if not aligner:
-                    raise
-                # Usually a language the aligner does not support: later batches skip it too.
-                traceback.print_exc()
-                aligner = False
-                results = asr.transcribe(audio=clips, language=language, return_time_stamps=False)
-            for (start, end), result in zip(batch, results):
-                text = str(getattr(result, "text", "") or "").strip()
-                if not text:
-                    continue
-                if getattr(result, "language", ""):
-                    languages.append(str(result.language).split(",")[0])
-                stamps = getattr(result, "time_stamps", None)
-                items = list(getattr(stamps, "items", None) or stamps or [])
-                parts = lines_from_alignment(items, start, end, text)
-                segments += parts
-                if request.get("word_details"):
-                    groups.append({"start": start, "end": end, "text": text,
-                                   "language": str(getattr(result, "language", "") or language or ""),
-                                   "lines": parts,
-                                   "words": [{"text": str(item.text).strip(), "start": start + float(item.start_time),
-                                              "end": min(end, start + float(item.end_time))} for item in items
-                                             if getattr(item, "text", None)
-                                             and getattr(item, "start_time", None) is not None
-                                             and getattr(item, "end_time", None) is not None
-                                             and min(end, start + float(item.end_time)) > start + float(item.start_time)]})
-            self.progress(f"Transcribed {min(first + ASR_BATCH, len(spans))}/{len(spans)} speech chunks")
-        detected = max(set(languages), key=languages.count) if languages else ""
-        return {"segments": segments, "language": detected, "spans": len(spans), "groups": groups}
-
-    # -- translation --------------------------------------------------------
-
-    def _translator(self):
-        if "translator" in self.models:
-            return self.models["translator"]
-        from huggingface_hub import snapshot_download
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        self.progress("Loading or downloading the Hy-MT translation model")
-        path = snapshot_download(TRANSLATOR_ID)
-        tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-        tokenizer.padding_side = "left"
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
-        model = AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True, dtype=self.dtype(),
-                                                     device_map=self.device()).eval()
-        self.models["translator"] = (tokenizer, model)
-        return tokenizer, model
-
-    def translate(self, request: dict) -> dict:
-        texts = [str(text or "") for text in request.get("texts") or []]
-        # The lines just before each one, as background; the translation notes come first.
-        contexts = [str(text or "").strip() for text in request.get("contexts") or []]
-        contexts += [""] * (len(texts) - len(contexts))
-        target = str(request.get("target_language") or "English")
-        notes = str(request.get("notes") or "").strip()
-        style = str(request.get("style") or "").strip()
-        tokenizer, model = self._translator()
-        torch = self.torch()
-
-        def generate(batch, *, background: bool):
-            prompts = [tokenizer.apply_chat_template(
-                [{"role": "user", "content": translation_prompt(
-                    text, target, contexts[index] if background else "", notes=notes if background else "",
-                    style=style)}],
-                tokenize=False, add_generation_prompt=True) for index, text in batch]
-            encoded = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
-            sampling = (dict(do_sample=True, temperature=0.7, top_k=20, top_p=0.6)
-                        if background else dict(do_sample=False))
-            with torch.inference_mode():
-                generated = model.generate(input_ids=encoded["input_ids"], attention_mask=encoded["attention_mask"],
-                                           max_new_tokens=512, **sampling,
-                                           repetition_penalty=1.05, pad_token_id=tokenizer.pad_token_id)
-            width = encoded["input_ids"].shape[-1]
-            replies = [tokenizer.decode(row[width:], skip_special_tokens=True) for row in generated]
-            # A window that came back with lines merged or missing counts as a failed attempt.
-            return [window_translation(reply, len(context_window(text, contexts[index])))
-                    if background and contexts[index] else clean_translation(reply)
-                    for (index, text), reply in zip(batch, replies)]
-
-        out = [""] * len(texts)
-        pending = [(index, text) for index, text in enumerate(texts) if text.strip()]
-        for first in range(0, len(pending), TRANSLATE_BATCH):
-            batch = pending[first:first + TRANSLATE_BATCH]
-            self.progress(f"Translating lines {first + 1}-{first + len(batch)} of {len(pending)} with Hy-MT")
-            for (index, _text), result in zip(batch, generate(batch, background=True)):
-                out[index] = result
-            retry = [(index, text) for index, text in batch if invalid_translation(out[index], text)]
-            if retry:
-                self.progress(f"Retrying {len(retry)} translation(s) without background information")
-                for (index, _text), result in zip(retry, generate(retry, background=False)):
-                    # Keep a reviewable result even if the retry still explains. An empty
-                    # retry must not discard the first attempt's text.
-                    if result:
-                        out[index] = result
-            self.progress(f"Translated {min(first + TRANSLATE_BATCH, len(pending))}/{len(pending)} lines")
-        return {"texts": out}
 
 
 def serve(models_dir: str, requests=None, replies=None) -> None:

@@ -379,53 +379,7 @@ def drama3_native_install_commands(venv: str | Path, uv: str | list[str] = "uv")
     ]
 
 
-NEMOTRON_READY_MARKER = "h3-nemotron-ready.txt"
-NEMOTRON_PYTHON = "3.13"
-# NVIDIA's NVFP4 recipe installs NeMo Speech's locked vLLM stack (vLLM 0.32, CUDA 13) from main;
-# this is main as of 2026-10-31, pinned so first-use installs match the Modal image.
-NEMOTRON_SPEECH_REPO = "https://github.com/NVIDIA-NeMo/Speech.git"
-NEMOTRON_SPEECH_REF = "a837f4e588ca778f46e586a8ad1acf5dc9a244a7"
-# Installed without dependencies, as the recipe does: PyAV decodes audio, and vLLM needs
-# OpenCV, which NeMo's dependency settings exclude.
-NEMOTRON_EXTRA_PACKAGES = ("av==19.0.2", "opencv-python-headless==5.0.0.93")
-NEMOTRON_SMOKE = (
-    "import importlib.metadata as m, torch; import nemo.collections.speechlm2.vllm.salm.ctc_serving; "
-    "assert torch.version.cuda, 'NeMo Speech installed CPU-only Torch'; "
-    "print('vllm', m.version('vllm'), 'cuda', torch.version.cuda)"
-)
-
-
-def nemotron_fingerprint() -> str:
-    """Identifies an installed Nemotron environment built from these exact pins."""
-    import hashlib
-
-    pins = "|".join((NEMOTRON_PYTHON, NEMOTRON_SPEECH_REPO, NEMOTRON_SPEECH_REF, *NEMOTRON_EXTRA_PACKAGES,
-                     NEMOTRON_SMOKE))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def nemotron_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install steps for Nemotron's vLLM environment (image build and first use; Linux only).
-
-    NeMo Speech is installed editable, so its checkout stays beside the venv.
-    """
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    source = str(base.with_name(base.name + "-src"))
-    python = str(base / "bin" / "python")
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        ["rm", "-rf", source],
-        ["git", "clone", "--filter=blob:none", NEMOTRON_SPEECH_REPO, source],
-        ["git", "-C", source, "checkout", "--detach", NEMOTRON_SPEECH_REF],
-        [*uv, "venv", "--clear", "--python", NEMOTRON_PYTHON, "--seed", str(base)],
-        ["env", f"UV_PROJECT_ENVIRONMENT={base}", *uv, "sync", "--directory", source,
-         "--extra", "asr", "--extra", "vllm", "--locked", "--no-install-project"],
-        [*uv, "pip", "install", "--python", python, "--no-deps", "-e", source],
-        [*uv, "pip", "install", "--python", python, "--no-deps", *NEMOTRON_EXTRA_PACKAGES],
-        [python, "-c", NEMOTRON_SMOKE],
-    ]
-
-
+# Nemotron 3.5 Transcribe 30B-A4B NVFP4 and AmphionLive-1.0 run natively inside unified `h3-serve`.
 AUDIO_TOOLS_READY_MARKER = "h3-audio-tools-ready.txt"
 AUDIO_TOOLS_PYTHON = "3.12"
 # Lip-Sync (MuseTalk 1.5, LatentSync 1.6, TBDub V1.1) and Kandinsky ImageSR 2.0 Flash
@@ -552,12 +506,10 @@ DUB_TOOLS_READY_MARKER = "h3-dub-tools-ready.txt"
 DUB_TOOLS_PYTHON = "3.12"
 SR_CORRNET_REVISION = "7340365b9cc9a021bf7d400f52fce4b88593b67a"
 # Dub & Translate's lightweight DSP environment (`dub-tools-venv`): `audio-separator`
-# (BS-RoFormer / Mel-Band-RoFormer / UVR-MDX-NET), `OmniVAD` (`detect_speech`), and
-# `SR-CorrNet` (`separate_overlap`). Qwen3-ASR, ForcedAligner, Hy-MT2, and Inworld Voice
-# Isolator v1.5 all run natively inside unified zero-transformers `h3-serve`.
+# (BS-RoFormer / Mel-Band-RoFormer / UVR-MDX-NET) and `OmniVAD` (`detect_speech`).
+# Qwen3-ASR, ForcedAligner, Hy-MT2, Inworld Voice Isolator v1.5, and SR-CorrNet all run
+# natively inside unified `h3-serve`.
 DUB_TOOLS_REQUIREMENTS = (
-    "sr-corrnet-ss @ https://github.com/dmlguq456/SR_CorrNet_SS/archive/"
-    f"{SR_CORRNET_REVISION}.tar.gz",
     "omnivad==0.2.13",
     "audio-separator==0.48.0",
     # audio-separator imports audioread but no longer gets it: librosa 0.11 made it optional.
@@ -572,12 +524,10 @@ DUB_TOOLS_REQUIREMENTS = (
 )
 DUB_TOOLS_SMOKE = (
     "import torch, soundfile, librosa, hf_xet; "
-    "from sr_corrnet import SSInference; "
     "from omnivad import OmniVAD; "
     "from audio_separator.separator import Separator; "
     "from audio_separator.separator.architectures import mdx_separator, mdxc_separator; "
-    "assert torch.version.cuda, 'Dubbing tools installed CPU-only Torch'; "
-    "assert callable(SSInference.process_waveform)"
+    "assert torch.version.cuda, 'Dubbing tools installed CPU-only Torch'"
 )
 
 
@@ -695,127 +645,6 @@ def vidu_s3_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> li
 
 
 # AmphionLive-1.0 full-duplex speech server (optional Podcast Studio backend engine).
-# Runs in its own isolated Python 3.12 + cu128 venv because AmphionLive pins
-# transformers==5.14.1, torch==2.10.0, numpy==1.26.4, NVIDIA-NeMo/Speech (--no-deps),
-# and rednote-hilab/dots.tts imported from model_serving/third_party/dots.tts/src.
-AMPHIONLIVE_PYTHON = "3.12"
-AMPHIONLIVE_REPO = "https://github.com/AmphionTeam/AmphionLive.git"
-# v1.0.0+ main: chunked duplex window attention, interruptible queued replies (#163),
-# 9B delegate schema & steer routing (#165), tool-call speech continuity (#166).
-AMPHIONLIVE_REF = "76706046757eef33ee32bc1a927832de6f31423c"  # v1.0.2
-AMPHIONLIVE_DOTS_REPO = "https://github.com/rednote-hilab/dots.tts.git"
-AMPHIONLIVE_DOTS_REF = "b65ca71"
-AMPHIONLIVE_NEMO_SPEC = "nemo_toolkit @ git+https://github.com/NVIDIA-NeMo/Speech.git@097dfe9e2f"
-AMPHIONLIVE_TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
-AMPHIONLIVE_READY_MARKER = ".h3-amphionlive-ready"
-AMPHIONLIVE_TORCH_REQUIREMENTS = (
-    "torch==2.10.0",
-    "torchaudio==2.10.0",
-)
-AMPHIONLIVE_EXTRA_REQUIREMENTS = (
-    "hf-xet>=1.1",
-    "bitsandbytes>=0.45",
-)
-# NeMo's `requirements_common.txt` deps omitted by upstream `requirements-nemo.txt`
-# (`nemo.collections.asr` imports `datasets` at module load; `pyarrow<26` and `pandas<3`
-# keep runtime compatibility with AmphionLive's `numpy==1.26.4` pin).
-AMPHIONLIVE_NEMO_EXTRA_REQUIREMENTS = (
-    "datasets>=4.0",
-    "pyarrow>=21.0.0,<26",
-    "pandas<3",
-    "inflect",
-    "mediapy==1.1.6",
-    "sacremoses>=0.0.43",
-)
-AMPHIONLIVE_SMOKE = (
-    "import torch, transformers, websockets, soundfile, silero_vad, onnxruntime; "
-    "import transformers.models.qwen3_5; "
-    "import nemo.collections.asr.modules; "
-    "import dots_tts.models.dots_tts.model; "
-    "import amphionlive1.layout; "
-    "print('amphionlive env ok', torch.__version__, transformers.__version__)"
-)
-
-
-def amphionlive_ref(ref: str | None = None) -> str:
-    """Resolve the git ref used for `AmphionTeam/AmphionLive`."""
-    raw = ref if ref is not None else os.getenv("H3_AMPHIONLIVE_REF", AMPHIONLIVE_REF)
-    return str(raw or "").strip() or AMPHIONLIVE_REF
-
-
-def amphionlive_src_dir(venv: str | Path) -> Path | PurePath:
-    """Source checkout directory kept beside the isolated AmphionLive venv."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    return base.parent / f"{base.name}-src"
-
-
-def amphionlive_fingerprint(ref: str | None = None) -> str:
-    """Fingerprint for the isolated AmphionLive serving environment."""
-    import hashlib
-
-    resolved = amphionlive_ref(ref)
-    pins = "|".join((
-        AMPHIONLIVE_PYTHON,
-        AMPHIONLIVE_REPO,
-        resolved,
-        AMPHIONLIVE_DOTS_REPO,
-        AMPHIONLIVE_DOTS_REF,
-        AMPHIONLIVE_NEMO_SPEC,
-        AMPHIONLIVE_TORCH_INDEX,
-        *AMPHIONLIVE_TORCH_REQUIREMENTS,
-        *AMPHIONLIVE_EXTRA_REQUIREMENTS,
-        *AMPHIONLIVE_NEMO_EXTRA_REQUIREMENTS,
-        AMPHIONLIVE_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def amphionlive_install_commands(
-    venv: str | Path,
-    uv: str | list[str] = "uv",
-    *,
-    ref: str | None = None,
-) -> list[list[str]]:
-    """Install steps for the isolated AmphionLive-1.0 full-duplex server environment."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    src_dir = amphionlive_src_dir(base)
-    src = str(src_dir)
-    serving_dir = src_dir / "model_serving"
-    dots_dir = serving_dir / "third_party" / "dots.tts"
-    reqs = str(serving_dir / "requirements.txt")
-    nemo_reqs = str(serving_dir / "requirements-nemo.txt")
-    constraints = str(serving_dir / "constraints.txt")
-    resolved_ref = amphionlive_ref(ref)
-    clear_src = (
-        "import pathlib, shutil; "
-        f"shutil.rmtree(pathlib.Path({src!r}), ignore_errors=True); "
-        f"pathlib.Path({str(src_dir.parent)!r}).mkdir(parents=True, exist_ok=True)"
-    )
-    smoke_with_path = (
-        f"import sys; sys.path.insert(0, {str(serving_dir)!r}); "
-        f"sys.path.insert(0, {str(dots_dir / 'src')!r}); "
-        "import amphionlive1.batched_server; "
-        + AMPHIONLIVE_SMOKE
-    )
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--python", AMPHIONLIVE_PYTHON, "--seed", str(base)],
-        [python, "-c", clear_src],
-        ["git", "clone", "--filter=blob:none", AMPHIONLIVE_REPO, src],
-        ["git", "-C", src, "checkout", "--detach", resolved_ref],
-        ["git", "clone", "--filter=blob:none", AMPHIONLIVE_DOTS_REPO, str(dots_dir)],
-        ["git", "-C", str(dots_dir), "checkout", "--detach", AMPHIONLIVE_DOTS_REF],
-        [*uv, "pip", "install", "--python", python, "--index-url", AMPHIONLIVE_TORCH_INDEX,
-         *AMPHIONLIVE_TORCH_REQUIREMENTS],
-        [*uv, "pip", "install", "--python", python, "-r", reqs, "-c", constraints,
-         *AMPHIONLIVE_EXTRA_REQUIREMENTS],
-        [*uv, "pip", "install", "--python", python, "--no-deps", AMPHIONLIVE_NEMO_SPEC],
-        [*uv, "pip", "install", "--python", python, "-r", nemo_reqs, "-c", constraints,
-         *AMPHIONLIVE_NEMO_EXTRA_REQUIREMENTS],
-        [python, "-c", smoke_with_path],
-    ]
-
 # Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
 BASALT_VERSION = "v0.11.0"
 BASALT_REPO = "jesdga95/basalt"
@@ -987,12 +816,6 @@ def selftest() -> None:
     assert any("git" in cmd and LATENTSYNC_REPO in cmd for cmd in cmds)
     assert any("git" in cmd and TBDUB_REPO in cmd for cmd in cmds)
     assert any("diffusers==0.32.2" in cmd for cmd in cmds)
-    assert len(amphionlive_fingerprint()) == 64
-    amp_cmds = amphionlive_install_commands(Path("/opt/h3/amphionlive-venv"))
-    assert amp_cmds[0][:2] == ["uv", "venv"]
-    assert any(AMPHIONLIVE_REPO in cmd for cmd in amp_cmds)
-    assert any(AMPHIONLIVE_DOTS_REPO in cmd for cmd in amp_cmds)
-    assert any(AMPHIONLIVE_NEMO_SPEC in cmd for cmd in amp_cmds)
     print("h3_requirements selftest OK")
 
 

@@ -252,7 +252,6 @@ class CpuStudioTests(unittest.TestCase):
                 lambda: diarization.run("diarize", {"audio": str(clip_wav)}, runtime, free_gpu=no_free),
                 lambda: kandinsky_imagesr.upscale_images([("a", clip_wav)], runtime=runtime),
                 lambda: unlimited_svg.run(input_path=clip_wav, output_path=root / "o.svg", runtime=runtime, free_gpu=no_free),
-                lambda: nemotron.prepare(root / "nemotron-venv"),
                 lambda: nemotron.transcribe(runtime, root / "clip.wav", duration=1.0, free_gpu=no_free),
             ):
                 with self.assertRaises(H3Error) as raised:

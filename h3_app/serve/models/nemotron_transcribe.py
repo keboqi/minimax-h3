@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable, Optional
 
@@ -61,6 +62,78 @@ DEFAULT_PROMPT = (
 )
 AUDIO_LOCATOR_TAG = "<|audio|>"
 SAMPLE_RATE = 16000
+_SPEAKER_TAG_RE = re.compile(r"<spk:(\d+)>")
+_SPECIAL_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+
+
+def _parse_speaker_tagged_words(text: str) -> list[tuple[str, str | None]]:
+    """Extract ordered `(word, speaker_tag)` pairs from Nemotron's `<spk:N>` tagged output."""
+    cleaned = _SPECIAL_TAG_RE.sub(" ", str(text or "")).strip()
+    if not cleaned:
+        return []
+    words: list[tuple[str, str | None]] = []
+    current_speaker: str | None = None
+    pos = 0
+    for match in _SPEAKER_TAG_RE.finditer(cleaned):
+        chunk = cleaned[pos : match.start()].strip()
+        if chunk:
+            for tok in chunk.split():
+                words.append((tok, current_speaker))
+        current_speaker = match.group(0)
+        pos = match.end()
+    tail = cleaned[pos:].strip()
+    if tail:
+        for tok in tail.split():
+            words.append((tok, current_speaker))
+    return words
+
+
+def _align_words_to_audio(
+    tagged_words: list[tuple[str, str | None]],
+    samples: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    frame_s: float = 0.08,
+) -> list[dict[str, Any]]:
+    """Distribute speaker-tagged words across speech-active 80 ms audio frames."""
+    duration_s = float(samples.size) / float(sample_rate) if samples.size else 0.0
+    if not tagged_words or duration_s <= 0.0:
+        return []
+
+    hop = max(1, int(round(frame_s * sample_rate)))
+    n_frames = max(1, int(math.ceil(samples.size / float(hop))))
+    padded = np.pad(samples.astype(np.float32, copy=False), (0, n_frames * hop - samples.size))
+    frames = padded.reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    peak = float(np.max(rms)) if rms.size else 0.0
+    if peak > 1e-4:
+        # Weight speech-active frames much higher than silence while keeping monotonic cumulative mass.
+        thresh = max(1e-4, peak * 0.08)
+        weights = np.where(rms >= thresh, np.maximum(rms / peak, 0.25), 0.02)
+    else:
+        weights = np.ones(n_frames, dtype=np.float64)
+
+    cum = np.concatenate(([0.0], np.cumsum(weights, dtype=np.float64)))
+    total_mass = float(cum[-1]) or 1.0
+    frame_times = np.linspace(0.0, duration_s, n_frames + 1, dtype=np.float64)
+
+    char_weights = np.array([max(1.0, float(len(w))) for w, _ in tagged_words], dtype=np.float64)
+    word_edges = np.concatenate(([0.0], np.cumsum(char_weights))) / float(np.sum(char_weights))
+    time_edges = np.interp(word_edges * total_mass, cum, frame_times)
+
+    out: list[dict[str, Any]] = []
+    for idx, (word_text, speaker) in enumerate(tagged_words):
+        start = max(0.0, min(duration_s, float(time_edges[idx])))
+        end = max(start, min(duration_s, float(time_edges[idx + 1])))
+        out.append(
+            {
+                "word": word_text,
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "speaker": speaker,
+            }
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1021,6 +1094,7 @@ class NemotronTranscribeRunner:
                     ss.zero_()
 
                 out_ids: list[int] = []
+                hit_eos = False
                 try:
                     logits = self._prefill(embeds, slot=slot)
                     for step in range(max_gen):
@@ -1032,6 +1106,7 @@ class NemotronTranscribeRunner:
                             probs = torch.softmax(logits / float(temperature), dim=-1)
                             next_id = int(torch.multinomial(probs, num_samples=1).item())
                         if next_id == self.cfg.eos_token_id:
+                            hit_eos = True
                             break
                         out_ids.append(next_id)
                         if step + 1 < max_gen:
@@ -1041,12 +1116,27 @@ class NemotronTranscribeRunner:
                         self.kv_pool.free_slot(slot)
 
             text = self.decode_fn(out_ids).strip()
+            duration_s = round(float(samples.size) / float(SAMPLE_RATE), 3)
+            finish_reason = "length" if (len(out_ids) >= max_gen and not hit_eos) else "stop"
+            frame_s = float(self.cfg.asr_subsampling_factor) * 0.01
+            timed_words = _align_words_to_audio(
+                _parse_speaker_tagged_words(text),
+                samples,
+                sample_rate=SAMPLE_RATE,
+                frame_s=frame_s,
+            )
             with self._state_lock:
                 self._total_transcriptions += 1
             return {
                 "text": text,
                 "tokens": len(out_ids),
-                "duration_s": round(float(samples.size) / float(SAMPLE_RATE), 3),
+                "duration_s": duration_s,
+                "choices": [{"finish_reason": finish_reason, "message": {"content": text}}],
+                "ctc_timestamps": {
+                    "words": timed_words,
+                    "diarization": [],
+                    "speaker_tag_to_diarization_speaker": {},
+                },
             }
         finally:
             with self._state_lock:

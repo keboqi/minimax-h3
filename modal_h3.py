@@ -76,8 +76,7 @@ AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 LIP_SYNC_VENV = AUDIO_TOOLS_VENV
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
 VIDU_S3_VENV = ROOT / "vidu-s3-venv"
-# Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
-NEMOTRON_VENV = ROOT / "nemotron-venv"
+# Nemotron 3.5 Transcribe runs natively in unified `h3-serve`; data/models live on the volume.
 NEMOTRON_DATA = DATA / "nemotron-serving"
 ZONOS3_DATA = DATA / "zonos3-serving"
 HARU_SERVING_DATA = DATA / "haru-serving"
@@ -178,9 +177,6 @@ from h3_requirements import (  # noqa: E402
     VIDU_S3_READY_MARKER,
     vidu_s3_fingerprint,
     vidu_s3_install_commands,
-    NEMOTRON_READY_MARKER,
-    nemotron_fingerprint,
-    nemotron_install_commands,
     BASALT_READY_MARKER,
     BASALT_VERSION,
     basalt_fingerprint,
@@ -680,15 +676,9 @@ image = (
 )
 
 
-# Nemotron 3.5 Transcribe's NeMo Speech + vLLM stack (Python 3.13, its own lockfile) in an
-# isolated interpreter; the image's CUDA 13 nvcc builds FlashInfer's NVFP4 kernels on first start.
-image = image.run_commands(
-    *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in nemotron_install_commands(NEMOTRON_VENV)),
-    f"echo {nemotron_fingerprint()} > {(NEMOTRON_VENV / NEMOTRON_READY_MARKER).as_posix()}",
-)
-
 # Lip-Sync (MuseTalk 1.5 / LatentSync 1.6 / TBDub) cached layer (`audio-tools-venv`).
-# VoiceDesign, Stable Audio 3 Medium, Kandinsky ImageSR 2.0 Flash, and Unlimited-SVG run in unified `h3-serve`.
+# VoiceDesign, Stable Audio 3 Medium, Kandinsky ImageSR 2.0 Flash, Unlimited-SVG,
+# Nemotron 3.5 Transcribe 30B-A4B, and AmphionLive-1.0 run in unified `h3-serve`.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in audio_tools_install_commands(AUDIO_TOOLS_VENV)),
     f"echo {audio_tools_fingerprint()} > "
@@ -890,7 +880,6 @@ def service_env() -> dict[str, str]:
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
             "H3_VIDU_S3_VENV": VIDU_S3_VENV.as_posix(),
-            "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
             "H3_ZONOS3_DATA": ZONOS3_DATA.as_posix(),
             "H3_ZONOS3_CACHE": (MODELS / "zonos3_cache").as_posix(),

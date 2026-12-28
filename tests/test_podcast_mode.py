@@ -5670,64 +5670,11 @@ class AmphionLiveBackendTests(unittest.TestCase):
     def test_managed_amphion_server_command_health_and_switching_from_haru(self) -> None:
         from h3_app.podcast import amphion_serving
 
-        yaml_path = amphion_serving.write_amphion_model_yaml(
-            self.root / "model.yaml",
-            encoder_path=self.root / "nemotron.nemo",
-            talker_path=self.root / "talker",
-        )
-        parsed = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        self.assertIs(parsed["talker_bridge"], False)
-        self.assertTrue(parsed["encoder_path"].endswith("nemotron.nemo"))
-
-        cmd = amphion_serving.amphion_serve_command(
-            "/opt/amphion/bin/python",
-            checkpoint_dir="/models/amphionlive_9b",
-            config_yaml=yaml_path,
-            port=8765,
-            max_sessions=8,
-            max_slots=65536,
-            model_path="AmphionLive/AmphionLive-1.0-9B",
-            talker_quantization="nf4",
-            batched_dots=True,
-            batched_dit=True,
-            dit_rows=8,
-        )
-        self.assertTrue(
-            any("amphion_server_wrapper.py" in part for part in cmd),
-            f"Expected sampling wrapper launcher in {cmd}",
-        )
-        self.assertIn("--reply-overlap", cmd)
-        self.assertEqual(cmd[cmd.index("--reply-overlap") + 1], "cut")
-        self.assertIn("--max-backlog-frames", cmd)
-        self.assertIn("--no-greeting", cmd)
-        self.assertIn("--continuation", cmd)
-        self.assertIn("--talker-llm-quantization", cmd)
-        self.assertIn("--batched-dots", cmd)
-        self.assertIn("--talker-cache-prefix", cmd)
-        self.assertIn("--batched-dit", cmd)
-        self.assertEqual(cmd[cmd.index("--dit-rows") + 1], "8")
-        self.assertEqual(cmd[cmd.index("--max-slots") + 1], "65536")
-
-        # VRAM-aware batched Talker selection: full batched DiT on 80-96 GB, off on tight 24 GB.
-        self.assertEqual(
-            amphion_serving._select_batched_talker_options("AmphionLive/AmphionLive-1.0-9B", 96.0, max_sessions=8),
-            (True, True, 8),
-        )
-        self.assertEqual(
-            amphion_serving._select_batched_talker_options("AmphionLive/AmphionLive-1.0-9B", 24.0, max_sessions=8, talker_quant="nf4"),
-            (False, False, 0),
-        )
-
         # 4B/1.7B/0.6B dense models cap at 32K native slots, while 9B hybrid supports up to 256K.
-        cmd_4b = amphion_serving.amphion_serve_command(
-            "/opt/amphion/bin/python",
-            checkpoint_dir="/models/amphionlive_4b",
-            config_yaml=yaml_path,
-            port=8765,
-            max_slots=131072,
-            model_path="AmphionLive/AmphionLive-1.0-4B",
+        self.assertEqual(
+            amphion_serving.effective_amphion_max_slots(131072, model_path="AmphionLive/AmphionLive-1.0-4B", remote=True),
+            32768,
         )
-        self.assertEqual(cmd_4b[cmd_4b.index("--max-slots") + 1], "32768")
         self.assertEqual(
             amphion_serving.effective_amphion_max_slots(262144, model_path="AmphionLive/AmphionLive-1.0-9B", gpu_total_gib=180.0),
             262144,
@@ -5744,6 +5691,46 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertIsInstance(srv1, haru_serving.ManagedHaruServer)
         srv2 = haru_serving.shared_haru_server(self.runtime, cfg_amp)
         self.assertIsInstance(srv2, amphion_serving.ManagedAmphionServer)
+
+        # ManagedAmphionServer delegates lifecycle (ensure/sleep/wake/unload) to unified h3-serve.
+        calls = []
+
+        class _FakeServeMgr:
+            base_url = "http://127.0.0.1:8090"
+
+            def ensure_model_ready(self, **kw):
+                calls.append(("ensure", kw["kind"], kw["model_id"]))
+
+            def sleep_model(self, model_id):
+                calls.append(("sleep", model_id))
+
+            def wake_model(self, model_id):
+                calls.append(("wake", model_id))
+
+            def unload_model(self, model_id):
+                calls.append(("unload", model_id))
+
+        fake_ckpt = self.root / "amphion_ckpt"
+        fake_ckpt.mkdir(parents=True, exist_ok=True)
+        with mock.patch("h3_app.serve.client.shared_h3_serve", return_value=_FakeServeMgr()), \
+                mock.patch.object(amphion_serving, "ensure_amphion_checkpoint_local", return_value=fake_ckpt), \
+                mock.patch.object(srv2, "healthy", return_value=False):
+            srv2.ensure_ready(lambda: None)
+            self.assertEqual(amphion_serving.amphion_ws_urls("", 8765)[0], "ws://127.0.0.1:8090/ws/amphionlive")
+            self.assertTrue(srv2.sleep())
+            self.assertTrue(srv2.sleeping)
+            self.assertTrue(srv2.wake())
+            self.assertFalse(srv2.sleeping)
+            srv2.stop()
+        self.assertEqual(
+            calls,
+            [
+                ("ensure", "amphion_live", "AmphionLive/AmphionLive-1.0-4B"),
+                ("sleep", "AmphionLive/AmphionLive-1.0-4B"),
+                ("wake", "AmphionLive/AmphionLive-1.0-4B"),
+                ("unload", "AmphionLive/AmphionLive-1.0-4B"),
+            ],
+        )
 
         # Boot API exposes amphion_live backend and amphion_models alongside Haru.
         app = FastAPI()

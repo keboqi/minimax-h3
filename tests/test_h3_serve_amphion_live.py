@@ -150,11 +150,16 @@ def test_amphion_live_load_sleep_wake_and_websocket(tmp_path: Path) -> None:
 
     client = TestClient(app)
     with client.websocket_connect("/ws/amphionlive?model=amphion-live") as ws:
+        ws.send_text(json.dumps({"type": "session.start", "instructions": "Be concise", "temperature": 0.0}))
+        ready = json.loads(ws.receive_text())
+        assert ready["type"] == "session.ready"
+        assert ready["input_sample_rate"] == 16000
+
         ws.send_text(json.dumps({"type": "session.update", "instructions": "Be concise", "temperature": 0.0}))
         assert json.loads(ws.receive_text())["type"] == "session.updated"
 
         ws.send_bytes(b"\x00\x00" * 160)
-        ws.send_text(json.dumps({"type": "turn.trigger", "text": "Hello host", "max_new_tokens": 4}))
+        ws.send_text(json.dumps({"type": "input.text", "role": "user", "text": "Hello host", "respond": True, "max_new_tokens": 4}))
 
         seen = []
         while True:
@@ -165,3 +170,4 @@ def test_amphion_live_load_sleep_wake_and_websocket(tmp_path: Path) -> None:
         assert "reply.started" in seen
         assert "reply.done" in seen
         assert "stats" in seen
+        ws.send_text(json.dumps({"type": "session.end"}))

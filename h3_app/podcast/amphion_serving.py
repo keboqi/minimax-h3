@@ -1,4 +1,4 @@
-"""Managed AmphionLive-1.0 (`amphion_live`) dual-stem full-duplex serving and cross-wire bridge."""
+"""Managed AmphionLive-1.0 (`amphion_live`) dual-stem full-duplex serving on unified `h3-serve`."""
 
 from __future__ import annotations
 
@@ -10,9 +10,6 @@ import math
 import os
 from pathlib import Path
 import re
-import signal
-import socket
-import subprocess
 import threading
 import time
 from typing import Any, Callable
@@ -21,23 +18,14 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 import requests
 import websocket
-import yaml
 
-from h3_app import audio_tools, gpu_runtime
+from h3_app import gpu_runtime
 from h3_app.audio import pcm
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
-from h3_requirements import (
-    AMPHIONLIVE_READY_MARKER,
-    AMPHIONLIVE_REF as _DEFAULT_AMPHIONLIVE_REF,
-    amphionlive_fingerprint,
-    amphionlive_install_commands,
-    amphionlive_ref,
-    amphionlive_src_dir,
-)
 
 from .schema import (
     AMPHION_DEFAULT_MODEL,
@@ -79,10 +67,15 @@ AMPHION_ENCODER_FILE = "nemotron-3.5-asr-streaming-0.6b.nemo"
 AMPHION_TALKER_REPO = "AmphionLive/AmphionLive-1.0-Talker"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-_STARTUP_POLL_SECONDS = 1.0
 _AMPHION_PREFILL_LOCK = threading.Lock()
 _ACTIVE_PAIRS_LOCK = threading.Lock()
 _ACTIVE_PAIRS_COUNT = 0
+_ACTIVE_AMPHION_H3_SERVE_URL: str | None = None
+
+
+def _set_active_amphion_h3_serve_url(url: str | None) -> None:
+    global _ACTIVE_AMPHION_H3_SERVE_URL
+    _ACTIVE_AMPHION_H3_SERVE_URL = url
 
 # (HF repo_id, persistent local folder name, typical BF16 peak GPU VRAM in GiB)
 AMPHION_CHECKPOINTS: dict[str, tuple[str, str, float]] = {
@@ -217,47 +210,35 @@ def effective_amphion_max_slots(
     return max(AMPHION_MAX_SLOTS_RANGE[0], min(cap, raw))
 
 
-def amphion_venv_path(runtime: RuntimeConfig) -> Path:
-    configured = os.getenv("H3_PODCAST_AMPHION_VENV", "").strip()
-    if configured:
-        return Path(configured)
-    return runtime.script_dir / "amphionlive-venv"
-
-
-def _amphion_env(venv: Path) -> dict[str, str]:
-    env = worker_env.worker_env()
-    env["PATH"] = str(Path(venv) / "bin") + os.pathsep + os.environ.get("PATH", "")
-    src_root = amphionlive_src_dir(venv)
-    serving_dir = src_root / "model_serving"
-    dots_src = serving_dir / "third_party" / "dots.tts" / "src"
-    env["PYTHONPATH"] = os.pathsep.join((str(serving_dir), str(dots_src)))
-    env.update(worker_env.compiler_env(env))
-    env.update(worker_env.cuda_toolkit_env(env, venv=Path(venv)))
-    return env
-
-
-def _amphion_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    ref = amphionlive_ref(os.getenv("H3_AMPHIONLIVE_REF", _DEFAULT_AMPHIONLIVE_REF))
-    return amphionlive_install_commands(venv, uv=uv, ref=ref)
-
-
-def prepare_amphionlive_env(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None] = print) -> Path:
-    """Ensure the isolated AmphionLive (`amphionlive-venv`) environment and source checkout are ready."""
-    venv = amphion_venv_path(runtime)
-    ref = amphionlive_ref(os.getenv("H3_AMPHIONLIVE_REF", _DEFAULT_AMPHIONLIVE_REF))
-    worker_env.prepare_venv(
-        venv,
-        log_path,
-        name="amphionlive",
-        label="AmphionLive-1.0 Full-Duplex Server",
-        fingerprint=amphionlive_fingerprint(ref=ref),
-        ready_marker=AMPHIONLIVE_READY_MARKER,
-        install_commands=_amphion_install_commands,
-        timeout=2400,
-        env=_amphion_env(venv),
-        report=report,
+def ensure_amphion_checkpoint_local(
+    model_path_or_key: str,
+    models_root: Path,
+    *,
+    token: str | None = None,
+    log: Callable[[str], None] = lambda _m: None,
+    ram: bool = False,
+) -> Path:
+    """Ensure the AmphionLive Thinker checkpoint exists locally for unified `h3-serve`."""
+    root = amphion_models_root(models_root)
+    raw = str(model_path_or_key or AMPHION_DEFAULT_MODEL).strip()
+    local_candidate = Path(raw)
+    if local_candidate.is_dir():
+        return local_candidate.resolve()
+    key = resolve_amphion_checkpoint_key(raw)
+    if key is not None:
+        repo_id, folder, est_gb = AMPHION_CHECKPOINTS[key]
+    else:
+        repo_id = raw
+        folder = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_") or "amphionlive_custom"
+        est_gb = 18.0
+    return _download_hf_snapshot(
+        repo_id,
+        root / folder,
+        size_gb=max(1.5, est_gb * 0.65),
+        token=token,
+        log=log,
+        ram=ram,
     )
-    return venv
 
 
 def _download_hf_snapshot(
@@ -298,211 +279,12 @@ def _download_hf_snapshot(
     return target
 
 
-def ensure_amphion_assets_local(
-    model_path_or_key: str,
-    models_root: Path,
-    *,
-    token: str | None = None,
-    log: Callable[[str], None] = lambda _m: None,
-    ram: bool = False,
-) -> tuple[Path, Path, Path]:
-    """Ensure Thinker checkpoint, Nemotron streaming encoder, and shared Talker exist locally.
-
-    Returns ``(checkpoint_dir, encoder_nemo_path, talker_dir)``.
-    """
-    root = amphion_models_root(models_root)
-    raw = str(model_path_or_key or AMPHION_DEFAULT_MODEL).strip()
-    local_candidate = Path(raw)
-    if local_candidate.is_dir():
-        ckpt_dir = local_candidate.resolve()
-    else:
-        key = resolve_amphion_checkpoint_key(raw)
-        if key is not None:
-            repo_id, folder, est_gb = AMPHION_CHECKPOINTS[key]
-        else:
-            repo_id = raw
-            folder = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_") or "amphionlive_custom"
-            est_gb = 18.0
-        ckpt_dir = _download_hf_snapshot(
-            repo_id,
-            root / folder,
-            size_gb=max(1.5, est_gb * 0.65),
-            token=token,
-            log=log,
-            ram=ram,
-        )
-
-    encoder_dir = _download_hf_snapshot(
-        AMPHION_ENCODER_REPO,
-        root / "nemotron-3.5-asr-streaming-0.6b",
-        allow_patterns=[AMPHION_ENCODER_FILE],
-        size_gb=1.2,
-        token=token,
-        log=log,
-        ram=ram,
-    )
-    encoder_nemo = encoder_dir / AMPHION_ENCODER_FILE
-    if not encoder_nemo.is_file():
-        candidates = sorted(encoder_dir.glob("*.nemo"))
-        if candidates:
-            encoder_nemo = candidates[0]
-
-    talker_dir = _download_hf_snapshot(
-        AMPHION_TALKER_REPO,
-        root / "amphionlive-1.0-talker",
-        size_gb=5.0,
-        token=token,
-        log=log,
-        ram=ram,
-    )
-    return ckpt_dir, encoder_nemo, talker_dir
-
-
-def write_amphion_model_yaml(
-    target_yaml: Path,
-    *,
-    encoder_path: Path | str,
-    talker_path: Path | str,
-) -> Path:
-    """Write a runtime `model.yaml` pointing AmphionLive at local Nemotron + Talker weights."""
-    payload = {
-        "encoder_path": str(Path(encoder_path).resolve()),
-        "dots_path": str(Path(talker_path).resolve()),
-        "talker_bridge": False,
-        "encoder_prime_frames": 76,
-        "att_context_size": [56, 1],
-        "fusion_dim": 1024,
-        "fusion_window_frames": 38,
-        "header_frames": None,
-        "talker_number_words": False,
-    }
-    target_yaml = Path(target_yaml)
-    target_yaml.parent.mkdir(parents=True, exist_ok=True)
-    target_yaml.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
-    return target_yaml
-
-
-def _select_talker_quantization(model_path: str, gpu_total_gib: float | None) -> str:
-    override = os.getenv("H3_PODCAST_AMPHION_TALKER_QUANT", "").strip().lower()
-    if override in {"none", "nf4"}:
-        return override
-    if gpu_total_gib is None:
-        return "none"
-    bf16_need = estimated_amphion_vram_gib(model_path, talker_quant="none")
-    # Use NF4 Talker quantization when BF16 peak is close to or above local VRAM.
-    return "nf4" if gpu_total_gib < (bf16_need + 3.0) else "none"
-
-
-def _select_batched_talker_options(
-    model_path: str,
-    gpu_total_gib: float | None,
-    *,
-    max_sessions: int = 8,
-    max_slots: int = AMPHION_DEFAULT_MAX_SLOTS,
-    talker_quant: str = "none",
-) -> tuple[bool, bool, int]:
-    """Select ``(batched_dots, batched_dit, dit_rows)`` based on GPU VRAM headroom.
-
-    ``--batched-dots --talker-cache-prefix`` batches the Dots.TTS LLM + vocoder across concurrent
-    sessions; ``--batched-dit`` also batches the DiT ODE + patch encoder (~0.97 GiB per DiT row).
-    """
-    override = os.getenv("H3_PODCAST_AMPHION_BATCHED_TALKER", "auto").strip().lower()
-    cap_rows = max(2, min(8, int(max_sessions)))
-    if override in {"0", "off", "false", "no"}:
-        return False, False, 0
-    if override in {"1", "on", "true", "yes"}:
-        return True, True, cap_rows
-    if gpu_total_gib is None:
-        return False, False, 0
-    est_gib = estimated_amphion_vram_gib(
-        model_path,
-        talker_quant=talker_quant,
-        max_slots=max_slots,
-        max_sessions=max_sessions,
-    )
-    headroom_gib = float(gpu_total_gib) - est_gib
-    if headroom_gib >= 12.0:
-        return True, True, cap_rows
-    if headroom_gib >= 7.5:
-        return True, True, min(4, cap_rows)
-    if headroom_gib >= 4.0:
-        return True, False, 0
-    return False, False, 0
-
-
-_AMPHION_SERVER_WRAPPER = Path(__file__).resolve().with_name("amphion_server_wrapper.py")
-
-
-def amphion_serve_command(
-    python_bin: str | Path,
-    *,
-    checkpoint_dir: str | Path,
-    config_yaml: str | Path,
-    port: int,
-    max_sessions: int = 8,
-    max_slots: int = AMPHION_DEFAULT_MAX_SLOTS,
-    model_path: str | None = None,
-    talker_quantization: str = "none",
-    talker_procs: int = 1,
-    batched_dots: bool = False,
-    batched_dit: bool = False,
-    dit_rows: int = 8,
-    clones_dir: str | Path | None = None,
-) -> list[str]:
-    """Build the managed AmphionLive server command (wrapped with Thinker sampling & anti-repetition)."""
-    resolved_slots = effective_amphion_max_slots(
-        max_slots,
-        model_path=model_path or str(checkpoint_dir),
-        remote=True,
-    )
-    use_wrapper = (
-        os.getenv("H3_AMPHION_DISABLE_SAMPLING_WRAPPER", "").strip().lower() not in {"1", "true", "yes", "on"}
-        and _AMPHION_SERVER_WRAPPER.is_file()
-    )
-    entry = [str(_AMPHION_SERVER_WRAPPER)] if use_wrapper else ["-m", "amphionlive1.batched_server"]
-    cmd = [
-        str(python_bin),
-        *entry,
-        "--checkpoint",
-        str(checkpoint_dir),
-        "--config",
-        str(config_yaml),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(int(port)),
-        "--max-sessions",
-        str(max(2, int(max_sessions))),
-        "--max-slots",
-        str(resolved_slots),
-        "--max-backlog-frames",
-        "0",
-        "--talker-procs",
-        str(max(1, int(talker_procs))),
-        "--talker-mode",
-        "thread",
-        "--reply-overlap",
-        "cut",
-        "--reply-gap-ms",
-        "80",
-        "--no-greeting",
-        "--continuation",
-    ]
-    if batched_dots:
-        cmd.extend(["--batched-dots", "--talker-cache-prefix"])
-        if batched_dit:
-            cmd.extend(["--batched-dit", "--dit-rows", str(max(2, int(dit_rows)))])
-    if talker_quantization == "nf4":
-        cmd.extend(["--talker-llm-quantization", "nf4"])
-    if clones_dir is not None:
-        cmd.extend(["--clones-dir", str(clones_dir)])
-    return cmd
-
-
 def amphion_http_base_url(endpoint_url: str, port: int) -> str:
     """Convert a configured HTTP(S) or WS(S) endpoint URL to an HTTP(S) base URL for health probes."""
     raw = str(endpoint_url or "").strip()
     if not raw:
+        if _ACTIVE_AMPHION_H3_SERVE_URL:
+            return _ACTIVE_AMPHION_H3_SERVE_URL
         return f"http://127.0.0.1:{int(port)}"
     parsed = urlsplit(raw)
     http_scheme = "https" if parsed.scheme in {"https", "wss"} else "http"
@@ -510,9 +292,14 @@ def amphion_http_base_url(endpoint_url: str, port: int) -> str:
 
 
 def amphion_ws_urls(endpoint_url: str, port: int) -> tuple[str, ...]:
-    """Resolve ordered candidate WebSocket URLs for `amphionlive1.batched_server` or SGLang-Omni."""
+    """Resolve ordered candidate WebSocket URLs for unified `h3-serve` or a remote AmphionLive server."""
     raw = str(endpoint_url or "").strip()
     if not raw:
+        if _ACTIVE_AMPHION_H3_SERVE_URL:
+            parsed = urlsplit(_ACTIVE_AMPHION_H3_SERVE_URL)
+            ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+            root = urlunsplit((ws_scheme, parsed.netloc, "", "", ""))
+            return (f"{root}/ws/amphionlive", f"{root}/v1/realtime?model=amphion-live")
         return (f"ws://127.0.0.1:{int(port)}", f"ws://127.0.0.1:{int(port)}/ws/amphionlive")
     parsed = urlsplit(raw)
     ws_scheme = "wss" if parsed.scheme in {"https", "wss"} else "ws"
@@ -1439,63 +1226,28 @@ class AmphionDuplexPair:
         self.close()
 
 
-def _wait_process_group_gone(pgid: int, *, grace_s: float = 10.0, kill_wait_s: float = 5.0) -> None:
-    if os.name != "posix" or pgid <= 0:
-        return
-    deadline = time.monotonic() + max(0.0, float(grace_s))
-    while True:
-        try:
-            os.killpg(pgid, 0)
-        except OSError:
-            return
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.15)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        return
-    kill_deadline = time.monotonic() + max(0.0, float(kill_wait_s))
-    while time.monotonic() < kill_deadline:
-        try:
-            os.killpg(pgid, 0)
-        except OSError:
-            return
-        time.sleep(0.15)
-
-
-def _wait_local_port_closed(port: int, *, timeout_s: float = 5.0) -> None:
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    while True:
-        try:
-            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.15):
-                pass
-        except OSError:
-            return
-        if time.monotonic() >= deadline:
-            return
-        time.sleep(0.15)
-
-
 class ManagedAmphionServer:
-    """Manages local `amphionlive1.batched_server` on Linux CUDA or connects to a remote AmphionLive server."""
+    """Manages local AmphionLive-1.0 on unified `h3-serve` or connects to a remote AmphionLive server."""
 
     def __init__(self, runtime: RuntimeConfig, config: Any) -> None:
         self.runtime = runtime
         self.config = config
-        self.process: subprocess.Popen | None = None
+        self.process: Any = None
         self.log_path: Path | None = None
         self._log = None
         self._lock = threading.RLock()
         self.sleeping = False
         self._sleep_enabled = False
+        self._h3_serve_url: str | None = None
 
     def running(self) -> bool:
+        if self._h3_serve_url is not None:
+            return not self.sleeping and self.healthy(timeout=1.0)
         return self.process is not None and self.process.poll() is None
 
     def healthy(self, timeout: float = 2.0) -> bool:
-        http_base = amphion_http_base_url(self.config.endpoint_url, self.config.port)
-        for path in ("/healthz", "/status", "/health"):
+        http_base = self._h3_serve_url or amphion_http_base_url(self.config.endpoint_url, self.config.port)
+        for path in ("/health", "/healthz", "/status"):
             try:
                 resp = requests.get(f"{http_base}{path}", timeout=timeout)
                 if resp.status_code == 200:
@@ -1512,24 +1264,11 @@ class ManagedAmphionServer:
         return False
 
     def last_log_line(self) -> str:
-        try:
-            with self.log_path.open("rb") as stream:  # type: ignore[union-attr]
-                end = stream.seek(0, os.SEEK_END)
-                stream.seek(max(0, end - 8192))
-                tail = stream.read().decode("utf-8", errors="replace")
-        except (OSError, AttributeError):
-            return ""
-        lines = [_ANSI_RE.sub("", line).strip() for line in re.split(r"[\r\n]+", tail)]
-        lines = [line for line in lines if line]
-        return lines[-1][-180:] if lines else ""
+        return ""
 
     def log_tail(self, lines: int = 25) -> str:
-        try:
-            text = _ANSI_RE.sub("", self.log_path.read_text(encoding="utf-8", errors="replace")) if self.log_path else ""
-            cleaned = [ln for ln in re.split(r"[\r\n]+", text) if ln.strip()]
-            return "\n".join(cleaned[-lines:]) or "(empty log)"
-        except OSError:
-            return "(no log)"
+        del lines
+        return "(managed by unified h3-serve)"
 
     def startup_error_excerpt(self, lines: int = 60) -> str:
         return self.log_tail(lines)
@@ -1542,9 +1281,19 @@ class ManagedAmphionServer:
         report: Callable[[str], None] = lambda _m: None,
         evict_others: bool = True,
     ) -> None:
-        """Ensure the configured AmphionLive server is warm and reachable, evicting other GPU workers first."""
+        """Ensure AmphionLive is warm in unified `h3-serve` (or reachable remotely)."""
         if is_cpu_only() and not self.config.endpoint_url:
             raise H3Error(CPU_ONLY_MESSAGE)
+
+        if self.sleeping:
+            if self._h3_serve_url is not None or self.config.endpoint_url:
+                if self.wake(report=report):
+                    return
+                if self.config.endpoint_url:
+                    raise H3Error(f"Could not wake remote AmphionLive server at {self.config.endpoint_url}.")
+                self.stop()
+            else:
+                self.sleeping = False
 
         if self.healthy():
             self.sleeping = False
@@ -1553,183 +1302,131 @@ class ManagedAmphionServer:
         if self.config.endpoint_url:
             raise H3Error(
                 f"Remote AmphionLive server is not reachable at {self.config.endpoint_url}. "
-                "Start the AmphionLive server (or clear Endpoint URL to run managed local AmphionLive on Linux) and retry."
+                "Start the AmphionLive server (or clear Endpoint URL to run managed local AmphionLive on h3-serve) and retry."
             )
 
         with self._lock:
             if self.healthy():
                 return
-            if os.name != "posix":
-                raise H3Error(
-                    f"Managed local amphion_live requires Linux; configure a remote AmphionLive URL "
-                    f"(e.g. ws://host:{AMPHION_DEFAULT_PORT}) to render from this host."
-                )
 
-            if evict_others:
-                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and ZONOS3-Small before loading AmphionLive")
-                free_gpu()
-                audio_tools.stop()
-                from h3_app.audio.serving import zonos3_client
-                from h3_app.drama3.serving import server as drama_server
+            from h3_app.serve.client import shared_h3_serve
 
-                drama_server.release_all()
-                zonos3_client.release_zonos3_for_job("podcast_haru")
-
-            logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            setup_log = logs_dir / f"amphionlive-setup-{time.strftime('%Y%m%d-%H%M%S')}.log"
-            report("Preparing AmphionLive-1.0 environment")
-            venv = prepare_amphionlive_env(self.runtime, setup_log, report=report)
-            python_bin = venv / "bin" / "python"
-            if not python_bin.is_file():
-                raise H3Error(f"AmphionLive Python interpreter not found at {python_bin}.")
-
-            ckpt_dir, encoder_nemo, talker_dir = ensure_amphion_assets_local(
+            ckpt_dir = ensure_amphion_checkpoint_local(
                 self.config.model_path,
                 self.runtime.comfy_dir / "models",
                 token=hf_token,
                 log=report,
             )
-            config_yaml = write_amphion_model_yaml(
-                logs_dir / f"amphionlive-model-{self.config.port}.yaml",
-                encoder_path=encoder_nemo,
-                talker_path=talker_dir,
-            )
-            clones_dir = logs_dir / "voice-clones"
-            clones_dir.mkdir(parents=True, exist_ok=True)
-
-            mem = gpu_runtime.gpu_memory()
-            gpu_total_gib = round(mem[1] / 1024.0, 1) if mem else None
-            talker_quant = _select_talker_quantization(self.config.model_path, gpu_total_gib)
             max_sessions = max(4, int(os.getenv("H3_PODCAST_AMPHION_MAX_SESSIONS", "8") or "8"))
-            batched_dots, batched_dit, dit_rows = _select_batched_talker_options(
+            est_mib = estimated_amphion_vram_gib(
                 self.config.model_path,
-                gpu_total_gib,
-                max_sessions=max_sessions,
                 max_slots=self.config.max_model_len,
-                talker_quant=talker_quant,
-            )
-            cmd = amphion_serve_command(
-                python_bin,
-                checkpoint_dir=ckpt_dir,
-                config_yaml=config_yaml,
-                port=self.config.port,
                 max_sessions=max_sessions,
-                max_slots=self.config.max_model_len,
-                model_path=self.config.model_path,
-                talker_quantization=talker_quant,
-                batched_dots=batched_dots,
-                batched_dit=batched_dit,
-                dit_rows=dit_rows,
-                clones_dir=clones_dir,
+            ) * 1024.0
+            mgr = shared_h3_serve(self.runtime)
+            report(f"Loading {self.config.model_path} into unified h3-serve…")
+            mgr.ensure_model_ready(
+                model_id=self.config.model_path,
+                kind="amphion_live",
+                model_path=ckpt_dir,
+                estimated_footprint_mib=est_mib,
+                options={"max_sessions": max_sessions},
+                free_gpu=(free_gpu if evict_others else None),
+                progress=report,
+                require_triton=False,
             )
-
-            env = _amphion_env(venv)
-            env["HF_XET_HIGH_PERFORMANCE"] = "1"
-            if hf_token:
-                env["HF_TOKEN"] = hf_token
-
-            self.log_path = logs_dir / f"amphionlive-{time.strftime('%Y%m%d-%H%M%S')}.log"
-            self._log = self.log_path.open("ab", buffering=0)
-            serving_cwd = amphionlive_src_dir(venv) / "model_serving"
-
-            model_label = self.config.model_path.rsplit("/", 1)[-1] or "AmphionLive"
-            print(f"[podcast:amphion] Launching: {' '.join(cmd)}", flush=True)
-            print(f"[podcast:amphion] Server log: {self.log_path}", flush=True)
-            report(f"Starting amphion_live {model_label} on port {self.config.port}…")
-            self.process = subprocess.Popen(
-                cmd,
-                cwd=str(serving_cwd) if serving_cwd.is_dir() else None,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=self._log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-
-            started = time.monotonic()
-            last_console_report = 0.0
-            deadline = started + max(300.0, float(AMPHION_STAGE_INIT_TIMEOUT_S))
-            while time.monotonic() < deadline:
-                check_cancelled()
-                if self.process.poll() is not None:
-                    tail = self.startup_error_excerpt(60)
-                    raise H3Error(
-                        f"amphion_live {model_label} server exited early (code {self.process.returncode}).\n"
-                        f"Log ({self.log_path}):\n{tail}"
-                    )
-                if self.healthy(timeout=1.5):
-                    self.sleeping = False
-                    gpu_runtime.persist_caches()
-                    elapsed = time.monotonic() - started
-                    print(
-                        f"[podcast:amphion] {model_label} ready after {elapsed:.0f}s at ws://127.0.0.1:{self.config.port}",
-                        flush=True,
-                    )
-                    report(f"amphion_live {model_label} ready after {elapsed:.0f}s")
-                    return
-                elapsed = time.monotonic() - started
-                latest = self.last_log_line()
-                msg = (
-                    f"Starting amphion_live {model_label} ({elapsed:.0f}s): {latest}"
-                    if latest
-                    else f"Starting amphion_live {model_label} ({elapsed:.0f}s)…"
-                )
-                report(msg)
-                if elapsed - last_console_report >= 15.0:
-                    print(f"[podcast:amphion] {msg}", flush=True)
-                    last_console_report = elapsed
-                time.sleep(_STARTUP_POLL_SECONDS)
-
-            self.stop()
-            raise H3Error(f"Timed out waiting for amphion_live {model_label} server.\n{self.log_tail(30)}")
+            self._h3_serve_url = mgr.base_url
+            _set_active_amphion_h3_serve_url(mgr.base_url)
+            self.sleeping = False
+            self._sleep_enabled = getattr(self.config, "sleep_mode", "auto") == "auto"
+            gpu_runtime.persist_caches()
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
-        """AmphionLive has no Level-1 sleep mode; stop the managed server cleanly to reclaim VRAM."""
+        """Offload AmphionLive weights to pinned host RAM via `h3-serve` `/sleep` (<0.5s wake)."""
+        from . import haru_serving
+
         with self._lock:
-            if self.running():
-                self.stop()
-                report("Stopped managed amphion_live server and freed VRAM (weights stay cached on disk)")
+            if self.sleeping:
                 return True
+            if self._h3_serve_url is not None and not self.config.endpoint_url:
+                from h3_app.serve.client import shared_h3_serve
+
+                mgr = shared_h3_serve(self.runtime)
+                if getattr(self.config, "sleep_mode", "auto") == "auto" and self._sleep_enabled:
+                    mgr.sleep_model(self.config.model_path)
+                    self.sleeping = True
+                    haru_serving._invalidate_health_cache(self._h3_serve_url)
+                    report("AmphionLive weights offloaded to pinned host RAM (h3-serve <0.5s wake)")
+                    return True
+                self.stop()
+                report("Unloaded AmphionLive from h3-serve and freed VRAM (weights stay cached on disk)")
+                return True
+            if self.config.endpoint_url and getattr(self.config, "sleep_mode", "auto") != "off":
+                try:
+                    base = amphion_http_base_url(self.config.endpoint_url, self.config.port)
+                    resp = requests.post(
+                        f"{base}/sleep",
+                        json={"model": self.config.model_path, "level": 1},
+                        timeout=180.0,
+                    )
+                    if resp.ok:
+                        self.sleeping = True
+                        haru_serving._invalidate_health_cache(base)
+                        report("Remote AmphionLive server offloaded to host RAM (sleep mode)")
+                        return True
+                except requests.RequestException:
+                    pass
             return False
 
     def wake(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
-        del report
-        return False
+        from . import haru_serving
+
+        with self._lock:
+            if self._h3_serve_url is not None:
+                from h3_app.serve.client import shared_h3_serve
+
+                shared_h3_serve(self.runtime).wake_model(self.config.model_path)
+                self.sleeping = False
+                haru_serving._invalidate_health_cache(self._h3_serve_url)
+                report("Woke AmphionLive from pinned host RAM in h3-serve")
+                return True
+            if self.config.endpoint_url:
+                try:
+                    base = amphion_http_base_url(self.config.endpoint_url, self.config.port)
+                    resp = requests.post(
+                        f"{base}/wake_up",
+                        json={"model": self.config.model_path},
+                        timeout=180.0,
+                    )
+                    if resp.ok:
+                        self.sleeping = False
+                        haru_serving._invalidate_health_cache(base)
+                        report("Woke remote AmphionLive server from host RAM")
+                        return True
+                except requests.RequestException:
+                    pass
+            return False
 
     def stop(self) -> None:
         from . import haru_serving
 
         with self._lock:
-            proc = self.process
+            if self._h3_serve_url is not None:
+                old_url = self._h3_serve_url
+                self._h3_serve_url = None
+                if _ACTIVE_AMPHION_H3_SERVE_URL == old_url:
+                    _set_active_amphion_h3_serve_url(None)
+                self.sleeping = False
+                self._sleep_enabled = False
+                haru_serving._invalidate_health_cache(old_url)
+                try:
+                    from h3_app.serve.client import shared_h3_serve
+
+                    shared_h3_serve(self.runtime).unload_model(self.config.model_path)
+                except Exception:
+                    pass
+                return
             self.process = None
             self.sleeping = False
+            self._sleep_enabled = False
             haru_serving._invalidate_health_cache(self.config.base_url)
-            if proc is not None:
-                pgid = proc.pid if (os.name == "posix" and isinstance(proc.pid, int) and proc.pid > 0) else None
-                if proc.poll() is None:
-                    try:
-                        if pgid is not None:
-                            os.killpg(pgid, signal.SIGTERM)
-                        else:
-                            proc.terminate()
-                        proc.wait(timeout=15)
-                    except Exception:
-                        try:
-                            if pgid is not None:
-                                os.killpg(pgid, signal.SIGKILL)
-                            else:
-                                proc.kill()
-                            proc.wait(timeout=5)
-                        except Exception:
-                            pass
-                if pgid is not None:
-                    _wait_process_group_gone(pgid, grace_s=10.0, kill_wait_s=5.0)
-                if not self.config.endpoint_url:
-                    _wait_local_port_closed(self.config.port, timeout_s=5.0)
-            if self._log is not None:
-                try:
-                    self._log.close()
-                except OSError:
-                    pass
-                self._log = None

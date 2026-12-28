@@ -461,7 +461,6 @@ def _dubbing_nemotron_settings(root: Path):
     from h3_app.dubbing.nemotron import NemotronSettings
 
     return NemotronSettings(
-        venv=Path(),
         data_dir=root.parent / "nemotron-serving",
         model_root=root / "dubbing" / "nemotron",
     )
