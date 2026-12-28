@@ -159,13 +159,14 @@ class _CausalSubsampling(nn.Module):
     def forward(self, mel: torch.Tensor) -> torch.Tensor:
         # mel: [B, T, F] -> [B, 1, T, F]
         x = mel.unsqueeze(1)
-        # Match HF Nemotron 3.5 causal subsampling freq pad (2, 0) on first conv if linear expects 17 bins
+        # Match NeMo / HF Nemotron 3.5 CausalConv2D(kernel=3, stride=2) padding (left=2, right=1):
+        # 128 -> 65 -> 33 -> 17 frequency bins (256 * 17 = 4352 exact linear input features).
         expected_f = self.linear.in_features // self.conv_in.out_channels
         if expected_f == 17:
-            x = F.relu(F.conv2d(F.pad(x, (2, 0, 2, 0)), self.conv_in.weight, self.conv_in.bias, stride=2))
+            x = F.relu(F.conv2d(F.pad(x, (2, 1, 2, 1)), self.conv_in.weight, self.conv_in.bias, stride=2))
             for stage in self.layers:
                 x = F.conv2d(
-                    F.pad(x, (2, 0, 2, 0)),
+                    F.pad(x, (2, 1, 2, 1)),
                     stage.depthwise_conv.weight,
                     stage.depthwise_conv.bias,
                     stride=2,
@@ -320,19 +321,220 @@ class EncoderStreamState:
     conv_caches: list[Optional[torch.Tensor]] = field(default_factory=list)
 
 
-class NemotronStreamingEncoder(nn.Module):
-    """Pure-PyTorch cache-aware streaming Nemotron 0.6B FastConformer encoder."""
+_LEAD_PUNCT = " \t.,!?;:。，、！？；：…"
 
-    def __init__(self, cfg: NemotronEncoderConfig, *, device: torch.device, dtype: torch.dtype) -> None:
+
+class _LSTMLayer(nn.Module):
+    """Pure-linear LSTM cell avoiding cuDNN `_flat_weights` pointer staleness across pinned-RAM sleep/wake."""
+
+    def __init__(self, input_size: int, hidden_size: int) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.ih = nn.Linear(input_size, 4 * hidden_size, bias=True)
+        self.hh = nn.Linear(hidden_size, 4 * hidden_size, bias=True)
+
+    def step(self, x: torch.Tensor, h: torch.Tensor, c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        gates = self.ih(x) + self.hh(h)
+        i, f, g, o = gates.chunk(4, dim=-1)
+        c_next = torch.sigmoid(f) * c + torch.sigmoid(i) * torch.tanh(g)
+        h_next = torch.sigmoid(o) * torch.tanh(c_next)
+        return h_next, c_next
+
+
+class NemotronRnntDecoder(nn.Module):
+    """Greedy language-prompted RNNT head from `nvidia/nemotron-3.5-asr-streaming-0.6b`."""
+
+    def __init__(
+        self,
+        *,
+        enc_dim: int = 1024,
+        prompt_hidden: int = 2048,
+        pred_hidden: int = 640,
+        pred_layers: int = 2,
+        joint_hidden: int = 640,
+        vocab_size: int = 13088,
+        blank_id: int = 13087,
+        max_symbols: int = 6,
+        decode_fn: Callable[[list[int]], str],
+    ) -> None:
+        super().__init__()
+        self.blank_id = int(blank_id)
+        self.pred_hidden = int(pred_hidden)
+        self.pred_layers = int(pred_layers)
+        self.max_symbols = max(1, int(max_symbols))
+        self.decode_fn = decode_fn
+        # Fold constant `default_prompt_id` one-hot into `prompt_in.bias` (zero per-frame concat overhead).
+        self.prompt_in = nn.Linear(enc_dim, prompt_hidden, bias=True)
+        self.prompt_out = nn.Linear(prompt_hidden, enc_dim, bias=True)
+        self.joint_enc = nn.Linear(enc_dim, joint_hidden, bias=True)
+        self.embed = nn.Embedding(vocab_size, pred_hidden)
+        self.lstm_layers = nn.ModuleList([_LSTMLayer(pred_hidden, pred_hidden) for _ in range(pred_layers)])
+        self.joint_pred = nn.Linear(pred_hidden, joint_hidden, bias=True)
+        self.joint_out = nn.Linear(joint_hidden, vocab_size, bias=True)
+
+    @torch.inference_mode()
+    def _predict_step(
+        self,
+        token_id: int,
+        h_list: list[torch.Tensor],
+        c_list: list[torch.Tensor],
+    ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+        dev = self.prompt_in.weight.device
+        dt = self.prompt_in.weight.dtype
+        if token_id == self.blank_id:
+            x = torch.zeros((1, self.pred_hidden), device=dev, dtype=dt)
+        else:
+            tok_t = torch.tensor([min(max(0, token_id), self.embed.num_embeddings - 1)], dtype=torch.long, device=dev)
+            x = self.embed(tok_t).to(dt)
+        next_h: list[torch.Tensor] = []
+        next_c: list[torch.Tensor] = []
+        for idx, cell in enumerate(self.lstm_layers):
+            x, c_new = cell.step(x, h_list[idx], c_list[idx])
+            next_h.append(x)
+            next_c.append(c_new)
+        return self.joint_pred(x), next_h, next_c
+
+    @torch.inference_mode()
+    def decode_frames(self, enc_frames: torch.Tensor) -> str:
+        """Greedy RNNT decode `[T, enc_dim]` encoder frames into clean spoken text."""
+        if enc_frames.ndim != 2 or enc_frames.shape[0] == 0:
+            return ""
+        dev = self.prompt_in.weight.device
+        dt = self.prompt_in.weight.dtype
+        f_proj = self.joint_enc(self.prompt_out(F.relu(self.prompt_in(enc_frames.to(device=dev, dtype=dt)))))
+        h_list = [torch.zeros((1, self.pred_hidden), device=dev, dtype=dt) for _ in range(self.pred_layers)]
+        c_list = [torch.zeros((1, self.pred_hidden), device=dev, dtype=dt) for _ in range(self.pred_layers)]
+        g_cur, h_list, c_list = self._predict_step(self.blank_id, h_list, c_list)
+        out_ids: list[int] = []
+        for t in range(int(f_proj.shape[0])):
+            ft = f_proj[t : t + 1]
+            for _ in range(self.max_symbols):
+                tok = int(self.joint_out(F.relu(ft + g_cur)).argmax(dim=-1).item())
+                if tok == self.blank_id:
+                    break
+                out_ids.append(tok)
+                g_cur, h_list, c_list = self._predict_step(tok, h_list, c_list)
+        if not out_ids:
+            return ""
+        return self.decode_fn(out_ids).lstrip(_LEAD_PUNCT).strip()
+
+    @classmethod
+    def try_from_safetensors(
+        cls,
+        model_dir: Path,
+        st_path: Path,
+        raw_cfg: dict[str, Any],
+        hdr: dict[str, Any],
+        bulk: PinnedBulkLoader,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Optional["NemotronRnntDecoder"]:
+        req_keys = (
+            "prompt_projector.linear_1.weight",
+            "prompt_projector.linear_1.bias",
+            "prompt_projector.linear_2.weight",
+            "prompt_projector.linear_2.bias",
+            "encoder_projector.weight",
+            "encoder_projector.bias",
+            "decoder.embedding.weight",
+            "decoder.decoder_projector.weight",
+            "decoder.decoder_projector.bias",
+            "joint.head.weight",
+            "joint.head.bias",
+        )
+        tok_path = model_dir / "tokenizer.json"
+        if not tok_path.is_file() or not all(k in hdr for k in req_keys):
+            return None
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(str(tok_path))
+        if not hasattr(tok, "decode") and hasattr(tok, "compile"):
+            tok = tok.compile()
+        vsize = int(tok.get_vocab_size())
+        skip_ids: set[int] = set()
+        for tid in range(vsize):
+            piece = tok.id_to_token(tid)
+            if isinstance(piece, str) and piece.startswith("<") and piece.endswith(">"):
+                skip_ids.add(tid)
+
+        def _decode_ids(ids: list[int]) -> str:
+            filtered = [i for i in ids if 0 <= i < vsize and i not in skip_ids]
+            return tok.decode(filtered, skip_special_tokens=True) if filtered else ""
+
+        dec_keys = [k for k in hdr.keys() if not k.startswith("encoder.")]
+        sd, _ = bulk.load_tensors_to_device(st_path, dec_keys)
+
+        w1 = sd["prompt_projector.linear_1.weight"]
+        b1 = sd["prompt_projector.linear_1.bias"]
+        enc_dim = int(sd["encoder_projector.weight"].shape[1])
+        prompt_hidden = int(w1.shape[0])
+        num_prompts = max(0, int(w1.shape[1]) - enc_dim)
+        prompt_idx = int(raw_cfg.get("default_prompt_id", 101))
+        pred_hidden = int(sd["decoder.embedding.weight"].shape[1])
+        vocab_out = int(sd["joint.head.weight"].shape[0])
+        blank_id = int(raw_cfg.get("blank_token_id", vocab_out - 1))
+        joint_hidden = int(sd["encoder_projector.weight"].shape[0])
+        pred_layers = int(raw_cfg.get("num_decoder_layers", 2))
+
+        rnnt = cls(
+            enc_dim=enc_dim,
+            prompt_hidden=prompt_hidden,
+            pred_hidden=pred_hidden,
+            pred_layers=pred_layers,
+            joint_hidden=joint_hidden,
+            vocab_size=vocab_out,
+            blank_id=blank_id,
+            decode_fn=_decode_ids,
+        )
+        with torch.no_grad():
+            rnnt.prompt_in.weight.copy_(w1[:, :enc_dim])
+            folded_bias = b1 + (w1[:, enc_dim + prompt_idx] if 0 <= prompt_idx < num_prompts else 0.0)
+            rnnt.prompt_in.bias.copy_(folded_bias)
+            rnnt.prompt_out.weight.copy_(sd["prompt_projector.linear_2.weight"])
+            rnnt.prompt_out.bias.copy_(sd["prompt_projector.linear_2.bias"])
+            rnnt.joint_enc.weight.copy_(sd["encoder_projector.weight"])
+            rnnt.joint_enc.bias.copy_(sd["encoder_projector.bias"])
+            rnnt.embed.weight.copy_(sd["decoder.embedding.weight"])
+            for li in range(pred_layers):
+                rnnt.lstm_layers[li].ih.weight.copy_(sd[f"decoder.lstm.weight_ih_l{li}"])
+                rnnt.lstm_layers[li].ih.bias.copy_(sd[f"decoder.lstm.bias_ih_l{li}"])
+                rnnt.lstm_layers[li].hh.weight.copy_(sd[f"decoder.lstm.weight_hh_l{li}"])
+                rnnt.lstm_layers[li].hh.bias.copy_(sd[f"decoder.lstm.bias_hh_l{li}"])
+            rnnt.joint_pred.weight.copy_(sd["decoder.decoder_projector.weight"])
+            rnnt.joint_pred.bias.copy_(sd["decoder.decoder_projector.bias"])
+            rnnt.joint_out.weight.copy_(sd["joint.head.weight"])
+            rnnt.joint_out.bias.copy_(sd["joint.head.bias"])
+        rnnt.to(device=device, dtype=dtype)
+        rnnt.eval()
+        return rnnt
+
+
+class NemotronStreamingEncoder(nn.Module):
+    """Pure-PyTorch cache-aware streaming Nemotron 0.6B FastConformer encoder (+ optional RNNT head)."""
+
+    def __init__(
+        self,
+        cfg: NemotronEncoderConfig,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        rnnt_decoder: Optional[NemotronRnntDecoder] = None,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self.device = device
         self.dtype = dtype
         self.subsampling = _CausalSubsampling(cfg)
         self.layers = nn.ModuleList([_ConformerLayer(cfg) for _ in range(cfg.num_hidden_layers)])
+        self.rnnt_decoder: Optional[NemotronRnntDecoder] = rnnt_decoder
         self.register_buffer("mel_fb", _build_slaney_mel_fb(), persistent=False)
         self.register_buffer("stft_window", torch.hann_window(WIN_LENGTH, periodic=False), persistent=False)
         self._sleeping = False
+
+    @property
+    def has_rnnt(self) -> bool:
+        return self.rnnt_decoder is not None
 
     def _sinusoidal_rel_pos(self, max_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         d = self.cfg.hidden_size
@@ -393,6 +595,20 @@ class NemotronStreamingEncoder(nn.Module):
                 state.conv_caches[i] = new_cv
         return x.squeeze(0)  # [T', 1024]
 
+    @torch.inference_mode()
+    def transcribe_pcm_16k(self, pcm_16k: np.ndarray) -> str:
+        """Encode and greedy-RNNT-transcribe a 16 kHz mono float32 utterance into text."""
+        if self.rnnt_decoder is None or self._sleeping:
+            return ""
+        arr = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
+        if arr.size < HOP_LENGTH * 4:
+            return ""
+        max_frames = (arr.size + FRAME_SAMPLES - 1) // FRAME_SAMPLES
+        frames = self.encode_chunk(arr, state=None)
+        if frames.shape[0] > max_frames:
+            frames = frames[:max_frames]
+        return self.rnnt_decoder.decode_frames(frames)
+
     def sleep(self) -> None:
         if self._sleeping:
             return
@@ -428,11 +644,19 @@ class NemotronStreamingEncoder(nn.Module):
             st_path = cands[0]
 
         stamp(f"Loading Nemotron 0.6B streaming encoder ({root.name}) onto {dev}")
+        raw_cfg = json.loads((root / "config.json").read_text(encoding="utf-8")) if (root / "config.json").is_file() else {}
         model = cls(cfg, device=dev, dtype=dt)
+        rnnt_dec: Optional[NemotronRnntDecoder] = None
         with PinnedBulkLoader(dev) as bulk:
             _, hdr, _ = bulk.read_header(st_path)
             enc_keys = [k for k in hdr.keys() if k.startswith("encoder.")]
             sd_raw, _ = bulk.load_tensors_to_device(st_path, enc_keys)
+            try:
+                rnnt_dec = NemotronRnntDecoder.try_from_safetensors(
+                    root, st_path, raw_cfg, hdr, bulk, device=dev, dtype=dt
+                )
+            except Exception as exc:
+                stamp(f"Nemotron RNNT decoder load skipped ({exc}); encoder-only mode active")
 
         # Adapt linear in_features if checkpoint uses 16 vs 17 freq bins
         lin_w = sd_raw.get("encoder.subsampling.linear.weight")
@@ -444,6 +668,7 @@ class NemotronStreamingEncoder(nn.Module):
         model.mel_fb = model.mel_fb.to(device=dev, dtype=torch.float32)
         model.stft_window = model.stft_window.to(device=dev, dtype=torch.float32)
         model.load_state_dict(remapped, strict=False)
+        model.rnnt_decoder = rnnt_dec
         model.eval()
         return model
 

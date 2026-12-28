@@ -317,3 +317,293 @@ def test_amphion_prepares_during_speech_and_waits_for_handoff() -> None:
             await asyncio.wait_for(task, 3)
 
     asyncio.run(run())
+
+
+def test_amphion_text_waits_for_first_audio_chunk_and_multi_turn_dialogue() -> None:
+    """Verify `reply.started`/`reply.text` never rush ahead of S2-Pro's first audio chunk, and multi-turn
+    ChatML dialogue preserves partner speech + own prior replies while stripping speaker prefixes/markup."""
+    prompts: list[str] = []
+    events: list[tuple[str, object]] = []
+    allow_first_audio = threading.Event()
+    talker_entered = threading.Event()
+    warmed_refs: list[object] = []
+
+    special_map = {"<|im_start|>": [1], "<|im_end|>": [2], "<think>": [3], "</think>": [4]}
+
+    def encode_fn(s: str) -> list[int]:
+        return special_map.get(s, [10, 11])
+
+    def generate(prompt: str, **kwargs):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return {"text": "<think>plan</think>**Alex**: Hey Maya! What makes sparse duplex fast?", "tokens": 12}
+        return {"text": "[Alex]: Good point on active heads! How does voice cloning stay warm?", "tokens": 14}
+
+    def synthesize(text: str, voice, *, cancel_event):
+        talker_entered.set()
+        assert allow_first_audio.wait(3.0)
+        yield np.full(7680, 0.2, dtype=np.float32)
+
+    s2_runner = SimpleNamespace(warm_references=lambda refs: warmed_refs.extend(refs))
+    lease = SimpleNamespace(runner=s2_runner, release=lambda: None)
+    supervisor = SimpleNamespace(registered_models=lambda: ["fishaudio/s2-pro"], acquire_lease=lambda _: lease)
+    bridge = AmphionTalkerBridge(supervisor=supervisor)
+    bridge.synthesize_stream_48k = synthesize  # type: ignore[method-assign]
+
+    runner = SimpleNamespace(
+        talker=bridge,
+        sampling_cfg=ThinkerSamplingConfig(),
+        encode_fn=encode_fn,
+        generate_turn=generate,
+    )
+
+    async def run():
+        import base64
+
+        inbound: asyncio.Queue[dict] = asyncio.Queue()
+        turn_done = asyncio.Event()
+
+        async def send_text(data: str):
+            ev = json.loads(data)
+            events.append((ev["type"], ev.get("delta") or ev.get("text") or ev.get("engine") or ""))
+            if ev["type"] == "stats":
+                turn_done.set()
+
+        async def send_bytes(data: bytes):
+            events.append(("pcm", len(data)))
+
+        ws = SimpleNamespace(
+            accept=lambda: asyncio.sleep(0), receive=inbound.get, send_text=send_text, send_bytes=send_bytes,
+        )
+        task = asyncio.create_task(AmphionLiveRunner.handle_realtime_websocket(runner, ws))
+        try:
+            vs_b64 = base64.b64encode(np.full(3200, 1200, dtype="<i2").tobytes()).decode("ascii")
+            await inbound.put({
+                "text": json.dumps({
+                    "type": "session.start",
+                    "instructions": "You are Alex co-hosting with Maya.",
+                    "voice_sample": vs_b64,
+                })
+            })
+            await asyncio.sleep(0.05)
+            assert events == [("session.ready", "h3_serve")]
+            assert len(warmed_refs) == 1, "Reference VQ codes must be pre-warmed during session.start"
+
+            await inbound.put({
+                "text": json.dumps({
+                    "type": "session.update",
+                    "duplex_managed": True,
+                    "speaker_name": "Alex",
+                    "partner_name": "Maya",
+                })
+            })
+            await asyncio.sleep(0.02)
+            assert events[-1][0] == "session.updated"
+
+            # Trigger Turn 1: while S2-Pro is still synthesizing the first chunk, NO reply.text may leak early!
+            await inbound.put({
+                "text": json.dumps({"type": "input.text", "text": "Open the show as Alex.", "respond": True})
+            })
+            assert await asyncio.to_thread(talker_entered.wait, 3.0)
+            await asyncio.sleep(0.05)
+            assert all(t not in {"reply.started", "reply.text"} for t, _ in events), (
+                f"Text leaked before first audio chunk was ready: {events}"
+            )
+
+            allow_first_audio.set()
+            await asyncio.wait_for(turn_done.wait(), 3.0)
+            turn_done.clear()
+
+            # Speaker prefix ("**Alex**:") and <think> block must be stripped cleanly.
+            reply_texts = [val for t, val in events if t == "reply.text"]
+            assert reply_texts == ["Hey Maya! What makes sparse duplex fast?"]
+
+            # Relay Maya's response with prefetch=True, then release via turn.handoff!
+            await inbound.put({
+                "text": json.dumps({
+                    "type": "input.text",
+                    "text": "Maya: Only 25% of layers run full attention while GatedDeltaNet handles the rest.",
+                    "respond": False,
+                    "prefetch": True,
+                })
+            })
+            await asyncio.sleep(0.08)
+            # Prefetched turn must stay private until turn.handoff arrives.
+            assert len([1 for t, _ in events if t == "reply.text"]) == 1
+            await inbound.put({"text": json.dumps({"type": "turn.handoff"})})
+            await asyncio.wait_for(turn_done.wait(), 3.0)
+
+            # Turn 2 prompt MUST include Turn 1 user/assistant ChatML history AND Maya's actual spoken line!
+            assert len(prompts) == 2
+            p2 = prompts[1]
+            assert "<|im_start|>assistant\n<think></think>Hey Maya! What makes sparse duplex fast?<|im_end|>" in p2
+            assert "Maya: Only 25% of layers run full attention" in p2
+            assert p2.endswith("<|im_start|>assistant\n<think></think>")
+        finally:
+            await inbound.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(task, 3.0)
+
+    asyncio.run(run())
+
+
+def test_nemotron_encoder_17bin_subsampling_and_rnnt_live_asr(tmp_path: Path) -> None:
+    """Verify exact 17-bin `(2, 1, 2, 1)` causal subsampling, RNNT decoding across sleep/wake,
+    and live binary-PCM microphone transcription inside `AmphionLiveRunner.handle_realtime_websocket`."""
+    from h3_app.serve.models.amphion_encoder import NemotronStreamingEncoder
+
+    enc_dir = tmp_path / "nemotron-3.5-asr"
+    enc_dir.mkdir(parents=True, exist_ok=True)
+    vocab = {"<unk>": 0, "<en-US>": 1, "Hello": 2, "Maya": 3, "<blank>": 4}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    tok.save(str(enc_dir / "tokenizer.json"))
+
+    d_model = 16
+    c_sub = 4
+    d_ff = 32
+    pred_h = 8
+    joint_h = 8
+    prompt_h = 12
+    num_prompts = 4
+    vocab_out = 5
+    blank_id = 4
+
+    cfg = {
+        "architectures": ["Nemotron3_5AsrForRNNT"],
+        "blank_token_id": blank_id,
+        "decoder_hidden_size": pred_h,
+        "num_decoder_layers": 1,
+        "num_prompts": num_prompts,
+        "prompt_intermediate_size": prompt_h,
+        "vocab_size": vocab_out,
+        "default_prompt_id": 2,
+        "encoder_config": {
+            "hidden_size": d_model,
+            "intermediate_size": d_ff,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "conv_kernel_size": 3,
+            "subsampling_conv_channels": c_sub,
+            "subsampling_factor": 8,
+            "num_mel_bins": 128,
+            "sliding_window": 9,
+        },
+    }
+    (enc_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    torch.manual_seed(7)
+    # 128 -> 65 -> 33 -> 17 bins with (2, 1, 2, 1) causal padding => c_sub * 17 linear features!
+    sd: dict[str, torch.Tensor] = {
+        "encoder.subsampling.conv_in.weight": torch.randn(c_sub, 1, 3, 3) * 0.05,
+        "encoder.subsampling.conv_in.bias": torch.zeros(c_sub),
+        "encoder.subsampling.layers.0.depthwise_conv.weight": torch.randn(c_sub, 1, 3, 3) * 0.05,
+        "encoder.subsampling.layers.0.depthwise_conv.bias": torch.zeros(c_sub),
+        "encoder.subsampling.layers.0.pointwise_conv.weight": torch.randn(c_sub, c_sub, 1, 1) * 0.05,
+        "encoder.subsampling.layers.0.pointwise_conv.bias": torch.zeros(c_sub),
+        "encoder.subsampling.layers.1.depthwise_conv.weight": torch.randn(c_sub, 1, 3, 3) * 0.05,
+        "encoder.subsampling.layers.1.depthwise_conv.bias": torch.zeros(c_sub),
+        "encoder.subsampling.layers.1.pointwise_conv.weight": torch.randn(c_sub, c_sub, 1, 1) * 0.05,
+        "encoder.subsampling.layers.1.pointwise_conv.bias": torch.zeros(c_sub),
+        "encoder.subsampling.linear.weight": torch.randn(d_model, c_sub * 17) * 0.05,
+        "encoder.subsampling.linear.bias": torch.zeros(d_model),
+        "encoder.layers.0.norm_feed_forward1.weight": torch.ones(d_model),
+        "encoder.layers.0.norm_feed_forward1.bias": torch.zeros(d_model),
+        "encoder.layers.0.feed_forward1.linear1.weight": torch.randn(d_ff, d_model) * 0.05,
+        "encoder.layers.0.feed_forward1.linear2.weight": torch.randn(d_model, d_ff) * 0.05,
+        "encoder.layers.0.norm_self_att.weight": torch.ones(d_model),
+        "encoder.layers.0.norm_self_att.bias": torch.zeros(d_model),
+        "encoder.layers.0.self_attn.q_proj.weight": torch.randn(d_model, d_model) * 0.05,
+        "encoder.layers.0.self_attn.k_proj.weight": torch.randn(d_model, d_model) * 0.05,
+        "encoder.layers.0.self_attn.v_proj.weight": torch.randn(d_model, d_model) * 0.05,
+        "encoder.layers.0.self_attn.relative_k_proj.weight": torch.randn(d_model, d_model) * 0.05,
+        "encoder.layers.0.self_attn.o_proj.weight": torch.randn(d_model, d_model) * 0.05,
+        "encoder.layers.0.self_attn.bias_u": torch.zeros(2, d_model // 2),
+        "encoder.layers.0.self_attn.bias_v": torch.zeros(2, d_model // 2),
+        "encoder.layers.0.norm_conv.weight": torch.ones(d_model),
+        "encoder.layers.0.norm_conv.bias": torch.zeros(d_model),
+        "encoder.layers.0.conv.pointwise_conv1.weight": torch.randn(2 * d_model, d_model, 1) * 0.05,
+        "encoder.layers.0.conv.depthwise_conv.weight": torch.randn(d_model, 1, 3) * 0.05,
+        "encoder.layers.0.conv.norm.weight": torch.ones(d_model),
+        "encoder.layers.0.conv.norm.bias": torch.zeros(d_model),
+        "encoder.layers.0.conv.pointwise_conv2.weight": torch.randn(d_model, d_model, 1) * 0.05,
+        "encoder.layers.0.norm_feed_forward2.weight": torch.ones(d_model),
+        "encoder.layers.0.norm_feed_forward2.bias": torch.zeros(d_model),
+        "encoder.layers.0.feed_forward2.linear1.weight": torch.randn(d_ff, d_model) * 0.05,
+        "encoder.layers.0.feed_forward2.linear2.weight": torch.randn(d_model, d_ff) * 0.05,
+        "encoder.layers.0.norm_out.weight": torch.ones(d_model),
+        "encoder.layers.0.norm_out.bias": torch.zeros(d_model),
+        # RNNT head weights crafted so blank state emits token 2 ("Hello"), then blank (4)!
+        "prompt_projector.linear_1.weight": torch.zeros(prompt_h, d_model + num_prompts),
+        "prompt_projector.linear_1.bias": torch.zeros(prompt_h),
+        "prompt_projector.linear_2.weight": torch.zeros(d_model, prompt_h),
+        "prompt_projector.linear_2.bias": torch.zeros(d_model),
+        "encoder_projector.weight": torch.zeros(joint_h, d_model),
+        "encoder_projector.bias": torch.zeros(joint_h),
+        "decoder.embedding.weight": torch.ones(vocab_out, pred_h),
+        "decoder.lstm.weight_ih_l0": torch.ones(4 * pred_h, pred_h),
+        "decoder.lstm.bias_ih_l0": torch.zeros(4 * pred_h),
+        "decoder.lstm.weight_hh_l0": torch.zeros(4 * pred_h, pred_h),
+        "decoder.lstm.bias_hh_l0": torch.zeros(4 * pred_h),
+        "decoder.decoder_projector.weight": torch.eye(joint_h, pred_h),
+        "decoder.decoder_projector.bias": torch.zeros(joint_h),
+        "joint.head.weight": torch.zeros(vocab_out, joint_h),
+        "joint.head.bias": torch.tensor([0.0, 0.0, 1.0, 0.0, 0.5]),  # at g=0 -> tok 2 ("Hello") > blank (0.5)
+    }
+    # Once tok 2 is fed into LSTM (g > 0.5), push blank_id (4) above tok 2 so RNNT terminates cleanly.
+    sd["joint.head.weight"][blank_id] = 4.0
+    save_file(sd, str(enc_dir / "model.safetensors"))
+
+    enc = NemotronStreamingEncoder.load(enc_dir, device="cpu", dtype=torch.float32)
+    assert enc.has_rnnt
+    pcm_wave = np.full(1280 * 2, 0.2, dtype=np.float32)
+    tx1 = enc.transcribe_pcm_16k(pcm_wave)
+    assert "Hello" in tx1
+    enc.sleep()
+    enc.wake_up()
+    assert enc.transcribe_pcm_16k(pcm_wave) == tx1
+
+    # Verify live microphone PCM transcription inside AmphionLiveRunner.handle_realtime_websocket
+    seen_prompts: list[str] = []
+    ws_events: list[dict] = []
+
+    runner = SimpleNamespace(
+        encoder=enc,
+        talker=SimpleNamespace(synthesize_stream_48k=lambda *_a, **_kw: iter(())),
+        sampling_cfg=ThinkerSamplingConfig(),
+        encode_fn=lambda _: [],
+        generate_turn=lambda prompt, **_kw: (seen_prompts.append(prompt) or {"text": "Hi speaker!", "tokens": 2}),
+    )
+
+    async def run_mic():
+        inbound: asyncio.Queue[dict] = asyncio.Queue()
+        done = asyncio.Event()
+
+        async def send_text(data: str):
+            ev = json.loads(data)
+            ws_events.append(ev)
+            if ev["type"] == "stats":
+                done.set()
+
+        ws = SimpleNamespace(
+            accept=lambda: asyncio.sleep(0),
+            receive=inbound.get,
+            send_text=send_text,
+            send_bytes=lambda _b: asyncio.sleep(0),
+        )
+        task = asyncio.create_task(AmphionLiveRunner.handle_realtime_websocket(runner, ws))
+        try:
+            await inbound.put({
+                "text": json.dumps({"type": "session.start", "decode": {"min_user_speech_frames": 2, "bias_window": [2, 10]}})
+            })
+            voiced = np.full(1280, 5000, dtype="<i2").tobytes()
+            quiet = bytes(len(voiced))
+            await inbound.put({"bytes": voiced * 2 + quiet * 2})
+            await asyncio.wait_for(done.wait(), 3.0)
+            user_ev = next(e for e in ws_events if e["type"] == "user.text")
+            assert "Hello" in user_ev["text"]
+            assert seen_prompts and "Hello" in seen_prompts[0]
+        finally:
+            await inbound.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(task, 3.0)
+
+    asyncio.run(run_mic())

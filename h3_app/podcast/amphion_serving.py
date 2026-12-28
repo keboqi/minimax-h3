@@ -286,17 +286,31 @@ def ensure_amphion_encoder_local(
     log: Callable[[str], None] = lambda _m: None,
     ram: bool = False,
 ) -> Path:
-    """Ensure the Nemotron-3.5-ASR-0.6B streaming encoder safetensors exist locally for `h3-serve`."""
+    """Ensure the Nemotron-3.5-ASR-0.6B streaming encoder + RNNT tokenizer exist locally for `h3-serve`."""
     root = amphion_models_root(models_root)
-    return _download_hf_snapshot(
+    target = _download_hf_snapshot(
         AMPHION_ENCODER_REPO,
         root / "nemotron-3.5-asr-streaming-0.6b",
-        allow_patterns=["config.json", "model.safetensors"],
+        allow_patterns=["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"],
         size_gb=1.2,
         token=token,
         log=log,
         ram=ram,
     )
+    # Backfill `tokenizer.json` (~300 KB) on existing installs cached before RNNT ASR support was added.
+    if not (target / "tokenizer.json").is_file():
+        try:
+            from huggingface_hub import hf_hub_download
+
+            hf_hub_download(
+                repo_id=AMPHION_ENCODER_REPO,
+                filename="tokenizer.json",
+                local_dir=str(target),
+                token=token or None,
+            )
+        except Exception:
+            pass
+    return target
 
 
 def amphion_http_base_url(endpoint_url: str, port: int) -> str:
@@ -641,6 +655,17 @@ def _resample_24k_to_16k_exact(frame_24k: np.ndarray, target_len: int) -> bytes:
 _AUDIO_PRIME_SAMPLES = 4800
 
 
+_CAPTION_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？…])\s+")
+
+
+def _split_caption_clauses(full_text: str) -> list[str]:
+    text = str(full_text or "").strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in _CAPTION_SENTENCE_SPLIT_RE.split(text) if p.strip()]
+    return parts if len(parts) > 1 else [text]
+
+
 class AmphionSessionStream:
     """Async reader + buffered 24 kHz audio/text consumer for one AmphionLive WebSocket session."""
 
@@ -660,6 +685,12 @@ class AmphionSessionStream:
         self._audio_chunks: deque[np.ndarray] = deque()
         self._buffered_samples = 0
         self._text_parts: list[str] = []
+        self._caption_clauses: deque[str] = deque()
+        self._caption_tick_stride = 1
+        self._caption_ticks_until_next = 0
+        self._user_text_parts: list[str] = []
+        self._turn_seq = 0
+        self._latest_turn_text = ""
         self._in_reply = False
         self._playout_primed = False
         self._yield_count = 0
@@ -732,18 +763,38 @@ class AmphionSessionStream:
                 with self._lock:
                     if etype == "reply.started":
                         self._in_reply = True
+                        self._turn_seq += 1
+                        started_txt = str(ev.get("text") or "").strip()
+                        self._latest_turn_text = started_txt
+                        self._caption_clauses.clear()
+                        self._caption_ticks_until_next = 0
                     elif etype == "reply.text":
                         delta = str(ev.get("delta") or "")
                         if delta:
                             self._text_parts.append(delta)
+                            if not self._latest_turn_text:
+                                self._latest_turn_text = delta.strip()
+                            elif delta.strip() not in self._latest_turn_text:
+                                self._latest_turn_text = f"{self._latest_turn_text} {delta.strip()}".strip()
+                    elif etype == "user.text":
+                        if ev.get("final") and ev.get("text"):
+                            u_txt = str(ev.get("text") or "").strip()
+                            if u_txt:
+                                self._user_text_parts.append(u_txt)
                     elif etype == "reply.done":
                         self._in_reply = False
+                        done_txt = str(ev.get("text") or "").strip()
+                        if done_txt and not self._latest_turn_text:
+                            self._latest_turn_text = done_txt
                         if ev.get("audio_suppressed") == "repeat":
                             self._suppressed_repeat = True
                     elif etype == "yield":
-                        # Barge-in: drop any unplayed queued audio so interruption takes effect immediately.
+                        # Barge-in: drop any unplayed queued audio and unspoken future caption clauses.
                         self._audio_chunks.clear()
                         self._buffered_samples = 0
+                        self._text_parts.clear()
+                        self._caption_clauses.clear()
+                        self._caption_ticks_until_next = 0
                         self._playout_primed = False
                         self._in_reply = False
                         self._yield_count += 1
@@ -751,7 +802,7 @@ class AmphionSessionStream:
                         self._continued_count += 1
                     elif etype == "stats":
                         self._last_stats = ev
-                if etype in {"reply.started", "reply.text", "reply.done", "yield"}:
+                if etype in {"reply.started", "reply.text", "reply.done", "yield", "user.text"}:
                     self._ready_event.set()
         finally:
             with self._lock:
@@ -769,9 +820,29 @@ class AmphionSessionStream:
         with self._lock:
             return self._buffered_samples > 0 or bool(self._text_parts) or self._in_reply
 
+    def has_primed_audio_or_done(self) -> bool:
+        with self._lock:
+            if self._error is not None or self._closed:
+                return True
+            if self._buffered_samples >= _AUDIO_PRIME_SAMPLES:
+                return True
+            if self._turn_seq > 0 and not self._in_reply:
+                return True
+            return False
+
+    def is_speaking(self) -> bool:
+        """True while a reply is streaming or buffered audio samples are still playing out."""
+        with self._lock:
+            return not self._closed and (self._in_reply or self._buffered_samples > 0)
+
     def is_in_reply(self) -> bool:
         with self._lock:
             return self._in_reply and not self._closed
+
+    def latest_turn_info(self) -> tuple[int, str]:
+        """Return ``(turn_seq, full_turn_text)`` for cross-host dialogue relay."""
+        with self._lock:
+            return self._turn_seq, self._latest_turn_text
 
     def stats_snapshot(self) -> tuple[int, float]:
         """Return ``(backlog_frames, frame_ms_p50)`` from the latest server ``stats`` event."""
@@ -795,17 +866,30 @@ class AmphionSessionStream:
             return True
         return self._ready_event.wait(timeout=max(0.0, float(timeout_s)))
 
+    def wait_primed_or_done(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            self._ready_event.clear()
+            if self.has_primed_audio_or_done():
+                return True
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return self.has_primed_audio_or_done()
+            self._ready_event.wait(timeout=min(0.05, rem))
+
     def pop_tick(self, n_samples: int = FRAME_SAMPLES) -> tuple[np.ndarray, str, dict[str, Any]]:
-        """Pop exact `n_samples` @ 24 kHz (or zeros if silent), accumulated transcript deltas, and metadata.
+        """Pop exact `n_samples` @ 24 kHz (or zeros if silent), audio-aligned transcript deltas, and metadata.
 
         While a reply is actively streaming (`_in_reply`), primes at least `_AUDIO_PRIME_SAMPLES` (200 ms)
         before starting playout and NEVER zero-pads a partial `< n_samples` remnant mid-word; partial tails
-        are flushed cleanly with a 6 ms cosine fade-out once `reply.done` arrives.
+        are flushed cleanly with a 6 ms cosine fade-out once `reply.done` arrives. Transcript deltas are
+        released only once audio playout actually begins (or if a turn finished with zero audio), pacing
+        multi-sentence turns naturally across playout ticks so text never dumps 1-2s ahead of speech.
         """
         self.raise_if_error()
         with self._lock:
-            text = "".join(self._text_parts)
-            self._text_parts.clear()
+            user_text = " ".join(self._user_text_parts).strip()
+            self._user_text_parts.clear()
             yields = self._yield_count
             self._yield_count = 0
             continued = self._continued_count
@@ -857,6 +941,48 @@ class AmphionSessionStream:
                     self._playout_primed = False
                 frame = out.astype(np.float32, copy=False)
                 is_pad = False
+
+            # Synchronize text emission with actual audio playout (never emit text on pre-prime silent ticks).
+            text = ""
+            if not is_pad:
+                if self._text_parts:
+                    joined = "".join(self._text_parts)
+                    self._text_parts.clear()
+                    # Multi-sentence block delivered upfront (`h3-serve`): pace sentence-by-sentence over audio!
+                    clauses = _split_caption_clauses(joined)
+                    if len(clauses) > 1 and (in_reply or self._buffered_samples >= n_samples):
+                        for idx_c, clause in enumerate(clauses):
+                            sep = " " if idx_c > 0 and not clause[:1].isspace() else ""
+                            self._caption_clauses.append(f"{sep}{clause}")
+                        rem_ticks = (self._buffered_samples + max(1, n_samples) - 1) // max(1, n_samples)
+                        est_ticks = max(len(clauses), rem_ticks + (6 if in_reply else 1))
+                        self._caption_tick_stride = max(1, min(14, est_ticks // max(1, len(clauses))))
+                    else:
+                        self._caption_clauses.append(joined)
+                        self._caption_tick_stride = 1
+                if not in_reply and self._buffered_samples == 0:
+                    if self._caption_clauses:
+                        text = "".join(self._caption_clauses)
+                        self._caption_clauses.clear()
+                        self._caption_ticks_until_next = 0
+                elif self._caption_clauses:
+                    if self._caption_ticks_until_next <= 0:
+                        text = self._caption_clauses.popleft()
+                        self._caption_ticks_until_next = self._caption_tick_stride - 1
+                    else:
+                        self._caption_ticks_until_next -= 1
+            elif not in_reply and self._buffered_samples == 0:
+                # Text-only turn with zero audio frames: flush everything cleanly on turn completion.
+                rem_parts: list[str] = []
+                if self._caption_clauses:
+                    rem_parts.extend(self._caption_clauses)
+                    self._caption_clauses.clear()
+                if self._text_parts:
+                    rem_parts.extend(self._text_parts)
+                    self._text_parts.clear()
+                text = "".join(rem_parts)
+                self._caption_ticks_until_next = 0
+
             meta: dict[str, Any] = {
                 "is_pad": is_pad,
                 "speaking": bool(in_reply or not is_pad),
@@ -866,6 +992,8 @@ class AmphionSessionStream:
                 "suppressed_repeat": suppressed_repeat,
                 "buffered_samples": self._buffered_samples,
             }
+            if user_text:
+                meta["user_text"] = user_text
             if self._last_stats:
                 meta["stats"] = dict(self._last_stats)
             return frame, text, meta
@@ -879,7 +1007,14 @@ class AmphionSessionStream:
         else:
             self.ws.send(payload, opcode=websocket.ABNF.OPCODE_BINARY)
 
-    def send_text_input(self, text: str, *, role: str = "user", respond: bool = False) -> None:
+    def send_text_input(
+        self,
+        text: str,
+        *,
+        role: str = "user",
+        respond: bool = False,
+        prefetch: bool = False,
+    ) -> None:
         self.raise_if_error()
         clean = str(text or "").strip()
         if not clean:
@@ -891,7 +1026,13 @@ class AmphionSessionStream:
         }
         if role == "user" and respond:
             payload["respond"] = True
+        elif role == "user" and prefetch:
+            payload["prefetch"] = True
         self.ws.send(json.dumps(payload, ensure_ascii=False))
+
+    def send_turn_handoff(self) -> None:
+        self.raise_if_error()
+        self.ws.send(json.dumps({"type": "turn.handoff"}))
 
     def close(self) -> None:
         self._stop.set()
@@ -976,6 +1117,15 @@ def _active_pair_count() -> int:
         return max(1, _ACTIVE_PAIRS_COUNT)
 
 
+def _handoff_gap_ticks(backchannel_level: str | None) -> int:
+    lvl = str(backchannel_level or "mid").strip().lower()
+    if lvl == "high":
+        return 1
+    if lvl == "low":
+        return 3
+    return 2
+
+
 class AmphionDuplexPair:
     """Paired cross-wired AmphionLive WebSocket sessions exposing the same `DuplexTick` API as `HaruDuplexPair`."""
 
@@ -990,6 +1140,12 @@ class AmphionDuplexPair:
         label_prefix: str = "host",
         step_pace_s: float | None = None,
         pace_realtime: bool = False,
+        h3_serve_managed: bool = False,
+        name_a: str = "Host A",
+        name_b: str = "Host B",
+        backchannel_a: str = "mid",
+        backchannel_b: str = "mid",
+        initial_speaker: str = "host_a",
     ) -> None:
         global _ACTIVE_PAIRS_COUNT
         self._stream_a: AmphionSessionStream | None = stream_a
@@ -1002,6 +1158,17 @@ class AmphionDuplexPair:
             if step_pace_s is None
             else max(0.0, float(step_pace_s))
         )
+        self._h3_serve_managed = bool(h3_serve_managed)
+        self._name_a = str(name_a or "Host A").strip() or "Host A"
+        self._name_b = str(name_b or "Host B").strip() or "Host B"
+        self._gap_ticks_a = _handoff_gap_ticks(backchannel_a)
+        self._gap_ticks_b = _handoff_gap_ticks(backchannel_b)
+        self._relayed_turn_a = 0
+        self._relayed_turn_b = 0
+        self._active_speaker: str = "host_b" if initial_speaker == "host_b" else "host_a"
+        self._post_turn_quiet_ticks = 0
+        self._handoff_sent_key: tuple[str, int] | None = None
+        self._deferred_inject: tuple[str, str] | None = None
         self._tick_idx = 0
         self._next_step_wall = time.monotonic()
         self._counted = True
@@ -1130,6 +1297,46 @@ class AmphionDuplexPair:
                         pass
                 raise
 
+            name_a = str(card_a.get("name") or "Host A").strip() or "Host A"
+            name_b = str(card_b.get("name") or "Host B").strip() or "Host B"
+            bc_a = str(card_a.get("backchannel_level") or "mid")
+            bc_b = str(card_b.get("backchannel_level") or "mid")
+            h3_serve_managed = (
+                str(ready_a.get("engine") or "") == "h3_serve"
+                and str(ready_b.get("engine") or "") == "h3_serve"
+            )
+            if h3_serve_managed:
+                try:
+                    ws_a.send(
+                        json.dumps(
+                            {
+                                "type": "session.update",
+                                "duplex_managed": True,
+                                "speaker_name": name_a,
+                                "partner_name": name_b,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    ws_b.send(
+                        json.dumps(
+                            {
+                                "type": "session.update",
+                                "duplex_managed": True,
+                                "speaker_name": name_b,
+                                "partner_name": name_a,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                except Exception:
+                    for sock in (ws_a, ws_b):
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                    raise
+
             stream_a = AmphionSessionStream(
                 ws_a,
                 label=f"{label_prefix}_a",
@@ -1148,6 +1355,12 @@ class AmphionDuplexPair:
                 label_prefix=label_prefix,
                 step_pace_s=step_pace_s,
                 pace_realtime=pace_realtime,
+                h3_serve_managed=h3_serve_managed,
+                name_a=name_a,
+                name_b=name_b,
+                backchannel_a=bc_a,
+                backchannel_b=bc_b,
+                initial_speaker="host_a" if speak_first_a else "host_b",
             )
             try:
                 # Kick off the lead host via `input.text` with `respond=True` so it opens on the first quiet frame.
@@ -1161,14 +1374,19 @@ class AmphionDuplexPair:
                 silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
                 stream_a.send_audio_24k(silence, 2560)
                 stream_b.send_audio_24k(silence, 2560)
-                if pair._step_pace_s > 0:
-                    deadline = time.monotonic() + min(4.0, max(0.6, float(timeout) * 0.1))
-                    while time.monotonic() < deadline and not lead_stream.has_activity():
+                if pair._step_pace_s > 0 or h3_serve_managed:
+                    wait_cap = min(8.0 if h3_serve_managed else 4.0, max(0.8, float(timeout) * 0.12))
+                    deadline = time.monotonic() + wait_cap
+                    while time.monotonic() < deadline:
+                        if h3_serve_managed and lead_stream.has_primed_audio_or_done():
+                            break
+                        if not h3_serve_managed and lead_stream.has_activity():
+                            break
                         check_cancelled()
                         stream_a.raise_if_error()
                         stream_b.raise_if_error()
-                        lead_stream.wait_activity(0.08)
-                        if not lead_stream.has_activity():
+                        lead_stream.wait_activity(0.06)
+                        if not h3_serve_managed and not lead_stream.has_activity():
                             stream_a.send_audio_24k(silence, 1280)
                             stream_b.send_audio_24k(silence, 1280)
 
@@ -1187,15 +1405,110 @@ class AmphionDuplexPair:
 
     def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
         """Inject a live text cue into Host A or Host B without closing the AmphionLive session."""
-        target = self._stream_a if role == "host_a" else self._stream_b
-        if target is None:
+        if self._stream_a is None or self._stream_b is None:
             raise H3Error("AmphionLive duplex WebSocket pair is closed.")
-        target.send_text_input(text, role="user", respond=respond)
+        target = self._stream_a if role == "host_a" else self._stream_b
+        other = self._stream_b if role == "host_a" else self._stream_a
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        if not self._h3_serve_managed or not respond:
+            target.send_text_input(clean, role="user", respond=respond)
+            return
+        # Under unified h3-serve duplex coordination, never force a second host to talk simultaneously
+        # over a host who is currently mid-sentence.
+        if not target.is_speaking() and not other.is_speaking():
+            self._deferred_inject = None
+            self._active_speaker = "host_a" if role == "host_a" else "host_b"
+            self._post_turn_quiet_ticks = 0
+            target.send_text_input(clean, role="user", respond=True)
+            target.wait_primed_or_done(0.25 if self._step_pace_s > 0 else 2.0)
+            return
+        if other.is_speaking() and not target.is_speaking():
+            # Prefetch `target`'s beat-guided response right now while `other` finishes speaking!
+            target.send_text_input(clean, role="user", respond=False, prefetch=True)
+            self._deferred_inject = ("host_a" if role == "host_a" else "host_b", "")
+            return
+        # Same host is still speaking: hold cue until their current sentence finishes draining.
+        self._deferred_inject = ("host_a" if role == "host_a" else "host_b", clean)
 
     def is_in_reply(self, role: str) -> bool:
         """True while Host A or Host B has an active Thinker/Talker reply in flight."""
         target = self._stream_a if role == "host_a" else self._stream_b
-        return bool(target is not None and target.is_in_reply())
+        return bool(target is not None and target.is_speaking())
+
+    def _coordinate_h3_serve_dialogue(self, msg_a: dict[str, Any], msg_b: dict[str, Any]) -> None:
+        """Relay each host's spoken line to their co-host for background prefetch and trigger clean turn handoffs."""
+        assert self._stream_a is not None and self._stream_b is not None
+        a_voiced = not bool(msg_a.get("is_pad", True))
+        b_voiced = not bool(msg_b.get("is_pad", True))
+
+        # 1) As soon as Host A or Host B begins speaking a new turn, relay their full utterance text to
+        #    their co-host with `prefetch=True` so the co-host prepares a direct reply while listening.
+        if a_voiced:
+            self._active_speaker = "host_a"
+            self._post_turn_quiet_ticks = 0
+            seq_a, turn_txt_a = self._stream_a.latest_turn_info()
+            if seq_a > self._relayed_turn_a and turn_txt_a:
+                self._relayed_turn_a = seq_a
+                self._stream_b.send_text_input(
+                    f"{self._name_a}: {turn_txt_a}",
+                    role="user",
+                    respond=False,
+                    prefetch=True,
+                )
+        if b_voiced:
+            self._active_speaker = "host_b"
+            self._post_turn_quiet_ticks = 0
+            seq_b, turn_txt_b = self._stream_b.latest_turn_info()
+            if seq_b > self._relayed_turn_b and turn_txt_b:
+                self._relayed_turn_b = seq_b
+                self._stream_a.send_text_input(
+                    f"{self._name_b}: {turn_txt_b}",
+                    role="user",
+                    respond=False,
+                    prefetch=True,
+                )
+
+        # 2) Never trigger a handoff while either host still has audio playing or streaming.
+        if a_voiced or b_voiced or self._stream_a.is_speaking() or self._stream_b.is_speaking():
+            return
+
+        self._post_turn_quiet_ticks += 1
+        wait_budget = 0.25 if self._step_pace_s > 0 else 2.5
+
+        # 3) Fire any beat/pivot cue that was deferred while a host was mid-sentence.
+        if self._deferred_inject is not None:
+            inj_role, inj_text = self._deferred_inject
+            self._deferred_inject = None
+            inj_stream = self._stream_a if inj_role == "host_a" else self._stream_b
+            self._active_speaker = inj_role
+            self._post_turn_quiet_ticks = 0
+            if inj_text:
+                inj_stream.send_text_input(inj_text, role="user", respond=True)
+            else:
+                inj_stream.send_turn_handoff()
+            inj_stream.wait_primed_or_done(wait_budget)
+            return
+
+        # 4) Natural conversational turn handoff from the host who just finished to their partner.
+        next_role = "host_b" if self._active_speaker == "host_a" else "host_a"
+        next_stream = self._stream_b if next_role == "host_b" else self._stream_a
+        gap_ticks = self._gap_ticks_b if next_role == "host_b" else self._gap_ticks_a
+        completed_seq = self._relayed_turn_a if self._active_speaker == "host_a" else self._relayed_turn_b
+        handoff_key = (self._active_speaker, completed_seq)
+
+        if self._post_turn_quiet_ticks >= gap_ticks and self._handoff_sent_key != handoff_key:
+            self._handoff_sent_key = handoff_key
+            self._active_speaker = next_role
+            self._post_turn_quiet_ticks = 0
+            next_stream.send_turn_handoff()
+            next_stream.wait_primed_or_done(wait_budget)
+        elif self._post_turn_quiet_ticks >= gap_ticks + 16:
+            # Recovery nudge if a turn ever returned empty so conversation never stalls in dead air.
+            self._post_turn_quiet_ticks = 0
+            next_stream.send_turn_handoff()
+            next_stream.wait_primed_or_done(wait_budget)
 
     def step(self, feed_a: np.ndarray, feed_b: np.ndarray, *, tick_label: str = "tick") -> Any:
         from .haru_serving import DuplexTick
@@ -1224,6 +1537,8 @@ class AmphionDuplexPair:
 
         out_a, txt_a, msg_a = self._stream_a.pop_tick(FRAME_SAMPLES)
         out_b, txt_b, msg_b = self._stream_b.pop_tick(FRAME_SAMPLES)
+        if self._h3_serve_managed:
+            self._coordinate_h3_serve_dialogue(msg_a, msg_b)
         return DuplexTick(frame_a=out_a, frame_b=out_b, text_a=txt_a, text_b=txt_b, msg_a=msg_a, msg_b=msg_b)
 
     def close(self) -> None:

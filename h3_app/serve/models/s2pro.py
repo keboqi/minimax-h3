@@ -1166,6 +1166,17 @@ class S2ProModelRunner:
             encoded.append((cached, str(ref_text or "")))
         return encoded
 
+    def warm_references(
+        self,
+        references: list[tuple[Path | bytes, str]] | None,
+    ) -> None:
+        """Pre-encode speaker reference VQ codes into `ref_cache` ahead of the first spoken turn."""
+        if not references:
+            return
+        if self._sleeping:
+            self.wake_up()
+        self._encode_references(references)
+
     def _decode_codes_to_audio(self, codes_10_by_t: torch.Tensor) -> np.ndarray:
         if codes_10_by_t.ndim != 2 or codes_10_by_t.shape[1] == 0:
             return np.zeros((0,), dtype=np.float32)

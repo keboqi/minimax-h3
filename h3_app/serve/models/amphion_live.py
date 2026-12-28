@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from h3_app.podcast.amphion_server_wrapper import ThinkerSamplingConfig, sample_content_token
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    PAGE_SIZE,
     apply_partial_rope,
     build_rope_cache,
     fused_silu_mul,
@@ -335,9 +336,10 @@ class AmphionLiveRunner:
             head_dim=cfg.head_dim,
             max_streams=self.max_sessions,
             max_context_tokens=cfg.max_position_embeddings,
-            initial_pages=min(32, (cfg.max_position_embeddings + 63) // 64),
+            initial_pages=min(128, max(1, (cfg.max_position_embeddings + 63) // 64)),
             device=device,
             dtype=dtype,
+            reserve_scratch_slot=True,
         )
         self._gdn_conv_dim = (
             2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim
@@ -345,6 +347,8 @@ class AmphionLiveRunner:
         )
         self._gdn_conv_states: list[torch.Tensor] = []
         self._gdn_rec_states: list[torch.Tensor] = []
+        self._gdn_mixed_buf: Optional[torch.Tensor] = None
+        self._gdn_raw_out_buf: Optional[torch.Tensor] = None
         self._alloc_gdn_states(device)
         self._rope_cos, self._rope_sin = build_rope_cache(
             cfg.max_position_embeddings, cfg.rotary_dim, cfg.rope_theta, device, dtype=dtype
@@ -355,18 +359,22 @@ class AmphionLiveRunner:
         self._sleeping = False
         self._active_requests = 0
         self._total_turns = 0
-        # Reusable 1-element device buffers to avoid per-token H2D allocations in `_decode_step`
+        # Reusable 1-element device buffers + optional CUDA graph for `_decode_step`
         self._dec_tok = torch.zeros((1,), dtype=torch.long, device=device)
         self._dec_slot = torch.zeros((1,), dtype=torch.int32, device=device)
         self._dec_pos = torch.zeros((1,), dtype=torch.int32, device=device)
         self._dec_pos_long = torch.zeros((1,), dtype=torch.long, device=device)
         self._dec_seq = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._dec_logits_out: Optional[torch.Tensor] = None
+        self._decode_graph: Optional[torch.cuda.CUDAGraph] = None
+        self._decode_graph_gen: int = -1
         self._free_slots: deque[int] = deque(range(self.max_sessions))
 
     def _alloc_gdn_states(self, device: torch.device) -> None:
+        n_slots = self.kv_pool.total_slots
         self._gdn_conv_states = [
             torch.zeros(
-                (self.max_sessions, self._gdn_conv_dim, max(1, self.cfg.linear_conv_kernel_dim - 1)),
+                (n_slots, self._gdn_conv_dim, max(1, self.cfg.linear_conv_kernel_dim - 1)),
                 dtype=self.dtype,
                 device=device,
             )
@@ -375,7 +383,7 @@ class AmphionLiveRunner:
         self._gdn_rec_states = [
             torch.zeros(
                 (
-                    self.max_sessions,
+                    n_slots,
                     self.cfg.linear_num_value_heads,
                     self.cfg.linear_value_head_dim,
                     self.cfg.linear_key_head_dim,
@@ -385,6 +393,16 @@ class AmphionLiveRunner:
             )
             for _ in range(self.num_gdn_layers)
         ]
+        if self.num_gdn_layers > 0:
+            self._gdn_mixed_buf = torch.empty((1, self._gdn_conv_dim), dtype=self.dtype, device=device)
+            self._gdn_raw_out_buf = torch.empty(
+                (1, self.cfg.linear_num_value_heads, self.cfg.linear_value_head_dim),
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            self._gdn_mixed_buf = None
+            self._gdn_raw_out_buf = None
 
     @property
     def is_sleeping(self) -> bool:
@@ -449,10 +467,16 @@ class AmphionLiveRunner:
                     refs.append((layer, "k_norm_w"))
         return refs
 
+    def _clear_decode_graph(self) -> None:
+        self._decode_graph = None
+        self._decode_graph_gen = -1
+        self._dec_logits_out = None
+
     def sleep(self) -> None:
         with self._lock:
             if self._sleeping:
                 return
+            self._clear_decode_graph()
             offload_tensor_refs_to_pinned_cpu(self.weight_refs(), self.device)
             if self.audio_yield_head is not None:
                 offload_module_to_pinned_cpu(self.audio_yield_head, self.device)
@@ -463,6 +487,8 @@ class AmphionLiveRunner:
             self.kv_pool.drop_all()
             self._gdn_conv_states.clear()
             self._gdn_rec_states.clear()
+            self._gdn_mixed_buf = None
+            self._gdn_raw_out_buf = None
             cuda_sync_and_empty_cache(self.device)
             with self._state_lock:
                 self._sleeping = True
@@ -491,11 +517,14 @@ class AmphionLiveRunner:
 
     def stop(self) -> None:
         with self._lock:
+            self._clear_decode_graph()
             if self.talker is not None:
                 self.talker.stop()
             self.kv_pool.drop_all()
             self._gdn_conv_states.clear()
             self._gdn_rec_states.clear()
+            self._gdn_mixed_buf = None
+            self._gdn_raw_out_buf = None
             cuda_sync_and_empty_cache(self.device)
 
     # ------------------------------------------------------------------
@@ -798,15 +827,10 @@ class AmphionLiveRunner:
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
 
     @torch.inference_mode()
-    def _decode_step(self, token_id: int, pos: int, slot: int = 0) -> torch.Tensor:
+    def _decode_step_eager(self) -> torch.Tensor:
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
-        self._dec_tok.fill_(int(token_id))
-        self._dec_slot.fill_(int(slot))
-        self._dec_pos.fill_(int(pos))
-        self._dec_pos_long.fill_(int(pos))
-        self._dec_seq.fill_(int(pos) + 1)
         h = F.embedding(self._dec_tok, self.embed_tokens_w)  # [1, H]
         active_slots = self._dec_slot
         positions = self._dec_pos
@@ -834,6 +858,8 @@ class AmphionLiveRunner:
                     num_value_heads=self.cfg.linear_num_value_heads,
                     head_dim=self.cfg.linear_key_head_dim,
                     eps=self.cfg.rms_norm_eps,
+                    mixed_buf=self._gdn_mixed_buf,
+                    raw_out_buf=self._gdn_raw_out_buf,
                 )
                 h = h + F.linear(gdn_out, layer.out_proj_w)
             else:
@@ -878,6 +904,64 @@ class AmphionLiveRunner:
 
         last_h = self._rmsnorm(h, self.final_norm_w)
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
+
+    @torch.inference_mode()
+    def _ensure_decode_graph(self) -> None:
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            return
+        cur_gen = self.kv_pool.generation
+        if self._decode_graph is not None and self._decode_graph_gen == cur_gen:
+            return
+        self._clear_decode_graph()
+        scratch = self.kv_pool.scratch_slot
+        if self.num_attn_layers > 0 and not self.kv_pool.ensure_slot_tokens(scratch, PAGE_SIZE):
+            return
+        try:
+            self._reset_slot(scratch)
+            if self.num_attn_layers > 0 and not self.kv_pool.ensure_slot_tokens(scratch, PAGE_SIZE):
+                return
+            self._dec_tok.zero_()
+            self._dec_slot.fill_(int(scratch))
+            self._dec_pos.zero_()
+            self._dec_pos_long.zero_()
+            self._dec_seq.fill_(1)
+            with torch.cuda.device(self.device):
+                side = torch.cuda.Stream(device=self.device)
+                parent = torch.cuda.current_stream(self.device)
+                side.wait_stream(parent)
+                try:
+                    with torch.cuda.stream(side):
+                        for _ in range(2):
+                            self._decode_step_eager()
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=side):
+                            out = self._decode_step_eager()
+                finally:
+                    parent.wait_stream(side)
+            if self.kv_pool.generation == cur_gen:
+                self._decode_graph = graph
+                self._dec_logits_out = out
+                self._decode_graph_gen = cur_gen
+        except Exception:
+            self._clear_decode_graph()
+        finally:
+            self._reset_slot(scratch)
+
+    @torch.inference_mode()
+    def _decode_step(self, token_id: int, pos: int, slot: int = 0) -> torch.Tensor:
+        self._dec_tok.fill_(int(token_id))
+        self._dec_slot.fill_(int(slot))
+        self._dec_pos.fill_(int(pos))
+        self._dec_pos_long.fill_(int(pos))
+        self._dec_seq.fill_(int(pos) + 1)
+        if (
+            self._decode_graph is not None
+            and self._dec_logits_out is not None
+            and self._decode_graph_gen == self.kv_pool.generation
+        ):
+            self._decode_graph.replay()
+            return self._dec_logits_out.clone()
+        return self._decode_step_eager()
 
     # ------------------------------------------------------------------
     # Turn Generation & Full-Duplex WebSocket Handler
@@ -974,6 +1058,7 @@ class AmphionLiveRunner:
                 try:
                     if self.num_attn_layers > 0:
                         self.kv_pool.require_slot_tokens(slot, prompt_len + max_gen)
+                    self._ensure_decode_graph()
                     logits = self._prefill(embeds, slot=slot)
                     for step in range(max_gen):
                         if cancel_event is not None and cancel_event.is_set():
@@ -999,14 +1084,19 @@ class AmphionLiveRunner:
 
         await ws.accept()
         system_prompt = ""
-        history_notes: list[str] = []
+        speaker_name = ""
+        partner_name = ""
+        chat_turns: deque[tuple[str, str]] = deque(maxlen=12)
+        pending_cues: list[str] = []
         sess_cfg = self.sampling_cfg
         t_start = time.monotonic()
         turns = 0
         voice_cond = None
         pcm_in_buf = np.zeros(0, dtype=np.float32)
+        utterance_pcm_parts: list[np.ndarray] = []
 
         # Duplex turn-taking state from `session.start` `decode` overrides
+        duplex_managed = False
         min_user_speech_frames = 4
         reply_gap_frames = 6  # 480 ms at the normal podcast handoff
         user_speech_frames = 0
@@ -1026,29 +1116,76 @@ class AmphionLiveRunner:
             async with ws_send_lock:
                 await ws.send_bytes(data)
 
+        _CJK_DETECT_RE = re.compile(r"[\u4e00-\u9fff]")
+
+        def _dialogue_rule_for(sys_text: str) -> str:
+            if _CJK_DETECT_RE.search(sys_text):
+                return (
+                    "实时对谈规则：你必须直接回应搭档刚刚说的具体内容（接话、追问、补充案例或幽默反驳），"
+                    "每次发言保持 1–3 句自然口语，绝不自言自语、不重复前面说过的套话、不输出角色名前缀或 Markdown。"
+                )
+            return (
+                "Live dialogue rule: Respond directly to the specific point, question, or remark the other speaker "
+                "just made—keep each turn to 1–3 crisp, natural spoken sentences, never monologue by yourself, "
+                "never repeat earlier points, and never output speaker name prefixes or markdown."
+            )
+
         def _build_chat_prompt(user_msg: str) -> str:
             if len(self.encode_fn("<|im_start|>")) == 1 and len(self.encode_fn("<|im_end|>")) == 1:
+                has_think = len(self.encode_fn("<think>")) == 1 and len(self.encode_fn("</think>")) == 1
+                think_empty = "<think></think>" if has_think else ""
                 parts: list[str] = []
                 if system_prompt:
-                    parts.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
-                parts.append(f"<|im_start|>user\n{user_msg or 'Continue the conversation naturally.'}<|im_end|>\n")
-                if len(self.encode_fn("<think>")) == 1 and len(self.encode_fn("</think>")) == 1:
-                    parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-                else:
-                    parts.append("<|im_start|>assistant\n")
+                    eff_sys = f"{system_prompt.rstrip()}\n\n{_dialogue_rule_for(system_prompt)}"
+                    parts.append(f"<|im_start|>system\n{eff_sys}<|im_end|>")
+                for prev_u, prev_a in chat_turns:
+                    parts.append(f"<|im_start|>user\n{prev_u}<|im_end|>")
+                    parts.append(f"<|im_start|>assistant\n{think_empty}{prev_a}<|im_end|>")
+                fallback_user = (
+                    "请直接回应搭档刚才的话，自然接梗并推进对话。"
+                    if _CJK_DETECT_RE.search(system_prompt)
+                    else "Respond directly and naturally to your co-host, building on what was just said."
+                )
+                parts.append(f"<|im_start|>user\n{user_msg or fallback_user}<|im_end|>")
+                parts.append(f"<|im_start|>assistant\n{think_empty}")
                 return "".join(parts)
             return f"{system_prompt}\n{user_msg}".strip() or "Hello"
 
         _THINK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
+        _TOOL_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|$)\s*", flags=re.DOTALL)
+        _SPECIAL_TOK_RE = re.compile(r"<\|[^|>]+?\|>")
+        _MD_STRIP_RE = re.compile(r"[*_`#]+")
+        _GENERIC_PREFIX_RE = re.compile(
+            r"^\s*(?:\[?\s*(?:host\s*[ab]|speaker\s*[ab12]|co-?host|assistant)\s*\]?)\s*[:：\-—]\s*",
+            flags=re.IGNORECASE,
+        )
+
+        def _sanitize_reply_text(raw_text: str) -> str:
+            txt = _THINK_RE.sub("", str(raw_text or ""))
+            if "<think>" in txt:
+                txt = txt.split("<think>", 1)[0]
+            txt = _TOOL_RE.sub("", txt)
+            txt = txt.replace("</think>", "").replace("</tool_call>", "")
+            txt = _SPECIAL_TOK_RE.sub("", txt)
+            txt = _MD_STRIP_RE.sub("", txt).strip()
+            txt = _GENERIC_PREFIX_RE.sub("", txt).strip()
+            for candidate_name in (speaker_name, partner_name):
+                clean_nm = candidate_name.strip()
+                if clean_nm:
+                    pat = re.compile(rf"^\s*\[?\s*{re.escape(clean_nm)}\s*\]?\s*[:：\-—]\s*", flags=re.IGNORECASE)
+                    txt = pat.sub("", txt).strip()
+            return " ".join(txt.split()).strip()
 
         async def _emit_reply(
-            user_msg: str, max_tok: int, cancel_ev: threading.Event, handoff: asyncio.Future[float] | None,
+            user_msg: str,
+            max_tok: int,
+            cancel_ev: threading.Event,
+            handoff: asyncio.Future[float] | None,
+            consumed_cues: int = 0,
         ) -> None:
             nonlocal turns
             try:
                 full_prompt = _build_chat_prompt(user_msg)
-                if handoff is None:
-                    await _send_json({"type": "reply.started"})
                 t_turn = time.monotonic()
                 res = await asyncio.to_thread(
                     self.generate_turn,
@@ -1060,14 +1197,16 @@ class AmphionLiveRunner:
                 if cancel_ev is not None and cancel_ev.is_set():
                     return
                 t_think = time.monotonic()
-                raw_text = str(res.get("text") or "")
-                reply_text = _THINK_RE.sub("", raw_text).replace("<think>", "").replace("</think>", "").strip()
+                reply_text = _sanitize_reply_text(str(res.get("text") or ""))
                 t_first_audio: float | None = None
                 total_audio_samples = 0
+                chunk_q: asyncio.Queue[bytes | None] | None = None
+                prod_thread: threading.Thread | None = None
                 if reply_text:
                     # Stream 48 kHz PCM16 chunks in a single S2-Pro streaming call (zero repeated ref prefill!)
                     loop = asyncio.get_running_loop()
-                    chunk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+                    q_local: asyncio.Queue[bytes | None] = asyncio.Queue()
+                    chunk_q = q_local
 
                     def _produce_audio() -> None:
                         try:
@@ -1084,40 +1223,56 @@ class AmphionLiveRunner:
                                 off = 0
                                 while off + PATCH_SAMPLES_48K <= buf.size:
                                     loop.call_soon_threadsafe(
-                                        chunk_q.put_nowait,
+                                        q_local.put_nowait,
                                         buf[off : off + PATCH_SAMPLES_48K].tobytes(),
                                     )
                                     off += PATCH_SAMPLES_48K
                                 pcm_tail = buf[off:]
                             if pcm_tail.size > 0 and (cancel_ev is None or not cancel_ev.is_set()):
-                                loop.call_soon_threadsafe(chunk_q.put_nowait, pcm_tail.tobytes())
+                                loop.call_soon_threadsafe(q_local.put_nowait, pcm_tail.tobytes())
                         finally:
-                            loop.call_soon_threadsafe(chunk_q.put_nowait, None)
+                            loop.call_soon_threadsafe(q_local.put_nowait, None)
 
                     prod_thread = threading.Thread(target=_produce_audio, daemon=True)
                     prod_thread.start()
 
-                # S2-Pro needs complete text. Run both stages ahead of playout,
-                # but keep speculative text, audio and history private until the gap.
+                # Wait for handoff release (when prefetched during partner speech) AND wait for the
+                # first synthesized audio chunk BEFORE emitting `reply.started` + `reply.text`, so
+                # captions never pop onto screen 1-2s ahead of voice playout.
                 t_release = t_turn
                 if handoff is not None:
                     t_release = await handoff
-                    await _send_json({"type": "reply.started"})
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return
+
+                first_pcm: bytes | None = None
+                if chunk_q is not None:
+                    first_pcm = await chunk_q.get()
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        return
+
+                if consumed_cues > 0:
+                    del pending_cues[: min(consumed_cues, len(pending_cues))]
                 turns += 1
+                await _send_json({"type": "reply.started", "text": reply_text})
                 if reply_text:
-                    history_notes.append(reply_text)
+                    chat_turns.append((user_msg or "Continue naturally.", reply_text))
                     await _send_json({"type": "reply.text", "delta": reply_text})
-                    while True:
-                        pcm_bytes = await chunk_q.get()
-                        if pcm_bytes is None:
-                            break
-                        if cancel_ev is not None and cancel_ev.is_set():
-                            break
-                        if t_first_audio is None:
-                            t_first_audio = time.monotonic()
-                        total_audio_samples += len(pcm_bytes) // 2
-                        await _send_bytes(pcm_bytes)
-                    prod_thread.join(timeout=1.0)
+                    if first_pcm is not None:
+                        t_first_audio = time.monotonic()
+                        total_audio_samples += len(first_pcm) // 2
+                        await _send_bytes(first_pcm)
+                        assert chunk_q is not None
+                        while True:
+                            pcm_bytes = await chunk_q.get()
+                            if pcm_bytes is None:
+                                break
+                            if cancel_ev is not None and cancel_ev.is_set():
+                                break
+                            total_audio_samples += len(pcm_bytes) // 2
+                            await _send_bytes(pcm_bytes)
+                    if prod_thread is not None:
+                        prod_thread.join(timeout=1.0)
                 if cancel_ev is not None and cancel_ev.is_set():
                     return
                 t_done = time.monotonic()
@@ -1149,7 +1304,7 @@ class AmphionLiveRunner:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if handoff is not None:
+                if handoff is not None and not handoff.done():
                     await handoff
                 print(f"[amphion-live] reply error: {exc}", flush=True)
                 try:
@@ -1160,11 +1315,27 @@ class AmphionLiveRunner:
         def _is_replying() -> bool:
             return reply_task is not None and not reply_task.done()
 
-        def _start_reply(user_msg: str, max_tok: int = 96, *, prefetch: bool = False) -> None:
+        def _cancel_prefetch() -> None:
+            nonlocal reply_task, pending_handoff
+            reply_cancel.set()
+            if reply_task is not None:
+                reply_task.cancel()
+            reply_task = None
+            pending_handoff = None
+
+        def _start_reply(
+            user_msg: str,
+            max_tok: int = 84,
+            *,
+            prefetch: bool = False,
+            consumed_cues: int = 0,
+        ) -> None:
             nonlocal reply_task, reply_cancel, pending_handoff
             reply_cancel = threading.Event()
             pending_handoff = asyncio.get_running_loop().create_future() if prefetch else None
-            reply_task = asyncio.create_task(_emit_reply(user_msg, max_tok, reply_cancel, pending_handoff))
+            reply_task = asyncio.create_task(
+                _emit_reply(user_msg, max_tok, reply_cancel, pending_handoff, consumed_cues)
+            )
 
         try:
             while True:
@@ -1172,10 +1343,13 @@ class AmphionLiveRunner:
                 if msg.get("type") == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
-                    # Keep draining binary frames continuously while replying so TCP buffers never stall.
-                    if pending_handoff is None and _is_replying():
+                    # Keep draining binary frames continuously while replying or when duplex_managed
+                    # (where AmphionDuplexPair coordinates exact playout-aware turn handoffs).
+                    if duplex_managed or (pending_handoff is None and _is_replying()):
                         user_speech_frames = 0
                         silence_after_speech = 0
+                        if utterance_pcm_parts:
+                            utterance_pcm_parts.clear()
                         if pcm_in_buf.size:
                             pcm_in_buf = np.zeros(0, dtype=np.float32)
                         continue
@@ -1185,6 +1359,10 @@ class AmphionLiveRunner:
                         continue
                     samples_16k = np.frombuffer(raw_b[:even], dtype="<i2").astype(np.float32) / 32768.0
                     pcm_in_buf = np.concatenate((pcm_in_buf, samples_16k)) if pcm_in_buf.size else samples_16k
+                    enc_obj = getattr(self, "encoder", None)
+                    use_live_asr = bool(
+                        enc_obj is not None and getattr(enc_obj, "has_rnnt", False) and not pending_cues
+                    )
                     while pcm_in_buf.size >= AMPHION_ENC_FRAME_SAMPLES:
                         frame_16k = pcm_in_buf[:AMPHION_ENC_FRAME_SAMPLES]
                         pcm_in_buf = pcm_in_buf[AMPHION_ENC_FRAME_SAMPLES:]
@@ -1192,19 +1370,47 @@ class AmphionLiveRunner:
                         if frame_rms >= 0.015:
                             user_speech_frames += 1
                             silence_after_speech = 0
+                            if use_live_asr:
+                                utterance_pcm_parts.append(frame_16k.copy())
                         elif user_speech_frames > 0:
                             silence_after_speech += 1
+                            if use_live_asr:
+                                utterance_pcm_parts.append(frame_16k.copy())
                         if user_speech_frames >= min_user_speech_frames:
-                            # The unified runner currently prompts from text history;
-                            # further PCM only changes the timing of the handoff.
-                            if pending_handoff is None:
-                                ctx = "\n".join(history_notes[-6:])
-                                _start_reply(ctx or "Respond naturally to your co-host.", prefetch=True)
+                            if not use_live_asr and pending_handoff is None:
+                                ctx = "\n".join(pending_cues)
+                                _start_reply(
+                                    ctx or "Respond naturally to your co-host.",
+                                    prefetch=True,
+                                    consumed_cues=len(pending_cues),
+                                )
                             if silence_after_speech >= reply_gap_frames:
-                                pending_handoff.set_result(time.monotonic())
+                                if use_live_asr and utterance_pcm_parts:
+                                    utt_pcm = np.concatenate(utterance_pcm_parts)
+                                    utterance_pcm_parts.clear()
+                                    user_speech_frames = 0
+                                    silence_after_speech = 0
+                                    pcm_in_buf = np.zeros(0, dtype=np.float32)
+                                    assert enc_obj is not None
+                                    transcript = await asyncio.to_thread(enc_obj.transcribe_pcm_16k, utt_pcm)
+                                    if transcript:
+                                        await _send_json(
+                                            {"type": "user.text", "delta": transcript, "final": True, "text": transcript}
+                                        )
+                                        pending_cues.append(transcript)
+                                    ctx = "\n".join(pending_cues)
+                                    _start_reply(
+                                        ctx or "Respond naturally to what the speaker just said.",
+                                        prefetch=False,
+                                        consumed_cues=len(pending_cues),
+                                    )
+                                    break
+                                if pending_handoff is not None and not pending_handoff.done():
+                                    pending_handoff.set_result(time.monotonic())
                                 pending_handoff = None
                                 user_speech_frames = 0
                                 silence_after_speech = 0
+                                utterance_pcm_parts.clear()
                                 pcm_in_buf = np.zeros(0, dtype=np.float32)
                                 break
                     continue
@@ -1222,17 +1428,20 @@ class AmphionLiveRunner:
                 }:
                     # A cue changes the prompt. Never play a stale prefetched turn,
                     # or await a gate that only this receive loop can release.
-                    reply_cancel.set()
-                    if reply_task is not None:
-                        reply_task.cancel()
-                    reply_task = None
-                    pending_handoff = None
+                    _cancel_prefetch()
                     if etype not in {"session.update", "input.text"} or ev.get("respond"):
                         user_speech_frames = silence_after_speech = 0
+                        utterance_pcm_parts.clear()
                         pcm_in_buf = np.zeros(0, dtype=np.float32)
                 if etype == "session.start":
                     if "instructions" in ev or "system_prompt" in ev:
                         system_prompt = str(ev.get("instructions") or ev.get("system_prompt") or "")
+                    if "speaker_name" in ev:
+                        speaker_name = str(ev.get("speaker_name") or "").strip()
+                    if "partner_name" in ev:
+                        partner_name = str(ev.get("partner_name") or "").strip()
+                    if "duplex_managed" in ev:
+                        duplex_managed = bool(ev.get("duplex_managed"))
                     dec = ev.get("decode") if isinstance(ev.get("decode"), dict) else {}
                     if "min_user_speech_frames" in dec:
                         min_user_speech_frames = max(1, int(dec["min_user_speech_frames"]))
@@ -1267,12 +1476,19 @@ class AmphionLiveRunner:
                             "type": "session.ready",
                             "input_sample_rate": TALKER_INPUT_SR,
                             "output_sample_rate": TALKER_OUTPUT_SR,
+                            "engine": "h3_serve",
                         }
                     )
                 elif etype == "session.update":
                     sess = ev.get("session") if isinstance(ev.get("session"), dict) else ev
                     if "instructions" in sess or "system_prompt" in sess:
                         system_prompt = str(sess.get("instructions") or sess.get("system_prompt") or "")
+                    if "speaker_name" in sess:
+                        speaker_name = str(sess.get("speaker_name") or "").strip()
+                    if "partner_name" in sess:
+                        partner_name = str(sess.get("partner_name") or "").strip()
+                    if "duplex_managed" in sess:
+                        duplex_managed = bool(sess.get("duplex_managed"))
                     if "temperature" in sess:
                         sess_cfg = ThinkerSamplingConfig(
                             temperature=float(sess.get("temperature", sess_cfg.temperature)),
@@ -1286,17 +1502,41 @@ class AmphionLiveRunner:
                 elif etype == "input.text":
                     user_text = str(ev.get("text") or "").strip()
                     if user_text:
-                        history_notes.append(user_text)
+                        pending_cues.append(user_text)
+                    max_tok = int(ev.get("max_new_tokens", 84))
                     if bool(ev.get("respond", False)):
                         if _is_replying() and reply_task is not None:
                             await reply_task
-                        context = "\n".join(history_notes[-8:])
-                        _start_reply(context, max_tok=int(ev.get("max_new_tokens", 96)))
+                        context = "\n".join(pending_cues)
+                        _start_reply(context, max_tok=max_tok, prefetch=False, consumed_cues=len(pending_cues))
+                    elif bool(ev.get("prefetch", False)) and not _is_replying():
+                        context = "\n".join(pending_cues)
+                        _start_reply(context, max_tok=max_tok, prefetch=True, consumed_cues=len(pending_cues))
+                elif etype == "turn.handoff":
+                    if pending_handoff is not None and not pending_handoff.done():
+                        pending_handoff.set_result(time.monotonic())
+                        pending_handoff = None
+                    elif not _is_replying():
+                        context = "\n".join(pending_cues)
+                        _start_reply(
+                            context or "Respond naturally to your co-host.",
+                            max_tok=int(ev.get("max_new_tokens", 84)),
+                            prefetch=False,
+                            consumed_cues=len(pending_cues),
+                        )
                 elif etype in {"turn.trigger", "input_text", "response.create"}:
                     if _is_replying() and reply_task is not None:
                         await reply_task
                     user_text = str(ev.get("text") or ev.get("prompt") or "")
-                    _start_reply(user_text, max_tok=int(ev.get("max_new_tokens", 64)))
+                    if user_text:
+                        pending_cues.append(user_text)
+                    context = "\n".join(pending_cues) if pending_cues else user_text
+                    _start_reply(
+                        context,
+                        max_tok=int(ev.get("max_new_tokens", 64)),
+                        prefetch=False,
+                        consumed_cues=len(pending_cues),
+                    )
                 elif etype == "session.end":
                     break
                 elif etype == "ping":

@@ -2454,6 +2454,9 @@ class LiveInteractiveHostRunner:
         def _record_and_emit(tick_idx: int, tick_out: Any, user_frame: np.ndarray) -> tuple[float, float, float]:
             ai_frame = tick_out.frame
             ai_text = str(tick_out.text or "")
+            asr_user_txt = str((getattr(tick_out, "meta", None) or {}).get("user_text") or "").strip()
+            if asr_user_txt:
+                pending_human_text.append(asr_user_txt)
             human_text = " ".join(pending_human_text).strip()
             pending_human_text.clear()
 

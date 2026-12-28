@@ -6503,6 +6503,136 @@ class PodcastRefineTests(unittest.TestCase):
         self.assertIn("Tease the 122B latency myth", calls[0]["card_a"]["instructions"])
         self.assertIn("Only 10B active experts fire", calls[0]["card_b"]["instructions"])
 
+    def test_amphion_h3_serve_duplex_pair_cross_host_dialogue_and_audio_synced_captions(self) -> None:
+        """End-to-end verification that unified `h3-serve` AmphionDuplexPair:
+        1) Never leaks caption text on silent pre-prime ticks and paces multi-sentence captions across audio.
+        2) Relays Host A's spoken utterance to Host B (`prefetch=True`) and triggers `turn.handoff` only after
+           Host A finishes playing out all audio frames (zero mid-sentence overlap, real back-and-forth dialogue).
+        3) Defers/prefetches mid-sentence `inject_text(..., respond=True)` beats cleanly until turn end.
+        """
+        import queue as _q
+        from h3_app.podcast import amphion_serving
+
+        patch_bytes = np.full(7680, int(0.22 * 32767), dtype="<i2").tobytes()  # 160 ms @ 48 kHz -> 3840 @ 24 kHz
+
+        class _MockH3ServeSocket:
+            def __init__(self, label: str) -> None:
+                self.label = label
+                self.sent_json: list[dict[str, object]] = []
+                self._rx: _q.Queue[str | bytes] = _q.Queue()
+                self._closed = False
+                self._turn = 0
+                self._prefetched_cues: list[str] = []
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def _emit_turn(self, text: str, patches: int = 3) -> None:
+                self._rx.put(json.dumps({"type": "reply.started", "text": text}))
+                self._rx.put(json.dumps({"type": "reply.text", "delta": text}))
+                for _ in range(patches):
+                    self._rx.put(patch_bytes)
+                self._rx.put(json.dumps({"type": "reply.done", "tokens": 12}))
+
+            def send(self, payload: str | bytes, opcode: object = None) -> None:
+                del opcode
+                if isinstance(payload, (bytes, bytearray, memoryview)):
+                    return
+                ev = json.loads(payload)
+                self.sent_json.append(ev)
+                et = ev.get("type")
+                if et == "session.start":
+                    self._rx.put(json.dumps({
+                        "type": "session.ready",
+                        "input_sample_rate": 16000,
+                        "output_sample_rate": 48000,
+                        "engine": "h3_serve",
+                    }))
+                elif et == "session.update":
+                    self._rx.put(json.dumps({"type": "session.updated"}))
+                elif et == "input.text":
+                    txt = str(ev.get("text") or "")
+                    self._prefetched_cues.append(txt)
+                    if ev.get("respond"):
+                        self._turn += 1
+                        cues_summary = " | ".join(self._prefetched_cues)
+                        self._prefetched_cues.clear()
+                        self._emit_turn(
+                            f"{self.label}-turn{self._turn}({cues_summary[:48]}). Second sentence here!",
+                            patches=3,
+                        )
+                elif et == "turn.handoff":
+                    self._turn += 1
+                    cues_summary = " | ".join(self._prefetched_cues)
+                    self._prefetched_cues.clear()
+                    self._emit_turn(f"{self.label}-reply{self._turn}[heard:{cues_summary}]", patches=2)
+
+            def recv(self) -> str | bytes:
+                if self._closed:
+                    return b""
+                try:
+                    return self._rx.get(timeout=0.05)
+                except _q.Empty:
+                    raise TimeoutError()
+
+            def close(self) -> None:
+                self._closed = True
+
+        socks = [_MockH3ServeSocket("A"), _MockH3ServeSocket("B")]
+        sock_iter = iter(socks)
+        cfg = haru_serving.HaruServerConfig(backend="amphion_live", port=8765)
+        silence = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+
+        with mock.patch.object(amphion_serving, "open_amphion_ws", side_effect=lambda *_a, **_kw: next(sock_iter)):
+            pair, tick0 = amphion_serving.AmphionDuplexPair.open(
+                cfg,
+                card_a={"name": "Alex", "partner": "Maya", "language": "en", "backchannel_level": "high"},
+                card_b={"name": "Maya", "partner": "Alex", "language": "en", "backchannel_level": "high"},
+                ref_a_b64="",
+                ref_b_b64="",
+                guidance_scale=1.7,
+                speak_first_a=True,
+                step_pace_s=0.0,
+            )
+            with pair:
+                # Frame 0 must ALREADY have Alex's primed voice AND Sentence 1 caption (not whole multi-sentence dump).
+                self.assertFalse(tick0.msg_a["is_pad"])
+                self.assertTrue(tick0.msg_b["is_pad"])
+                self.assertIn("A-turn1", tick0.text_a)
+                self.assertNotIn("Second sentence here!", tick0.text_a)
+
+                # Host B must have immediately received Alex's full spoken line with `prefetch=True`!
+                b_inputs = [m for m in socks[1].sent_json if m.get("type") == "input.text"]
+                self.assertEqual(len(b_inputs), 1)
+                self.assertIn("Alex: A-turn1", str(b_inputs[0].get("text")))
+                self.assertIs(b_inputs[0].get("prefetch"), True)
+
+                # Inject a beat for Maya while Alex is STILL speaking -> must prefetch, NOT overlap!
+                pair.inject_text("host_b", "Speak now as Maya to Alex: Counter with latency numbers", respond=True)
+
+                overlap_ticks = 0
+                all_a_text = [tick0.text_a]
+                all_b_text = [tick0.text_b]
+                last_a, last_b = tick0.frame_a, tick0.frame_b
+                for _ in range(12):
+                    tk = pair.step(last_b, last_a)
+                    last_a, last_b = tk.frame_a, tk.frame_b
+                    if not tk.msg_a["is_pad"] and not tk.msg_b["is_pad"]:
+                        overlap_ticks += 1
+                    if tk.text_a:
+                        all_a_text.append(tk.text_a)
+                    if tk.text_b:
+                        all_b_text.append(tk.text_b)
+
+                self.assertEqual(overlap_ticks, 0, "Hosts must trade turns cleanly without talking over each other")
+                joined_a = "".join(all_a_text)
+                joined_b = "".join(all_b_text)
+                self.assertIn("Second sentence here!", joined_a)
+                self.assertIn("heard:Alex: A-turn1", joined_b)
+                self.assertIn("Counter with latency numbers", joined_b)
+                # And Alex must have heard Maya's reply and answered back in Turn 3!
+                self.assertIn("heard:Maya: B-reply1", joined_a)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -263,12 +263,51 @@ class AmphionTalkerBridge:
         self.device = torch.device(device)
         self._lock = threading.Lock()
 
+    def _acquire_s2pro_lease(self) -> Any:
+        if self._supervisor is None:
+            return None
+        target_mid: str | None = None
+        try:
+            if hasattr(self._supervisor, "registered_models"):
+                reg = list(self._supervisor.registered_models())
+            else:
+                reg = list(getattr(self._supervisor, "_specs", {}).keys())
+            if self._s2pro_model_id in reg:
+                target_mid = self._s2pro_model_id
+            else:
+                for cand in reg:
+                    low = str(cand).lower()
+                    if "s2-pro" in low or "s2pro" in low:
+                        target_mid = cand
+                        break
+            if target_mid is not None:
+                return self._supervisor.acquire_lease(target_mid)
+            print(
+                f"[amphion-talker] Co-resident S2-Pro ({self._s2pro_model_id!r}) not registered on supervisor "
+                f"(registered: {reg}); falling back to DotsTalker.",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[amphion-talker] Could not acquire S2-Pro lease ({target_mid!r}): {exc}", flush=True)
+        return None
+
     def prepare_voice(self, pcm_16k: Optional[np.ndarray]) -> VoiceConditioning:
         if pcm_16k is None or pcm_16k.size == 0:
             return VoiceConditioning()
         arr = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
         wav_bytes = encode_pcm16_wav(arr, TALKER_INPUT_SR)
         xvec = self._dots.extract_speaker_embedding(arr) if self._dots is not None else None
+        # Pre-warm co-resident S2-Pro's Modded-DAC reference VQ cache during `session.start` so Turn 1 never stalls.
+        lease = self._acquire_s2pro_lease()
+        if lease is not None:
+            try:
+                warm_fn = getattr(lease.runner, "warm_references", None)
+                if callable(warm_fn):
+                    warm_fn([(wav_bytes, "")])
+            except Exception:
+                pass
+            finally:
+                lease.release()
         return VoiceConditioning(ref_wav_bytes=wav_bytes, ref_pcm_16k=arr, xvec=xvec)
 
     def synthesize_stream_48k(
@@ -285,32 +324,7 @@ class AmphionTalkerBridge:
 
         # 1. Prefer co-resident S2-Pro in h3-serve when available (bit-exact streaming zero-shot voice cloning!)
         if self._supervisor is not None:
-            lease = None
-            target_mid: str | None = None
-            try:
-                if hasattr(self._supervisor, "registered_models"):
-                    reg = list(self._supervisor.registered_models())
-                else:
-                    reg = list(getattr(self._supervisor, "_specs", {}).keys())
-                if self._s2pro_model_id in reg:
-                    target_mid = self._s2pro_model_id
-                else:
-                    for cand in reg:
-                        low = str(cand).lower()
-                        if "s2-pro" in low or "s2pro" in low:
-                            target_mid = cand
-                            break
-                if target_mid is not None:
-                    lease = self._supervisor.acquire_lease(target_mid)
-                else:
-                    print(
-                        f"[amphion-talker] Co-resident S2-Pro ({self._s2pro_model_id!r}) not registered on supervisor "
-                        f"(registered: {reg}); falling back to DotsTalker.",
-                        flush=True,
-                    )
-            except Exception as exc:
-                print(f"[amphion-talker] Could not acquire S2-Pro lease ({target_mid!r}): {exc}", flush=True)
-                lease = None
+            lease = self._acquire_s2pro_lease()
             if lease is not None:
                 try:
                     runner = lease.runner
