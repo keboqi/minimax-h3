@@ -212,7 +212,7 @@ class MossNativeServer(SglangOmniServer):
         from h3_app.serve.client import H3ServeSettings, shared_h3_serve
         from types import SimpleNamespace
 
-        rt = SimpleNamespace(script_dir=self.settings.script_dir, comfy_dir=self.settings.model_root.parent)
+        rt = SimpleNamespace(script_dir=self.settings.script_dir, comfy_dir=self.settings.data_dir.parent / "ComfyUI")
         return shared_h3_serve(rt, H3ServeSettings.from_environment(rt))
 
     @property

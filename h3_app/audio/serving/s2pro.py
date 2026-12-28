@@ -269,7 +269,7 @@ class S2ProServer:
             return None
         if os.getenv("H3_S2PRO_PORT", "").strip() and int(self.settings.port) != DEFAULT_H3_SERVE_PORT:
             return None
-        rt = SimpleNamespace(script_dir=self.settings.script_dir, comfy_dir=self.settings.model_root.parent)
+        rt = SimpleNamespace(script_dir=self.settings.script_dir, comfy_dir=self.settings.data_dir.parent / "ComfyUI")
         return shared_h3_serve(rt, H3ServeSettings.from_environment(rt))
 
     @property

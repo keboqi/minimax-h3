@@ -735,13 +735,22 @@ _MANAGER: H3ServeManager | None = None
 _MANAGER_LOCK = threading.Lock()
 
 
+def _same_daemon_target(a: H3ServeSettings, b: H3ServeSettings) -> bool:
+    return (
+        a.host == b.host
+        and int(a.port) == int(b.port)
+        and a.endpoint_url == b.endpoint_url
+        and a.cuda_device == b.cuda_device
+    )
+
+
 def shared_h3_serve(runtime, settings: H3ServeSettings | None = None) -> H3ServeManager:
     """Return the shared local `h3-serve` manager for the Studio process."""
     global _MANAGER
     cfg = settings or H3ServeSettings.from_environment(runtime)
     JOBS.add_gpu_claim_hook(release_h3_serve_for_job)
     with _MANAGER_LOCK:
-        if _MANAGER is None or _MANAGER.settings != cfg:
+        if _MANAGER is None or not _same_daemon_target(_MANAGER.settings, cfg):
             if _MANAGER is not None:
                 _MANAGER.stop()
             _MANAGER = H3ServeManager(cfg)
