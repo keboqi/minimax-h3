@@ -18,6 +18,7 @@ Implements `AmphionLive/AmphionLive-1.0-{9B,4B,1.7B,0.6B}` natively on PyTorch +
 
 from __future__ import annotations
 
+import base64
 from collections import deque
 from dataclasses import dataclass
 import json
@@ -26,6 +27,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -37,6 +39,7 @@ from h3_app.serve.kernels import (
     build_rope_cache,
     gdn_decode_step,
     gdn_prefill_slot,
+    gemma_rms_norm,
     paged_gqa_decode,
     paged_kv_write_decode,
     paged_kv_write_prefill,
@@ -47,8 +50,21 @@ from h3_app.serve.models._common import (
     cuda_sync,
     cuda_sync_and_empty_cache,
     load_hf_tokenizer,
+    offload_module_to_pinned_cpu,
     offload_tensor_refs_to_pinned_cpu,
+    restore_module_to_device,
     restore_tensor_refs_to_device,
+)
+from h3_app.serve.models.amphion_encoder import (
+    FRAME_SAMPLES as AMPHION_ENC_FRAME_SAMPLES,
+    NemotronStreamingEncoder,
+)
+from h3_app.serve.models.amphion_talker import (
+    AmphionTalkerBridge,
+    DotsTalkerRunner,
+    PATCH_SAMPLES_48K,
+    TALKER_INPUT_SR,
+    TALKER_OUTPUT_SR,
 )
 
 DEFAULT_AMPHION_LIVE_MODEL_ID = "AmphionLive/AmphionLive-1.0-9B"
@@ -84,6 +100,7 @@ class AmphionLiveConfig:
     # Duplex metadata
     speech_delay_frames: int = 1
     header_frames: int = 0
+    zero_centered_rmsnorm: bool = True
 
     @property
     def rotary_dim(self) -> int:
@@ -103,6 +120,9 @@ class AmphionLiveConfig:
                 "full_attention" if ((i + 1) % interval == 0) else "linear_attention"
                 for i in range(n_layers)
             ]
+        mtype = str(raw.get("model_type") or "").lower()
+        archs = [str(a) for a in (raw.get("architectures") or ())]
+        zero_centered = ("qwen3_5" in mtype) or any("Qwen3_5" in a for a in archs)
         return cls(
             vocab_size=int(raw.get("vocab_size", 248320)),
             hidden_size=int(raw.get("hidden_size", 4096)),
@@ -125,6 +145,7 @@ class AmphionLiveConfig:
             linear_value_head_dim=int(raw.get("linear_value_head_dim", 128)),
             speech_delay_frames=int(dup.get("speech_delay_frames", 1)),
             header_frames=int(dup.get("header_frames", 0)),
+            zero_centered_rmsnorm=zero_centered,
         )
 
 
@@ -183,6 +204,72 @@ class _AudioProjectorWeights:
         return F.linear(h, self.fc2_w, self.fc2_b)
 
 
+class _WindowLayer(nn.Module):
+    """Banded causal pre-norm GELU block matching AmphionLive `heads.safetensors`."""
+
+    def __init__(self, dim: int, num_heads: int, ffn_dim: int, lookback: int) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.lookback = lookback
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.out_proj = nn.Linear(dim, dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.linear1 = nn.Linear(dim, ffn_dim)
+        self.linear2 = nn.Linear(ffn_dim, dim)
+        self.relative_bias = nn.Parameter(torch.zeros(num_heads, lookback + 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, d = x.shape
+        w = self.lookback
+        q, k, v = self.qkv(self.norm1(x)).view(b, t, 3, self.num_heads, d // self.num_heads).permute(2, 0, 3, 1, 4)
+        idx = torch.arange(t, device=x.device)
+        dist = idx[:, None] - idx[None, :]
+        bias = self.relative_bias[:, dist.clamp(0, w)].masked_fill((dist < 0) | (dist > w), float("-inf"))
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype).unsqueeze(0))
+        x = x + self.out_proj(attn.transpose(1, 2).reshape(b, t, d))
+        x = x + self.linear2(F.gelu(self.linear1(self.norm2(x))))
+        return x
+
+
+class _CausalAudioYieldHead(nn.Module):
+    """Exact AmphionLive V4.3 causal audio yield head (`audio_yield_head.*` in `heads.safetensors`)."""
+
+    def __init__(self, hidden_size: int, audio_dim: int, dim: int, n_layers: int, n_heads: int, lookback: int, has_null: bool) -> None:
+        super().__init__()
+        self.window_frames = lookback * n_layers + 1
+        self.audio_proj = nn.Sequential(nn.LayerNorm(audio_dim), nn.Linear(audio_dim, dim))
+        self.thinker_proj = nn.Sequential(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, dim))
+        self.layers = nn.ModuleList([_WindowLayer(dim, n_heads, 4 * dim, lookback) for _ in range(n_layers)])
+        self.readout = nn.Sequential(nn.LayerNorm(2 * dim), nn.Linear(2 * dim, dim), nn.GELU(), nn.Linear(dim, 1))
+        self.null_hidden = nn.Parameter(torch.zeros(hidden_size)) if has_null else None
+
+    @torch.inference_mode()
+    def step(
+        self,
+        audio_frame: torch.Tensor,
+        hidden_state: Optional[torch.Tensor] = None,
+        history: Optional[torch.Tensor] = None,
+    ) -> tuple[float, torch.Tensor]:
+        # audio_frame: [1, 1, audio_dim]
+        z = self.audio_proj(audio_frame.to(self.audio_proj[1].weight.dtype))
+        z_all = torch.cat((history.to(z), z), dim=1) if (history is not None and history.shape[1] > 0) else z
+        x = z_all
+        for layer in self.layers:
+            x = layer(x)
+        audio_ctx = x[:, -1:]
+        if hidden_state is None and self.null_hidden is not None:
+            h_in = self.null_hidden.view(1, 1, -1)
+        elif hidden_state is not None:
+            h_in = hidden_state.view(1, 1, -1)
+        else:
+            h_in = torch.zeros(1, 1, self.thinker_proj[1].in_features, device=z.device, dtype=z.dtype)
+        thinker_ctx = self.thinker_proj(h_in.to(self.thinker_proj[1].weight.dtype))
+        logit = float(self.readout(torch.cat((thinker_ctx, audio_ctx), dim=-1)).squeeze().item())
+        keep = max(1, self.window_frames - 1)
+        return logit, z_all[:, -keep:].detach()
+
+
 # ---------------------------------------------------------------------------
 # AmphionLiveRunner (`ManagedModelRunner`)
 # ---------------------------------------------------------------------------
@@ -205,6 +292,9 @@ class AmphionLiveRunner:
         control_embed_w: Optional[torch.Tensor],
         control_head_w: Optional[torch.Tensor],
         control_head_b: Optional[torch.Tensor],
+        audio_yield_head: Optional[_CausalAudioYieldHead] = None,
+        encoder: Optional[NemotronStreamingEncoder] = None,
+        talker: Optional[AmphionTalkerBridge] = None,
         encode_fn: Callable[[str], list[int]],
         decode_fn: Callable[[list[int]], str],
         device: torch.device,
@@ -228,6 +318,9 @@ class AmphionLiveRunner:
         self.control_embed_w = control_embed_w
         self.control_head_w = control_head_w
         self.control_head_b = control_head_b
+        self.audio_yield_head = audio_yield_head
+        self.encoder = encoder
+        self.talker = talker or AmphionTalkerBridge(device=device)
         self.encode_fn = encode_fn
         self.decode_fn = decode_fn
 
@@ -353,6 +446,12 @@ class AmphionLiveRunner:
             if self._sleeping:
                 return
             offload_tensor_refs_to_pinned_cpu(self._all_tensor_refs(), self.device)
+            if self.audio_yield_head is not None:
+                offload_module_to_pinned_cpu(self.audio_yield_head, self.device)
+            if self.encoder is not None:
+                self.encoder.sleep()
+            if self.talker is not None:
+                self.talker.sleep()
             self.kv_pool.drop_all()
             self._gdn_conv_states.clear()
             self._gdn_rec_states.clear()
@@ -365,6 +464,12 @@ class AmphionLiveRunner:
             if not self._sleeping:
                 return
             restore_tensor_refs_to_device(self._all_tensor_refs(), self.device)
+            if self.audio_yield_head is not None:
+                restore_module_to_device(self.audio_yield_head, self.device)
+            if self.encoder is not None:
+                self.encoder.wake_up()
+            if self.talker is not None:
+                self.talker.wake_up()
             self.kv_pool.restore_initial(self.device)
             self._alloc_gdn_states(self.device)
             cuda_sync(self.device)
@@ -373,6 +478,8 @@ class AmphionLiveRunner:
 
     def stop(self) -> None:
         with self._lock:
+            if self.talker is not None:
+                self.talker.stop()
             self.kv_pool.drop_all()
             self._gdn_conv_states.clear()
             self._gdn_rec_states.clear()
@@ -391,6 +498,10 @@ class AmphionLiveRunner:
         device: torch.device | str = "cuda:0",
         dtype: torch.dtype | None = None,
         max_sessions: int = 4,
+        encoder_dir: str | Path | None = None,
+        talker_dir: str | Path | None = None,
+        supervisor: Any = None,
+        s2pro_model_id: str = "fishaudio/s2-pro",
         stamp: Callable[[str], None] = lambda _m: None,
     ) -> "AmphionLiveRunner":
         dev = torch.device(device)
@@ -498,6 +609,50 @@ class AmphionLiveRunner:
         ctrl_hw = hd_sd["control_head.weight"].to(device=dev, dtype=dt) if "control_head.weight" in hd_sd else None
         ctrl_hb = hd_sd["control_head.bias"].to(device=dev, dtype=dt) if "control_head.bias" in hd_sd else None
 
+        audio_yield_head: Optional[_CausalAudioYieldHead] = None
+        if "audio_yield_head.audio_proj.1.weight" in hd_sd:
+            ay_w = hd_sd["audio_yield_head.audio_proj.1.weight"]
+            ay_dim, ay_audio_dim = int(ay_w.shape[0]), int(ay_w.shape[1])
+            ay_layers = sum(1 for k in hd_sd if k.startswith("audio_yield_head.layers.") and k.endswith(".relative_bias"))
+            rb0 = hd_sd.get("audio_yield_head.layers.0.relative_bias")
+            ay_heads = int(rb0.shape[0]) if rb0 is not None else 8
+            ay_lb = int(rb0.shape[1]) - 1 if rb0 is not None else 9
+            ay_has_null = "audio_yield_head.null_hidden" in hd_sd
+            audio_yield_head = _CausalAudioYieldHead(
+                cfg.hidden_size, ay_audio_dim, ay_dim, max(1, ay_layers), ay_heads, ay_lb, ay_has_null
+            )
+            ay_sd = {
+                k[len("audio_yield_head.") :]: v.to(device=dev, dtype=dt)
+                for k, v in hd_sd.items()
+                if k.startswith("audio_yield_head.")
+            }
+            audio_yield_head.to(device=dev, dtype=dt)
+            audio_yield_head.load_state_dict(ay_sd, strict=False)
+            audio_yield_head.eval()
+
+        encoder: Optional[NemotronStreamingEncoder] = None
+        enc_path = Path(encoder_dir).resolve() if encoder_dir else (root.parent / "nemotron-3.5-asr-streaming-0.6b")
+        if enc_path.is_dir() and any(enc_path.glob("*.safetensors")):
+            try:
+                encoder = NemotronStreamingEncoder.load(enc_path, device=dev, dtype=dt, stamp=stamp)
+            except Exception as exc:
+                stamp(f"AmphionLive encoder load skipped ({exc}); continuing without streaming encoder")
+
+        dots_runner: Optional[DotsTalkerRunner] = None
+        tk_path = Path(talker_dir).resolve() if talker_dir else (root.parent / "amphionlive-1.0-talker")
+        if tk_path.is_dir() and (tk_path / "model.safetensors").is_file():
+            try:
+                dots_runner = DotsTalkerRunner.load(tk_path, device=dev, dtype=dt, stamp=stamp)
+            except Exception as exc:
+                stamp(f"AmphionLive DotsTalker load skipped ({exc}); using co-resident h3-serve TTS")
+
+        talker = AmphionTalkerBridge(
+            supervisor=supervisor,
+            s2pro_model_id=s2pro_model_id,
+            dots_runner=dots_runner,
+            device=dev,
+        )
+
         return cls(
             cfg,
             embed_tokens_w=embed_tokens_w,
@@ -508,6 +663,9 @@ class AmphionLiveRunner:
             control_embed_w=ctrl_emb,
             control_head_w=ctrl_hw,
             control_head_b=ctrl_hb,
+            audio_yield_head=audio_yield_head,
+            encoder=encoder,
+            talker=talker,
             encode_fn=encode_fn,
             decode_fn=decode_fn,
             device=dev,
@@ -519,6 +677,11 @@ class AmphionLiveRunner:
     # ------------------------------------------------------------------
     # Forward (Prefill + Decode)
     # ------------------------------------------------------------------
+
+    def _rmsnorm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if self.cfg.zero_centered_rmsnorm:
+            return gemma_rms_norm(x, weight, self.cfg.rms_norm_eps)
+        return qwen3_rms_norm(x, weight, self.cfg.rms_norm_eps)
 
     def _reset_slot(self, slot: int) -> None:
         if self.num_attn_layers > 0:
@@ -541,7 +704,7 @@ class AmphionLiveRunner:
 
         h = embeds
         for layer in self.layers:
-            normed = qwen3_rms_norm(h, layer.input_norm_w, self.cfg.rms_norm_eps)
+            normed = self._rmsnorm(h, layer.input_norm_w)
             if isinstance(layer, _GDNLayerWeights):
                 qkv = F.linear(normed, layer.in_proj_qkv_w)
                 z = F.linear(normed, layer.in_proj_z_w)
@@ -575,9 +738,9 @@ class AmphionLiveRunner:
                 k = F.linear(normed, layer.k_proj_w).view(seq_len, hk, hd)
                 v = F.linear(normed, layer.v_proj_w).view(seq_len, hk, hd)
                 if layer.q_norm_w is not None:
-                    q = qwen3_rms_norm(q, layer.q_norm_w, self.cfg.rms_norm_eps)
+                    q = self._rmsnorm(q, layer.q_norm_w)
                 if layer.k_norm_w is not None:
-                    k = qwen3_rms_norm(k, layer.k_norm_w, self.cfg.rms_norm_eps)
+                    k = self._rmsnorm(k, layer.k_norm_w)
                 q = apply_partial_rope(q, self._rope_cos, self._rope_sin, pos_ids, self.cfg.rotary_dim, interleaved=False)
                 k = apply_partial_rope(k, self._rope_cos, self._rope_sin, pos_ids, self.cfg.rotary_dim, interleaved=False)
                 paged_kv_write_prefill(
@@ -601,10 +764,10 @@ class AmphionLiveRunner:
                     attn = attn * torch.sigmoid(gate)
                 h = h + F.linear(attn.reshape(seq_len, hq * hd), layer.o_proj_w)
 
-            normed2 = qwen3_rms_norm(h, layer.post_norm_w, self.cfg.rms_norm_eps)
+            normed2 = self._rmsnorm(h, layer.post_norm_w)
             h = h + F.linear(F.silu(F.linear(normed2, layer.gate_w)) * F.linear(normed2, layer.up_w), layer.down_w)
 
-        last_h = qwen3_rms_norm(h[-1:], self.final_norm_w, self.cfg.rms_norm_eps)
+        last_h = self._rmsnorm(h[-1:], self.final_norm_w)
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
 
     @torch.inference_mode()
@@ -622,7 +785,7 @@ class AmphionLiveRunner:
         seq_lens = torch.tensor([pos + 1], dtype=torch.int32, device=self.device)
 
         for layer in self.layers:
-            normed = qwen3_rms_norm(h, layer.input_norm_w, self.cfg.rms_norm_eps)
+            normed = self._rmsnorm(h, layer.input_norm_w)
             if isinstance(layer, _GDNLayerWeights):
                 qkv = F.linear(normed, layer.in_proj_qkv_w)
                 z = F.linear(normed, layer.in_proj_z_w)
@@ -656,9 +819,9 @@ class AmphionLiveRunner:
                 k = F.linear(normed, layer.k_proj_w).view(1, hk, hd)
                 v = F.linear(normed, layer.v_proj_w).view(1, hk, hd)
                 if layer.q_norm_w is not None:
-                    q = qwen3_rms_norm(q, layer.q_norm_w, self.cfg.rms_norm_eps)
+                    q = self._rmsnorm(q, layer.q_norm_w)
                 if layer.k_norm_w is not None:
-                    k = qwen3_rms_norm(k, layer.k_norm_w, self.cfg.rms_norm_eps)
+                    k = self._rmsnorm(k, layer.k_norm_w)
                 q = apply_partial_rope(q, self._rope_cos, self._rope_sin, pos_long, self.cfg.rotary_dim, interleaved=False)
                 k = apply_partial_rope(k, self._rope_cos, self._rope_sin, pos_long, self.cfg.rotary_dim, interleaved=False)
                 paged_kv_write_decode(
@@ -682,10 +845,10 @@ class AmphionLiveRunner:
                     attn = attn * torch.sigmoid(gate)
                 h = h + F.linear(attn.reshape(1, hq * hd), layer.o_proj_w)
 
-            normed2 = qwen3_rms_norm(h, layer.post_norm_w, self.cfg.rms_norm_eps)
+            normed2 = self._rmsnorm(h, layer.post_norm_w)
             h = h + F.linear(F.silu(F.linear(normed2, layer.gate_w)) * F.linear(normed2, layer.up_w), layer.down_w)
 
-        last_h = qwen3_rms_norm(h, self.final_norm_w, self.cfg.rms_norm_eps)
+        last_h = self._rmsnorm(h, self.final_norm_w)
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
 
     # ------------------------------------------------------------------
@@ -755,13 +918,101 @@ class AmphionLiveRunner:
         sess_cfg = self.sampling_cfg
         t_start = time.monotonic()
         turns = 0
+        voice_cond = None
+        enc_state = self.encoder.new_state() if self.encoder is not None else None
+        yield_history: Optional[torch.Tensor] = None
+        pcm_in_buf = np.zeros(0, dtype=np.float32)
+
+        # Duplex turn-taking state from `session.start` `decode` overrides
+        min_user_speech_frames = 4
+        force_reply_frames = 18  # ~1.44 s silence after partner speech triggers a reply
+        yield_threshold = 0.012
+        user_speech_frames = 0
+        silence_after_speech = 0
+
+        def _build_chat_prompt(user_msg: str) -> str:
+            if len(self.encode_fn("<|im_start|>")) == 1 and len(self.encode_fn("<|im_end|>")) == 1:
+                parts: list[str] = []
+                if system_prompt:
+                    parts.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
+                parts.append(f"<|im_start|>user\n{user_msg or 'Continue the conversation naturally.'}<|im_end|>\n")
+                parts.append("<|im_start|>assistant\n")
+                return "".join(parts)
+            return f"{system_prompt}\n{user_msg}".strip() or "Hello"
+
+        async def _emit_reply(user_msg: str, max_tok: int = 96) -> None:
+            nonlocal turns
+            full_prompt = _build_chat_prompt(user_msg)
+            await ws.send_text(json.dumps({"type": "reply.started"}))
+            t_turn = time.monotonic()
+            res = await asyncio.to_thread(
+                self.generate_turn, full_prompt, max_new_tokens=max_tok, sampling_cfg=sess_cfg
+            )
+            turns += 1
+            reply_text = str(res.get("text") or "").strip()
+            if reply_text:
+                history_notes.append(reply_text)
+                await ws.send_text(json.dumps({"type": "reply.text", "delta": reply_text}))
+                wav_48k = await asyncio.to_thread(
+                    self.talker.synthesize_pcm_48k,
+                    reply_text,
+                    voice_cond,
+                )
+                if wav_48k is not None and wav_48k.size > 0:
+                    pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
+                    for off in range(0, pcm16.size, PATCH_SAMPLES_48K):
+                        chunk = pcm16[off : off + PATCH_SAMPLES_48K]
+                        if chunk.size > 0:
+                            await ws.send_bytes(chunk.tobytes())
+            elapsed_ms = round((time.monotonic() - t_turn) * 1000.0, 1)
+            await ws.send_text(json.dumps({"type": "reply.done", "tokens": res["tokens"]}))
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "stats",
+                        "turns": turns,
+                        "backlog_frames": 0,
+                        "frame_ms_p50": elapsed_ms,
+                        "uptime_s": round(time.monotonic() - t_start, 2),
+                    }
+                )
+            )
+
         try:
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
-                    # Streaming 16 kHz PCM16 audio frames accepted cleanly
+                    raw_b = bytes(msg["bytes"])
+                    even = len(raw_b) - (len(raw_b) % 2)
+                    if even <= 0:
+                        continue
+                    samples_16k = np.frombuffer(raw_b[:even], dtype="<i2").astype(np.float32) / 32768.0
+                    pcm_in_buf = np.concatenate((pcm_in_buf, samples_16k)) if pcm_in_buf.size else samples_16k
+                    while pcm_in_buf.size >= AMPHION_ENC_FRAME_SAMPLES:
+                        frame_16k = pcm_in_buf[:AMPHION_ENC_FRAME_SAMPLES]
+                        pcm_in_buf = pcm_in_buf[AMPHION_ENC_FRAME_SAMPLES:]
+                        frame_rms = float(np.sqrt(np.mean(frame_16k * frame_16k) + 1e-12))
+                        if self.encoder is not None and enc_state is not None:
+                            enc_feats = await asyncio.to_thread(self.encoder.encode_chunk, frame_16k, enc_state)
+                            if self.audio_yield_head is not None and enc_feats.shape[0] > 0:
+                                _yl, yield_history = await asyncio.to_thread(
+                                    self.audio_yield_head.step,
+                                    enc_feats[-1:].unsqueeze(0),
+                                    None,
+                                    yield_history,
+                                )
+                        if frame_rms >= 0.015:
+                            user_speech_frames += 1
+                            silence_after_speech = 0
+                        elif user_speech_frames > 0:
+                            silence_after_speech += 1
+                            if user_speech_frames >= min_user_speech_frames and silence_after_speech >= force_reply_frames:
+                                user_speech_frames = 0
+                                silence_after_speech = 0
+                                ctx = "\n".join(history_notes[-6:])
+                                await _emit_reply(ctx or "Respond naturally to your co-host.", max_tok=96)
                     continue
                 raw_text = msg.get("text")
                 if not raw_text:
@@ -775,6 +1026,13 @@ class AmphionLiveRunner:
                 if etype == "session.start":
                     if "instructions" in ev or "system_prompt" in ev:
                         system_prompt = str(ev.get("instructions") or ev.get("system_prompt") or "")
+                    dec = ev.get("decode") if isinstance(ev.get("decode"), dict) else {}
+                    if "min_user_speech_frames" in dec:
+                        min_user_speech_frames = max(1, int(dec["min_user_speech_frames"]))
+                    if "force_reply_after" in dec:
+                        force_reply_frames = max(4, int(round(float(dec["force_reply_after"]) / 0.08)))
+                    if "yield_threshold" in dec:
+                        yield_threshold = float(dec["yield_threshold"])
                     if "temperature" in ev:
                         sess_cfg = ThinkerSamplingConfig(
                             temperature=float(ev.get("temperature", sess_cfg.temperature)),
@@ -784,12 +1042,22 @@ class AmphionLiveRunner:
                             frequency_penalty=float(ev.get("frequency_penalty", sess_cfg.frequency_penalty)),
                             no_repeat_ngram_size=int(ev.get("no_repeat_ngram_size", sess_cfg.no_repeat_ngram_size)),
                         )
+                    raw_vs = str(ev.get("voice_sample") or "").strip()
+                    if raw_vs:
+                        try:
+                            vs_bytes = base64.b64decode(raw_vs)
+                            vs_even = len(vs_bytes) - (len(vs_bytes) % 2)
+                            if vs_even > 0:
+                                vs_pcm = np.frombuffer(vs_bytes[:vs_even], dtype="<i2").astype(np.float32) / 32768.0
+                                voice_cond = await asyncio.to_thread(self.talker.prepare_voice, vs_pcm)
+                        except Exception:
+                            voice_cond = None
                     await ws.send_text(
                         json.dumps(
                             {
                                 "type": "session.ready",
-                                "input_sample_rate": 16000,
-                                "output_sample_rate": 48000,
+                                "input_sample_rate": TALKER_INPUT_SR,
+                                "output_sample_rate": TALKER_OUTPUT_SR,
                             }
                         )
                     )
@@ -813,43 +1081,10 @@ class AmphionLiveRunner:
                         history_notes.append(user_text)
                     if bool(ev.get("respond", False)):
                         context = "\n".join(history_notes[-8:])
-                        full_prompt = f"{system_prompt}\n{context}".strip() or "Hello"
-                        max_tok = int(ev.get("max_new_tokens", 96))
-                        await ws.send_text(json.dumps({"type": "reply.started"}))
-                        res = await asyncio.to_thread(
-                            self.generate_turn, full_prompt, max_new_tokens=max_tok, sampling_cfg=sess_cfg
-                        )
-                        turns += 1
-                        if res["text"]:
-                            history_notes.append(res["text"])
-                            await ws.send_text(json.dumps({"type": "reply.text", "delta": res["text"]}))
-                        await ws.send_text(json.dumps({"type": "reply.done", "tokens": res["tokens"]}))
-                        await ws.send_text(
-                            json.dumps(
-                                {
-                                    "type": "stats",
-                                    "turns": turns,
-                                    "backlog_frames": 0,
-                                    "frame_ms_p50": 0.0,
-                                    "uptime_s": round(time.monotonic() - t_start, 2),
-                                }
-                            )
-                        )
+                        await _emit_reply(context, max_tok=int(ev.get("max_new_tokens", 96)))
                 elif etype in {"turn.trigger", "input_text", "response.create"}:
                     user_text = str(ev.get("text") or ev.get("prompt") or "")
-                    full_prompt = f"{system_prompt}\n{user_text}".strip() or "Hello"
-                    max_tok = int(ev.get("max_new_tokens", 64))
-                    await ws.send_text(json.dumps({"type": "reply.started"}))
-                    res = await asyncio.to_thread(
-                        self.generate_turn, full_prompt, max_new_tokens=max_tok, sampling_cfg=sess_cfg
-                    )
-                    turns += 1
-                    if res["text"]:
-                        await ws.send_text(json.dumps({"type": "reply.text", "delta": res["text"]}))
-                    await ws.send_text(json.dumps({"type": "reply.done", "tokens": res["tokens"]}))
-                    await ws.send_text(
-                        json.dumps({"type": "stats", "turns": turns, "uptime_s": round(time.monotonic() - t_start, 2)})
-                    )
+                    await _emit_reply(user_text, max_tok=int(ev.get("max_new_tokens", 64)))
                 elif etype == "session.end":
                     break
                 elif etype == "ping":

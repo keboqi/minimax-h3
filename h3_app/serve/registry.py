@@ -533,11 +533,16 @@ def _load_amphion_live(
 ) -> ManagedModelRunner:
     from .models.amphion_live import AmphionLiveRunner
 
+    opts = spec.options
     return AmphionLiveRunner.load(
         spec.model_path,
         model_id=spec.model_id,
         device=supervisor.device,
-        max_sessions=int(spec.options.get("max_sessions", 4)),
+        max_sessions=int(opts.get("max_sessions", 4)),
+        encoder_dir=opts.get("encoder_path"),
+        talker_dir=opts.get("talker_path"),
+        supervisor=supervisor,
+        s2pro_model_id=str(opts.get("s2pro_model_id") or "fishaudio/s2-pro"),
         stamp=stamp,
     )
 

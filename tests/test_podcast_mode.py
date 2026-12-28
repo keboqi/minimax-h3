@@ -5714,6 +5714,8 @@ class AmphionLiveBackendTests(unittest.TestCase):
         fake_ckpt.mkdir(parents=True, exist_ok=True)
         with mock.patch("h3_app.serve.client.shared_h3_serve", return_value=_FakeServeMgr()), \
                 mock.patch.object(amphion_serving, "ensure_amphion_checkpoint_local", return_value=fake_ckpt), \
+                mock.patch.object(amphion_serving, "ensure_amphion_encoder_local", return_value=fake_ckpt), \
+                mock.patch("h3_app.audio.serving.s2pro.shared_s2pro_server") as fake_s2, \
                 mock.patch.object(srv2, "healthy", return_value=False):
             srv2.ensure_ready(lambda: None)
             self.assertEqual(amphion_serving.amphion_ws_urls("", 8765)[0], "ws://127.0.0.1:8090/ws/amphionlive")

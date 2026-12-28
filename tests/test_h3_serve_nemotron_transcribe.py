@@ -19,7 +19,11 @@ import torch
 from h3_app.serve.app import build_h3_serve_app
 from h3_app.serve.kernels import mamba2_ssd_prefill, mamba2_ssm_decode_step
 from h3_app.serve.memory import ModelSupervisor
-from h3_app.serve.models.nemotron_transcribe import NemotronTranscribeRunner
+from h3_app.serve.models.nemotron_transcribe import (
+    NemotronTranscribeRunner,
+    _ctc_viterbi_align_words,
+    _extract_diarization_segments,
+)
 from h3_app.serve.registry import ModelSpec, infer_model_kind, register_model_spec
 
 
@@ -289,3 +293,132 @@ def test_nemotron_transcribe_load_sleep_wake_and_http(tmp_path: Path) -> None:
     assert isinstance(payload.get("choices"), list)
     assert isinstance(payload.get("ctc_timestamps"), dict)
     assert isinstance(payload["ctc_timestamps"].get("words"), list)
+
+
+def test_nemotron_transcribe_diarizer_and_ctc_head_load_sleep_wake(tmp_path: Path) -> None:
+    model_dir = _build_synthetic_nemotron_transcribe_dir(tmp_path / "Nemotron-Full")
+    # Augment config.json with diarization_model & ctc_timestamps metadata
+    top_cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    top_cfg["perception"]["encoder"]["spk_kernel_scale"] = 1.0
+    top_cfg["perception"]["encoder"]["diarization_model"] = {"encoder": {"n_heads": 4}}
+    top_cfg["ctc_timestamps"] = {
+        "decoder_config": {
+            "vocabulary": ["<unk>", "▁Hello", "▁world."],
+            "transformer": {"n_heads": 2},
+        }
+    }
+    (model_dir / "config.json").write_text(json.dumps(top_cfg), encoding="utf-8")
+
+    # Add embedded Sortformer diarizer weights into perception.safetensors
+    from safetensors.torch import load_file
+
+    perc = {k: v.clone() for k, v in load_file(str(model_dir / "perception.safetensors")).items()}
+    diar_d, feat_in, sf, n_spk = 32, 16, 4, 8
+    dp = "perception.encoder.diarization_model"
+    perc[f"{dp}.encoder.pre_encode.proj.weight"] = torch.randn(diar_d, feat_in * sf) * 0.02
+    perc[f"{dp}.encoder.embed_norm.weight"] = torch.ones(diar_d)
+    perc[f"{dp}.encoder.embed_norm.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.encoder.layers.0.norm1.weight"] = torch.ones(diar_d)
+    perc[f"{dp}.encoder.layers.0.norm1.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.encoder.layers.0.attn.w_qkv.weight"] = torch.randn(diar_d * 3, diar_d) * 0.02
+    perc[f"{dp}.encoder.layers.0.attn.out_proj.weight"] = torch.randn(diar_d, diar_d) * 0.02
+    perc[f"{dp}.encoder.layers.0.attn.out_proj.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.encoder.layers.0.norm2.weight"] = torch.ones(diar_d)
+    perc[f"{dp}.encoder.layers.0.norm2.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.encoder.layers.0.ffn.net.0.weight"] = torch.randn(diar_d * 2, diar_d) * 0.02
+    perc[f"{dp}.encoder.layers.0.ffn.net.0.bias"] = torch.zeros(diar_d * 2)
+    perc[f"{dp}.encoder.layers.0.ffn.net.3.weight"] = torch.randn(diar_d, diar_d * 2) * 0.02
+    perc[f"{dp}.encoder.layers.0.ffn.net.3.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.encoder.final_norm.weight"] = torch.ones(diar_d)
+    perc[f"{dp}.encoder.final_norm.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.sortformer_modules.encoder_proj.weight"] = torch.randn(diar_d, diar_d) * 0.02
+    perc[f"{dp}.sortformer_modules.encoder_proj.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.sortformer_modules.first_hidden_to_hidden.weight"] = torch.randn(diar_d, diar_d) * 0.02
+    perc[f"{dp}.sortformer_modules.first_hidden_to_hidden.bias"] = torch.zeros(diar_d)
+    perc[f"{dp}.sortformer_modules.single_hidden_to_spks.weight"] = torch.zeros(n_spk, diar_d)
+    # Bias speaker 0 active (> 0.5 after sigmoid) so diarization emits a segment
+    spk_bias = torch.full((n_spk,), -4.0)
+    spk_bias[0] = 4.0
+    perc[f"{dp}.sortformer_modules.single_hidden_to_spks.bias"] = spk_bias
+    perc["perception.encoder.diar_norm.weight"] = torch.ones(n_spk)
+    perc["perception.encoder.diar_norm.bias"] = torch.zeros(n_spk)
+    save_file(perc, str(model_dir / "perception.safetensors"))
+
+    # Add model-ctc-bf16.safetensors
+    asr_d, ctc_vocab_sz = 32, 4  # 3 tokens + 1 blank
+    cp = "ctc_timestamp.decoder"
+    ctc: dict[str, torch.Tensor] = {
+        f"{cp}.upsample.weight": torch.randn(asr_d, asr_d, 2) * 0.02,
+        f"{cp}.upsample.bias": torch.zeros(asr_d),
+        f"{cp}.transformer.embed_norm.weight": torch.ones(asr_d),
+        f"{cp}.transformer.embed_norm.bias": torch.zeros(asr_d),
+        f"{cp}.transformer.layers.0.norm1.weight": torch.ones(asr_d),
+        f"{cp}.transformer.layers.0.norm1.bias": torch.zeros(asr_d),
+        f"{cp}.transformer.layers.0.attn.q_norm.weight": torch.ones(asr_d // 2),
+        f"{cp}.transformer.layers.0.attn.q_norm.bias": torch.zeros(asr_d // 2),
+        f"{cp}.transformer.layers.0.attn.k_norm.weight": torch.ones(asr_d // 2),
+        f"{cp}.transformer.layers.0.attn.k_norm.bias": torch.zeros(asr_d // 2),
+        f"{cp}.transformer.layers.0.attn.w_qkv.weight": torch.randn(asr_d * 3, asr_d) * 0.02,
+        f"{cp}.transformer.layers.0.attn.out_proj.weight": torch.randn(asr_d, asr_d) * 0.02,
+        f"{cp}.transformer.layers.0.attn.out_proj.bias": torch.zeros(asr_d),
+        f"{cp}.transformer.layers.0.norm2.weight": torch.ones(asr_d),
+        f"{cp}.transformer.layers.0.norm2.bias": torch.zeros(asr_d),
+        f"{cp}.transformer.layers.0.ffn.net.0.weight": torch.randn(asr_d * 2, asr_d) * 0.02,
+        f"{cp}.transformer.layers.0.ffn.net.0.bias": torch.zeros(asr_d * 2),
+        f"{cp}.transformer.layers.0.ffn.net.3.weight": torch.randn(asr_d, asr_d * 2) * 0.02,
+        f"{cp}.transformer.layers.0.ffn.net.3.bias": torch.zeros(asr_d),
+        f"{cp}.transformer.final_norm.weight": torch.ones(asr_d),
+        f"{cp}.transformer.final_norm.bias": torch.zeros(asr_d),
+        f"{cp}.residual_scale": torch.tensor(0.1),
+        f"{cp}.decoder_layers.0.weight": torch.randn(ctc_vocab_sz, asr_d, 1) * 0.02,
+        f"{cp}.decoder_layers.0.bias": torch.zeros(ctc_vocab_sz),
+    }
+    save_file(ctc, str(model_dir / "model-ctc-bf16.safetensors"))
+
+    runner = NemotronTranscribeRunner.load(model_dir, device="cpu", dtype=torch.float32)
+    try:
+        st = runner.stats()
+        assert st["has_diarizer"] is True
+        assert st["has_ctc_head"] is True
+        wav = _make_wav_bytes(0.5)
+        out1 = runner.transcribe_audio_bytes(wav, max_new_tokens=6)
+        diar = out1["ctc_timestamps"]["diarization"]
+        assert len(diar) == 1 and diar[0]["speaker"] == "speaker_0" and diar[0]["end"] > diar[0]["start"]
+
+        runner.sleep()
+        runner.wake_up()
+        out2 = runner.transcribe_audio_bytes(wav, max_new_tokens=6)
+        assert out1["text"] == out2["text"]
+        assert out2["ctc_timestamps"]["diarization"] == diar
+    finally:
+        runner.stop()
+
+
+def test_ctc_viterbi_and_diarization_segments() -> None:
+    # 20 frames at 40 ms = 0.80 s; blank_id = 3; token 1 peaks at frames 3..5, token 2 peaks at frames 12..15
+    lp = np.full((20, 4), -10.0, dtype=np.float32)
+    lp[:, 3] = -0.05  # blank default
+    lp[3:6, 1] = -0.01
+    lp[3:6, 3] = -8.0
+    lp[12:16, 2] = -0.01
+    lp[12:16, 3] = -8.0
+    words = _ctc_viterbi_align_words(
+        lp,
+        [("Hello", "speaker_0"), ("world", "speaker_1")],
+        [[1], [2]],
+        blank_id=3,
+        frame_s=0.04,
+        duration_s=0.80,
+    )
+    assert len(words) == 2
+    assert words[0] == {"word": "Hello", "start": 0.12, "end": 0.24, "speaker": "speaker_0"}
+    assert words[1] == {"word": "world", "start": 0.48, "end": 0.64, "speaker": "speaker_1"}
+
+    probs = np.zeros((10, 4), dtype=np.float32)
+    probs[1:5, 0] = 0.9
+    probs[3:8, 2] = 0.8
+    segs = _extract_diarization_segments(probs, frame_s=0.08)
+    assert segs == [
+        {"start": 0.08, "end": 0.4, "speaker": "speaker_0"},
+        {"start": 0.24, "end": 0.64, "speaker": "speaker_2"},
+    ]

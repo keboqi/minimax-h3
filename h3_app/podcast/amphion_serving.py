@@ -279,6 +279,26 @@ def _download_hf_snapshot(
     return target
 
 
+def ensure_amphion_encoder_local(
+    models_root: Path,
+    *,
+    token: str | None = None,
+    log: Callable[[str], None] = lambda _m: None,
+    ram: bool = False,
+) -> Path:
+    """Ensure the Nemotron-3.5-ASR-0.6B streaming encoder safetensors exist locally for `h3-serve`."""
+    root = amphion_models_root(models_root)
+    return _download_hf_snapshot(
+        AMPHION_ENCODER_REPO,
+        root / "nemotron-3.5-asr-streaming-0.6b",
+        allow_patterns=["config.json", "model.safetensors"],
+        size_gb=1.2,
+        token=token,
+        log=log,
+        ram=ram,
+    )
+
+
 def amphion_http_base_url(endpoint_url: str, port: int) -> str:
     """Convert a configured HTTP(S) or WS(S) endpoint URL to an HTTP(S) base URL for health probes."""
     raw = str(endpoint_url or "").strip()
@@ -1317,6 +1337,11 @@ class ManagedAmphionServer:
                 token=hf_token,
                 log=report,
             )
+            enc_dir = ensure_amphion_encoder_local(
+                self.runtime.comfy_dir / "models",
+                token=hf_token,
+                log=report,
+            )
             max_sessions = max(4, int(os.getenv("H3_PODCAST_AMPHION_MAX_SESSIONS", "8") or "8"))
             est_mib = estimated_amphion_vram_gib(
                 self.config.model_path,
@@ -1330,11 +1355,24 @@ class ManagedAmphionServer:
                 kind="amphion_live",
                 model_path=ckpt_dir,
                 estimated_footprint_mib=est_mib,
-                options={"max_sessions": max_sessions},
+                options={
+                    "max_sessions": max_sessions,
+                    "encoder_path": str(enc_dir),
+                },
                 free_gpu=(free_gpu if evict_others else None),
                 progress=report,
                 require_triton=False,
             )
+            # Ensure co-resident S2-Pro TTS is warm in h3-serve for voice-cloned 48 kHz audio output.
+            try:
+                from h3_app.audio.serving import s2pro as s2pro_serving
+
+                report("Loading co-resident S2-Pro TTS in unified h3-serve for AmphionLive voice output…")
+                s2pro_serving.shared_s2pro_server(self.runtime).ensure_ready(
+                    free_gpu, progress=report, hf_token=hf_token, evict=False
+                )
+            except Exception as exc:
+                print(f"[podcast:amphion] Co-resident S2-Pro warm-up skipped: {exc}", flush=True)
             self._h3_serve_url = mgr.base_url
             _set_active_amphion_h3_serve_url(mgr.base_url)
             self.sleeping = False

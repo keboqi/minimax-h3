@@ -319,6 +319,401 @@ class _QuantLinear:
 # ---------------------------------------------------------------------------
 
 
+def _build_sinusoid_speaker_kernel(max_speakers: int, d_model: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Exact NeMo `ParallelExpertEncoder._build_sinusoid_position_encoding(n_spk, asr_d_model)`."""
+    position = torch.arange(max_speakers, dtype=torch.float32, device=device).unsqueeze(1)
+    div_term = torch.exp(
+        torch.arange(0, d_model, 2, dtype=torch.float32, device=device) * -(math.log(10000.0) / float(d_model))
+    )
+    encoding = torch.zeros(max_speakers, d_model, dtype=torch.float32, device=device)
+    encoding[:, 0::2] = torch.sin(position * div_term)
+    encoding[:, 1::2] = torch.cos(position * div_term)
+    return encoding.to(dtype)
+
+
+def _extract_diarization_segments(spk_probs: np.ndarray, frame_s: float = 0.08, threshold: float = 0.5) -> list[dict[str, Any]]:
+    """Convert `[T, S]` framewise speaker probabilities into `[{"start", "end", "speaker"}]` spans."""
+    if spk_probs.ndim != 2 or spk_probs.shape[0] == 0:
+        return []
+    t_len, n_spk = spk_probs.shape
+    out: list[dict[str, Any]] = []
+    for spk in range(n_spk):
+        active = spk_probs[:, spk] > threshold
+        in_seg = False
+        s_idx = 0
+        for i in range(t_len):
+            if active[i] and not in_seg:
+                in_seg = True
+                s_idx = i
+            elif not active[i] and in_seg:
+                in_seg = False
+                out.append({"start": round(s_idx * frame_s, 3), "end": round(i * frame_s, 3), "speaker": f"speaker_{spk}"})
+        if in_seg:
+            out.append({"start": round(s_idx * frame_s, 3), "end": round(t_len * frame_s, 3), "speaker": f"speaker_{spk}"})
+    out.sort(key=lambda d: (d["start"], d["end"]))
+    return out
+
+
+def _ctc_viterbi_align_words(
+    log_probs: np.ndarray,
+    tagged_words: list[tuple[str, str | None]],
+    token_ids_per_word: list[list[int]],
+    *,
+    blank_id: int,
+    frame_s: float = 0.04,
+    duration_s: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Exact CTC Viterbi forced alignment of word subword tokens onto `[T, V]` 40 ms log-probabilities."""
+    t_len = int(log_probs.shape[0])
+    if t_len == 0 or not tagged_words:
+        return []
+    flat_tokens: list[int] = []
+    word_token_spans: list[tuple[int, int]] = []
+    for toks in token_ids_per_word:
+        s0 = len(flat_tokens)
+        flat_tokens.extend(toks)
+        word_token_spans.append((s0, len(flat_tokens)))
+    if not flat_tokens or len(flat_tokens) * 2 + 1 > t_len * 2:
+        return []
+
+    # Expanded CTC state sequence: [blank, tok0, blank, tok1, ..., blank]
+    states = [blank_id]
+    for tok in flat_tokens:
+        states.append(tok)
+        states.append(blank_id)
+    n_s = len(states)
+    state_arr = np.asarray(states, dtype=np.int64)
+    emit = log_probs[:, state_arr]  # [T, n_s]
+
+    neg_inf = -1e30
+    dp = np.full((t_len, n_s), neg_inf, dtype=np.float64)
+    bp = np.zeros((t_len, n_s), dtype=np.int32)
+    dp[0, 0] = emit[0, 0]
+    if n_s > 1:
+        dp[0, 1] = emit[0, 1]
+
+    can_skip = np.zeros(n_s, dtype=bool)
+    for s in range(2, n_s):
+        if states[s] != blank_id and states[s] != states[s - 2]:
+            can_skip[s] = True
+
+    idx_s = np.arange(n_s, dtype=np.int32)
+    for t in range(1, t_len):
+        prev = dp[t - 1]
+        best_val = prev.copy()
+        best_prev = idx_s.copy()
+
+        # From s - 1
+        cand1 = np.empty_like(prev)
+        cand1[0] = neg_inf
+        cand1[1:] = prev[:-1]
+        better1 = cand1 > best_val
+        best_val = np.where(better1, cand1, best_val)
+        best_prev = np.where(better1, idx_s - 1, best_prev)
+
+        # From s - 2 (when allowed)
+        cand2 = np.full_like(prev, neg_inf)
+        cand2[2:] = np.where(can_skip[2:], prev[:-2], neg_inf)
+        better2 = cand2 > best_val
+        best_val = np.where(better2, cand2, best_val)
+        best_prev = np.where(better2, idx_s - 2, best_prev)
+
+        dp[t] = best_val + emit[t]
+        bp[t] = best_prev
+
+    end_state = n_s - 1 if (n_s == 1 or dp[t_len - 1, n_s - 1] >= dp[t_len - 1, n_s - 2]) else (n_s - 2)
+    if dp[t_len - 1, end_state] <= neg_inf * 0.5:
+        return []
+
+    path = np.empty(t_len, dtype=np.int32)
+    cur = int(end_state)
+    for t in range(t_len - 1, -1, -1):
+        path[t] = cur
+        cur = int(bp[t, cur])
+
+    # Extract [start_frame, end_frame] for each token state (odd indices 1, 3, 5, ...)
+    tok_frames: list[tuple[int, int]] = []
+    for k in range(len(flat_tokens)):
+        st_idx = 2 * k + 1
+        hits = np.flatnonzero(path == st_idx)
+        if hits.size > 0:
+            tok_frames.append((int(hits[0]), int(hits[-1]) + 1))
+        else:
+            prev_end = tok_frames[-1][1] if tok_frames else 0
+            tok_frames.append((prev_end, min(t_len, prev_end + 1)))
+
+    out: list[dict[str, Any]] = []
+    max_t = duration_s if duration_s > 0.0 else (t_len * frame_s)
+    for (word_text, speaker), (s0, s1) in zip(tagged_words, word_token_spans):
+        if s1 > s0:
+            f_start = tok_frames[s0][0]
+            f_end = tok_frames[s1 - 1][1]
+        else:
+            f_start = int(round((out[-1]["end"] / frame_s))) if out else 0
+            f_end = min(t_len, f_start + 1)
+        start_s = max(0.0, min(max_t, f_start * frame_s))
+        end_s = max(start_s, min(max_t, f_end * frame_s))
+        out.append({"word": word_text, "start": round(start_s, 3), "end": round(end_s, 3), "speaker": speaker})
+    return out
+
+
+@dataclass
+class _DiarEncoderLayer:
+    norm1_w: torch.Tensor
+    norm1_b: torch.Tensor
+    w_qkv_w: torch.Tensor
+    out_proj_w: torch.Tensor
+    out_proj_b: torch.Tensor
+    norm2_w: torch.Tensor
+    norm2_b: torch.Tensor
+    ffn_0_w: torch.Tensor
+    ffn_0_b: torch.Tensor
+    ffn_3_w: torch.Tensor
+    ffn_3_b: torch.Tensor
+
+
+class _EmbeddedSortformerDiarizer:
+    """Embedded Nemotron-3-Diarization Sortformer inside `ParallelExpertEncoderPT` (`perception.safetensors`)."""
+
+    def __init__(
+        self,
+        *,
+        pre_encode_w: torch.Tensor,
+        embed_norm_w: torch.Tensor,
+        embed_norm_b: torch.Tensor,
+        layers: list[_DiarEncoderLayer],
+        final_norm_w: torch.Tensor,
+        final_norm_b: torch.Tensor,
+        encoder_proj_w: torch.Tensor,
+        encoder_proj_b: torch.Tensor,
+        first_h2h_w: torch.Tensor,
+        first_h2h_b: torch.Tensor,
+        single_h2spks_w: torch.Tensor,
+        single_h2spks_b: torch.Tensor,
+        diar_norm_w: torch.Tensor,
+        diar_norm_b: torch.Tensor,
+        asr_d_model: int,
+        subsampling_factor: int,
+        spk_kernel_scale: float,
+        n_heads: int = 8,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        self.pre_encode_w = pre_encode_w
+        self.embed_norm_w = embed_norm_w
+        self.embed_norm_b = embed_norm_b
+        self.layers = layers
+        self.final_norm_w = final_norm_w
+        self.final_norm_b = final_norm_b
+        self.encoder_proj_w = encoder_proj_w
+        self.encoder_proj_b = encoder_proj_b
+        self.first_h2h_w = first_h2h_w
+        self.first_h2h_b = first_h2h_b
+        self.single_h2spks_w = single_h2spks_w
+        self.single_h2spks_b = single_h2spks_b
+        self.diar_norm_w = diar_norm_w
+        self.diar_norm_b = diar_norm_b
+        self.d_model = int(pre_encode_w.shape[0])
+        self.n_heads = int(n_heads)
+        self.n_spk = int(diar_norm_w.shape[0])
+        self.subsampling_factor = subsampling_factor
+        self.spk_kernel_scale = float(spk_kernel_scale)
+        self.device = device
+        self.dtype = dtype
+        self.diar_kernel = _build_sinusoid_speaker_kernel(self.n_spk, asr_d_model, device, dtype)
+        hd = self.d_model // self.n_heads
+        self._rope_cos, self._rope_sin = build_rope_cache(4096, hd, 10000.0, device, dtype=dtype)
+
+    def tensor_refs(self) -> list[tuple[Any, str]]:
+        refs: list[tuple[Any, str]] = [
+            (self, "pre_encode_w"), (self, "embed_norm_w"), (self, "embed_norm_b"),
+            (self, "final_norm_w"), (self, "final_norm_b"),
+            (self, "encoder_proj_w"), (self, "encoder_proj_b"),
+            (self, "first_h2h_w"), (self, "first_h2h_b"),
+            (self, "single_h2spks_w"), (self, "single_h2spks_b"),
+            (self, "diar_norm_w"), (self, "diar_norm_b"),
+            (self, "diar_kernel"), (self, "_rope_cos"), (self, "_rope_sin"),
+        ]
+        for layer in self.layers:
+            for attr in (
+                "norm1_w", "norm1_b", "w_qkv_w", "out_proj_w", "out_proj_b",
+                "norm2_w", "norm2_b", "ffn_0_w", "ffn_0_b", "ffn_3_w", "ffn_3_b",
+            ):
+                refs.append((layer, attr))
+        return refs
+
+    @torch.inference_mode()
+    def predict_probs(self, raw_mel: torch.Tensor) -> torch.Tensor:
+        """Predict `[T_sub, 8]` speaker activity probabilities from raw unnormalized log-mel `[T, 128]`."""
+        t_frames, f_dim = raw_mel.shape
+        sf = self.subsampling_factor
+        pad_t = (sf - (t_frames % sf)) % sf
+        mel = F.pad(raw_mel, (0, 0, 0, pad_t)) if pad_t > 0 else raw_mel
+        t_sub = mel.shape[0] // sf
+        x = F.linear(mel.reshape(t_sub, sf * f_dim), self.pre_encode_w)
+        x = F.layer_norm(x, (self.d_model,), self.embed_norm_w, self.embed_norm_b)
+
+        hd = self.d_model // self.n_heads
+        if t_sub > self._rope_cos.shape[0]:
+            self._rope_cos, self._rope_sin = build_rope_cache(t_sub + 256, hd, 10000.0, self.device, dtype=self.dtype)
+        pos_ids = torch.arange(t_sub, device=self.device, dtype=torch.long)
+
+        for layer in self.layers:
+            h1 = F.layer_norm(x, (self.d_model,), layer.norm1_w, layer.norm1_b)
+            qkv = F.linear(h1, layer.w_qkv_w).view(t_sub, 3, self.n_heads, hd)
+            q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+            q, k = apply_neox_rope(q, k, self._rope_cos, self._rope_sin, pos_ids)
+            attn = F.scaled_dot_product_attention(
+                q.transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+                is_causal=False,
+            ).squeeze(0).transpose(0, 1).reshape(t_sub, self.d_model)
+            x = x + F.linear(attn, layer.out_proj_w, layer.out_proj_b)
+            h2 = F.layer_norm(x, (self.d_model,), layer.norm2_w, layer.norm2_b)
+            x = x + F.linear(F.gelu(F.linear(h2, layer.ffn_0_w, layer.ffn_0_b)), layer.ffn_3_w, layer.ffn_3_b)
+
+        enc = F.layer_norm(x, (self.d_model,), self.final_norm_w, self.final_norm_b)
+        h = F.linear(enc, self.encoder_proj_w, self.encoder_proj_b)
+        h = F.relu(F.linear(h, self.first_h2h_w, self.first_h2h_b))
+        return torch.sigmoid(F.linear(h, self.single_h2spks_w, self.single_h2spks_b))  # [T_sub, 8]
+
+    def fuse(self, normalized_asr: torch.Tensor, spk_probs: torch.Tensor) -> torch.Tensor:
+        t_asr = normalized_asr.shape[0]
+        if spk_probs.shape[0] > t_asr:
+            spk_probs = spk_probs[:t_asr]
+        elif spk_probs.shape[0] < t_asr:
+            pad_n = t_asr - spk_probs.shape[0]
+            spk_probs = torch.cat((spk_probs, spk_probs[-1:].expand(pad_n, -1)), dim=0)
+        spk_feats = (spk_probs > 0.5).to(normalized_asr.dtype)
+        norm_targets = F.layer_norm(spk_feats, (self.n_spk,), self.diar_norm_w, self.diar_norm_b)
+        infusion = torch.matmul(norm_targets, self.diar_kernel.to(norm_targets.dtype))
+        return normalized_asr + self.spk_kernel_scale * infusion
+
+
+class _CTCATimestampHead:
+    """Native `model-ctc-bf16.safetensors` 2× upsample + 2-layer Transformer + CTC head (`40 ms` word alignment)."""
+
+    def __init__(
+        self,
+        *,
+        upsample_w: torch.Tensor,
+        upsample_b: torch.Tensor,
+        embed_norm_w: torch.Tensor,
+        embed_norm_b: torch.Tensor,
+        layers: list[_ASREncoderLayer],
+        final_norm_w: torch.Tensor,
+        final_norm_b: torch.Tensor,
+        residual_scale: float,
+        decoder_w: torch.Tensor,
+        decoder_b: torch.Tensor,
+        sp_model: Any,
+        vocab: list[str],
+        n_heads: int = 16,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        self.upsample_w = upsample_w
+        self.upsample_b = upsample_b
+        self.embed_norm_w = embed_norm_w
+        self.embed_norm_b = embed_norm_b
+        self.layers = layers
+        self.final_norm_w = final_norm_w
+        self.final_norm_b = final_norm_b
+        self.residual_scale = float(residual_scale)
+        self.decoder_w = decoder_w  # [23863, 1280, 1]
+        self.decoder_b = decoder_b  # [23863]
+        self.sp_model = sp_model
+        self.vocab = vocab
+        self.vocab_map = {tok: idx for idx, tok in enumerate(vocab)}
+        self.blank_id = int(decoder_w.shape[0]) - 1
+        self.d_model = int(embed_norm_w.shape[0])
+        self.n_heads = int(n_heads)
+        self.rotary_dim = max(2, ((self.d_model // self.n_heads) // 2) // 2 * 2)
+        self.device = device
+        self.dtype = dtype
+        self._rope_cos, self._rope_sin = build_rope_cache(8192, self.rotary_dim, 10000.0, device, dtype=dtype)
+
+    def tensor_refs(self) -> list[tuple[Any, str]]:
+        refs: list[tuple[Any, str]] = [
+            (self, "upsample_w"), (self, "upsample_b"),
+            (self, "embed_norm_w"), (self, "embed_norm_b"),
+            (self, "final_norm_w"), (self, "final_norm_b"),
+            (self, "decoder_w"), (self, "decoder_b"),
+            (self, "_rope_cos"), (self, "_rope_sin"),
+        ]
+        for layer in self.layers:
+            refs.extend([
+                (layer, "norm1_w"), (layer, "norm1_b"),
+                (layer, "q_norm_w"), (layer, "q_norm_b"),
+                (layer, "k_norm_w"), (layer, "k_norm_b"),
+                (layer, "norm2_w"), (layer, "norm2_b"),
+            ])
+            refs.extend(layer.w_qkv.tensor_attrs())
+            refs.extend(layer.out_proj.tensor_attrs())
+            refs.extend(layer.ffn_0.tensor_attrs())
+            refs.extend(layer.ffn_3.tensor_attrs())
+        return refs
+
+    def encode_word_tokens(self, word: str) -> list[int]:
+        if self.sp_model is not None:
+            ids = list(self.sp_model.encode(word, out_type=int))
+            if ids:
+                return [i for i in ids if 0 <= i < self.blank_id]
+        # Greedy subword lookup fallback using vocab_map
+        clean = word.strip()
+        if not clean:
+            return []
+        cand = "▁" + clean
+        if cand in self.vocab_map:
+            return [self.vocab_map[cand]]
+        if clean in self.vocab_map:
+            return [self.vocab_map[clean]]
+        ids = []
+        for ch in clean:
+            if ch in self.vocab_map:
+                ids.append(self.vocab_map[ch])
+        return ids or [0]
+
+    @torch.inference_mode()
+    def compute_log_probs(self, enc_h: torch.Tensor) -> np.ndarray:
+        """Compute `[2*T', 23863]` CTC log-probabilities (40 ms/frame) from `[T', 1280]` ASR encoder hidden states."""
+        # enc_h: [T', 1280] -> [1, 1280, T']
+        h_in = enc_h.to(device=self.device, dtype=self.dtype).transpose(0, 1).unsqueeze(0)
+        up = F.conv_transpose1d(h_in, self.upsample_w, self.upsample_b, stride=2)  # [1, 1280, 2*T']
+        x_up = up.squeeze(0).transpose(0, 1)  # [T2, 1280]
+        t2 = x_up.shape[0]
+        x = F.layer_norm(x_up, (self.d_model,), self.embed_norm_w, self.embed_norm_b)
+
+        if t2 > self._rope_cos.shape[0]:
+            self._rope_cos, self._rope_sin = build_rope_cache(t2 + 256, self.rotary_dim, 10000.0, self.device, dtype=self.dtype)
+        pos_ids = torch.arange(t2, device=self.device, dtype=torch.long)
+        nh = self.n_heads
+        hd = self.d_model // nh
+        for layer in self.layers:
+            h1 = F.layer_norm(x, (self.d_model,), layer.norm1_w, layer.norm1_b)
+            qkv = layer.w_qkv.forward(h1).view(t2, 3, nh, hd)
+            q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+            q = F.layer_norm(q, (hd,), layer.q_norm_w, layer.q_norm_b)
+            k = F.layer_norm(k, (hd,), layer.k_norm_w, layer.k_norm_b)
+            q = apply_partial_rope(q, self._rope_cos, self._rope_sin, pos_ids, self.rotary_dim, interleaved=False)
+            k = apply_partial_rope(k, self._rope_cos, self._rope_sin, pos_ids, self.rotary_dim, interleaved=False)
+            attn = F.scaled_dot_product_attention(
+                q.transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+                is_causal=False,
+            ).squeeze(0).transpose(0, 1).reshape(t2, self.d_model)
+            x = x + layer.out_proj.forward(attn)
+            h2 = F.layer_norm(x, (self.d_model,), layer.norm2_w, layer.norm2_b)
+            x = x + layer.ffn_3.forward(F.gelu(layer.ffn_0.forward(h2)))
+
+        tf_out = F.layer_norm(x, (self.d_model,), self.final_norm_w, self.final_norm_b)
+        trunk = (x_up + self.residual_scale * tf_out).transpose(0, 1).unsqueeze(0)  # [1, 1280, T2]
+        logits = F.conv1d(trunk, self.decoder_w, self.decoder_b).squeeze(0).transpose(0, 1)  # [T2, 23863]
+        return F.log_softmax(logits.float(), dim=-1).cpu().numpy()
+
+
 @dataclass
 class _ASREncoderLayer:
     norm1_w: torch.Tensor
@@ -354,6 +749,7 @@ class _NemotronAudioPerception:
         asr_norm_b: torch.Tensor,
         proj_w: torch.Tensor,
         proj_b: torch.Tensor,
+        diarizer: Optional[_EmbeddedSortformerDiarizer] = None,
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
@@ -372,6 +768,7 @@ class _NemotronAudioPerception:
         self.asr_norm_b = asr_norm_b
         self.proj_w = proj_w
         self.proj_b = proj_b
+        self.diarizer = diarizer
 
         head_dim = cfg.asr_d_model // cfg.asr_n_heads
         rotary_dim = max(2, int(round(head_dim * cfg.asr_rotary_fraction)) // 2 * 2)
@@ -411,11 +808,16 @@ class _NemotronAudioPerception:
             refs.extend(layer.out_proj.tensor_attrs())
             refs.extend(layer.ffn_0.tensor_attrs())
             refs.extend(layer.ffn_3.tensor_attrs())
+        if self.diarizer is not None:
+            refs.extend(self.diarizer.tensor_refs())
         return refs
 
     @torch.inference_mode()
     def _mel_spectrogram(self, samples: np.ndarray) -> torch.Tensor:
+        """Exact NeMo `AudioToMelSpectrogramPreprocessor` / `FilterbankFeatures` (preemph=0.97, pad_mode='constant', log(mel + 2^-24))."""
         wav = torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32)).to(self.device)
+        if wav.numel() > 1:
+            wav = torch.cat((wav[:1], wav[1:] - 0.97 * wav[:-1]), dim=0)
         if wav.numel() < 400:
             wav = F.pad(wav, (0, 400 - wav.numel()))
         stft = torch.stft(
@@ -425,16 +827,25 @@ class _NemotronAudioPerception:
             win_length=400,
             window=self.window.float(),
             center=True,
+            pad_mode="constant",
             return_complex=True,
         )
         power = stft.abs().pow(2.0)  # [257, T]
         mel = torch.matmul(self.fb[0].float(), power)  # [128, T]
-        return torch.log(mel.clamp(min=1e-5)).transpose(0, 1).to(self.dtype)  # [T, 128]
+        return torch.log(mel + (2.0 ** -24)).transpose(0, 1).to(self.dtype)  # [T, 128]
 
     @torch.inference_mode()
-    def encode_chunk(self, samples: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode one audio chunk into `(projected_embeds [T', 2688], encoder_hidden [T', 1280])`."""
-        mel = self._mel_spectrogram(samples)  # [T, F]
+    def encode_chunk(self, samples: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, Optional[np.ndarray]]:
+        """Encode one audio chunk into `(projected_embeds [T', 2688], encoder_hidden [T', 1280], spk_probs [T', 8]|None)`."""
+        raw_mel = self._mel_spectrogram(samples)  # [T, F] unnormalized log-mel
+        # Exact NeMo `ParallelExpertEncoderPT._run_asr`: `per_feature` normalization across time before ASR encoder.
+        mel_f32 = raw_mel.float()
+        if mel_f32.shape[0] > 1:
+            mean = mel_f32.mean(dim=0, keepdim=True)
+            std = mel_f32.std(dim=0, keepdim=True, unbiased=True)
+            mel = ((mel_f32 - mean) / (std + 1e-5)).to(self.dtype)
+        else:
+            mel = raw_mel
         t_frames, f_dim = mel.shape
         sf = self.cfg.asr_subsampling_factor
         pad_t = (sf - (t_frames % sf)) % sf
@@ -475,24 +886,33 @@ class _NemotronAudioPerception:
 
         enc_h = F.layer_norm(x, (self.cfg.asr_d_model,), self.final_norm_w, self.final_norm_b)
         normed = F.layer_norm(enc_h, (self.cfg.asr_d_model,), self.asr_norm_w, self.asr_norm_b)
+        spk_probs_np: Optional[np.ndarray] = None
+        if self.diarizer is not None:
+            spk_probs = self.diarizer.predict_probs(raw_mel)
+            normed = self.diarizer.fuse(normed, spk_probs)
+            spk_probs_np = spk_probs.detach().float().cpu().numpy()
         proj = F.linear(normed, self.proj_w, self.proj_b)
-        return proj, enc_h
+        return proj, enc_h, spk_probs_np
 
     @torch.inference_mode()
-    def encode_waveform(self, samples: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_waveform(self, samples: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, Optional[np.ndarray]]:
         chunk_samples = max(SAMPLE_RATE, int(round(self.cfg.encoder_chunk_size_seconds * SAMPLE_RATE)))
         if samples.size <= chunk_samples:
             return self.encode_chunk(samples)
         proj_parts: list[torch.Tensor] = []
         enc_parts: list[torch.Tensor] = []
+        spk_parts: list[np.ndarray] = []
         for off in range(0, samples.size, chunk_samples):
             c = samples[off : off + chunk_samples]
             if c.size < 400:
                 continue
-            p_c, e_c = self.encode_chunk(c)
+            p_c, e_c, s_c = self.encode_chunk(c)
             proj_parts.append(p_c)
             enc_parts.append(e_c)
-        return torch.cat(proj_parts, dim=0), torch.cat(enc_parts, dim=0)
+            if s_c is not None:
+                spk_parts.append(s_c)
+        spk_all = np.concatenate(spk_parts, axis=0) if spk_parts else None
+        return torch.cat(proj_parts, dim=0), torch.cat(enc_parts, dim=0), spk_all
 
 
 # ---------------------------------------------------------------------------
@@ -565,6 +985,7 @@ class NemotronTranscribeRunner:
         decode_fn: Callable[[list[int]], str],
         device: torch.device,
         dtype: torch.dtype,
+        ctc_head: Optional[_CTCATimestampHead] = None,
         model_id: str = DEFAULT_NEMOTRON_TRANSCRIBE_MODEL_ID,
     ) -> None:
         self.cfg = cfg
@@ -572,6 +993,7 @@ class NemotronTranscribeRunner:
         self.device = device
         self.dtype = dtype
         self.perception = perception
+        self.ctc_head = ctc_head
         self.embed_tokens_w = embed_tokens_w
         self.layers = layers
         self.final_norm_w = final_norm_w
@@ -650,10 +1072,14 @@ class NemotronTranscribeRunner:
                 "kv_pages_allocated": int(self.kv_pool.num_pages),
                 "mamba_layers": int(self.num_mamba_layers),
                 "attn_layers": int(self.num_attn_layers),
+                "has_diarizer": bool(self.perception.diarizer is not None),
+                "has_ctc_head": bool(self.ctc_head is not None),
             }
 
     def _all_tensor_refs(self) -> list[tuple[Any, str]]:
         refs = self.perception.tensor_refs()
+        if self.ctc_head is not None:
+            refs.extend(self.ctc_head.tensor_refs())
         refs.extend(
             [
                 (self, "embed_tokens_w"),
@@ -747,9 +1173,12 @@ class NemotronTranscribeRunner:
         dt = dtype if dtype is not None else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
         root = Path(model_dir).resolve()
         cfg = NemotronTranscribeConfig.from_dir(root)
-        encode_fn, decode_fn = load_hf_tokenizer(root)
+        top_cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        encode_fn, decode_fn = load_hf_tokenizer(root, skip_special_tokens=False)
 
         stamp(f"Loading Nemotron 3.5 Transcribe ({root.name}) onto {dev}")
+        ctc_files = sorted(root.glob("model-ctc-*.safetensors"))
+        ctc_tensors: dict[str, torch.Tensor] = {}
         with PinnedBulkLoader(dev) as bulk:
             tensors: dict[str, torch.Tensor] = {}
             shard_files = sorted(
@@ -758,11 +1187,15 @@ class NemotronTranscribeRunner:
             )
             if not shard_files:
                 raise FileNotFoundError(f"No Nemotron safetensors shards found in {root}")
-            bulk.preload_headers(shard_files)
+            bulk.preload_headers(shard_files + ctc_files)
             for sf in shard_files:
                 _, hdr, _ = bulk.read_header(sf)
                 sd, _ = bulk.load_tensors_to_device(sf, list(hdr.keys()))
                 tensors.update(sd)
+            for cf in ctc_files:
+                _, hdr, _ = bulk.read_header(cf)
+                sd, _ = bulk.load_tensors_to_device(cf, list(hdr.keys()))
+                ctc_tensors.update(sd)
 
         def _take(name: str, cast_dt: torch.dtype | None = dt) -> torch.Tensor:
             t = tensors.pop(name)
@@ -770,7 +1203,7 @@ class NemotronTranscribeRunner:
                 return t.to(device=dev, dtype=cast_dt)
             return t.to(device=dev)
 
-        # 1. Audio Perception
+        # 1. Audio Perception (ASR Encoder + optional Embedded Sortformer Diarizer)
         asr_layers: list[_ASREncoderLayer] = []
         for li in range(cfg.asr_n_layers):
             p = f"perception.encoder.asr_encoder.layers.{li}"
@@ -790,6 +1223,64 @@ class NemotronTranscribeRunner:
                     ffn_3=_QuantLinear.take(tensors, f"{p}.ffn.net.3", dev, dt),
                 )
             )
+
+        diarizer: Optional[_EmbeddedSortformerDiarizer] = None
+        diar_prefix = "perception.encoder.diarization_model"
+        if f"{diar_prefix}.encoder.pre_encode.proj.weight" in tensors:
+            diar_layer_indices: list[int] = []
+            for k in tensors:
+                if k.startswith(f"{diar_prefix}.encoder.layers.") and k.endswith(".norm1.weight"):
+                    parts = k.split(".")
+                    # perception.encoder.diarization_model.encoder.layers.<idx>.norm1.weight
+                    diar_layer_indices.append(int(parts[5]))
+            diar_layer_indices.sort()
+            diar_layers: list[_DiarEncoderLayer] = []
+            for li in diar_layer_indices:
+                dp = f"{diar_prefix}.encoder.layers.{li}"
+                diar_layers.append(
+                    _DiarEncoderLayer(
+                        norm1_w=_take(f"{dp}.norm1.weight"),
+                        norm1_b=_take(f"{dp}.norm1.bias"),
+                        w_qkv_w=_take(f"{dp}.attn.w_qkv.weight"),
+                        out_proj_w=_take(f"{dp}.attn.out_proj.weight"),
+                        out_proj_b=_take(f"{dp}.attn.out_proj.bias"),
+                        norm2_w=_take(f"{dp}.norm2.weight"),
+                        norm2_b=_take(f"{dp}.norm2.bias"),
+                        ffn_0_w=_take(f"{dp}.ffn.net.0.weight"),
+                        ffn_0_b=_take(f"{dp}.ffn.net.0.bias"),
+                        ffn_3_w=_take(f"{dp}.ffn.net.3.weight"),
+                        ffn_3_b=_take(f"{dp}.ffn.net.3.bias"),
+                    )
+                )
+            perc_enc_cfg = top_cfg.get("perception", {}).get("encoder", {})
+            diar_enc_cfg = perc_enc_cfg.get("diarization_model", {}).get("encoder", {})
+            diar_pre_w = _take(f"{diar_prefix}.encoder.pre_encode.proj.weight")
+            diar_d = int(diar_pre_w.shape[0])
+            diar_n_heads = int(diar_enc_cfg.get("n_heads", 8 if diar_d >= 64 else max(1, diar_d // 8)))
+            spk_kernel_scale = float(perc_enc_cfg.get("spk_kernel_scale", 1.0))
+            diarizer = _EmbeddedSortformerDiarizer(
+                pre_encode_w=diar_pre_w,
+                embed_norm_w=_take(f"{diar_prefix}.encoder.embed_norm.weight"),
+                embed_norm_b=_take(f"{diar_prefix}.encoder.embed_norm.bias"),
+                layers=diar_layers,
+                final_norm_w=_take(f"{diar_prefix}.encoder.final_norm.weight"),
+                final_norm_b=_take(f"{diar_prefix}.encoder.final_norm.bias"),
+                encoder_proj_w=_take(f"{diar_prefix}.sortformer_modules.encoder_proj.weight"),
+                encoder_proj_b=_take(f"{diar_prefix}.sortformer_modules.encoder_proj.bias"),
+                first_h2h_w=_take(f"{diar_prefix}.sortformer_modules.first_hidden_to_hidden.weight"),
+                first_h2h_b=_take(f"{diar_prefix}.sortformer_modules.first_hidden_to_hidden.bias"),
+                single_h2spks_w=_take(f"{diar_prefix}.sortformer_modules.single_hidden_to_spks.weight"),
+                single_h2spks_b=_take(f"{diar_prefix}.sortformer_modules.single_hidden_to_spks.bias"),
+                diar_norm_w=_take("perception.encoder.diar_norm.weight"),
+                diar_norm_b=_take("perception.encoder.diar_norm.bias"),
+                asr_d_model=cfg.asr_d_model,
+                subsampling_factor=cfg.asr_subsampling_factor,
+                spk_kernel_scale=spk_kernel_scale,
+                n_heads=diar_n_heads,
+                device=dev,
+                dtype=dt,
+            )
+
         perception = _NemotronAudioPerception(
             cfg,
             fb=_take("perception.preprocessor.featurizer.fb", torch.float32),
@@ -804,9 +1295,83 @@ class NemotronTranscribeRunner:
             asr_norm_b=_take("perception.encoder.asr_norm.bias"),
             proj_w=_take("perception.proj.weight"),
             proj_b=_take("perception.proj.bias"),
+            diarizer=diarizer,
             device=dev,
             dtype=dt,
         )
+
+        # 1b. Optional 40 ms CTC Timestamp Head (`model-ctc-bf16.safetensors`)
+        ctc_head: Optional[_CTCATimestampHead] = None
+        ctc_prefix = "ctc_timestamp.decoder"
+        if f"{ctc_prefix}.upsample.weight" in ctc_tensors:
+            def _take_ctc(name: str, cast_dt: torch.dtype | None = dt) -> torch.Tensor:
+                t = ctc_tensors.pop(name)
+                if cast_dt is not None and t.is_floating_point():
+                    return t.to(device=dev, dtype=cast_dt)
+                return t.to(device=dev)
+
+            ctc_layer_indices: list[int] = []
+            for k in ctc_tensors:
+                if k.startswith(f"{ctc_prefix}.transformer.layers.") and k.endswith(".norm1.weight"):
+                    ctc_layer_indices.append(int(k.split(".")[4]))
+            ctc_layer_indices.sort()
+            ctc_layers: list[_ASREncoderLayer] = []
+            for li in ctc_layer_indices:
+                cp = f"{ctc_prefix}.transformer.layers.{li}"
+                ctc_layers.append(
+                    _ASREncoderLayer(
+                        norm1_w=_take_ctc(f"{cp}.norm1.weight"),
+                        norm1_b=_take_ctc(f"{cp}.norm1.bias"),
+                        q_norm_w=_take_ctc(f"{cp}.attn.q_norm.weight"),
+                        q_norm_b=_take_ctc(f"{cp}.attn.q_norm.bias"),
+                        k_norm_w=_take_ctc(f"{cp}.attn.k_norm.weight"),
+                        k_norm_b=_take_ctc(f"{cp}.attn.k_norm.bias"),
+                        w_qkv=_QuantLinear.take(ctc_tensors, f"{cp}.attn.w_qkv", dev, dt),
+                        out_proj=_QuantLinear.take(ctc_tensors, f"{cp}.attn.out_proj", dev, dt),
+                        norm2_w=_take_ctc(f"{cp}.norm2.weight"),
+                        norm2_b=_take_ctc(f"{cp}.norm2.bias"),
+                        ffn_0=_QuantLinear.take(ctc_tensors, f"{cp}.ffn.net.0", dev, dt),
+                        ffn_3=_QuantLinear.take(ctc_tensors, f"{cp}.ffn.net.3", dev, dt),
+                    )
+                )
+            sp_model: Any = None
+            proto_t = ctc_tensors.pop("ctc_timestamp.tokenizer.model_proto", None)
+            if proto_t is not None:
+                try:
+                    import sentencepiece as spm  # type: ignore[import-untyped]
+
+                    sp = spm.SentencePieceProcessor()
+                    sp.load_from_serialized_proto(bytes(proto_t.detach().cpu().numpy().tobytes()))
+                    sp_model = sp
+                except Exception:
+                    sp_model = None
+            ctc_cfg = top_cfg.get("ctc_timestamps", {}).get("decoder_config", {})
+            ctc_vocab = list(ctc_cfg.get("vocabulary") or [])
+            res_scale_t = ctc_tensors.pop(f"{ctc_prefix}.residual_scale", None)
+            res_scale = float(res_scale_t.detach().float().item()) if res_scale_t is not None else 0.1
+            ctc_embed_norm_w = _take_ctc(f"{ctc_prefix}.transformer.embed_norm.weight")
+            ctc_d = int(ctc_embed_norm_w.shape[0])
+            ctc_n_heads = int(
+                ctc_cfg.get("transformer", {}).get("n_heads", 16 if ctc_d >= 128 else max(1, ctc_d // 16))
+            )
+            ctc_head = _CTCATimestampHead(
+                upsample_w=_take_ctc(f"{ctc_prefix}.upsample.weight"),
+                upsample_b=_take_ctc(f"{ctc_prefix}.upsample.bias"),
+                embed_norm_w=ctc_embed_norm_w,
+                embed_norm_b=_take_ctc(f"{ctc_prefix}.transformer.embed_norm.bias"),
+                layers=ctc_layers,
+                final_norm_w=_take_ctc(f"{ctc_prefix}.transformer.final_norm.weight"),
+                final_norm_b=_take_ctc(f"{ctc_prefix}.transformer.final_norm.bias"),
+                residual_scale=res_scale,
+                decoder_w=_take_ctc(f"{ctc_prefix}.decoder_layers.0.weight"),
+                decoder_b=_take_ctc(f"{ctc_prefix}.decoder_layers.0.bias"),
+                sp_model=sp_model,
+                vocab=ctc_vocab,
+                n_heads=ctc_n_heads,
+                device=dev,
+                dtype=dt,
+            )
+        ctc_tensors.clear()
 
         # 2. Nemotron-H Hybrid Backbone
         embed_tokens_w = _take("backbone.embeddings.weight")
@@ -914,6 +1479,7 @@ class NemotronTranscribeRunner:
             decode_fn=decode_fn,
             device=dev,
             dtype=dt,
+            ctc_head=ctc_head,
             model_id=model_id,
         )
 
@@ -1025,10 +1591,10 @@ class NemotronTranscribeRunner:
             elif isinstance(layer, _MoELayerWeights):
                 h = h + self._moe_forward(normed, layer)
             elif isinstance(layer, _AttnLayerWeights):
+                # Nemotron-H attention is NoPE (no rotary positional embedding; Mamba-2 provides position).
                 q = layer.q_proj.forward(normed).view(seq_len, hq, hd)
                 k = layer.k_proj.forward(normed).view(seq_len, hk, hd)
                 v = layer.v_proj.forward(normed).view(seq_len, hk, hd)
-                q, k = apply_neox_rope(q, k, self._rope_cos, self._rope_sin, pos_ids)
                 paged_kv_write_prefill(
                     self.kv_pool.k_pool[layer.attn_idx],
                     self.kv_pool.v_pool[layer.attn_idx],
@@ -1100,10 +1666,10 @@ class NemotronTranscribeRunner:
             elif isinstance(layer, _MoELayerWeights):
                 h = h + self._moe_forward(normed, layer)
             elif isinstance(layer, _AttnLayerWeights):
+                # Nemotron-H attention is NoPE (no rotary positional embedding).
                 q = layer.q_proj.forward(normed).view(1, hq, hd)
                 k = layer.k_proj.forward(normed).view(1, hk, hd)
                 v = layer.v_proj.forward(normed).view(1, hk, hd)
-                q, k = apply_neox_rope(q, k, self._rope_cos, self._rope_sin, pos_long)
                 paged_kv_write_decode(
                     self.kv_pool.k_pool[layer.attn_idx],
                     self.kv_pool.v_pool[layer.attn_idx],
@@ -1148,11 +1714,11 @@ class NemotronTranscribeRunner:
                 t0 = time.monotonic()
                 dur_s = float(samples.size) / float(SAMPLE_RATE) if samples.size else 0.0
                 print(f"[nemotron-transcribe] Encoding {dur_s:.1f}s audio...", flush=True)
-                audio_emb, _enc_h = self.perception.encode_waveform(samples)
+                audio_emb, enc_h, spk_probs_np = self.perception.encode_waveform(samples)
                 t_enc = time.monotonic()
                 if self._use_chat_template:
-                    prefix_ids = self.encode_fn(f"<|im_start|>user\n{prompt}\n")
-                    suffix_ids = self.encode_fn("<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n")
+                    prefix_ids = self.encode_fn(f"<|im_start|>system\n<|im_end|>\n<|im_start|>user\n{prompt} ")
+                    suffix_ids = self.encode_fn("<|im_end|>\n<|im_start|>assistant\n<think></think>")
                     prefix_emb = F.embedding(
                         torch.tensor(prefix_ids, dtype=torch.long, device=self.device),
                         self.embed_tokens_w,
@@ -1231,21 +1797,42 @@ class NemotronTranscribeRunner:
                     if self.num_attn_layers > 0:
                         self.kv_pool.free_slot(slot)
 
+                text = self.decode_fn(out_ids).strip()
+                tagged_words = _parse_speaker_tagged_words(text)
+                ctc_log_probs: Optional[np.ndarray] = None
+                if self.ctc_head is not None and tagged_words:
+                    ctc_log_probs = self.ctc_head.compute_log_probs(enc_h)
+
             t_done = time.monotonic()
             print(
                 f"[nemotron-transcribe] Completed {len(out_ids)} tokens in {t_done - t0:.2f}s (eos={hit_eos})",
                 flush=True,
             )
 
-            text = self.decode_fn(out_ids).strip()
             duration_s = round(float(samples.size) / float(SAMPLE_RATE), 3)
             finish_reason = "length" if (len(out_ids) >= max_gen and not hit_eos) else "stop"
             frame_s = float(self.cfg.asr_subsampling_factor) * 0.01
-            timed_words = _align_words_to_audio(
-                _parse_speaker_tagged_words(text),
-                samples,
-                sample_rate=SAMPLE_RATE,
-                frame_s=frame_s,
+            timed_words: list[dict[str, Any]] = []
+            if self.ctc_head is not None and ctc_log_probs is not None and tagged_words:
+                timed_words = _ctc_viterbi_align_words(
+                    ctc_log_probs,
+                    tagged_words,
+                    [self.ctc_head.encode_word_tokens(w) for w, _ in tagged_words],
+                    blank_id=self.ctc_head.blank_id,
+                    frame_s=frame_s / 2.0,
+                    duration_s=duration_s,
+                )
+            if not timed_words and tagged_words:
+                timed_words = _align_words_to_audio(
+                    tagged_words,
+                    samples,
+                    sample_rate=SAMPLE_RATE,
+                    frame_s=frame_s,
+                )
+            diar_segments = (
+                _extract_diarization_segments(spk_probs_np, frame_s=frame_s)
+                if spk_probs_np is not None
+                else []
             )
             with self._state_lock:
                 self._total_transcriptions += 1
@@ -1256,7 +1843,7 @@ class NemotronTranscribeRunner:
                 "choices": [{"finish_reason": finish_reason, "message": {"content": text}}],
                 "ctc_timestamps": {
                     "words": timed_words,
-                    "diarization": [],
+                    "diarization": diar_segments,
                     "speaker_tag_to_diarization_speaker": {},
                 },
             }
