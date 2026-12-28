@@ -28,7 +28,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from h3_app.serve.audio_io import encode_pcm16_wav, resample_1d
+from h3_app.serve.audio_io import DEFAULT_DAC_SAMPLE_RATE, decode_riff_wav_bytes, encode_pcm16_wav, resample_1d
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import apply_neox_rope, build_rope_cache, qwen3_rms_norm
 from h3_app.serve.models._common import (
@@ -294,20 +294,42 @@ class AmphionTalkerBridge:
             if lease is not None:
                 try:
                     runner = lease.runner
-                    refs = []
-                    if voice_cond is not None and voice_cond.ref_wav_bytes:
-                        refs = [{"audio": voice_cond.ref_wav_bytes, "text": ""}]
-                    wav_np, sr = runner.synthesize_pcm(
-                        text=clean,
-                        references=refs,
-                        cancel_event=cancel_event,
+                    refs = (
+                        [(voice_cond.ref_wav_bytes, "")]
+                        if (voice_cond is not None and voice_cond.ref_wav_bytes)
+                        else None
                     )
-                    arr = np.asarray(wav_np, dtype=np.float32).reshape(-1)
+                    if hasattr(runner, "synthesize_stream"):
+                        chunks = [
+                            np.asarray(c, dtype=np.float32).reshape(-1)
+                            for c in runner.synthesize_stream(
+                                text=clean,
+                                references=refs,
+                                cancel_event=cancel_event,
+                            )
+                        ]
+                        arr = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+                        sr = int(getattr(runner, "sample_rate", DEFAULT_DAC_SAMPLE_RATE))
+                    elif hasattr(runner, "synthesize_wav"):
+                        wav_bytes = runner.synthesize_wav(
+                            text=clean,
+                            references=refs,
+                            response_format="wav",
+                            cancel_event=cancel_event,
+                        )
+                        arr, sr = decode_riff_wav_bytes(wav_bytes, default_sr=DEFAULT_DAC_SAMPLE_RATE)
+                    else:
+                        wav_np, sr = runner.synthesize_pcm(
+                            text=clean,
+                            references=refs or [],
+                            cancel_event=cancel_event,
+                        )
+                        arr = np.asarray(wav_np, dtype=np.float32).reshape(-1)
                     if int(sr) != TALKER_OUTPUT_SR and arr.size > 0:
                         arr = resample_1d(arr, int(sr), TALKER_OUTPUT_SR)
                     return arr
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[amphion-talker] Co-resident S2-Pro synthesis failed: {exc}", flush=True)
                 finally:
                     lease.release()
 

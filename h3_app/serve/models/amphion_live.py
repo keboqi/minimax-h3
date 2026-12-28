@@ -23,6 +23,7 @@ from collections import deque
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -936,9 +937,14 @@ class AmphionLiveRunner:
                 if system_prompt:
                     parts.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
                 parts.append(f"<|im_start|>user\n{user_msg or 'Continue the conversation naturally.'}<|im_end|>\n")
-                parts.append("<|im_start|>assistant\n")
+                if len(self.encode_fn("<think>")) == 1 and len(self.encode_fn("</think>")) == 1:
+                    parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+                else:
+                    parts.append("<|im_start|>assistant\n")
                 return "".join(parts)
             return f"{system_prompt}\n{user_msg}".strip() or "Hello"
+
+        _THINK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
 
         async def _emit_reply(user_msg: str, max_tok: int = 96) -> None:
             nonlocal turns
@@ -949,7 +955,8 @@ class AmphionLiveRunner:
                 self.generate_turn, full_prompt, max_new_tokens=max_tok, sampling_cfg=sess_cfg
             )
             turns += 1
-            reply_text = str(res.get("text") or "").strip()
+            raw_text = str(res.get("text") or "")
+            reply_text = _THINK_RE.sub("", raw_text).replace("<think>", "").replace("</think>", "").strip()
             if reply_text:
                 history_notes.append(reply_text)
                 await ws.send_text(json.dumps({"type": "reply.text", "delta": reply_text}))
