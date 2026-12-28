@@ -753,7 +753,7 @@ function updateRunViews(root = document) {
   }
   for (const button of root.querySelectorAll("[data-stop]")) {
     const run = app.runs[button.dataset.stop];
-    button.disabled = !(run && run.active);
+    button.disabled = !(run && run.active && run.id);
   }
   if (root === document && app.screen === "source") {
     const run = app.runs.analyze;
@@ -767,7 +767,41 @@ function updateRunViews(root = document) {
   }
 }
 
+const RUN_KIND_FOR_PATH = {
+  "prepare-audio": "analyze",
+  "translate": "lines",
+  "refine": "lines",
+  "enhance": "lines",
+  "preview": "lines",
+  "align": "words",
+  "remix-gaps": "remix",
+  "lip-sync-shots": "lip-sync",
+  "lip-sync-score-takes": "lip-sync",
+  "lip-sync-assemble": "lip-sync",
+};
+
 export async function startRun(path, body) {
+  const optimisticKind = RUN_KIND_FOR_PATH[path] || path;
+  const previousRun = app.runs[optimisticKind];
+  if (previousRun?.active) return null;
+  const optimisticTask = path === "prepare-audio" ? "prepare"
+    : path === "preview" ? (body?.fresh ? "take" : "preview")
+    : path === "align" ? "words"
+    : path === "remix-gaps" ? "remix"
+    : path;
+  app.runs = {
+    ...app.runs,
+    [optimisticKind]: {
+      id: null,
+      kind: optimisticKind,
+      task: optimisticTask,
+      active: true,
+      status: "Starting…",
+      error: null,
+      dub_video: body?.dub_video || null,
+    },
+  };
+  updateRunViews();
   try {
     if (app.screen === "review" && app.flushEdits) {
       await app.flushEdits();
@@ -786,6 +820,14 @@ export async function startRun(path, body) {
     watch();
     return run;
   } catch (error) {
+    if (previousRun === undefined) {
+      const next = {...app.runs};
+      delete next[optimisticKind];
+      app.runs = next;
+    } else {
+      app.runs = {...app.runs, [optimisticKind]: previousRun};
+    }
+    updateRunViews();
     toast(error.message, {error: true});
     return null;
   }

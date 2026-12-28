@@ -395,6 +395,7 @@ def _open_source(request: AnalyzeRequest, *, manual: dict | None = None, runtime
 
     Returns the session, earlier sessions of the same file and what was reused from them.
     """
+    yield "Preparing the source"
     session = sessions.create(runtime, request.source, video=is_video(request.source))
     session.data.update(pipeline=request.pipeline, target_language=str(request.target_language or "").strip(),
                         source_language=_language(request.source_language))

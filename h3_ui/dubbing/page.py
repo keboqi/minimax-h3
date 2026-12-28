@@ -199,14 +199,62 @@ def install_dubbing_page(
                 })
         return found
 
+    _EXCLUDED_MEDIA_DIRS = frozenset({
+        ".processing", ".virtual-hosts", ".remake", ".gallery_thumbnails",
+        ".gallery-thumbnails", ".h3-workspace", ".dub-player", ".storyboard",
+        ".soundstage", ".layer-staging",
+    })
+
+    def _is_managed_media_file(chosen: Path) -> bool:
+        if chosen.suffix.lower() not in UPLOAD_SUFFIXES:
+            return False
+        rt = runtime()
+        thumb_root = getattr(rt, "gallery_thumbnails_dir", None)
+        resolved_thumb = thumb_root.resolve() if thumb_root is not None else None
+        for attr in ("output_dir", "outputs_dir"):
+            root = getattr(rt, attr, None)
+            if root is None:
+                continue
+            try:
+                resolved_root = Path(root).resolve()
+            except OSError:
+                continue
+            if not chosen.is_relative_to(resolved_root):
+                continue
+            if resolved_thumb is not None and chosen.is_relative_to(resolved_thumb):
+                return False
+            rel_parts = chosen.relative_to(resolved_root).parts[:-1]
+            if any(part in _EXCLUDED_MEDIA_DIRS for part in rel_parts):
+                return False
+            return True
+        return False
+
+    def _in_listed_media(chosen: Path) -> bool:
+        target = str(chosen)
+        for mode in ("Video", "Audio"):
+            try:
+                paths = handlers.services.list_media(mode)
+            except Exception:
+                continue
+            for path in paths[:200]:
+                try:
+                    if str(Path(path).resolve()) == target:
+                        return True
+                except OSError:
+                    continue
+        return False
+
     def checked_source(path) -> str | None:
         """A source the page may use: an upload, a Media file or a session's own copy; never any other path."""
         if not path:
             return None
         chosen = Path(str(path)).resolve()
         allowed = (uploads().resolve(), sessions.sessions_dir(runtime()).resolve())
-        if chosen.is_file() and (any(chosen.is_relative_to(root) for root in allowed)
-                                 or str(chosen) in {item["path"] for item in media()}):
+        if chosen.is_file() and (
+            any(chosen.is_relative_to(root) for root in allowed)
+            or _is_managed_media_file(chosen)
+            or _in_listed_media(chosen)
+        ):
             return str(chosen)
         raise H3Error("Pick the source again: that file is no longer available.")
 

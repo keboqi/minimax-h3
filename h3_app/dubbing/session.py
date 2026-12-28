@@ -89,13 +89,9 @@ def prune(runtime, *, now: float | None = None) -> None:
     root = sessions_dir(runtime)
     if not root.is_dir():
         return
-    from .projects import retained_sessions
-
-    retained = retained_sessions(runtime)
     cutoff = (time.time() if now is None else now) - KEEP_SECONDS
+    stale_folders: list[Path] = []
     for folder in root.iterdir():
-        if folder.name in retained:
-            continue
         manifest = folder / MANIFEST
         try:
             stale = folder.is_dir() and (manifest.stat().st_mtime if manifest.is_file()
@@ -103,6 +99,14 @@ def prune(runtime, *, now: float | None = None) -> None:
         except OSError:
             continue
         if stale:
+            stale_folders.append(folder)
+    if not stale_folders:
+        return
+    from .projects import retained_sessions
+
+    retained = retained_sessions(runtime)
+    for folder in stale_folders:
+        if folder.name not in retained:
             shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -121,6 +125,17 @@ def recent(runtime, limit: int = 30) -> list[dict]:
     return found[:limit]
 
 
+def _hash_file(path: Path) -> str:
+    """Compute SHA-256 of ``path`` using C-level buffered digest when available."""
+    with path.open("rb") as reader:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(reader, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        for block in iter(lambda: reader.read(1 << 20), b""):
+            digest.update(block)
+        return digest.hexdigest()
+
+
 def _copy_hashed(source: Path, target: Path) -> str:
     """Copy ``source`` to ``target`` in one pass, returning the SHA-256 of its bytes."""
     digest = hashlib.sha256()
@@ -132,10 +147,48 @@ def _copy_hashed(source: Path, target: Path) -> str:
     return digest.hexdigest()
 
 
-def create(runtime, source: str | Path, *, video: bool) -> Session:
-    """Copy the source in, so the session outlives the upload that started it.
+def _known_session_hash(runtime, resolved_source: Path) -> str | None:
+    """Reuse an already-computed ``source_hash`` when ``resolved_source`` is an existing session's source copy."""
+    sess_root = sessions_dir(runtime).resolve()
+    if resolved_source.parent.parent != sess_root:
+        return None
+    manifest = resolved_source.parent / MANIFEST
+    if not manifest.is_file():
+        return None
+    try:
+        if manifest.stat().st_mtime < resolved_source.stat().st_mtime:
+            return None
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if (data.get("files") or {}).get("source") != resolved_source.name:
+        return None
+    source_hash = data.get("source_hash")
+    if isinstance(source_hash, str) and re.fullmatch(r"[0-9a-f]{64}", source_hash):
+        return source_hash
+    return None
 
-    The copy's hash finds earlier sessions of the same file, whose stems and
+
+def _is_immutable_managed_source(runtime, resolved_source: Path) -> bool:
+    """True when ``resolved_source`` lives in an immutable managed directory safe to hardlink."""
+    sess_root = sessions_dir(runtime).resolve()
+    roots: list[Path] = [sess_root, (sess_root.parent / "dubbing-uploads").resolve()]
+    for attr in ("output_dir", "outputs_dir"):
+        candidate = getattr(runtime, attr, None)
+        if candidate is not None:
+            try:
+                roots.append(Path(candidate).resolve())
+            except OSError:
+                continue
+    return any(resolved_source.is_relative_to(root) for root in roots)
+
+
+def create(runtime, source: str | Path, *, video: bool) -> Session:
+    """Keep the source in the session folder, so the session outlives the upload that started it.
+
+    The source's hash finds earlier sessions of the same file, whose stems and
     transcripts a new analysis can reuse.
     """
     source = Path(source)
@@ -146,7 +199,22 @@ def create(runtime, source: str | Path, *, video: bool) -> Session:
     root = sessions_dir(runtime) / session_id
     root.mkdir(parents=True)
     copied = root / f"source{source.suffix.lower()}"
-    source_hash = _copy_hashed(source, copied)
+    resolved_source = source.resolve()
+    known_hash = _known_session_hash(runtime, resolved_source)
+    linked = False
+    if _is_immutable_managed_source(runtime, resolved_source):
+        try:
+            os.link(resolved_source, copied)
+            linked = True
+        except OSError:
+            linked = False
+    if linked:
+        source_hash = known_hash or _hash_file(copied)
+    elif known_hash:
+        shutil.copy2(resolved_source, copied)
+        source_hash = known_hash
+    else:
+        source_hash = _copy_hashed(resolved_source, copied)
     session = Session(root, {
         "id": session_id, "created": time.time(), "name": source.stem, "source_hash": source_hash,
         "video": bool(video), "files": {"source": copied.name}, "segments": [], "speakers": {},
@@ -163,7 +231,10 @@ def same_source(session: Session) -> list[Session]:
         if manifest.parent == session.root:
             continue
         try:
-            data = json.loads(manifest.read_text(encoding="utf-8"))
+            raw = manifest.read_text(encoding="utf-8")
+            if source_hash not in raw:
+                continue
+            data = json.loads(raw)
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and data.get("source_hash") == source_hash and data.get("id") == manifest.parent.name:

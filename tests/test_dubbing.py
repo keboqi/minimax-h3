@@ -740,6 +740,20 @@ class SessionTests(Workspace):
         self.assertNotEqual(first.data["source_hash"], unrelated.data["source_hash"])
         self.assertEqual([found.id for found in sessions.same_source(second)], [first.id])
 
+    def test_managed_source_hardlinks_and_reuses_session_hash(self):
+        managed = self.runtime.outputs_dir / "talk.mp4"
+        managed.parent.mkdir(parents=True, exist_ok=True)
+        managed.write_bytes(b"managed-video-data")
+        first = sessions.create(self.runtime, managed, video=True)
+        self.assertTrue(os.path.samefile(managed, first.path("source")))
+        with patch("h3_app.dubbing.session._hash_file", side_effect=AssertionError("should reuse known hash")), \
+                patch("h3_app.dubbing.session._copy_hashed", side_effect=AssertionError("should hardlink")):
+            second = sessions.create(self.runtime, first.path("source"), video=True)
+        self.assertEqual(second.data["source_hash"], first.data["source_hash"])
+        self.assertTrue(os.path.samefile(first.path("source"), second.path("source")))
+        managed.unlink()
+        self.assertEqual(second.path("source").read_bytes(), b"managed-video-data")
+
 
 class TranslationMatchingTests(Workspace):
     def setUp(self):

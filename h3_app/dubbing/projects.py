@@ -206,12 +206,17 @@ def analysis_target(runtime, selection, source):
         return target
 
     chosen = Path(source).resolve()
-    if not chosen.is_relative_to(sessions.sessions_dir(runtime)):
+    sess_root = sessions.sessions_dir(runtime).resolve()
+    if not chosen.is_relative_to(sess_root):
         return None
+    chosen_session = chosen.parent.name
     matches = []
     for path, data in _entries(runtime):
+        current_id = _current_session(path, data)
+        if current_id != chosen_session:
+            continue
         try:
-            current = sessions.load(runtime, _current_session(path, data))
+            current = sessions.load(runtime, current_id)
         except H3Error:
             continue
         original = current.path("source")

@@ -197,6 +197,24 @@ class WorkshopPageTests(PageTests):
         self.assertIn("Pick the source again",
                       self.client.post(f"{API}/analyze", json={"source": str(secret)}).json()["error"])
 
+    def test_managed_media_source_skips_full_library_scan(self):
+        from dataclasses import replace
+
+        managed = self.runtime.outputs_dir / "clips" / "talk.mp4"
+        managed.parent.mkdir(parents=True, exist_ok=True)
+        managed.write_bytes(b"video-bytes")
+        blocked = self.runtime.outputs_dir / ".processing" / "tmp.mp4"
+        blocked.parent.mkdir(parents=True, exist_ok=True)
+        blocked.write_bytes(b"tmp")
+        def fail_scan(_mode):
+            raise AssertionError("should not scan")
+        with patch.object(self.handlers, "services", replace(self.handlers.services, list_media=fail_scan)):
+            res = self.client.get(f"{API}/source", params={"path": str(managed)})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["source"]["name"], "talk.mp4")
+        self.assertIn("Pick the source again",
+                      self.client.get(f"{API}/source", params={"path": str(blocked)}).json()["error"])
+
     def test_source_duration_is_reused_until_the_file_changes(self):
         def duration():
             return self.client.get(f"{API}/source", params={"path": str(self.media)}).json()["source"]["seconds"]
