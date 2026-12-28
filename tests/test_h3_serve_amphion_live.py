@@ -248,3 +248,70 @@ def test_amphion_s2pro_stream_drains_before_reply_done() -> None:
     next(stream)
     stream.close()
     assert cancel.is_set()
+
+
+def test_amphion_prepares_during_speech_and_waits_for_handoff() -> None:
+    voiced = np.full(1280, 4000, dtype="<i2").tobytes()
+    quiet = bytes(len(voiced))
+    events = []
+    prompts = []
+    cancellations = []
+    prepared = [threading.Event(), threading.Event()]
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        return {"text": f"turn {len(prompts)}", "tokens": 2}
+
+    def synthesize(text, voice, *, cancel_event):
+        cancellations.append(cancel_event)
+        yield np.full(7680, 0.25, dtype=np.float32)
+        prepared[len(cancellations) - 1].set()
+
+    runner = SimpleNamespace(
+        talker=SimpleNamespace(synthesize_stream_48k=synthesize),
+        sampling_cfg=ThinkerSamplingConfig(),
+        encode_fn=lambda _: [],
+        generate_turn=generate,
+    )
+
+    async def run():
+        inbound = asyncio.Queue()
+        finished = asyncio.Event()
+
+        async def send_text(data):
+            event = json.loads(data)
+            events.append(event.get("delta", event["type"]))
+            if event["type"] == "stats":
+                finished.set()
+
+        async def send_bytes(data):
+            events.append(len(data))
+
+        ws = SimpleNamespace(
+            accept=lambda: asyncio.sleep(0), receive=inbound.get, send_text=send_text, send_bytes=send_bytes,
+        )
+        task = asyncio.create_task(AmphionLiveRunner.handle_realtime_websocket(runner, ws))
+        try:
+            await inbound.put({"text": json.dumps({
+                "type": "session.start", "decode": {"bias_window": [6, 36], "force_reply_after": 1.9},
+            })})
+            await inbound.put({"bytes": voiced * 4})
+            assert await asyncio.to_thread(prepared[0].wait, 3)
+            assert events == ["session.ready"]
+            await inbound.put({"text": '{"type":"input.text","text":"new topic"}'})
+            await inbound.put({"bytes": voiced + quiet * 5})
+            assert await asyncio.to_thread(prepared[1].wait, 3)
+            assert cancellations[0].is_set()
+            assert prompts[1] == "new topic"
+            assert events == ["session.ready"]
+            # Resumed speech resets the gap without discarding the new synthesis.
+            await inbound.put({"bytes": voiced + quiet * 5})
+            await inbound.put({"text": '{"type":"ping"}'})
+            await inbound.put({"bytes": quiet})
+            await asyncio.wait_for(finished.wait(), 3)
+            assert events == ["session.ready", "pong", "reply.started", "turn 2", 15360, "reply.done", "stats"]
+        finally:
+            await inbound.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(task, 3)
+
+    asyncio.run(run())

@@ -1008,12 +1008,13 @@ class AmphionLiveRunner:
 
         # Duplex turn-taking state from `session.start` `decode` overrides
         min_user_speech_frames = 4
-        force_reply_frames = 8  # ~0.64 s silence after partner speech triggers a snappy reply
+        reply_gap_frames = 6  # 480 ms at the normal podcast handoff
         user_speech_frames = 0
         silence_after_speech = 0
 
         # Non-blocking reply task so ws.receive() never stalls while Thinker/Talker run
         reply_task: Optional[asyncio.Task[None]] = None
+        pending_handoff: asyncio.Future[float] | None = None
         reply_cancel = threading.Event()
         ws_send_lock = asyncio.Lock()
 
@@ -1040,11 +1041,14 @@ class AmphionLiveRunner:
 
         _THINK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
 
-        async def _emit_reply(user_msg: str, max_tok: int = 96, cancel_ev: Optional[threading.Event] = None) -> None:
+        async def _emit_reply(
+            user_msg: str, max_tok: int, cancel_ev: threading.Event, handoff: asyncio.Future[float] | None,
+        ) -> None:
             nonlocal turns
             try:
                 full_prompt = _build_chat_prompt(user_msg)
-                await _send_json({"type": "reply.started"})
+                if handoff is None:
+                    await _send_json({"type": "reply.started"})
                 t_turn = time.monotonic()
                 res = await asyncio.to_thread(
                     self.generate_turn,
@@ -1056,14 +1060,11 @@ class AmphionLiveRunner:
                 if cancel_ev is not None and cancel_ev.is_set():
                     return
                 t_think = time.monotonic()
-                turns += 1
                 raw_text = str(res.get("text") or "")
                 reply_text = _THINK_RE.sub("", raw_text).replace("<think>", "").replace("</think>", "").strip()
                 t_first_audio: float | None = None
                 total_audio_samples = 0
                 if reply_text:
-                    history_notes.append(reply_text)
-                    await _send_json({"type": "reply.text", "delta": reply_text})
                     # Stream 48 kHz PCM16 chunks in a single S2-Pro streaming call (zero repeated ref prefill!)
                     loop = asyncio.get_running_loop()
                     chunk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -1095,6 +1096,17 @@ class AmphionLiveRunner:
 
                     prod_thread = threading.Thread(target=_produce_audio, daemon=True)
                     prod_thread.start()
+
+                # S2-Pro needs complete text. Run both stages ahead of playout,
+                # but keep speculative text, audio and history private until the gap.
+                t_release = t_turn
+                if handoff is not None:
+                    t_release = await handoff
+                    await _send_json({"type": "reply.started"})
+                turns += 1
+                if reply_text:
+                    history_notes.append(reply_text)
+                    await _send_json({"type": "reply.text", "delta": reply_text})
                     while True:
                         pcm_bytes = await chunk_q.get()
                         if pcm_bytes is None:
@@ -1110,11 +1122,13 @@ class AmphionLiveRunner:
                     return
                 t_done = time.monotonic()
                 think_ms = round((t_think - t_turn) * 1000.0, 1)
-                ttfa_ms = round(((t_first_audio or t_done) - t_turn) * 1000.0, 1)
+                ttfa_ms = round(((t_first_audio or t_done) - t_release) * 1000.0, 1)
+                prefetch_ms = round(max(0.0, t_release - t_turn) * 1000.0, 1)
                 audio_s = round(total_audio_samples / float(TALKER_OUTPUT_SR), 2)
                 print(
                     f"[amphion-live] turn={turns} tokens={res['tokens']} think={think_ms}ms "
-                    f"ttfa={ttfa_ms}ms total={round((t_done - t_turn) * 1000.0, 1)}ms audio={audio_s}s",
+                    f"prefetch={prefetch_ms}ms ttfa={ttfa_ms}ms "
+                    f"total={round((t_done - t_turn) * 1000.0, 1)}ms audio={audio_s}s",
                     flush=True,
                 )
                 elapsed_ms = round((t_done - t_turn) * 1000.0, 1)
@@ -1125,6 +1139,8 @@ class AmphionLiveRunner:
                     {
                         "type": "stats",
                         "turns": turns,
+                        "prefetch_ms": prefetch_ms,
+                        "ttfa_ms": ttfa_ms,
                         "backlog_frames": 0,
                         "frame_ms_p50": frame_ms_p50,
                         "uptime_s": round(time.monotonic() - t_start, 2),
@@ -1133,6 +1149,8 @@ class AmphionLiveRunner:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if handoff is not None:
+                    await handoff
                 print(f"[amphion-live] reply error: {exc}", flush=True)
                 try:
                     await _send_json({"type": "error", "code": "reply_error", "message": str(exc)})
@@ -1142,10 +1160,11 @@ class AmphionLiveRunner:
         def _is_replying() -> bool:
             return reply_task is not None and not reply_task.done()
 
-        def _start_reply(user_msg: str, max_tok: int = 96) -> None:
-            nonlocal reply_task, reply_cancel
+        def _start_reply(user_msg: str, max_tok: int = 96, *, prefetch: bool = False) -> None:
+            nonlocal reply_task, reply_cancel, pending_handoff
             reply_cancel = threading.Event()
-            reply_task = asyncio.create_task(_emit_reply(user_msg, max_tok=max_tok, cancel_ev=reply_cancel))
+            pending_handoff = asyncio.get_running_loop().create_future() if prefetch else None
+            reply_task = asyncio.create_task(_emit_reply(user_msg, max_tok, reply_cancel, pending_handoff))
 
         try:
             while True:
@@ -1154,7 +1173,7 @@ class AmphionLiveRunner:
                     break
                 if msg.get("bytes") is not None:
                     # Keep draining binary frames continuously while replying so TCP buffers never stall.
-                    if _is_replying():
+                    if pending_handoff is None and _is_replying():
                         user_speech_frames = 0
                         silence_after_speech = 0
                         if pcm_in_buf.size:
@@ -1175,12 +1194,18 @@ class AmphionLiveRunner:
                             silence_after_speech = 0
                         elif user_speech_frames > 0:
                             silence_after_speech += 1
-                            if user_speech_frames >= min_user_speech_frames and silence_after_speech >= force_reply_frames:
+                        if user_speech_frames >= min_user_speech_frames:
+                            # The unified runner currently prompts from text history;
+                            # further PCM only changes the timing of the handoff.
+                            if pending_handoff is None:
+                                ctx = "\n".join(history_notes[-6:])
+                                _start_reply(ctx or "Respond naturally to your co-host.", prefetch=True)
+                            if silence_after_speech >= reply_gap_frames:
+                                pending_handoff.set_result(time.monotonic())
+                                pending_handoff = None
                                 user_speech_frames = 0
                                 silence_after_speech = 0
                                 pcm_in_buf = np.zeros(0, dtype=np.float32)
-                                ctx = "\n".join(history_notes[-6:])
-                                _start_reply(ctx or "Respond naturally to your co-host.", max_tok=96)
                                 break
                     continue
                 raw_text = msg.get("text")
@@ -1192,14 +1217,32 @@ class AmphionLiveRunner:
                     await _send_json({"type": "error", "code": "invalid_json", "message": "Invalid JSON"})
                     continue
                 etype = str(ev.get("type") or "")
+                if pending_handoff is not None and etype in {
+                    "session.start", "session.update", "input.text", "turn.trigger", "input_text", "response.create",
+                }:
+                    # A cue changes the prompt. Never play a stale prefetched turn,
+                    # or await a gate that only this receive loop can release.
+                    reply_cancel.set()
+                    if reply_task is not None:
+                        reply_task.cancel()
+                    reply_task = None
+                    pending_handoff = None
+                    if etype not in {"session.update", "input.text"} or ev.get("respond"):
+                        user_speech_frames = silence_after_speech = 0
+                        pcm_in_buf = np.zeros(0, dtype=np.float32)
                 if etype == "session.start":
                     if "instructions" in ev or "system_prompt" in ev:
                         system_prompt = str(ev.get("instructions") or ev.get("system_prompt") or "")
                     dec = ev.get("decode") if isinstance(ev.get("decode"), dict) else {}
                     if "min_user_speech_frames" in dec:
                         min_user_speech_frames = max(1, int(dec["min_user_speech_frames"]))
-                    if "force_reply_after" in dec:
-                        force_reply_frames = max(4, min(14, int(round(float(dec["force_reply_after"]) / 0.08))))
+                    # Approximate the native start head with the beginning of
+                    # the configured bias window. Forced reply is a deadline.
+                    window = dec.get("bias_window") or [6, 36]
+                    reply_gap_frames = max(1, int(window[0]))
+                    force_s = float(dec.get("force_reply_after") or 0)
+                    if force_s > 0:
+                        reply_gap_frames = min(reply_gap_frames, max(1, int(np.ceil(force_s / 0.08))))
                     if "temperature" in ev:
                         sess_cfg = ThinkerSamplingConfig(
                             temperature=float(ev.get("temperature", sess_cfg.temperature)),
