@@ -960,20 +960,6 @@ class AmphionLiveRunner:
             return f"{system_prompt}\n{user_msg}".strip() or "Hello"
 
         _THINK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
-        _CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?。！？\n])\s+|(?<=[,;—:])\s+")
-
-        def _split_speakable_clauses(full_text: str) -> list[str]:
-            """Split a reply into natural low-latency speakable clauses (first clause short for fast TTFA)."""
-            parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(full_text.strip()) if p.strip()]
-            if not parts:
-                return []
-            merged: list[str] = []
-            for p in parts:
-                if merged and len(merged[-1]) < (28 if len(merged) == 1 else 64):
-                    merged[-1] = f"{merged[-1]} {p}"
-                else:
-                    merged.append(p)
-            return merged
 
         async def _emit_reply(user_msg: str, max_tok: int = 96) -> None:
             nonlocal turns
@@ -983,34 +969,35 @@ class AmphionLiveRunner:
             res = await asyncio.to_thread(
                 self.generate_turn, full_prompt, max_new_tokens=max_tok, sampling_cfg=sess_cfg
             )
+            t_think = time.monotonic()
             turns += 1
             raw_text = str(res.get("text") or "")
             reply_text = _THINK_RE.sub("", raw_text).replace("<think>", "").replace("</think>", "").strip()
+            t_first_audio: float | None = None
+            total_audio_samples = 0
             if reply_text:
                 history_notes.append(reply_text)
                 await ws.send_text(json.dumps({"type": "reply.text", "delta": reply_text}))
-                # Stream 48 kHz PCM16 chunks to the WebSocket immediately as S2-Pro generates them (low TTFA!)
+                # Stream 48 kHz PCM16 chunks in a single S2-Pro streaming call (zero repeated ref prefill!)
                 loop = asyncio.get_running_loop()
                 chunk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
-                clauses = _split_speakable_clauses(reply_text)
 
                 def _produce_audio() -> None:
                     try:
                         pcm_tail = np.zeros(0, dtype=np.int16)
-                        for clause in clauses:
-                            for wav_48k in self.talker.synthesize_stream_48k(clause, voice_cond):
-                                if wav_48k is None or wav_48k.size == 0:
-                                    continue
-                                pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
-                                buf = np.concatenate((pcm_tail, pcm16)) if pcm_tail.size else pcm16
-                                off = 0
-                                while off + PATCH_SAMPLES_48K <= buf.size:
-                                    loop.call_soon_threadsafe(
-                                        chunk_q.put_nowait,
-                                        buf[off : off + PATCH_SAMPLES_48K].tobytes(),
-                                    )
-                                    off += PATCH_SAMPLES_48K
-                                pcm_tail = buf[off:]
+                        for wav_48k in self.talker.synthesize_stream_48k(reply_text, voice_cond):
+                            if wav_48k is None or wav_48k.size == 0:
+                                continue
+                            pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
+                            buf = np.concatenate((pcm_tail, pcm16)) if pcm_tail.size else pcm16
+                            off = 0
+                            while off + PATCH_SAMPLES_48K <= buf.size:
+                                loop.call_soon_threadsafe(
+                                    chunk_q.put_nowait,
+                                    buf[off : off + PATCH_SAMPLES_48K].tobytes(),
+                                )
+                                off += PATCH_SAMPLES_48K
+                            pcm_tail = buf[off:]
                         if pcm_tail.size > 0:
                             loop.call_soon_threadsafe(chunk_q.put_nowait, pcm_tail.tobytes())
                     finally:
@@ -1022,9 +1009,21 @@ class AmphionLiveRunner:
                     pcm_bytes = await chunk_q.get()
                     if pcm_bytes is None:
                         break
+                    if t_first_audio is None:
+                        t_first_audio = time.monotonic()
+                    total_audio_samples += len(pcm_bytes) // 2
                     await ws.send_bytes(pcm_bytes)
                 prod_thread.join(timeout=1.0)
-            elapsed_ms = round((time.monotonic() - t_turn) * 1000.0, 1)
+            t_done = time.monotonic()
+            think_ms = round((t_think - t_turn) * 1000.0, 1)
+            ttfa_ms = round(((t_first_audio or t_done) - t_turn) * 1000.0, 1)
+            audio_s = round(total_audio_samples / float(TALKER_OUTPUT_SR), 2)
+            print(
+                f"[amphion-live] turn={turns} tokens={res['tokens']} think={think_ms}ms "
+                f"ttfa={ttfa_ms}ms total={round((t_done - t_turn) * 1000.0, 1)}ms audio={audio_s}s",
+                flush=True,
+            )
+            elapsed_ms = round((t_done - t_turn) * 1000.0, 1)
             await ws.send_text(json.dumps({"type": "reply.done", "tokens": res["tokens"]}))
             await ws.send_text(
                 json.dumps(
@@ -1054,15 +1053,6 @@ class AmphionLiveRunner:
                         frame_16k = pcm_in_buf[:AMPHION_ENC_FRAME_SAMPLES]
                         pcm_in_buf = pcm_in_buf[AMPHION_ENC_FRAME_SAMPLES:]
                         frame_rms = float(np.sqrt(np.mean(frame_16k * frame_16k) + 1e-12))
-                        if self.encoder is not None and enc_state is not None:
-                            enc_feats = await asyncio.to_thread(self.encoder.encode_chunk, frame_16k, enc_state)
-                            if self.audio_yield_head is not None and enc_feats.shape[0] > 0:
-                                _yl, yield_history = await asyncio.to_thread(
-                                    self.audio_yield_head.step,
-                                    enc_feats[-1:].unsqueeze(0),
-                                    None,
-                                    yield_history,
-                                )
                         if frame_rms >= 0.015:
                             user_speech_frames += 1
                             silence_after_speech = 0
