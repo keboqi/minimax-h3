@@ -202,15 +202,6 @@ def prepare_haru_checkpoint(runtime) -> None:
     )
 
 
-def prepare_amphionlive_env(runtime, log_path: Path) -> None:
-    from h3_app.podcast import amphion_serving
-
-    if os.name != "posix":
-        raise RuntimeError("AmphionLive (amphion_live) requires Linux")
-    log(f"AmphionLive environment: installing if needed (log: {log_path})")
-    amphion_serving.prepare_amphionlive_env(runtime, log_path, report=log)
-
-
 def prepare_amphionlive_checkpoint(runtime) -> None:
     from h3_app.podcast import amphion_serving
     from h3_app.podcast.schema import default_serving
@@ -218,7 +209,7 @@ def prepare_amphionlive_checkpoint(runtime) -> None:
 
     model_ref = default_serving()["model_path"]
     log(f"AmphionLive checkpoint ({model_ref}): checking")
-    amphion_serving.ensure_amphion_assets_local(
+    amphion_serving.ensure_amphion_checkpoint_local(
         model_ref,
         runtime.comfy_dir / "models",
         token=resolve_hf_token(),
@@ -309,10 +300,7 @@ def plan(
 
         serving = default_serving()
         if serving["backend"] == "amphion_live":
-            if not serving["endpoint_url"]:
-                amp_log = log_dir / f"amphionlive_{time.strftime('%Y%m%d-%H%M%S')}.log"
-                steps.append(("AmphionLive environment", lambda: prepare_amphionlive_env(runtime, amp_log)))
-            steps.append(("AmphionLive checkpoint & Talker", lambda: prepare_amphionlive_checkpoint(runtime)))
+            steps.append(("AmphionLive checkpoint", lambda: prepare_amphionlive_checkpoint(runtime)))
         elif serving["backend"] == "fish_realtime1_mini":
             steps.append(("Fish Realtime1-Mini + S2-Pro checkpoints", lambda: prepare_fish_realtime_checkpoint(runtime)))
         else:

@@ -117,6 +117,10 @@ DRAMA3_NVFP4_HF_REPO = "dangvansam/drama-3-nvfp4"
 DRAMA3_NVFP4_HF_REVISION = "386b159c3aae0fe0626076b3cc60079d40ea60b7"
 DRAMA3_NATIVE_READY_MARKER = "h3-drama3-serve-ready.txt"
 DRAMA3_NATIVE_PYTHON = "3.12"
+SR_CORRNET_REVISION = "7340365b9cc9a021bf7d400f52fce4b88593b67a"
+SR_CORRNET_REQUIREMENT = (
+    f"sr-corrnet-ss @ https://github.com/dmlguq456/SR_CorrNet_SS/archive/{SR_CORRNET_REVISION}.tar.gz"
+)
 DRAMA3_NATIVE_REQUIREMENTS = (
     f"torch=={TORCH_VERSION}",
     "safetensors>=0.8",
@@ -129,6 +133,7 @@ DRAMA3_NATIVE_REQUIREMENTS = (
     "hf-xet>=1.1",
     "requests>=2.32",
     "filelock>=3.13",
+    SR_CORRNET_REQUIREMENT,
 )
 DRAMA3_NATIVE_SMOKE = (
     "import importlib, pathlib, sys, sysconfig, torch, safetensors, tokenizers, fastapi, uvicorn, numpy, PIL, requests, filelock\n"
@@ -504,7 +509,6 @@ WESPEAKER_MODEL_REPO = "pyannote/wespeaker-voxceleb-resnet34-LM"
 
 DUB_TOOLS_READY_MARKER = "h3-dub-tools-ready.txt"
 DUB_TOOLS_PYTHON = "3.12"
-SR_CORRNET_REVISION = "7340365b9cc9a021bf7d400f52fce4b88593b67a"
 # Dub & Translate's lightweight DSP environment (`dub-tools-venv`): `audio-separator`
 # (BS-RoFormer / Mel-Band-RoFormer / UVR-MDX-NET) and `OmniVAD` (`detect_speech`).
 # Qwen3-ASR, ForcedAligner, Hy-MT2, Inworld Voice Isolator v1.5, and SR-CorrNet all run

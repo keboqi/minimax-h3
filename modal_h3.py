@@ -201,6 +201,7 @@ from h3_requirements import (  # noqa: E402
     GRADIO_VERSION,
     IMAGEIO_FFMPEG_VERSION,
     PEDALBOARD_VERSION,
+    SR_CORRNET_REQUIREMENT,
     ULTRALYTICS_VERSION,
     HUGGINGFACE_HUB_REQUIREMENT,
     DIFFUSERS_REQUIREMENT,
@@ -442,6 +443,7 @@ def build(revision: str) -> None:
         f"wsproto=={WSPROTO_VERSION}",
         f"pedalboard=={PEDALBOARD_VERSION}",
         f"ultralytics=={ULTRALYTICS_VERSION}",
+        SR_CORRNET_REQUIREMENT,
         "Pillow>=10",
         *DEPTH_PRO2_EXTRA_REQUIREMENTS,
         *VIDEO_DOWNLOAD_REQUIREMENTS,
@@ -685,8 +687,8 @@ image = image.run_commands(
     f"{(AUDIO_TOOLS_VENV / AUDIO_TOOLS_READY_MARKER).as_posix()}",
 )
 
-# Dub & Translate's audio-separator, OmniVAD, and SR-CorrNet DSP layer (`dub-tools-venv`).
-# Qwen3-ASR, Qwen3-ForcedAligner, Hy-MT2, and Inworld Voice Isolator v1.5 run in unified `h3-serve`.
+# Dub & Translate's audio-separator and OmniVAD DSP layer (`dub-tools-venv`).
+# Qwen3-ASR, Qwen3-ForcedAligner, Hy-MT2, Inworld Voice Isolator v1.5, and SR-CorrNet run in unified `h3-serve`.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in dub_tools_install_commands(DUB_TOOLS_VENV)),
     f"echo {dub_tools_fingerprint()} > "

@@ -40,13 +40,14 @@ class ModalImageSetupTests(unittest.TestCase):
         self.assertIn("npm --version", self.commands)
 
     def test_prebuilt_workers_publish_current_readiness_markers(self):
-        for prefix, fingerprint in (("AUDIO_TOOLS", "audio_tools"), ("DUB_TOOLS", "dub_tools"),
-                                    ("NEMOTRON", "nemotron")):
+        for prefix, fingerprint in (("AUDIO_TOOLS", "audio_tools"), ("DUB_TOOLS", "dub_tools")):
             ns = self.namespace
             marker = (ns[f"{prefix}_VENV"] / ns[f"{prefix}_READY_MARKER"]).as_posix()
             self.assertIn(f"echo {ns[f'{fingerprint}_fingerprint']()} > {marker}", self.commands)
         # Merged workers reuse their shared venvs instead of building duplicate Modal layers.
         self.assertEqual(self.namespace["LIP_SYNC_VENV"], self.namespace["AUDIO_TOOLS_VENV"])
+        # Nemotron 3.5 Transcribe runs in unified h3-serve (no separate NEMOTRON_VENV).
+        self.assertNotIn("NEMOTRON_VENV", self.namespace)
 
     def test_modal_gpu_profile_mapping_and_validation(self):
         import os

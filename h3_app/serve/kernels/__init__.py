@@ -13,6 +13,7 @@ from .moe import (
     dequantize_nvfp4_reference,
     fp8_moe_forward,
     nvfp4_moe_forward,
+    nvfp4_relu2_moe_forward,
     q8_moe_forward,
     route_topk_renorm,
 )
@@ -82,6 +83,7 @@ __all__ = [
     "mamba2_ssd_prefill",
     "mamba2_ssm_decode_step",
     "nvfp4_moe_forward",
+    "nvfp4_relu2_moe_forward",
     "paged_gqa_decode",
     "paged_kv_write_decode",
     "paged_kv_write_prefill",

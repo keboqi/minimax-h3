@@ -10,6 +10,15 @@ from .norm_rope import HAS_TRITON, can_use_triton, tl, triton
 E2M1_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 NVFP4_GROUP_SIZE = 16
 FP8_BLOCK_SIZE = 128
+_E2M1_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _e2m1_lut(device: torch.device) -> torch.Tensor:
+    lut = _E2M1_LUT_CACHE.get(device)
+    if lut is None:
+        lut = torch.tensor([*E2M1_TABLE, *(-v for v in E2M1_TABLE)], device=device, dtype=torch.float32)
+        _E2M1_LUT_CACHE[device] = lut
+    return lut
 
 
 def route_topk_renorm(router_logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -29,7 +38,7 @@ def dequantize_nvfp4_reference(
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Exact reference unpack for `W4A16_NVFP4` `[..., rows, cols // 2]` uint8 weights."""
-    lut = torch.tensor([*E2M1_TABLE, *(-v for v in E2M1_TABLE)], device=packed.device, dtype=torch.float32)
+    lut = _e2m1_lut(packed.device)
     lo = (packed & 0x0F).long()
     hi = ((packed >> 4) & 0x0F).long()
     vals = torch.stack((lut[lo], lut[hi]), dim=-1).flatten(-2)
@@ -228,6 +237,119 @@ def nvfp4_moe_forward(
         even, odd = proj[:, 0::2], proj[:, 1::2]
         gate, up = (even, odd) if gate_first else (odd, even)
         y = (F.silu(gate) * up) @ w2.T
+        out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
+    return out.to(x.dtype)
+
+
+def nvfp4_relu2_moe_forward(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    up_packed: torch.Tensor,
+    up_scale: torch.Tensor,
+    up_global: torch.Tensor,
+    down_packed: torch.Tensor,
+    down_scale: torch.Tensor,
+    down_global: torch.Tensor,
+) -> torch.Tensor:
+    """Execute routed W4A16 NVFP4 ReLU² MoE (Nemotron-H: `relu(x @ W_up.T)^2 @ W_down.T`).
+
+    Supports any `hidden` and `inter` divisible by 64 on Triton CUDA (e.g. `H=2688, I=1856`).
+    """
+    rows, hidden = x.shape
+    top_k = topk_ids.shape[1]
+    inter = up_packed.shape[1]
+    pairs = rows * top_k
+    if rows == 0:
+        return torch.empty_like(x)
+
+    if can_use_triton(x) and hidden % 64 == 0 and inter % 64 == 0:
+        flat_ids = topk_ids.reshape(-1)
+        act = torch.empty((pairs, inter), dtype=torch.bfloat16, device=x.device)
+        yr = torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
+        if pairs >= 256:
+            sorted_routes, tile_experts, tile_starts, tile_counts = _build_expert_tiles(topk_ids, block_m=16)
+            num_tiles = tile_experts.numel()
+            _nvfp4_relu2_moe_grouped_kernel[(inter // 64, num_tiles)](
+                x,
+                sorted_routes,
+                tile_experts,
+                tile_starts,
+                tile_counts,
+                up_packed,
+                up_scale,
+                up_global,
+                act,
+                top_k,
+                inter,
+                hidden,
+                True,
+                16,
+                64,
+                64,
+            )
+            _nvfp4_relu2_moe_grouped_kernel[(hidden // 64, num_tiles)](
+                act,
+                sorted_routes,
+                tile_experts,
+                tile_starts,
+                tile_counts,
+                down_packed,
+                down_scale,
+                down_global,
+                yr,
+                top_k,
+                hidden,
+                inter,
+                False,
+                16,
+                64,
+                64,
+            )
+        else:
+            _nvfp4_relu2_moe_decode_kernel[(inter // 8, pairs)](
+                x,
+                flat_ids,
+                up_packed,
+                up_scale,
+                up_global,
+                act,
+                top_k,
+                inter,
+                hidden,
+                True,
+                8,
+                64,
+            )
+            _nvfp4_relu2_moe_decode_kernel[(hidden // 8, pairs)](
+                act,
+                flat_ids,
+                down_packed,
+                down_scale,
+                down_global,
+                yr,
+                top_k,
+                hidden,
+                inter,
+                False,
+                8,
+                64,
+            )
+        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
+        return weighted.sum(dim=1).to(x.dtype)
+
+    out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
+    xf = x.float()
+    for e in torch.unique(topk_ids).tolist():
+        mask = topk_ids == int(e)
+        tok_idx, k_idx = mask.nonzero(as_tuple=True)
+        w_up = dequantize_nvfp4_reference(
+            up_packed[e], up_scale[e], up_global[e], interleaved_gate_up=False, out_dtype=torch.float32
+        )
+        w_down = dequantize_nvfp4_reference(
+            down_packed[e], down_scale[e], down_global[e], interleaved_gate_up=False, out_dtype=torch.float32
+        )
+        y = F.relu(xf[tok_idx] @ w_up.T).square() @ w_down.T
         out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
     return out.to(x.dtype)
 
@@ -506,3 +628,93 @@ if HAS_TRITON:
             tl.store(Y + dst, act.to(Y.dtype.element_ty))
         else:
             tl.store(Y + pair * N + row, acc.to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _nvfp4_relu2_moe_decode_kernel(
+        X,
+        IDs,
+        Packed,
+        Blocks,
+        Globals,
+        Y,
+        TOP: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        APPLY_RELU2: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pair = tl.program_id(1)
+        expert = tl.load(IDs + pair).to(tl.int64)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        matrix_row = expert * N + row
+        x_row = (pair // TOP) if APPLY_RELU2 else pair
+        acc = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, BLOCK_K):
+            col = start + tl.arange(0, BLOCK_K)
+            byte = tl.load(Packed + matrix_row[:, None] * (K // 2) + (col[None, :] // 2))
+            code = (byte.to(tl.int32) >> ((col[None, :] % 2) * 4)) & 15
+            mag = ((0xC8643210 >> ((code & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
+            scale = tl.load(Blocks + matrix_row[:, None] * (K // 16) + (col[None, :] // 16)).to(tl.float32)
+            x = tl.load(X + x_row * K + col).to(tl.float32)
+            w = tl.where(code < 8, mag, -mag) * scale
+            acc += tl.sum(w * x[None, :], axis=1)
+        g = tl.load(Globals + expert).to(tl.float32) * 0.5
+        val = acc * g
+        if APPLY_RELU2:
+            val = tl.maximum(val, 0.0)
+            val = val * val
+        tl.store(Y + pair * N + row, val.to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _nvfp4_relu2_moe_grouped_kernel(
+        X,
+        SortedRoutes,
+        TileExperts,
+        TileStarts,
+        TileCounts,
+        Packed,
+        Blocks,
+        Globals,
+        Y,
+        TOP: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        APPLY_RELU2: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        tile_id = tl.program_id(1)
+        pid_n = tl.program_id(0)
+        expert = tl.load(TileExperts + tile_id).to(tl.int64)
+        t_start = tl.load(TileStarts + tile_id)
+        t_count = tl.load(TileCounts + tile_id)
+
+        offs_m = tl.arange(0, BLOCK_M)
+        m_mask = offs_m < t_count
+        route_idx = tl.load(SortedRoutes + t_start + offs_m, mask=m_mask, other=0)
+        x_rows = (route_idx // TOP) if APPLY_RELU2 else route_idx
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        w_rows = expert * N + offs_n
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            x_tile = tl.load(X + x_rows[:, None] * K + offs_k[None, :], mask=m_mask[:, None], other=0.0).to(
+                tl.bfloat16
+            )
+            byte = tl.load(Packed + w_rows[:, None] * (K // 2) + (offs_k[None, :] // 2))
+            code = (byte.to(tl.int32) >> ((offs_k[None, :] % 2) * 4)) & 15
+            mag = ((0xC8643210 >> ((code & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
+            scale = tl.load(Blocks + w_rows[:, None] * (K // 16) + (offs_k[None, :] // 16)).to(tl.float32)
+            w_deq = (tl.where(code < 8, mag, -mag) * scale).to(tl.bfloat16)
+            acc += tl.dot(x_tile, tl.trans(w_deq))
+
+        g = tl.load(Globals + expert).to(tl.float32) * 0.5
+        val = acc * g
+        if APPLY_RELU2:
+            val = tl.maximum(val, 0.0)
+            val = val * val
+        tl.store(Y + route_idx[:, None] * N + offs_n[None, :], val.to(Y.dtype.element_ty), mask=m_mask[:, None])

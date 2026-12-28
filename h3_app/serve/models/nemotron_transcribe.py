@@ -24,6 +24,7 @@ import math
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -40,6 +41,7 @@ from h3_app.serve.kernels import (
     dequantize_nvfp4_reference,
     mamba2_ssd_prefill,
     mamba2_ssm_decode_step,
+    nvfp4_relu2_moe_forward,
     paged_gqa_decode,
     paged_kv_write_decode,
     paged_kv_write_prefill,
@@ -521,6 +523,13 @@ class _MoELayerWeights:
     experts_down: list[_QuantLinear]
     shared_up: Optional[_QuantLinear] = None
     shared_down: Optional[_QuantLinear] = None
+    # Stacked 3D NVFP4 expert tensors for fused Triton `nvfp4_relu2_moe_forward`
+    up_packed: Optional[torch.Tensor] = None
+    up_scale: Optional[torch.Tensor] = None
+    up_global: Optional[torch.Tensor] = None
+    down_packed: Optional[torch.Tensor] = None
+    down_scale: Optional[torch.Tensor] = None
+    down_global: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -569,6 +578,14 @@ class NemotronTranscribeRunner:
         self.lm_head_w = lm_head_w
         self.encode_fn = encode_fn
         self.decode_fn = decode_fn
+        self._stop_token_ids: set[int] = {int(cfg.eos_token_id)}
+        self._use_chat_template: bool = False
+        for tok_str in ("<|im_end|>", "<|endoftext|>", "</s>"):
+            ids = encode_fn(tok_str)
+            if len(ids) == 1:
+                self._stop_token_ids.add(int(ids[0]))
+        if len(encode_fn("<|im_start|>")) == 1 and len(encode_fn("<|im_end|>")) == 1:
+            self._use_chat_template = True
 
         self.num_attn_layers = sum(1 for l in layers if isinstance(l, _AttnLayerWeights))
         self.num_mamba_layers = sum(1 for l in layers if isinstance(l, _Mamba2LayerWeights))
@@ -658,6 +675,17 @@ class NemotronTranscribeRunner:
                 refs.append((layer, "gate_w"))
                 if layer.e_score_bias is not None:
                     refs.append((layer, "e_score_bias"))
+                if layer.up_packed is not None:
+                    refs.extend(
+                        [
+                            (layer, "up_packed"),
+                            (layer, "up_scale"),
+                            (layer, "up_global"),
+                            (layer, "down_packed"),
+                            (layer, "down_scale"),
+                            (layer, "down_global"),
+                        ]
+                    )
                 for ql in layer.experts_up:
                     refs.extend(ql.tensor_attrs())
                 for ql in layer.experts_down:
@@ -826,6 +854,22 @@ class NemotronTranscribeRunner:
                     if cfg.n_shared_experts > 0 and f"{p}.mixer.shared_experts.down_proj.weight" in tensors
                     else None
                 )
+                all_nvfp4 = (
+                    bool(ex_up)
+                    and all(q.quant_kind == "nvfp4" for q in ex_up)
+                    and all(q.quant_kind == "nvfp4" for q in ex_down)
+                )
+                if all_nvfp4:
+                    up_packed = torch.stack([q.weight for q in ex_up], dim=0).contiguous()
+                    up_scale = torch.stack([q.weight_scale for q in ex_up], dim=0).contiguous()  # type: ignore[arg-type]
+                    up_global = torch.stack([q.weight_scale_2.reshape(()) for q in ex_up], dim=0).contiguous()  # type: ignore[union-attr]
+                    down_packed = torch.stack([q.weight for q in ex_down], dim=0).contiguous()
+                    down_scale = torch.stack([q.weight_scale for q in ex_down], dim=0).contiguous()  # type: ignore[arg-type]
+                    down_global = torch.stack([q.weight_scale_2.reshape(()) for q in ex_down], dim=0).contiguous()  # type: ignore[union-attr]
+                    ex_up = []
+                    ex_down = []
+                else:
+                    up_packed = up_scale = up_global = down_packed = down_scale = down_global = None
                 layers.append(
                     _MoELayerWeights(
                         norm_w=norm_w,
@@ -835,6 +879,12 @@ class NemotronTranscribeRunner:
                         experts_down=ex_down,
                         shared_up=sh_up,
                         shared_down=sh_down,
+                        up_packed=up_packed,
+                        up_scale=up_scale,
+                        up_global=up_global,
+                        down_packed=down_packed,
+                        down_scale=down_scale,
+                        down_global=down_global,
                     )
                 )
             elif btype == "attention":
@@ -883,24 +933,44 @@ class NemotronTranscribeRunner:
             topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)
         topk_w = (topk_w * self.cfg.routed_scaling_factor).to(x.dtype)
 
-        y = torch.zeros_like(x)
-        flat_idx = topk_idx.reshape(-1)
-        flat_w = topk_w.reshape(-1)
-        tok_ids = torch.arange(n_tok, device=x.device).repeat_interleave(self.cfg.num_experts_per_tok)
-        order = torch.argsort(flat_idx)
-        sorted_exp = flat_idx[order]
-        sorted_tok = tok_ids[order]
-        sorted_w = flat_w[order]
-        unique_exps, counts = torch.unique_consecutive(sorted_exp, return_counts=True)
-        offset = 0
-        for exp_id_t, cnt_t in zip(unique_exps.tolist(), counts.tolist()):
-            sl = slice(offset, offset + cnt_t)
-            offset += cnt_t
-            t_idx = sorted_tok[sl]
-            inp = x.index_select(0, t_idx)
-            act = F.relu(layer.experts_up[exp_id_t].forward(inp)).square()
-            out_e = layer.experts_down[exp_id_t].forward(act)
-            y.index_add_(0, t_idx, out_e * sorted_w[sl].unsqueeze(-1))
+        if layer.up_packed is not None:
+            assert (
+                layer.up_scale is not None
+                and layer.up_global is not None
+                and layer.down_packed is not None
+                and layer.down_scale is not None
+                and layer.down_global is not None
+            )
+            y = nvfp4_relu2_moe_forward(
+                x,
+                topk_idx.to(torch.int32),
+                topk_w,
+                layer.up_packed,
+                layer.up_scale,
+                layer.up_global,
+                layer.down_packed,
+                layer.down_scale,
+                layer.down_global,
+            )
+        else:
+            y = torch.zeros_like(x)
+            flat_idx = topk_idx.reshape(-1)
+            flat_w = topk_w.reshape(-1)
+            tok_ids = torch.arange(n_tok, device=x.device).repeat_interleave(self.cfg.num_experts_per_tok)
+            order = torch.argsort(flat_idx)
+            sorted_exp = flat_idx[order]
+            sorted_tok = tok_ids[order]
+            sorted_w = flat_w[order]
+            unique_exps, counts = torch.unique_consecutive(sorted_exp, return_counts=True)
+            offset = 0
+            for exp_id_t, cnt_t in zip(unique_exps.tolist(), counts.tolist()):
+                sl = slice(offset, offset + cnt_t)
+                offset += cnt_t
+                t_idx = sorted_tok[sl]
+                inp = x.index_select(0, t_idx)
+                act = F.relu(layer.experts_up[exp_id_t].forward(inp)).square()
+                out_e = layer.experts_down[exp_id_t].forward(act)
+                y.index_add_(0, t_idx, out_e * sorted_w[sl].unsqueeze(-1))
 
         if layer.shared_up is not None and layer.shared_down is not None:
             s_act = F.relu(layer.shared_up.forward(x)).square()
@@ -1075,13 +1145,30 @@ class NemotronTranscribeRunner:
             with self._lock:
                 if self._sleeping:
                     raise RuntimeError("NemotronTranscribeRunner is sleeping; wake_up() before inference")
+                t0 = time.monotonic()
+                dur_s = float(samples.size) / float(SAMPLE_RATE) if samples.size else 0.0
+                print(f"[nemotron-transcribe] Encoding {dur_s:.1f}s audio...", flush=True)
                 audio_emb, _enc_h = self.perception.encode_waveform(samples)
-                prefix_ids = [self.cfg.bos_token_id] + self.encode_fn(prompt)
-                prefix_emb = F.embedding(
-                    torch.tensor(prefix_ids, dtype=torch.long, device=self.device),
-                    self.embed_tokens_w,
-                )
-                embeds = torch.cat([prefix_emb, audio_emb.to(self.dtype)], dim=0)
+                t_enc = time.monotonic()
+                if self._use_chat_template:
+                    prefix_ids = self.encode_fn(f"<|im_start|>user\n{prompt}\n")
+                    suffix_ids = self.encode_fn("<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n")
+                    prefix_emb = F.embedding(
+                        torch.tensor(prefix_ids, dtype=torch.long, device=self.device),
+                        self.embed_tokens_w,
+                    )
+                    suffix_emb = F.embedding(
+                        torch.tensor(suffix_ids, dtype=torch.long, device=self.device),
+                        self.embed_tokens_w,
+                    )
+                    embeds = torch.cat([prefix_emb, audio_emb.to(self.dtype), suffix_emb], dim=0)
+                else:
+                    prefix_ids = [self.cfg.bos_token_id] + self.encode_fn(prompt)
+                    prefix_emb = F.embedding(
+                        torch.tensor(prefix_ids, dtype=torch.long, device=self.device),
+                        self.embed_tokens_w,
+                    )
+                    embeds = torch.cat([prefix_emb, audio_emb.to(self.dtype)], dim=0)
                 prompt_len = int(embeds.shape[0])
                 max_gen = min(max(1, int(max_new_tokens)), max(1, self.cfg.max_position_embeddings - prompt_len))
 
@@ -1095,8 +1182,20 @@ class NemotronTranscribeRunner:
 
                 out_ids: list[int] = []
                 hit_eos = False
+                repeat_run = 0
+                last_tok = -1
                 try:
+                    print(
+                        f"[nemotron-transcribe] Perception done in {t_enc - t0:.2f}s "
+                        f"({audio_emb.shape[0]} audio frames); prefilling {prompt_len} tokens...",
+                        flush=True,
+                    )
                     logits = self._prefill(embeds, slot=slot)
+                    t_pre = time.monotonic()
+                    print(
+                        f"[nemotron-transcribe] Prefill done in {t_pre - t_enc:.2f}s; decoding up to {max_gen} tokens...",
+                        flush=True,
+                    )
                     for step in range(max_gen):
                         if cancel_event is not None and cancel_event.is_set():
                             break
@@ -1105,15 +1204,38 @@ class NemotronTranscribeRunner:
                         else:
                             probs = torch.softmax(logits / float(temperature), dim=-1)
                             next_id = int(torch.multinomial(probs, num_samples=1).item())
-                        if next_id == self.cfg.eos_token_id:
+                        if next_id in self._stop_token_ids:
                             hit_eos = True
                             break
                         out_ids.append(next_id)
+                        if next_id == last_tok:
+                            repeat_run += 1
+                            if repeat_run >= 32:
+                                print(
+                                    f"[nemotron-transcribe] Stopping early on 32x repeated token {next_id} at step {step + 1}",
+                                    flush=True,
+                                )
+                                break
+                        else:
+                            last_tok = next_id
+                            repeat_run = 1
+                        if (step + 1) % 64 == 0:
+                            elapsed = max(1e-3, time.monotonic() - t_pre)
+                            print(
+                                f"[nemotron-transcribe] Decoded {step + 1} tokens ({(step + 1) / elapsed:.1f} tok/s)...",
+                                flush=True,
+                            )
                         if step + 1 < max_gen:
                             logits = self._decode_step(next_id, prompt_len + step, slot=slot)
                 finally:
                     if self.num_attn_layers > 0:
                         self.kv_pool.free_slot(slot)
+
+            t_done = time.monotonic()
+            print(
+                f"[nemotron-transcribe] Completed {len(out_ids)} tokens in {t_done - t0:.2f}s (eos={hit_eos})",
+                flush=True,
+            )
 
             text = self.decode_fn(out_ids).strip()
             duration_s = round(float(samples.size) / float(SAMPLE_RATE), 3)
