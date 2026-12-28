@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Collection
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import copy_context
 from functools import lru_cache
 import json
 import logging
@@ -21,6 +22,7 @@ from h3_app.errors import H3Error
 from . import normal as effect_normal
 from .sidecars import (
     ensure_sidecar_stills,
+    h3_serve_geometry_enabled,
     load_png_manifest,
     missing_sidecar_stills,
     read_sidecar_manifest,
@@ -162,9 +164,36 @@ def effective_meta(meta: dict | None, style_preset: str | None = None) -> dict |
     return out
 
 
-def prepare(services, depth_model: str | None = None) -> None:
+def _h3_serve_depth_ready(preset: str, runtime) -> bool:
+    comfy_dir = getattr(runtime, "comfy_dir", None)
+    if comfy_dir is None:
+        return False
+    model_key = SOUNDSTAGE_DEPTH_MODEL_KEYS[preset]
+    if is_moge3_model(preset):
+        return h3_serve_geometry_enabled(
+            runtime,
+            kind="moge3",
+            model_path=Path(comfy_dir) / "models" / "moge_3" / MODEL_SPECS[model_key].local_name,
+            options={"preset": preset},
+        )
+    dp_dir = Path(comfy_dir) / "models" / "depth_pro_2"
+    return h3_serve_geometry_enabled(
+        runtime,
+        kind="depth_pro2",
+        model_path=dp_dir / MODEL_SPECS[model_key].local_name,
+        options={"preset": preset, "focal_path": str(dp_dir / MODEL_SPECS[SOUNDSTAGE_DEPTH_FOCAL_KEY].local_name)},
+    )
+
+
+def prepare(services, depth_model: str | None = None, *, runtime=None) -> None:
     preset = normalize_depth_model(depth_model)
     model_key = SOUNDSTAGE_DEPTH_MODEL_KEYS[preset]
+    if _h3_serve_depth_ready(preset, runtime):
+        if is_moge3_model(preset):
+            services.models.ensure_model_keys((model_key,))
+        else:
+            services.models.ensure_model_keys((model_key, SOUNDSTAGE_DEPTH_FOCAL_KEY))
+        return
     if is_moge3_model(preset):
         if MOGE3_NODE not in services.execution.object_info():
             raise H3Error(f"Update ComfyUI and the bundled H3 nodes for MoGe-3 ({MOGE3_NODE} missing).")
@@ -344,18 +373,21 @@ def ensure_stills_depth(
     preset = normalize_depth_model(depth_model)
     missing = missing_stills(root, images, preset)
     label = depth_model_label(preset)
+    use_h3_serve = _h3_serve_depth_ready(preset, runtime)
     return ensure_sidecar_stills(
         root,
         missing,
         batch_size=DEPTH_BATCH_SIZE,
         label=label,
         skip_label=f"Soundstage {label} estimation",
-        prepare_fn=lambda: prepare(services, preset),
+        prepare_fn=lambda: prepare(services, preset, runtime=runtime),
         estimate_one_fn=lambda path: estimate_still(path, preset, services, runtime),
         estimate_batch_fn=lambda batch: estimate_stills_batch(batch, preset, services, runtime),
         services=services,
         on_progress=on_progress,
         logger=_LOG,
+        force_batch=use_h3_serve,
+        parallel_batches=2 if use_h3_serve else 1,
     )
 
 
@@ -390,24 +422,59 @@ def ensure_stills_depth_and_normal(
         normal_set = set(missing_normal)
         shared = [name for name in missing_depth if name in normal_set]
         if shared:
+            use_h3_serve = _h3_serve_depth_ready(depth_preset, runtime)
             joint_count = ensure_sidecar_stills(
                 root,
                 shared,
                 batch_size=DEPTH_BATCH_SIZE,
                 label="MoGe-3 depth & normal estimation",
                 skip_label="Soundstage MoGe-3 depth & normal estimation",
-                prepare_fn=lambda: prepare(services, depth_preset),
+                prepare_fn=lambda: prepare(services, depth_preset, runtime=runtime),
                 estimate_one_fn=lambda path: _estimate_moge3_joint_graph([path], depth_preset, services, runtime)[0],
                 estimate_batch_fn=lambda batch: _estimate_moge3_joint_graph(batch, depth_preset, services, runtime),
                 services=services,
                 on_progress=on_joint_progress or on_depth_progress,
                 logger=_LOG,
+                force_batch=use_h3_serve,
+                parallel_batches=2 if use_h3_serve else 1,
             )
             depth_count += joint_count
             normal_count += joint_count
             shared_set = set(shared)
             missing_depth = [name for name in missing_depth if name not in shared_set]
             missing_normal = [name for name in missing_normal if name not in shared_set]
+    if missing_depth and missing_normal and _h3_serve_depth_ready(depth_preset, runtime):
+        # Co-hosted Depth Pro 2 + MoGe-3 in `h3-serve` run concurrently in separate runners/locks.
+        from h3_app.jobs import check_cancelled
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3-depth-normal") as pool:
+            d_fut = pool.submit(
+                copy_context().run,
+                ensure_stills_depth,
+                root,
+                missing_depth,
+                depth_preset,
+                services,
+                runtime,
+                on_progress=on_depth_progress,
+            )
+            n_fut = pool.submit(
+                copy_context().run,
+                effect_normal.ensure_stills_normal,
+                root,
+                missing_normal,
+                normal_preset,
+                services,
+                runtime,
+                on_progress=on_normal_progress,
+            )
+            pending = {d_fut, n_fut}
+            while pending:
+                check_cancelled()
+                _, pending = wait(pending, timeout=0.25)
+            depth_count += d_fut.result()
+            normal_count += n_fut.result()
+        return depth_count, normal_count
     if missing_depth:
         depth_count += ensure_stills_depth(
             root, missing_depth, depth_preset, services, runtime, on_progress=on_depth_progress

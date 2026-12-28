@@ -84,6 +84,50 @@ def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
             ),
         )
 
+    @app.post("/v1/vision/segment")
+    async def vision_segment_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        mid, err = ctx.resolve_for_endpoint(body.get("model"), allowed_kinds={"sam31"})
+        if err is not None:
+            return err
+        assert mid is not None
+
+        src, err_resp = ctx.resolve_media_source(
+            body,
+            "request",
+            path_keys=("image_path",),
+            b64_keys=("image", "base64"),
+            kind_noun="image",
+        )
+        if err_resp is not None:
+            return err_resp
+        assert src is not None
+
+        raw_queries = body.get("queries")
+        if isinstance(raw_queries, list) and raw_queries:
+            queries = [q for q in raw_queries if isinstance(q, dict)]
+        else:
+            queries = [
+                {
+                    "text": body.get("text") or "",
+                    "bboxes": body.get("bboxes"),
+                    "positive_coords": body.get("positive_coords"),
+                    "negative_coords": body.get("negative_coords"),
+                    "threshold": body.get("threshold", 0.5),
+                    "refine_iterations": body.get("refine_iterations", 2),
+                    "individual_masks": body.get("individual_masks", True),
+                }
+            ]
+
+        return await ctx.run_leased_call(
+            request,
+            mid,
+            lambda runner, cancel_ev: runner.segment_http(
+                image_source=src,
+                queries=queries,
+                cancel_event=cancel_ev,
+            ),
+        )
+
     @app.post("/v1/vision/svg")
     async def vision_svg_endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Response:
         mid, err = ctx.resolve_for_endpoint(body.get("model"), allowed_kinds={"unlimited_svg"})

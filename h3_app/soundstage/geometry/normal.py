@@ -18,6 +18,7 @@ from h3_models import (
 )
 from .sidecars import (
     ensure_sidecar_stills,
+    h3_serve_geometry_enabled,
     missing_sidecar_stills,
     read_sidecar_manifest,
     run_sidecar_graph,
@@ -91,10 +92,26 @@ def normal_url(project: str, filename: str) -> str:
     return f"/soundstage/api/video/effect-normal?name={quote(project)}&file={quote(filename)}"
 
 
-def prepare(services, normal_model: str | None = None) -> None:
+def _h3_serve_normal_ready(preset: str, runtime) -> bool:
+    comfy_dir = getattr(runtime, "comfy_dir", None)
+    model_key = SOUNDSTAGE_NORMAL_MODEL_KEYS.get(preset)
+    if comfy_dir is None or not model_key:
+        return False
+    return h3_serve_geometry_enabled(
+        runtime,
+        kind="moge3",
+        model_path=Path(comfy_dir) / "models" / "moge_3" / MODEL_SPECS[model_key].local_name,
+        options={"preset": preset},
+    )
+
+
+def prepare(services, normal_model: str | None = None, *, runtime=None) -> None:
     preset = normalize_normal_model(normal_model)
     model_key = SOUNDSTAGE_NORMAL_MODEL_KEYS.get(preset)
     if not model_key:
+        return
+    if _h3_serve_normal_ready(preset, runtime):
+        services.models.ensure_model_keys((model_key,))
         return
     if NORMAL_NODE not in services.execution.object_info():
         raise H3Error(f"Update ComfyUI and the bundled H3 nodes for MoGe-3 ({NORMAL_NODE} missing).")
@@ -199,16 +216,19 @@ def ensure_stills_normal(
         return 0
     root = Path(folder)
     missing = missing_stills(root, images, preset)
+    use_h3_serve = _h3_serve_normal_ready(preset, runtime)
     return ensure_sidecar_stills(
         root,
         missing,
         batch_size=NORMAL_BATCH_SIZE,
         label="MoGe-3 normal estimation",
         skip_label="Soundstage MoGe-3 normal estimation",
-        prepare_fn=lambda: prepare(services, preset),
+        prepare_fn=lambda: prepare(services, preset, runtime=runtime),
         estimate_one_fn=lambda path: estimate_still(path, preset, services, runtime),
         estimate_batch_fn=lambda batch: estimate_stills_batch(batch, preset, services, runtime),
         services=services,
         on_progress=on_progress,
         logger=_LOG,
+        force_batch=use_h3_serve,
+        parallel_batches=2 if use_h3_serve else 1,
     )

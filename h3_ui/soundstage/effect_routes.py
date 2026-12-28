@@ -173,7 +173,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 nonlocal total_proposed, total_matched
                 services = export.deps.generation_services()
                 if pending:
-                    effect_regions.prepare(services)
+                    effect_regions.prepare(services, runtime=runtime)
 
                     def requests():
                         for key in pending:
@@ -866,56 +866,90 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             r"([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{16}\.normal\.png",
         )
 
-    def run_vfx_and_layers_for_auto(run, owner, name, session, body):
-        """Run 4B SAM 3.1 segmentation (for missing shots) then 4C 2.5D depth layers inside Auto-produce."""
+    def run_vfx_and_layers_for_auto(run, owner, name, session, body, *, geometry_fn=None):
+        """Run 4B (Depth + Normals overlapped with VLM grounding, then SAM 3.1) and 4C (2.5D depth layers)."""
         if run.stop_requested:
             return
         folder, items, _ = effect_inputs(name)
         if not items:
+            if callable(geometry_fn):
+                geometry_fn()
             return
-        # 4B: SAM 3.1 segmentation on drawn stills that don't have masks yet
+        # 4B: Identify shots missing SAM 3.1 masks and start VLM grounding in parallel with Depth + Normals
         pending_map = {}
         for item in items:
             if not item.get("regions"):
                 key = (item["image"], item["prompt"])
                 pending_map.setdefault(key, item)
         pending = sorted(pending_map)
+        runtime = export.deps.runtime_config()
+        writer = writer_service(body)
+        decision_key = str((body or {}).get("gemini_api_key") or (writer[1] if len(writer) > 1 else "") or "")
+
+        def _grounding_requests():
+            for key in pending:
+                item = pending_map[key]
+                subjects = {
+                    s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
+                    for s in item.get("subjects_info") or () if s.get("key")
+                }
+                yield folder / key[0], key[1], _grounding_context(item), subjects
+
+        prefetched = None
         if pending and has_gpu():
-            run.stage, run.status, run.job_id = "vfx", f"Segmenting {len(pending)} shots with SAM 3.1 (4B)…", None
-            runtime = export.deps.runtime_config()
-            writer = writer_service(body)
-            decision_key = str((body or {}).get("gemini_api_key") or (writer[1] if len(writer) > 1 else "") or "")
+            prefetched = effect_regions.start_grounding_prefetch(
+                _grounding_requests(),
+                writer=writer,
+                runtime=runtime,
+            )
 
-            def generate_sam():
-                services = export.deps.generation_services()
-                effect_regions.prepare(services)
-
-                def requests():
-                    for key in pending:
-                        item = pending_map[key]
-                        subjects = {
-                            s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
-                            for s in item.get("subjects_info") or () if s.get("key")
-                        }
-                        yield folder / key[0], key[1], _grounding_context(item), subjects
-
-                def update_status(message):
-                    if not run.stop_requested:
-                        run.status = message
-
-                results = effect_regions.segment_stills(
-                    requests(), services, runtime, writer=writer, api_key=decision_key,
-                    verify_masks=True, refine_roles=False, on_status=update_status,
+        try:
+            if callable(geometry_fn):
+                run.stage, run.status, run.job_id = (
+                    "vfx",
+                    (
+                        f"Estimating depth & normals while grounding {len(pending)} shots (4B)…"
+                        if prefetched is not None
+                        else "Estimating depth & surface normals (4B)…"
+                    ),
+                    None,
                 )
-                for index, result in enumerate(results, 1):
-                    check_cancelled()
-                    if isinstance(result, Exception):
-                        continue
-                    run.status = f"SAM 3.1 segmented {index}/{len(pending)} shots (4B)…"
-                    yield run.status
+                geometry_fn()
+                run.revision += 1
+            if run.stop_requested:
+                return
+            if pending and has_gpu():
+                run.stage, run.status, run.job_id = "vfx", f"Segmenting {len(pending)} shots with SAM 3.1 (4B)…", None
 
-            run_visual_job(run, owner, session, generate_sam)
-            run.revision += 1
+                def generate_sam():
+                    nonlocal prefetched
+                    services = export.deps.generation_services()
+                    effect_regions.prepare(services, runtime=runtime)
+
+                    def update_status(message):
+                        if not run.stop_requested:
+                            run.status = message
+
+                    handed_off = prefetched
+                    prefetched = None
+                    results = effect_regions.segment_stills(
+                        _grounding_requests(), services, runtime, writer=writer, api_key=decision_key,
+                        verify_masks=True, refine_roles=False, on_status=update_status,
+                        prefetched_grounding=handed_off,
+                    )
+                    for index, result in enumerate(results, 1):
+                        check_cancelled()
+                        if isinstance(result, Exception):
+                            continue
+                        run.status = f"SAM 3.1 segmented {index}/{len(pending)} shots (4B)…"
+                        yield run.status
+
+                run_visual_job(run, owner, session, generate_sam)
+                run.revision += 1
+        finally:
+            if prefetched is not None and prefetched[0] is not None:
+                prefetched[0].shutdown(wait=False, cancel_futures=True)
+
         if run.stop_requested:
             return
         # 4C: Build 2.5D depth layers after finalized masks & depth maps

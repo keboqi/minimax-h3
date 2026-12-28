@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Collection
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import copy_context
 import json
 import logging
 import os
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
+import threading
 from uuid import uuid4
 
 from PIL import Image
@@ -125,6 +127,35 @@ def group_same_size_batches(folder: Path, names: list[str], batch_size: int) -> 
     return batches
 
 
+def h3_serve_geometry_enabled(
+    runtime,
+    *,
+    kind: str,
+    model_path: Path,
+    options: dict | None = None,
+) -> bool:
+    """Return True when `h3-serve` can run geometry (`depth_pro2` or `moge3`) for `model_path`."""
+    if os.environ.get("H3_SERVE_GEOMETRY", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    if runtime is None or getattr(runtime, "comfy_dir", None) is None or getattr(runtime, "script_dir", None) is None:
+        return False
+    from h3_app.serve.client import H3ServeSettings
+    from h3_gpu import supports_local_gpu
+
+    cfg = H3ServeSettings.from_environment(runtime)
+    if cfg.endpoint_url:
+        return True
+    if not supports_local_gpu("soundstage_geometry"):
+        return False
+    if not model_path.is_file():
+        return False
+    if kind == "depth_pro2":
+        focal_p = Path((options or {}).get("focal_path") or (model_path.parent / "depthpro2_focal.safetensors"))
+        if not focal_p.is_file():
+            return False
+    return True
+
+
 def try_run_h3_serve_geometry(
     paths: list[Path],
     target_groups: dict[str, tuple[list[tuple[Path, Path]], str]],
@@ -147,23 +178,9 @@ def try_run_h3_serve_geometry(
     """
     if not paths or not target_groups:
         return {key: [] for key in target_groups}
-    if os.environ.get("H3_SERVE_GEOMETRY", "1").strip().lower() in {"0", "false", "no", "off"}:
+    if not h3_serve_geometry_enabled(runtime, kind=kind, model_path=model_path, options=options):
         return None
-    if runtime is None or getattr(runtime, "comfy_dir", None) is None or getattr(runtime, "script_dir", None) is None:
-        return None
-    from h3_app.serve.client import H3ServeSettings, shared_h3_serve
-    from h3_gpu import supports_local_gpu
-
-    cfg = H3ServeSettings.from_environment(runtime)
-    if not cfg.endpoint_url:
-        if not supports_local_gpu("soundstage_geometry"):
-            return None
-        if not model_path.is_file():
-            return None
-        if kind == "depth_pro2":
-            focal_p = Path((options or {}).get("focal_path") or (model_path.parent / "depthpro2_focal.safetensors"))
-            if not focal_p.is_file():
-                return None
+    from h3_app.serve.client import shared_h3_serve
 
     for targets, _noun in target_groups.values():
         targets[0][0].parent.mkdir(parents=True, exist_ok=True)
@@ -213,8 +230,9 @@ def try_run_h3_serve_geometry(
         committed: list[dict] = []
         with TemporaryDirectory(dir=targets[0][0].parent) as temporary:
             scratch = Path(temporary)
-            staged_commits = []
-            for entry, (png_target, json_target) in zip(entries, targets, strict=True):
+
+            def _stage_one(pair):
+                entry, (png_target, json_target) = pair
                 b64_png = entry.get("png_base64")
                 meta = entry.get("meta")
                 if not isinstance(b64_png, str) or not b64_png or not isinstance(meta, dict):
@@ -224,7 +242,14 @@ def try_run_h3_serve_geometry(
                 tmp_json = scratch / json_target.name
                 tmp_png.write_bytes(base64.b64decode(b64_png))
                 tmp_json.write_text(json.dumps(stored_meta, ensure_ascii=False), encoding="utf-8")
-                staged_commits.append((tmp_png, png_target, tmp_json, json_target, stored_meta))
+                return (tmp_png, png_target, tmp_json, json_target, stored_meta)
+
+            pairs = list(zip(entries, targets, strict=True))
+            if len(pairs) >= 4:
+                with ThreadPoolExecutor(max_workers=min(8, len(pairs))) as pool:
+                    staged_commits = list(pool.map(_stage_one, pairs))
+            else:
+                staged_commits = [_stage_one(p) for p in pairs]
             for tmp_png, png_target, tmp_json, json_target, stored_meta in staged_commits:
                 tmp_png.replace(png_target)
                 tmp_json.replace(json_target)
@@ -420,8 +445,10 @@ def ensure_sidecar_stills(
     services,
     on_progress=None,
     logger: logging.Logger | None = None,
+    force_batch: bool = False,
+    parallel_batches: int = 1,
 ) -> int:
-    """Backfill missing sidecar artifacts using same-size GPU batching with per-still fallback."""
+    """Backfill missing sidecar artifacts using same-size GPU batching with optional parallel batch pipelining."""
     log = logger or logging.getLogger(__name__)
     if not missing:
         return 0
@@ -432,47 +459,75 @@ def ensure_sidecar_stills(
         log.warning("Skipping %s: %s", skip_label, exc)
         return 0
 
-    try:
-        info = services.execution.object_info()
-        can_batch = isinstance(info, (dict, set, frozenset, list, tuple)) and "ImageBatch" in info
-    except Exception:
-        can_batch = False
+    if force_batch:
+        can_batch = True
+    else:
+        try:
+            info = services.execution.object_info()
+            can_batch = isinstance(info, (dict, set, frozenset, list, tuple)) and "ImageBatch" in info
+        except Exception:
+            can_batch = False
 
     completed = 0
     processed = 0
     total = len(missing)
+    state_lock = threading.Lock()
+
+    def _report_progress(delta_processed: int = 0, delta_completed: int = 0) -> None:
+        nonlocal completed, processed
+        with state_lock:
+            processed += delta_processed
+            completed += delta_completed
+            cur = min(total, processed)
+        if on_progress is not None:
+            on_progress(cur, total)
 
     def estimate_one(path: Path) -> bool:
-        nonlocal completed, processed
         check_cancelled()
-        processed += 1
-        if on_progress is not None:
-            on_progress(processed, total)
+        _report_progress(delta_processed=1)
         try:
             estimate_one_fn(path)
-            completed += 1
+            with state_lock:
+                nonlocal completed
+                completed += 1
             return True
         except (H3Error, OSError, ValueError) as exc:
             check_cancelled()
             log.warning("%s failed for %s: %s", label, path.name, exc)
             return False
 
+    def _run_batch(batch: list[Path]) -> None:
+        check_cancelled()
+        if len(batch) > 1:
+            if on_progress is not None:
+                with state_lock:
+                    cur = min(total, processed + 1)
+                on_progress(cur, total)
+            try:
+                done = estimate_batch_fn(batch)
+                _report_progress(delta_processed=len(batch), delta_completed=len(done))
+                return
+            except (H3Error, OSError, ValueError) as exc:
+                check_cancelled()
+                log.warning("%s batch failed (%s); retrying individually.", label, exc)
+        for path in batch:
+            estimate_one(path)
+
     if can_batch and total > 1:
-        for batch in group_same_size_batches(folder, missing, batch_size):
-            check_cancelled()
-            if len(batch) > 1:
-                if on_progress is not None:
-                    on_progress(min(total, processed + 1), total)
-                try:
-                    done = estimate_batch_fn(batch)
-                    completed += len(done)
-                    processed += len(batch)
-                    continue
-                except (H3Error, OSError, ValueError) as exc:
+        batches = group_same_size_batches(folder, missing, batch_size)
+        workers = max(1, min(int(parallel_batches), len(batches)))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-sidecar-batch") as pool:
+                futures = [pool.submit(copy_context().run, _run_batch, batch) for batch in batches]
+                pending = set(futures)
+                while pending:
                     check_cancelled()
-                    log.warning("%s batch failed (%s); retrying individually.", label, exc)
-            for path in batch:
-                estimate_one(path)
+                    done_set, pending = wait(pending, timeout=0.25)
+                    for fut in done_set:
+                        fut.result()
+        else:
+            for batch in batches:
+                _run_batch(batch)
         return completed
 
     for name in missing:

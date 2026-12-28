@@ -1263,23 +1263,25 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     )
 
     def produce_vfx_layers(run, owner, name, session, body):
-        """Run 4B (Depth + Normals + SAM 3.1) and 4C (2.5D depth layers) after stills exist."""
+        """Run 4B (Depth + Normals overlapped with VLM grounding, then SAM 3.1) and 4C (2.5D depth layers)."""
         data, result = project(name)
         settings = video_settings(data, export.engines)
         root = export.deps.runtime_config().output_dir
         audio = Path(result) if result else planning_audio(name, root)
         stills = visuals.read_stills(audio, root)
         drawn = [s for s in (stills.get("shots") if stills else ()) if s.get("file")]
-        if not drawn:
+        if not drawn or run.stop_requested:
             return
-        if run.stop_requested:
-            return
-        run.stage, run.status, run.job_id = "vfx", "Estimating depth & surface normals (4B)…", None
-        ensure_geometry_for_mix(run, owner, session, audio, settings["depth_model"], settings["normal_model"])
-        run.revision += 1
-        if run.stop_requested:
-            return
-        run_vfx_and_layers(run, owner, name, session, body)
+        run_vfx_and_layers(
+            run,
+            owner,
+            name,
+            session,
+            body,
+            geometry_fn=lambda: ensure_geometry_for_mix(
+                run, owner, session, audio, settings["depth_model"], settings["normal_model"]
+            ),
+        )
 
     runs.produce_vfx_layers = produce_vfx_layers
 

@@ -431,6 +431,25 @@ def _load_kandinsky_imagesr(
     )
 
 
+def _load_sam31(
+    supervisor: ModelSupervisor,
+    spec: ModelSpec,
+    _cache_dir: Path | None,
+    _capture_graphs: bool,
+    stamp: Callable[[str], None],
+) -> ManagedModelRunner:
+    from .models.sam31 import SAM31Runner
+
+    opts = spec.options
+    return SAM31Runner.load(
+        spec.model_path,
+        bpe_path=opts.get("bpe_path"),
+        model_id=spec.model_id,
+        device=supervisor.device,
+        stamp=stamp,
+    )
+
+
 def _load_unlimited_svg(
     supervisor: ModelSupervisor,
     spec: ModelSpec,
@@ -617,20 +636,48 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
     ),
     ModelKindDescriptor(
         kind="kandinsky_imagesr",
-        aliases=("kandinskylab/Kandinsky-ImageSR-2.0-Flash", "kandinsky-imagesr-flash", "kandinsky-imagesr"),
+        aliases=(
+            "kandinskylab/Kandinsky-ImageSR-2.0-Flash",
+            "kandinskylab/Kandinsky-ImageSR-2.0",
+            "kandinsky-imagesr-flash",
+            "kandinsky-imagesr-4b",
+            "kandinsky-imagesr",
+        ),
         allows_single_file=True,
         check_complete=_has_single_file_or_dir_weights,
         matches=lambda mid, mdir, _cfg: (
             ("kandinsky" in mid and ("imagesr" in mid or "image_sr" in mid))
             or "kandinsky_imagesr" in str(mdir).lower()
+            or "kandinsky-imagesr" in str(mdir).lower()
         ),
-        estimate_footprint_mib=lambda mdir: (4.5 if "int8" in str(mdir).lower() else 6.0) * 1024.0,
+        estimate_footprint_mib=lambda mdir: (
+            (3.2 if "w4a8" in str(mdir).lower() else 4.5 if "int8" in str(mdir).lower() else 6.0)
+            if "flash" in str(mdir).lower()
+            else (3.8 if "w4a8" in str(mdir).lower() else 5.5 if "int8" in str(mdir).lower() else 9.5)
+        ) * 1024.0,
         signature_options=lambda opts: {
             "precision": str(opts.get("precision", "int8")).lower(),
             "vae_path": _opt_path_str(opts.get("vae_path")),
             "max_batch_size": int(opts.get("max_batch_size", 4)),
         },
         load_runner=_load_kandinsky_imagesr,
+    ),
+    ModelKindDescriptor(
+        kind="sam31",
+        aliases=("Comfy-Org/sam3.1", "sam3.1", "sam31", "sam3.1-multiplex"),
+        allows_single_file=True,
+        check_complete=_has_single_file_or_dir_weights,
+        matches=lambda mid, mdir, _cfg: (
+            "sam3.1" in mid
+            or "sam31" in mid
+            or "sam3.1" in str(mdir).lower()
+            or "sam31" in str(mdir).lower()
+        ),
+        estimate_footprint_mib=lambda _dir: 1.8 * 1024.0,
+        signature_options=lambda opts: {
+            "bpe_path": _opt_path_str(opts.get("bpe_path")),
+        },
+        load_runner=_load_sam31,
     ),
     ModelKindDescriptor(
         kind="wespeaker",

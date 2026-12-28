@@ -1,7 +1,7 @@
 """Unified `h3-serve` FastAPI HTTP + WebSocket gateway (`h3_app.serve.app`).
 
 Exposes OpenAI-compatible and H3 Studio lifecycle, audio, speech, vision, translation,
-and full-duplex WebSocket endpoints across all 22 registered runner kinds sharing a
+and full-duplex WebSocket endpoints across all 23 registered runner kinds sharing a
 single CUDA context and `ModelSupervisor` with `<0.5s` pinned-RAM `/sleep` & `/wake_up`.
 """
 

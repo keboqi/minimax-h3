@@ -62,6 +62,7 @@ H3_SERVE_FAMILIES = frozenset({
     "soundstage_geometry",
     "soundstage_depth",
     "soundstage_normal",
+    "soundstage_sam31",
     "kandinsky_imagesr_flash",
     "unlimited_svg",
     "cohere_transcribe",

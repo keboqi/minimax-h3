@@ -1,11 +1,12 @@
-"""Unified `h3-serve` runner for Kandinsky ImageSR 2.0 Flash (2B DiT + FLUX.1 VAE).
+"""Unified `h3-serve` runner for Kandinsky ImageSR 2.0 (4B & Flash 2B DiT + FLUX.1 VAE).
 
-Keeps the pure-PyTorch Kandinsky ImageSR 2.0 Flash 2B DiT (INT8 ConvRot or BF16) and
-FLUX.1 AutoencoderKL resident in the shared `h3-serve` CUDA context with:
+Keeps the pure-PyTorch Kandinsky ImageSR 2.0 4B (full self-attention, tiled) or Flash 2B
+(31×31 sliding neighborhood attention, full-frame) DiT (INT8 ConvRot, W4A8 ConvRot, or BF16)
+and FLUX.1 AutoencoderKL resident in the shared `h3-serve` CUDA context with:
 - `PinnedBulkLoader` DMA safetensors streaming
 - `DiffusionCohortScheduler` adaptive micro-batching by `(padded_h, padded_w, sigma)`
 - Parallel CPU image decoding & PNG encoding
-- `<0.25s` pinned-RAM `/sleep` & `/wake_up` (preserving INT8 weights and FP32 scales)
+- `<0.25s` pinned-RAM `/sleep` & `/wake_up` (preserving INT8/W4A8 weights and FP32 scales)
 """
 
 from __future__ import annotations
@@ -30,7 +31,10 @@ from h3_app.imaging.kandinsky_imagesr import (
     BAKED_TIMESTEPS,
     DEFAULT_PRECISION,
     compute_sigma,
+    is_4b_variant,
     normalize_precision,
+    variant_footprint_mib,
+    variant_requires_comfy_kitchen,
 )
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.models._common import (
@@ -40,13 +44,49 @@ from h3_app.serve.models._common import (
 from h3_app.serve.sched.cohort import DiffusionCohortScheduler
 
 DEFAULT_KANDINSKY_IMAGESR_MODEL_ID = "kandinskylab/Kandinsky-ImageSR-2.0-Flash"
+DEFAULT_KANDINSKY_IMAGESR_4B_MODEL_ID = "kandinskylab/Kandinsky-ImageSR-2.0"
 FLUX_SCALE_FACTOR = 0.3611
 VAE_TILE_SIZE = 1024
 VAE_TILE_OVERLAP = 128
+IMAGE_TILE_SIZE_4B = 1024
+IMAGE_TILE_OVERLAP_4B = 256
 
 
-def build_models():
-    """Define pure-PyTorch FLUX.1 VAE and Kandinsky ImageSR 2.0 Flash 2B DiT."""
+def _tile_starts(length: int, tile: int, stride: int) -> list[int]:
+    if length <= tile:
+        return [0]
+    starts = list(range(0, length - tile, stride))
+    last = length - tile
+    if not starts or starts[-1] != last:
+        starts.append(last)
+    return starts
+
+
+def _feather_mask(
+    h: int, w: int, *, fade_top: bool, fade_bottom: bool, fade_left: bool, fade_right: bool,
+    overlap: int, device: torch.device,
+) -> torch.Tensor:
+    wy = torch.ones(h, device=device, dtype=torch.float32)
+    wx = torch.ones(w, device=device, dtype=torch.float32)
+    ov_y = min(overlap, h // 2)
+    ov_x = min(overlap, w // 2)
+    if ov_y > 0:
+        ramp = torch.linspace(0.0, 1.0, ov_y + 2, device=device)[1:-1]
+        if fade_top:
+            wy[:ov_y] = ramp
+        if fade_bottom:
+            wy[-ov_y:] = ramp.flip(0)
+    if ov_x > 0:
+        ramp = torch.linspace(0.0, 1.0, ov_x + 2, device=device)[1:-1]
+        if fade_left:
+            wx[:ov_x] = ramp
+        if fade_right:
+            wx[-ov_x:] = ramp.flip(0)
+    return (wy[:, None] * wx[None, :]).unsqueeze(0).unsqueeze(0)
+
+
+def build_kandinsky_models():
+    """Define pure-PyTorch FLUX.1 VAE and Kandinsky ImageSR 2.0 (Flash 2B & 4B) DiTs."""
 
     # --- FLUX.1 AutoencoderKL (exact ae.safetensors key layout) ---
 
@@ -250,38 +290,7 @@ def build_models():
                     weights[:, :, y0:y1, x0:x1] += blend
             return (out / weights.clamp_min(1e-6)).to(z.dtype)
 
-    def _tile_starts(length: int, tile: int, stride: int) -> list[int]:
-        if length <= tile:
-            return [0]
-        starts = list(range(0, length - tile, stride))
-        last = length - tile
-        if not starts or starts[-1] != last:
-            starts.append(last)
-        return starts
-
-    def _feather_mask(
-        h: int, w: int, *, fade_top: bool, fade_bottom: bool, fade_left: bool, fade_right: bool,
-        overlap: int, device: torch.device,
-    ) -> torch.Tensor:
-        wy = torch.ones(h, device=device, dtype=torch.float32)
-        wx = torch.ones(w, device=device, dtype=torch.float32)
-        ov_y = min(overlap, h // 2)
-        ov_x = min(overlap, w // 2)
-        if ov_y > 0:
-            ramp = torch.linspace(0.0, 1.0, ov_y + 2, device=device)[1:-1]
-            if fade_top:
-                wy[:ov_y] = ramp
-            if fade_bottom:
-                wy[-ov_y:] = ramp.flip(0)
-        if ov_x > 0:
-            ramp = torch.linspace(0.0, 1.0, ov_x + 2, device=device)[1:-1]
-            if fade_left:
-                wx[:ov_x] = ramp
-            if fade_right:
-                wx[-ov_x:] = ramp.flip(0)
-        return (wy[:, None] * wx[None, :]).unsqueeze(0).unsqueeze(0)
-
-    # --- Kandinsky ImageSR 2.0 Flash 2B DiT ---
+    # --- Kandinsky ImageSR 2.0 DiT (Flash 2B & Full 4B) ---
 
     def _rope(pos: torch.Tensor, dim: int, theta: float) -> torch.Tensor:
         scale = torch.linspace(0, (dim - 2) / dim, steps=dim // 2, dtype=torch.float64, device=pos.device)
@@ -523,6 +532,134 @@ def build_models():
             out = self.out_layer(visual_embed, time_embed)
             return out[:, :, :t_orig, :h_orig, :w_orig].squeeze(2)
 
+    class _FullSelfAttention(nn.Module):
+        def __init__(self, model_dim: int, head_dim: int):
+            super().__init__()
+            assert model_dim % head_dim == 0
+            self.num_heads = model_dim // head_dim
+            self.head_dim = head_dim
+            self.to_query = nn.Linear(model_dim, model_dim, bias=True)
+            self.to_key = nn.Linear(model_dim, model_dim, bias=True)
+            self.to_value = nn.Linear(model_dim, model_dim, bias=True)
+            self.query_norm = _RMSNorm(head_dim)
+            self.key_norm = _RMSNorm(head_dim)
+            self.out_layer = nn.Linear(model_dim, model_dim, bias=True)
+
+        def forward(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+            q = _apply_rope1(
+                self.query_norm(self.to_query(x).view(*x.shape[:-1], self.num_heads, self.head_dim)),
+                freqs,
+            )
+            k = _apply_rope1(
+                self.key_norm(self.to_key(x).view(*x.shape[:-1], self.num_heads, self.head_dim)),
+                freqs,
+            )
+            v = self.to_value(x).view(*x.shape[:-1], self.num_heads, self.head_dim)
+            out = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+            ).transpose(1, 2).flatten(2)
+            return self.out_layer(out)
+
+    class _FullDecoderBlock(nn.Module):
+        def __init__(self, model_dim: int, ff_dim: int, head_dim: int, num_baked: int):
+            super().__init__()
+            self.visual_modulation_table = nn.Parameter(torch.empty(num_baked, 6 * model_dim))
+            self.xattn_bias_table = nn.Parameter(torch.empty(num_baked, model_dim))
+            self.self_attention_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
+            self.self_attention = _FullSelfAttention(model_dim, head_dim)
+            self.feed_forward_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
+            self.feed_forward = _FeedForward(model_dim, ff_dim)
+
+        def forward(
+            self,
+            visual_embed: torch.Tensor,
+            block_time: torch.Tensor,
+            freqs: torch.Tensor,
+        ) -> torch.Tensor:
+            params = (block_time @ self.visual_modulation_table.to(block_time.dtype)).to(visual_embed.dtype).chunk(2, dim=-1)
+            shift, scale, gate = (t.unsqueeze(1) for t in torch.chunk(params[0], 3, dim=-1))
+            visual_out = torch.addcmul(shift, self.self_attention_norm(visual_embed), scale + 1.0)
+            visual_out = self.self_attention(visual_out, freqs)
+            visual_embed = torch.addcmul(visual_embed, gate, visual_out)
+
+            visual_embed = visual_embed + (
+                block_time @ self.xattn_bias_table.to(block_time.dtype)
+            ).to(visual_embed.dtype).unsqueeze(1)
+
+            shift, scale, gate = (t.unsqueeze(1) for t in torch.chunk(params[1], 3, dim=-1))
+            visual_out = torch.addcmul(shift, self.feed_forward_norm(visual_embed), scale + 1.0)
+            visual_out = self.feed_forward(visual_out)
+            return torch.addcmul(visual_embed, gate, visual_out)
+
+    class KandinskyImageSR4BModel(nn.Module):
+        """Pure-PyTorch Kandinsky ImageSR 2.0 (4B) DiT with full self-attention and baked timesteps."""
+
+        def __init__(
+            self,
+            num_visual_blocks: int,
+            *,
+            model_dim: int = 2560,
+            ff_dim: int = 10240,
+            time_dim: int = 512,
+        ):
+            super().__init__()
+            self.patch_size = (1, 2, 2)
+            self.axes_dims = (32, 48, 48)
+            self.head_dim = 128
+            self.baked_timesteps = BAKED_TIMESTEPS
+            num_baked = len(BAKED_TIMESTEPS)
+            self.time_embed_table = nn.Parameter(torch.empty(num_baked, time_dim))
+            self.visual_embeddings = _VisualEmbeddings(16 * 4, model_dim, self.patch_size)
+            self.visual_transformer_blocks = nn.ModuleList([
+                _FullDecoderBlock(model_dim, ff_dim, self.head_dim, num_baked)
+                for _ in range(num_visual_blocks)
+            ])
+            self.out_layer = _OutLayer(model_dim, time_dim, 16, self.patch_size)
+
+        def _rope_encode_3d(self, t: int, h: int, w: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+            pt, ph, pw = self.patch_size
+            t_len = (t + pt // 2) // pt
+            h_len = (h + ph // 2) // ph
+            w_len = (w + pw // 2) // pw
+            img_ids = torch.zeros((t_len, h_len, w_len, 3), device=device, dtype=dtype)
+            img_ids[:, :, :, 0] += torch.linspace(0, t_len - 1, steps=t_len, device=device, dtype=dtype).reshape(-1, 1, 1)
+            img_ids[:, :, :, 1] += torch.linspace(0, h_len - 1, steps=h_len, device=device, dtype=dtype).reshape(1, -1, 1)
+            img_ids[:, :, :, 2] += torch.linspace(0, w_len - 1, steps=w_len, device=device, dtype=dtype).reshape(1, 1, -1)
+            return _embed_nd(img_ids.reshape(1, -1, 3), self.axes_dims, theta=10000.0).movedim(1, 2)
+
+        def _baked_timestep_weights(self, timestep: torch.Tensor) -> torch.Tensor:
+            grid = torch.tensor(self.baked_timesteps, device=timestep.device, dtype=torch.float32)
+            t = (timestep.float() / 1000.0).clamp(self.baked_timesteps[0], self.baked_timesteps[-1])
+            hi = torch.searchsorted(grid, t).clamp(1, grid.shape[0] - 1)
+            lo = hi - 1
+            w = ((t - grid[lo]) / (grid[hi] - grid[lo])).unsqueeze(1)
+            weights = torch.zeros(t.shape[0], grid.shape[0], device=t.device, dtype=torch.float32)
+            return weights.scatter_(1, lo.unsqueeze(1), 1.0 - w).scatter_(1, hi.unsqueeze(1), w)
+
+        def forward(self, x: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+            if x.ndim == 4:
+                x = x.unsqueeze(2)
+            _b, _c, t_orig, h_orig, w_orig = x.shape
+            pad_h = (2 - (h_orig % 2)) % 2
+            pad_w = (2 - (w_orig % 2)) % 2
+            if pad_h or pad_w:
+                x = F.pad(x.squeeze(2), (0, pad_w, 0, pad_h), mode="replicate").unsqueeze(2)
+
+            freqs = self._rope_encode_3d(t_orig, h_orig, w_orig, device=x.device, dtype=x.dtype)
+            block_time = self._baked_timestep_weights(timestep)
+            time_embed = (block_time @ self.time_embed_table.to(block_time.dtype)).to(x.dtype)
+
+            visual_embed = self.visual_embeddings(x)
+            visual_shape = visual_embed.shape[:-1]
+            visual_embed = visual_embed.flatten(1, -2)
+
+            for block in self.visual_transformer_blocks:
+                visual_embed = block(visual_embed, block_time, freqs)
+
+            visual_embed = visual_embed.reshape(*visual_shape, -1)
+            out = self.out_layer(visual_embed, time_embed)
+            return out[:, :, :t_orig, :h_orig, :w_orig].squeeze(2)
+
     class _ConvRotInt8Linear(nn.Module):
         def __init__(
             self,
@@ -557,8 +694,55 @@ def build_models():
                 convrot_groupsize=self.convrot_groupsize,
             )
 
+    class _AsymW4A8Linear(nn.Module):
+        """Comfy-kitchen W4A8 ConvRot linear wrapper (`ck.w4a8_int8_linear`) with pinned-RAM sleep/wake."""
+
+        def __init__(
+            self,
+            out_features: int,
+            packed_shape: tuple[int, ...],
+            s_rel_shape: tuple[int, ...],
+            s_rel_dtype: torch.dtype,
+            s_channel_shape: tuple[int, ...],
+            *,
+            codebook_shape: tuple[int, ...] | None = None,
+            has_bias: bool = False,
+            group_size: int = 16,
+            convrot_groupsize: int = 256,
+        ):
+            super().__init__()
+            self.group_size = int(group_size)
+            self.convrot_groupsize = int(convrot_groupsize)
+            self.register_buffer("weight", torch.empty(packed_shape, dtype=torch.int8))
+            self.register_buffer("weight_s_rel", torch.empty(s_rel_shape, dtype=s_rel_dtype))
+            self.register_buffer("weight_s_channel", torch.empty(s_channel_shape, dtype=torch.float32))
+            if codebook_shape is not None:
+                self.register_buffer("weight_codebook", torch.empty(codebook_shape, dtype=torch.float32))
+            else:
+                self.register_buffer("weight_codebook", None)
+            if has_bias:
+                self.bias = nn.Parameter(torch.empty((out_features,), dtype=torch.bfloat16))
+            else:
+                self.register_parameter("bias", None)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            import comfy_kitchen as ck
+
+            bias = self.bias.to(x.dtype) if self.bias is not None else None
+            return ck.w4a8_int8_linear(
+                x,
+                self.weight,
+                self.weight_s_rel,
+                self.weight_s_channel,
+                codebook=self.weight_codebook,
+                bias=bias,
+                group_size=self.group_size,
+                convrot_groupsize=self.convrot_groupsize,
+                out_dtype=x.dtype,
+            )
+
     def _prepare_quantized_state_dict(model: nn.Module, state_dict: dict) -> dict:
-        """Replace quantized nn.Linear modules with _ConvRotInt8Linear and strip comfy_quant tags."""
+        """Replace quantized nn.Linear modules with ConvRot INT8 or W4A8 wrappers and strip comfy_quant tags."""
         quant_prefixes: dict[str, dict] = {}
         cleaned: dict = {}
         for key, value in state_dict.items():
@@ -575,26 +759,57 @@ def build_models():
             weight = cleaned.get(f"{prefix}.weight")
             if weight is None or weight.dtype != torch.int8:
                 continue
-            out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
-            has_bias = f"{prefix}.bias" in cleaned
             parts = prefix.split(".")
             parent = model
             for part in parts[:-1]:
                 parent = getattr(parent, part)
-            setattr(
-                parent,
-                parts[-1],
-                _ConvRotInt8Linear(
-                    out_features,
-                    in_features,
-                    has_bias=has_bias,
-                    convrot=bool(meta.get("convrot", True)),
-                    convrot_groupsize=int(meta.get("convrot_groupsize", 256)),
-                ),
-            )
+            orig_mod = getattr(parent, parts[-1], None)
+            fmt = str(meta.get("format") or "").lower()
+            has_bias = f"{prefix}.bias" in cleaned
+            s_rel = cleaned.get(f"{prefix}.weight_s_rel")
+            s_channel = cleaned.get(f"{prefix}.weight_s_channel")
+            if fmt in ("asym_w4a8_int8", "w6a8_int8", "w5a8_int8", "w3a8_int8") or (
+                s_rel is not None and s_channel is not None
+            ):
+                out_features = int(orig_mod.out_features) if isinstance(orig_mod, nn.Linear) else int(weight.shape[0])
+                codebook = cleaned.get(f"{prefix}.weight_codebook")
+                setattr(
+                    parent,
+                    parts[-1],
+                    _AsymW4A8Linear(
+                        out_features,
+                        tuple(weight.shape),
+                        tuple(s_rel.shape) if s_rel is not None else (out_features, 1),
+                        s_rel.dtype if s_rel is not None else torch.float8_e4m3fn,
+                        tuple(s_channel.shape) if s_channel is not None else (out_features,),
+                        codebook_shape=tuple(codebook.shape) if codebook is not None else None,
+                        has_bias=has_bias,
+                        group_size=int(meta.get("group_size", 16)),
+                        convrot_groupsize=int(meta.get("convrot_groupsize", 256)),
+                    ),
+                )
+            else:
+                out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+                setattr(
+                    parent,
+                    parts[-1],
+                    _ConvRotInt8Linear(
+                        out_features,
+                        in_features,
+                        has_bias=has_bias,
+                        convrot=bool(meta.get("convrot", True)),
+                        convrot_groupsize=int(meta.get("convrot_groupsize", 256)),
+                    ),
+                )
         return cleaned
 
-    return FluxAutoencoderKL, KandinskyImageSRFlashModel, _prepare_quantized_state_dict
+    return FluxAutoencoderKL, KandinskyImageSRFlashModel, KandinskyImageSR4BModel, _prepare_quantized_state_dict
+
+
+def build_models():
+    """Backwards-compatible 3-tuple accessor (FluxAutoencoderKL, KandinskyImageSRFlashModel, prepare_quant)."""
+    vae_cls, flash_cls, _full_cls, prepare_quant = build_kandinsky_models()
+    return vae_cls, flash_cls, prepare_quant
 
 
 def wavelet_color_transfer(target: torch.Tensor, reference: torch.Tensor, levels: int = 5) -> torch.Tensor:
@@ -638,6 +853,18 @@ def infer_flash_layout(state_dict: dict) -> tuple[tuple[int, int], ...]:
     )
 
 
+def infer_4b_layout(state_dict: dict) -> tuple[int, int, int]:
+    """Return `(num_blocks, model_dim, ff_dim)` for a Kandinsky ImageSR 2.0 (4B) checkpoint."""
+    count = 0
+    while f"visual_transformer_blocks.{count}.self_attention.to_query.bias" in state_dict:
+        count += 1
+    if count == 0:
+        raise RuntimeError("Checkpoint is missing Kandinsky ImageSR 4B self_attention.to_query weights.")
+    model_dim = int(state_dict["visual_embeddings.in_layer.bias"].shape[0])
+    ff_dim = int(state_dict["visual_transformer_blocks.0.feed_forward.in_layer.weight"].shape[0])
+    return count, model_dim, ff_dim
+
+
 def _load_pil_rgb(source: Path | bytes) -> Image.Image:
     if isinstance(source, Path):
         with Image.open(source) as raw:
@@ -671,7 +898,7 @@ class _UpscaleTask:
 
 
 class KandinskyImageSRRunner:
-    """Resident `h3-serve` runner for Kandinsky ImageSR 2.0 Flash (2B DiT + FLUX.1 VAE)."""
+    """Resident `h3-serve` runner for Kandinsky ImageSR 2.0 (4B & Flash 2B DiT + FLUX.1 VAE)."""
 
     model_id: str = DEFAULT_KANDINSKY_IMAGESR_MODEL_ID
 
@@ -681,6 +908,7 @@ class KandinskyImageSRRunner:
         vae: torch.nn.Module,
         *,
         precision: str = DEFAULT_PRECISION,
+        is_4b: bool | None = None,
         model_id: str = DEFAULT_KANDINSKY_IMAGESR_MODEL_ID,
         device: torch.device | str = "cuda:0",
         dtype: torch.dtype | None = None,
@@ -689,6 +917,7 @@ class KandinskyImageSRRunner:
         self.dit = dit
         self.vae = vae
         self.precision = normalize_precision(precision)
+        self.is_4b = is_4b_variant(self.precision) if is_4b is None else bool(is_4b)
         self.model_id = model_id
         self.device = torch.device(device)
         if dtype is not None:
@@ -724,12 +953,13 @@ class KandinskyImageSRRunner:
             return self._active_requests
 
     def footprint_mib(self) -> float:
-        return 4.5 * 1024.0 if self.precision == "int8" else 6.0 * 1024.0
+        return variant_footprint_mib(self.precision)
 
     def stats(self) -> dict[str, Any]:
         with self._state_lock:
             return {
                 "precision": self.precision,
+                "variant": "4b" if self.is_4b else "flash_2b",
                 "active_requests": int(self._active_requests),
                 "processed_images": int(self._processed_images),
                 "queued_items": int(self._scheduler.queued_count()),
@@ -823,17 +1053,17 @@ class KandinskyImageSRRunner:
         if not vae_file.is_file():
             raise FileNotFoundError(f"Missing FLUX.1 VAE checkpoint: {vae_file}")
 
-        if prec == "int8":
+        if variant_requires_comfy_kitchen(prec):
             try:
                 import comfy_kitchen as _ck  # noqa: F401
             except ImportError as exc:
                 raise RuntimeError(
-                    "Kandinsky ImageSR 2.0 Flash INT8 ConvRot requires comfy-kitchen in the h3-serve environment."
+                    f"Kandinsky ImageSR 2.0 ({prec}) ConvRot requires comfy-kitchen in the h3-serve environment."
                 ) from exc
 
-        FluxAutoencoderKL, KandinskyImageSRFlashModel, prepare_quant = build_models()
+        FluxAutoencoderKL, KandinskyImageSRFlashModel, KandinskyImageSR4BModel, prepare_quant = build_kandinsky_models()
 
-        stamp(f"DMA-streaming Kandinsky ImageSR 2.0 Flash ({prec}) + FLUX.1 VAE")
+        stamp(f"DMA-streaming Kandinsky ImageSR 2.0 ({prec}) + FLUX.1 VAE")
         with PinnedBulkLoader(dev) as bulk:
             _, vae_hdr, _ = bulk.read_header(vae_file)
             vae_sd, _ = bulk.load_tensors_to_device(vae_file, list(vae_hdr.keys()))
@@ -845,9 +1075,19 @@ class KandinskyImageSRRunner:
         vae.eval().to(device=dev, dtype=act_dtype)
         del vae_sd
 
-        layout = infer_flash_layout(dit_sd)
-        model_dim = int(dit_sd["visual_embeddings.in_layer.bias"].shape[0])
-        dit = KandinskyImageSRFlashModel(layout, model_dim=model_dim)
+        if "visual_transformer_blocks.0.self_attention.qkv.bias" in dit_sd:
+            layout = infer_flash_layout(dit_sd)
+            model_dim = int(dit_sd["visual_embeddings.in_layer.bias"].shape[0])
+            dit: nn.Module = KandinskyImageSRFlashModel(layout, model_dim=model_dim)
+            detected_4b = False
+        elif "visual_transformer_blocks.0.self_attention.to_query.bias" in dit_sd:
+            num_blocks, model_dim, ff_dim = infer_4b_layout(dit_sd)
+            dit = KandinskyImageSR4BModel(num_blocks, model_dim=model_dim, ff_dim=ff_dim)
+            detected_4b = True
+        else:
+            raise RuntimeError(
+                f"Unrecognized Kandinsky ImageSR 2.0 checkpoint layout in {dit_file.name}"
+            )
         dit_sd = prepare_quant(dit, dit_sd)
         dit.load_state_dict(dit_sd, strict=True, assign=True)
         dit.eval()
@@ -864,6 +1104,7 @@ class KandinskyImageSRRunner:
             dit,
             vae,
             precision=prec,
+            is_4b=detected_4b,
             model_id=model_id,
             device=dev,
             dtype=act_dtype,
@@ -874,15 +1115,88 @@ class KandinskyImageSRRunner:
         padded_h = task.target_h + task.pad_h
         padded_w = task.target_w + task.pad_w
         pixels = padded_h * padded_w
-        limit = 1 if pixels >= (1536 * 1536) else self.max_batch_size
+        if self.is_4b and (task.target_h > IMAGE_TILE_SIZE_4B or task.target_w > IMAGE_TILE_SIZE_4B):
+            limit = 1
+        else:
+            limit = 1 if pixels >= (1536 * 1536) else self.max_batch_size
         group_key = (padded_h, padded_w, round(task.sigma, 6))
         return group_key, limit, float(pixels)
+
+    def _run_4b_tiled_single(self, ref_t: torch.Tensor, sigma: float) -> torch.Tensor:
+        """Tile a >1024px image into overlapping 1024×1024 tiles with 256px feathered merge (matching ComfyUI 4B)."""
+        _, _, h, w = ref_t.shape
+        tile_sz = IMAGE_TILE_SIZE_4B
+        overlap = IMAGE_TILE_OVERLAP_4B
+        stride = max(64, tile_sz - overlap)
+        ys = _tile_starts(h, tile_sz, stride)
+        xs = _tile_starts(w, tile_sz, stride)
+
+        out = torch.zeros((1, 3, h, w), device=self.device, dtype=torch.float32)
+        weights = torch.zeros((1, 1, h, w), device=self.device, dtype=torch.float32)
+
+        # Group tiles by padded (ph, pw) so equal-sized tiles run in micro-batches.
+        grouped: dict[tuple[int, int], list[tuple[int, int, int, int, torch.Tensor]]] = {}
+        for y0 in ys:
+            y1 = min(h, y0 + tile_sz)
+            for x0 in xs:
+                x1 = min(w, x0 + tile_sz)
+                tile = ref_t[:, :, y0:y1, x0:x1]
+                th, tw = y1 - y0, x1 - x0
+                pw = (8 - (tw % 8)) % 8
+                ph = (8 - (th % 8)) % 8
+                if pw or ph:
+                    tile = F.pad(tile, (0, pw, 0, ph), mode="reflect")
+                grouped.setdefault((th + ph, tw + pw), []).append((y0, y1, x0, x1, tile))
+
+        tile_batch_limit = max(1, min(self.max_batch_size, 2))
+        for _shape, entries in grouped.items():
+            for i in range(0, len(entries), tile_batch_limit):
+                chunk = entries[i : i + tile_batch_limit]
+                enc_batch = torch.cat([(e[4] * 2.0 - 1.0).to(dtype=self.dtype) for e in chunk], dim=0)
+                latent = self.vae.encode_tile(enc_batch)
+                x = (latent * FLUX_SCALE_FACTOR).to(dtype=self.dtype)
+                t_tensor = torch.full((len(chunk),), sigma * 1000.0, device=self.device, dtype=torch.float32)
+                vel = self.dit(x, t_tensor)
+                denoised = (x - sigma * vel).to(dtype=self.dtype)
+                decoded = self.vae.decode_tile((denoised / FLUX_SCALE_FACTOR).to(dtype=self.dtype))
+                decoded_01 = ((decoded.float() + 1.0) * 0.5).clamp(0.0, 1.0)
+                for idx, (y0, y1, x0, x1, _t) in enumerate(chunk):
+                    th, tw = y1 - y0, x1 - x0
+                    blend = _feather_mask(
+                        th, tw,
+                        fade_top=y0 > 0, fade_bottom=y1 < h,
+                        fade_left=x0 > 0, fade_right=x1 < w,
+                        overlap=overlap, device=self.device,
+                    )
+                    out[:, :, y0:y1, x0:x1] += decoded_01[idx : idx + 1, :, :th, :tw] * blend
+                    weights[:, :, y0:y1, x0:x1] += blend
+        return (out / weights.clamp_min(1e-6)).clamp(0.0, 1.0)
 
     @torch.inference_mode()
     def _infer_cohort(self, tasks: list[_UpscaleTask]) -> list[np.ndarray]:
         with self._lock:
             if self._sleeping:
                 raise RuntimeError(f"{self.model_id!r} is sleeping; wake_up() before inference")
+            sigma = float(tasks[0].sigma)
+            if self.is_4b and any(
+                tk.target_h > IMAGE_TILE_SIZE_4B or tk.target_w > IMAGE_TILE_SIZE_4B for tk in tasks
+            ):
+                results: list[np.ndarray] = []
+                for tk in tasks:
+                    ref_t = (
+                        torch.from_numpy(np.ascontiguousarray(tk.ref_np))
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .to(device=self.device, dtype=torch.float32)
+                    )
+                    merged = self._run_4b_tiled_single(ref_t, float(tk.sigma))
+                    colored = wavelet_color_transfer(merged, ref_t)
+                    out_np = colored[0].permute(1, 2, 0).mul(255.0).round().clamp(0, 255).byte().cpu().numpy()
+                    results.append(out_np)
+                with self._state_lock:
+                    self._processed_images += len(tasks)
+                return results
+
             ref_list: list[torch.Tensor] = []
             enc_list: list[torch.Tensor] = []
             for tk in tasks:
@@ -902,14 +1216,13 @@ class KandinskyImageSRRunner:
             enc_batch = torch.cat(enc_list, dim=0)
             latent = self.vae.encode_tiled(enc_batch)
             x = (latent * FLUX_SCALE_FACTOR).to(dtype=self.dtype)
-            sigma = float(tasks[0].sigma)
             t_tensor = torch.full((len(tasks),), sigma * 1000.0, device=self.device, dtype=torch.float32)
             vel = self.dit(x, t_tensor)
             denoised = (x - sigma * vel).to(dtype=self.dtype)
             decoded = self.vae.decode_tiled((denoised / FLUX_SCALE_FACTOR).to(dtype=self.dtype))
             out_batch = ((decoded.float() + 1.0) * 0.5).clamp(0.0, 1.0)
 
-            results: list[np.ndarray] = []
+            results = []
             for idx, tk in enumerate(tasks):
                 out_t = out_batch[idx : idx + 1, :, : tk.target_h, : tk.target_w]
                 colored = wavelet_color_transfer(out_t, ref_list[idx])
@@ -982,12 +1295,17 @@ class KandinskyImageSRRunner:
 
 
 __all__ = [
+    "DEFAULT_KANDINSKY_IMAGESR_4B_MODEL_ID",
     "DEFAULT_KANDINSKY_IMAGESR_MODEL_ID",
     "FLUX_SCALE_FACTOR",
+    "IMAGE_TILE_OVERLAP_4B",
+    "IMAGE_TILE_SIZE_4B",
     "KandinskyImageSRRunner",
     "VAE_TILE_OVERLAP",
     "VAE_TILE_SIZE",
+    "build_kandinsky_models",
     "build_models",
+    "infer_4b_layout",
     "infer_flash_layout",
     "wavelet_color_transfer",
 ]

@@ -1,10 +1,12 @@
 """Create and reuse source-sized SAM 3.1 masks for finished Sound Stage stills."""
 
+import base64
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass
 import json
 import logging
+import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -35,7 +37,10 @@ from h3_app.jobs import check_cancelled
 from h3_models import MODEL_SPECS
 
 
-def prepare(services):
+def prepare(services, runtime=None):
+    if _h3_serve_sam31_available(runtime) is not None:
+        services.models.ensure_model_keys((MODEL,))
+        return
     required = {"SAM3_Detect", "CheckpointLoaderSimple", MASK_OUTPUT_NODE}
     if missing := required.difference(services.execution.object_info()):
         raise H3Error(f"Update ComfyUI and the bundled H3 nodes for SAM 3.1. Missing nodes: {', '.join(sorted(missing))}.")
@@ -255,7 +260,187 @@ def next_custom_id(used_ids: set[str], start: int = 1) -> tuple[str, int]:
     return f"custom_{num}", num + 1
 
 
-def _execute_mask_graph(graph_nodes: dict, client: str, output_folder: Path, services, process_outputs):
+def _h3_serve_sam31_available(runtime) -> Path | None:
+    """Return local SAM 3.1 checkpoint path (or placeholder for remote endpoint) when `h3-serve` SAM 3.1 is usable."""
+    if os.environ.get("H3_SERVE_SAM31", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    if runtime is None or getattr(runtime, "comfy_dir", None) is None or getattr(runtime, "script_dir", None) is None:
+        return None
+    from h3_app.serve.client import H3ServeSettings
+    from h3_gpu import supports_local_gpu
+
+    cfg = H3ServeSettings.from_environment(runtime)
+    spec = MODEL_SPECS[MODEL]
+    ckpt_path = Path(runtime.comfy_dir) / "models" / spec.folder / spec.local_name
+    if cfg.endpoint_url:
+        return ckpt_path
+    if not supports_local_gpu("soundstage_sam31"):
+        return None
+    return ckpt_path if ckpt_path.is_file() else None
+
+
+def _try_execute_mask_graph_h3_serve(
+    graph_nodes: dict,
+    output_folder: Path,
+    services,
+    runtime,
+    process_outputs,
+    *,
+    staged_paths: dict[str, Path] | None = None,
+):
+    """Execute a SAM3_Detect graph directly via unified `h3-serve` (`POST /v1/vision/segment`).
+
+    Returns `(True, result)` when handled by `h3-serve`, or `(False, None)` to fall back to ComfyUI.
+    """
+    ckpt_path = _h3_serve_sam31_available(runtime)
+    if ckpt_path is None:
+        return False, None
+
+    # Map output node -> SAM3_Detect node -> LoadImage node
+    by_image: dict[str, list[tuple[str, dict]]] = {}
+    for out_id, node in graph_nodes.items():
+        if node.get("class_type") != MASK_OUTPUT_NODE:
+            continue
+        masks_ref = (node.get("inputs") or {}).get("masks")
+        if not (isinstance(masks_ref, list) and masks_ref):
+            continue
+        sam_id = str(masks_ref[0])
+        sam_node = graph_nodes.get(sam_id)
+        if not sam_node or sam_node.get("class_type") != "SAM3_Detect":
+            return False, None
+        sam_in = sam_node.get("inputs") or {}
+        img_ref = sam_in.get("image")
+        if not (isinstance(img_ref, list) and img_ref):
+            return False, None
+        img_id = str(img_ref[0])
+        by_image.setdefault(img_id, []).append((str(out_id), sam_in))
+
+    if not by_image:
+        return False, None
+
+    from h3_app.serve.client import shared_h3_serve
+
+    free_gpu = getattr(getattr(services, "execution", None), "free_memory", None)
+    mgr = shared_h3_serve(runtime)
+    mgr.ensure_model_ready(
+        model_id="Comfy-Org/sam3.1",
+        kind="sam31",
+        model_path=ckpt_path,
+        estimated_footprint_mib=1.8 * 1024.0,
+        free_gpu=free_gpu,
+        require_triton=False,
+    )
+
+    output_folder.mkdir(parents=True, exist_ok=True)
+    history_outputs: dict[str, dict] = {}
+    items = list(by_image.items())
+
+    # Resolve all still paths upfront so any missing path falls back cleanly to ComfyUI.
+    resolved_jobs: list[tuple[int, Path, list[tuple[str, dict]]]] = []
+    for img_idx, (img_id, entries) in enumerate(items):
+        load_node = graph_nodes.get(img_id) or {}
+        staged_name = str((load_node.get("inputs") or {}).get("image") or "")
+        img_path = (staged_paths or {}).get(staged_name)
+        if img_path is None or not img_path.is_file():
+            cand = Path(runtime.input_dir) / staged_name
+            img_path = cand if cand.is_file() else Path(staged_name)
+        if not img_path.is_file():
+            return False, None
+        resolved_jobs.append((img_idx, img_path, entries))
+
+    def _run_one_image(job_item: tuple[int, Path, list[tuple[str, dict]]]) -> dict[str, dict]:
+        img_idx, img_path, entries = job_item
+        check_cancelled()
+        queries: list[dict] = []
+        for _out_id, sam_in in entries:
+            text_val = ""
+            cond_ref = sam_in.get("conditioning")
+            if isinstance(cond_ref, list) and cond_ref:
+                clip_node = graph_nodes.get(str(cond_ref[0])) or {}
+                text_val = str((clip_node.get("inputs") or {}).get("text") or "")
+            pos_raw = sam_in.get("positive_coords")
+            neg_raw = sam_in.get("negative_coords")
+            bboxes_raw = sam_in.get("bboxes")
+            if isinstance(bboxes_raw, dict):
+                bboxes_val = [bboxes_raw]
+            elif isinstance(bboxes_raw, list):
+                bboxes_val = bboxes_raw
+            else:
+                bboxes_val = None
+            queries.append({
+                "text": text_val,
+                "bboxes": bboxes_val,
+                "positive_coords": json.loads(pos_raw) if isinstance(pos_raw, str) and pos_raw else pos_raw,
+                "negative_coords": json.loads(neg_raw) if isinstance(neg_raw, str) and neg_raw else neg_raw,
+                "threshold": float(sam_in.get("threshold", 0.5)),
+                "refine_iterations": int(sam_in.get("refine_iterations", 2)),
+                "individual_masks": bool(sam_in.get("individual_masks", True)),
+            })
+
+        resp = mgr.post_json(
+            "/v1/vision/segment",
+            {
+                "model": "Comfy-Org/sam3.1",
+                "image": base64.b64encode(img_path.read_bytes()).decode("ascii"),
+                "queries": queries,
+            },
+            timeout=getattr(runtime, "generation_timeout", 600),
+        )
+        if int(resp.status_code) >= 400:
+            raise H3Error(f"h3-serve SAM 3.1 failed (HTTP {resp.status_code}): {resp.text[:400]}")
+        data = resp.json()
+        q_results = data.get("results") or []
+        if len(q_results) != len(entries):
+            raise H3Error(f"h3-serve SAM 3.1 returned {len(q_results)} results for {len(entries)} queries.")
+        local_outputs: dict[str, dict] = {}
+        for q_idx, ((out_id, _sam_in), q_res) in enumerate(zip(entries, q_results)):
+            assets = []
+            for m_idx, b64_png in enumerate(q_res.get("masks_png_base64") or []):
+                fname = f"sam31_{img_idx}_{q_idx}_{m_idx}.png"
+                (output_folder / fname).write_bytes(base64.b64decode(b64_png))
+                assets.append({"filename": fname})
+            local_outputs[out_id] = {"images": assets}
+        return local_outputs
+
+    try:
+        if len(resolved_jobs) > 1:
+            workers = min(4, len(resolved_jobs))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-sam31-dispatch") as pool:
+                futures = [pool.submit(copy_context().run, _run_one_image, item) for item in resolved_jobs]
+                pending = set(futures)
+                while pending:
+                    check_cancelled()
+                    _, pending = wait(pending, timeout=0.25)
+                for fut in futures:
+                    history_outputs.update(fut.result())
+        else:
+            history_outputs.update(_run_one_image(resolved_jobs[0]))
+        return True, process_outputs(history_outputs)
+    finally:
+        if output_folder.is_dir():
+            for asset in output_folder.glob("*.png"):
+                asset.unlink(missing_ok=True)
+            try:
+                output_folder.rmdir()
+            except OSError:
+                pass
+
+
+def _execute_mask_graph(
+    graph_nodes: dict,
+    client: str,
+    output_folder: Path,
+    services,
+    process_outputs,
+    *,
+    runtime=None,
+    staged_paths: dict[str, Path] | None = None,
+):
+    handled, res = _try_execute_mask_graph_h3_serve(
+        graph_nodes, output_folder, services, runtime, process_outputs, staged_paths=staged_paths,
+    )
+    if handled:
+        return res
     try:
         prompt = services.execution.submit_prompt(graph_nodes, client)
         for _ in services.execution.poll_comfy_progress(prompt, graph_nodes):
@@ -317,7 +502,10 @@ def segment(path, labels, services, runtime, *, clicks=None, refine_roles: bool 
                 saved.replace(manifest)
         return regions
 
-    return _execute_mask_graph(graph, client, output_folder, services, build_regions)
+    return _execute_mask_graph(
+        graph, client, output_folder, services, build_regions,
+        runtime=runtime, staged_paths={staged: Path(path)},
+    )
 
 
 def describe(region, depth=None, *, is_person: bool = False):
@@ -589,7 +777,10 @@ def segment_new_regions(
                 tmp_file.replace(dest_file)
         return created, id_map, skipped
 
-    return _execute_mask_graph(graph.nodes, client, output_folder, services, collect_new_regions)
+    return _execute_mask_graph(
+        graph.nodes, client, output_folder, services, collect_new_regions,
+        runtime=runtime, staged_paths={staged: Path(path)},
+    )
 
 
 def render_regions_preview(
@@ -949,6 +1140,7 @@ def _segment_batch(jobs, services, runtime, *, verify_masks, api_key, min_verify
     graph = Graph()
     checkpoint = graph.add("CheckpointLoaderSimple", ckpt_name=MODEL_SPECS[MODEL].local_name)
     use_bboxes = _sam_supports_bboxes(services)
+    staged_paths: dict[str, Path] = {}
     callbacks = {}
     results = [None] * len(jobs)
     for index, job in enumerate(jobs):
@@ -957,11 +1149,31 @@ def _segment_batch(jobs, services, runtime, *, verify_masks, api_key, min_verify
         stem = f"shot_{index}_" if len(jobs) > 1 else ""
         try:
             callbacks[index] = _add_grounded_still(job, services, graph, checkpoint, prefix, stem, output_folder,
-                                                   use_bboxes, verify_masks, min_verify_prob, api_key, max_regions)
+                                                   use_bboxes, verify_masks, min_verify_prob, api_key, max_regions,
+                                                   staged_paths=staged_paths)
         except (H3Error, OSError) as exc:
             results[index] = exc
 
     def collect(outputs):
+        if len(callbacks) > 1:
+            def _run_cb(item):
+                idx, cb = item
+                check_cancelled()
+                try:
+                    return idx, cb(outputs)
+                except (H3Error, OSError) as exc:
+                    return idx, exc
+
+            with ThreadPoolExecutor(max_workers=min(4, len(callbacks)), thread_name_prefix="h3-sam31-post") as pool:
+                futures = [pool.submit(copy_context().run, _run_cb, item) for item in callbacks.items()]
+                pending = set(futures)
+                while pending:
+                    check_cancelled()
+                    _, pending = wait(pending, timeout=0.25)
+                for fut in futures:
+                    idx, val = fut.result()
+                    results[idx] = val
+            return results
         for index, callback in callbacks.items():
             check_cancelled()
             try:
@@ -973,7 +1185,10 @@ def _segment_batch(jobs, services, runtime, *, verify_masks, api_key, min_verify
     if not callbacks:
         return results
     try:
-        return _execute_mask_graph(graph.nodes, client, output_folder, services, collect)
+        return _execute_mask_graph(
+            graph.nodes, client, output_folder, services, collect,
+            runtime=runtime, staged_paths=staged_paths,
+        )
     except (H3Error, OSError) as exc:
         check_cancelled()
         # Retry a rejected combined graph individually, without repeating any VLM requests.
@@ -987,7 +1202,7 @@ def _segment_batch(jobs, services, runtime, *, verify_masks, api_key, min_verify
 
 
 def _add_grounded_still(job, services, graph, checkpoint, prefix, stem, output_folder, use_bboxes,
-                        verify_masks, min_verify_prob, api_key, max_regions):
+                        verify_masks, min_verify_prob, api_key, max_regions, *, staged_paths=None):
     path, proposals = job.path, job.proposals
     mask_revision = uuid4().hex
     folder = path.parent
@@ -997,6 +1212,8 @@ def _add_grounded_still(job, services, graph, checkpoint, prefix, stem, output_f
         width, height = source_img.size
     enriched_proposals = _enrich_proposals_with_cross_excludes(proposals)
     staged = services.media.stage_file(str(path), "soundstage_masks", reuse=True)
+    if staged_paths is not None:
+        staged_paths[staged] = Path(path)
     source_node = graph.add("LoadImage", image=staged)
     node_plan = _add_hybrid_proposal_nodes(
         graph, source_node, checkpoint, prefix, enriched_proposals, width, height, use_bboxes=use_bboxes, stem=stem
@@ -1218,14 +1435,86 @@ def _fallback(job, services, runtime, refine_roles, api_key, on_status=None):
 SAM_GRAPH_STILLS = 2
 
 
-def segment_stills(requests, services, runtime, *, writer, api_key, verify_masks, refine_roles, on_status=None):
-    """Overlap one worker's next two VLM calls with SAM on the generation thread."""
+def start_grounding_prefetch(requests, *, writer, runtime, on_status=None, max_workers: int = 4):
+    """Start VLM region grounding in a background thread pool so it overlaps with GPU depth/normal estimation."""
+    req_list = list(requests)
+    if not req_list:
+        return None, []
+    pool = ThreadPoolExecutor(max_workers=min(max_workers, len(req_list)), thread_name_prefix="soundstage-grounding")
+    futures = [
+        pool.submit(copy_context().run, _ground_still, *request, writer, runtime, on_status=on_status)
+        for request in req_list
+    ]
+    return pool, futures
+
+
+def segment_stills(
+    requests,
+    services,
+    runtime,
+    *,
+    writer,
+    api_key,
+    verify_masks,
+    refine_roles,
+    on_status=None,
+    prefetched_grounding=None,
+):
+    """Overlap parallel VLM grounding calls with SAM 3.1 batch segmentation."""
+    batch_window = 6 if _h3_serve_sam31_available(runtime) is not None else SAM_GRAPH_STILLS
+
+    if prefetched_grounding is not None:
+        pool, all_futures = prefetched_grounding
+        try:
+            for start in range(0, len(all_futures), batch_window):
+                batch = all_futures[start : start + batch_window]
+                jobs = []
+                results = [None] * len(batch)
+                for index, future in enumerate(batch):
+                    check_cancelled()
+                    try:
+                        while not wait([future], timeout=0.25).done:
+                            check_cancelled()
+                        jobs.append((index, future.result()))
+                    except (H3Error, OSError) as exc:
+                        results[index] = exc
+                grounded = [(index, job) for index, job in jobs if job.proposals]
+                if grounded:
+                    if on_status:
+                        on_status(f"Running SAM 3.1 on {len(grounded)} still(s)…")
+                    values = _segment_batch(
+                        [job for _, job in grounded],
+                        services,
+                        runtime,
+                        verify_masks=verify_masks,
+                        api_key=api_key,
+                    )
+                    for (index, _), value in zip(grounded, values):
+                        results[index] = value
+                for index, job in jobs:
+                    if job.proposals:
+                        continue
+                    check_cancelled()
+                    try:
+                        if job.fallback_reason:
+                            results[index] = _fallback(job, services, runtime, refine_roles, api_key, on_status)
+                        else:
+                            results[index] = segment_grounded(job.path, [], services, runtime, cache_labels=job.labels)
+                    except (H3Error, OSError) as exc:
+                        results[index] = exc
+                for result in results:
+                    yield result
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+        return
+
     pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="soundstage-grounding")
     queue = []
     pending = iter(requests)
 
     def prefetch():
-        while len(queue) < max(SAM_GRAPH_STILLS, 4):
+        while len(queue) < batch_window:
             request = next(pending, None)
             if request is None:
                 break

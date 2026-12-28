@@ -593,15 +593,9 @@ class MediaFinishingMixin:
             )
             if kandinsky_img:
                 from h3_gpu import comfy_enabled, supports_local_gpu
-                from h3_models import KANDINSKY_IMAGESR_FLASH_DIT_KEYS
 
                 if not comfy_enabled() and supports_local_gpu("kandinsky_imagesr_flash"):
                     dit_key = KANDINSKY_IMAGESR_MODEL_CHOICES[kandinsky_model]
-                    if dit_key not in KANDINSKY_IMAGESR_FLASH_DIT_KEYS:
-                        raise H3Error(
-                            "Local Workshop GPU supports Kandinsky ImageSR 2.0 Flash (2B). "
-                            "Select a Flash 2B model choice or run 4B on Studio GPU."
-                        )
                     from h3_app.imaging import kandinsky_imagesr as local_kandinsky
 
                     if force_offload:
@@ -611,18 +605,14 @@ class MediaFinishingMixin:
                         from h3_app.gpu_runtime import release_local_gpu_workers
 
                         release_local_gpu_workers()
-                    precision_map = {
-                        "kandinsky_imagesr_flash_int8": "int8",
-                        "kandinsky_imagesr_flash_bf16": "bf16",
-                    }
-                    precision = precision_map.get(dit_key)
+                    precision = local_kandinsky.DIT_KEY_TO_PRECISION.get(dit_key)
                     if precision is None:
                         raise H3Error(
-                            f"{kandinsky_model} requires Studio GPU (ComfyUI). "
-                            "Select Flash 2B INT8 ConvRot or Flash 2B BF16 on local Workshop GPU."
+                            f"{kandinsky_model} is not supported on local Workshop GPU."
                         )
+                    label = local_kandinsky.variant_label(precision)
                     yield self.gallery_media_progress_result(
-                        f"Running {family} locally on GPU (Flash 2B {precision.upper()}) · creativity {creativity_level}"
+                        f"Running {family} locally on GPU ({label}) · creativity {creativity_level}"
                     )
                     output_token = uuid.uuid4().hex
                     runtime = self._runtime()
@@ -641,7 +631,7 @@ class MediaFinishingMixin:
                         "source": source.name,
                         "source_resolution": f"{source_width}×{source_height}",
                         "target_resolution": f"{target_width}×{target_height}",
-                        "model": f"Kandinsky ImageSR 2.0 Flash (2B {precision.upper()} · Local GPU)",
+                        "model": f"{label} · Local GPU",
                         "method": option,
                         "creativity": creativity_level,
                     }
@@ -978,12 +968,6 @@ class MediaFinishingMixin:
 
                 if not comfy_enabled() and supports_local_gpu("kandinsky_imagesr_flash"):
                     from h3_app.catalog import KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X
-
-                    if model_choice not in (KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X):
-                        raise H3Error(
-                            f"{model_choice} requires Studio GPU (ComfyUI). "
-                            "Select Kandinsky ImageSR Flash 2x or 4x on local Workshop GPU."
-                        )
                     from h3_app.imaging import kandinsky_imagesr as local_kandinsky
 
                     if force_offload:
@@ -1000,10 +984,16 @@ class MediaFinishingMixin:
                         )
                         for slot_key, path in kandinsky_staged
                     ]
+                    local_prec = (
+                        "int8"
+                        if model_choice in (KANDINSKY_IMAGESR_FLASH_2X, KANDINSKY_IMAGESR_FLASH_4X)
+                        else "4b_int8"
+                    )
                     out_map = local_kandinsky.upscale_images(
                         resolved_sources,
                         scale=float(INPUT_IMAGE_KANDINSKY_SCALES[model_choice]),
                         creativity=float(KANDINSKY_IMAGESR_DEFAULT_CREATIVITY),
+                        precision=local_prec,
                         runtime=runtime,
                         free_gpu=None,
                         output_dir=Path(runtime.output_dir) / "h3" / "input_upscale",

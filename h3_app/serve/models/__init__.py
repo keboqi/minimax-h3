@@ -23,6 +23,7 @@ from .qwen_aligner import QwenForcedAlignTextProcessor, QwenForcedAlignerConfig,
 from .qwen_asr import QwenASRConfig, QwenASRModelRunner
 from .qwen_voice import QwenVoiceConfig, QwenVoiceDesignRunner
 from .s2pro import S2ProEngineConfig, S2ProModelRunner
+from .sam31 import SAM31DetectModel, SAM31Query, SAM31Runner
 from .sr_corrnet import SRCorrNetRunner
 from .stable_audio3 import StableAudio3Runner, T5GemmaTextEncoder
 from .unlimited_svg import UnlimitedSVGConfig, UnlimitedSVGRunner
@@ -64,6 +65,9 @@ __all__ = [
     "RegisteredVoice",
     "S2ProEngineConfig",
     "S2ProModelRunner",
+    "SAM31DetectModel",
+    "SAM31Query",
+    "SAM31Runner",
     "SRCorrNetRunner",
     "StableAudio3Runner",
     "T5GemmaTextEncoder",
