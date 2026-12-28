@@ -226,6 +226,7 @@ class _S2ProRequest:
     repetition_penalty: float
     seed: int | None
     stream_queue: queue.Queue[torch.Tensor | BaseException | None] | None = None
+    stream_chunk_frames: int | None = None
     cancel_event: threading.Event | None = None
     done_event: threading.Event = field(default_factory=threading.Event)
     result_codes: torch.Tensor | None = None  # [num_codebooks, T_out] CPU int64
@@ -1192,7 +1193,7 @@ class S2ProModelRunner:
             return
         total = len(stream.frames)
         unstreamed = total - stream.streamed_count
-        stride = 40 if stream.streamed_count == 0 else 45
+        stride = stream.req.stream_chunk_frames or (40 if stream.streamed_count == 0 else 45)
         if (not final and unstreamed < stride) or unstreamed <= 0:
             if final:
                 q.put(None)
@@ -1415,6 +1416,7 @@ class S2ProModelRunner:
         seed: int | None,
         stream_queue: queue.Queue[torch.Tensor | BaseException | None] | None,
         cancel_event: threading.Event | None,
+        stream_chunk_frames: int | None = None,
     ) -> _S2ProRequest:
         clean = str(text or "")
         if not clean.strip():
@@ -1448,6 +1450,7 @@ class S2ProModelRunner:
             repetition_penalty=max(1.0, float(repetition_penalty)),
             seed=int(seed) if (seed is not None and int(seed) >= 0) else None,
             stream_queue=stream_queue,
+            stream_chunk_frames=stream_chunk_frames,
             cancel_event=cancel_event,
         )
         self._req_queue.put(req)
@@ -1514,10 +1517,14 @@ class S2ProModelRunner:
         seed: int | None = None,
         overlap_tokens: int = 20,
         crossfade_samples: int = 512,
+        stream_chunk_frames: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[np.ndarray]:
         """Yield float32 `44.1 kHz` waveform chunks as Fast-AR code chunks arrive (causal overlap-crossfade)."""
         stream_q: queue.Queue[torch.Tensor | BaseException | None] = queue.Queue()
+        if stream_chunk_frames is not None and stream_chunk_frames < 1:
+            raise ValueError("stream_chunk_frames must be positive")
+        completed = False
         with self._state_lock:
             self._active_count += 1
         try:
@@ -1531,6 +1538,7 @@ class S2ProModelRunner:
                 repetition_penalty=repetition_penalty,
                 seed=seed,
                 stream_queue=stream_q,
+                stream_chunk_frames=stream_chunk_frames,
                 cancel_event=cancel_event,
             )
             retained: torch.Tensor | None = None
@@ -1538,6 +1546,7 @@ class S2ProModelRunner:
             while True:
                 item = stream_q.get()
                 if item is None:
+                    completed = True
                     if prev_tail is not None and prev_tail.size > 0:
                         yield prev_tail
                     break
@@ -1557,12 +1566,13 @@ class S2ProModelRunner:
                 if fresh.size == 0:
                     continue
                 if prev_tail is not None and prev_tail.size > 0:
-                    xf = min(crossfade_samples, prev_tail.size, fresh.size)
+                    # Blend the same time interval re-decoded with new context.
+                    # Consuming the start of fresh would lose samples at every boundary.
+                    xf = min(crossfade_samples, prev_tail.size, drop_samples)
                     if xf > 0:
                         alpha = np.linspace(0.0, 1.0, xf, endpoint=False, dtype=np.float32)
-                        blended = prev_tail[-xf:] * (1.0 - alpha) + fresh[:xf] * alpha
+                        blended = prev_tail[-xf:] * (1.0 - alpha) + wav[drop_samples - xf : drop_samples] * alpha
                         head = np.concatenate((prev_tail[:-xf], blended), axis=0) if prev_tail.size > xf else blended
-                        fresh = fresh[xf:]
                         if head.size > 0:
                             yield head
                     else:
@@ -1574,7 +1584,7 @@ class S2ProModelRunner:
                 else:
                     prev_tail = fresh
         finally:
-            if cancel_event is not None:
+            if not completed and cancel_event is not None:
                 cancel_event.set()
             with self._state_lock:
                 self._active_count -= 1

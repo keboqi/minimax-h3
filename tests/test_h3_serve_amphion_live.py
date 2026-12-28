@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+import threading
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import numpy as np
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -16,6 +20,8 @@ from h3_app.podcast.amphion_server_wrapper import ThinkerSamplingConfig
 from h3_app.serve.app import build_h3_serve_app
 from h3_app.serve.memory import ModelSupervisor
 from h3_app.serve.models.amphion_live import AmphionLiveRunner
+from h3_app.serve.models.amphion_talker import AmphionTalkerBridge
+from h3_app.serve.models.s2pro import FRAME_LENGTH, S2ProModelRunner, _ActiveStream
 from h3_app.serve.registry import ModelSpec, infer_model_kind, register_model_spec
 
 
@@ -171,3 +177,74 @@ def test_amphion_live_load_sleep_wake_and_websocket(tmp_path: Path) -> None:
         assert "reply.done" in seen
         assert "stats" in seen
         ws.send_text(json.dumps({"type": "session.end"}))
+
+
+def test_amphion_s2pro_stream_drains_before_reply_done() -> None:
+    # Exercise the real chunk scheduler, crossfade, bridge and WebSocket with a
+    # synthetic codec. Use 48 kHz here so every output sample can be accounted for.
+    class SpeechRunner(S2ProModelRunner):
+        sample_rate = 48000
+
+        def __init__(self):
+            self._state_lock = threading.Lock()
+            self._active_count = 0
+            self.boundaries = []
+
+        def _submit_request(self, **kwargs):
+            stream = _ActiveStream(req=SimpleNamespace(**kwargs), slot=0, pos=0, rng=None)
+            for i in range(25):
+                stream.frames.append(torch.tensor([i]))
+                self._maybe_emit_stream_chunk(stream, final=False)
+                if stream.streamed_count == i + 1:
+                    self.boundaries.append(i + 1)
+            self._maybe_emit_stream_chunk(stream, final=True)
+
+        def _decode_codes_to_audio(self, codes):
+            return np.repeat(codes[0].numpy().astype(np.float32) / 32, FRAME_LENGTH)
+
+    speech = SpeechRunner()
+    lease = SimpleNamespace(runner=speech, release=lambda: None)
+    supervisor = SimpleNamespace(registered_models=lambda: ["s2-pro"], acquire_lease=lambda _: lease)
+    runner = SimpleNamespace(
+        talker=AmphionTalkerBridge(supervisor=supervisor),
+        sampling_cfg=ThinkerSamplingConfig(),
+        encode_fn=lambda _: [],
+        generate_turn=lambda *args, **kwargs: {"text": "Hello", "tokens": 1},
+    )
+    events = []
+    audio = bytearray()
+
+    class Socket:
+        async def accept(self):
+            self.finished = asyncio.Event()
+
+        async def receive(self):
+            if not events:
+                events.append("trigger")
+                return {"text": '{"type":"turn.trigger"}'}
+            await self.finished.wait()
+            return {"type": "websocket.disconnect"}
+
+        async def send_text(self, data):
+            events.append(json.loads(data)["type"])
+            if events[-1] in {"stats", "error"}:
+                self.finished.set()
+
+        async def send_bytes(self, data):
+            events.append("pcm")
+            audio.extend(data)
+
+    async def run():
+        await asyncio.wait_for(AmphionLiveRunner.handle_realtime_websocket(runner, Socket()), timeout=5)
+
+    asyncio.run(run())
+    assert speech.boundaries == [12, 24]
+    assert events[-3:] == ["pcm", "reply.done", "stats"]
+    expected = np.repeat(np.arange(25) * 1024, FRAME_LENGTH)
+    np.testing.assert_array_equal(np.frombuffer(audio, dtype="<i2"), expected)
+
+    cancel = threading.Event()
+    stream = speech.synthesize_stream(text="Hello", cancel_event=cancel, stream_chunk_frames=12)
+    next(stream)
+    stream.close()
+    assert cancel.is_set()

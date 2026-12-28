@@ -326,6 +326,8 @@ class AmphionTalkerBridge:
                             text=clean,
                             references=refs,
                             max_new_tokens=max_tok,
+                            # ~557 ms at 44.1 kHz, enough for three 160 ms PCM patches.
+                            stream_chunk_frames=12,
                             cancel_event=cancel_event,
                         ):
                             arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
