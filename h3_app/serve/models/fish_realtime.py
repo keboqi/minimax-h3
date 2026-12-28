@@ -38,7 +38,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..codecs.modded_dac import decode_audio_bytes_mono
+from ..audio_io import decode_audio_bytes_mono
 from ..io import PinnedBulkLoader
 from ._qwen35 import Qwen35Backbone
 from ..kernels.moe import bf16_moe_forward, dequantize_nvfp4_reference, nvfp4_moe_forward, route_topk_renorm

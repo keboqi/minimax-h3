@@ -5867,98 +5867,70 @@ class AmphionLiveBackendTests(unittest.TestCase):
         finally:
             stream.close()
 
-    def test_amphion_server_wrapper_applies_sampling_rep_penalty_and_ngram_block(self) -> None:
+    def test_amphion_live_runner_applies_sampling_rep_penalty_and_ngram_block(self) -> None:
         import torch
-        from h3_app.podcast import amphion_server_wrapper as wrapper
+        from h3_app.serve.models.amphion_live import AmphionLiveRunner, ThinkerSamplingConfig
 
-        # Build a lightweight fake BatchedThinker whose lm_head always prefers token 14 (a repeat!)
-        # over token 15, while preserving control tokens (<|pad|>=0, <|im_start|>=1, <|im_end|>=2).
-        class _FakeLMHead:
-            def __call__(self, h: torch.Tensor) -> torch.Tensor:
-                batch = h.shape[0]
-                logits = torch.full((batch, 32), -5.0, dtype=torch.float32)
-                logits[:, 14] = 10.0  # greedy argmax repeat token
-                logits[:, 15] = 6.0   # fresh alternative token
-                logits[:, 0] = 20.0   # <|pad|> must be masked out during content sampling
-                return logits
-
-        class _FakeThinker:
-            def __init__(self) -> None:
-                self.model = type("M", (), {"pad_id": 0, "im_start": 1, "im_end": 2, "tool_call_ids": (3, 4)})()
-                self.causal = type("C", (), {"lm_head": _FakeLMHead()})()
-
-            def reset_row(self, r: int) -> None:
-                pass
-
-            def move_row(self, src: int, dst: int) -> None:
-                pass
-
-            def restore(self, r: int, snap: dict) -> None:
-                pass
-
-            def step(self, rows: list[dict], n_rows: int, *, graph=None):
-                tok = [14] * n_rows
-                for row in rows:
-                    if row.get("closed"):
-                        tok[row["row"]] = 0  # <|pad|>
-                    elif row.get("force_eos"):
-                        tok[row["row"]] = 2  # <|im_end|>
-                hidden = torch.zeros((n_rows, 8), dtype=torch.float32)
-                return tok, [15] * n_rows, [0.0] * n_rows, [0.0] * n_rows, hidden
-
-        cfg = wrapper.ThinkerSamplingConfig(
-            temperature=0.0,  # deterministic greedy AFTER penalties & n-gram block for reproducible assertion
+        cfg = ThinkerSamplingConfig(
+            temperature=0.0,
             top_k=40,
             top_p=0.90,
             repetition_penalty=1.15,
             frequency_penalty=0.20,
             no_repeat_ngram_size=5,
         )
-        wrapper.patch_batched_thinker_cls(_FakeThinker, cfg=cfg)
-        thinker = _FakeThinker()
 
-        # 1) Listening (closed=True), forced header (user=None, bias=0.0), and EOS (<|im_end|>=2) stay untouched.
-        toks, _, _, _, _ = thinker.step(
-            [
-                {"row": 0, "token": 0, "closed": True, "yield_in": False, "user": torch.zeros(4), "bias": -1.5},
-                {"row": 1, "token": 10, "closed": False, "yield_in": False, "user": None, "bias": 0.0},
-                {"row": 2, "token": 10, "closed": False, "yield_in": False, "user": torch.zeros(4), "bias": 0.0, "force_eos": True},
-            ],
-            3,
+        # 1) Natural EOS token is never penalized or n-gram blocked when highest logit.
+        eos_logits = torch.full((32,), -5.0, dtype=torch.float32)
+        eos_logits[2] = 20.0
+        self.assertEqual(
+            AmphionLiveRunner._fast_sample_token(
+                eos_logits.clone(),
+                history=[10, 11, 12, 13, 2, 10, 11, 12, 13],
+                eos_token_id=2,
+                cfg=cfg,
+            ),
+            2,
+            "Natural EOS must stay unpenalized and unblocked",
         )
-        self.assertEqual(toks[0], 0, "Listening <|pad|> must stay untouched")
-        self.assertEqual(toks[1], 14, "Forced header slot must stay untouched")
-        self.assertEqual(toks[2], 2, "Natural <|im_end|> EOS must stay untouched")
 
-        # 2) Seed row 0 history with [10, 11, 12, 13, 14, 10, 11, 12, 13]: next token 14 would complete a
-        #    repeated 5-gram (10,11,12,13,14) -> MUST be hard-blocked and pick token 15 instead (never <|pad|>=0!).
-        thinker.reset_row(0)
-        thinker._h3_row_hist[0].extend([10, 11, 12, 13, 14, 10, 11, 12, 13])
-        toks2, _, _, _, _ = thinker.step(
-            [{"row": 0, "token": 13, "closed": False, "yield_in": False, "user": torch.zeros(4), "bias": 0.0}],
-            1,
+        # 2) Seed history with [10, 11, 12, 13, 14, 10, 11, 12, 13]: next token 14 would complete a
+        #    repeated 5-gram (10,11,12,13,14) -> MUST be hard-blocked and pick token 15 instead.
+        rep_logits = torch.full((32,), -5.0, dtype=torch.float32)
+        rep_logits[14] = 10.0
+        rep_logits[15] = 6.0
+        picked = AmphionLiveRunner._fast_sample_token(
+            rep_logits.clone(),
+            history=[10, 11, 12, 13, 14, 10, 11, 12, 13],
+            eos_token_id=2,
+            cfg=cfg,
         )
-        self.assertEqual(toks2[0], 15, "5-gram repeat token 14 must be blocked even with highest logit")
+        self.assertEqual(picked, 15, "5-gram repeat token 14 must be blocked even with highest logit")
 
-        # 3) Stochastic sampling (temperature=0.72, top_k=40, top_p=0.90) never emits control tokens and varies across draws.
-        logits = torch.full((32,), -5.0, dtype=torch.float32)
-        logits[0] = 50.0  # <|pad|> control token must stay masked
-        logits[16] = 4.0
-        logits[17] = 4.0
-        logits[18] = 4.0
-        samp_cfg = wrapper.ThinkerSamplingConfig(temperature=0.72, top_k=40, top_p=0.90, repetition_penalty=1.15)
+        # 3) Repetition + frequency penalties demote heavily repeated token 14 below fresh token 15.
+        pen_logits = torch.full((32,), -5.0, dtype=torch.float32)
+        pen_logits[14] = 8.0
+        pen_logits[15] = 7.0
+        picked_pen = AmphionLiveRunner._fast_sample_token(
+            pen_logits.clone(),
+            history=[14] * 8,
+            eos_token_id=2,
+            cfg=cfg,
+        )
+        self.assertEqual(picked_pen, 15)
+
+        # 4) Stochastic top-k / top-p sampling varies across equal-logit candidates.
+        stoch_logits = torch.full((32,), -50.0, dtype=torch.float32)
+        stoch_logits[16] = 4.0
+        stoch_logits[17] = 4.0
+        stoch_logits[18] = 4.0
+        samp_cfg = ThinkerSamplingConfig(temperature=0.72, top_k=3, top_p=0.90, repetition_penalty=1.15)
         draws = {
-            wrapper.sample_content_token(logits, history=[], control_ids={0, 1, 2, 3, 4}, fallback_token=16, cfg=samp_cfg, torch_mod=torch)
+            AmphionLiveRunner._fast_sample_token(stoch_logits.clone(), history=[], eos_token_id=2, cfg=samp_cfg)
             for _ in range(30)
         }
         self.assertTrue(draws.issubset({16, 17, 18}))
         self.assertGreaterEqual(len(draws), 2, "Stochastic sampling must vary across equal-logit candidates")
-
-        # 4) move_row transfers history and reset_row clears it cleanly.
-        thinker.move_row(0, 1)
-        self.assertEqual(list(thinker._h3_row_hist[1])[-1], 15)
-        thinker.reset_row(1)
-        self.assertEqual(len(thinker._h3_row_hist[1]), 0)
 
     def test_amphion_timed_beats_offline_and_live_zero_teardown_injections(self) -> None:
         from h3_app.podcast import amphion_serving

@@ -6,6 +6,7 @@ import base64
 import io
 import json
 from pathlib import Path
+from unittest import skipUnless
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -158,6 +159,20 @@ def _patch_tiny_sam_config(monkeypatch) -> None:
         return c
 
     monkeypatch.setattr(UnlimitedSVGConfig, "from_json", _wrapped)
+
+
+@skipUnless(torch.cuda.is_available(), "CUDA required")
+def test_direct_cuda_load_without_triton_uses_eager_decode(tmp_path: Path, monkeypatch) -> None:
+    _patch_tiny_sam_config(monkeypatch)
+    monkeypatch.setattr("h3_app.serve.kernels.paged_attn.HAS_TRITON", False)
+    model_dir = _build_synthetic_unlimited_svg_dir(tmp_path / "Unlimited-SVG")
+    runner = UnlimitedSVGRunner.load(model_dir, device="cuda:0", dtype=torch.float32)
+    try:
+        assert not runner.capture_graphs
+        assert not runner._graphs.captured
+        assert torch.isfinite(runner._decode_step(1, 0, 0)).all()
+    finally:
+        runner.stop()
 
 
 def test_unlimited_svg_load_forward_and_sleep_wake_parity(tmp_path: Path, monkeypatch) -> None:

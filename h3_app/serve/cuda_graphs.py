@@ -163,22 +163,39 @@ class TokenGraphs(DecodeGraphs):
         self._dtypes = (torch.long, torch.int32, position_dtype, torch.int32)
         self._padding = (0, 0, -1, 0)
         self._inputs: dict[int, tuple[torch.Tensor, ...]] = {}
+        self._staging: dict[int, tuple[torch.Tensor, ...]] = {}
 
     def clear(self) -> None:
         super().clear()
         self._inputs.clear()
+        self._staging.clear()
 
     def capture_tokens(self, sizes: tuple[int, ...], make_forward: Callable[[int], TokenForward]) -> None:
         device = self.pool.device
         if device.type != "cuda":
             return
+        use_pin = torch.cuda.is_available()
+
+        def _alloc_staging(size: int, dtype: torch.dtype, pad: int) -> torch.Tensor:
+            buf = torch.full((size,), pad, dtype=dtype, device="cpu")
+            if use_pin:
+                try:
+                    return buf.pin_memory()
+                except RuntimeError:
+                    return buf
+            return buf
 
         def build(size: int) -> dict[str, Callable[[], torch.Tensor]]:
             inputs = tuple(
                 torch.full((size,), pad, dtype=dtype, device=device)
                 for dtype, pad in zip(self._dtypes, self._padding)
             )
+            staging = tuple(
+                _alloc_staging(size, dtype, pad)
+                for dtype, pad in zip(self._dtypes, self._padding)
+            )
             self._inputs[size] = inputs
+            self._staging[size] = staging
             forward = make_forward(size)
             return {"decode": lambda: forward(*inputs)}
 
@@ -198,6 +215,10 @@ class TokenGraphs(DecodeGraphs):
         if size is None:
             inputs = [torch.tensor(v, dtype=dt, device=self.pool.device) for v, dt in zip(values, self._dtypes)]
             return eager(*inputs)
-        for dest, data, pad in zip(self._inputs[size], values, self._padding):
-            dest.copy_(torch.tensor(data + [pad] * (size - count), dtype=dest.dtype))
+        for dest, cpu_buf, data, pad in zip(self._inputs[size], self._staging[size], values, self._padding):
+            arr = cpu_buf.numpy()
+            arr[:count] = data
+            if size > count:
+                arr[count:] = pad
+            dest.copy_(cpu_buf, non_blocking=cpu_buf.is_pinned())
         return self.replay(size)[:count]

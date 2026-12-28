@@ -11,7 +11,6 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from ..http_utils import (
     GatewayContext,
-    decode_inline_audio_field,
     parse_multipart_form_data,
 )
 
@@ -60,31 +59,15 @@ def register_audio_routes(app: FastAPI, ctx: GatewayContext) -> None:
                 params["_clips"] = clips_resolved
                 audio_source = b""
             else:
-                raw_path = str(body.get("audio_path") or "").strip()
-                raw_b64 = str(body.get("audio") or "").strip()
-                if raw_path:
-                    p = Path(raw_path)
-                    if not ctx.media_policy.is_allowed(p):
-                        return JSONResponse(
-                            status_code=403,
-                            content={"error": {"message": "audio_path is outside allowed_media_dir"}},
-                        )
-                    if not p.is_file():
-                        return JSONResponse(
-                            status_code=400,
-                            content={"error": {"message": f"audio_path does not exist: {raw_path}"}},
-                        )
-                    audio_source = p.resolve()
-                elif raw_b64:
-                    try:
-                        audio_source = decode_inline_audio_field(raw_b64)
-                    except Exception as exc:
-                        return JSONResponse(status_code=400, content={"error": {"message": f"Invalid base64 audio: {exc}"}})
-                else:
-                    return JSONResponse(
-                        status_code=400,
-                        content={"error": {"message": "JSON request requires `audio_path`, base64 `audio`, or `clips`"}},
-                    )
+                audio_source, err_resp = ctx.resolve_media_source(
+                    body,
+                    "JSON request",
+                    path_keys=("audio_path",),
+                    b64_keys=("audio",),
+                    kind_noun="audio",
+                )
+                if err_resp is not None:
+                    return err_resp
         elif "multipart/form-data" in ctype:
             try:
                 raw_body = await request.body()

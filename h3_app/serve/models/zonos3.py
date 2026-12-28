@@ -36,7 +36,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..codecs.modded_dac import decode_audio_bytes_mono, encode_pcm16_wav
+from ..audio_io import decode_audio_bytes_mono, encode_pcm16_wav
 from ..codecs.zac1 import (
     ZONOS3_FRAME_RATE,
     ZONOS3_SAMPLE_RATE,

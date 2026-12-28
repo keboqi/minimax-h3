@@ -15,7 +15,6 @@ import numpy as np
 from h3_app.audio import pcm as audio_pcm, transcribe as audio_transcribe
 from h3_app.dubbing import (
     cohere_transcribe,
-    cohere_transcribe_worker as worker_mod,
     pipeline,
     voices,
 )
@@ -39,23 +38,23 @@ def _tone_wav(path: Path, seconds: float = 2.0, rate: int = 16000) -> Path:
 
 class CohereWorkerHelpersTests(unittest.TestCase):
     def test_language_resolution_covers_all_14_and_rejects_unsupported(self):
-        for code, name in worker_mod.LANGUAGES.items():
-            self.assertEqual(worker_mod.resolve_language(code), (code, True))
-            self.assertEqual(worker_mod.resolve_language(name), (code, True))
-        self.assertEqual(worker_mod.resolve_language("en-US"), ("en", True))
-        self.assertEqual(worker_mod.resolve_language("zh_CN"), ("zh", True))
-        self.assertEqual(worker_mod.resolve_language("Mandarin"), ("zh", True))
-        self.assertEqual(worker_mod.resolve_language("jp"), ("ja", True))
+        for code, name in cohere_transcribe.LANGUAGES.items():
+            self.assertEqual(cohere_transcribe.parse_language(code), (code, True))
+            self.assertEqual(cohere_transcribe.parse_language(name), (code, True))
+        self.assertEqual(cohere_transcribe.parse_language("en-US"), ("en", True))
+        self.assertEqual(cohere_transcribe.parse_language("zh_CN"), ("zh", True))
+        self.assertEqual(cohere_transcribe.parse_language("Mandarin"), ("zh", True))
+        self.assertEqual(cohere_transcribe.parse_language("jp"), ("ja", True))
         for auto in ("", "Auto", "Auto-detect", "unknown", None):
-            self.assertEqual(worker_mod.resolve_language(auto), (None, True))
+            self.assertEqual(cohere_transcribe.parse_language(auto), (None, True))
         for unsupported in ("Russian", "ru", "Hindi", "Thai", "Cantonese"):
-            self.assertEqual(worker_mod.resolve_language(unsupported), (None, False))
+            self.assertEqual(cohere_transcribe.parse_language(unsupported), (None, False))
 
     def test_transcript_mode_validation(self):
-        self.assertEqual(worker_mod.normalize_transcript_mode(None), "verbatim")
-        self.assertEqual(worker_mod.normalize_transcript_mode("CLEAN"), "clean")
+        self.assertEqual(cohere_transcribe.validate_transcript_mode(None), "verbatim")
+        self.assertEqual(cohere_transcribe.validate_transcript_mode("CLEAN"), "clean")
         with self.assertRaises(ValueError):
-            worker_mod.normalize_transcript_mode("fast")
+            cohere_transcribe.validate_transcript_mode("fast")
 
     def test_word_chunks_normalization_and_segment_grouping(self):
         chunks = [
@@ -65,7 +64,7 @@ class CohereWorkerHelpersTests(unittest.TestCase):
             {"text": "Second", "timestamp": (2.5, 2.9)},
             {"text": "line!", "timestamp": (2.95, 3.4)},
         ]
-        words = worker_mod.normalize_word_chunks(chunks, offset=10.0, duration_limit=13.3)
+        words = cohere_transcribe.normalize_word_chunks(chunks, offset=10.0, duration_limit=13.3)
         self.assertEqual(
             words,
             [
@@ -75,7 +74,7 @@ class CohereWorkerHelpersTests(unittest.TestCase):
                 {"text": "line!", "start": 12.95, "end": 13.3},
             ],
         )
-        segments = worker_mod.words_to_segments(words)
+        segments = cohere_transcribe.words_to_segments(words)
         self.assertEqual(
             segments,
             [
@@ -90,38 +89,38 @@ class CohereWorkerHelpersTests(unittest.TestCase):
             {"text": "好", "start": 0.3, "end": 0.5},
             {"text": "。", "start": 0.5, "end": 0.55},
         ]
-        self.assertEqual(worker_mod.words_to_segments(words), [{"start": 0.1, "end": 0.55, "text": "你好。"}])
-        self.assertEqual(worker_mod.join_chunk_texts(["你好。", "世界。"], "zh"), "你好。世界。")
-        self.assertEqual(worker_mod.join_chunk_texts(["你好。", "世界。"], None), "你好。世界。")
-        self.assertEqual(worker_mod.join_chunk_texts(["Hello.", "World."], "en"), "Hello. World.")
+        self.assertEqual(cohere_transcribe.words_to_segments(words), [{"start": 0.1, "end": 0.55, "text": "你好。"}])
+        self.assertEqual(cohere_transcribe.join_chunk_texts(["你好。", "世界。"], "zh"), "你好。世界。")
+        self.assertEqual(cohere_transcribe.join_chunk_texts(["你好。", "世界。"], None), "你好。世界。")
+        self.assertEqual(cohere_transcribe.join_chunk_texts(["Hello.", "World."], "en"), "Hello. World.")
 
     def test_weights_ready_requires_all_checkpoint_files(self):
         with TemporaryDirectory() as tmp:
             models = Path(tmp)
-            self.assertFalse(worker_mod.weights_ready(models))
-            root = worker_mod.bundle_dir(models)
-            for rel in worker_mod.REQUIRED_FILES:
+            self.assertFalse(cohere_transcribe.weights_ready(models))
+            root = cohere_transcribe.bundle_dir(models)
+            for rel in cohere_transcribe.REQUIRED_FILES:
                 target = root / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(b"ok")
-            self.assertTrue(worker_mod.weights_ready(models))
+            self.assertTrue(cohere_transcribe.weights_ready(models))
 
     def test_requirements_repo_and_revision_pins(self):
-        self.assertEqual(COHERE_TRANSCRIBE_HF_REPO, worker_mod.MODEL_ID)
-        self.assertEqual(COHERE_TRANSCRIBE_HF_REVISION, worker_mod.MODEL_REVISION)
+        self.assertEqual(COHERE_TRANSCRIBE_HF_REPO, cohere_transcribe.MODEL_ID)
+        self.assertEqual(COHERE_TRANSCRIBE_HF_REVISION, cohere_transcribe.MODEL_REVISION)
 
     def test_merge_spans_and_language_inference_for_auto_detect(self):
         self.assertEqual(
-            worker_mod.merge_spans([(0.1, 1.0), (1.2, 2.0), (2.8, 4.0)], 0.35),
+            cohere_transcribe.merge_spans([(0.1, 1.0), (1.2, 2.0), (2.8, 4.0)], 0.35),
             [(0.1, 2.0), (2.8, 4.0)],
         )
-        self.assertEqual(worker_mod.infer_language_from_text("こんにちは世界"), "Japanese")
-        self.assertEqual(worker_mod.infer_language_from_text("안녕하세요 반갑습니다"), "Korean")
-        self.assertEqual(worker_mod.infer_language_from_text("今天天气很好"), "Chinese")
-        self.assertEqual(worker_mod.infer_language_from_text("This is the test and they have been there."), "English")
-        self.assertEqual(worker_mod.infer_language_from_text("¿Dónde está todo esto para nosotros?"), "Spanish")
-        self.assertEqual(worker_mod.infer_language_from_text("Das ist nicht für sie und wir sind hier."), "German")
-        self.assertEqual(worker_mod.infer_language_from_text("12345"), "")
+        self.assertEqual(cohere_transcribe.infer_language_from_text("こんにちは世界"), "Japanese")
+        self.assertEqual(cohere_transcribe.infer_language_from_text("안녕하세요 반갑습니다"), "Korean")
+        self.assertEqual(cohere_transcribe.infer_language_from_text("今天天气很好"), "Chinese")
+        self.assertEqual(cohere_transcribe.infer_language_from_text("This is the test and they have been there."), "English")
+        self.assertEqual(cohere_transcribe.infer_language_from_text("¿Dónde está todo esto para nosotros?"), "Spanish")
+        self.assertEqual(cohere_transcribe.infer_language_from_text("Das ist nicht für sie und wir sind hier."), "German")
+        self.assertEqual(cohere_transcribe.infer_language_from_text("12345"), "")
 
     def test_worker_transcribe_batches_chunks_and_shifts_word_offsets(self):
         from unittest.mock import MagicMock

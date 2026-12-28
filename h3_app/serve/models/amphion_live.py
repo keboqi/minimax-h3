@@ -22,6 +22,7 @@ import base64
 from collections import deque
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -32,8 +33,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-from h3_app.podcast.amphion_server_wrapper import ThinkerSamplingConfig, sample_content_token
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
     PAGE_SIZE,
@@ -71,6 +70,71 @@ from h3_app.serve.models.amphion_talker import (
 )
 
 DEFAULT_AMPHION_LIVE_MODEL_ID = "AmphionLive/AmphionLive-1.0-9B"
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+class ThinkerSamplingConfig:
+    """Sampling & anti-repetition parameters applied to AmphionLive Thinker content tokens."""
+
+    def __init__(
+        self,
+        *,
+        temperature: float = 0.72,
+        top_k: int = 40,
+        top_p: float = 0.90,
+        repetition_penalty: float = 1.15,
+        frequency_penalty: float = 0.18,
+        no_repeat_ngram_size: int = 5,
+        history_window: int = 512,
+        penalty_window: int = 384,
+    ) -> None:
+        self.temperature = max(0.0, float(temperature))
+        self.top_k = max(0, int(top_k))
+        self.top_p = max(0.05, min(1.0, float(top_p)))
+        self.repetition_penalty = max(1.0, float(repetition_penalty))
+        self.frequency_penalty = max(0.0, float(frequency_penalty))
+        self.no_repeat_ngram_size = max(0, int(no_repeat_ngram_size))
+        self.history_window = max(32, int(history_window))
+        self.penalty_window = max(32, min(self.history_window, int(penalty_window)))
+
+    @classmethod
+    def from_env(cls) -> "ThinkerSamplingConfig":
+        return cls(
+            temperature=_env_float("H3_AMPHION_TEMPERATURE", 0.72),
+            top_k=_env_int("H3_AMPHION_TOP_K", 40),
+            top_p=_env_float("H3_AMPHION_TOP_P", 0.90),
+            repetition_penalty=_env_float("H3_AMPHION_REPETITION_PENALTY", 1.15),
+            frequency_penalty=_env_float("H3_AMPHION_FREQUENCY_PENALTY", 0.18),
+            no_repeat_ngram_size=_env_int("H3_AMPHION_NO_REPEAT_NGRAM", 5),
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return (
+            self.temperature > 0.0
+            or self.repetition_penalty > 1.0
+            or self.frequency_penalty > 0.0
+            or self.no_repeat_ngram_size >= 2
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -977,40 +1041,43 @@ class AmphionLiveRunner:
     ) -> int:
         """Single-sync GPU-native sampler avoiding full-vocab clones and multi-sync loops."""
         vocab_size = int(logits.shape[-1])
-        # Apply repetition / frequency penalties in-place on only the unique generated tokens (<= max_gen).
-        if history and (cfg.repetition_penalty != 1.0 or cfg.frequency_penalty != 0.0):
+        # Apply repetition / frequency penalties in-place over the recent penalty_window.
+        if history and (cfg.repetition_penalty > 1.0 or cfg.frequency_penalty > 0.0):
+            pen_hist = history[-cfg.penalty_window :] if len(history) > cfg.penalty_window else history
             counts: dict[int, int] = {}
-            for tid in history:
+            for tid in pen_hist:
                 if 0 <= tid < vocab_size and tid != eos_token_id:
                     counts[tid] = counts.get(tid, 0) + 1
             if counts:
                 idx = torch.tensor(list(counts.keys()), dtype=torch.long, device=logits.device)
                 vals = logits.index_select(0, idx)
-                if cfg.repetition_penalty != 1.0:
+                if cfg.repetition_penalty > 1.0:
                     rp = float(cfg.repetition_penalty)
                     vals = torch.where(vals > 0.0, vals / rp, vals * rp)
-                if cfg.frequency_penalty != 0.0:
+                if cfg.frequency_penalty > 0.0:
                     cnt_t = torch.tensor(list(counts.values()), dtype=vals.dtype, device=logits.device)
                     vals = vals - float(cfg.frequency_penalty) * cnt_t
                 logits.index_copy_(0, idx, vals)
 
-        # No-repeat n-gram blocking (only a handful of banned IDs at most).
+        # Exact n-gram blocking over history_window.
         n = int(cfg.no_repeat_ngram_size)
         if n >= 2 and len(history) >= n - 1:
-            prefix = tuple(history[-(n - 1) :])
-            banned: list[int] = []
-            limit = len(history) - n + 1
-            for i in range(limit):
-                if tuple(history[i : i + n - 1]) == prefix:
-                    nxt = history[i + n - 1]
-                    if 0 <= nxt < vocab_size and nxt != eos_token_id:
-                        banned.append(nxt)
-            if banned:
-                logits.index_fill_(
-                    0,
-                    torch.tensor(banned, dtype=torch.long, device=logits.device),
-                    float("-inf"),
-                )
+            ngram_hist = history[-cfg.history_window :] if len(history) > cfg.history_window else history
+            if len(ngram_hist) >= n - 1:
+                prefix = tuple(ngram_hist[-(n - 1) :])
+                banned: list[int] = []
+                limit = len(ngram_hist) - n + 1
+                for i in range(limit):
+                    if tuple(ngram_hist[i : i + n - 1]) == prefix:
+                        nxt = ngram_hist[i + n - 1]
+                        if 0 <= nxt < vocab_size and nxt != eos_token_id:
+                            banned.append(nxt)
+                if banned:
+                    logits.index_fill_(
+                        0,
+                        torch.tensor(banned, dtype=torch.long, device=logits.device),
+                        float("-inf"),
+                    )
 
         temp = float(cfg.temperature)
         if temp <= 0.0:
@@ -1557,4 +1624,5 @@ __all__ = [
     "AmphionLiveConfig",
     "AmphionLiveRunner",
     "DEFAULT_AMPHION_LIVE_MODEL_ID",
+    "ThinkerSamplingConfig",
 ]

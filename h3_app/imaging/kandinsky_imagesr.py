@@ -1,24 +1,25 @@
-"""Unified `h3-serve` client wrapper for Kandinsky ImageSR 2.0 Flash (2B) without ComfyUI.
+"""Unified `h3-serve` client and weight layout for Kandinsky ImageSR 2.0 Flash (2B) without ComfyUI.
 
 Runs through the shared single-process `h3-serve` daemon (`POST /v1/vision/upscale`) so switching
 between ImageSR, ASR, TTS, and SVG vectorization reuses a single CUDA context with `<0.5s`
 pinned-RAM `/sleep` and `/wake_up`. Weights are stored under `<comfy_dir>/models` using the
 same filenames as ComfyUI Studio (`diffusion_models/kandinsky_imagesr_2.0_flash_bf16.safetensors`
-and `vae/ae.safetensors`).
+or `Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors`, and `vae/ae.safetensors`).
 """
 
 from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Sequence
+import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 import uuid
 
 from h3_app.errors import H3Error
-from h3_app.imaging import kandinsky_imagesr_worker as layout
 from h3_app.workers.resident import RequestFailed
 from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
 
@@ -26,20 +27,126 @@ LABEL = "Kandinsky ImageSR 2.0 Flash"
 FAMILY = "kandinsky_imagesr_flash"
 LOAD_HEADROOM_MIB = 7 * 1024
 
+DIT_VARIANTS: dict[str, tuple[str, str, str, str]] = {
+    "int8": (
+        "kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot",
+        "b20680de1a5f756a0fa0c4f25683c656460263e2",
+        "Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors",
+        "Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors",
+    ),
+    "bf16": (
+        "kandinskylab/Kandinsky-ImageSR-2.0-Flash",
+        "18fa6a871d88c80bc02c92cfe36e8d8eaf98bff6",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "kandinsky_imagesr_2.0_flash_bf16.safetensors",
+    ),
+}
+DEFAULT_PRECISION = "int8"
+
+VAE_REPO = "Comfy-Org/Lumina-Image-2"
+VAE_REVISION = "5b072540ef86570fecb8249c505f23d5bdeb88cd"
+VAE_REMOTE_FILE = "split_files/vae/ae.safetensors"
+VAE_LOCAL_NAME = "ae.safetensors"
+
+BAKED_TIMESTEPS: tuple[float, ...] = (
+    0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1,
+    0.118, 0.134, 0.15, 0.17, 0.18, 0.1885, 0.207, 0.21, 0.2255, 0.244,
+    0.27, 0.278, 0.3, 0.312, 0.346, 0.38,
+)
+
+IMAGESR_CREATIVITY: dict[int, tuple[float, ...]] = {
+    1: (0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118),
+    2: (0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.3),
+    4: (0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38),
+}
+
 __all__ = [
+    "BAKED_TIMESTEPS",
+    "DEFAULT_PRECISION",
+    "DIT_VARIANTS",
     "FAMILY",
+    "IMAGESR_CREATIVITY",
     "LABEL",
     "RequestFailed",
+    "VAE_LOCAL_NAME",
+    "VAE_REMOTE_FILE",
+    "VAE_REPO",
+    "VAE_REVISION",
+    "compute_sigma",
+    "dit_path",
+    "download",
     "loaded_models",
+    "log_dir",
+    "models_dir",
+    "normalize_precision",
     "release_for_job",
     "stop",
     "upscale_images",
     "upscale_images_via_h3_serve",
+    "vae_path",
+    "weights_ready",
 ]
 
 _STATE_LOCK = threading.Lock()
 _LOADED_MODELS: set[str] = set()
 _LAST_RUNTIME = None
+
+
+def normalize_precision(precision: str | None) -> str:
+    clean = str(precision or DEFAULT_PRECISION).strip().lower()
+    return clean if clean in DIT_VARIANTS else DEFAULT_PRECISION
+
+
+def dit_path(models_dir: Path, precision: str = DEFAULT_PRECISION) -> Path:
+    _, _, _, local_name = DIT_VARIANTS[normalize_precision(precision)]
+    return Path(models_dir) / "diffusion_models" / local_name
+
+
+def vae_path(models_dir: Path) -> Path:
+    return Path(models_dir) / "vae" / VAE_LOCAL_NAME
+
+
+def weights_ready(models_dir: Path, precision: str = DEFAULT_PRECISION) -> bool:
+    dit = dit_path(models_dir, precision)
+    vae = vae_path(models_dir)
+    return dit.is_file() and dit.stat().st_size > 1_000_000 and vae.is_file() and vae.stat().st_size > 1_000_000
+
+
+def compute_sigma(scale: float, creativity: float) -> float:
+    """Exact ``KandinskyImageSRScheduler`` single-step starting sigma."""
+    s = min(max(float(scale), 1.0), 4.0)
+    c = min(max(float(creativity), 0.0), 8.0)
+    low = 1 if s < 2.0 else 2
+    blend = math.log2(s / low)
+    levels = [a + (b - a) * blend for a, b in zip(IMAGESR_CREATIVITY[low], IMAGESR_CREATIVITY[low * 2])]
+    idx = min(int(c), len(levels) - 2)
+    return float(levels[idx] + (levels[idx + 1] - levels[idx]) * (c - idx))
+
+
+def download(models_dir: str, precision: str = DEFAULT_PRECISION) -> None:
+    """Download Kandinsky ImageSR 2.0 Flash DiT (INT8 ConvRot or BF16) and FLUX.1 VAE into ``models_dir``."""
+    from huggingface_hub import hf_hub_download
+
+    prec = normalize_precision(precision)
+    dit_repo, dit_rev, dit_remote, _ = DIT_VARIANTS[prec]
+    root = Path(models_dir)
+    targets = (
+        (dit_repo, dit_rev, dit_remote, dit_path(root, prec)),
+        (VAE_REPO, VAE_REVISION, VAE_REMOTE_FILE, vae_path(root)),
+    )
+    for repo_id, revision, filename, dest in targets:
+        if dest.is_file() and dest.stat().st_size > 1_000_000:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cached = hf_hub_download(repo_id=repo_id, filename=filename, revision=revision)
+        tmp = dest.with_name(dest.name + ".part")
+        try:
+            shutil.copyfile(cached, tmp)
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+    if not weights_ready(root, prec):
+        raise RuntimeError(f"Kandinsky ImageSR 2.0 Flash ({prec}) download finished without required model files.")
 
 
 def log_dir(runtime) -> Path:
@@ -93,10 +200,10 @@ def _has_comfy_kitchen(python: Path) -> bool:
 
 def _validate_precision(precision: str | None) -> str:
     resolved_prec = str(precision or "").strip().lower()
-    if resolved_prec not in layout.DIT_VARIANTS:
+    if resolved_prec not in DIT_VARIANTS:
         raise H3Error(
             f"Unsupported Kandinsky ImageSR 2.0 Flash precision: {precision!r}. "
-            f"Choose one of: {', '.join(sorted(layout.DIT_VARIANTS))}."
+            f"Choose one of: {', '.join(sorted(DIT_VARIANTS))}."
         )
     return resolved_prec
 
@@ -109,7 +216,7 @@ def _ensure_weights(
     report: Callable[[str], None] | None = None,
 ) -> None:
     models = models_dir(runtime)
-    if layout.weights_ready(models, precision):
+    if weights_ready(models, precision):
         return
     if report is not None:
         report(f"Downloading Kandinsky ImageSR 2.0 Flash 2B ({precision.upper()}) + FLUX.1 VAE weights…")
@@ -124,7 +231,7 @@ def _ensure_weights(
             os.environ["HF_TOKEN"] = token
         os.environ["HF_HUB_OFFLINE"] = "0"
         os.environ["TRANSFORMERS_OFFLINE"] = "0"
-        layout.download(str(models), precision)
+        download(str(models), precision)
     finally:
         for k, prev in prev_env.items():
             if prev is None:
@@ -170,7 +277,7 @@ def upscale_images(
     *,
     scale: float = 2.0,
     creativity: float = 4.0,
-    precision: str = layout.DEFAULT_PRECISION,
+    precision: str = DEFAULT_PRECISION,
     runtime,
     free_gpu: Callable[[], object] | None = None,
     hf_token: str | None = None,
@@ -217,8 +324,8 @@ def upscale_images(
         JOBS.add_gpu_claim_hook(release_for_job)
 
     models = models_dir(runtime)
-    dit_file = layout.dit_path(models, resolved_prec)
-    vae_file = layout.vae_path(models)
+    dit_file = dit_path(models, resolved_prec)
+    vae_file = vae_path(models)
     model_id = f"{DEFAULT_KANDINSKY_IMAGESR_MODEL_ID}:{resolved_prec}"
     mgr.ensure_model_ready(
         model_id=model_id,

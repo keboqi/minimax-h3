@@ -327,6 +327,23 @@ def _build_synthetic_qwen_asr_checkpoint(root: Path, *, seed: int = 11) -> Path:
 
 
 class TestQwenASRH3Serve(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_direct_cuda_load_without_triton_uses_eager_decode(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td, patch("h3_app.serve.kernels.paged_attn.HAS_TRITON", False):
+            ckpt = _build_synthetic_qwen_asr_checkpoint(Path(td) / "asr")
+            runner = QwenASRModelRunner.load(
+                ckpt, device="cuda:0", dtype=torch.float32, max_streams=1,
+                max_context_tokens=512, initial_kv_pages=16, start_worker=False,
+                encode_fn=lambda _: [10], decode_fn=lambda _: "",
+            )
+            try:
+                self.assertFalse(runner.capture_graphs)
+                self.assertFalse(runner._graphs.captured)
+            finally:
+                runner.stop()
+
     def test_output_parser_and_chunking(self) -> None:
         lang, txt = parse_asr_output("language English<asr_text>Hello world!")
         self.assertEqual((lang, txt), ("English", "Hello world!"))

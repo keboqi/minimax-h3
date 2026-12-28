@@ -14,7 +14,6 @@ from ..http_utils import (
     GatewayContext,
     ModelKindMismatchError,
     NO_AUDIO_FRAMES,
-    decode_inline_audio_field,
     float_wav_to_pcm16_bytes,
     parse_multipart_form_data,
 )
@@ -147,13 +146,17 @@ def register_speech_routes(app: FastAPI, ctx: GatewayContext) -> None:
                     params = body
             except Exception as exc:
                 return JSONResponse(status_code=400, content={"error": {"message": f"Invalid JSON: {exc}"}})
-            if params.get("audio_path"):
-                p = Path(str(params["audio_path"])).resolve()
-                if not ctx.media_policy.is_allowed(p) or not p.is_file():
-                    return JSONResponse(status_code=400, content={"error": {"message": f"Invalid audio_path: {p}"}})
-                audio_bytes = p.read_bytes()
-            elif params.get("audio"):
-                audio_bytes = decode_inline_audio_field(str(params["audio"]))
+            if params.get("audio_path") or params.get("audio"):
+                src, err_resp = ctx.resolve_media_source(
+                    params,
+                    "Voice creation",
+                    path_keys=("audio_path",),
+                    b64_keys=("audio",),
+                    kind_noun="audio",
+                )
+                if err_resp is not None:
+                    return err_resp
+                audio_bytes = src.read_bytes() if isinstance(src, Path) else src
 
         if not audio_bytes:
             return JSONResponse(status_code=400, content={"error": {"message": "Voice creation requires audio sample"}})

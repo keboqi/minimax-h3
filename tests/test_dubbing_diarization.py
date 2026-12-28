@@ -17,7 +17,6 @@ from h3_app.audio import speakers as voice_library, transcribe as audio_transcri
 from h3_app.dubbing import (
     cohere_transcribe,
     diarization,
-    diarization_worker,
     pipeline,
     session as sessions,
     tools,
@@ -61,7 +60,7 @@ class TestDiarizationWorkerHelpers(unittest.TestCase):
             {"start": 2.5, "end": 6.0, "speaker": "SPEAKER_01"},
             {"start": 5.5, "end": 8.0, "speaker": "SPEAKER_02"},
         ]
-        overlaps = diarization_worker.detect_overlaps(turns)
+        overlaps = diarization.detect_overlaps(turns)
         self.assertEqual(
             overlaps,
             [
@@ -69,9 +68,9 @@ class TestDiarizationWorkerHelpers(unittest.TestCase):
                 {"start": 5.5, "end": 6.0, "speakers": ["SPEAKER_01", "SPEAKER_02"]},
             ],
         )
-        solo_0 = diarization_worker.solo_spans_for(turns, "SPEAKER_00", overlaps)
-        solo_1 = diarization_worker.solo_spans_for(turns, "SPEAKER_01", overlaps)
-        solo_2 = diarization_worker.solo_spans_for(turns, "SPEAKER_02", overlaps)
+        solo_0 = diarization.solo_spans_for(turns, "SPEAKER_00", overlaps)
+        solo_1 = diarization.solo_spans_for(turns, "SPEAKER_01", overlaps)
+        solo_2 = diarization.solo_spans_for(turns, "SPEAKER_02", overlaps)
         self.assertEqual(solo_0, [(0.0, 2.5)])
         self.assertEqual(solo_1, [(4.0, 5.5)])
         self.assertEqual(solo_2, [(6.0, 8.0)])
@@ -81,7 +80,7 @@ class TestDiarizationWorkerHelpers(unittest.TestCase):
             {"start": 0.0, "end": 3.0, "speaker": "SPEAKER_00"},
             {"start": 2.0, "end": 5.0, "speaker": "SPEAKER_01"},
         ]
-        excl = diarization_worker.derive_exclusive_turns(turns)
+        excl = diarization.derive_exclusive_turns(turns)
         self.assertEqual(
             excl,
             [
@@ -95,7 +94,7 @@ class TestDiarizationWorkerHelpers(unittest.TestCase):
             {"Speaker": 0, "Start": 0.0, "End": 2.0},
             {"Speaker": 1, "Start": 1.0, "End": 3.0},
         ]
-        turns = diarization_worker.parse_nemotron_segments(raw_segments, duration=3.5)
+        turns = diarization.parse_nemotron_segments(raw_segments, duration=3.5)
         self.assertEqual(
             turns,
             [
@@ -105,7 +104,7 @@ class TestDiarizationWorkerHelpers(unittest.TestCase):
         )
         # During the 1.0-2.0s overlap, channel 1 has much stronger logits than channel 0!
         logits = [[5.0, -5.0] for _ in range(100)] + [[0.2, 4.5] for _ in range(100)] + [[-5.0, 5.0] for _ in range(100)]
-        excl = diarization_worker.derive_exclusive_turns_from_logits(turns, logits)
+        excl = diarization.derive_exclusive_turns_from_logits(turns, logits)
         self.assertEqual(
             excl,
             [
@@ -115,8 +114,8 @@ class TestDiarizationWorkerHelpers(unittest.TestCase):
         )
 
     def test_requirements_model_repo_pins(self):
-        self.assertEqual(h3_requirements.NEMOTRON_DIARIZATION_MODEL_REPO, diarization_worker.NEMOTRON_DIARIZATION_MODEL_ID)
-        self.assertEqual(h3_requirements.WESPEAKER_MODEL_REPO, diarization_worker.WESPEAKER_MODEL_ID)
+        self.assertEqual(h3_requirements.NEMOTRON_DIARIZATION_MODEL_REPO, diarization.NEMOTRON_DIARIZATION_MODEL_ID)
+        self.assertEqual(h3_requirements.WESPEAKER_MODEL_REPO, diarization.WESPEAKER_MODEL_ID)
 
 
 class TestWordAttributionAndLines(unittest.TestCase):
@@ -192,7 +191,7 @@ class TestWeSpeakerIdentityAndMatching(unittest.TestCase):
         }
         empty_bank = {
             "scope": "episode1",
-            "model": diarization_worker.WESPEAKER_MODEL_ID,
+            "model": diarization.WESPEAKER_MODEL_ID,
             "next_index": 1,
             "identities": {},
         }
@@ -239,7 +238,7 @@ class TestWeSpeakerIdentityAndMatching(unittest.TestCase):
         bob_vec = _unit([0.0, 1.0, 0.0, 0.0])
         bank = {
             "scope": "show",
-            "model": diarization_worker.WESPEAKER_MODEL_ID,
+            "model": diarization.WESPEAKER_MODEL_ID,
             "next_index": 2,
             "identities": {
                 "speaker1": {"embedding": bob_vec, "scenes": 1, "updated": 1.0},
@@ -380,8 +379,8 @@ class TestOverlapSeparationAndPipelines(unittest.TestCase):
                     "overlaps": [],
                     "activity": {"SPEAKER_00": [[0.1, 2.0]], "SPEAKER_01": [[2.2, 4.2]]},
                     "embeddings": {"SPEAKER_00": alice_vec, "SPEAKER_01": bob_vec},
-                    "embedding_model": diarization_worker.WESPEAKER_MODEL_ID,
-                    "diarization_model": diarization_worker.NEMOTRON_DIARIZATION_MODEL_ID,
+                    "embedding_model": diarization.WESPEAKER_MODEL_ID,
+                    "diarization_model": diarization.NEMOTRON_DIARIZATION_MODEL_ID,
                     "duration": 5.0,
                 }
 

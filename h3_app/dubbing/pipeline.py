@@ -569,7 +569,7 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
         yield "Reusing the transcript from an earlier analysis of this file"
         reused.append("transcript")
     elif request.pipeline == PIPELINE_COHERE:
-        upload = _ffmpeg(["-i", str(speech), "-ac", "1", "-ar", str(cohere_transcribe.layout.SAMPLE_RATE), "-c:a", "pcm_s16le"],
+        upload = _ffmpeg(["-i", str(speech), "-ac", "1", "-ar", str(cohere_transcribe.SAMPLE_RATE), "-c:a", "pcm_s16le"],
                          session.root / "speech-cohere-16k.wav", action="Preparing audio for Cohere Transcribe 2.0")
         try:
             transcript = yield from blocking(

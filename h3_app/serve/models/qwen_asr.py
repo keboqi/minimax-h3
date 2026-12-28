@@ -23,8 +23,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from h3_app.serve.audio_io import build_slaney_mel_filters, decode_audio_to_mono_16k
 from h3_app.dubbing.tools_worker import asr_language
+from h3_app.serve.audio_io import build_slaney_mel_filters, decode_audio_to_mono_16k
+from h3_app.serve.cuda_graphs import TokenForward, TokenGraphs, bucket_sizes
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
     apply_neox_rope,
@@ -36,6 +37,7 @@ from h3_app.serve.kernels import (
     qwen3_rms_norm,
     sample_top_k_top_p_gpu,
 )
+from h3_app.serve.kernels.paged_attn import supports_paged_decode_graph
 from h3_app.serve.sched.continuous import ContinuousBatchScheduler
 from h3_app.serve.memory import (
     PagedKVPool,
@@ -381,6 +383,7 @@ class QwenASRModelRunner:
         max_streams: int = DEFAULT_MAX_STREAMS,
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         initial_kv_pages: int = DEFAULT_INITIAL_KV_PAGES,
+        capture_graphs: bool = True,
         start_worker: bool = True,
     ) -> None:
         self.cfg = cfg
@@ -390,6 +393,9 @@ class QwenASRModelRunner:
         self.decode_fn = decode_fn
         self.max_streams = max(1, int(max_streams))
         self.max_context_tokens = max(512, int(max_context_tokens))
+        self.capture_graphs = bool(capture_graphs) and supports_paged_decode_graph(
+            device, cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads
+        )
 
         # Audio encoder weights
         self.conv2d1_w = conv2d1_w
@@ -429,7 +435,11 @@ class QwenASRModelRunner:
         self._audio_pos_emb: torch.Tensor | None = None
         self._rope_cos: torch.Tensor | None = None
         self._rope_sin: torch.Tensor | None = None
+        self._splitk_o: torch.Tensor | None = None
+        self._splitk_lse: torch.Tensor | None = None
         self._init_buffers(device)
+
+        self._graphs = TokenGraphs(self.kv_pool, position_dtype=torch.long)
 
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -448,6 +458,8 @@ class QwenASRModelRunner:
             max_pending=_MAX_PENDING_CHUNKS,
         )
 
+        if self.capture_graphs:
+            self._capture_decode_buckets()
         if start_worker:
             self.start()
 
@@ -474,6 +486,10 @@ class QwenASRModelRunner:
         )
         self._rope_cos = cos
         self._rope_sin = sin
+        if device.type == "cuda":
+            shape = (self.max_streams, self.cfg.num_attention_heads, 32)
+            self._splitk_o = torch.empty((*shape, self.cfg.head_dim), dtype=torch.float32, device=device)
+            self._splitk_lse = torch.empty(shape, dtype=torch.float32, device=device)
 
     def start(self) -> None:
         self._scheduler.start()
@@ -547,12 +563,15 @@ class QwenASRModelRunner:
                     return
                 if self._active_requests > 0:
                     raise RuntimeError("Cannot sleep QwenASRModelRunner while requests are active")
+            self._graphs.clear()
             self.kv_pool.drop_all()
             self._mel_filters = None
             self._hann_window = None
             self._audio_pos_emb = None
             self._rope_cos = None
             self._rope_sin = None
+            self._splitk_o = None
+            self._splitk_lse = None
             offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             with self._state_lock:
                 self._sleeping = True
@@ -567,12 +586,17 @@ class QwenASRModelRunner:
             restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.kv_pool.restore_initial(self.device)
             self._init_buffers(self.device)
+            if self.capture_graphs:
+                self._capture_decode_buckets()
             with self._state_lock:
                 self._sleeping = False
 
     def stop(self) -> None:
         self._scheduler.stop()
         with self._lock:
+            self._graphs.clear()
+            self._splitk_o = None
+            self._splitk_lse = None
             self.kv_pool.drop_all()
             self.audio_layers.clear()
             self.thinker_layers.clear()
@@ -594,6 +618,7 @@ class QwenASRModelRunner:
         max_streams: int = DEFAULT_MAX_STREAMS,
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         initial_kv_pages: int = DEFAULT_INITIAL_KV_PAGES,
+        capture_graphs: bool = True,
         start_worker: bool = True,
         encode_fn: Callable[[str], list[int]] | None = None,
         decode_fn: Callable[[list[int]], str] | None = None,
@@ -709,6 +734,7 @@ class QwenASRModelRunner:
             max_streams=max_streams,
             max_context_tokens=max_context_tokens,
             initial_kv_pages=initial_kv_pages,
+            capture_graphs=capture_graphs,
             start_worker=start_worker,
         )
         runner.model_id = model_id
@@ -886,20 +912,28 @@ class QwenASRModelRunner:
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
 
     @torch.inference_mode()
-    def _decode_batch(self, streams: list[_ActiveAsrStream]) -> torch.Tensor:
+    def _decode_forward(
+        self,
+        tokens_t: torch.Tensor,
+        slots_t: torch.Tensor,
+        pos_t: torch.Tensor,
+        kv_lens_t: torch.Tensor,
+        *,
+        workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attn_out_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         assert self._rope_cos is not None and self._rope_sin is not None
         assert self.kv_pool.k_pool is not None and self.kv_pool.v_pool is not None
         cfg = self.cfg
-        b_sz = len(streams)
-        tokens_t = torch.tensor([st.last_token for st in streams], dtype=torch.long, device=self.device)
-        slots_t = torch.tensor([st.slot for st in streams], dtype=torch.long, device=self.device)
-        pos_t = torch.tensor([st.seq_len for st in streams], dtype=torch.long, device=self.device)
-        kv_lens_t = pos_t + 1
-
+        b_sz = int(tokens_t.shape[0])
         x = F.embedding(tokens_t, self.embed_tokens_w)  # [B, H]
 
         hq, hkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
         q_dim, kv_dim = hq * hd, hkv * hd
+        pos_safe = pos_t.clamp(min=0)
+        eff_ws = workspace
+        if eff_ws is None and self._splitk_o is not None and self._splitk_lse is not None and b_sz <= self._splitk_o.shape[0]:
+            eff_ws = (self._splitk_o[:b_sz], self._splitk_lse[:b_sz])
 
         for li, layer in enumerate(self.thinker_layers):
             h = qwen3_rms_norm(x, layer.input_ln_w, cfg.rms_norm_eps)
@@ -910,7 +944,7 @@ class QwenASRModelRunner:
             v = v.view(b_sz, hkv, hd)
             q = qwen3_rms_norm(q, layer.q_norm_w, cfg.rms_norm_eps)
             k = qwen3_rms_norm(k, layer.k_norm_w, cfg.rms_norm_eps)
-            q, k = apply_neox_rope(q, k, self._rope_cos, self._rope_sin, pos_t)
+            q, k = apply_neox_rope(q, k, self._rope_cos, self._rope_sin, pos_safe)
 
             paged_kv_write_decode(
                 self.kv_pool.k_pool[li],
@@ -928,6 +962,8 @@ class QwenASRModelRunner:
                 self.kv_pool.block_table,
                 slots_t,
                 kv_lens_t,
+                workspace=eff_ws,
+                out=attn_out_buf,
             )
             x = x + F.linear(attn.reshape(b_sz, q_dim), layer.o_w)
 
@@ -936,6 +972,29 @@ class QwenASRModelRunner:
 
         final_h = qwen3_rms_norm(x, self.final_norm_w, cfg.rms_norm_eps)
         return F.linear(final_h, self.lm_head_w).float()
+
+    def _graph_forward(self, size: int) -> TokenForward:
+        cfg = self.cfg
+        shape = (size, cfg.num_attention_heads)
+        mid_o = torch.empty((*shape, 32, cfg.head_dim), dtype=torch.float32, device=self.device)
+        mid_lse = torch.empty((*shape, 32), dtype=torch.float32, device=self.device)
+        attn_out = torch.empty((*shape, cfg.head_dim), dtype=self.dtype, device=self.device)
+        return lambda *inputs: self._decode_forward(*inputs, workspace=(mid_o, mid_lse), attn_out_buf=attn_out)
+
+    def _capture_decode_buckets(self) -> None:
+        if not self.capture_graphs:
+            return
+        self._graphs.capture_tokens(bucket_sizes(self.max_streams, 16), self._graph_forward)
+
+    @torch.inference_mode()
+    def _decode_batch(self, streams: list[_ActiveAsrStream]) -> torch.Tensor:
+        if self.capture_graphs and self._graphs.stale:
+            self._capture_decode_buckets()
+        tokens = [st.last_token for st in streams]
+        slots = [st.slot for st in streams]
+        positions = [st.seq_len for st in streams]
+        kv_lens = [st.seq_len + 1 for st in streams]
+        return self._graphs.run(tokens, slots, positions, kv_lens, self._decode_forward)
 
     def _sample_token(self, logits_1d: torch.Tensor, req: _AsrRequest) -> int:
         if req.temperature <= 1e-5:
@@ -975,7 +1034,12 @@ class QwenASRModelRunner:
         if all(st.req.temperature <= 1e-5 for st in streams):
             # One device-to-host synchronization for the whole greedy batch.
             return logits.argmax(dim=-1).tolist()
-        return [self._sample_token(row, st.req) for row, st in zip(logits, streams, strict=True)]
+        return sample_top_k_top_p_gpu(
+            logits,
+            [st.req.temperature for st in streams],
+            [st.req.top_k for st in streams],
+            [st.req.top_p for st in streams],
+        ).tolist()
 
     def _advance_stream(self, stream: _ActiveAsrStream, token: int) -> bool:
         stream.seq_len += 1

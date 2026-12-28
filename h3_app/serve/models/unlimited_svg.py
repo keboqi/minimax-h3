@@ -28,14 +28,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from h3_app.serve.cuda_graphs import TokenForward, TokenGraphs
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    fused_silu_mul,
     paged_gqa_decode,
     paged_kv_write_decode,
     paged_kv_write_prefill,
     qwen3_rms_norm as rms_norm,
 )
 from h3_app.serve.memory import PagedKVPool
+from h3_app.serve.kernels.paged_attn import supports_paged_decode_graph
 from h3_app.serve.models._common import (
     cuda_sync,
     cuda_sync_and_empty_cache,
@@ -45,7 +48,7 @@ from h3_app.serve.models._common import (
     restore_module_to_device,
     restore_tensor_refs_to_device,
 )
-from h3_app.unlimited_svg_worker import (
+from h3_app.unlimited_svg import (
     CANVAS_SIZE,
     MAX_NEW_TOKENS,
     UNLIMITED_SVG_ID,
@@ -563,23 +566,18 @@ def _apply_deepseek_rope(
 @dataclass
 class _DecoderLayerWeights:
     input_norm_w: torch.Tensor
-    q_w: torch.Tensor
-    k_w: torch.Tensor
-    v_w: torch.Tensor
+    qkv_w: torch.Tensor
     o_w: torch.Tensor
     post_norm_w: torch.Tensor
     is_moe: bool
-    # Dense MLP (layer 0)
-    dense_gate_w: Optional[torch.Tensor] = None
-    dense_up_w: Optional[torch.Tensor] = None
+    # Dense MLP (layer 0): fused [gate; up] -> [2 * I, H]
+    dense_gate_up_w: Optional[torch.Tensor] = None
     dense_down_w: Optional[torch.Tensor] = None
-    # MoE (layers 1..11)
+    # MoE (layers 1..11): fused [gate; up] per expert -> [E, 2 * I, H]
     router_w: Optional[torch.Tensor] = None  # [E, H]
-    experts_gate_w: Optional[torch.Tensor] = None  # [E, I, H]
-    experts_up_w: Optional[torch.Tensor] = None  # [E, I, H]
+    experts_gate_up_w: Optional[torch.Tensor] = None  # [E, 2 * I, H]
     experts_down_w: Optional[torch.Tensor] = None  # [E, H, I]
-    shared_gate_w: Optional[torch.Tensor] = None  # [I_s, H]
-    shared_up_w: Optional[torch.Tensor] = None  # [I_s, H]
+    shared_gate_up_w: Optional[torch.Tensor] = None  # [2 * I_s, H]
     shared_down_w: Optional[torch.Tensor] = None  # [H, I_s]
 
 
@@ -607,11 +605,15 @@ class UnlimitedSVGRunner:
         device: torch.device,
         dtype: torch.dtype,
         model_id: str = DEFAULT_UNLIMITED_SVG_MODEL_ID,
+        capture_graphs: bool = True,
     ) -> None:
         self.cfg = cfg
         self.model_id = model_id
         self.device = device
         self.dtype = dtype
+        self.capture_graphs = bool(capture_graphs) and supports_paged_decode_graph(
+            device, cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads
+        )
         self.vision = vision
         self.embed_tokens_w = embed_tokens_w
         self.layers = layers
@@ -633,12 +635,37 @@ class UnlimitedSVGRunner:
         self._rope_cos, self._rope_sin = _build_deepseek_rope_cache(
             cfg.max_position_embeddings, cfg.head_dim, cfg.rope_theta, device, dtype
         )
+        self._graphs = TokenGraphs(self.kv_pool, position_dtype=torch.long)
+        self._splitk_o: torch.Tensor | None = None
+        self._splitk_lse: torch.Tensor | None = None
+        if device.type == "cuda":
+            self._alloc_splitk_workspace()
 
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._sleeping = False
         self._active_requests = 0
         self._total_svgs = 0
+
+        if self.capture_graphs:
+            self._capture_decode_graph()
+
+    def _alloc_splitk_workspace(self) -> None:
+        shape = (1, self.cfg.num_attention_heads, 32)
+        self._splitk_o = torch.empty((*shape, self.cfg.head_dim), dtype=torch.float32, device=self.device)
+        self._splitk_lse = torch.empty(shape, dtype=torch.float32, device=self.device)
+
+    def _graph_forward(self, size: int) -> TokenForward:
+        shape = (size, self.cfg.num_attention_heads)
+        mid_o = torch.empty((*shape, 32, self.cfg.head_dim), dtype=torch.float32, device=self.device)
+        mid_lse = torch.empty((*shape, 32), dtype=torch.float32, device=self.device)
+        attn_out = torch.empty((*shape, self.cfg.head_dim), dtype=self.dtype, device=self.device)
+        return lambda *inputs: self._decode_forward(*inputs, workspace=(mid_o, mid_lse), attn_out_buf=attn_out)
+
+    def _capture_decode_graph(self) -> None:
+        if not self.capture_graphs:
+            return
+        self._graphs.capture_tokens((1,), self._graph_forward)
 
     @property
     def is_sleeping(self) -> bool:
@@ -660,6 +687,7 @@ class UnlimitedSVGRunner:
                 "active_requests": int(self._active_requests),
                 "total_svgs": int(self._total_svgs),
                 "kv_pages_allocated": int(self.kv_pool.num_pages),
+                "decode_graph_captured": bool(self._graphs.captured),
             }
 
     def weight_refs(self) -> list[tuple[Any, str]]:
@@ -672,9 +700,7 @@ class UnlimitedSVGRunner:
             refs.extend(
                 [
                     (layer, "input_norm_w"),
-                    (layer, "q_w"),
-                    (layer, "k_w"),
-                    (layer, "v_w"),
+                    (layer, "qkv_w"),
                     (layer, "o_w"),
                     (layer, "post_norm_w"),
                 ]
@@ -683,24 +709,21 @@ class UnlimitedSVGRunner:
                 refs.extend(
                     [
                         (layer, "router_w"),
-                        (layer, "experts_gate_w"),
-                        (layer, "experts_up_w"),
+                        (layer, "experts_gate_up_w"),
                         (layer, "experts_down_w"),
                     ]
                 )
-                if layer.shared_gate_w is not None:
+                if layer.shared_gate_up_w is not None:
                     refs.extend(
                         [
-                            (layer, "shared_gate_w"),
-                            (layer, "shared_up_w"),
+                            (layer, "shared_gate_up_w"),
                             (layer, "shared_down_w"),
                         ]
                     )
             else:
                 refs.extend(
                     [
-                        (layer, "dense_gate_w"),
-                        (layer, "dense_up_w"),
+                        (layer, "dense_gate_up_w"),
                         (layer, "dense_down_w"),
                     ]
                 )
@@ -710,6 +733,9 @@ class UnlimitedSVGRunner:
         with self._lock:
             if self._sleeping:
                 return
+            self._graphs.clear()
+            self._splitk_o = None
+            self._splitk_lse = None
             offload_module_to_pinned_cpu(self.vision, self.device)
             offload_tensor_refs_to_pinned_cpu(self.weight_refs(), self.device)
             self._rope_cos = self._rope_cos.to("cpu")
@@ -728,12 +754,19 @@ class UnlimitedSVGRunner:
             self._rope_cos = self._rope_cos.to(self.device, non_blocking=True)
             self._rope_sin = self._rope_sin.to(self.device, non_blocking=True)
             self.kv_pool.restore_initial(self.device)
+            if self.device.type == "cuda":
+                self._alloc_splitk_workspace()
             cuda_sync(self.device)
+            if self.capture_graphs:
+                self._capture_decode_graph()
             with self._state_lock:
                 self._sleeping = False
 
     def stop(self) -> None:
         with self._lock:
+            self._graphs.clear()
+            self._splitk_o = None
+            self._splitk_lse = None
             self.kv_pool.drop_all()
             cuda_sync_and_empty_cache(self.device)
 
@@ -749,6 +782,7 @@ class UnlimitedSVGRunner:
         model_id: str = DEFAULT_UNLIMITED_SVG_MODEL_ID,
         device: torch.device | str = "cuda:0",
         dtype: torch.dtype | None = None,
+        capture_graphs: bool = True,
         stamp: Callable[[str], None] = lambda _m: None,
     ) -> "UnlimitedSVGRunner":
         dev = torch.device(device)
@@ -790,54 +824,73 @@ class UnlimitedSVGRunner:
         layers: list[_DecoderLayerWeights] = []
         for idx in range(cfg.num_hidden_layers):
             p = f"model.layers.{idx}"
+            qkv_w = torch.cat(
+                [
+                    _take(f"{p}.self_attn.q_proj.weight"),
+                    _take(f"{p}.self_attn.k_proj.weight"),
+                    _take(f"{p}.self_attn.v_proj.weight"),
+                ],
+                dim=0,
+            ).contiguous()
             is_moe = idx >= cfg.first_k_dense_replace and cfg.n_routed_experts > 0
             if not is_moe:
+                dense_gu = torch.cat(
+                    [_take(f"{p}.mlp.gate_proj.weight"), _take(f"{p}.mlp.up_proj.weight")],
+                    dim=0,
+                ).contiguous()
                 layers.append(
                     _DecoderLayerWeights(
                         input_norm_w=_take(f"{p}.input_layernorm.weight"),
-                        q_w=_take(f"{p}.self_attn.q_proj.weight"),
-                        k_w=_take(f"{p}.self_attn.k_proj.weight"),
-                        v_w=_take(f"{p}.self_attn.v_proj.weight"),
+                        qkv_w=qkv_w,
                         o_w=_take(f"{p}.self_attn.o_proj.weight"),
                         post_norm_w=_take(f"{p}.post_attention_layernorm.weight"),
                         is_moe=False,
-                        dense_gate_w=_take(f"{p}.mlp.gate_proj.weight"),
-                        dense_up_w=_take(f"{p}.mlp.up_proj.weight"),
+                        dense_gate_up_w=dense_gu,
                         dense_down_w=_take(f"{p}.mlp.down_proj.weight"),
                     )
                 )
             else:
                 router_w = _take(f"{p}.mlp.gate.weight")
-                e_gate = torch.stack(
-                    [_take(f"{p}.mlp.experts.{e}.gate_proj.weight") for e in range(cfg.n_routed_experts)],
+                e_gate_up = torch.stack(
+                    [
+                        torch.cat(
+                            [
+                                _take(f"{p}.mlp.experts.{e}.gate_proj.weight"),
+                                _take(f"{p}.mlp.experts.{e}.up_proj.weight"),
+                            ],
+                            dim=0,
+                        )
+                        for e in range(cfg.n_routed_experts)
+                    ],
                     dim=0,
-                )
-                e_up = torch.stack(
-                    [_take(f"{p}.mlp.experts.{e}.up_proj.weight") for e in range(cfg.n_routed_experts)],
-                    dim=0,
-                )
+                ).contiguous()
                 e_down = torch.stack(
                     [_take(f"{p}.mlp.experts.{e}.down_proj.weight") for e in range(cfg.n_routed_experts)],
                     dim=0,
+                ).contiguous()
+                sh_gu = (
+                    torch.cat(
+                        [
+                            _take(f"{p}.mlp.shared_experts.gate_proj.weight"),
+                            _take(f"{p}.mlp.shared_experts.up_proj.weight"),
+                        ],
+                        dim=0,
+                    ).contiguous()
+                    if cfg.n_shared_experts > 0
+                    else None
                 )
-                sh_gate = _take(f"{p}.mlp.shared_experts.gate_proj.weight") if cfg.n_shared_experts > 0 else None
-                sh_up = _take(f"{p}.mlp.shared_experts.up_proj.weight") if cfg.n_shared_experts > 0 else None
                 sh_down = _take(f"{p}.mlp.shared_experts.down_proj.weight") if cfg.n_shared_experts > 0 else None
                 layers.append(
                     _DecoderLayerWeights(
                         input_norm_w=_take(f"{p}.input_layernorm.weight"),
-                        q_w=_take(f"{p}.self_attn.q_proj.weight"),
-                        k_w=_take(f"{p}.self_attn.k_proj.weight"),
-                        v_w=_take(f"{p}.self_attn.v_proj.weight"),
+                        qkv_w=qkv_w,
                         o_w=_take(f"{p}.self_attn.o_proj.weight"),
                         post_norm_w=_take(f"{p}.post_attention_layernorm.weight"),
                         is_moe=True,
                         router_w=router_w,
-                        experts_gate_w=e_gate,
-                        experts_up_w=e_up,
+                        experts_gate_up_w=e_gate_up,
                         experts_down_w=e_down,
-                        shared_gate_w=sh_gate,
-                        shared_up_w=sh_up,
+                        shared_gate_up_w=sh_gu,
                         shared_down_w=sh_down,
                     )
                 )
@@ -854,6 +907,7 @@ class UnlimitedSVGRunner:
             device=dev,
             dtype=dt,
             model_id=model_id,
+            capture_graphs=capture_graphs,
         )
 
     # ------------------------------------------------------------------
@@ -861,10 +915,9 @@ class UnlimitedSVGRunner:
     # ------------------------------------------------------------------
 
     def _moe_ffn(self, x: torch.Tensor, layer: _DecoderLayerWeights) -> torch.Tensor:
-        """Exact DeepSeek-V2 MoE FFN (`x: [T, H]`) with fast batched single-token decode."""
+        """Exact DeepSeek-V2 MoE FFN (`x: [T, H]`) with fused gate_up batched single-token decode."""
         n_tok, h_dim = x.shape
-        assert layer.router_w is not None and layer.experts_gate_w is not None
-        assert layer.experts_up_w is not None and layer.experts_down_w is not None
+        assert layer.router_w is not None and layer.experts_gate_up_w is not None and layer.experts_down_w is not None
 
         logits = F.linear(x.float(), layer.router_w.float())
         scores = torch.sigmoid(logits) if self.cfg.scoring_func == "sigmoid" else torch.softmax(logits, dim=-1)
@@ -876,11 +929,9 @@ class UnlimitedSVGRunner:
         if n_tok == 1:
             idx = topk_idx[0]  # [K]
             w = topk_w[0]  # [K]
-            # Batched GEMV over the K active experts in one kernel call
             x_exp = x.expand(idx.shape[0], h_dim).unsqueeze(1)  # [K, 1, H]
-            g = torch.bmm(x_exp, layer.experts_gate_w.index_select(0, idx).transpose(1, 2)).squeeze(1)
-            u = torch.bmm(x_exp, layer.experts_up_w.index_select(0, idx).transpose(1, 2)).squeeze(1)
-            act = (F.silu(g) * u).unsqueeze(1)  # [K, 1, I]
+            gu = torch.bmm(x_exp, layer.experts_gate_up_w.index_select(0, idx).transpose(1, 2)).squeeze(1)
+            act = fused_silu_mul(gu).unsqueeze(1)  # [K, 1, I]
             down = torch.bmm(act, layer.experts_down_w.index_select(0, idx).transpose(1, 2)).squeeze(1)  # [K, H]
             y = (down * w.unsqueeze(-1)).sum(dim=0, keepdim=True)
         else:
@@ -899,15 +950,12 @@ class UnlimitedSVGRunner:
                 offset += cnt_t
                 t_idx = sorted_tok[sl]
                 inp = x.index_select(0, t_idx)
-                g = F.linear(inp, layer.experts_gate_w[exp_id_t])
-                u = F.linear(inp, layer.experts_up_w[exp_id_t])
-                out_e = F.linear(F.silu(g) * u, layer.experts_down_w[exp_id_t])
+                act = fused_silu_mul(F.linear(inp, layer.experts_gate_up_w[exp_id_t]))
+                out_e = F.linear(act, layer.experts_down_w[exp_id_t])
                 y.index_add_(0, t_idx, out_e * sorted_w[sl].unsqueeze(-1))
 
-        if layer.shared_gate_w is not None and layer.shared_up_w is not None and layer.shared_down_w is not None:
-            sg = F.linear(x, layer.shared_gate_w)
-            su = F.linear(x, layer.shared_up_w)
-            y = y + F.linear(F.silu(sg) * su, layer.shared_down_w)
+        if layer.shared_gate_up_w is not None and layer.shared_down_w is not None:
+            y = y + F.linear(fused_silu_mul(F.linear(x, layer.shared_gate_up_w)), layer.shared_down_w)
         return y
 
     @torch.inference_mode()
@@ -917,6 +965,8 @@ class UnlimitedSVGRunner:
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
+        q_dim = hq * hd
+        kv_dim = hk * hd
         self.kv_pool.require_slot_tokens(slot, seq_len)
         slot_pages = self.kv_pool.block_table[slot]
         cos = self._rope_cos[:seq_len]
@@ -925,9 +975,10 @@ class UnlimitedSVGRunner:
         h = embeds
         for li, layer in enumerate(self.layers):
             normed = rms_norm(h, layer.input_norm_w, self.cfg.rms_norm_eps)
-            q = F.linear(normed, layer.q_w).view(seq_len, hq, hd)
-            k = F.linear(normed, layer.k_w).view(seq_len, hk, hd)
-            v = F.linear(normed, layer.v_w).view(seq_len, hk, hd)
+            q_raw, k_raw, v_raw = F.linear(normed, layer.qkv_w).split((q_dim, kv_dim, kv_dim), dim=-1)
+            q = q_raw.view(seq_len, hq, hd)
+            k = k_raw.view(seq_len, hk, hd)
+            v = v_raw.view(seq_len, hk, hd)
             q, k = _apply_deepseek_rope(q, k, cos, sin)
             paged_kv_write_prefill(self.kv_pool.k_pool[li], self.kv_pool.v_pool[li], k, v, slot_pages, 0)
 
@@ -935,42 +986,52 @@ class UnlimitedSVGRunner:
             k_t = k.transpose(0, 1).unsqueeze(0)
             v_t = v.transpose(0, 1).unsqueeze(0)
             attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, is_causal=True)
-            attn_out = attn_out.squeeze(0).transpose(0, 1).reshape(seq_len, hq * hd)
+            attn_out = attn_out.squeeze(0).transpose(0, 1).reshape(seq_len, q_dim)
             h = h + F.linear(attn_out, layer.o_w)
 
             normed2 = rms_norm(h, layer.post_norm_w, self.cfg.rms_norm_eps)
             if layer.is_moe:
                 h = h + self._moe_ffn(normed2, layer)
             else:
-                assert layer.dense_gate_w is not None and layer.dense_up_w is not None and layer.dense_down_w is not None
-                g = F.linear(normed2, layer.dense_gate_w)
-                u = F.linear(normed2, layer.dense_up_w)
-                h = h + F.linear(F.silu(g) * u, layer.dense_down_w)
+                assert layer.dense_gate_up_w is not None and layer.dense_down_w is not None
+                h = h + F.linear(fused_silu_mul(F.linear(normed2, layer.dense_gate_up_w)), layer.dense_down_w)
 
         last_h = rms_norm(h[-1:], self.final_norm_w, self.cfg.rms_norm_eps)
         return F.linear(last_h, self.lm_head_w).squeeze(0).float()
 
     @torch.inference_mode()
-    def _decode_step(self, token_id: int, pos: int, slot: int) -> torch.Tensor:
-        """Single-token decode at position `pos`, returning logits `[V]`."""
+    def _decode_forward(
+        self,
+        token_ids: torch.Tensor,
+        active_slots: torch.Tensor,
+        positions: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attn_out_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """CUDA-graphable single-token decode forward `[B]` -> `[B, V]`."""
+        bsz = int(token_ids.shape[0])
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
-        self.kv_pool.require_slot_tokens(slot, pos + 1)
+        q_dim = hq * hd
+        kv_dim = hk * hd
 
-        tok_t = torch.tensor([token_id], dtype=torch.long, device=self.device)
-        h = F.embedding(tok_t, self.embed_tokens_w)  # [1, H]
-        cos = self._rope_cos[pos : pos + 1]
-        sin = self._rope_sin[pos : pos + 1]
-        active_slots = torch.tensor([slot], dtype=torch.int32, device=self.device)
-        positions = torch.tensor([pos], dtype=torch.int32, device=self.device)
-        seq_lens = torch.tensor([pos + 1], dtype=torch.int32, device=self.device)
+        h = F.embedding(token_ids, self.embed_tokens_w)  # [B, H]
+        pos_safe = positions.clamp(min=0)
+        cos = self._rope_cos.index_select(0, pos_safe)
+        sin = self._rope_sin.index_select(0, pos_safe)
+        eff_ws = workspace
+        if eff_ws is None and self._splitk_o is not None and self._splitk_lse is not None and bsz <= 1:
+            eff_ws = (self._splitk_o[:bsz], self._splitk_lse[:bsz])
 
         for li, layer in enumerate(self.layers):
             normed = rms_norm(h, layer.input_norm_w, self.cfg.rms_norm_eps)
-            q = F.linear(normed, layer.q_w).view(1, hq, hd)
-            k = F.linear(normed, layer.k_w).view(1, hk, hd)
-            v = F.linear(normed, layer.v_w).view(1, hk, hd)
+            q_raw, k_raw, v_raw = F.linear(normed, layer.qkv_w).split((q_dim, kv_dim, kv_dim), dim=-1)
+            q = q_raw.view(bsz, hq, hd)
+            k = k_raw.view(bsz, hk, hd)
+            v = v_raw.view(bsz, hk, hd)
             q, k = _apply_deepseek_rope(q, k, cos, sin)
             paged_kv_write_decode(
                 self.kv_pool.k_pool[li],
@@ -988,20 +1049,29 @@ class UnlimitedSVGRunner:
                 self.kv_pool.block_table,
                 active_slots,
                 seq_lens,
-            ).reshape(1, hq * hd)
+                workspace=eff_ws,
+                out=attn_out_buf,
+            ).reshape(bsz, q_dim)
             h = h + F.linear(attn_out, layer.o_w)
 
             normed2 = rms_norm(h, layer.post_norm_w, self.cfg.rms_norm_eps)
             if layer.is_moe:
                 h = h + self._moe_ffn(normed2, layer)
             else:
-                assert layer.dense_gate_w is not None and layer.dense_up_w is not None and layer.dense_down_w is not None
-                g = F.linear(normed2, layer.dense_gate_w)
-                u = F.linear(normed2, layer.dense_up_w)
-                h = h + F.linear(F.silu(g) * u, layer.dense_down_w)
+                assert layer.dense_gate_up_w is not None and layer.dense_down_w is not None
+                h = h + F.linear(fused_silu_mul(F.linear(normed2, layer.dense_gate_up_w)), layer.dense_down_w)
 
         last_h = rms_norm(h, self.final_norm_w, self.cfg.rms_norm_eps)
-        return F.linear(last_h, self.lm_head_w).squeeze(0).float()
+        return F.linear(last_h, self.lm_head_w).float()
+
+    @torch.inference_mode()
+    def _decode_step(self, token_id: int, pos: int, slot: int) -> torch.Tensor:
+        """Single-token decode at position `pos`, returning logits `[V]`."""
+        self.kv_pool.require_slot_tokens(slot, pos + 1)
+        if self.capture_graphs and self._graphs.stale:
+            self._capture_decode_graph()
+        out = self._graphs.run([token_id], [slot], [pos], [pos + 1], self._decode_forward)
+        return out[0]
 
     # ------------------------------------------------------------------
     # Image Prep & High-Level Vectorization / Streaming
@@ -1083,6 +1153,8 @@ class UnlimitedSVGRunner:
                 try:
                     logits = self._prefill(embeds, slot)
                     out_ids: list[int] = []
+                    acc_text = ""
+                    decoded_upto = 0
                     last_emit = 0.0
                     last_preview_len = -1
 
@@ -1095,7 +1167,19 @@ class UnlimitedSVGRunner:
                         out_ids.append(next_id)
                         now = time.monotonic()
                         if step == 0 or (now - last_emit) >= progress_interval:
-                            text_so_far = self.decode_fn(out_ids)
+                            tail_start = max(0, decoded_upto - 6)
+                            prefix_txt = self.decode_fn(out_ids[tail_start:decoded_upto]) if decoded_upto > tail_start else ""
+                            window_txt = self.decode_fn(out_ids[tail_start:])
+                            if window_txt.startswith(prefix_txt) and not window_txt.endswith("\ufffd"):
+                                acc_text += window_txt[len(prefix_txt) :]
+                                decoded_upto = len(out_ids)
+                                text_so_far = acc_text
+                            elif window_txt.startswith(prefix_txt):
+                                text_so_far = acc_text + window_txt[len(prefix_txt) :]
+                            else:
+                                acc_text = self.decode_fn(out_ids)
+                                decoded_upto = len(out_ids)
+                                text_so_far = acc_text
                             preview_svg, shapes = build_live_svg_preview(text_so_far)
                             if preview_svg and preview_path is not None and len(preview_svg) != last_preview_len:
                                 try:

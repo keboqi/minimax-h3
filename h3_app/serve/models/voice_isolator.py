@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from h3_app.serve.codecs.modded_dac import decode_audio_bytes_mono, encode_pcm16_wav
+from h3_app.serve.audio_io import decode_audio_bytes_mono, encode_pcm16_wav
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.models._common import (
     offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,

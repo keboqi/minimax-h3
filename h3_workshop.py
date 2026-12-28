@@ -75,24 +75,24 @@ class SnapshotSpec:
 
 
 def _audio_tools_path(model: str, root: Path) -> Path:
-    from h3_app import audio_tools_worker
+    from h3_app import audio_tools
 
     if model == "voice_design":
-        return audio_tools_worker.voice_design_cache(root)
-    return audio_tools_worker.stable_audio_dir(root)
+        return audio_tools.voice_design_cache(root)
+    return audio_tools.stable_audio_dir(root)
 
 
 def _audio_tools_ready(model: str, root: Path) -> bool:
-    from h3_app import audio_tools_worker
+    from h3_app import audio_tools
 
-    return audio_tools_worker.weights_ready(model, root)
+    return audio_tools.weights_ready(model, root)
 
 
 def _audio_tools_download(model: str, root: Path) -> None:
-    from h3_app import audio_tools_worker
+    from h3_app import audio_tools
 
     # Stable Audio is gated; huggingface_hub reads HF_TOKEN from the Modal Secret.
-    audio_tools_worker.download(model, str(root))
+    audio_tools.download(model, str(root))
 
 
 def _drama3_settings(root: Path, checkpoint: str = "fp8"):
@@ -400,39 +400,39 @@ def _fish_realtime_download(repo_id: str, revision: str, size_gb: float, root: P
 
 
 def _unlimited_svg_path(root: Path) -> Path:
-    from h3_app import unlimited_svg_worker
+    from h3_app import unlimited_svg
 
-    return unlimited_svg_worker.bundle_dir(root)
+    return unlimited_svg.bundle_dir(root)
 
 
 def _unlimited_svg_ready(root: Path) -> bool:
-    from h3_app import unlimited_svg_worker
+    from h3_app import unlimited_svg
 
-    return unlimited_svg_worker.weights_ready(root)
+    return unlimited_svg.weights_ready(root)
 
 
 def _unlimited_svg_download(root: Path) -> None:
-    from h3_app import unlimited_svg_worker
+    from h3_app import unlimited_svg
 
-    unlimited_svg_worker.download(str(root))
+    unlimited_svg.download(str(root))
 
 
 def _cohere_transcribe_path(root: Path) -> Path:
-    from h3_app.dubbing import cohere_transcribe_worker
+    from h3_app.dubbing import cohere_transcribe
 
-    return cohere_transcribe_worker.bundle_dir(root)
+    return cohere_transcribe.bundle_dir(root)
 
 
 def _cohere_transcribe_ready(root: Path) -> bool:
-    from h3_app.dubbing import cohere_transcribe_worker
+    from h3_app.dubbing import cohere_transcribe
 
-    return cohere_transcribe_worker.weights_ready(root)
+    return cohere_transcribe.weights_ready(root)
 
 
 def _cohere_transcribe_download(root: Path) -> None:
-    from h3_app.dubbing import cohere_transcribe_worker
+    from h3_app.dubbing import cohere_transcribe
 
-    cohere_transcribe_worker.download(str(root))
+    cohere_transcribe.download(str(root))
 
 
 def _dubbing_moss_path(model_key: str, root: Path) -> Path:
@@ -629,8 +629,8 @@ def _tbdub_download(mode: str, root: Path) -> None:
 
 
 def _snapshot_specs() -> dict[str, SnapshotSpec]:
-    from h3_app.dubbing import diarization_worker, moss, nemotron, tools_worker
-    from h3_app.dubbing.cohere_transcribe_worker import MODEL_ID as COHERE_MODEL_ID
+    from h3_app.dubbing import diarization, moss, nemotron, tools_worker
+    from h3_app.dubbing.cohere_transcribe import MODEL_ID as COHERE_MODEL_ID
     from h3_app.dubbing.lip_sync_worker import LATENTSYNC_REPO_ID, MUSETALK_REPO_ID, TBDUB_REPO_ID
     from h3_app.podcast import amphion_serving
     from h3_requirements import (
@@ -819,11 +819,11 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
             "Tencent Hy-MT2 1.8B local translation for Dubbing",
         ),
         "dubbing_nemotron_diarization": _dubbing_hf_spec(
-            diarization_worker.NEMOTRON_DIARIZATION_MODEL_ID,
+            diarization.NEMOTRON_DIARIZATION_MODEL_ID,
             "NVIDIA Nemotron 3 Diarization (up to 8 speakers)",
         ),
         "dubbing_wespeaker": _dubbing_hf_spec(
-            diarization_worker.WESPEAKER_MODEL_ID,
+            diarization.WESPEAKER_MODEL_ID,
             "WeSpeaker ResNet34-LM speaker voice embeddings",
         ),
         "dubbing_voice_isolator": _dubbing_hf_spec(

@@ -29,13 +29,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from h3_app.dubbing.cohere_transcribe_worker import (
+from h3_app.dubbing.cohere_transcribe import (
     DEFAULT_TRANSCRIPT_MODE,
     SAMPLE_RATE,
     join_chunk_texts,
-    normalize_transcript_mode,
     normalize_word_chunks,
-    resolve_language,
+    parse_language as resolve_language,
+    validate_transcript_mode as normalize_transcript_mode,
 )
 from h3_app.serve.audio_io import build_slaney_mel_filters, decode_audio_to_mono_16k
 from h3_app.serve.io import PinnedBulkLoader

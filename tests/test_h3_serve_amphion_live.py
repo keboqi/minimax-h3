@@ -16,10 +16,9 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 import torch
 
-from h3_app.podcast.amphion_server_wrapper import ThinkerSamplingConfig
 from h3_app.serve.app import build_h3_serve_app
 from h3_app.serve.memory import ModelSupervisor
-from h3_app.serve.models.amphion_live import AmphionLiveRunner
+from h3_app.serve.models.amphion_live import AmphionLiveRunner, ThinkerSamplingConfig
 from h3_app.serve.models.amphion_talker import AmphionTalkerBridge
 from h3_app.serve.models.s2pro import FRAME_LENGTH, S2ProModelRunner, _ActiveStream
 from h3_app.serve.registry import ModelSpec, infer_model_kind, register_model_spec

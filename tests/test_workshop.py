@@ -97,14 +97,14 @@ class ModelManagerTests(unittest.TestCase):
             measure.assert_called_once_with(path)
 
     def test_snapshots_use_runtime_layouts(self):
-        from h3_app import audio_tools_worker
+        from h3_app import audio_tools
         from h3_app.drama3.serving.native_server import NativeServerSettings
 
         root = self.manager.root
         self.assertEqual(self.manager._path("qwen_voice_design"),
-                         audio_tools_worker.voice_design_cache(root))
+                         audio_tools.voice_design_cache(root))
         self.assertEqual(self.manager._path("stable_audio3_medium"),
-                         audio_tools_worker.stable_audio_dir(root))
+                         audio_tools.stable_audio_dir(root))
         nvfp4 = NativeServerSettings(script_dir=Path(), data_dir=Path(self.temp.name) / "drama3-serving",
                                      model_root=root / "drama3_serving")
         self.assertEqual(self.manager._path("drama3_nvfp4_checkpoint"), nvfp4.model_dir)
@@ -131,7 +131,7 @@ class ModelManagerTests(unittest.TestCase):
         self.assertEqual((row[1], row[2], row[3]), ("drama3_serving", drama.name + "/", "Installed"))
 
     def test_snapshot_download_calls_runtime_downloaders(self):
-        from h3_app import audio_tools_worker, vidu_s3
+        from h3_app import audio_tools, vidu_s3
         from h3_app.drama3.serving import server
         from h3_app.podcast import haru_serving
 
@@ -147,7 +147,7 @@ class ModelManagerTests(unittest.TestCase):
             "vidu_s3_avatar_mini",
             "vidu_s3_avatar_pro",
         ]
-        with patch.object(audio_tools_worker, "download") as audio, \
+        with patch.object(audio_tools, "download") as audio, \
                 patch.object(server, "ensure_model") as drama, \
                 patch.object(haru_serving, "ensure_haru_checkpoint_local") as haru, \
                 patch.object(vidu_s3, "ensure_vidu_s3_models_local") as vidu, \

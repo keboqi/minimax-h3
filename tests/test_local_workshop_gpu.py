@@ -12,9 +12,8 @@ import h3_gpu
 from h3_app import audio_tools, gpu_runtime
 from h3_app.dubbing import cohere_transcribe, diarization, tools as dub_tools
 from h3_app.errors import H3Error
-from h3_app.imaging import kandinsky_imagesr, kandinsky_imagesr_worker
+from h3_app.imaging import kandinsky_imagesr
 from h3_app.workers import env as worker_env
-from h3_app.workers.managed import SingleBundleWorker, SingleBundleWorkerSpec
 
 
 class LocalWorkshopGpuPolicyTests(unittest.TestCase):
@@ -107,27 +106,6 @@ class WorkerGateTests(unittest.TestCase):
                     fingerprint="f", ready_marker="m", install_commands=lambda *_: [], timeout=10,
                 )
 
-    def test_heavy_single_bundle_worker_stays_blocked_even_with_local_gpu(self) -> None:
-        spec = SingleBundleWorkerSpec(
-            family="heavy_model",
-            name="Heavy",
-            label="Heavy",
-            worker_script=Path("dummy.py"),
-            venv_env_var="DUMMY_VENV",
-            default_venv_dirname="dummy-venv",
-            log_env_var="DUMMY_LOG",
-            default_log_dirname="dummy",
-            load_headroom_mib=40000,
-            ready_marker="ready.txt",
-            fingerprint=lambda: "fp",
-            install_commands=lambda *_: [],
-            weights_ready=lambda _: True,
-            local_gpu_capability=None,
-        )
-        mgr = SingleBundleWorker(spec)
-        with patch.dict(os.environ, {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "1"}, clear=False):
-            with self.assertRaises(H3Error):
-                mgr.run_request({}, runtime=Mock(), free_gpu=None, release_hook=lambda _: None)
 
     def test_cohere_transcribe_has_local_gpu_capability(self) -> None:
         self.assertTrue(h3_gpu.supports_local_gpu("cohere_transcribe", {"H3_CPU_ONLY": "1", "H3_LOCAL_GPU": "1"}))
@@ -141,24 +119,24 @@ class WorkerGateTests(unittest.TestCase):
 
 class KandinskyImageSRFlashWorkerTests(unittest.TestCase):
     def test_compute_sigma_matches_comfyui_scheduler(self) -> None:
-        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(1.0, 0.0), 0.005, places=6)
-        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(1.0, 4.0), 0.05, places=6)
-        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(2.0, 4.0), 0.15, places=6)
-        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(4.0, 4.0), 0.244, places=6)
-        self.assertAlmostEqual(kandinsky_imagesr_worker.compute_sigma(4.0, 8.0), 0.38, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr.compute_sigma(1.0, 0.0), 0.005, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr.compute_sigma(1.0, 4.0), 0.05, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr.compute_sigma(2.0, 4.0), 0.15, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr.compute_sigma(4.0, 4.0), 0.244, places=6)
+        self.assertAlmostEqual(kandinsky_imagesr.compute_sigma(4.0, 8.0), 0.38, places=6)
 
     def test_weights_ready_requires_both_dit_and_vae(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.assertFalse(kandinsky_imagesr_worker.weights_ready(root))
-            dit = kandinsky_imagesr_worker.dit_path(root)
-            vae = kandinsky_imagesr_worker.vae_path(root)
+            self.assertFalse(kandinsky_imagesr.weights_ready(root))
+            dit = kandinsky_imagesr.dit_path(root)
+            vae = kandinsky_imagesr.vae_path(root)
             dit.parent.mkdir(parents=True, exist_ok=True)
             vae.parent.mkdir(parents=True, exist_ok=True)
             dit.write_bytes(b"0" * 1_100_000)
-            self.assertFalse(kandinsky_imagesr_worker.weights_ready(root))
+            self.assertFalse(kandinsky_imagesr.weights_ready(root))
             vae.write_bytes(b"0" * 1_100_000)
-            self.assertTrue(kandinsky_imagesr_worker.weights_ready(root))
+            self.assertTrue(kandinsky_imagesr.weights_ready(root))
 
     def test_explicit_precision_selection_no_silent_fallback(self) -> None:
         from h3_app.virtual_hosts import creator

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-from h3_app import audio_tools, audio_tools_worker as worker_module
+from h3_app import audio_tools
 from h3_app.errors import H3Error
 
 
@@ -18,9 +18,9 @@ class AudioToolsLayoutTests(unittest.TestCase):
     def test_voice_design_snapshot_detection_and_readiness(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.assertFalse(worker_module.weights_ready("voice_design", root))
+            self.assertFalse(audio_tools.weights_ready("voice_design", root))
             snap = (
-                worker_module.voice_design_cache(root)
+                audio_tools.voice_design_cache(root)
                 / "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign"
                 / "snapshots"
                 / "abc123"
@@ -31,35 +31,21 @@ class AudioToolsLayoutTests(unittest.TestCase):
             (snap / "speech_tokenizer" / "config.json").write_text("{}", encoding="utf-8")
             (snap / "speech_tokenizer" / "model.safetensors").write_bytes(b"0")
             self.assertEqual(
-                worker_module.resolve_voice_design_snapshot(worker_module.voice_design_cache(root)),
+                audio_tools.resolve_voice_design_snapshot(audio_tools.voice_design_cache(root)),
                 snap.resolve(),
             )
-            self.assertTrue(worker_module.weights_ready("voice_design", root))
+            self.assertTrue(audio_tools.weights_ready("voice_design", root))
 
-    def test_stable_audio_readiness_and_config_patching(self):
+    def test_stable_audio_readiness(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.assertFalse(worker_module.weights_ready("stable_audio", root))
-            sa_dir = worker_module.stable_audio_dir(root)
-            for rel in worker_module.STABLE_AUDIO_FILES:
+            self.assertFalse(audio_tools.weights_ready("stable_audio", root))
+            sa_dir = audio_tools.stable_audio_dir(root)
+            for rel in audio_tools.STABLE_AUDIO_FILES:
                 target = sa_dir / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("{}", encoding="utf-8")
-            self.assertTrue(worker_module.weights_ready("stable_audio", root))
-
-            raw_cfg = {
-                "conditioning": {
-                    "configs": [
-                        {"config": {"model_name": worker_module.T5GEMMA_ID, "repo_id": worker_module.STABLE_AUDIO_ID}},
-                    ]
-                },
-                "pretransform_ckpt_path": "missing_pretransform.ckpt",
-            }
-            patched = worker_module.patch_stable_audio_config(json.loads(json.dumps(raw_cfg)), sa_dir)
-            cond = patched["conditioning"]["configs"][0]["config"]
-            self.assertEqual(cond["model_path"], str(sa_dir / worker_module.T5GEMMA_SUBFOLDER))
-            self.assertNotIn("repo_id", cond)
-            self.assertNotIn("pretransform_ckpt_path", patched)
+            self.assertTrue(audio_tools.weights_ready("stable_audio", root))
 
 
 class AudioToolsUnifiedServeRoutingTests(unittest.TestCase):
@@ -68,7 +54,7 @@ class AudioToolsUnifiedServeRoutingTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         models = self.root / "ComfyUI" / "models"
         snap = (
-            worker_module.voice_design_cache(models)
+            audio_tools.voice_design_cache(models)
             / "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign"
             / "snapshots"
             / "sha1"
@@ -76,11 +62,11 @@ class AudioToolsUnifiedServeRoutingTests(unittest.TestCase):
         (snap / "speech_tokenizer").mkdir(parents=True)
         for rel in ("config.json", "model.safetensors", "speech_tokenizer/config.json", "speech_tokenizer/model.safetensors"):
             (snap / rel).write_bytes(b"{}")
-        (worker_module.voice_design_cache(models) / worker_module.VOICE_DESIGN_MARKER).write_text(
-            worker_module.VOICE_DESIGN_ID, encoding="utf-8"
+        (audio_tools.voice_design_cache(models) / audio_tools.VOICE_DESIGN_MARKER).write_text(
+            audio_tools.VOICE_DESIGN_ID, encoding="utf-8"
         )
-        sa_dir = worker_module.stable_audio_dir(models)
-        for rel in worker_module.STABLE_AUDIO_FILES:
+        sa_dir = audio_tools.stable_audio_dir(models)
+        for rel in audio_tools.STABLE_AUDIO_FILES:
             p = sa_dir / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"{}")
@@ -156,7 +142,7 @@ class AudioToolsUnifiedServeRoutingTests(unittest.TestCase):
             audio_tools.release_for_job("h3")
             self.assertEqual(audio_tools.loaded_models(), set())
             slept_ids = {call.args[0] for call in fake_mgr.sleep_model.call_args_list}
-            self.assertEqual(slept_ids, {worker_module.VOICE_DESIGN_ID, worker_module.STABLE_AUDIO_ID})
+            self.assertEqual(slept_ids, {audio_tools.VOICE_DESIGN_ID, audio_tools.STABLE_AUDIO_ID})
 
     def test_preload_returns_false_when_vram_stays_short(self):
         fake_mgr = MagicMock()

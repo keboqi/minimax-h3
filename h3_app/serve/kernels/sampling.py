@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
-import torch.nn.functional as F
 
 MIN_TEMPERATURE = 1e-5
 RAS_WINDOW = 16
@@ -36,6 +37,23 @@ def _cached_ras_consts(device: torch.device) -> tuple[torch.Tensor, torch.Tensor
         )
         _RAS_CONST_CACHE[device] = hit
     return hit
+
+
+def _as_batch_1d(
+    value: torch.Tensor | float | int | Sequence[float] | Sequence[int],
+    bsz: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Coerce a scalar, sequence, or tensor parameter into a `[B]` tensor on `device` without extra copies."""
+    if torch.is_tensor(value):
+        t = value if (value.device == device and value.dtype == dtype) else value.to(device=device, dtype=dtype)
+        if t.ndim == 0:
+            return t.expand(bsz)
+        return t.reshape(-1)
+    if isinstance(value, (int, float)):
+        return torch.full((bsz,), value, dtype=dtype, device=device)
+    return torch.tensor(list(value), dtype=dtype, device=device)
 
 
 def apply_cfg_logits(cond_logits: torch.Tensor, uncond_logits: torch.Tensor, guidance_scale: float | torch.Tensor) -> torch.Tensor:
@@ -72,10 +90,7 @@ def apply_audio_codebook_rep_penalty(
 
     bsz, n_cb, vocab = out.shape
     rec_t = recent_codes.transpose(1, 2).contiguous()  # [B, C, W]
-    if rec_t.shape[1] < n_cb:
-        n_apply = rec_t.shape[1]
-    else:
-        n_apply = n_cb
+    n_apply = min(rec_t.shape[1], n_cb)
     valid = (rec_t[:, :n_apply] >= 0) & (rec_t[:, :n_apply] < vocab)
     safe = rec_t[:, :n_apply].clamp(0, vocab - 1).long()
     mask = torch.zeros((bsz, n_apply, vocab), dtype=torch.bool, device=out.device)
@@ -93,9 +108,9 @@ def apply_audio_codebook_rep_penalty(
 
 def sample_top_k_top_p_gpu(
     logits: torch.Tensor,
-    temperature: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
+    temperature: torch.Tensor | float | Sequence[float],
+    top_k: torch.Tensor | int | Sequence[int],
+    top_p: torch.Tensor | float | Sequence[float],
     *,
     keep_top_p_crossing_token: bool = False,
     generator: torch.Generator | None = None,
@@ -103,22 +118,26 @@ def sample_top_k_top_p_gpu(
 ) -> torch.Tensor:
     """Zero-host-sync CUDA-graphable Gumbel/exponential top-k + top-p sampler."""
     bsz, vocab = logits.shape
-    temp_f = temperature.float()
+    dev = logits.device
+    temp_f = _as_batch_1d(temperature, bsz, dev, torch.float32)
+    top_k_t = _as_batch_1d(top_k, bsz, dev, torch.int64)
+    top_p_t = _as_batch_1d(top_p, bsz, dev, torch.float32)
+
     temp = temp_f.clamp(min=MIN_TEMPERATURE).unsqueeze(-1)
     scaled = logits.float() / temp
     sorted_logits, sorted_ids = torch.sort(scaled, dim=-1, descending=True)
     cum_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-    dropped = cum_probs > top_p.float().unsqueeze(-1)
+    dropped = cum_probs > top_p_t.unsqueeze(-1)
     if keep_top_p_crossing_token:
         dropped[:, 1:] = dropped[:, :-1].clone()
-    eff_k = torch.where(top_k > 0, top_k, vocab)
-    ranks = _cached_ranks(logits.device, vocab)
+    eff_k = torch.where(top_k_t > 0, top_k_t, vocab)
+    ranks = _cached_ranks(dev, vocab)
     dropped = dropped | (ranks >= eff_k.unsqueeze(-1))
     dropped[:, 0] = False
     probs = torch.softmax(sorted_logits.masked_fill(dropped, float("-inf")), dim=-1)
     noise = exp_noise if exp_noise is not None else torch.empty_like(probs).exponential_(1.0, generator=generator)
     greedy = temp_f <= MIN_TEMPERATURE
-    _, _, _, zero_idx = _cached_ras_consts(logits.device)
+    _, _, _, zero_idx = _cached_ras_consts(dev)
     choice = torch.where(
         greedy.unsqueeze(-1),
         zero_idx.expand(bsz, 1),
@@ -180,57 +199,38 @@ def sample_next_tokens(
     repetition_penalties: list[float] | None = None,
     seen_token_masks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Sample `[B]` int64 token IDs from `[B, vocab_size]` logits (fast GPU greedy fast-path)."""
+    """Sample `[B]` int64 token IDs from `[B, vocab_size]` logits without per-row host syncs."""
     bsz = logits.shape[0]
     if bsz == 0:
         return torch.empty((0,), dtype=torch.long, device=logits.device)
 
     has_rep = repetition_penalties is not None and any(abs(r - 1.0) > 1e-6 for r in repetition_penalties)
-    work = logits.float() if (has_rep or any(t > MIN_TEMPERATURE for t in temperatures)) else logits
+    has_stoch = any(t > MIN_TEMPERATURE for t in temperatures)
+    work = logits.float() if (has_rep or has_stoch) else logits
 
     if has_rep and seen_token_masks is not None and repetition_penalties is not None:
-        work = work.clone()
-        for b, rep in enumerate(repetition_penalties):
-            if abs(rep - 1.0) <= 1e-6:
-                continue
-            mask = seen_token_masks[b]
-            if mask.any():
-                vals = work[b, mask]
-                work[b, mask] = torch.where(vals > 0, vals / float(rep), vals * float(rep))
+        rep_t = torch.tensor(repetition_penalties, dtype=work.dtype, device=work.device).unsqueeze(-1)
+        pen = torch.where(seen_token_masks, rep_t, torch.ones_like(rep_t))
+        work = torch.where(work > 0, work / pen, work * pen)
 
-    if all(t <= MIN_TEMPERATURE for t in temperatures):
+    if not has_stoch:
         return work.argmax(dim=-1)
 
-    out = torch.empty((bsz,), dtype=torch.long, device=logits.device)
-    for b in range(bsz):
-        temp = float(temperatures[b])
-        if temp <= MIN_TEMPERATURE:
-            out[b] = work[b].argmax(dim=-1)
-            continue
-        row = work[b] / temp
-        tk = int(top_ks[b])
-        if 0 < tk < row.numel():
-            top_vals, top_idx = torch.topk(row, tk)
-            tp = float(top_ps[b])
-            if 0.0 < tp < 1.0:
-                probs = F.softmax(top_vals, dim=-1)
-                sorted_probs, order = torch.sort(probs, descending=True)
-                csum = torch.cumsum(sorted_probs, dim=-1)
-                sorted_probs = sorted_probs.masked_fill((csum - sorted_probs) >= tp, 0.0)
-                pick = torch.multinomial(sorted_probs, num_samples=1).squeeze(-1)
-                out[b] = top_idx[order[pick]]
-            else:
-                pick = torch.multinomial(F.softmax(top_vals, dim=-1), num_samples=1).squeeze(-1)
-                out[b] = top_idx[pick]
-        else:
-            probs = F.softmax(row, dim=-1)
-            tp = float(top_ps[b])
-            if 0.0 < tp < 1.0:
-                sorted_probs, order = torch.sort(probs, descending=True)
-                csum = torch.cumsum(sorted_probs, dim=-1)
-                sorted_probs = sorted_probs.masked_fill((csum - sorted_probs) >= tp, 0.0)
-                pick = torch.multinomial(sorted_probs, num_samples=1).squeeze(-1)
-                out[b] = order[pick]
-            else:
-                out[b] = torch.multinomial(probs, num_samples=1).squeeze(-1)
-    return out
+    # MOSS applies nucleus filtering to the distribution normalized over the top k.
+    vocab = work.shape[-1]
+    limits = [min(k, vocab) if k > 0 else vocab for k in top_ks]
+    width = max(limits)
+    values, indices = work.topk(width, dim=-1)
+    temp = torch.tensor(temperatures, device=work.device, dtype=torch.float32)[:, None]
+    k = torch.tensor(limits, device=work.device)[:, None]
+    p = torch.tensor(top_ps, device=work.device, dtype=torch.float32)[:, None]
+    scaled = values / temp.clamp_min(MIN_TEMPERATURE)
+    scaled.masked_fill_(_cached_ranks(work.device, vocab)[:, :width] >= k, float("-inf"))
+    probs = scaled.softmax(dim=-1)
+    previous_mass = probs.cumsum(dim=-1) - probs
+    probs.masked_fill_((p > 0) & (p < 1) & (previous_mass >= p), 0.0)
+    choice = (probs / torch.empty_like(probs).exponential_()).argmax(dim=-1, keepdim=True)
+    sampled = indices.gather(1, choice)
+    if any(t <= MIN_TEMPERATURE for t in temperatures):
+        sampled = torch.where(temp <= MIN_TEMPERATURE, work.argmax(dim=-1, keepdim=True), sampled)
+    return sampled.squeeze(1)

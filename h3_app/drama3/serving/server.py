@@ -21,6 +21,7 @@ from requests.adapters import HTTPAdapter
 
 from h3_app import gpu_runtime
 from h3_app.errors import H3Error
+from h3_app.workers.env import SCRUBBED_ENV, compiler_env, cuda_toolkit_env
 from h3_gpu import default_drama3_checkpoint, gpu_profile, is_a100
 from h3_requirements import (
     DRAMA3_HF_REPO,
@@ -29,7 +30,7 @@ from h3_requirements import (
     DRAMA3_NVFP4_HF_REVISION,
 )
 
-from . import checkpoint, environment
+from . import checkpoint
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 BREAKDOWN_LINE = re.compile(
@@ -217,6 +218,19 @@ def reclaim_audio_tools():
     return gpu_memory() if stopped else None
 
 
+def install_env(venv: Path) -> dict[str, str]:
+    venv_path = Path(venv)
+    env = {key: value for key, value in os.environ.items() if key not in SCRUBBED_ENV}
+    env.update(
+        PYTHONNOUSERSITE="1",
+        PYTHONUNBUFFERED="1",
+        PATH=str(venv_path / "bin") + os.pathsep + os.environ.get("PATH", ""),
+    )
+    env.update(compiler_env(env))
+    env.update(cuda_toolkit_env(env, venv=venv_path))
+    return env
+
+
 class SglangOmniServer:
     """Base managed HTTP server wrapper (subclassed by `Drama3NativeServer`, `MossNativeServer`, and `NemotronServer`)."""
 
@@ -263,7 +277,7 @@ class SglangOmniServer:
         cache = self.settings.runtime_dir / "cache"
         if profile != "default":
             cache = cache / profile
-        env = environment.install_env(self.settings.venv)
+        env = install_env(self.settings.venv)
         env.update(
             HF_HUB_OFFLINE="1",
             TORCHINDUCTOR_CACHE_DIR=str(cache / "torchinductor"),

@@ -11,6 +11,14 @@ from .norm_rope import HAS_TRITON, can_use_triton, tl, triton
 PAGE_SIZE = 64
 
 
+def supports_paged_decode_graph(device: torch.device, head_dim: int, q_heads: int, kv_heads: int) -> bool:
+    """The eager paged attention fallback reads lengths on the host during decode."""
+    return (
+        HAS_TRITON and device.type == "cuda" and head_dim in (64, 128, 256)
+        and kv_heads > 0 and q_heads % kv_heads == 0
+    )
+
+
 # ---------------------------------------------------------------------------
 # Block-Table Paged KV Cache (`[num_pages, PAGE_SIZE, HKV, D]`)
 # ---------------------------------------------------------------------------
@@ -141,11 +149,9 @@ def paged_gqa_decode(
     q_eff = (q * head_scale.view(1, q_heads, 1).to(q.dtype)) if head_scale is not None else q
 
     if (
-        can_use_triton(q_eff)
+        supports_paged_decode_graph(q_eff.device, head_dim, q_heads, kv_heads)
         and k_pool_layer.is_contiguous()
         and v_pool_layer.is_contiguous()
-        and head_dim in (64, 128, 256)
-        and q_heads % kv_heads == 0
     ):
         q_c = q_eff.contiguous()
         if workspace is not None:

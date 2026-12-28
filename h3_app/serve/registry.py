@@ -312,7 +312,7 @@ def _load_qwen_asr(
     supervisor: ModelSupervisor,
     spec: ModelSpec,
     _cache_dir: Path | None,
-    _capture_graphs: bool,
+    capture_graphs: bool,
     stamp: Callable[[str], None],
 ) -> ManagedModelRunner:
     from .models.qwen_asr import QwenASRModelRunner
@@ -325,6 +325,7 @@ def _load_qwen_asr(
         max_streams=int(opts.get("max_streams", 16)),
         max_context_tokens=int(opts.get("max_context_tokens", 8192)),
         initial_kv_pages=int(opts.get("initial_kv_pages", 256)),
+        capture_graphs=capture_graphs,
         start_worker=True,
         stamp=stamp,
     )
@@ -426,6 +427,24 @@ def _load_kandinsky_imagesr(
         model_id=spec.model_id,
         device=supervisor.device,
         max_batch_size=int(opts.get("max_batch_size", 4)),
+        stamp=stamp,
+    )
+
+
+def _load_unlimited_svg(
+    supervisor: ModelSupervisor,
+    spec: ModelSpec,
+    _cache_dir: Path | None,
+    capture_graphs: bool,
+    stamp: Callable[[str], None],
+) -> ManagedModelRunner:
+    from .models.unlimited_svg import UnlimitedSVGRunner
+
+    return UnlimitedSVGRunner.load(
+        spec.model_path,
+        model_id=spec.model_id,
+        device=supervisor.device,
+        capture_graphs=capture_graphs,
         stamp=stamp,
     )
 
@@ -710,7 +729,7 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
             or (str(cfg.get("model_type") or "").lower() == "deepseek_vl_v2" and "svg" in str(mdir).lower())
         ),
         estimate_footprint_mib=lambda _dir: 8.5 * 1024.0,
-        load_runner=_load_simple_runner("unlimited_svg", "UnlimitedSVGRunner"),
+        load_runner=_load_unlimited_svg,
     ),
     ModelKindDescriptor(
         kind="cohere_transcribe",

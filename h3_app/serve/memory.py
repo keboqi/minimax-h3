@@ -30,19 +30,7 @@ class ModelBusyError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
-def _read_kv_stat(path: Path) -> dict[str, int]:
-    stats: dict[str, int] = {}
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    stats[parts[0]] = int(parts[1])
-                except ValueError:
-                    continue
-    except OSError:
-        pass
-    return stats
+from .host_ram import available_host_ram_bytes
 
 
 def available_host_ram_gib(
@@ -51,86 +39,10 @@ def available_host_ram_gib(
     cgroup: Path = Path("/sys/fs/cgroup"),
 ) -> float | None:
     """Return available host/container RAM in GiB on Linux (cgroup v2/v1 aware), or `None` elsewhere."""
-    mem_avail_bytes: int | None = None
-    try:
-        with (proc / "meminfo").open(encoding="utf-8") as handle:
-            for line in handle:
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        mem_avail_bytes = int(parts[1]) * 1024
-                    break
-    except (OSError, ValueError):
+    avail_bytes = available_host_ram_bytes(proc=proc, cgroup=cgroup, strict_cgroup=False)
+    if avail_bytes is None:
         return None
-    if mem_avail_bytes is None:
-        return None
-
-    v2_dirs: list[Path] = [cgroup]
-    v1_dirs: list[Path] = [cgroup / "memory"]
-    try:
-        for line in (proc / "self" / "cgroup").read_text(encoding="utf-8").splitlines():
-            parts = line.split(":", 2)
-            if len(parts) != 3:
-                continue
-            _, controllers, relative = parts
-            rel_str = relative.lstrip("/")
-            if not rel_str or ".." in Path(rel_str).parts:
-                continue
-            if controllers == "":
-                nested = cgroup / rel_str
-                while nested != cgroup:
-                    if nested not in v2_dirs:
-                        v2_dirs.append(nested)
-                    nested = nested.parent
-            elif "memory" in controllers.split(","):
-                root_v1 = cgroup / "memory"
-                nested = root_v1 / rel_str
-                while nested != root_v1:
-                    if nested not in v1_dirs:
-                        v1_dirs.append(nested)
-                    nested = nested.parent
-    except OSError:
-        pass
-
-    for cg_dir in v2_dirs:
-        try:
-            raw_max = (cg_dir / "memory.max").read_text(encoding="utf-8").strip()
-            if not raw_max or raw_max == "max":
-                continue
-            cg_max = int(raw_max)
-            cg_cur = int((cg_dir / "memory.current").read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            continue
-        st = _read_kv_stat(cg_dir / "memory.stat")
-        file_lru = st.get("inactive_file", 0) + st.get("active_file", 0)
-        reclaim = max(0, file_lru - st.get("file_dirty", 0) - st.get("file_writeback", 0))
-        if "file" in st:
-            reclaim = min(reclaim, max(0, st["file"] - st.get("shmem", 0)))
-        reclaim += st.get("slab_reclaimable", 0)
-        mem_avail_bytes = min(mem_avail_bytes, max(0, cg_max - max(0, cg_cur - reclaim)))
-
-    for cg_dir in v1_dirs:
-        try:
-            raw_max = (cg_dir / "memory.limit_in_bytes").read_text(encoding="utf-8").strip()
-            if not raw_max:
-                continue
-            cg_max = int(raw_max)
-            if cg_max >= (1 << 62):
-                continue
-            cg_cur = int((cg_dir / "memory.usage_in_bytes").read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            continue
-        st = _read_kv_stat(cg_dir / "memory.stat")
-        reclaim = st.get("total_inactive_file", st.get("inactive_file", 0)) + st.get(
-            "total_active_file", st.get("active_file", 0)
-        )
-        if "total_cache" in st:
-            reclaim = min(reclaim, max(0, st["total_cache"] - st.get("total_shmem", 0)))
-        elif "cache" in st:
-            reclaim = min(reclaim, max(0, st["cache"] - st.get("shmem", 0)))
-        mem_avail_bytes = min(mem_avail_bytes, max(0, cg_max - max(0, cg_cur - max(0, reclaim))))
-
-    return round(mem_avail_bytes / float(1024**3), 2)
+    return round(avail_bytes / float(1024**3), 2)
 
 
 def query_cuda_free_total_mib(device: torch.device | str = "cuda:0") -> tuple[float, float] | None:

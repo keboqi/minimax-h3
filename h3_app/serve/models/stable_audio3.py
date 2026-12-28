@@ -32,7 +32,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from h3_app.serve.codecs.modded_dac import encode_pcm16_wav
+from h3_app.serve.audio_io import encode_pcm16_wav
 from h3_app.serve.codecs.taae_v2 import (
     STABLE_AUDIO3_DOWNSAMPLE_RATIO,
     STABLE_AUDIO3_SAMPLE_RATE,

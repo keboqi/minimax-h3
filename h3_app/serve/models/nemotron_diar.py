@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from h3_app.dubbing.diarization_worker import (
+from h3_app.dubbing.diarization import (
     derive_exclusive_turns_from_logits,
     detect_overlaps,
 )

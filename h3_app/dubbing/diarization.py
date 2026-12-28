@@ -9,7 +9,7 @@ matching against registered character voices in the shared Voice Library).
 from __future__ import annotations
 
 import base64
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import permutations
 import json
@@ -30,24 +30,295 @@ from h3_app.jobs import JobCancelled, check_cancelled
 from h3_app.serve.audio_io import decode_audio_to_mono_16k, encode_pcm16_wav
 from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
 
-from . import diarization_worker as layout, nemotron, segments as segment_tools, tools, tools_worker
+from . import nemotron, segments as segment_tools, tools, tools_worker
 from .pcm import FITTED_AUDIO_RATE as RATE, read_slice, write_wav
 
 LOG = logging.getLogger(__name__)
 LABEL = "Speaker diarization & WeSpeaker"
 FAMILY = tools.FAMILY_ANALYZE
-BACKEND_NEMOTRON = layout.BACKEND_NEMOTRON
-BACKENDS = layout.BACKENDS
-DEFAULT_BACKEND = layout.DEFAULT_BACKEND
+BACKEND_NEMOTRON = "nemotron"
+BACKENDS = (BACKEND_NEMOTRON,)
+DEFAULT_BACKEND = BACKEND_NEMOTRON
 BACKEND_LABELS = {
     BACKEND_NEMOTRON: "Nemotron 3 Diarization",
 }
 LOAD_HEADROOM_MIB = 3 * 1024
 REVISION = 2
 
+NEMOTRON_DIARIZATION_MODEL_ID = "nvidia/Nemotron-3-Diarization"
+WESPEAKER_MODEL_ID = "pyannote/wespeaker-voxceleb-resnet34-LM"
+SAMPLE_RATE = 16000
+NEMOTRON_FRAME_SECONDS = 0.01
+NEMOTRON_OFFLINE_MAX_SECONDS = 180.0
+MIN_OVERLAP_SECONDS = 0.15
+MIN_TURN_SECONDS = 0.05
+MIN_EMBEDDING_SECONDS = 0.5
+MAX_SPEAKER_EMBED_SECONDS = 30.0
+ACTIVITY_GAP = 0.3
+_SPEAKER_INDEX_RE = re.compile(r"(\d+)$")
+
+
+def models_root(models_dir: str | Path) -> Path:
+    return Path(models_dir) / "dubbing"
+
 
 def normalize_backend(value: str | None) -> str:
-    return layout.normalize_backend(value)
+    del value
+    return BACKEND_NEMOTRON
+
+
+def nemotron_diarization_model_id(explicit: str = "") -> str:
+    return (
+        str(explicit or "").strip()
+        or os.getenv("H3_NEMOTRON_DIARIZATION_MODEL", "").strip()
+        or NEMOTRON_DIARIZATION_MODEL_ID
+    )
+
+
+def diarization_model_id(explicit: str = "", *, backend: str = DEFAULT_BACKEND) -> str:
+    del backend
+    return nemotron_diarization_model_id(explicit)
+
+
+def wespeaker_model_id(explicit: str = "") -> str:
+    return str(explicit or "").strip() or os.getenv("H3_WESPEAKER_MODEL", "").strip() or WESPEAKER_MODEL_ID
+
+
+def merge_intervals(spans: list[tuple[float, float]], gap: float = 0.0) -> list[list[float]]:
+    merged: list[list[float]] = []
+    for start, end in sorted((float(s), float(e)) for s, e in spans if float(e) > float(s)):
+        if merged and start <= merged[-1][1] + gap:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [[round(s, 3), round(e, 3)] for s, e in merged]
+
+
+def normalize_turns(turns: list[dict[str, Any]], *, duration: float = 0.0) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for raw in turns or ():
+        if not isinstance(raw, dict):
+            continue
+        speaker = str(raw.get("speaker") or "").strip()
+        if not speaker:
+            continue
+        try:
+            start = float(raw["start"])
+            end = float(raw["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(start) and math.isfinite(end)):
+            continue
+        start = max(0.0, start)
+        if duration > 0:
+            start = min(start, duration)
+            end = min(end, duration)
+        if end - start < MIN_TURN_SECONDS:
+            continue
+        cleaned.append({"start": round(start, 3), "end": round(end, 3), "speaker": speaker})
+    cleaned.sort(key=lambda item: (item["start"], item["end"], item["speaker"]))
+    return cleaned
+
+
+def detect_overlaps(
+    turns: list[dict[str, Any]],
+    *,
+    min_overlap: float = MIN_OVERLAP_SECONDS,
+) -> list[dict[str, Any]]:
+    """Detect intervals where >= 2 distinct speakers talk simultaneously."""
+    events: dict[float, list[tuple[str, int]]] = defaultdict(list)
+    for turn in turns or ():
+        start = float(turn["start"])
+        end = float(turn["end"])
+        speaker = str(turn["speaker"])
+        if end <= start or not speaker:
+            continue
+        events[start].append((speaker, 1))
+        events[end].append((speaker, -1))
+    if not events:
+        return []
+    active: Counter[str] = Counter()
+    raw_overlaps: list[dict[str, Any]] = []
+    points = sorted(events)
+    left = points[0]
+    for right in points:
+        speakers = sorted(spk for spk, count in active.items() if count > 0)
+        if len(speakers) >= 2 and right - left > 1e-6:
+            if (
+                raw_overlaps
+                and raw_overlaps[-1]["speakers"] == speakers
+                and abs(raw_overlaps[-1]["end"] - left) <= 0.05
+            ):
+                raw_overlaps[-1]["end"] = right
+            else:
+                raw_overlaps.append({"start": left, "end": right, "speakers": speakers})
+        for speaker, delta in events[right]:
+            active[speaker] += delta
+        left = right
+    return [
+        {"start": round(item["start"], 3), "end": round(item["end"], 3), "speakers": item["speakers"]}
+        for item in raw_overlaps
+        if item["end"] - item["start"] >= min_overlap
+    ]
+
+
+def speaker_activity(
+    turns: list[dict[str, Any]],
+    *,
+    gap: float = ACTIVITY_GAP,
+) -> dict[str, list[list[float]]]:
+    spans: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for turn in turns or ():
+        start = float(turn["start"])
+        end = float(turn["end"])
+        speaker = str(turn["speaker"])
+        if end > start and speaker:
+            spans[speaker].append((start, end))
+    return {speaker: merge_intervals(bounds, gap=gap) for speaker, bounds in spans.items()}
+
+
+def parse_nemotron_segments(segments: list[dict[str, Any]], *, duration: float = 0.0) -> list[dict[str, Any]]:
+    """Normalize ``Nemotron3DiarizationProcessor.extract_speaker_dict`` output into turn dicts."""
+    raw_turns: list[dict[str, Any]] = []
+    for seg in segments or ():
+        if not isinstance(seg, dict):
+            continue
+        spk_raw = seg.get("Speaker", seg.get("speaker"))
+        start_raw = seg.get("Start", seg.get("start"))
+        end_raw = seg.get("End", seg.get("end"))
+        if spk_raw is None or start_raw is None or end_raw is None:
+            continue
+        if isinstance(spk_raw, (int, float)) and not isinstance(spk_raw, bool):
+            speaker = f"SPEAKER_{int(spk_raw):02d}"
+        else:
+            text = str(spk_raw).strip()
+            match = _SPEAKER_INDEX_RE.search(text)
+            speaker = f"SPEAKER_{int(match.group(1)):02d}" if match else text
+        raw_turns.append({"start": start_raw, "end": end_raw, "speaker": speaker})
+    return normalize_turns(raw_turns, duration=duration)
+
+
+def _speaker_channel(speaker: str) -> int | None:
+    match = _SPEAKER_INDEX_RE.search(str(speaker or "").strip())
+    return int(match.group(1)) if match else None
+
+
+def derive_exclusive_turns_from_logits(
+    turns: list[dict[str, Any]],
+    logits_2d=None,
+    *,
+    frame_seconds: float = NEMOTRON_FRAME_SECONDS,
+) -> list[dict[str, Any]]:
+    """Derive a mutually exclusive timeline, using channel logits to pick the dominant speaker on overlaps."""
+    if not turns:
+        return []
+    if logits_2d is None or frame_seconds <= 0:
+        return derive_exclusive_turns(turns)
+    try:
+        num_frames = len(logits_2d)
+        num_channels = len(logits_2d[0]) if num_frames else 0
+    except (TypeError, IndexError):
+        return derive_exclusive_turns(turns)
+    if num_frames == 0 or num_channels == 0:
+        return derive_exclusive_turns(turns)
+
+    points = sorted({float(t["start"]) for t in turns} | {float(t["end"]) for t in turns})
+    result: list[dict[str, Any]] = []
+    for left, right in zip(points, points[1:]):
+        if right - left < 1e-4:
+            continue
+        mid = 0.5 * (left + right)
+        covering = [t for t in turns if float(t["start"]) <= mid <= float(t["end"])]
+        if not covering:
+            continue
+        if len(covering) == 1:
+            speaker = covering[0]["speaker"]
+        else:
+            f0 = max(0, min(num_frames - 1, int(round(left / frame_seconds))))
+            f1 = max(f0 + 1, min(num_frames, int(round(right / frame_seconds))))
+            scored: list[tuple[float, float, str]] = []
+            for turn in covering:
+                ch = _speaker_channel(turn["speaker"])
+                if ch is not None and 0 <= ch < num_channels:
+                    vals = [float(logits_2d[idx][ch]) for idx in range(f0, f1)]
+                    score = sum(vals) / max(1, len(vals))
+                else:
+                    score = -1e9
+                scored.append((score, -float(turn["start"]), turn["speaker"]))
+            speaker = max(scored)[2]
+        if result and result[-1]["speaker"] == speaker and abs(result[-1]["end"] - left) <= 0.01:
+            result[-1]["end"] = round(right, 3)
+        else:
+            result.append({"start": round(left, 3), "end": round(right, 3), "speaker": speaker})
+    return [t for t in result if t["end"] - t["start"] >= MIN_TURN_SECONDS]
+
+
+def derive_exclusive_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Derive a mutually exclusive speaker timeline when a frame logit matrix is unavailable."""
+    if not turns:
+        return []
+    points = sorted({float(t["start"]) for t in turns} | {float(t["end"]) for t in turns})
+    result: list[dict[str, Any]] = []
+    for left, right in zip(points, points[1:]):
+        if right - left < 1e-4:
+            continue
+        mid = 0.5 * (left + right)
+        covering = [t for t in turns if float(t["start"]) <= mid <= float(t["end"])]
+        if not covering:
+            continue
+        chosen = min(covering, key=lambda t: (float(t["start"]), -(float(t["end"]) - float(t["start"])), t["speaker"]))
+        speaker = chosen["speaker"]
+        if result and result[-1]["speaker"] == speaker and abs(result[-1]["end"] - left) <= 0.01:
+            result[-1]["end"] = round(right, 3)
+        else:
+            result.append({"start": round(left, 3), "end": round(right, 3), "speaker": speaker})
+    return [t for t in result if t["end"] - t["start"] >= MIN_TURN_SECONDS]
+
+
+def solo_spans_for(
+    turns: list[dict[str, Any]],
+    speaker: str,
+    overlaps: list[dict[str, Any]] | None = None,
+    *,
+    min_duration: float = MIN_EMBEDDING_SECONDS,
+) -> list[tuple[float, float]]:
+    """Return clean non-overlapping speech spans for ``speaker``."""
+    own = [(float(t["start"]), float(t["end"])) for t in turns if t["speaker"] == speaker and float(t["end"]) > float(t["start"])]
+    if not own:
+        return []
+    merged_own = [(s, e) for s, e in merge_intervals(own, gap=0.05)]
+    if overlaps is None:
+        overlaps = detect_overlaps(turns, min_overlap=0.02)
+    blocked = [(float(o["start"]), float(o["end"])) for o in overlaps if speaker in (o.get("speakers") or ())]
+    if not blocked:
+        return [(s, e) for s, e in merged_own if e - s >= min_duration]
+    clean: list[tuple[float, float]] = []
+    for start, end in merged_own:
+        pieces = [(start, end)]
+        for b_start, b_end in blocked:
+            next_pieces: list[tuple[float, float]] = []
+            for p_start, p_end in pieces:
+                if b_end <= p_start or b_start >= p_end:
+                    next_pieces.append((p_start, p_end))
+                else:
+                    if b_start > p_start:
+                        next_pieces.append((p_start, b_start))
+                    if b_end < p_end:
+                        next_pieces.append((b_end, p_end))
+            pieces = next_pieces
+        clean.extend(pieces)
+    return [(round(s, 3), round(e, 3)) for s, e in clean if e - s >= min_duration]
+
+
+def _gated_hint(model_id: str, exc: BaseException) -> str:
+    text = str(exc)
+    lowered = text.lower()
+    if any(tok in lowered for tok in ("401", "403", "gated", "unauthorized", "forbidden", "token", "accept")):
+        return (
+            f"Could not download {model_id}. Accept the model conditions at "
+            f"https://huggingface.co/{model_id} and set HF_TOKEN in System / .env. ({text[:240]})"
+        )
+    return f"Could not load {model_id}: {text[:300]}"
 
 
 def backend_label(value: str | None) -> str:
@@ -156,7 +427,7 @@ def _ensure_h3_serve_diar_model(
                 report=report,
             )
         except Exception as exc:
-            raise H3Error(layout._gated_hint(repo_id, exc)) from exc
+            raise H3Error(_gated_hint(repo_id, exc)) from exc
     mgr.ensure_model_ready(
         model_id=repo_id,
         kind=kind,
@@ -170,8 +441,8 @@ def _ensure_h3_serve_diar_model(
 
 
 def _valid_embedding_chunk(samples: np.ndarray) -> np.ndarray | None:
-    min_samples = int(layout.MIN_EMBEDDING_SECONDS * layout.SAMPLE_RATE)
-    if samples.size < int(0.25 * layout.SAMPLE_RATE):
+    min_samples = int(MIN_EMBEDDING_SECONDS * SAMPLE_RATE)
+    if samples.size < int(0.25 * SAMPLE_RATE):
         return None
     if not np.isfinite(samples).all():
         return None
@@ -206,7 +477,7 @@ def _embed_waveforms_via_h3_serve(
         report=report,
     )
     clips_payload = [
-        {"audio": base64.b64encode(encode_pcm16_wav(wav, layout.SAMPLE_RATE)).decode("ascii")}
+        {"audio": base64.b64encode(encode_pcm16_wav(wav, SAMPLE_RATE)).decode("ascii")}
         for wav in waveforms
     ]
     body = tools._post_h3_serve_json(
@@ -220,7 +491,7 @@ def _embed_waveforms_via_h3_serve(
     out: list[list[float] | None] = []
     for vec in raw_embs:
         if isinstance(vec, list) and vec:
-            out.append(layout._l2_normalize([float(x) for x in vec]))
+            out.append(l2_normalize([float(x) for x in vec]))
         else:
             out.append(None)
     return out
@@ -243,12 +514,12 @@ def _extract_speaker_embeddings_via_h3_serve(
     batch_meta: list[tuple[str, float]] = []
 
     for speaker in speakers:
-        spans = layout.solo_spans_for(turns, speaker, overlaps, min_duration=layout.MIN_EMBEDDING_SECONDS)
+        spans = solo_spans_for(turns, speaker, overlaps, min_duration=MIN_EMBEDDING_SECONDS)
         if not spans:
             spans = [
                 (float(t["start"]), float(t["end"]))
                 for t in turns
-                if t["speaker"] == speaker and float(t["end"]) - float(t["start"]) >= layout.MIN_EMBEDDING_SECONDS
+                if t["speaker"] == speaker and float(t["end"]) - float(t["start"]) >= MIN_EMBEDDING_SECONDS
             ]
         if not spans:
             own = [(float(t["start"]), float(t["end"])) for t in turns if t["speaker"] == speaker]
@@ -257,14 +528,14 @@ def _extract_speaker_embeddings_via_h3_serve(
                 if best[1] - best[0] >= 0.25:
                     spans = [best]
         spans.sort(key=lambda pair: -(pair[1] - pair[0]))
-        budget = layout.MAX_SPEAKER_EMBED_SECONDS
+        budget = MAX_SPEAKER_EMBED_SECONDS
         for start, end in spans:
             if budget <= 0:
                 break
             seg_end = min(end, start + budget)
-            a = max(0, int(round(start * layout.SAMPLE_RATE)))
-            b = min(len(samples), int(round(seg_end * layout.SAMPLE_RATE)))
-            raw_len = (b - a) / float(layout.SAMPLE_RATE)
+            a = max(0, int(round(start * SAMPLE_RATE)))
+            b = min(len(samples), int(round(seg_end * SAMPLE_RATE)))
+            raw_len = (b - a) / float(SAMPLE_RATE)
             chunk = _valid_embedding_chunk(samples[a:b])
             if chunk is not None:
                 weight = max(0.25, raw_len)
@@ -294,7 +565,7 @@ def _extract_speaker_embeddings_via_h3_serve(
     for spk, items in by_spk.items():
         total_w = sum(w for _, w in items)
         centroid = sum(v * w for v, w in items) / max(total_w, 1e-6)
-        normed = layout._l2_normalize(centroid.tolist())
+        normed = l2_normalize(centroid.tolist())
         if normed is not None:
             embeddings[spk] = normed
     return embeddings
@@ -323,12 +594,12 @@ def run(
         if not audio_path.is_file():
             raise H3Error(f"Audio file not found for diarization: {audio_path}")
         backend = normalize_backend(payload.get("backend"))
-        d_model = layout.diarization_model_id(str(payload.get("diarization_model") or ""), backend=backend)
-        w_model = layout.wespeaker_model_id(str(payload.get("wespeaker_model") or ""))
+        d_model = diarization_model_id(str(payload.get("diarization_model") or ""), backend=backend)
+        w_model = wespeaker_model_id(str(payload.get("wespeaker_model") or ""))
         extract_embeddings = bool(payload.get("extract_embeddings", True))
 
         samples, _sha = decode_audio_to_mono_16k(audio_path.read_bytes())
-        duration = float(len(samples)) / float(layout.SAMPLE_RATE)
+        duration = float(len(samples)) / float(SAMPLE_RATE)
         if samples.size == 0:
             return {
                 "backend": backend,
@@ -361,12 +632,12 @@ def run(
             label="Nemotron 3 Diarization",
             timeout=runtime.generation_timeout,
         )
-        turns = layout.normalize_turns(list(diar_body.get("turns") or ()), duration=duration)
-        exclusive_turns = layout.normalize_turns(list(diar_body.get("exclusive_turns") or ()), duration=duration)
+        turns = normalize_turns(list(diar_body.get("turns") or ()), duration=duration)
+        exclusive_turns = normalize_turns(list(diar_body.get("exclusive_turns") or ()), duration=duration)
         if not exclusive_turns and turns:
-            exclusive_turns = layout.derive_exclusive_turns(turns)
-        overlaps = layout.detect_overlaps(turns)
-        activity = layout.speaker_activity(turns)
+            exclusive_turns = derive_exclusive_turns(turns)
+        overlaps = detect_overlaps(turns)
+        activity = speaker_activity(turns)
 
         embeddings: dict[str, list[float]] = {}
         if extract_embeddings and turns:
@@ -395,14 +666,14 @@ def run(
         }
 
     if op == "embed_clips":
-        w_model = layout.wespeaker_model_id(str(payload.get("wespeaker_model") or ""))
+        w_model = wespeaker_model_id(str(payload.get("wespeaker_model") or ""))
         clips = list(payload.get("clips") or ())
         if not clips:
             return {"embeddings": [], "model": w_model}
 
         valid_wavs: list[np.ndarray] = []
         valid_indices: list[int] = []
-        min_full_samples = int(layout.MIN_EMBEDDING_SECONDS * layout.SAMPLE_RATE)
+        min_full_samples = int(MIN_EMBEDDING_SECONDS * SAMPLE_RATE)
         for idx, clip in enumerate(clips):
             try:
                 if isinstance(clip, dict):
@@ -416,9 +687,9 @@ def run(
                     continue
                 samples, _dur = decode_audio_to_mono_16k(c_path.read_bytes())
                 if start is not None or end is not None:
-                    a = max(0, int(round(float(start or 0.0) * layout.SAMPLE_RATE)))
+                    a = max(0, int(round(float(start or 0.0) * SAMPLE_RATE)))
                     b = (
-                        min(len(samples), int(round(float(end) * layout.SAMPLE_RATE)))
+                        min(len(samples), int(round(float(end) * SAMPLE_RATE)))
                         if end is not None
                         else len(samples)
                     )
@@ -496,7 +767,7 @@ def embed_clips(
     report: Callable[[str], None] = lambda _message: None,
 ) -> dict[str, Any]:
     if not clips:
-        return {"embeddings": [], "model": layout.wespeaker_model_id()}
+        return {"embeddings": [], "model": wespeaker_model_id()}
     normalized = [
         clip if isinstance(clip, dict) else str(Path(clip).resolve())
         for clip in clips
@@ -586,10 +857,10 @@ def optimal_bipartite_match(
 
 def canonicalize_diarization(raw: dict[str, Any]) -> dict[str, Any]:
     """Map raw Pyannote labels (SPEAKER_00, ...) to ordered ``speaker1``, ``speaker2``, ..."""
-    turns = layout.normalize_turns(list(raw.get("turns") or ()), duration=float(raw.get("duration") or 0.0))
-    excl = layout.normalize_turns(list(raw.get("exclusive_turns") or ()), duration=float(raw.get("duration") or 0.0))
+    turns = normalize_turns(list(raw.get("turns") or ()), duration=float(raw.get("duration") or 0.0))
+    excl = normalize_turns(list(raw.get("exclusive_turns") or ()), duration=float(raw.get("duration") or 0.0))
     if not excl and turns:
-        excl = layout.derive_exclusive_turns(turns)
+        excl = derive_exclusive_turns(turns)
 
     raw_order = list(dict.fromkeys(t["speaker"] for t in turns))
     for t in excl:
@@ -599,8 +870,8 @@ def canonicalize_diarization(raw: dict[str, Any]) -> dict[str, Any]:
 
     mapped_turns = [{**t, "speaker": label_map[t["speaker"]]} for t in turns]
     mapped_excl = [{**t, "speaker": label_map[t["speaker"]]} for t in excl]
-    overlaps = layout.detect_overlaps(mapped_turns)
-    activity = layout.speaker_activity(mapped_turns)
+    overlaps = detect_overlaps(mapped_turns)
+    activity = speaker_activity(mapped_turns)
     raw_embs = raw.get("embeddings") if isinstance(raw.get("embeddings"), dict) else {}
     embeddings = {
         label_map[old]: vec
@@ -615,8 +886,8 @@ def canonicalize_diarization(raw: dict[str, Any]) -> dict[str, Any]:
         "overlaps": overlaps,
         "activity": activity,
         "embeddings": embeddings,
-        "embedding_model": str(raw.get("embedding_model") or layout.wespeaker_model_id()),
-        "diarization_model": str(raw.get("diarization_model") or layout.diarization_model_id(backend=backend)),
+        "embedding_model": str(raw.get("embedding_model") or wespeaker_model_id()),
+        "diarization_model": str(raw.get("diarization_model") or diarization_model_id(backend=backend)),
         "duration": float(raw.get("duration") or 0.0),
     }
 
@@ -628,8 +899,8 @@ def remap_diarization(diar: dict[str, Any], mapping: dict[str, str]) -> dict[str
 
     turns = [{**t, "speaker": name(t["speaker"])} for t in (diar.get("turns") or ())]
     excl = [{**t, "speaker": name(t["speaker"])} for t in (diar.get("exclusive_turns") or ())]
-    overlaps = layout.detect_overlaps(turns)
-    activity = layout.speaker_activity(turns)
+    overlaps = detect_overlaps(turns)
+    activity = speaker_activity(turns)
     embeddings = {}
     for old, vec in (diar.get("embeddings") or {}).items():
         embeddings[name(old)] = vec
@@ -830,7 +1101,7 @@ def load_identity_bank(runtime, scope: str | None = None) -> dict[str, Any]:
     if not path.is_file():
         return {
             "scope": normalize_scope(scope),
-            "model": layout.wespeaker_model_id(),
+            "model": wespeaker_model_id(),
             "next_index": 1,
             "identities": {},
         }
@@ -839,7 +1110,7 @@ def load_identity_bank(runtime, scope: str | None = None) -> dict[str, Any]:
         if isinstance(data, dict) and isinstance(data.get("identities"), dict):
             return {
                 "scope": normalize_scope(scope),
-                "model": str(data.get("model") or layout.wespeaker_model_id()),
+                "model": str(data.get("model") or wespeaker_model_id()),
                 "next_index": max(1, int(data.get("next_index") or 1)),
                 "identities": dict(data["identities"]),
             }
@@ -847,7 +1118,7 @@ def load_identity_bank(runtime, scope: str | None = None) -> dict[str, Any]:
         pass
     return {
         "scope": normalize_scope(scope),
-        "model": layout.wespeaker_model_id(),
+        "model": wespeaker_model_id(),
         "next_index": 1,
         "identities": {},
     }
@@ -920,7 +1191,7 @@ def registered_voice_embeddings(
     """Return ``{preset.key: {"name", "group", "key", "embedding"}}`` for registered character voices."""
     from h3_app.audio import speakers as voice_lib
 
-    model_id = embedding_model or layout.wespeaker_model_id()
+    model_id = embedding_model or wespeaker_model_id()
     groups = (
         [voice_group]
         if voice_group and voice_group.lower() != "all"
@@ -998,7 +1269,7 @@ def resolve_speaker_identities(
 
     Returns ``(label_map, descriptions, matched_voices, updated_bank)``.
     """
-    model_id = embedding_model or layout.wespeaker_model_id()
+    model_id = embedding_model or wespeaker_model_id()
     label_map: dict[str, str] = {}
     descriptions: dict[str, str] = {}
     matched_voices: dict[str, dict[str, Any]] = {}
@@ -1136,7 +1407,7 @@ def overlap_windows_for(
         if len(speakers) not in tools_worker.OVERLAP_MODELS:
             continue
         ov_start, ov_end = float(ov["start"]), float(ov["end"])
-        if ov_end - ov_start < layout.MIN_OVERLAP_SECONDS:
+        if ov_end - ov_start < MIN_OVERLAP_SECONDS:
             continue
         outsiders = [
             (float(span[0]), float(span[1]))
@@ -1645,9 +1916,30 @@ __all__ = [
     "normalize_backend",
     "normalize_scope",
     "optimal_bipartite_match",
+    "ACTIVITY_GAP",
+    "MAX_SPEAKER_EMBED_SECONDS",
+    "MIN_EMBEDDING_SECONDS",
+    "MIN_OVERLAP_SECONDS",
+    "MIN_TURN_SECONDS",
+    "NEMOTRON_DIARIZATION_MODEL_ID",
+    "NEMOTRON_FRAME_SECONDS",
+    "NEMOTRON_OFFLINE_MAX_SECONDS",
+    "SAMPLE_RATE",
+    "WESPEAKER_MODEL_ID",
+    "derive_exclusive_turns",
+    "derive_exclusive_turns_from_logits",
+    "detect_overlaps",
+    "diarization_model_id",
+    "merge_intervals",
+    "models_root",
+    "nemotron_diarization_model_id",
+    "normalize_turns",
     "overlap_windows_for",
-    "prepare",
+    "parse_nemotron_segments",
     "registered_voice_embeddings",
+    "solo_spans_for",
+    "speaker_activity",
+    "wespeaker_model_id",
     "release_for_job",
     "remap_diarization",
     "resolve_speaker_identities",

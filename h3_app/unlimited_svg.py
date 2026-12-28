@@ -1,4 +1,4 @@
-"""Baidu Unlimited-SVG client backed by the unified zero-`transformers` `h3-serve` runner."""
+"""Baidu Unlimited-SVG client, weight layout, and SVG streaming helpers backed by unified `h3-serve`."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable
+from xml.etree import ElementTree
 
-from h3_app import unlimited_svg_worker as layout
 from h3_app.catalog import (
     UNLIMITED_SVG_DEFAULT_TEMPERATURE,
     UNLIMITED_SVG_MAX_TEMPERATURE,
@@ -23,9 +24,41 @@ LABEL = "Unlimited-SVG"
 FAMILY = "unlimited_svg"
 LOAD_HEADROOM_MIB = 8.5 * 1024
 
+UNLIMITED_SVG_ID = "baidu/Unlimited-SVG"
+UNLIMITED_SVG_REVISION = "b75458ab68df9088cbb3ad64db7ea59ac6d062d6"
+UNLIMITED_SVG_FILES = (
+    "config.json",
+    "modeling_unlimitedsvg.py",
+    "modeling_deepseekv2.py",
+    "configuration_deepseek_v2.py",
+    "deepencoder.py",
+    "conversation.py",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "model-00001-of-000001.safetensors",
+)
+CANVAS_SIZE = 2048
+MAX_NEW_TOKENS = 30000
+
+_SVG_SHAPE_RE = re.compile(r"<(?:path|rect|circle|ellipse|line|polyline|polygon|text|use)\b")
+_SVG_TAG_RE = re.compile(r"<(/?)([A-Za-z_][\w:.-]*)([^>]*?)(/?)>", re.DOTALL)
+
 __all__ = [
+    "CANVAS_SIZE",
+    "FAMILY",
+    "LABEL",
+    "MAX_NEW_TOKENS",
     "RequestFailed",
+    "UNLIMITED_SVG_FILES",
+    "UNLIMITED_SVG_ID",
+    "UNLIMITED_SVG_REVISION",
+    "build_live_svg_preview",
+    "bundle_dir",
+    "download",
     "ensure_weights",
+    "extract_and_validate_svg",
+    "flatten_alpha",
+    "format_elapsed",
     "loaded_models",
     "log_dir",
     "models_dir",
@@ -33,11 +66,142 @@ __all__ = [
     "run",
     "stop",
     "validate_unlimited_svg_temperature",
+    "weights_ready",
 ]
 
 _STATE_LOCK = threading.Lock()
 _LOADED_MODELS: set[str] = set()
 _LAST_RUNTIME = None
+
+
+def bundle_dir(models_dir: Path | str) -> Path:
+    return Path(models_dir) / "unlimited_svg" / "Unlimited-SVG"
+
+
+def weights_ready(models_dir: Path | str) -> bool:
+    root = bundle_dir(models_dir)
+    return all((root / name).is_file() for name in UNLIMITED_SVG_FILES)
+
+
+def download(models_dir: str) -> None:
+    """Fetch the pinned Baidu Unlimited-SVG BF16 bundle once."""
+    from huggingface_hub import snapshot_download
+
+    models = Path(models_dir)
+    target = bundle_dir(models)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        UNLIMITED_SVG_ID,
+        revision=UNLIMITED_SVG_REVISION,
+        ignore_patterns=["assets/*", "README.md"],
+        local_dir=str(target),
+    )
+    if not weights_ready(models):
+        raise RuntimeError("Unlimited-SVG download finished without its model files.")
+
+
+def format_elapsed(seconds: float) -> str:
+    whole = max(0, int(seconds))
+    if whole < 60:
+        return f"{whole}s"
+    return f"{whole // 60}m {whole % 60:02d}s"
+
+
+def flatten_alpha(image):
+    """Composite transparent pixels onto white so they do not turn black."""
+    from PIL import Image
+
+    if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
+        return image.convert("RGB")
+    rgba = image.convert("RGBA")
+    white = Image.new("RGB", rgba.size, (255, 255, 255))
+    white.paste(rgba, mask=rgba.getchannel("A"))
+    return white
+
+
+def build_live_svg_preview(raw: str) -> tuple[str | None, int]:
+    """Build a valid, renderable partial <svg> document from in-progress token output."""
+    text = str(raw or "")
+    open_match = re.search(r"<svg\b[^>]*>", text, re.DOTALL)
+    if open_match is None:
+        return None, 0
+
+    open_tag = open_match.group()
+    if "xmlns=" not in open_tag:
+        open_tag = open_tag[:-1] + ' xmlns="http://www.w3.org/2000/svg">'
+
+    rest = text[open_match.end() :]
+    close_idx = rest.find("</svg>")
+    if close_idx != -1:
+        body = rest[:close_idx]
+        candidate = open_tag + body + "</svg>"
+        shapes = len(_SVG_SHAPE_RE.findall(body))
+        try:
+            ElementTree.fromstring(candidate)
+            return candidate, shapes
+        except ElementTree.ParseError:
+            return None, shapes
+
+    cutoff = rest.rfind(">")
+    if cutoff < 0:
+        return None, 0
+
+    for _ in range(6):
+        if cutoff < 0:
+            break
+        complete_body = rest[: cutoff + 1]
+        shapes = len(_SVG_SHAPE_RE.findall(complete_body))
+        stack: list[str] = []
+        for closing, tag_name, _attrs, self_closing in _SVG_TAG_RE.findall(complete_body):
+            if closing:
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx] == tag_name:
+                        del stack[idx:]
+                        break
+            elif not self_closing:
+                stack.append(tag_name)
+        closing_tags = "".join(f"</{name}>" for name in reversed(stack)) + "</svg>"
+        candidate = open_tag + complete_body + closing_tags
+        try:
+            ElementTree.fromstring(candidate)
+            return candidate, shapes
+        except ElementTree.ParseError:
+            cutoff = rest.rfind(">", 0, cutoff)
+
+    return None, len(_SVG_SHAPE_RE.findall(rest))
+
+
+def extract_and_validate_svg(raw: str) -> tuple[str, int | None, int | None]:
+    """Extract the first complete <svg>...</svg> element, validate XML, and read its dimensions."""
+    match = re.search(r"<svg\b.*?</svg>", str(raw or ""), re.DOTALL)
+    if match is None:
+        raise RuntimeError("Unlimited-SVG did not return a complete <svg> document.")
+    svg = match.group()
+    root = ElementTree.fromstring(svg)
+
+    def _px(value: str | None) -> int | None:
+        if not value:
+            return None
+        parsed = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*$", str(value))
+        if not parsed:
+            return None
+        number = round(float(parsed.group(1)))
+        return number if number > 0 else None
+
+    width, height = _px(root.attrib.get("width")), _px(root.attrib.get("height"))
+    if width and height:
+        return svg, width, height
+    view_box = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+    if view_box:
+        parts = re.split(r"[\s,]+", view_box.strip())
+        if len(parts) == 4:
+            try:
+                vw, vh = round(float(parts[2])), round(float(parts[3]))
+                if vw > 0 and vh > 0:
+                    return svg, vw, vh
+            except ValueError:
+                pass
+    return svg, None, None
 
 
 def log_dir(runtime) -> Path:
@@ -100,8 +264,8 @@ def ensure_weights(
     report: Callable[[str], None] | None = None,
 ) -> Path:
     models = models_dir(runtime)
-    root = layout.bundle_dir(models)
-    if layout.weights_ready(models):
+    root = bundle_dir(models)
+    if weights_ready(models):
         return root
     if report is not None:
         report(f"Downloading {LABEL} weights…")
@@ -116,7 +280,7 @@ def ensure_weights(
             os.environ["HF_TOKEN"] = token
         os.environ["HF_HUB_OFFLINE"] = "0"
         os.environ["TRANSFORMERS_OFFLINE"] = "0"
-        layout.download(str(models))
+        download(str(models))
     finally:
         for k, prev in prev_env.items():
             if prev is None:
@@ -170,9 +334,9 @@ def run(
         register_local_gpu_worker(FAMILY, stop)
         JOBS.add_gpu_claim_hook(release_for_job)
     else:
-        root = Path(layout.UNLIMITED_SVG_ID)
+        root = Path(UNLIMITED_SVG_ID)
 
-    model_id = layout.UNLIMITED_SVG_ID
+    model_id = UNLIMITED_SVG_ID
     mgr.ensure_model_ready(
         model_id=model_id,
         kind="unlimited_svg",
@@ -191,8 +355,8 @@ def run(
         "image": base64.b64encode(src_path.read_bytes()).decode("ascii"),
         "temperature": checked_temp,
         "seed": int(seed),
-        "max_new_tokens": layout.MAX_NEW_TOKENS,
-        "image_size": layout.CANVAS_SIZE,
+        "max_new_tokens": MAX_NEW_TOKENS,
+        "image_size": CANVAS_SIZE,
         "stream": report is not None,
     }
     if preview_path is not None and not mgr.settings.endpoint_url:
@@ -226,7 +390,7 @@ def run(
                         shape_note = f" · {shapes:,} shapes" if shapes > 0 else ""
                         report(
                             f"Drawing SVG · {tokens:,} tokens{shape_note} · {rate:.1f} tok/s · "
-                            f"{layout._format_elapsed(elapsed)}"
+                            f"{format_elapsed(elapsed)}"
                         )
                     elif ev_type == "error":
                         raise H3Error(f"Unlimited-SVG failed: {ev.get('error') or ev}")

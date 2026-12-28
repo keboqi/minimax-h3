@@ -1,10 +1,9 @@
-"""Qwen3-TTS VoiceDesign & Stable Audio 3 Medium unified `h3-serve` client, plus shared Lip-Sync / ImageSR venv prep.
+"""Qwen3-TTS VoiceDesign & Stable Audio 3 Medium unified `h3-serve` client, weight layout, and Lip-Sync venv prep.
 
 Qwen3-TTS VoiceDesign and Stable Audio 3 Medium run natively inside unified `h3-serve`
 (`QwenVoiceDesignRunner` and `StableAudio3Runner`) in the Studio host CUDA Python runtime,
 with continuous / cohort batching and `<0.5s` pinned-RAM `/sleep` & `/wake_up`.
-`prepare()` continues to provision `h3/audio-tools-venv` for Lip-Sync (MuseTalk / LatentSync / TBDub)
-and Kandinsky ImageSR 2.0 Flash.
+`prepare()` continues to provision `h3/audio-tools-venv` for Lip-Sync (MuseTalk / LatentSync / TBDub).
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ import os
 from pathlib import Path
 import threading
 
-from h3_app import audio_tools_worker as layout
 from h3_app.errors import H3Error
 from h3_app.workers import env as worker_env
 from h3_app.workers.resident import RequestFailed
@@ -28,13 +26,137 @@ from h3_requirements import (
 LABEL = "Qwen VoiceDesign / Stable Audio"
 COEXISTING_FAMILIES = {"drama3", "drama3_voice", "drama3_sound", "drama3_preload", "podcast_music"}
 LOAD_HEADROOM_MIB = {"voice_design": 6 * 1024, "stable_audio": 8 * 1024}
-WORKER = Path(__file__).with_name("audio_tools_worker.py")
 
-__all__ = ["RequestFailed", "loaded_models", "preload", "prepare", "release_for_job", "run", "stop"]
+VOICE_DESIGN_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+STABLE_AUDIO_ID = "stabilityai/stable-audio-3-medium"
+T5GEMMA_ID = "google/t5gemma-b-b-ul2"
+T5GEMMA_SUBFOLDER = "t5gemma-b-b-ul2"
+VOICE_DESIGN_MARKER = ".h3-complete-qwen3-tts-voice-design"
+STABLE_AUDIO_FILES = (
+    "model_config.json",
+    "model.safetensors",
+    f"{T5GEMMA_SUBFOLDER}/config.json",
+    f"{T5GEMMA_SUBFOLDER}/model.safetensors",
+    f"{T5GEMMA_SUBFOLDER}/tokenizer.json",
+)
+MAX_SOUND_SECONDS = 47
+PADDING_SECONDS = 6
+LOCAL_BATCH_SECONDS = 2 * (MAX_SOUND_SECONDS + PADDING_SECONDS)
+
+__all__ = [
+    "COEXISTING_FAMILIES",
+    "LABEL",
+    "LOAD_HEADROOM_MIB",
+    "LOCAL_BATCH_SECONDS",
+    "MAX_SOUND_SECONDS",
+    "PADDING_SECONDS",
+    "RequestFailed",
+    "STABLE_AUDIO_FILES",
+    "STABLE_AUDIO_ID",
+    "T5GEMMA_ID",
+    "T5GEMMA_SUBFOLDER",
+    "VOICE_DESIGN_ID",
+    "VOICE_DESIGN_MARKER",
+    "audio_tools_cache_dir",
+    "download",
+    "is_complete_voice_design_snapshot",
+    "loaded_models",
+    "log_dir",
+    "models_dir",
+    "preload",
+    "prepare",
+    "release_for_job",
+    "resolve_voice_design_snapshot",
+    "run",
+    "stable_audio_dir",
+    "stop",
+    "voice_design_cache",
+    "weights_ready",
+]
 
 _LOCK = threading.Lock()
 _LOADED_MODELS: set[str] = set()
 _LAST_RUNTIME = None
+
+
+def voice_design_cache(models_dir: Path | str) -> Path:
+    """Hugging Face cache layout, so earlier downloads are reused."""
+    return Path(models_dir) / "qwen3_tts"
+
+
+def stable_audio_dir(models_dir: Path | str) -> Path:
+    return Path(models_dir) / "stable_audio3" / "medium"
+
+
+def audio_tools_cache_dir(models_dir: Path | str) -> Path:
+    return Path(models_dir) / ".audio_tools_cache"
+
+
+def is_complete_voice_design_snapshot(folder: Path) -> bool:
+    """True when ``folder`` holds all required Qwen3-TTS 12Hz VoiceDesign configs and weights."""
+    return (
+        folder.is_dir()
+        and (folder / "config.json").is_file()
+        and (folder / "model.safetensors").is_file()
+        and (folder / "speech_tokenizer" / "config.json").is_file()
+        and (folder / "speech_tokenizer" / "model.safetensors").is_file()
+    )
+
+
+def resolve_voice_design_snapshot(cache_dir: Path | str) -> Path | None:
+    """Resolve a cached Qwen3-TTS VoiceDesign snapshot directory purely from disk without importing Hub."""
+    slug = "models--" + VOICE_DESIGN_ID.replace("/", "--")
+    repo_dir = Path(cache_dir) / slug
+    if not repo_dir.is_dir():
+        return None
+    candidates: list[Path] = []
+    ref_main = repo_dir / "refs" / "main"
+    if ref_main.is_file():
+        try:
+            sha = ref_main.read_text(encoding="utf-8").strip()
+            if sha:
+                candidates.append(repo_dir / "snapshots" / sha)
+        except OSError:
+            pass
+    snaps = repo_dir / "snapshots"
+    if snaps.is_dir():
+        try:
+            for child in sorted(snaps.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if child not in candidates:
+                    candidates.append(child)
+        except OSError:
+            pass
+    for cand in candidates:
+        if is_complete_voice_design_snapshot(cand):
+            return cand.resolve()
+    return None
+
+
+def weights_ready(model: str, models_dir: Path | str) -> bool:
+    if model == "voice_design":
+        cache = voice_design_cache(models_dir)
+        return (cache / VOICE_DESIGN_MARKER).is_file() or resolve_voice_design_snapshot(cache) is not None
+    if model == "stable_audio":
+        root = stable_audio_dir(models_dir)
+        return all((root / name).is_file() for name in STABLE_AUDIO_FILES)
+    raise ValueError(f"Unknown audio tools model: {model}")
+
+
+def download(model: str, models_dir: str) -> None:
+    """Fetch one model's weights (hf_xet when the repo supports it) and mark them complete."""
+    from huggingface_hub import snapshot_download
+
+    models = Path(models_dir)
+    if model == "voice_design":
+        cache = voice_design_cache(models)
+        snapshot_download(VOICE_DESIGN_ID, cache_dir=str(cache))
+        (cache / VOICE_DESIGN_MARKER).write_text(VOICE_DESIGN_ID, encoding="utf-8")
+    elif model == "stable_audio":
+        snapshot_download(STABLE_AUDIO_ID, local_dir=str(stable_audio_dir(models)))
+    else:
+        raise ValueError(f"Unknown audio tools model: {model}")
+    if not weights_ready(model, models):
+        raise RuntimeError(f"{model} download finished without its model files.")
 
 
 def log_dir(runtime) -> Path:
@@ -48,13 +170,13 @@ def models_dir(runtime) -> Path:
 
 
 def prepare(runtime, log: Path) -> Path:
-    """Prepare the shared Lip-Sync / Kandinsky ImageSR 2.0 Flash CUDA environment (`audio-tools-venv`)."""
+    """Prepare the shared Lip-Sync CUDA environment (`audio-tools-venv`)."""
     venv = Path(os.getenv("H3_AUDIO_TOOLS_VENV") or runtime.script_dir / "h3" / "audio-tools-venv")
     return worker_env.prepare_venv(
         venv,
         log,
-        name="Lip-Sync / ImageSR",
-        label="Lip-Sync / ImageSR",
+        name="Lip-Sync",
+        label="Lip-Sync",
         fingerprint=fingerprint(),
         ready_marker=READY_MARKER,
         install_commands=install_commands,
@@ -76,7 +198,7 @@ def stop() -> bool:
 
             mgr = shared_h3_serve(rt)
             for key in models_to_sleep:
-                mid = layout.VOICE_DESIGN_ID if key == "voice_design" else layout.STABLE_AUDIO_ID
+                mid = VOICE_DESIGN_ID if key == "voice_design" else STABLE_AUDIO_ID
                 mgr.sleep_model(mid)
         except Exception:
             pass
@@ -97,7 +219,7 @@ def release_for_job(family: str) -> None:
 def _ensure_weights_in_host(model: str, runtime, *, hf_token: str | None = None) -> tuple[str, str, Path]:
     """Ensure `voice_design` or `stable_audio` weights exist locally and return `(model_id, kind, snapshot_dir)`."""
     models = models_dir(runtime)
-    if not layout.weights_ready(model, models):
+    if not weights_ready(model, models):
         token = hf_token
         if not token:
             from h3_models import resolve_hf_token
@@ -109,7 +231,7 @@ def _ensure_weights_in_host(model: str, runtime, *, hf_token: str | None = None)
             if token:
                 os.environ["HF_TOKEN"] = token
             os.environ["HF_HUB_OFFLINE"] = "0"
-            layout.download(model, str(models))
+            download(model, str(models))
         finally:
             if prev_tok is None:
                 os.environ.pop("HF_TOKEN", None)
@@ -124,12 +246,12 @@ def _ensure_weights_in_host(model: str, runtime, *, hf_token: str | None = None)
         persist_caches()
 
     if model == "voice_design":
-        snap = layout.resolve_voice_design_snapshot(layout.voice_design_cache(models))
+        snap = resolve_voice_design_snapshot(voice_design_cache(models))
         if snap is None:
             raise H3Error("Qwen3-TTS VoiceDesign weights are incomplete; retry download.")
-        return layout.VOICE_DESIGN_ID, "qwen_voice", snap
+        return VOICE_DESIGN_ID, "qwen_voice", snap
     if model == "stable_audio":
-        return layout.STABLE_AUDIO_ID, "stable_audio3", layout.stable_audio_dir(models)
+        return STABLE_AUDIO_ID, "stable_audio3", stable_audio_dir(models)
     raise H3Error(f"Unsupported h3-serve audio_tools model: {model!r}")
 
 

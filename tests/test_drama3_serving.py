@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from h3_app.drama3.serving import audio, environment, generate, native_server, server
+from h3_app.drama3.serving import audio, generate, native_server, server
 from h3_app.drama3.serving.generate import frame_budget
 from h3_app.drama3.serving.planner import CHUNK_BYTES, expected_seconds, parse_turns, plan_chunks, spoken_text
 from h3_app.errors import H3Error
@@ -199,7 +199,7 @@ class EnvironmentTests(unittest.TestCase):
     def test_uv_runs_as_a_module_when_no_executable_is_on_path(self):
         with patch.object(worker_env.shutil, "which", return_value=None), \
                 patch("importlib.util.find_spec", return_value=object()):
-            uv = environment.uv_command()
+            uv = worker_env.uv_command()
         self.assertEqual(uv[1:], ["-m", "uv"])
         commands = drama3_native_install_commands(PurePosixPath("/v"), uv)
         self.assertEqual(commands[0][:4], [uv[0], "-m", "uv", "venv"])
@@ -211,11 +211,11 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("sys.platform.startswith('linux')", win_commands[2][2])
         with patch.object(worker_env.shutil, "which", return_value=None), \
                 patch("importlib.util.find_spec", return_value=None):
-            self.assertIsNone(environment.uv_command())
+            self.assertIsNone(worker_env.uv_command())
 
     def test_install_env_scrubs_inherited_python_settings(self):
         with patch.dict("os.environ", {"PYTHONPATH": "/comfy", "VIRTUAL_ENV": "/main"}):
-            env = environment.install_env(Path("/venv"))
+            env = server.install_env(Path("/venv"))
         self.assertNotIn("PYTHONPATH", env)
         self.assertNotIn("VIRTUAL_ENV", env)
         self.assertEqual(env["PYTHONNOUSERSITE"], "1")

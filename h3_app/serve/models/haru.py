@@ -36,7 +36,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..codecs.modded_dac import decode_audio_bytes_mono
+from ..audio_io import decode_audio_bytes_mono
 from ..codecs.vibevoice import HARU_SAMPLE_RATE, VibeVoiceCodec, VibeVoiceCodecState
 from ..io import PinnedBulkLoader
 from ._qwen35 import Qwen35Backbone

@@ -12,7 +12,7 @@ import uuid
 from h3_app import audio_tools
 from h3_app.errors import H3Error
 
-MODEL_ID = audio_tools.layout.VOICE_DESIGN_ID
+MODEL_ID = audio_tools.VOICE_DESIGN_ID
 LANGUAGES = ("Auto", "Chinese", "English", "Japanese", "Korean", "German", "French",
              "Russian", "Portuguese", "Spanish", "Italian")
 

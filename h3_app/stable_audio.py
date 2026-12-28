@@ -13,9 +13,9 @@ import uuid
 from h3_app import audio_tools
 from h3_app.errors import H3Error
 
-MODEL_ID = audio_tools.layout.STABLE_AUDIO_ID
+MODEL_ID = audio_tools.STABLE_AUDIO_ID
 DEFAULT_DURATION_SECONDS = 5
-MAX_DURATION_SECONDS = audio_tools.layout.MAX_SOUND_SECONDS
+MAX_DURATION_SECONDS = audio_tools.MAX_SOUND_SECONDS
 
 
 def validate_sound_inputs(description: str, duration: int | float = DEFAULT_DURATION_SECONDS) -> tuple[str, int]:

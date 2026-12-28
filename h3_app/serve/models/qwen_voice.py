@@ -23,7 +23,7 @@ from typing import Any, Callable
 import torch
 import torch.nn.functional as F
 
-from h3_app.serve.codecs.modded_dac import encode_pcm16_wav
+from h3_app.serve.audio_io import encode_pcm16_wav
 from h3_app.serve.codecs.qwen_12hz import QWEN_TTS_SAMPLE_RATE, Qwen12HzSpeechDecoder
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
