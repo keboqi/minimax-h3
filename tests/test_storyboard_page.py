@@ -1843,6 +1843,36 @@ class StoryboardPageTests(unittest.TestCase):
         stored_take = self.service.load(owner, board_id)["takes"][reprepared["in_use"]]
         self.assertIsNone(stored_take.get("tail"))
 
+    def test_set_resolution_updates_canvas_snaps_to_grid_and_marks_stale(self):
+        created = self.create("Generated scene.")
+        board_id = created["id"]
+        gen_scene_id = created["scenes"][0]["id"]
+        url = f"{API}/boards/{board_id}"
+
+        # Boot exposes resolution presets.
+        boot = self.client.get(f"{API}/boot").json()
+        self.assertTrue(any(p["width"] == 1920 and p["height"] == 1088 for p in boot.get("resolutions", [])))
+
+        # Invalid or out-of-range dimensions fail cleanly.
+        self.assertEqual(self.client.put(f"{url}/resolution", json={"width": 100, "height": 768}).status_code, 400)
+        self.assertEqual(self.client.put(f"{url}/resolution", json={"width": "bad", "height": 768}).status_code, 400)
+
+        # Generate the scene so we can verify changing resolution marks it out of date.
+        self.assertEqual(
+            self.client.post(f"{url}/generate", json={"action": "scene", "scene_id": gen_scene_id}).status_code,
+            200,
+        )
+        self.assertIsNone(self.wait_for_run(created)["error"])
+
+        # Setting a non-multiple-of-32 resolution snaps to the 32px grid (1280x720 -> 1280x704).
+        updated = self.client.put(f"{url}/resolution", json={"width": 1280, "height": 720})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        data = updated.json()
+        self.assertEqual(data["canvas"], [1280, 704])
+        self.assertIn("1280×704", data["settings"])
+        gen_after = next(s for s in data["scenes"] if s["id"] == gen_scene_id)
+        self.assertEqual(gen_after["state"], "outdated")
+
     def test_send_scene_to_avatar_resolves_cast_portrait_and_audio_refs(self):
         created = self.create("Mei speaks softly.")
         board_id = created["id"]

@@ -35,7 +35,8 @@
   const state = {
     boot: null, board: null, sceneId: null, previewTake: null, compareTakeId: null, pendingSeekTime: null,
     panel: null, inspectorTab: "prompt", question: null,
-    confirmProfile: false, skipProfileResolution: true, confirmClearTakes: false, confirmDeleteBoard: false, confirmDeleteScene: false,
+    confirmProfile: false, skipProfileResolution: true, confirmResolution: false, resolutionDraft: null,
+    confirmClearTakes: false, confirmDeleteBoard: false, confirmDeleteScene: false,
     confirmExport: null,
     editingCast: null, confirmVersionAction: null, pendingMove: null, storage: null,
     previousPrompts: new Map(), dragSceneId: null, dragInsertAfter: false, deletingTake: null, addingTake: false,
@@ -70,6 +71,8 @@
   };
   const clearPanelState = () => {
     state.confirmProfile = false;
+    state.confirmResolution = false;
+    state.resolutionDraft = null;
     state.confirmClearTakes = false;
     state.confirmDeleteBoard = false;
     state.editingCast = null;
@@ -3451,7 +3454,11 @@
     const url = sceneUrl("/match-shape");
     await flush();
     const data = await act(() => request("POST", url), "The storyboard now has this video's shape.");
-    if (data) applyBoard(data);
+    if (data) {
+      state.resolutionDraft = null;
+      state.confirmResolution = false;
+      applyBoard(data);
+    }
   };
   const matchResolution = async (sceneId = state.sceneId, targetW = null, targetH = null) => {
     const url = boardUrl(`/scenes/${sceneId}/match-resolution`);
@@ -3462,7 +3469,11 @@
       ? `Storyboard resolution set to ${sizeText}. Scenes made at the old size are out of date.`
       : `Storyboard resolution set to ${sizeText}.`;
     const data = await act(() => request("POST", url), message);
-    if (data) applyBoard(data);
+    if (data) {
+      state.resolutionDraft = null;
+      state.confirmResolution = false;
+      applyBoard(data);
+    }
   };
 
   const setFit = (fit) => {

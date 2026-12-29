@@ -332,6 +332,22 @@ class StoryboardService:
             board["profile"] = updated
         return self.change(owner, storyboard_id, edit)[0]
 
+    def set_resolution(self, owner, storyboard_id, width, height):
+        """Set the storyboard's canvas width and height (snapped to the H3 32px grid)."""
+        try:
+            raw_w = float(width)
+            raw_h = float(height)
+        except (TypeError, ValueError) as exc:
+            raise H3Error("Resolution width and height must be numbers.") from exc
+        if not (256 <= raw_w <= 4096 and 256 <= raw_h <= 4096):
+            raise H3Error("Resolution width and height must be between 256 and 4096 pixels.")
+        resolved_w = model.on_grid(raw_w)
+        resolved_h = model.on_grid(raw_h)
+
+        def edit(board):
+            board["profile"] = {**board["profile"], "width": resolved_w, "height": resolved_h}
+        return self.change(owner, storyboard_id, edit)[0]
+
     # Scenes ----------------------------------------------------------------
     @staticmethod
     def scene_index(board, scene_id) -> int:

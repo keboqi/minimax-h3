@@ -2008,6 +2008,126 @@ test("Settings Use my current MiniMax H3 settings defaults Skip resolution on an
   assert.deepEqual(requests[1].body, {skip_resolution: false});
 });
 
+test("Storyboard settings Resolution card supports presets, swap, custom dimensions, and PUT /resolution", async () => {
+  const find = (root, matches) => matches(root) ? root
+    : root?.children?.map((child) => find(child, matches)).find(Boolean);
+  const h = (tag, props = {}, ...children) => ({
+    tag, props, ...props,
+    classList: {toggle() {}, add() {}, remove() {}, contains: () => false},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    append(...items) { this.children.push(...items.flat(Infinity).filter(Boolean)); },
+    replaceChildren(...items) { this.children = items.flat(Infinity).filter(Boolean); },
+    replaceWith(node) { Object.assign(this, node); },
+    setAttribute(key, value) { this.props[key] = value; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+  const nodes = {inspector: h("aside", {id: "inspector"}), library: h("dialog", {id: "library"})};
+  const $ = (id) => {
+    if (!nodes[id]) nodes[id] = find(nodes.inspector, (node) => node?.id === id) || h("div", {id});
+    return nodes[id];
+  };
+  const requests = [];
+  const context = pageContext({
+    H3PageCommon: {
+      $, h,
+      visibleArea: () => ({top: 0, bottom: 800}),
+      createToast: () => ({toast() {}}),
+      scoreTone: () => "",
+      decisionScoreChips: () => [],
+      llmReviewNodes: () => [],
+      copyToClipboard() {},
+    },
+    document: {
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElementNS: () => h("svg"),
+    },
+    setTimeout() {}, clearTimeout() {},
+    fetch: async (url, {method, body} = {}) => {
+      const parsed = body ? JSON.parse(body) : null;
+      requests.push({url, method: method || "GET", body: parsed});
+      return {
+        ok: true,
+        json: async () => ({
+          ...context.page.state.board,
+          canvas: [parsed.width, parsed.height],
+          settings: `Profile · ${parsed.width}×${parsed.height}`,
+        }),
+      };
+    },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderInspector};\n})();"), context);
+  const page = context.page;
+
+  const item = {
+    id: "scene-1", number: 1, title: "Opening", prompt: "Rain.", seconds: 5,
+    link: "cut", flow: false, overlap: 39, seed: -1, takes_per_run: 1, cast: [],
+    mode: "Text to video", runs_as: "Text to video", state: "draft", state_label: "Not generated",
+    previous_done: true, summary: "Opening · text only", context: "", issues: [], hint: "",
+    added: "Adds 5 s.", added_seconds: 5, tags: [], pictures: [],
+    first_image: null, last_image: null, ref_images: [], ref_videos: [], ref_audios: [],
+    takes: [], in_use: null, outdated_reasons: [], thumb: null, kind: "generated", video: null,
+  };
+  page.state.boot = {
+    gpu: false, seconds: [5, 15], overlaps: [39], max_takes: 4,
+    boards: [{id: "board-R", name: "Board R", generated: false}],
+    subtitle_languages: ["Spanish"], subtitle_models: ["gemma"],
+    resolutions: [
+      {tier: "draft", label: "16:9 · 1376×768", width: 1376, height: 768},
+      {tier: "fast", label: "16:9 · 1920×1088", width: 1920, height: 1088},
+    ],
+    writer: {gemini_models: ["gemini-2.5-flash"], gemini_default: "gemini-2.5-flash", openai_models: ["gpt-4o"]},
+  };
+  page.state.board = {
+    id: "board-R", name: "Board R", settings: "Profile · 1376×768", canvas: [1376, 768],
+    total: "0:05", done: 0, pending: 1, queue: [],
+    auto_subtitles: false, auto_score: false, subtitle_language: "Spanish",
+    scenes: [item], cast: [], versions: [],
+  };
+  page.state.sceneId = item.id;
+  page.state.panel = "settings";
+  page.renderInspector();
+
+  const preset = find(nodes.inspector, (node) => node?.id === "settings-resolution-preset");
+  const applyBtn = find(nodes.inspector, (node) => node?.id === "settings-apply-resolution");
+  assert.ok(preset);
+  assert.ok(applyBtn);
+  assert.equal(applyBtn.disabled, true);
+
+  // Choose 1920x1088 preset and apply.
+  preset.value = "1920x1088";
+  preset.onchange({target: preset});
+  const applyAfterPreset = find(nodes.inspector, (node) => node?.id === "settings-apply-resolution");
+  assert.equal(applyAfterPreset.disabled, false);
+  await applyAfterPreset.onclick();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "PUT");
+  assert.equal(requests[0].url, "/storyboard/api/boards/board-R/resolution");
+  assert.deepEqual(requests[0].body, {width: 1920, height: 1088});
+
+  // Swap width and height -> 1088x1920; with done > 0 it asks for confirmation first.
+  page.state.board.done = 1;
+  page.renderInspector();
+  const swapBtn = find(nodes.inspector, (node) => node?.id === "settings-resolution-swap");
+  assert.ok(swapBtn);
+  swapBtn.onclick();
+  const applySwapped = find(nodes.inspector, (node) => node?.id === "settings-apply-resolution");
+  assert.equal(applySwapped.disabled, false);
+  await applySwapped.onclick();
+  assert.equal(requests.length, 1);
+  assert.equal(page.state.confirmResolution, true);
+
+  const confirmBtn = find(nodes.inspector, (node) => node?.tag === "button" && node.textContent === "Apply resolution");
+  assert.ok(confirmBtn);
+  await confirmBtn.onclick();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].body, {width: 1088, height: 1920});
+});
+
 test("playFullVideo seeks past overlap before play, reuses preloaded standby on Next, and shows seamless preview on join finish", async () => {
   const find = (root, matches) => matches(root) ? root
     : root?.children?.map((child) => find(child, matches)).find(Boolean);

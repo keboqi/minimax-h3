@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse, Response
 from h3_app import storyboard as sb, take_review
 from h3_app.catalog import (
     AUDIO_EXTENSIONS, DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, IMAGE_EXTENSIONS,
-    OPENAI_PROMPT_MODELS, VIDEO_EXTENSIONS,
+    OPENAI_PROMPT_MODELS, RESOLUTION_TIERS, VIDEO_EXTENSIONS,
 )
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
@@ -300,6 +300,11 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             "subtitle_languages": subtitles.TARGET_LANGUAGES,
             "subtitle_models": subtitles.TRANSLATION_MODELS,
             "subtitle_translators": list(subtitles.TRANSLATORS),
+            "resolutions": [
+                {"tier": tier, "label": label, "width": width, "height": height}
+                for tier, presets in RESOLUTION_TIERS.items()
+                for label, (width, height) in presets.items()
+            ],
         }
 
     @app.get(f"{api}/capabilities", include_in_schema=False)
@@ -458,6 +463,19 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             owner,
             storyboard_id,
             skip_resolution=bool((body or {}).get("skip_resolution", False)),
+        )
+        return payload(owner, storyboard_id, board=board)
+
+    @app.put(f"{api}/boards/{{storyboard_id}}/resolution", include_in_schema=False)
+    @guarded
+    def set_resolution(storyboard_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "changing the storyboard resolution")
+        board = handlers.service.set_resolution(
+            owner,
+            storyboard_id,
+            body.get("width"),
+            body.get("height"),
         )
         return payload(owner, storyboard_id, board=board)
 

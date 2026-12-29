@@ -1015,12 +1015,45 @@
 
     const applyProfileNow = async () => {
       state.confirmProfile = false;
+      state.confirmResolution = false;
+      state.resolutionDraft = null;
       const skipResolution = Boolean(state.skipProfileResolution);
       const data = await act(() => request("POST", boardUrl("/profile"), {skip_resolution: skipResolution}),
         skipResolution
           ? "Applied your current MiniMax H3 settings (kept storyboard resolution). Scenes made with the old ones are out of date."
           : "Applied your current MiniMax H3 settings. Scenes made with the old ones are out of date.");
       if (data) applyBoard(data);
+    };
+
+    const RESOLUTION_TIER_LABELS = {draft: "Draft (768p)", fast: "Fast (1088p)", large: "Large (1440p)"};
+    const FALLBACK_RESOLUTIONS = [
+      {tier: "draft", label: "16:9 · 1376×768", width: 1376, height: 768},
+      {tier: "draft", label: "9:16 · 768×1376", width: 768, height: 1376},
+      {tier: "draft", label: "1:1 · 768×768", width: 768, height: 768},
+      {tier: "fast", label: "16:9 · 1920×1088", width: 1920, height: 1088},
+      {tier: "fast", label: "9:16 · 1088×1920", width: 1088, height: 1920},
+      {tier: "fast", label: "1:1 · 1088×1088", width: 1088, height: 1088},
+      {tier: "large", label: "16:9 · 2560×1440", width: 2560, height: 1440},
+      {tier: "large", label: "9:16 · 1440×2560", width: 1440, height: 2560},
+    ];
+    const snap32 = (value) => {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return null;
+      return Math.max(256, Math.min(4096, Math.round(n / 32) * 32));
+    };
+
+    const applyResolutionNow = async (width, height) => {
+      state.confirmResolution = false;
+      await flush();
+      const hadDone = state.board.done > 0;
+      const message = hadDone
+        ? `Storyboard resolution set to ${width}×${height}. Scenes made at the old size are out of date.`
+        : `Storyboard resolution set to ${width}×${height}.`;
+      const data = await act(() => request("PUT", boardUrl("/resolution"), {width, height}), message);
+      if (data) {
+        state.resolutionDraft = null;
+        applyBoard(data);
+      }
     };
 
     const settingsPanel = () => {
@@ -1036,6 +1069,144 @@
           }}), label),
         h("p", {className: "small muted"}, hint),
       ];
+      const canvasResolutionCard = (() => {
+        const [curW, curH] = Array.isArray(state.board.canvas) && state.board.canvas.length === 2
+          ? state.board.canvas.map(Number)
+          : [1376, 768];
+        if (!state.resolutionDraft || state.resolutionDraft.boardId !== state.board.id) {
+          state.resolutionDraft = {boardId: state.board.id, width: curW, height: curH};
+        }
+        const draft = state.resolutionDraft;
+        const presets = Array.isArray(state.boot?.resolutions) && state.boot.resolutions.length
+          ? state.boot.resolutions
+          : FALLBACK_RESOLUTIONS;
+        const presetKey = (w, h) => `${w}x${h}`;
+        const matchesPreset = (w, h) => presets.some((p) => p.width === w && p.height === h);
+        const busy = Boolean(state.run?.active);
+
+        const targetSize = () => {
+          const w = snap32(draft.width);
+          const hVal = snap32(draft.height);
+          return w && hVal ? [w, hVal] : null;
+        };
+        const currentTarget = targetSize();
+        const isSame = Boolean(currentTarget && currentTarget[0] === curW && currentTarget[1] === curH);
+
+        const presetSelect = h("select", {
+          id: "settings-resolution-preset",
+          disabled: busy,
+          onchange: (event) => {
+            const value = event.target.value;
+            if (value === "custom") return;
+            const [w, hVal] = value.split("x").map(Number);
+            if (w && hVal) {
+              state.resolutionDraft = {boardId: state.board.id, width: w, height: hVal};
+              state.confirmResolution = false;
+              renderInspector();
+            }
+          },
+        }, [
+          ...["draft", "fast", "large"].map((tier) => {
+            const items = presets.filter((p) => p.tier === tier);
+            if (!items.length) return null;
+            return h("optgroup", {label: RESOLUTION_TIER_LABELS[tier] || tier},
+              items.map((p) => h("option", {
+                value: presetKey(p.width, p.height),
+                selected: p.width === Number(draft.width) && p.height === Number(draft.height),
+              }, p.label)));
+          }).filter(Boolean),
+          h("option", {
+            value: "custom",
+            selected: !matchesPreset(Number(draft.width), Number(draft.height)),
+          }, `Custom (${draft.width || curW}×${draft.height || curH})`),
+        ]);
+
+        const applyBtn = button(
+          !currentTarget
+            ? "Invalid resolution"
+            : isSame
+              ? `Already ${curW}×${curH}`
+              : `Set resolution to ${currentTarget[0]}×${currentTarget[1]}`,
+          () => {
+            const size = targetSize();
+            if (!size || (size[0] === curW && size[1] === curH)) return;
+            if (state.board.done > 0 && !state.confirmResolution) {
+              state.confirmResolution = true;
+              state.confirmProfile = false;
+              state.confirmClearTakes = false;
+              state.confirmDeleteBoard = false;
+              renderInspector();
+              return;
+            }
+            return applyResolutionNow(size[0], size[1]);
+          },
+          "btn sm",
+          {id: "settings-apply-resolution", disabled: busy || !currentTarget || isSame},
+        );
+
+        const syncControls = () => {
+          const w = Number(widthInput.value);
+          const hVal = Number(heightInput.value);
+          state.resolutionDraft = {boardId: state.board.id, width: w, height: hVal};
+          state.confirmResolution = false;
+          presetSelect.value = matchesPreset(w, hVal) ? presetKey(w, hVal) : "custom";
+          const next = targetSize();
+          const sameNow = Boolean(next && next[0] === curW && next[1] === curH);
+          applyBtn.disabled = busy || !next || sameNow;
+          applyBtn.textContent = !next
+            ? "Invalid resolution"
+            : sameNow
+              ? `Already ${curW}×${curH}`
+              : `Set resolution to ${next[0]}×${next[1]}`;
+        };
+
+        const widthInput = h("input", {
+          id: "settings-resolution-width",
+          type: "number",
+          min: 256,
+          max: 4096,
+          step: 32,
+          value: String(draft.width),
+          disabled: busy,
+          oninput: syncControls,
+        });
+        const heightInput = h("input", {
+          id: "settings-resolution-height",
+          type: "number",
+          min: 256,
+          max: 4096,
+          step: 32,
+          value: String(draft.height),
+          disabled: busy,
+          oninput: syncControls,
+        });
+        const swapBtn = button("⇄", () => {
+          state.resolutionDraft = {boardId: state.board.id, width: draft.height, height: draft.width};
+          state.confirmResolution = false;
+          renderInspector();
+        }, "btn sm quiet resolution-swap", {
+          id: "settings-resolution-swap",
+          title: "Swap width and height",
+          "aria-label": "Swap width and height",
+          disabled: busy,
+        });
+
+        const confirmSize = currentTarget || [curW, curH];
+        return h("div", {className: "settings-card"},
+          h("span", {className: "settings-card-title"}, "Resolution"),
+          h("label", {className: "field"}, "Preset", presetSelect),
+          h("div", {className: "resolution-inputs"},
+            h("label", {className: "field"}, "Width", widthInput),
+            swapBtn,
+            h("label", {className: "field"}, "Height", heightInput)),
+          h("div", {className: "row"}, applyBtn),
+          state.confirmResolution ? h("div", {className: "confirm", role: "alertdialog", "aria-label": "Change storyboard resolution"},
+            h("p", {}, `Changing the resolution to ${confirmSize[0]}×${confirmSize[1]} will mark ${state.board.done} generated scene(s) out of date.`),
+            button("Apply resolution", () => applyResolutionNow(confirmSize[0], confirmSize[1]), "btn primary"),
+            button("Cancel", () => { state.confirmResolution = false; renderInspector(); }))
+            : h("p", {className: "small muted"},
+              "Snaps to the nearest 32px grid. Changing resolution marks scenes made at the old size out of date."));
+      })();
       const mediaVideoScenes = scenes().filter((item) => item.kind === "media" && item.video?.clip?.width && item.video?.clip?.height);
       const resolutionCard = mediaVideoScenes.length ? (() => {
         const selectedId = mediaVideoScenes.some((item) => item.id === state.resolutionSceneId)
@@ -1075,6 +1246,7 @@
         state.board.settings && h("div", {className: "settings-card"},
           h("span", {className: "settings-card-title"}, "MiniMax H3 Generation Profile"),
           h("p", {className: "small mono muted"}, state.board.settings)),
+        canvasResolutionCard,
         resolutionCard,
         h("div", {className: "settings-card"},
           h("span", {className: "settings-card-title"}, "Post-generation automation"),
@@ -1168,6 +1340,7 @@
         button("Clear history takes", () => {
           state.confirmClearTakes = !state.confirmClearTakes;
           state.confirmProfile = false;
+          state.confirmResolution = false;
           state.confirmDeleteBoard = false;
           renderInspector();
         }, "btn quiet", {disabled: Boolean(state.run?.active)}),
@@ -1188,6 +1361,7 @@
         button("Delete storyboard", () => {
           state.confirmDeleteBoard = !state.confirmDeleteBoard;
           state.confirmProfile = false;
+          state.confirmResolution = false;
           state.confirmClearTakes = false;
           renderInspector();
         }, "btn danger", {disabled: Boolean(state.run?.active)}),
