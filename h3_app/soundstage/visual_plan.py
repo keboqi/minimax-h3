@@ -394,6 +394,18 @@ def edit_shot(
                 row.pop("video", None)
             else:
                 row["video"] = normalized_v
+    # A generated clip remains playable after a prompt change. Keep the original
+    # inputs so undoing the change clears the warning without generating again.
+    if clear_video or video is not None:
+        slot = row.get("video") or {}
+        if not slot.get("media_file") or slot.get("source") != "generate":
+            row.pop("video_inputs", None)
+        elif isinstance(video, dict):
+            previous = rows[index].get("video") or {}
+            if "media_file" in video:
+                row["video_inputs"] = [slot.get("description", ""), slot.get("match_style", True)]
+            elif "description" in video or "match_style" in video:
+                row.setdefault("video_inputs", [previous.get("description", ""), previous.get("match_style", True)])
     if attribution is not None:
         from h3_app.soundstage.production_tools import normalize_attribution
 

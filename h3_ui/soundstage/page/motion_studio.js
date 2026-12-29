@@ -495,6 +495,40 @@ export function createMotionStudio({
           }, "Revise current"))));
   }
 
+  function compareRevisions(row) {
+    stopPlayback();
+    const dialog = h("dialog", {class:"ss-dialog pt-revisions", "aria-label":"Compare HyperFrame revisions"});
+    const slider = h("input",{type:"range",min:0,max:shotDuration(row),step:1/24,value:studioTime,"aria-label":"Compare at time"});
+    const clock = h("output",{class:"num"});
+    const seekBoth = () => {
+      clock.textContent = Number(slider.value).toFixed(3) + " s";
+      for (const frame of dialog.querySelectorAll("iframe")) {
+        frame.contentWindow?.postMessage({type:"hf:seek",time:Number(slider.value),playing:false,exact:true},"*");
+      }
+    };
+    const revisions = sourceState.revisions;
+    const panes = ["A","B"].map((side,i) => {
+      const frame = h("iframe",{sandbox:"allow-scripts",title:"Revision "+side,onload:seekBoth});
+      const select = h("select",{"aria-label":"Revision "+side,onchange:()=>{
+        const url = new URL(row.hyperframe_url,location.href);
+        if (select.value) url.searchParams.set("rev",select.value);
+        frame.src = url.href;
+      }}, h("option",{value:""},"Current"), revisions.map(rev=>h("option",{value:rev.revision},"v"+rev.revision)));
+      if(i)select.value=String((revisions.find(rev=>rev.revision!==row.hyperframe?.revision)||revisions[0]).revision);
+      const pane = h("div",{},h("label",{class:"pt-row"},side,select),frame);
+      if (row.image) frame.style.backgroundImage = "url("+JSON.stringify(row.image)+")";
+      return pane;
+    });
+    slider.oninput=seekBoth;
+    dialog.append(h("form",{method:"dialog"},h("strong",{},"Compare revisions · Shot "+(row.index+1)),h("button",{class:"btn btn-small"},"Close")),
+      h("div",{class:"pt-panes"},panes),slider,clock);
+    document.body.append(dialog);
+    dialog.onclose=()=>dialog.remove();
+    dialog.showModal();
+    for(const select of dialog.querySelectorAll("select"))select.dispatchEvent(new Event("change"));
+    seekBoth();
+  }
+
   function renderSourceTab(row) {
     if (sourceState.loading && sourceState.shotId === row.shot_id) {
       return h("div", {class: "ms-tab-body"}, h("p", {class: "muted small"}, "Loading HyperFrame HTML source…"));
@@ -535,12 +569,14 @@ export function createMotionStudio({
           }, "Reload")),
         sourceState.revisions?.length
           ? h("div", {class: "ms-revisions"},
-              h("span", {class: "small muted"}, "Saved revisions"),
+              h("button",{type:"button",class:"btn btn-small",onclick:()=>compareRevisions(row)},"Compare revisions"),
+              h("span", {class: "small muted"}, "Restore a saved revision"),
               h("div", {class: "ms-btn-row"},
                 sourceState.revisions.map((rev) => h("button", {
                   type: "button", class: "btn btn-small",
                   "aria-pressed": String(rev.revision === row.hyperframe?.revision && row.hyperframe?.custom),
                   onclick: async () => {
+                    if (!confirm("Activate revision v" + rev.revision + " for this shot?")) return;
                     await videoCall("/project/video/hyperframe/save", {
                       index: row.index, shot_id: row.shot_id, restore_revision: rev.revision,
                     });

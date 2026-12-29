@@ -1,3 +1,4 @@
+import {takeCompare} from "./production.js";
 import {clearDblClick, createPreviewPlayer, prefersReducedMotion} from "./layout.js";
 
 // Cast view and local controls for Soundstage.
@@ -848,6 +849,7 @@ export function takePicker(h, takes, {url, pick, busy}) {
   }
   return h("section", {class: "cast-takes", "aria-label": "Generated takes"},
     h("strong", {}, "Generated takes · Google Decision"),
+    takeCompare(h, takes, url, play),
     [...batches.values()].map((rows, i) => h("details", {open: i === 0 || rows.some((row) => row.active)},
       h("summary", {}, `Batch ${batches.size - i}${i === 0 ? " · Latest" : ""} · ${rows.length} take${rows.length === 1 ? "" : "s"}`),
       rows.map((row) => {

@@ -799,6 +799,10 @@ def install_hyperframe_routes(
             else:
                 idx, _row = _find_shot_in_plan(saved["plan"], index=single_index)
                 targets = [idx]
+            from .production_tools import unlocked
+            targets = unlocked(rows, project(name)[0], targets, body.get("shot_ids"))
+            if not targets:
+                raise H3Error("The selected video slots are protected. Unlock them before generating.")
             enhance_prompt = (
                 bool(body["enhance_prompt"])
                 if "enhance_prompt" in body and body["enhance_prompt"] is not None

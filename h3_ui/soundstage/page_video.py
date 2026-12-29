@@ -723,6 +723,8 @@ def plan_rows(name, current, duration, record, settings, *, root=None, audio=Non
                      "hyperframe_url": hf_url,
                      "video": v_slot,
                      "video_url": v_url,
+                     "video_outdated": bool(v_url and row.get("video_inputs") and
+                         row["video_inputs"] != [v_slot.get("description", ""), v_slot.get("match_style", True)]),
                      **({"attribution": row["attribution"]} if isinstance(row.get("attribution"), dict) else {})})
     return rows
 
@@ -966,7 +968,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                       "effects_revision": made.get("effects_revision")}
     previews = {preset: preview_url(settings["engine"], file)
                 for preset, file in visuals.preview_images(root, settings["engine"]).items()}
-    return {**settings, **({"timing_pending": True} if not result else {}), "plan": plan, "stills": stills,
+    return {**settings, "protected_shots": data.get("protected_shots", []), **({"timing_pending": True} if not result else {}), "plan": plan, "stills": stills,
             "latest": latest, "previews": previews, "depth_missing": depth_missing,
             "normal_missing": normal_missing,
             "effects_revision": scene.revision if scene else None,
@@ -1223,7 +1225,10 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             run.status = "Auto interrupted."
             return
         current = video_payload(name, project(name)[0], result, export, store=store)
-        if current["plan"]["rows"] and not any(current["plan"]["counts"].get(k) for k in ("changed", "todo")):
+        rows = current["plan"]["rows"]
+        protected = set(current["protected_shots"])
+        if rows and not any(row["status"] in ("changed", "todo") and row["shot_id"] not in protected
+                            for row in rows):
             return
         run.stage, run.status, run.job_id = "illustrate", "Drawing illustrations…", None
         values = [audio.name, settings["engine"], settings["style"], settings["limit"], settings["continuity"],
@@ -1371,6 +1376,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 return payload(owner, name)
         return apply
 
+    from .production_tools import install_asset_tools, unlocked
+    install_asset_tools(app, api, owner_of, store, runs, check_available, read_mix, edit_plan, export, payload)
+
     @app.patch(f"{api}/project/video/shot", include_in_schema=False)
     @guarded
     def edit_plan_shot(name: str, request: Request, body: dict = Body(...)):
@@ -1492,7 +1500,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             raise H3Error("Speak the project before drawing images.")
         if not has_gpu() and settings["engine"] not in API_IMAGE_ENGINES:
             raise H3Error("Choose an API image model to draw images in Workshop.")
-        if visuals.read_plan(audio, settings["limit"]) is None:
+        active_plan = visuals.read_plan(audio, settings["limit"])
+        if active_plan is None:
             raise H3Error("This mix has no shot plan for the current Minimum shots yet. "
                           "Plan shots, or paste a plan from another chat model, then draw.")
         if not settings["engine"]:
@@ -1500,6 +1509,13 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         only = body.get("only", "all")
         if not (only in ("all", "missing") or (isinstance(only, list) and only and all(type(i) is int for i in only))):
             raise H3Error("Draw all shots, the missing ones, or a list of shots.")
+        if data.get("protected_shots") or body.get("shot_ids") is not None:
+            rows = video_payload(name, data, result, export, store=store, view="playback")["plan"]["rows"]
+            targets = only if isinstance(only, list) else [i for i, r in enumerate(rows)
+                       if r["mode"] != "motion" and (only == "all" or r["status"] != "drawn")]
+            only = unlocked(rows, data, targets, body.get("shot_ids"))
+            if not only:
+                raise H3Error("No unlocked shots need drawing.")
         values = [audio.name, settings["engine"], settings["style"], settings["limit"], settings["continuity"],
                   settings["orientation"], json.dumps(only), *export.values(owner)]
         import inspect

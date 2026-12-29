@@ -2,6 +2,10 @@
 
 Subcommands:
   list      List projects and custom virtual hosts on a remote Workshop/Studio.
+  checkpoint  List, create or restore local project archives as separate copies.
+  impact    Preview selective redraw and video regeneration targets.
+  preflight  Report saved production readiness with the editor rules (requires Node.js).
+  review    Produce a shared timestamped review, mask/effect audit, notes & export preflight report.
   validate  Run Soundstage's real script/cast/plan/HyperFrame/mask/VFX validators.
   pull      Pull a project (and optionally its bound custom avatars) into a local workspace.
   push      Validate and push a local project (and optionally its bound custom avatars) to a remote Workshop.
@@ -218,376 +222,125 @@ def cmd_pull(args: argparse.Namespace) -> int:
 _CANONICAL_MASK_RE = None
 
 
-def _check_staging(script: str, mode: str, errors: list[str], warnings: list[str]) -> None:
-    """Find cues with no parallel speech sibling, even inside a scene with a bed."""
-    import re
-    from h3_app.drama3.serving.tree import (
-        ParallelNode, SoundNode, has_drama3_sound_features, iter_speech_nodes, parse_drama3_tree,
-    )
-
-    if re.search(r"</?together\b", script, re.I):
-        errors.append("Together is a UI label. Put simultaneous speaker lines inside <parallel>.")
-    if not has_drama3_sound_features(script):
-        return
-    from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
-    if mode != DRAMA3_SCRIPT_ADVANCED:
-        errors.append(f"Staging, pauses, sounds and speaker effects require script_mode={DRAMA3_SCRIPT_ADVANCED!r}.")
-    unaccompanied = []
-
-    def visit(node, covered=False):
-        if isinstance(node, SoundNode) and not covered:
-            unaccompanied.append(node.name or node.description[:40])
-        children = getattr(node, "children", ())
-        branches = set()
-        if isinstance(node, ParallelNode):
-            branches = {i for i, child in enumerate(children) if iter_speech_nodes(child)}
-        for i, child in enumerate(children):
-            visit(child, covered or bool(branches - {i}))
-
-    visit(parse_drama3_tree(script))
-    if unaccompanied:
-        warnings.append(f"{len(unaccompanied)} cue(s) without parallel speech: "
-                        + ", ".join(dict.fromkeys(unaccompanied))
-                        + ". Layer under dialogue unless an interlude was requested.")
-
-
 def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[list[str], list[str]]:
-    """Run Soundstage's real script, cast, visual plan, HyperFrame, mask, and WebGPU stack validators."""
-    import re
-    from h3_app.soundstage import effect_enhancement, visuals
-    from h3_app.soundstage.cast import voices_without_sex
-    from h3_app.soundstage.hyperframes import read_hyperframe_bundle, validate_hyperframe_html
-    from h3_app.soundstage.lint import direction_share, lint_drama3_script, shallow_direction, under_directed
-    from h3_app.soundstage.results import planning_audio, result_settings
-    from h3_app.soundstage.visual_plan import compile_plan, mentions as plan_mentions, subjects as plan_subjects
-    from h3_app.soundstage.visual_timing import preview_settings
-    from h3_app.workflows.drama3 import names_to_tags, text_speakers, validate_drama3_text
-    from h3_app.soundstage.geometry import depth as effect_depth, inventory as effects_pass, normal as effect_normal
-    from h3_app.soundstage.visual_production import project_cues
-
-    mask_re = re.compile(r"^[\w-]+\.(?:jpg|jpeg|png)\.[0-9a-f]{32}\.region_\d+\.png$")
-    errors: list[str] = []
-    warnings: list[str] = []
+    """Run Soundstage's shared production validator (same checks as the editor Review mode)."""
+    from h3_app.soundstage.review import review_project
 
     store, runtime = _make_runtime(workspace)
-    data, result_path_str = store.soundstage_project(project_name)
-    script = str(data.get("text") or "").strip()
-    if not script:
-        errors.append("Project script ('text') is empty.")
-        return errors, warnings
+    report = review_project(store, runtime, project_name)
+    return report["errors"], report["warnings"]
 
-    # 1. Cast & voice definitions (collect first so names_to_tags can check every speaker line!)
-    from h3_app.soundstage.slots import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE
 
-    cast_entries: list[dict[str, Any]] = []
-    slot_names: dict[int, str] = {}
-    for idx in range(SOUNDSTAGE_VOICE_SLOTS):
-        name = str(data.get(f"voice_{idx}_save_name") or "").strip()
-        if not name:
-            continue
-        preset = str(data.get(f"voice_{idx}_preset") or "").strip()
-        desc = str(data.get(f"voice_{idx}_description") or "").strip()
-        preview = str(data.get(f"voice_{idx}_preview_text") or "").strip()
-        voice_file = str(data.get(f"voice_{idx}_voice_file") or data.get(f"voice_{idx}_audio") or "").strip()
-        avatar_id = str(data.get(f"voice_{idx}_avatar_id") or "").strip()
-        entry = {
-            "speaker_id": idx,
-            "name": name,
-            "preset": preset,
-            "description": desc,
-            "preview_text": preview,
-            "voice_file": voice_file,
-            "avatar_id": avatar_id,
-        }
-        cast_entries.append(entry)
-        slot_names[idx] = name
+def cmd_checkpoint(args: argparse.Namespace) -> int:
+    from h3_app.soundstage.checkpoints import list_checkpoints, restore_checkpoint, save_checkpoint
 
-    # 2. Drama 3 script grammar, speaker-slot resolution & lint checks
-    tagged_script = script
-    try:
-        tagged_script = names_to_tags(script, slot_names)
-    except Exception as exc:
-        errors.append(f"Speaker name mapping error (names_to_tags): {exc}")
-    try:
-        validate_drama3_text(tagged_script, f"Project '{project_name}' script")
-        _check_staging(tagged_script, data.get("script_mode") or "Basic", errors, warnings)
-    except Exception as exc:
-        errors.append(f"Drama 3 script syntax error: {exc}")
-
-    # Check any non-tag line starting with "Name:" that didn't resolve to a cast slot
-    unknown_line_speakers: list[str] = []
-    for raw_ln in tagged_script.splitlines():
-        s = raw_ln.strip()
-        if not s or s.startswith("<") or s.startswith("[S"):
-            continue
-        m = re.match(r"^([^:<>]{1,40}):\s+\S", s)
-        if m:
-            sp_name = m.group(1).strip()
-            if sp_name not in unknown_line_speakers:
-                unknown_line_speakers.append(sp_name)
-    if unknown_line_speakers:
-        errors.append(f"Script uses speakers missing from cast slots: {unknown_line_speakers}")
-
-    used_ids = text_speakers(tagged_script)
-    missing_ids = sorted(i for i in used_ids if i not in slot_names)
-    if missing_ids:
-        errors.append(f"Script uses speaker IDs missing from cast slots: {missing_ids}")
-
-    _repaired, lint_notes = lint_drama3_script(script)
-    if lint_notes:
-        warnings.append(f"Script lint suggestions ({len(lint_notes)}): " + "; ".join(lint_notes[:4]))
-    directed_cnt, total_lines = direction_share(tagged_script)
-    if total_lines == 0:
-        errors.append("Script has 0 spoken speaker lines.")
+    store, runtime = _make_runtime(args.workspace)
+    if args.label is not None:
+        result = {"id": save_checkpoint(store, runtime, args.project, args.label)}
+    elif args.restore is not None:
+        result = {"name": restore_checkpoint(store, runtime, args.project, args.restore)}
     else:
-        if under_directed(tagged_script):
-            warnings.append(f"Script is under-directed ({directed_cnt}/{total_lines} lines have reading direction).")
-        shallow = shallow_direction(tagged_script)
-        if shallow:
-            warnings.append(f"Shallow reading direction: {shallow}")
+        result = {"items": list_checkpoints(store, args.project)}
+    print(json.dumps(result, indent=2))
+    return 0
 
-    from h3_app.virtual_hosts import store as vh_store
 
-    av_store = vh_store.VirtualHostStore.for_runtime(runtime)
-    no_sex = [e["name"] for e in cast_entries if e["description"] and e["name"] in voices_without_sex([e])]
-    if no_sex:
-        errors.append(f"Cast voice description(s) missing explicit sex (male/female): {no_sex}")
-    for e in cast_entries:
-        if e["speaker_id"] >= int(data.get("shown_slots") or 1) and e["speaker_id"] in used_ids:
-            errors.append(f"Cast slot '{e['name']}' is hidden. Increase shown_slots to include it.")
-        if e["preset"] and e["preset"] != UPLOAD_VOICE:
-            if e["preset"] == "Voice design":
-                warnings.append(f"Cast slot '{e['name']}' selects a library key called 'Voice design'. "
-                                "Clear the preset for a new described voice.")
-            continue
-        if e["avatar_id"] and av_store.get_default_voice(e["avatar_id"]):
-            continue
-        if not e["voice_file"] and not e["description"]:
-            warnings.append(f"Cast slot '{e['name']}' has neither a voice file nor a voice design description.")
-        if e["description"] and len(e["preview_text"]) < 40:
-            warnings.append(f"Cast slot '{e['name']}' preview_text is short/empty ({len(e['preview_text'])} chars; recommend 2-4 sentences).")
+def cmd_preflight(args: argparse.Namespace) -> int:
+    """Use the same saved project payload and summary as the CPU editor."""
+    import subprocess
+    import shutil
+    from h3_app.soundstage.results import clips_dir
+    from h3_ui.soundstage.page import project_payload
+    from h3_ui.soundstage.page_video import video_payload
+    from h3_ui.soundstage.project_visuals import planning_export
 
-    # 3. Visual plan, @subject mentions, safe-band video rects, and HyperFrame HTML validation
-    spoken_audio = Path(result_path_str) if result_path_str else None
-    audio = spoken_audio if spoken_audio is not None else planning_audio(project_name, runtime.output_dir)
-    stills_folder = visuals.stills_dir(audio, runtime.output_dir)
-    saved = visuals.read_plan(audio)
-    if saved is None and isinstance(data.get("visual_plan"), dict):
-        saved = data["visual_plan"]
-    if saved and isinstance(saved.get("plan"), dict):
-        plan = saved["plan"]
-        rows = plan.get("shots") or []
-        if not rows:
-            errors.append("Visual plan has 0 shots.")
-        try:
-            known_subjects = set(plan_subjects(plan).keys())
-        except Exception as exc:
-            errors.append(f"Visual plan subject dictionaries invalid: {exc}")
-            known_subjects = set()
-        used_mentions: set[str] = set()
-        try:
-            for tup in plan_mentions(plan):
-                used_mentions.update(tup)
-        except Exception:
-            pass
-        for row in rows:
-            for raw_m in re.findall(r"@([a-zA-Z0-9_]+)", str(row.get("prompt") or "")):
-                used_mentions.add(raw_m.lower())
-        unknown_mentions = sorted(m for m in used_mentions if m not in known_subjects)
-        if unknown_mentions:
-            errors.append(f"Visual plan references undefined @subjects: {unknown_mentions}")
+    node = shutil.which("node")
+    if not node:
+        raise SystemExit("Preflight requires Node.js 22.12+ on PATH for the editor readiness rules.")
+    store, runtime = _make_runtime(args.workspace)
+    data, path = store.soundstage_project(args.project)
+    result = path if path and Path(path).is_file() else None
+    project = project_payload(args.project, data, result, clips_dir(runtime.output_dir), lambda: runtime)
+    project["video"] = video_payload(args.project, data, result, planning_export(runtime),
+                                     store=store, timeline=project["result"])
+    program = """
+        import {readFileSync} from "node:fs";
+        import {computeGenerationOverview} from "./h3_ui/soundstage/page/generation_center.js";
+        const project = JSON.parse(readFileSync(0, "utf8"));
+        const {issues, pendingCount, stagesDone, stagesTotal, canRender, exportInfo} =
+            computeGenerationOverview(project, {video: {}});
+        console.log(JSON.stringify({project:project.name, issues, pendingCount, stagesDone,
+            stagesTotal, canRender, exportInfo}));
+    """
+    if args.cmd == "impact":
+        rows = project["video"]["plan"]["rows"]
+        selection = args.shots or list(range(1, len(rows) + 1))
+        if any(i < 1 or i > len(rows) for i in selection):
+            raise SystemExit("Select one-based shot numbers from the current plan.")
+        project["selection"] = [rows[i - 1]["shot_id"] for i in selection]
+        project["onlyChanges"] = not args.all
+        program = """
+            import {readFileSync} from "node:fs";
+            import {impact} from "./h3_ui/soundstage/page/production.js";
+            const p = JSON.parse(readFileSync(0, "utf8"));
+            const {locked,images,videos,dependents} = impact(p,new Set(p.selection),p.onlyChanges);
+            const ids = rows => rows.map(row=>row.shot_id);
+            console.log(JSON.stringify({project:p.name,selection:p.selection,locked,
+                draw:ids(images),generateVideo:ids(videos),reviewMasksAndDepth:ids(dependents)}));
+        """
+    process = subprocess.run([node, "--input-type=module", "-e", program], cwd=_REPO_ROOT,
+                             input=json.dumps(project), encoding="utf-8", stdout=subprocess.PIPE, check=True)
+    report = json.loads(process.stdout)
+    if args.cmd == "impact":
+        print(json.dumps(report, indent=2))
+        return 0
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"{args.project} · {report['stagesDone']}/{report['stagesTotal']} stages ready"
+              f" · {report['pendingCount']} pending")
+        for issue in report["issues"]:
+            print(f"  [{issue['severity']}] {issue['screen']} · {issue['label']}")
+    incomplete = bool(report["issues"]) or report["stagesDone"] < report["stagesTotal"]
+    return int(args.strict and incomplete)
 
-        raw_char_refs = plan.get("character_references")
-        if raw_char_refs is not None:
-            if not isinstance(raw_char_refs, dict):
-                errors.append("Visual plan character_references must be a dictionary.")
-            else:
-                char_keys = set((plan.get("characters") or {}).keys())
-                for ckey, cval in raw_char_refs.items():
-                    if ckey not in char_keys:
-                        errors.append(f"character_references key '{ckey}' is not defined in plan['characters'].")
-                        continue
-                    spec = {"avatar_id": cval} if isinstance(cval, str) else (cval if isinstance(cval, dict) else {})
-                    aid = str(spec.get("avatar_id") or "").strip()
-                    img = str(spec.get("image") or "").strip()
-                    if aid and av_store.get_avatar(aid) is None:
-                        warnings.append(f"character_references['{ckey}'] references unknown avatar_id '{aid}'.")
-                    if img:
-                        img_path = Path(img) if Path(img).is_absolute() else (runtime.output_dir / img)
-                        if not img_path.is_file():
-                            warnings.append(f"character_references['{ckey}'] image not found: {img}")
 
-        if spoken_audio is not None:
-            duration = float(result_settings(spoken_audio).get("duration") or 0.0)
-        else:
-            prev = preview_settings(script, cues=plan.get("script_cues") or project_cues(data, lambda: runtime))
-            duration = float(prev.get("duration") or max(10.0, len(rows) * 6.0))
-        try:
-            compiled = compile_plan(
-                plan,
-                duration,
-                saved.get("style") or str(data.get("video_style") or ""),
-                int(saved.get("limit") or len(rows) or 1),
-                orientation=str(data.get("video_orientation") or "landscape"),
-            )
-        except Exception as exc:
-            errors.append(f"compile_plan failed: {exc}")
-            compiled = []
+def cmd_review(args: argparse.Namespace) -> int:
+    from h3_app.soundstage.review import review_project
 
-        for idx, row in enumerate(rows):
-            sid = str(row.get("id") or f"shot_{idx + 1}")
-            mode = str(row.get("mode") or "image")
-            shot_dur = (compiled[idx].frames / visuals.FPS) if (spoken_audio is not None and idx < len(compiled)) else None
-            if shot_dur is not None and shot_dur > 30.0:
-                warnings.append(f"Shot {sid} is very long ({shot_dur:.1f}s); consider splitting for tighter pacing.")
-            vid = row.get("video")
-            if isinstance(vid, dict) and vid.get("enabled"):
-                rc = vid.get("rect") or {}
-                wn = vid.get("window") or {}
-                preset = str(rc.get("preset") or "")
-                y0 = float(rc.get("y") or 0.0)
-                y1 = y0 + float(rc.get("h") or 0.0)
-                is_full = preset == "full" or (float(rc.get("w") or 0.0) >= 90.0 and float(rc.get("h") or 0.0) >= 90.0)
-                if not is_full and (y0 < 9.5 or y1 > 65.0):
-                    errors.append(
-                        f"Shot {sid} non-full video slot ({preset or 'custom'}) spans y={y0:.1f}..{y1:.1f}%, "
-                        f"violating the y=10%..64% Cinematic/RPG Box safe band."
-                    )
-                v_start = float(wn.get("start") or 0.0)
-                v_end = float(wn["end"]) if wn.get("end") is not None else shot_dur
-                if v_end is not None and v_end <= v_start:
-                    errors.append(f"Shot {sid} video window is invalid: start={v_start} >= end={v_end}.")
-                if spoken_audio is not None and shot_dur is not None and v_end is not None and v_end > shot_dur + 0.25:
-                    warnings.append(f"Shot {sid} video window end ({v_end:.2f}s) exceeds spoken shot duration ({shot_dur:.2f}s).")
-                if not str(vid.get("description") or "").strip():
-                    warnings.append(
-                        f"Shot {sid} enabled video slot is missing a bespoke `description` generation prompt "
-                        "(required so the slot can always be regenerated with MiniMax H3)."
-                    )
-                if str(vid.get("state") or "").strip().lower() == "ready":
-                    mf = str(vid.get("media_file") or "").strip()
-                    origin = str(vid.get("origin") or "project").strip().lower()
-                    if not mf:
-                        errors.append(f"Shot {sid} video slot is state='ready' but has no media_file.")
-                    else:
-                        v_path = (runtime.output_dir / mf) if origin == "media" else (stills_folder / "videos" / Path(mf).name)
-                        if not v_path.is_file() or v_path.stat().st_size == 0:
-                            errors.append(f"Shot {sid} ready video file is missing or empty on disk: {v_path}")
-            if mode in ("motion", "hybrid"):
-                hf = row.get("hyperframe") or {}
-                if hf.get("custom") or hf.get("revision"):
-                    html_doc, _manifest = read_hyperframe_bundle(stills_folder, sid, revision=hf.get("revision"))
-                    if not html_doc:
-                        errors.append(f"Shot {sid} ({mode}) is missing its saved HyperFrame HTML bundle.")
-                    else:
-                        chk = validate_hyperframe_html(html_doc)
-                        if not chk.get("ok"):
-                            errors.append(f"Shot {sid} HyperFrame failed validation: {chk.get('errors')}")
-                        if chk.get("warnings"):
-                            warnings.append(f"Shot {sid} HyperFrame warnings: {chk.get('warnings')}")
-                        if mode == "hybrid" and 'data-alpha="true"' not in html_doc:
-                            errors.append(f"Shot {sid} is mode='hybrid' but its HyperFrame lacks data-alpha=\"true\".")
-                        # Flag foreground CSS cards/lower-thirds placed inside the bottom 25% subtitle zone
-                        for m_bot in re.finditer(r"(\.(?:lower-third|plate|quote-card|tape-note|strip|hero|card)\s*\{[^}]*?\bbottom\s*:\s*([0-9.]+)%)", html_doc):
-                            if float(m_bot.group(2)) < 26.0:
-                                warnings.append(f"Shot {sid} HyperFrame foreground selector uses bottom:{m_bot.group(2)}% (may overlap RPG Box / Cinematic subtitles & avatars; prefer >= 32%).")
-
-    # 4. Canonical segment mask filenames & WebGPU effect stacks
-    regions_map = data.get("video_effect_regions") or {}
-    if isinstance(regions_map, dict) and spoken_audio is not None:
-        masks_dir = stills_folder / ".effect-masks"
-        for sid, entry in regions_map.items():
-            for rid, rg in (entry.get("regions") or {}).items():
-                mname = str(rg.get("mask") or "")
-                if not mask_re.match(mname):
-                    errors.append(f"Shot {sid} region '{rid}' has non-canonical mask filename '{mname}' (will 404 on /effect-mask).")
-                elif not (masks_dir / mname).is_file():
-                    errors.append(f"Shot {sid} region '{rid}' mask file missing on disk: {masks_dir / mname}")
-
-    stacks_map = data.get("video_effect_stacks") or {}
-    if isinstance(stacks_map, dict) and stacks_map and spoken_audio is not None and saved and isinstance(saved.get("plan"), dict):
-        stills_rec = visuals.read_stills(spoken_audio, runtime.output_dir)
-        stills_by_id = {s["shot_id"]: s for s in (stills_rec.get("shots") or []) if s.get("shot_id")}
-        rows = saved["plan"].get("shots") or []
-        subj_list = [{"key": k, "kind": kind, "anchor": anchor} for k, (kind, anchor) in plan_subjects(saved["plan"]).items()]
-        inv_rows = [
-            {
-                **row,
-                "index": i,
-                "shot_id": str(row.get("id") or f"shot_{i + 1}"),
-                "image_file": (stills_by_id.get(str(row.get("id") or f"shot_{i + 1}")) or {}).get("image") or "",
-                "start": round(compiled[i].first / visuals.FPS, 2) if i < len(compiled) else 0.0,
-                "end": round((compiled[i].first + compiled[i].frames) / visuals.FPS, 2) if i < len(compiled) else 0.0,
-            }
-            for i, row in enumerate(rows)
-        ]
-        inv_items = effects_pass.inventory(
-            spoken_audio,
-            runtime.output_dir,
-            inv_rows,
-            subj_list,
-            data,
-            depth_model=effect_depth.normalize_depth_model(data.get("video_depth_model")),
-            normal_model=effect_normal.normalize_normal_model(data.get("video_normal_model")),
+    store, runtime = _make_runtime(args.workspace)
+    report = review_project(store, runtime, args.project)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        s = report["summary"]
+        ap = report["approval"]
+        pf = report["export_preflight"]
+        print(
+            f"Review for '{args.project}' · approval={ap['status']} · "
+            f"{s['errors']} blocker(s), {s['active_warnings']} warning(s), {s['open_notes']} open note(s) · "
+            f"export={'ready' if pf['can_export'] else 'blocked'}"
         )
-        inv_by_id = {it["shot_id"]: it for it in inv_items}
-        for sid, entry in stacks_map.items():
-            raw_fx = entry.get("effects") if isinstance(entry, dict) else None
-            if not isinstance(raw_fx, list):
+        for item in report["issues"]:
+            if item["ignored"]:
                 continue
-            rids = {r["id"] for r in ((inv_by_id.get(sid) or {}).get("regions") or [])}
-            try:
-                effect_enhancement.check_stack(raw_fx, rids)
-            except Exception as exc:
-                errors.append(f"Shot {sid} WebGPU effect stack invalid: {exc}")
-
-    # 5. Subtitle translation & bilingual refinement checks (when spoken audio exists)
-    if spoken_audio is not None:
-        from h3_app.storyboard.subtitles import source_digest
-        from h3_ui.soundstage.page_common import timeline_payload
-
-        base_lines = (timeline_payload(result_settings(spoken_audio)) or {}).get("lines") or []
-        base_digest = source_digest([{"text": str(ln.get("text") or "")} for ln in base_lines]) if base_lines else ""
-        active_lang = str(data.get("video_subtitle_translation_language") or "").strip()
-        trans_cache = data.get("subtitle_translations") if isinstance(data.get("subtitle_translations"), dict) else {}
-        if active_lang and active_lang in trans_cache:
-            trec = trans_cache[active_lang]
-            if isinstance(trec, dict):
-                if trec.get("source") and base_digest and trec["source"] != base_digest:
-                    warnings.append(f"Subtitle translation for '{active_lang}' has a stale source digest (audio mix changed).")
-                ttexts = trec.get("texts") or []
-                if base_lines and len(ttexts) != len(base_lines):
-                    errors.append(f"Subtitle translation for '{active_lang}' has {len(ttexts)} entries, expected {len(base_lines)}.")
-                empty_tr = sum(1 for t in ttexts if not str(t or "").strip())
-                if empty_tr:
-                    warnings.append(f"Subtitle translation for '{active_lang}' has {empty_tr} blank line(s).")
-        refined_rec = data.get("subtitle_refined_lines") if isinstance(data.get("subtitle_refined_lines"), dict) else None
-        if refined_rec and isinstance(refined_rec.get("lines"), list) and refined_rec["lines"]:
-            if refined_rec.get("source") and base_digest and refined_rec["source"] != base_digest:
-                warnings.append("subtitle_refined_lines has a stale source digest (will be ignored at playback).")
-            rlines = refined_rec["lines"]
-            stray_punct = sum(1 for ln in rlines if re.search(r"\s+[,.;:!?](?:\s|$)", str(ln.get("text") or "")))
-            if stray_punct:
-                warnings.append(f"subtitle_refined_lines has {stray_punct} line(s) with stray spaces before punctuation.")
-            long_lines = sum(1 for ln in rlines if (float(ln.get("end") or 0) - float(ln.get("start") or 0)) > 14.0)
-            if long_lines:
-                warnings.append(f"subtitle_refined_lines has {long_lines} unsplit line(s) longer than 14s.")
-            if active_lang and refined_rec.get("language") == active_lang:
-                empty_ref_tr = sum(1 for ln in rlines if not str(ln.get("translation") or "").strip())
-                if empty_ref_tr:
-                    warnings.append(f"subtitle_refined_lines ({active_lang}) has {empty_ref_tr} line(s) missing translation.")
-                misaligned = 0
-                for ln in rlines:
-                    en_len = len(str(ln.get("text") or "").strip())
-                    tr_len = len(str(ln.get("translation") or "").strip())
-                    if en_len >= 85 and tr_len > 0 and tr_len <= 10:
-                        misaligned += 1
-                    elif tr_len >= 42 and en_len > 0 and en_len <= 22:
-                        misaligned += 1
-                if misaligned:
-                    warnings.append(f"subtitle_refined_lines ({active_lang}) has {misaligned} likely misaligned EN<->translation split(s).")
-
-    return errors, warnings
+            ts = f" @ {int(item['time'] // 60):02d}:{int(item['time'] % 60):02d}" if item.get("time") is not None else ""
+            shot_str = f" Shot {item['shot'] + 1}" if item.get("shot") is not None else ""
+            print(f"  [{item['severity'].upper():7s}] [{item['category']}]{shot_str}{ts} · {item['detail']}")
+        fx = report["masks_effects"]
+        if fx.get("flagged_shots"):
+            print(f"  Masks & Effects flagged shots ({len(fx['flagged_shots'])}):")
+            for row in fx["flagged_shots"]:
+                label = f"Shot {row['shot'] + 1}" if row.get("shot") is not None else row["shot_id"]
+                print(f"    - {label}: {', '.join(row['reasons'])}")
+        if report["notes"]:
+            print(f"  Timestamped notes ({len(report['notes'])}):")
+            for n in report["notes"]:
+                t = n["time"]
+                print(f"    - [{n['status']}] {int(t // 60):02d}:{int(t % 60):02d} ({n['category']}): {n['text']}")
+    if args.strict and (report["summary"]["errors"] > 0 or report["summary"]["active_warnings"] > 0 or report["summary"]["open_notes"] > 0):
+        return 1
+    return 0
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -1054,6 +807,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--with-avatars", action="store_true", help="Also pull bound custom virtual_host avatars.")
     p_pull.add_argument("--api-key", default=os.getenv("H3_WORKSHOP_API_KEY", ""))
     p_pull.set_defaults(func=cmd_pull)
+
+    checkpoints = sub.add_parser("checkpoint", help="List saved checkpoints, create one, or restore a copy.")
+    checkpoints.add_argument("--project", required=True)
+    checkpoints.add_argument("--workspace", default="", help=ws_help)
+    mode = checkpoints.add_mutually_exclusive_group()
+    mode.add_argument("--label", help="Create a full local archive under this label.")
+    mode.add_argument("--restore", help="Restore a checkpoint ID as a separate project.")
+    checkpoints.set_defaults(func=cmd_checkpoint)
+
+    impact = sub.add_parser("impact", help="Preview selected regeneration targets, without running generation.")
+    impact.add_argument("--project", required=True)
+    impact.add_argument("--workspace", default="", help=ws_help)
+    impact.add_argument("--shots", type=int, nargs="+", help="One-based shot numbers (default entire plan).")
+    impact.add_argument("--all", action="store_true", help="Include unchanged, unlocked assets.")
+    impact.set_defaults(func=cmd_preflight)
+
+    preflight = sub.add_parser("preflight", help="Read saved CPU editor readiness and issues locally.")
+    preflight.add_argument("--workspace", default="", help=ws_help)
+    preflight.add_argument("--project", required=True)
+    preflight.add_argument("--json", action="store_true")
+    preflight.add_argument("--strict", action="store_true", help="Exit 1 for issues or incomplete stages.")
+    preflight.set_defaults(func=cmd_preflight)
+
+    p_rev = sub.add_parser("review", help="Produce a shared timestamped review, mask/effect audit, notes & export preflight report.")
+    p_rev.add_argument("--workspace", default="", help=ws_help)
+    p_rev.add_argument("--project", required=True, help="Soundstage project name.")
+    p_rev.add_argument("--json", action="store_true", help="Print structured JSON report.")
+    p_rev.add_argument("--strict", action="store_true", help="Exit 1 if any blockers, active warnings, or open notes remain.")
+    p_rev.set_defaults(func=cmd_review)
 
     p_val = sub.add_parser("validate", help="Validate a local Soundstage project against repo script/cast/plan/HyperFrame/VFX rules.")
     p_val.add_argument("--workspace", default="", help=ws_help)

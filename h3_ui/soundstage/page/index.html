@@ -31,6 +31,7 @@
 <link rel="modulepreload" href="host_loader.js">
 <link rel="modulepreload" href="effects.js">
 <link rel="modulepreload" href="generation_center.js">
+<link rel="modulepreload" href="review.js">
 <script>
 window.__soundstageBoot = fetch("api/boot", {cache: "no-store"}).then(function(r) {
   return r.ok ? r.json() : null;
@@ -71,9 +72,19 @@ try {
       </details>
       <span id="project-state" class="chip" role="status"></span>
       <button type="button" id="engine-chip" class="chip chip-quiet chip-link" title="Active speech engine — click to open Speech settings" hidden></button>
+      <span id="ss-reconnect" role="status" hidden>Job status unavailable · Reconnecting…</span>
       <span id="save-state" class="muted small" role="status"></span>
+      <button type="button" class="btn btn-small" id="retry-edits" hidden>Retry save</button>
+      <button type="button" class="btn btn-small" id="review-failure" hidden>View failure</button>
+      <button type="button" class="btn btn-small" id="recover-edits" hidden>Recover edits</button>
+      <button type="button" class="btn btn-small" id="pt-open" title="Range, assets, continuity and checkpoints">Production</button>
+      <button type="button" class="btn btn-small" id="review-open" aria-expanded="false" title="Review mode: automated checks, mask audit and timestamped notes (M to add note)">
+        Review <span class="gen-badge" id="review-badge" hidden></span>
+      </button>
+      <button type="button" class="btn btn-small" id="project-find" title="Find in project (Ctrl+K)" aria-keyshortcuts="Control+k Meta+k">Find</button>
       <div class="mini-player" id="mini-player" hidden>
         <button type="button" class="btn btn-small btn-icon" id="mini-play" aria-label="Play or pause mix">▶</button>
+        <input type="range" id="mini-seek" aria-label="Seek mix" min="0" step="0.05" value="0">
         <span class="num small" id="mini-clock">0:00</span>
         <button type="button" class="btn btn-small" id="mini-open" title="Jump to Stage">Stage</button>
       </div>
@@ -593,5 +604,52 @@ try {
 <script src="avatar.js" defer></script>
 <script src="avatar_picker.js" defer></script>
 <script type="module" src="app.js"></script>
+<dialog id="pt-dialog" class="ss-dialog" aria-label="Production tools">
+  <form method="dialog"><strong>Production</strong><button class="btn btn-small">Close</button></form>
+  <div class="pt-row" id="pt-tabs"></div>
+  <div id="pt-note" role="status"></div>
+  <div id="pt-body"></div>
+</dialog>
+<dialog id="ss-find" class="ss-dialog" aria-labelledby="ss-search-label">
+  <form method="dialog"><strong id="ss-search-label">Find in project</strong><button class="btn btn-small">Close</button></form>
+  <input type="search" id="ss-query" aria-label="Search dialogue, script, cast, sounds and shots" placeholder="Dialogue, script, cast, sounds or shots…" autocomplete="off">
+  <div class="ss-results" id="ss-matches"></div>
+  <p class="muted small">↑ ↓ Navigate · Enter Open · Esc Close · Ctrl+S Save · Space Play · J/K Next/previous line or shot · 1/2/3 Layout</p>
+</dialog>
+<dialog id="ss-failure" class="ss-dialog" aria-labelledby="ss-failure-title">
+  <form method="dialog"><strong id="ss-failure-title">Changes not saved</strong><button class="btn btn-small">Close</button></form>
+  <p id="ss-failure-reason"></p>
+  <pre id="ss-failed-data"></pre>
+  <button class="btn" id="ss-drop">Discard failed edit</button>
+</dialog>
+<dialog id="ss-restore" class="ss-dialog" aria-labelledby="ss-restore-label">
+  <form method="dialog"><strong id="ss-restore-label">Recover unsaved edits</strong><button class="btn btn-small">Close</button></form>
+  <p>Review these changes before applying them to the current project. Matching fields will be replaced.</p>
+  <pre id="ss-changes"></pre>
+  <button class="btn" id="ss-discard">Discard backup</button>
+  <button class="btn btn-primary" id="ss-apply">Apply and save</button>
+</dialog>
+<aside id="review-drawer" class="review-drawer" aria-label="Production review" hidden>
+  <div class="review-head">
+    <strong>Review</strong>
+    <select id="review-approval" aria-label="Approval status">
+      <option value="pending">Pending review</option>
+      <option value="approved">Approved</option>
+      <option value="changes_requested">Changes requested</option>
+    </select>
+    <button type="button" class="btn btn-small" id="review-refresh">Refresh</button>
+    <button type="button" class="btn btn-small btn-icon" id="review-close" aria-label="Close review">×</button>
+  </div>
+  <div id="review-status" class="muted small" role="status"></div>
+  <div id="review-body" class="review-body"></div>
+</aside>
+<dialog id="ss-export-preflight" class="ss-dialog" aria-labelledby="ss-export-preflight-title">
+  <form method="dialog"><strong id="ss-export-preflight-title">Export preflight</strong><button class="btn btn-small">Close</button></form>
+  <div id="ss-export-preflight-body"></div>
+  <div class="pt-row">
+    <button type="button" class="btn" id="ss-export-review">Open Review</button>
+    <button type="button" class="btn btn-primary" id="ss-export-proceed">Export anyway</button>
+  </div>
+</dialog>
 </body>
 </html>

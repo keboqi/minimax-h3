@@ -42,18 +42,34 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
     send: (name, key, body) => {
       const [area, kind, slot] = key.split(":");
       let path = area === "slot" ? `/project/slot?kind=${kind}&slot=${slot}` : `/project/${area}`;
+      if (area === "plan") {
+        const current = state.project?.video?.plan?.rows?.[body.body.index];
+        if (body.shotId && current?.shot_id !== body.shotId) {
+          throw new Error("Shot order changed. Review the plan before applying this edit.");
+        }
+        path = kind === "shot" ? "/project/video/shot" : "/project/video/subject";
+        body = body.body;
+      }
       if (area === "video" && Object.keys(body).every((field) => !FULL_VIDEO_FIELDS.has(field))) {
         path = "/project/video?patch=1";
       }
       return api(named(path, name), {method: "PATCH", body, unscoped: true});
     },
     changed: (name) => {
+      state.recovery?.capture(name, saves.edits(name));
       if (state.project?.name !== name) return;
       state.saving = saves.status(name);
       renderSaveState();
     },
     saved: (name, key, project) => {
       if (state.project?.name !== name) return;
+      if (key.startsWith("plan:")) {
+        state.project.video = project.video;
+        if (!Object.keys(saves.edits(name)).some(k => k.startsWith("plan:"))) {
+          renderVideo(); renderSteps(); renderActions(); renderPlayer(); sync();
+        }
+        return;
+      }
       const isVideoPatch = key === "video" && Boolean(project?.video_patch);
       const prevVideo = isVideoPatch ? {
         subtitles: state.project.video?.subtitles,

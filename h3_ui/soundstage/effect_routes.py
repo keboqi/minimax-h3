@@ -16,7 +16,7 @@ from h3_app.soundstage.results import planning_audio
 from h3_app.soundstage.visual_timing import shot_speech_cues
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
-from h3_gpu import is_cpu_only
+from h3_gpu import is_cpu_only, supports_local_assist
 
 from ..job_bindings import owned_generation
 from ..page_runs import guarded
@@ -44,7 +44,7 @@ def _grounding_context(item):
 def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, session_of, project, payload,
                           mix_of, check_available, video_settings, plan_payload):
     def has_gpu() -> bool:
-        return bool(gpu and not is_cpu_only())
+        return bool((gpu and not is_cpu_only()) or supports_local_assist("soundstage_geometry"))
 
     def effect_context(name, editing_data=None):
         if editing_data is None:

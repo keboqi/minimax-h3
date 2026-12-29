@@ -39,6 +39,10 @@ Run from repository root with `PYTHONPATH=.` (in Windows PowerShell 5.1, separat
 | `characters [--workspace <DIR>] [--json]` | List reusable Virtual Hosts (`default_voice_key`, style, look, `base.png`) and Voice Library entries. |
 | `pull --url <URL> --project "<NAME>" [--workspace <DIR>] [--with-avatars]` | Incrementally pull a project (and bound `.bcpuppet` avatars) from a remote Workshop into local storage. |
 | `inspect [--workspace <DIR>] --project "<NAME>" [--sheets <OUT>]` | Print spoken duration, shot modes, video slots, HyperFrame revisions, SAM3 regions, depth/normals, WebGPU stacks, and avatars; optionally render contact sheets. |
+| `impact --project "<NAME>" [--shots 1 3 7] [--all] [--workspace <DIR>]` | Read-only JSON selection preview using the editor rules. Shot numbers start at 1. Default is missing or changed. Even with `--all`, protected shots are excluded. Requires Node.js. |
+| `checkpoint --project "<NAME>" [--label "<LABEL>" \| --restore "<ID>"] [--workspace <DIR>]` | List local snapshots by original project name. A label creates an archive including project media. Restore imports a separate copy. Use an idle workspace for writes. |
+| `preflight --project "<NAME>" [--workspace <DIR>] [--json] [--strict]` | Read saved CPU editor readiness and issue targets using the same Generation Center code (Node.js 22.12+). Strict exits 1 for any issue or incomplete stage, including a missing current Media render. |
+| `review --project "<NAME>" [--workspace <DIR>] [--json] [--strict]` | Produce a shared timestamped production review report (automated checks, mask/effect audit, saved review notes, approval status, and export preflight) using the exact same engine as the editor's Review mode. |
 | `validate [--workspace <DIR>] --project "<NAME>" [--strict]` | **Mandatory pre-push gate**: validates Drama 3 syntax/lint, voice sex & previews, `@subject` & `compile_plan`, `y=10%..64%` safe band, ready video files & prompts, HyperFrame HTML, canonical mask regex, WebGPU stacks, and subtitles. |
 | `audit-segments [--workspace <DIR>] --project "<NAME>" [--decision] [--out <DIR>]` | Score and **flag** (never delete) SAM 3.1 masks via Depth Pro 2 geometry checks + optional `gemini-decision-2` scoring. |
 | `serve [--workspace <DIR>] [--port 7861]` | Start local CPU Workshop (`H3_CPU_ONLY=1`) over shared local storage (or `<DIR>`), auto-loading `.env` keys. |
@@ -63,6 +67,27 @@ python .agents/skills/soundstage-workshop/scripts/workshop_sync.py serve --port 
 ```
 
 ---
+
+### Production readiness and continuous editing
+
+- Use `preflight --project "<NAME>" --json` for saved project state. It excludes live jobs and browser drafts. Shot and line indices are zero-based in data and one-based in the UI. Use the existing strict validator for authoring and before pushing. A draft can pass validation while still needing production. Never generate or render just to clear preflight.
+- Open Generation Center and follow a pending item to the editor. Check stale script or music against the last mix, missing video slots and outdated layers separately. “Ready to render” describes inputs. Verify playback and the current output separately. A disconnected poll does not authorize resubmission.
+- In the editor use Find (Ctrl/Cmd+K) with `shot 12`, `line 20`, `script 8`, speaker names or sound names. Preserve playback position when switching screens. In Split layout drag the inspector divider, use arrow keys on it, or double-click to reset. Use Ctrl/Cmd+S to flush saves.
+- If a queued edit fails, retain the tab and retry save. After reload in the same tab, review Recover edits against the current project before applying. Browser backups are best effort and do not cover generated assets or replace project backups.
+
+### Precision editing and production assets
+
+- Use Production → Range on a measured mix. I and O mark a region. Preview once or loop, use Shift + arrows for 24 fps steps, Ctrl/Cmd + wheel for pointer zoom and middle-drag for panning. Hold Alt to bypass snapping. Check the in/out times and adjacent cues.
+- Audition A/B from Compare takes when alternatives exist. In Motion Studio → Source, compare saved HyperFrame revisions at the same time before activating any revision. Comparing does not select a new take or restore a revision.
+- Before regeneration, inspect Production → Assets or run `impact`. Protect still/video generation by shot ID and select only intended shots. Protection does not prevent manual replacements, plan changes or speech edits. Recheck locks after a replan. Review masks, depth, layers and camera effects after redraws. Generated clip prompt changes keep the old clip playable and flag it for review.
+- Use Continuity to compare linked character appearances and review lighting changes. Use Stock for ready-only search and preview following the [reuse gate](./references/stock-video-library.md). Preserve the bespoke prompt. In Position, drag or resize, fit the 10–64% band and explicitly apply. Verify the saved composite in Stage.
+- For an authorized local checkpoint, allow enough space for a full project archive. Confirm its ID in the list. Restore only on request, reopen the returned project name, and verify the mix, sidecars, character references and shot timing. Referenced external services and the global host library still depend on the workspace.
+
+### Review and delivery
+
+- Open **Review** in the top bar (or press `M` during playback to drop a timestamped note) to inspect automated production checks, step through issues with Previous/Next (with optional auto-play on step), apply quick fixes such as **Fit to safe area**, ignore/restore warnings, audit flagged masks/depth/effects, and set the project approval status (`pending`, `approved`, `changes_requested`).
+- Exporting to Media runs **Export preflight** using the shared `h3_app/soundstage/review.py` checks plus live readiness, surfacing blockers, warnings, and open review notes before rendering.
+- Run `workshop_sync.py review --project "<NAME>" --json` (or `--strict`) to get the exact same automated findings, mask/effect audit, persisted timestamped notes, approval status, and export preflight from the CLI.
 
 ## 3. Workflow A: Author a Project
 

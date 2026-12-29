@@ -47,6 +47,7 @@ export function createSaves({send, changed = () => {}, saved = () => {}, failed 
           const answer = await send(name, key, item.active);
           group.revision++;
           item.active = {};
+          if (key.startsWith("plan:")) group.channels.delete(key);
           saved(name, key, answer);
         } catch (error) {
           item.pending = {...item.active, ...item.pending};
@@ -60,5 +61,23 @@ export function createSaves({send, changed = () => {}, saved = () => {}, failed 
     changed(name);
     return group.running;
   }
-  return {queue, flush, edits, status, revision: (name) => project(name).revision};
+  function unsaved() {
+    return [...projects.keys()].some(name => status(name) !== "saved");
+  }
+  function failure(name) {
+    const entry = [...project(name).channels].find(([, item]) => item.error);
+    if (!entry) return null;
+    const [key, item] = entry;
+    return {key, error: item.error, changes: item.pending};
+  }
+  function discardFailed(name, expected) {
+    const group = project(name);
+    if (group.running) return false;
+    const failed = failure(name);
+    if (!failed || failed.error !== expected) return false;
+    group.channels.delete(failed.key);
+    changed(name);
+    return true;
+  }
+  return {queue, flush, edits, status, unsaved, failure, discardFailed, revision: (name) => project(name).revision};
 }

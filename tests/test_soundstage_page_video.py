@@ -72,6 +72,21 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.store.save_soundstage_project("Night Market", {"text": "Mia: Plums!", "shown_slots": 1, "video_limit": 2})
         self.store.mark_soundstage_generated("Night Market", str(self.mix))
 
+    def test_checkpoint_restores_separate_copy_without_overwriting_later_edits(self):
+        url = f"{API}/project/checkpoints"
+        point = self.ok(self.client.post(url, params=NAME, json={"label": "Before edits"}))
+        items = self.ok(self.client.get(url, params=NAME))["items"]
+        self.assertEqual(items[0]["id"], point["id"])
+        self.assertEqual(items[0]["label"], "Before edits")
+        with self.store.edit_soundstage_project(NAME["name"]) as data:
+            data["text"] = "Mia: Later!"
+        # The fixture MP3 is a stub and has no waveform to index.
+        with patch("h3_app.media_catalog.MediaCatalog.prepare", return_value=None):
+            restored = self.ok(self.client.post(url, params=NAME, json={"restore": point["id"]}))
+        self.assertNotEqual(restored["name"], NAME["name"])
+        self.assertEqual(self.store.soundstage_project(restored["name"])[0]["text"], "Mia: Plums!")
+        self.assertEqual(self.store.soundstage_project(NAME["name"])[0]["text"], "Mia: Later!")
+
     def fake_export(self, result_name, engine, style, limit, use_references, orientation, only, *values):
         """Draw two images (the second dissolving in at 4 s) and keep them as the mix's stills."""
         from PIL import Image
@@ -105,6 +120,47 @@ class SoundstagePageVideoTests(unittest.TestCase):
                 return run
             time.sleep(0.02)
         self.fail("The video run did not finish.")
+
+    def test_regeneration_protection_and_stale_selection(self):
+        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
+        ids = [row["shot_id"] for row in self.project()["video"]["plan"]["rows"]]
+        self.ok(self.client.post(f"{API}/project/video/protect", params=NAME, json={"ids": ids[:1], "locked": True}))
+        self.assertEqual(self.project()["video"]["protected_shots"], ids[:1])
+        url = f"{API}/project/video/draw"
+        self.assertEqual(self.client.post(url, params=NAME, json={"only": [0]}).status_code, 400)
+        self.assertEqual(self.client.post(url, params=NAME, json={"only": [1], "shot_ids": ids[:1]}).status_code, 400)
+        self.ok(self.client.post(url, params=NAME, json={"only": "all"}))
+        self.wait()
+        self.assertEqual(self.drawn_only, [1])
+
+    def test_stock_binding_keeps_prompt_and_checks_catalog_and_neighbors(self):
+        from h3_app.soundstage import stock
+        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
+        ids = [row["shot_id"] for row in self.project()["video"]["plan"]["rows"]]
+        folder = self.root / "catalog"
+        folder.mkdir()
+        (folder / "rain.mp4").write_bytes(b"test video")
+        with patch.object(stock, "load_catalog", return_value={"clips": [{"filename": "rain.mp4"}]}), \
+             patch.object(stock, "STOCK_DIR", folder), patch.object(stock, "clip_file_path", return_value=folder / "rain.mp4"):
+            url = f"{API}/project/video/stock"
+            data = {"shot_id": ids[0], "description": "Rain at the market", "filename": "rain.mp4", "preset": "inset"}
+            self.assertEqual(self.client.post(url, params=NAME, json={**data, "filename": "../other.mp4"}).status_code, 400)
+            self.assertEqual(self.client.post(url, params=NAME, json={**data, "description": " "}).status_code, 400)
+            row = self.ok(self.client.post(url, params=NAME, json=data))["video"]["plan"]["rows"][0]
+            self.assertEqual(row["video"]["description"], data["description"])
+            self.assertEqual(row["video"]["rect"]["preset"], "inset")
+            self.assertTrue(row["video"]["window"]["muted"])
+            self.assertEqual(self.client.get(row["video_url"]).content, b"test video")
+            self.assertEqual(self.client.post(url, params=NAME, json={**data, "shot_id": ids[1]}).status_code, 400)
+
+    def test_generated_video_edits_keep_the_clip_and_detect_prompt_reversion(self):
+        from h3_app.soundstage.visual_plan import edit_shot
+        plan = edit_shot(PLAN, 0, video={"media_file": "clip.mp4", "source": "generate", "description": "Rain"})
+        edited = edit_shot(plan, 0, video={"description": "Storm"})
+        self.assertEqual(edited["shots"][0]["video_inputs"], ["Rain", True])
+        self.assertEqual(edited["shots"][0]["video"]["media_file"], "clip.mp4")
+        reverted = edit_shot(edited, 0, video={"description": "Rain"})
+        self.assertEqual(reverted["shots"][0]["video_inputs"][0], reverted["shots"][0]["video"]["description"])
 
     def test_boot_and_defaults(self):
         boot = self.ok(self.client.get(f"{API}/boot"))["video"]

@@ -246,7 +246,7 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
 
     center.render();
     assert.equal(els["gen-center-label"].textContent, "Generation Center");
-    assert.equal(els["gen-center-badge"].textContent, "2 pending");
+    assert.equal(els["gen-center-badge"].textContent, "3 pending");
 
     center.open();
     assert.equal(els["gen-center-dialog"].open, true);
@@ -404,11 +404,11 @@ test("Generation Center marks optional video slots and background music as ready
     });
 
     center.open();
-    // Stage 5: all 2/2 video slots generated without Media export yet -> ready
+    // Ready inputs are distinct from a completed Media export.
     const stage5 = findStage("5");
-    assert.equal(stage5.class, "gen-stage-row is-ready");
-    assert.equal(pillOf(stage5).class, "gen-pill is-ready");
-    assert.equal(pillOf(stage5).children.join(""), "2/2 videos ready");
+    assert.equal(stage5.class, "gen-stage-row is-needs");
+    assert.equal(pillOf(stage5).class, "gen-pill is-needs");
+    assert.equal(pillOf(stage5).children.join(""), "Ready to render");
 
     // Stage 2B: background music track generated even while disabled -> ready
     const stage2B = findStage("2B");
@@ -422,8 +422,8 @@ test("Generation Center marks optional video slots and background music as ready
     center.render();
     assert.equal(findStage("2B").class, "gen-stage-row is-idle");
     assert.equal(pillOf(findStage("2B")).children.join(""), "Off");
-    assert.equal(findStage("5").class, "gen-stage-row is-idle");
-    assert.equal(pillOf(findStage("5")).children.join(""), "Ready to export");
+    assert.equal(findStage("5").class, "gen-stage-row is-needs");
+    assert.equal(pillOf(findStage("5")).children.join(""), "Ready to render");
   } finally {
     globalThis.window = prevWin;
   }

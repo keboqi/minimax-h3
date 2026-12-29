@@ -32,7 +32,7 @@ function plural(count, word) {
 export function computeGenerationOverview(project, boot, runs = {}) {
   if (!project) {
     return {
-      activeJob: null,
+      activeJob: null, jobs: [], issues: [], canRender: false,
       pendingCount: 0,
       stagesDone: 0,
       stagesTotal: 5,
@@ -50,8 +50,10 @@ export function computeGenerationOverview(project, boot, runs = {}) {
     };
   }
 
-  const speakers = project.speakers || [];
-  const cast = project.cast || speakers;
+  // Ignore unused spare slots while retaining unnamed voices with a real assignment.
+  const speakers = (project.speakers ?? project.cast ?? []).filter(s =>
+    s.ready || s.missing || s.save_name || s.saved_name || s.description ||
+    (s.name && s.name !== `Speaker ${s.slot}`));
   const sounds = project.sounds || [];
   const voicesReady = speakers.filter((s) => s.ready).length;
   const soundsReady = sounds.filter((s) => s.ready).length;
@@ -146,52 +148,77 @@ export function computeGenerationOverview(project, boot, runs = {}) {
   const exportCurrent = Boolean(video.latest?.current);
   const exportResolution = video.export_resolution || "720p";
 
-  // Active job across all pipelines
-  let activeJob = null;
+  // Keep the first active job for the compact header and show all jobs in the dialog.
+  const jobs = [];
   if (runs.writing) {
-    activeJob = {kind: "writing", label: "Rewriting script…", detail: "The writer is updating the script and cast.", canInterrupt: false};
-  } else if (runs.run?.active) {
+    jobs.push({kind: "writing", label: "Rewriting script…", detail: "The writer is updating the script and cast.", canInterrupt: false});
+  }
+  if (runs.run?.active) {
     const label = runs.run.auto
       ? `Auto · ${AUTO_STAGE_LABELS[runs.run.stage] || "Working"}`
       : runs.run.task === "words" ? "Timing words…"
       : (runs.run.task === "music" || runs.run.stage === "music") ? "Generating music…"
       : "Speaking mix…";
-    activeJob = {kind: "run", label, detail: runs.run.status || "Running…", canInterrupt: !runs.run.starting};
-  } else if (runs.castRun?.active) {
-    activeJob = {kind: "cast", label: "Generating cast assets…", detail: runs.castRun.status || "Running…", canInterrupt: !runs.castRun.starting};
-  } else if (runs.videoRun?.active) {
+    jobs.push({kind: "run", label, detail: runs.run.status || "Running…", canInterrupt: !runs.run.starting});
+  }
+  if (runs.castRun?.active) {
+    jobs.push({kind: "cast", label: "Generating cast assets…", detail: runs.castRun.status || "Running…", canInterrupt: !runs.castRun.starting});
+  }
+  if (runs.videoRun?.active) {
     const label = VIDEO_KIND_LABELS[runs.videoRun.kind] || "Generating visuals…";
-    activeJob = {kind: "video", label: `${label}…`, detail: runs.videoRun.status || "Running…", canInterrupt: true};
+    jobs.push({kind: "video", label: `${label}…`, detail: runs.videoRun.status || "Running…", canInterrupt: true});
   }
 
+  const activeJob = jobs[0] || null;
   const scriptReady = Number(project.lines || 0) > 0;
-  const speechReady = Boolean(result);
-  const visualsReady = videoAvailable && rows.length > 0 && needsDraw === 0;
-
-  let pendingCount = 0;
-  if (!scriptReady) pendingCount += 1;
-  pendingCount += (speakers.length - voicesReady) + missingSounds;
-  if (musicEnabled && !musicReady) pendingCount += 1;
-  if (!speechReady) pendingCount += 1;
-  if (videoAvailable) {
-    pendingCount += needsDraw;
-    pendingCount += plannedSlots;
+  const speechReady = Boolean(result && result.duration > 0);
+  const issues = [];
+  const add = (screen, label, target = {}, severity = "missing") =>
+    issues.push({screen, label, severity, ...target});
+  if (!scriptReady) add("script", "Add dialogue");
+  if (!speakers.length) add("cast", "Assign a speaker", {kind: "voice", slot: project.speakers?.[0]?.slot});
+  for (const [kind, slots] of [["voice", speakers], ["sound", sounds]]) {
+    for (const item of slots) if (!item.ready) {
+      add("cast", `${item.name || item.save_name || (item.slot ?? 0) + 1} · ${kind}`, {kind, slot: item.slot});
+    }
   }
-
-  const stagesTotal = videoAvailable ? 5 : 4;
-  let stagesDone = 0;
-  if (scriptReady) stagesDone += 1;
-  if (cast.length > 0 && cast.every((s) => s.ready) && soundsReady === sounds.length) stagesDone += 1;
-  if (speechReady) stagesDone += 1;
+  if (musicEnabled && !musicReady) add("cast", "Add background music", {kind: "music"});
+  if (!speechReady) add("mix", "Generate speech");
+  else if (musicPending) add("mix", "Remix to apply music changes", {}, "outdated");
+  if (result?.script_outdated) add("mix", "Script changed since the last mix", {}, "outdated");
+  const mixReady = speechReady && !musicPending && !result?.script_outdated;
   if (videoAvailable) {
-    if (visualsReady) stagesDone += 1;
-    if (speechReady && (visualsReady || hasLatest)) stagesDone += 1;
-  } else if (speechReady) {
-    stagesDone += 1;
+    if (video.plan?.stale) add("illustrate", "Shot plan outdated", {}, "outdated");
+    else if (!rows.length) add("illustrate", "Plan shots");
+    if (video.timing_pending && speechReady) add("illustrate", "Review pending shot timing", {}, "outdated");
+    rows.forEach((row, shot) => {
+      if (row.status !== "drawn") {
+        const stale = Boolean(row.image || row.image_file || ["stale", "outdated", "changed"].includes(row.status));
+        add("illustrate", `Shot ${shot + 1} · ${stale ? "Outdated" : "Missing"} visual`, {shot}, stale ? "outdated" : "missing");
+      }
+      if (row.video_outdated) add("illustrate", `Shot ${shot + 1} · Video prompt changed`, {shot}, "outdated");
+      if (row.video?.enabled && !(row.video.state === "ready" && row.video_url)) {
+        add("illustrate", `Shot ${shot + 1} · Missing video`, {shot});
+      }
+    });
   }
-
+  const visualsReady = videoAvailable && rows.length > 0 && !needsDraw && !plannedSlots && !rows.some(r=>r.video_outdated) && !video.timing_pending && !video.plan?.stale;
+  const hasSources = drawnStills > 0 || motion > 0;
+  if (visualsReady && !hasSources) add("illustrate", "Check missing still files");
+  const canRender = mixReady && visualsReady && hasSources;
+  if (videoAvailable && hasLatest && !exportCurrent) add("timeline", "Media render outdated", {}, "outdated");
+  const pendingCount = issues.length;
+  for (const shot of outdatedShots) add("illustrate", Number.isInteger(shot.index) ? `Shot ${shot.index + 1} · Refresh depth layers` : "Refresh depth layers", {shot: shot.index}, "review");
+  if (flagged) add("mix", `Review ${flagged} flagged takes`, {kind: "flagged"}, "review");
+  for (const [screen, run] of [["mix", runs.run], ["cast", runs.castRun], ["illustrate", runs.videoRun]]) {
+    if (run?.error && !run.active) add(screen, `Last job stopped · ${run.error}`, {}, "review");
+  }
+  const stages = [scriptReady, castReady && (!musicEnabled || musicReady), mixReady];
+  if (videoAvailable) stages.push(visualsReady && hasSources, canRender && exportCurrent);
+  const stagesTotal = stages.length;
+  const stagesDone = stages.filter(Boolean).length;
   return {
-    activeJob,
+    activeJob, jobs, issues, canRender, mixReady,
     pendingCount,
     stagesDone,
     stagesTotal,
@@ -245,7 +272,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       engineLabel: imageEngineLabel,
       isApiEngine,
       preset: video.preset || "",
-      ready: visualsReady,
+      ready: visualsReady && hasSources,
     },
     vfx: {
       drawnStills,
@@ -296,7 +323,7 @@ export function createGenerationCenter({
   planShots, drawImages, generateDepth, generateNormal, generateLayers, generateVideos, saveVideoToMedia,
   openDrawing, openEffectsPass, startAuto, openBatch,
   interruptRun, interruptCast, interruptVideo,
-  show, openCastMusic,
+  show, openCastMusic, navigateIssue,
   openWriterSettings = null,
   openCastGeneratorSettings = null,
   openSpeechSettings = null,
@@ -312,12 +339,6 @@ export function createGenerationCenter({
     });
   }
 
-  function interruptActive() {
-    if (state.run?.active) return interruptRun();
-    if (state.castRun?.active) return interruptCast();
-    if (state.videoRun?.active) return interruptVideo();
-  }
-
   function renderTrigger() {
     const button = $("gen-center-open");
     if (!button || !state.project) return;
@@ -330,7 +351,7 @@ export function createGenerationCenter({
       if (badgeEl) {
         badgeEl.hidden = false;
         badgeEl.className = "gen-badge is-running";
-        badgeEl.textContent = "Live";
+        badgeEl.textContent = info.jobs.length > 1 ? `${info.jobs.length} jobs` : "Live";
       }
       button.title = `${info.activeJob.label} — ${info.activeJob.detail}`;
     } else {
@@ -342,7 +363,7 @@ export function createGenerationCenter({
           badgeEl.textContent = `${info.pendingCount} pending`;
         } else {
           badgeEl.className = "gen-badge is-ready";
-          badgeEl.textContent = "All ready";
+          badgeEl.textContent = info.issues.length ? "Review" : info.stagesDone === info.stagesTotal ? "All ready" : info.canRender ? "Ready to render" : "Check status";
         }
       }
       button.title = "Unified Generation Center — overview of project status and central resource generator";
@@ -392,12 +413,18 @@ export function createGenerationCenter({
       sub.textContent = `${project.title || project.name} · ${info.stagesDone}/${info.stagesTotal} stages ready · ${hasGpu ? "Studio GPU ready" : "Prepare only (CPU Workshop)"}`;
     }
 
-    const activeBanner = info.activeJob ? h("div", {class: "gen-active-banner", role: "status"},
+    const stop = {run: interruptRun, cast: interruptCast, video: interruptVideo};
+    const banners = info.jobs.map(job => h("div", {class: "gen-active-banner", role: "status"},
       h("span", {class: "auto-dot", "aria-hidden": "true"}),
-      h("div", {class: "gen-active-text"},
-        h("strong", {}, info.activeJob.label),
-        h("span", {class: "small"}, info.activeJob.detail)),
-      info.activeJob.canInterrupt ? h("button", {type: "button", class: "btn btn-small danger", onclick: interruptActive}, "Interrupt") : null) : null;
+      h("div", {class: "gen-active-text"}, h("strong", {}, job.label), h("span", {class: "small"}, job.detail)),
+      job.canInterrupt ? h("button", {type: "button", class: "btn btn-small danger", onclick: stop[job.kind]}, "Interrupt") : null));
+    const previous = body.querySelector?.(".ss-checklist");
+    const offset = previous?.querySelector(".ss-results")?.scrollTop || 0;
+    const checklist = info.issues.length ? h("details", {class: "ss-checklist", open: previous?.open ?? true},
+      h("summary", {}, `Preflight · ${info.pendingCount} pending · ${info.issues.length - info.pendingCount} to review`),
+      h("div", {class: "ss-results"}, ...info.issues.map(issue => h("button", {
+        type: "button", onclick: closeAnd(() => navigateIssue ? navigateIssue(issue) : show(issue.screen)),
+      }, h("small", {}, issue.severity), issue.label)))) : null;
 
     const overviewCards = h("div", {class: "gen-overview-grid"},
       h("button", {type: "button", class: `gen-tile is-${info.script.ready ? "ready" : "needs"}`, onclick: closeAnd(() => show("script"))},
@@ -408,7 +435,7 @@ export function createGenerationCenter({
         h("span", {class: "gen-tile-step"}, "2 · Cast & sounds"),
         h("strong", {class: "num"}, `${info.cast.voicesReady}/${info.cast.voicesTotal} voices`),
         h("span", {class: "muted small"}, `${info.cast.soundsReady}/${info.cast.soundsTotal} sounds${info.music.ready ? (info.music.enabled ? " · BGM ✓" : " · BGM ready (off)") : (info.music.enabled ? " · BGM pending" : "")}`)),
-      h("button", {type: "button", class: `gen-tile is-${info.speech.ready ? (info.speech.flagged ? "warn" : "ready") : "needs"}`, onclick: closeAnd(() => show("mix"))},
+      h("button", {type: "button", class: `gen-tile is-${info.mixReady ? (info.speech.flagged ? "warn" : "ready") : "needs"}`, onclick: closeAnd(() => show("mix"))},
         h("span", {class: "gen-tile-step"}, "3 · Speech tracks"),
         h("strong", {class: "num"}, info.speech.ready ? clock(info.speech.duration) : "Not spoken"),
         h("span", {class: "muted small"}, info.speech.ready
@@ -420,9 +447,11 @@ export function createGenerationCenter({
         h("span", {class: "muted small"}, info.visuals.planned
           ? `${info.visuals.preset || "Style"}${info.videoSlots.enabled ? ` · ${info.videoSlots.ready}/${info.videoSlots.enabled} videos` : ""}`
           : "Plan shots to start")) : null,
-      h("button", {type: "button", class: `gen-tile is-${info.speech.ready ? "ready" : "idle"}`, onclick: closeAnd(() => show("timeline"))},
-        h("span", {class: "gen-tile-step"}, "5 · Stage"),
-        h("strong", {class: "num"}, info.speech.ready ? "Master view" : "Waiting"),
+      h("button", {type: "button", class: `gen-tile is-${(info.visuals.available ? info.canRender && info.exportInfo.current : info.mixReady) ? "ready" : "idle"}`, onclick: closeAnd(() => show("timeline"))},
+        h("span", {class: "gen-tile-step"}, info.visuals.available ? "5 · Media" : "Stage"),
+        h("strong", {class: "num"}, !info.mixReady ? "Waiting for mix"
+          : !info.visuals.available ? "Master view" : !info.canRender ? "Waiting for visuals"
+          : info.exportInfo.current ? "Media up to date" : "Ready to render"),
         h("span", {class: "muted small"}, info.exportInfo.hasLatest
           ? (info.exportInfo.current ? `Media export up to date (${info.exportInfo.resolution})` : "Media export outdated")
           : "Full multi-track scrub & export")));
@@ -509,7 +538,7 @@ export function createGenerationCenter({
       stageRow({
         num: "2",
         title: "Cast Voices & Sound Effects",
-        statusLabel: info.cast.ready ? "All ready" : `${missingCastTotal || Math.max(0, info.cast.voicesTotal - info.cast.voicesReady)} to make`,
+        statusLabel: info.cast.ready ? "All ready" : !info.cast.voicesTotal ? "Assign a speaker" : `${missingCastTotal || Math.max(0, info.cast.voicesTotal - info.cast.voicesReady)} to make`,
         stateClass: info.cast.ready ? "ready" : "needs",
         detail: `${info.cast.voicesReady}/${info.cast.voicesTotal} voices (${cfg?.voice.engine}) · ${info.cast.soundsReady}/${info.cast.soundsTotal} SFX (${cfg?.sfx.engine}).`,
         actions: [
@@ -553,8 +582,8 @@ export function createGenerationCenter({
       stageRow({
         num: "3",
         title: `Speech Tracks & Mix (${info.speech.engineLabel})`,
-        statusLabel: !info.speech.ready ? "Not spoken" : info.speech.flagged ? `${info.speech.flagged} flagged` : "Mix ready",
-        stateClass: !info.speech.ready ? "needs" : info.speech.flagged ? "warn" : "ready",
+        statusLabel: !info.speech.ready ? "Not spoken" : !info.mixReady ? "Mix outdated" : info.speech.flagged ? `${info.speech.flagged} flagged` : "Mix ready",
+        stateClass: !info.mixReady ? "needs" : info.speech.flagged ? "warn" : "ready",
         detail: info.speech.ready
           ? `${clock(info.speech.duration)} · ${plural(info.speech.lines, "line")} · ${plural(info.speech.takes, "take")} · Word timing: ${info.speech.timedWords}/${info.speech.lines} · Preset: ${cfg?.tts.preset}.`
           : `Engine: ${info.speech.engineLabel} (${cfg?.tts.preset}) · Renders every dialogue line with its Cast voice and mixes sounds.`,
@@ -898,14 +927,10 @@ export function createGenerationCenter({
         stageRow({
           num: "5",
           title: "MiniMax H3 Video Slots & Final Render",
-          statusLabel: !info.videoSlots.enabled
-            ? (info.exportInfo.current ? "Export ready" : "Ready to export")
-            : (info.videoSlots.planned
-              ? `${info.videoSlots.planned} slots pending`
-              : (info.exportInfo.current
-                ? `${info.videoSlots.ready}/${info.videoSlots.enabled} videos · Export ready`
-                : `${info.videoSlots.ready}/${info.videoSlots.enabled} videos ready`)),
-          stateClass: info.videoSlots.planned ? "needs" : (info.videoSlots.allReady || info.exportInfo.current ? "ready" : "idle"),
+          statusLabel: info.videoSlots.planned ? `${info.videoSlots.planned} slots pending`
+            : !info.mixReady ? "Waiting for mix" : !info.canRender ? "Waiting for visuals"
+            : info.exportInfo.current ? "Media up to date" : "Ready to render",
+          stateClass: info.canRender && info.exportInfo.current ? "ready" : "needs",
           detail: `${info.videoSlots.enabled ? `${info.videoSlots.ready}/${info.videoSlots.enabled} shot video slots filled. ` : "No shot video slots enabled. "}${info.exportInfo.hasLatest ? (info.exportInfo.current ? `Latest ${info.exportInfo.resolution} video in Media is up to date.` : "Project changed since last Media render.") : `Render final ${info.exportInfo.resolution} video to Media or export MP4 in browser.`}`,
           actions: [
             info.videoSlots.planned > 0 ? h("button", {
@@ -914,7 +939,7 @@ export function createGenerationCenter({
               title: hasGpu ? "Generate all missing shot video slots with MiniMax H3" : NO_GPU,
               onclick: runAndKeep(() => generateVideos("missing")),
             }, `Generate ${plural(info.videoSlots.planned, "video")}`) : null,
-            info.speech.ready && (info.vfx.drawnStills > 0 || info.visuals.motion > 0) ? h("button", {
+            info.canRender ? h("button", {
               type: "button", class: "btn btn-small",
               disabled: audioBusy,
               onclick: runAndKeep(() => saveVideoToMedia(effectsEnabled(project.video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches))),
@@ -926,7 +951,7 @@ export function createGenerationCenter({
     }
 
     body.replaceChildren(...[
-      activeBanner,
+      ...banners, checklist,
       overviewCards,
       settingsSection,
       h("div", {class: "gen-stages-list"}, ...rows),
@@ -941,6 +966,7 @@ export function createGenerationCenter({
           h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => openBatch())}, "Batch produce…")),
         h("button", {type: "button", class: "btn btn-small", onclick: () => dialog.close()}, "Done")),
     ].filter(Boolean));
+    if (checklist && offset) checklist.querySelector(".ss-results").scrollTop = offset;
   }
 
   function open() {

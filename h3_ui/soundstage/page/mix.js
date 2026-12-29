@@ -315,6 +315,30 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         sync();
       },
     }, level === 1 ? "Fit" : `${level}×`));
+    el.addEventListener?.("wheel", event => {
+      if (!(event.ctrlKey || event.metaKey) || !event.deltaY) return;
+      event.preventDefault();
+      const x = event.clientX - el.getBoundingClientRect().left;
+      const ratio = (el.scrollLeft + x) / Math.max(1, el.scrollWidth);
+      const i = clampNum(levels.indexOf(getZoom()) + (event.deltaY < 0 ? 1 : -1), 0, levels.length - 1);
+      zoomLevels[track] = levels[i];
+      applyZoom();
+      renderRuler?.();
+      buttons.forEach((b,n) => b.setAttribute("aria-pressed", String(n === i)));
+      manualScrollUntil = Date.now() + 1800;
+      el.scrollLeft = ratio * el.scrollWidth - x;
+    }, {passive:false});
+    el.addEventListener?.("pointerdown", event => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      const start = el.scrollLeft;
+      el.setPointerCapture(event.pointerId);
+      el.onpointermove = move => {
+        manualScrollUntil = Date.now() + 1800;
+        el.scrollLeft = start + event.clientX - move.clientX;
+      };
+      el.onlostpointercapture = () => el.onpointermove = null;
+    });
     const viewport = {
       el, getZoom, ...buildMinimap(el, getZoom),
       syncControls: buildAutoScrollControls(scope, getZoom),
@@ -1444,6 +1468,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       rateButton,
       h("div", {class: "player-head-actions"},
         openTimelineBtn,
+        state.production ? h("button", {type:"button", class:"btn btn-small", id:"pt-range",
+          title:"Mark I / O · Shift + arrows for frames", onclick:state.production.switchRange}, "Range") : null,
         state.screen === "timeline" && showingVideo && source === "stills" ? exportButton() : null,
         state.screen === "timeline" && showingVideo ? videoFileButton() : null,
         state.screen === "timeline" ? h("details", {class: "menu stage-more-menu"},
@@ -1665,8 +1691,15 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           return h("span", {style: {left: `${at / duration * 100}%`}}, clock(at));
         }));
       };
-      render();
-      return {el, render};
+      const redraw = () => {
+        render();
+        if (state.production) {
+          el.append(h("i", {class:"pt-span",hidden:true}));
+          requestAnimationFrame(state.production.paintRange);
+        }
+      };
+      redraw();
+      return {el, render:redraw};
     };
     const buildCompactScrub = (viewport, titleText, countText, {wrapClass = "", extraHead = null, beforeSync = null} = {}) =>
       h("div", {class: wrapClass ? `compact-scrub-wrap ${wrapClass}` : "compact-scrub-wrap"},
@@ -1686,7 +1719,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       const rect = target.getBoundingClientRect();
       if (!rect.width || duration <= 0) return;
       const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-      seek(ratio * duration, false, {behavior});
+      const time = ratio * duration;
+      seek(event.altKey || !state.production ? time : state.production.snap(time, 7 * duration / rect.width), false, {behavior});
     };
     const bindScrub = (el, {clips = null, dragFromClip = false, behavior = "auto"} = {}) => {
       let drag = null;

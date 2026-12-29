@@ -711,6 +711,12 @@ def draw_stills(controller, deps, result_name, engine, style, limit, use_referen
     record = read_stills(audio, root)
     stills = match_stills(shots, record)
     picked = chosen_shots(shots, stills, only)
+    protected = set((project_data or {}).get("protected_shots") or [])
+    if protected:
+        picked = [i for i in picked if (shots[i].id or f"shot_{i + 1}") not in protected]
+        if not picked:
+            raise H3Error("No unlocked shots need drawing.")
+        only = picked  # Preserve previously drawn portraits during an otherwise full redraw.
     if not picked:
         raise H3Error("Every shot is already drawn from its current prompt.")
     captured = dict(zip(controller.fields, values, strict=True))

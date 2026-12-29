@@ -20,6 +20,10 @@ from h3_app.soundstage.projects import bump_revision
 from .controls import SOUNDSTAGE_VOICE_SLOTS
 
 _INTERNAL_NON_DRAFT_KEYS = frozenset({
+    "protected_shots",
+    "review_notes",
+    "review_ignored",
+    "review_approval",
     "draft_rev",
     "performance_rev",
     "render_rev",

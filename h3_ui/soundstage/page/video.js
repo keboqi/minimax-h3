@@ -1003,6 +1003,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const vEnd = Math.max(vStart + 0.1, Math.min(dur, win.end != null ? Number(win.end) : dur));
     return h("div", {class: "shot-slot-card"},
       uploadInput,
+      state.production ? h("div",{class:"pt-row"},
+        h("button",{type:"button",class:"btn btn-small",onclick:()=>state.production.open("Stock",row.index)},"Browse stock"),
+        enabled ? h("button",{type:"button",class:"btn btn-small",onclick:()=>state.production.open("Position",row.index)},"Position on canvas") : null) : null,
       h("div", {class: "shot-slot-head"},
         h("label", {class: "check"},
           h("input", {
@@ -1344,6 +1347,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           h("button", {type: "button", class: "btn btn-icon", "aria-label": "Next shot", disabled: row.index === rows.length - 1, onclick: () => step(1)}, "›"))),
       h("div", {class: "shot-inspector-badges"},
         modeChip(row),
+        video.protected_shots?.includes(row.shot_id) ? h("span",{class:"chip"},"Protected") : null,
         mode === "motion" ? null : statusChip(row.status)));
 
     const footEl = h("div", {class: "shot-inspector-foot"},

@@ -37,7 +37,7 @@ from h3_app.soundstage.music_state import (
     music_settings, music_track, needs_music_clip, remember_applied_music,
 )
 from h3_app.soundstage.projects import layer_revisions
-from h3_app.soundstage.results import clips_dir, lossless_master_for, planning_audio, result_settings, take_keys
+from h3_app.soundstage.results import clips_dir, lossless_master_for, planning_audio, result_settings, script_fingerprint, take_keys
 from h3_app.errors import H3Error
 from h3_app.hosted_image import API_IMAGE_ENGINES
 from h3_app.generation import ace_music_flash as ace_music_flash_generation
@@ -90,7 +90,7 @@ from .project_visuals import can_reuse_script, carry_project_stills, planning_mi
 
 STATIC = Path(__file__).with_name("page")
 VIRTUAL_HOSTS_DIR = Path(__file__).resolve().parent.parent / "virtual_hosts"
-STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "saves.js", "transport.js",
+STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "editing.js", "production.js", "review.js", "saves.js", "transport.js",
                   "script.js", "scriptview.js", "jump.js", "cast.js", "mix.js", "mix_audio.js", "browser_export.js", "export_settings.js", "export_gpu.js", "mp4-muxer.js", "export_video.js", "mediabunny-mp4.js", "video.js", "effects.js",
                   "effects_presets.js", "effects_canvas2d.js", "effects_geometry.js", "effects_lens.js",
                   "effects_shaders.js", "effects_webgpu.js",
@@ -230,7 +230,11 @@ def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *,
     speakers = speakers_payload(name, data, lambda value: project_clip(clips, value), runtime)
     track = music_track(data)
     desired = desired_music(data)
+    if result and mix_settings is None and Path(result).is_file():
+        mix_settings = result_settings(result)
     mix = result_payload(result, mix_settings)
+    if mix and (mix_settings or {}).get("script_fingerprint"):
+        mix["script_outdated"] = mix_settings["script_fingerprint"] != script_fingerprint(text)
     mix_id = music_mix_id(applied_music(data))
     if mix and mix_id:
         mix["version"] = f"{mix['version']}-{mix_id}"
@@ -259,6 +263,16 @@ def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *,
                                          or needs_music_clip(clips, desired)),
         "script": script_payload(data),
         "revisions": layer_revisions(data),
+        "review": _review_state(data),
+    }
+
+
+def _review_state(data: dict) -> dict:
+    from h3_app.soundstage.review import normalize_review_approval, normalize_review_ignored, normalize_review_notes
+    return {
+        "notes": normalize_review_notes(data.get("review_notes")),
+        "ignored": normalize_review_ignored(data.get("review_ignored")),
+        "approval": normalize_review_approval(data.get("review_approval")),
     }
 
 
@@ -486,6 +500,9 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 or (cast_jobs is not None and cast_jobs.runs.active(owner, name))
                 or (video_runs is not None and video_runs.active(owner, name)))
 
+    from .production_tools import install_checkpoints, install_review_routes
+    install_checkpoints(app, api, owner_of, store, _resolved_runtime, admission_lock, example_blocked)
+    install_review_routes(app, api, owner_of, store, _resolved_runtime)
     install_script_routes(app, actions, api=api, store=store, owner_of=owner_of, payload=payload, clip=clip,
                           runtime=runtime_config, admission_lock=admission_lock, example_blocked=example_blocked)
     cast_jobs = install_cast_routes(app, actions, api=api, store=store, owner_of=owner_of, session_of=session_of,

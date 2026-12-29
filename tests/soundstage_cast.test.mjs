@@ -68,11 +68,14 @@ test("Take history shows preview, score, automatic choice and manual selection s
     {id: "c", batch: "old", number: 1, score: null, auto: true},
   ], {url: (id) => "/preview/" + id, pick: (id) => picked.push(id), busy: false});
   const byTag = (tag) => nodes.filter((node) => node.tag === tag);
-  assert.deepEqual(byTag("details").map((node) => node.open), [true, false]);
-  assert.deepEqual(byTag("audio").map((node) => node.src), ["/preview/a", "/preview/b", "/preview/c"]);
-  assert.deepEqual(byTag("span").flatMap((node) => node.children),
+  assert.equal(byTag("details")[0].class, "pt-compare");
+  assert.deepEqual(byTag("select").map(n => n["aria-label"]), ["Take A","Take B"]);
+  assert.deepEqual(byTag("details").slice(1).map((node) => node.open), [true, false]);
+  assert.deepEqual(byTag("audio").filter(node => node.src).map((node) => node.src), ["/preview/a", "/preview/b", "/preview/c"]);
+  assert.deepEqual(byTag("span").filter(n => n.class !== "small muted").flatMap((node) => node.children),
     ["0/100", "95/100", "Auto pick", "Unscored", "Auto pick"]);
-  assert.equal(byTag("button")[0].disabled, true);
-  byTag("button")[1].onclick();
+  const choices = byTag("button").filter(n => n["aria-label"]);
+  assert.equal(choices[0].disabled, true);
+  choices[1].onclick();
   assert.deepEqual(picked, ["b"]);
 });

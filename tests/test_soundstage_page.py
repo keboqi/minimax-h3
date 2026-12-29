@@ -46,7 +46,7 @@ class SoundstagePageTests(unittest.TestCase):
         self.interrupted = []
         self.result = None
         actions = SimpleNamespace(generate_soundstage=self.generate, remix_soundstage=self.remix,
-                                  regenerate_soundstage_line=self.regenerate)
+                                  regenerate_soundstage_line=self.regenerate, sync_soundstage_script_sounds=None)
         app = FastAPI()
         install_owner_cookie(app, self.store)
         install_soundstage_page(
@@ -134,6 +134,7 @@ class SoundstagePageTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn('src="app.js"', page.text)
         self.assertEqual(self.client.get("/soundstage/app.css").status_code, 200)
+        self.assertEqual(self.client.get("/soundstage/editing.js").status_code, 200)
         self.assertEqual(self.client.get("/soundstage/other.txt").status_code, 404)
 
     @unittest.skipUnless(which("ffmpeg"), "Background music mixing needs FFmpeg")
@@ -453,6 +454,16 @@ class SoundstagePageTests(unittest.TestCase):
         self.assertEqual(result["sounds"], [{"name": "rain", "loop": True, "start": 0.0, "end": 6.0}])
         self.assertIsNone(self.ok(self.client.get(f"{API}/project", params={"name": "Draft only"}))["result"])
         self.assertIn("error", self.client.get(f"{API}/project", params={"name": "Missing"}).json())
+
+    def test_readiness_marks_changed_script_without_removing_the_mix(self):
+        self.save_project()
+        params = {"name": "Night Market"}
+        before = self.ok(self.client.get(f"{API}/project", params=params))["result"]
+        self.assertFalse(before["script_outdated"])
+        self.ok(self.client.patch(f"{API}/project/script", params=params, json={"text": "Mia: A new line."}))
+        after = self.ok(self.client.get(f"{API}/project", params=params))["result"]
+        self.assertTrue(after["script_outdated"])
+        self.assertEqual(before["version"], after["version"])
 
     def test_the_script_timeline_uses_the_mixs_real_timings_while_the_script_matches(self):
         data = self.save_project()
