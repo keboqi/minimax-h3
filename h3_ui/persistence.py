@@ -17,12 +17,16 @@ SCHEMA_VERSION = 12
 RESET_BROWSER_SETTINGS_JS = """
 () => {
   if (!confirm("Reset all saved UI settings in this browser to the app defaults? The page will reload.")) return;
-  try {
-    Object.keys(localStorage)
-      .filter((key) => key.startsWith("minimax-h3:"))
-      .forEach((key) => localStorage.removeItem(key));
-  } catch (error) {
-    console.error("Could not clear saved settings:", error);
+  const prefixes = ["minimax-h3:", "h3:", "h3_", "h3-", "ss:"];
+  const exact = new Set(["3d-look", "depth-focus", "3d-light-type", "3d-light-strength"]);
+  const matches = (key) => prefixes.some((prefix) => key.startsWith(prefix)) || exact.has(key);
+  for (const storage of [window.localStorage, window.sessionStorage]) {
+    try {
+      if (!storage) continue;
+      Object.keys(storage).filter(matches).forEach((key) => storage.removeItem(key));
+    } catch (error) {
+      console.error("Could not clear saved settings:", error);
+    }
   }
   location.reload();
 }

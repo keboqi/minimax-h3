@@ -3058,18 +3058,7 @@
   };
 
   const resetBrowserSettings = () => {
-    const clearStorage = (storage) => {
-      try {
-        if (!storage) return;
-        Object.keys(storage)
-          .filter((key) => key.startsWith("minimax-h3:"))
-          .forEach((key) => storage.removeItem(key));
-      } catch { /* Ignore storage access errors. */ }
-    };
-    clearStorage(window.localStorage);
-    try {
-      if (window.parent && window.parent !== window) clearStorage(window.parent.localStorage);
-    } catch { /* Framed by another origin. */ }
+    globalThis.H3PageCommon.clearBrowserSettings(window);
     try {
       (window.top || window.parent || window).location.reload();
     } catch {

@@ -547,10 +547,62 @@
     return sections;
   };
 
+  // Browser storage keys owned by Prism Studio across Gradio and standalone pages:
+  // - "minimax-h3:" -> Gradio BrowserState (minimax-h3:settings:v3)
+  // - "h3:"         -> Image recent models, cross-tab LLM update signal
+  // - "h3_"         -> Theme, Media density, Motion Guide registry, Podcast, Avatar / Virtual Hosts
+  // - "h3-"         -> Dubbing, Remake, Subtitle kit, Storyboard, Soundstage
+  // - "ss:"         -> Soundstage inspector widths and session recovery drafts
+  // - exact keys    -> Soundstage 3D stage preview prefs (3d-look, depth-focus, 3d-light-*)
+  const BROWSER_SETTING_PREFIXES = ["minimax-h3:", "h3:", "h3_", "h3-", "ss:"];
+  const BROWSER_SETTING_EXACT_KEYS = new Set(["3d-look", "depth-focus", "3d-light-type", "3d-light-strength"]);
+
+  const isBrowserSettingKey = (key) =>
+    typeof key === "string"
+    && (BROWSER_SETTING_PREFIXES.some((prefix) => key.startsWith(prefix)) || BROWSER_SETTING_EXACT_KEYS.has(key));
+
+  const storageKeys = (storage) => {
+    if (!storage) return [];
+    if (typeof storage.key === "function" && typeof storage.length === "number") {
+      const keys = [];
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (typeof key === "string") keys.push(key);
+      }
+      return keys;
+    }
+    return Object.keys(storage);
+  };
+
+  const clearBrowserSettings = (win = globalThis.window) => {
+    const seen = new Set();
+    const clearOne = (storage) => {
+      try {
+        if (!storage || seen.has(storage)) return;
+        seen.add(storage);
+        for (const key of storageKeys(storage)) {
+          if (isBrowserSettingKey(key)) storage.removeItem(key);
+        }
+      } catch { /* Ignore storage access errors. */ }
+    };
+    const targets = [];
+    const pushTarget = (target) => {
+      if (target && !targets.includes(target)) targets.push(target);
+    };
+    pushTarget(win);
+    try { pushTarget(win?.parent); } catch { /* Framed by another origin. */ }
+    try { pushTarget(win?.top); } catch { /* Framed by another origin. */ }
+    for (const target of targets) {
+      try { clearOne(target.localStorage); } catch { /* Ignore storage access errors. */ }
+      try { clearOne(target.sessionStorage); } catch { /* Ignore storage access errors. */ }
+    }
+  };
+
   globalThis.H3PageCommon = {
     $, h, visibleArea, visibleBottom, createToast, createClient,
     seg, multiSeg, rangeOf, presetText, openStudio, openSystem,
     activeLlmBanner, watchGlobalLlm,
+    BROWSER_SETTING_PREFIXES, BROWSER_SETTING_EXACT_KEYS, isBrowserSettingKey, clearBrowserSettings,
     scoreTone, scoreLevel, scoreAxes, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard,
   };
 })();

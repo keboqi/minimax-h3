@@ -1151,9 +1151,10 @@ class UiContractTests(unittest.TestCase):
             for dependency in self.config["dependencies"]
             if [button["id"], "click"] in [list(t) for t in dependency["targets"]]
         )
-        # No server round trip: the stored key is removed and the page reloads.
+        # No server round trip: all stored H3 browser keys are removed and the page reloads.
         self.assertIsNone(reset.get("backend_fn") or None)
-        self.assertIn('startsWith("minimax-h3:")', reset["js"])
+        self.assertIn('"minimax-h3:"', reset["js"])
+        self.assertIn("sessionStorage", reset["js"])
         self.assertIn("location.reload()", reset["js"])
 
     def test_generation_settings_use_native_browser_state(self) -> None:
