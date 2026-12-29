@@ -689,6 +689,12 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
         "Original · BF16",
     ),
+    "official_fl2va_int8": ModelSpec(
+        ORIGINAL_MODEL_REPO,
+        "diffusion_models",
+        "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "FL2VA · pruned INT8 ConvRot",
+    ),
     "singularity_r32_base": ModelSpec(
         "Comfy-Org/MiniMax-H3", "diffusion_models",
         "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
@@ -1821,6 +1827,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "codecopsd_ref2va_lora",
     "silent_acting_lora",
     "singularity_v3_r32_lora",
+    "official_fl2va_int8",
     *QWEN35_H3_ADAPTER_KEYS,
     *H3_OPTIONAL_TEXT_ENCODER_KEYS,
     "video_vae_int8",

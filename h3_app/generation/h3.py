@@ -31,6 +31,14 @@ from h3_app.policy import is_builtin_turbo_variant, turbo_sampler_name, turbo_si
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 from h3_app.media import history_output_candidates
 from h3_app.remake import REMAKE_NODES, STEPS as REMAKE_STEPS, RemakeGraph
+from h3_app.tela_sidecar import (
+    build_tela_render_plan,
+    can_route_to_tela,
+    resolve_tela_checkpoint_key,
+    resolve_tela_text_quant,
+    resolve_tela_video_vae_keys,
+    shared_tela_server,
+)
 
 from .construct_graph import StoryboardGraph, construct_graph
 from .finish_video import finish_video, make_finishing_retry
@@ -146,6 +154,14 @@ def generate(
                 "Switch Base model in MiniMax H3 before running Remake."
             )
         services.models.unload_prompt_rewriter()
+        use_tela, _tela_reason = can_route_to_tela(
+            request,
+            runtime,
+            requested_values=requested_values,
+            storyboard=storyboard,
+            storyboard_outputs=storyboard_outputs,
+            remake=remake,
+        )
         progress(0, desc="Validating request")
         yield GenerationUpdate(
             None, progress_status("Validating request", started=started)
@@ -155,7 +171,199 @@ def generate(
             encode_continuation_video=bool(storyboard and storyboard.continuation_video),
             remake_frames=(remake.frames if remake is not None else None),
             allow_temporal_upscale=(storyboard is None and remake is None),
+            use_tela_backend=use_tela,
         )
+
+        client_id = str(uuid.uuid4())
+        if use_tela:
+            profile_key = prepared.models.profile_key(request.sampling.model_profile)
+            _, dit_quant = resolve_tela_checkpoint_key(profile_key, request.media.mode)
+            text_quant = resolve_tela_text_quant(request.sampling.text_encoder)
+            vae_key, vae_decode_key, vae_dec_quant = resolve_tela_video_vae_keys(request.output)
+            video_vae_name = (
+                prepared.models.video_vae_int8
+                if vae_key == "video_vae_int8"
+                else prepared.models.video_vae
+            )
+            video_vae_decode_name = (
+                prepared.models.video_vae_sol_int8
+                if vae_decode_key == "video_vae_sol_int8"
+                else None
+            )
+            storyboard_prefix = storyboard.output_prefix if storyboard is not None else None
+            tela_plan = build_tela_render_plan(
+                request,
+                prepared,
+                runtime,
+                dit_quant=dit_quant,
+                text_quant=text_quant,
+                video_vae_name=video_vae_name,
+                video_vae_decode_name=video_vae_decode_name,
+                vae_dec_quant=vae_dec_quant,
+                output_prefix=storyboard_prefix,
+            )
+            tela_queued = (
+                f"Routing to Tela sidecar · seed {prepared.actual_seed} · "
+                f"{prepared.resolved_width}×{prepared.resolved_height} · "
+                f"{prepared.generation_frames} sampled frames · "
+                f"result {request.output.result_format.lower()} · "
+                f"model `{prepared.selected_model}` ({dit_quant.upper()}) · "
+                f"adapter `{prepared.selected_turbo}` ({prepared.effective_steps} steps/{tela_plan.sampler}) · "
+                f"attention {'Spark FP4 (min_rows=8192)' if tela_plan.server_key.spark_on else 'Dense FP4'} · "
+                f"video VAE `{video_vae_decode_name or video_vae_name}`"
+            )
+            if request.finishing.latent_upscale:
+                tela_queued += (
+                    f"\n\nTela 2-stage latent upscale: `{prepared.latent_upscale_model_name}` · "
+                    f"Stage 1 {prepared.effective_steps} steps at "
+                    f"{prepared.latent_source_width}×{prepared.latent_source_height} → "
+                    f"Stage 2 {int(request.finishing.latent_upscale_refine_steps)} {tela_plan.sampler} refine steps at "
+                    f"{prepared.resolved_width}×{prepared.resolved_height}."
+                )
+            progress(0, desc="Submitting to Tela sidecar")
+            yield GenerationUpdate(None, tela_queued)
+
+            rendered_output, prompt_id, tela_exec_mode = yield from shared_tela_server(runtime).render(
+                tela_plan,
+                started=started,
+                timings=timings,
+                progress=progress,
+                unload_prompt_rewriter=services.models.unload_prompt_rewriter,
+            )
+            execution_snapshot = {
+                "job_id": prompt_id,
+                "backend": "tela",
+                "backend_mode": tela_exec_mode,
+                "preset": requested_values.get("preset", DEFAULT_PRESET),
+                "settings": {
+                    key: value
+                    for key, value in requested_values.items()
+                    if key in GENERATION_FIELDS
+                    and key not in {"prompt", "first_image", "last_image"}
+                    and not key.startswith(("ref_", "fl2va_audio_"))
+                },
+                "changes_from_preset": (
+                    prepared.plan.differences() if requested_values.get("preset") else {}
+                ),
+                "adjustments": [asdict(item) for item in prepared.plan.adjustments],
+            }
+            if prepared.turbo_lora_name and prepared.selected_turbo == PIKA_FLEX:
+                execution_snapshot["sampling_profile"] = pika_sampling_profile(
+                    request.media.mode, prepared.turbo_lora_name,
+                )
+            elif prepared.turbo_lora_name and prepared.selected_turbo in LIGHTX2V_FUSION_TURBO_SETTINGS:
+                execution_snapshot["sampling_profile"] = lightx2v_fusion_sampling_profile(
+                    prepared.selected_turbo, prepared.turbo_lora_name, prepared.effective_steps,
+                )
+            if prepared.singularity_r32:
+                adapter = MODEL_SPECS["singularity_v3_r32_lora"]
+                execution_snapshot["singularity_adapter"] = {
+                    "filename": adapter.local_name, "strength": 1.0,
+                    "revision": adapter.revision, "sha256": adapter.expected_sha256,
+                }
+            execution_snapshot["settings"].update(
+                backend="tela",
+                backend_mode=tela_exec_mode,
+                seed=prepared.actual_seed,
+                width=prepared.resolved_width,
+                height=prepared.resolved_height,
+                steps=prepared.effective_steps,
+                scheduler=prepared.effective_scheduler,
+                turbo_variant=prepared.selected_turbo,
+                postprocess=request.finishing.postprocess,
+                face_refine=request.finishing.face_refine,
+                face_refine_strength=(
+                    request.finishing.face_refine_strength if request.finishing.face_refine else None
+                ),
+                latent_upscale=request.finishing.latent_upscale,
+                latent_upscale_refine_steps=request.finishing.latent_upscale_refine_steps,
+                latent_upscaler_model=prepared.latent_upscale_model_name,
+                model_filename=prepared.selected_model,
+                text_encoder_filename=prepared.selected_text_encoder,
+                video_vae_filename=video_vae_decode_name or video_vae_name,
+                attention_mode=(
+                    "Tela Spark FP4" if tela_plan.server_key.spark_on else "Tela Dense FP4"
+                ),
+                codecopsd=prepared.effective_codecopsd,
+                codecopsd_pruning=(
+                    request.sampling.codecopsd_pruning if prepared.effective_codecopsd else None
+                ),
+                codecopsd_drop_rate=(
+                    int(request.sampling.codecopsd_drop_rate)
+                    if prepared.effective_codecopsd and request.sampling.codecopsd_pruning == "priority"
+                    else None
+                ),
+                codecopsd_vlm_drop=(
+                    bool(request.sampling.codecopsd_vlm_drop) if prepared.effective_codecopsd else None
+                ),
+                silent_acting=bool(prepared.silent_acting_lora_name),
+                silent_acting_strength=(
+                    prepared.silent_acting_strength if prepared.silent_acting_lora_name else None
+                ),
+                sampled_frames=prepared.generation_frames,
+                context_windows=prepared.context_windows,
+            )
+            if request.output.result_format == "Audio":
+                write_snapshot(rendered_output, execution_snapshot)
+                finished_at = time.monotonic()
+                elapsed = finished_at - started
+                timing_summary = timings.summary(now=finished_at)
+                progress(1, desc="Complete")
+                yield GenerationUpdate(
+                    str(rendered_output),
+                    f"Completed in {elapsed:.1f}s (Tela) · audio {rendered_output.name} · "
+                    f"seed {prepared.actual_seed} · "
+                    f"{elapsed / float(request.output.duration):.1f}s compute per output second"
+                    f"\n\n{timing_summary}",
+                )
+                return
+            source = rendered_output
+            fallback_video = source
+            job = CURRENT_JOB.get()
+            finishing_needed = request.finishing.postprocess != "None" or request.finishing.face_refine
+            output_prefix = None
+            if job is not None and finishing_needed:
+                job.recoverable_sources[job.variant] = str(source)
+                job.finishing_callbacks[job.variant] = make_finishing_retry(
+                    request, prepared, services, execution_snapshot, raw_source=source,
+                    output_prefix=output_prefix,
+                )
+                job.finishing_offsets[job.variant] = sum(
+                    entry["variant"] == job.variant for entry in job.ledger
+                )
+            write_snapshot(
+                source, {**execution_snapshot, "stage": "H3 output before post-processing"}
+            )
+            if finishing_needed:
+                finishing_name = (
+                    "Face refine" if request.finishing.postprocess == "None"
+                    else request.finishing.postprocess
+                )
+                if job is not None:
+                    job.state = "finishing"
+                    job.stage = f"Finishing: {finishing_name}"
+                timings.transition(f"Post-processing: {finishing_name}")
+                progress(0, desc="Post-processing video")
+                yield GenerationUpdate(
+                    None,
+                    progress_status(f"Post-processing: {finishing_name}", started=started),
+                )
+            result = yield from finish_video(
+                request, prepared, services, source, client_id, started, timings, progress,
+                output_prefix=output_prefix,
+            )
+            write_snapshot(result, execution_snapshot)
+            finished_at = time.monotonic()
+            elapsed = finished_at - started
+            timing_summary = timings.summary(now=finished_at)
+            progress(1, desc="Complete")
+            yield GenerationUpdate(
+                str(result),
+                f"Completed in {elapsed:.1f}s (Tela) · output {result.name} · seed {prepared.actual_seed} · "
+                f"{elapsed / float(request.output.duration):.1f}s compute per output second"
+                f"\n\n{timing_summary}",
+            )
+            return
 
         progress(0, desc="Building ComfyUI workflow")
         yield GenerationUpdate(
@@ -181,7 +389,6 @@ def generate(
             prepared = replace(prepared, effective_steps=REMAKE_STEPS, effective_scheduler="euler")
         graph = construct_graph(request, prepared, services, storyboard, remake)
 
-        client_id = str(uuid.uuid4())
         websocket_note = None
         prompt_id = services.execution.submit_prompt(graph, client_id)
         websocket_note = getattr(prompt_id, "notice", None)

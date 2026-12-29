@@ -6,11 +6,12 @@ from h3_app.jobs import CURRENT_JOB, variant_seed
 from h3_app.decoder_intent import VideoDecoder
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Generator
 
 from h3_app.catalog import (
     temporal_upscaler_key,
+    DEFAULT_PRESET,
     DEFAULT_SILENT_ACTING_STRENGTH,
     BUILTIN_TURBO,
     COMFY_UPSCALE_OPTIONS,
@@ -68,6 +69,12 @@ from h3_app.settings import (
     BAKED_TURBO_NO_EXTERNAL_REFINE_MESSAGE,
     BUILTIN_TURBO_MIN_STEPS,
     BUILTIN_TURBO_REQUIRES_BAKED_MESSAGE,
+)
+from h3_app.tela_sidecar import (
+    resolve_tela_checkpoint_key,
+    resolve_tela_latent_upscaler_choice,
+    resolve_tela_video_vae_keys,
+    should_switch_balanced_to_pika,
 )
 from h3_models import MODEL_SPECS, is_baked_turbo_profile
 
@@ -669,6 +676,7 @@ def prepare_h3(
     encode_continuation_video: bool = False,
     remake_frames: int | None = None,
     allow_temporal_upscale: bool = True,
+    use_tela_backend: bool = False,
 ) -> Generator[GenerationUpdate, None, PreparedH3]:
     voice_refs = active_fl2va_voice_references(
         request.media.mode,
@@ -680,6 +688,24 @@ def prepare_h3(
     if plan.issues:
         raise H3Error(" ".join(plan.issues))
     effective = plan.effective
+    if use_tela_backend and should_switch_balanced_to_pika(
+        preset=requested_values.get("preset", DEFAULT_PRESET),
+        generation_mode=effective.generation_mode,
+        turbo_variant=effective.sampling.turbo_variant,
+    ):
+        effective = replace(
+            effective,
+            sampling=replace(
+                effective.sampling,
+                turbo_variant=PIKA_FLEX,
+                steps=6,
+                scheduler="simple",
+            ),
+        )
+        plan = replace(plan, effective=effective)
+        request.sampling.turbo_variant = PIKA_FLEX
+        request.sampling.steps = 6
+        request.sampling.scheduler = "simple"
     request.output.use_trt_vae = effective.use_trt_vae
     request.output.use_int8_vae = effective.use_int8_vae
     request.output.use_sol_vae = effective.use_sol_vae
@@ -768,28 +794,95 @@ def prepare_h3(
         request, services, runtime, models, text_encoder_settings, started=started, progress=progress
     )
     needs_video_encoder = encode_continuation_video or _has_visual_conditioning(request)
-    use_lightvae = request.output.lightvae_decoder != "none" or (
-        needs_video_encoder and request.output.video_encoder == "LightVAE Lite"
+    use_lightvae = (not use_tela_backend) and (
+        request.output.lightvae_decoder != "none"
+        or (needs_video_encoder and request.output.video_encoder == "LightVAE Lite")
     )
-    yield from _ensure_decoders(
-        request, services, runtime, models, needs_video_encoder=needs_video_encoder,
-        use_lightvae=use_lightvae, selected_image_vae=selected_image_vae, started=started, progress=progress,
-    )
-    if request.finishing.postprocess == SEEDVR2_UPSCALE:
-        seedvr2_upscale_model_names(models, request.finishing.seedvr2_model)
-    elif request.finishing.postprocess in LTX25_UPSCALE_OPTIONS:
-        ltx25_model_keys(request.finishing.ltx25_model)
-    profile_key, profile, selected_model = yield from _ensure_profile_model(
-        request, services, runtime, models, started=started, progress=progress
-    )
-    yield from _ensure_base_vaes(
-        request, services, runtime, models, needs_video_encoder=needs_video_encoder,
-        started=started, progress=progress,
-    )
+    if use_tela_backend:
+        if request.finishing.postprocess == SEEDVR2_UPSCALE:
+            seedvr2_upscale_model_names(models, request.finishing.seedvr2_model)
+        elif request.finishing.postprocess in LTX25_UPSCALE_OPTIONS:
+            ltx25_model_keys(request.finishing.ltx25_model)
+        profile_key = models.profile_key(request.sampling.model_profile)
+        if profile_key == "singularity_r32" and request.media.mode != "Reference media":
+            raise H3Error("Singularity V3 LoRA requires Reference media mode.")
+        profile = models.profiles[profile_key]
+        ckpt_key, _dit_quant = resolve_tela_checkpoint_key(profile_key, request.media.mode)
+        if ckpt_key in {"official_fl2va_int8", "singularity_r32_base"} and profile_key in {
+            "quality",
+            "speed",
+            "singularity_r32",
+        }:
+            selected_model = MODEL_SPECS[ckpt_key].local_name
+            selected_path = runtime.comfy_dir / "models" / "diffusion_models" / selected_model
+            if not services.models.model_file_is_ready(selected_path):
+                progress(0, desc=f"Downloading {MODEL_SPECS[ckpt_key].source} model")
+                yield GenerationUpdate(
+                    None,
+                    progress_status(
+                        f"Downloading {MODEL_SPECS[ckpt_key].source} model for Tela on demand",
+                        started=started,
+                    ),
+                )
+            required_ckpt_keys = (
+                (ckpt_key, "singularity_v3_r32_lora")
+                if profile_key == "singularity_r32"
+                else (ckpt_key,)
+            )
+            services.models.ensure_model_keys(required_ckpt_keys)
+        else:
+            profile_key, profile, selected_model = yield from _ensure_profile_model(
+                request, services, runtime, models, started=started, progress=progress
+            )
+        vae_key, vae_decode_key, _vae_quant = resolve_tela_video_vae_keys(request.output)
+        if vae_key == "video_vae_int8":
+            int8_vae_path = runtime.comfy_dir / "models" / "vae" / models.video_vae_int8
+            if not services.models.model_file_is_ready(int8_vae_path):
+                progress(0, desc="Preparing INT8 video VAE")
+                yield GenerationUpdate(
+                    None,
+                    progress_status("Downloading Official INT8 video VAE for Tela on demand", started=started),
+                )
+            services.models.ensure_int8_video_vae(models)
+        else:
+            video_vae_path = runtime.comfy_dir / "models" / "vae" / models.video_vae
+            if not services.models.model_file_is_ready(video_vae_path):
+                progress(0, desc="Downloading video VAE")
+                yield GenerationUpdate(
+                    None,
+                    progress_status("Downloading video VAE on demand", started=started),
+                )
+            services.models.ensure_base_video_vae(models)
+        if vae_decode_key == "video_vae_sol_int8":
+            services.models.ensure_int8_video_vae(models, sol=True)
+        audio_vae_path = runtime.comfy_dir / "models" / MODEL_SPECS["audio_vae"].folder / models.audio_vae
+        if not services.models.model_file_is_ready(audio_vae_path):
+            progress(0, desc="Downloading audio VAE")
+            yield GenerationUpdate(
+                None,
+                progress_status("Downloading audio VAE on demand", started=started),
+            )
+        services.models.ensure_audio_vae(models)
+    else:
+        yield from _ensure_decoders(
+            request, services, runtime, models, needs_video_encoder=needs_video_encoder,
+            use_lightvae=use_lightvae, selected_image_vae=selected_image_vae, started=started, progress=progress,
+        )
+        if request.finishing.postprocess == SEEDVR2_UPSCALE:
+            seedvr2_upscale_model_names(models, request.finishing.seedvr2_model)
+        elif request.finishing.postprocess in LTX25_UPSCALE_OPTIONS:
+            ltx25_model_keys(request.finishing.ltx25_model)
+        profile_key, profile, selected_model = yield from _ensure_profile_model(
+            request, services, runtime, models, started=started, progress=progress
+        )
+        yield from _ensure_base_vaes(
+            request, services, runtime, models, needs_video_encoder=needs_video_encoder,
+            started=started, progress=progress,
+        )
 
     turbo = _resolve_turbo(request, effective, services, models, profile, progress=progress)
     selected_label = _run_label(
-        request, turbo, needs_video_encoder=needs_video_encoder,
+        request, turbo, needs_video_encoder=(needs_video_encoder and not use_tela_backend),
         effective_stage_offload=effective_stage_offload, selected_image_vae=selected_image_vae,
         use_codecopsd=use_codecopsd,
         use_silent_acting=use_silent_acting,
@@ -807,6 +900,10 @@ def prepare_h3(
         effective_steps,
     )
 
+    if use_tela_backend and request.finishing.latent_upscale:
+        request.finishing.latent_upscaler_model = resolve_tela_latent_upscaler_choice(
+            request.finishing.latent_upscaler_model
+        )
     latent = yield from _prepare_latent_upscale(
         request, services, runtime, models, width=resolved_width, height=resolved_height,
         effective_steps=effective_steps, started=started, progress=progress,
@@ -814,11 +911,34 @@ def prepare_h3(
     latent_source_width, latent_source_height = latent.source_size
     resolved_width, resolved_height = latent.size
 
-    info = services.execution.object_info()
-    available = set(info)
-    yield from _check_backend_extras(
-        request, services, available, use_lightvae=use_lightvae, started=started, progress=progress, models=models
-    )
+    if use_tela_backend:
+        needs_comfy_finishing = bool(
+            request.finishing.face_refine
+            or request.finishing.postprocess in COMFY_UPSCALE_OPTIONS
+        )
+        available = set(services.execution.object_info()) if needs_comfy_finishing else set()
+        if needs_comfy_finishing:
+            missing_face_nodes = (REQUIRED_FACE_REFINE_NODES - available) if request.finishing.face_refine else None
+            if missing_face_nodes:
+                raise H3Error(
+                    "Face refine requires current ComfyUI nodes: " + ", ".join(sorted(missing_face_nodes))
+                    + ". Update provisioning and restart ComfyUI."
+                )
+            if request.finishing.postprocess in COMFY_UPSCALE_OPTIONS:
+                missing_upscale_nodes = (
+                    required_upscale_nodes(request.finishing.postprocess, models) - available
+                )
+                if missing_upscale_nodes:
+                    raise H3Error(
+                        f"{request.finishing.postprocess} requires current ComfyUI nodes: "
+                        + ", ".join(sorted(missing_upscale_nodes))
+                    )
+    else:
+        info = services.execution.object_info()
+        available = set(info)
+        yield from _check_backend_extras(
+            request, services, available, use_lightvae=use_lightvae, started=started, progress=progress, models=models
+        )
     if remake_frames is not None:
         context_windows = remake_context_window_plan(
             remake_frames, latent_upscale=bool(request.finishing.latent_upscale)
@@ -843,48 +963,49 @@ def prepare_h3(
         width=resolved_width, height=resolved_height, duration=window_policy_duration,
         use_codecopsd=use_codecopsd, use_context_windows=context_windows is not None,
     )
-    missing = (
-        required_nodes_for(
-            request.media.mode,
-            attention.sol,
-            attention.cache_mode,
-            use_sage=attention.sage,
-            use_sla=attention.sla,
-            use_veda=attention.veda,
-            use_turbo=turbo.use_turbo,
-            turbo_variant=turbo.selected_turbo,
-            model_filename=selected_model,
-            text_encoder_name=selected_text_encoder,
-            turbo_lora_filename=turbo.turbo_lora_name or "",
-            latent_upscale=bool(request.finishing.latent_upscale),
-            latent_upscale_method=latent.method,
-            temporal_latent_upscale=bool(request.finishing.temporal_latent_upscale),
-            result_format=request.output.result_format,
-            image_vae=selected_image_vae,
-            stage_model_offload=effective_stage_offload,
-            smart_stage_offload=smart_stage_offload,
-            use_codecopsd=use_codecopsd,
-            use_silent_acting=use_silent_acting,
-            use_context_windows=context_windows is not None,
-        )
-        - available
-    )
-    if latent.refinement_variant:
-        missing |= (
-            turbo_required_nodes(latent.refinement_variant, latent.refinement_lora_name or "")
+    if not use_tela_backend:
+        missing = (
+            required_nodes_for(
+                request.media.mode,
+                attention.sol,
+                attention.cache_mode,
+                use_sage=attention.sage,
+                use_sla=attention.sla,
+                use_veda=attention.veda,
+                use_turbo=turbo.use_turbo,
+                turbo_variant=turbo.selected_turbo,
+                model_filename=selected_model,
+                text_encoder_name=selected_text_encoder,
+                turbo_lora_filename=turbo.turbo_lora_name or "",
+                latent_upscale=bool(request.finishing.latent_upscale),
+                latent_upscale_method=latent.method,
+                temporal_latent_upscale=bool(request.finishing.temporal_latent_upscale),
+                result_format=request.output.result_format,
+                image_vae=selected_image_vae,
+                stage_model_offload=effective_stage_offload,
+                smart_stage_offload=smart_stage_offload,
+                use_codecopsd=use_codecopsd,
+                use_silent_acting=use_silent_acting,
+                use_context_windows=context_windows is not None,
+            )
             - available
         )
-    if missing:
-        raise H3Error("Missing ComfyUI nodes: " + ", ".join(sorted(missing)))
-    if context_windows is not None:
-        _check_context_windows_schema(info)
+        if latent.refinement_variant:
+            missing |= (
+                turbo_required_nodes(latent.refinement_variant, latent.refinement_lora_name or "")
+                - available
+            )
+        if missing:
+            raise H3Error("Missing ComfyUI nodes: " + ", ".join(sorted(missing)))
+        if context_windows is not None:
+            _check_context_windows_schema(info)
 
-    if attention.veda:
-        progress(0, desc="Preparing Veda predictor")
-        yield GenerationUpdate(
-            None, progress_status("Preparing Veda predictor (download on first use)", started=started)
-        )
-        services.models.ensure_h3_veda_predictor(request.media.mode)
+        if attention.veda:
+            progress(0, desc="Preparing Veda predictor")
+            yield GenerationUpdate(
+                None, progress_status("Preparing Veda predictor (download on first use)", started=started)
+            )
+            services.models.ensure_h3_veda_predictor(request.media.mode)
 
     if use_codecopsd:
         codecopsd_spec = MODEL_SPECS["codecopsd_ref2va_lora"]

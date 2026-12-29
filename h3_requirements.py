@@ -730,6 +730,55 @@ def basalt_venv_install_commands(
     ]
 
 
+# Sfumato Tela native C++/CUDA sidecar engine for MiniMax H3 on RTX PRO 6000 (sm_120).
+TELA_VERSION = "v0.6.1"
+TELA_REPO = "https://github.com/sfumato-ai/tela.git"
+TELA_REF = "29c3e3c409b9ad035fcbc46abf983beafbc3ade6"
+TELA_PATCH_ID = "serve-ref-grant-raii-v1"
+TELA_READY_MARKER = "h3-tela-ready.txt"
+TELA_BUNDLED_ARCHIVE_RELPATH = f"vendor/tela/tela-{TELA_VERSION}-patched-sm120-linux-x86_64.tar.gz"
+TELA_BUNDLED_ARCHIVE_SHA256 = "cef482deed93b0c224ba49d9345aa4b46fc2431eaaff5fdd35a04f35e8684e66"
+
+
+def tela_platform_key(system_name: str | None = None, machine: str | None = None) -> str:
+    """Map OS/arch to Tela release asset key (`linux-x86_64` or `windows-x86_64`)."""
+    import platform as _platform
+
+    sys_name = (system_name or _platform.system()).strip().lower()
+    arch = (machine or _platform.machine()).strip().lower()
+    if sys_name == "linux" and arch in {"x86_64", "amd64"}:
+        return "linux-x86_64"
+    if sys_name == "windows" and arch in {"amd64", "x86_64", "x64"}:
+        return "windows-x86_64"
+    raise RuntimeError(f"Tela CUDA 13 builds require Linux x86_64 or Windows x86_64 (got {sys_name}/{arch}).")
+
+
+def tela_release_url(platform_key: str | None = None, version: str = TELA_VERSION) -> str:
+    """GitHub release archive URL for the pinned Tela binary pack."""
+    key = platform_key or tela_platform_key()
+    ext = "zip" if key.startswith("windows") else "tar.gz"
+    return f"https://github.com/sfumato-ai/tela/releases/download/{version}/tela-{key}.{ext}"
+
+
+def tela_fingerprint(
+    platform_key: str | None = None,
+    version: str = TELA_VERSION,
+    *,
+    mode: str = "source",
+    archive_sha256: str = "",
+) -> str:
+    """Fingerprint for an installed Tela runtime (bundled sm_120 archive, patched source build, or prebuilt release)."""
+    import hashlib
+
+    key = platform_key or tela_platform_key()
+    if mode == "bundled":
+        sha = (archive_sha256 or TELA_BUNDLED_ARCHIVE_SHA256).strip().lower()
+        pins = "|".join((TELA_REPO, TELA_REF, TELA_PATCH_ID, version, key, mode, sha))
+    else:
+        pins = "|".join((TELA_REPO, TELA_REF, TELA_PATCH_ID, version, key, mode))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
 def selftest() -> None:
     import tempfile
     from unittest.mock import patch

@@ -182,6 +182,7 @@ from h3_requirements import (  # noqa: E402
     basalt_fingerprint,
     basalt_release_url,
     basalt_venv_install_commands,
+    TELA_BUNDLED_ARCHIVE_RELPATH,
     PLAYWRIGHT_REQUIREMENT,
     TIMM_REQUIREMENT,
     DEPTH_PRO2_EXTRA_REQUIREMENTS,
@@ -260,6 +261,7 @@ _RUNTIME_LOCAL_MOUNTS = (
     (LOCAL / "h3_workshop.py", ROOT / "h3_workshop.py"),
     (LOCAL_ATTENTION_HELPER, ATTENTION_HELPER),
     (LOCAL_PROMPT_REWRITER, PROMPT_REWRITER),
+    (LOCAL / TELA_BUNDLED_ARCHIVE_RELPATH, ROOT / TELA_BUNDLED_ARCHIVE_RELPATH),
     *((LOCAL_PROMPTS / name, PROMPTS / name) for name in PROMPT_FILES),
 )
 _BUILD_LOCAL_FILES = tuple(local for local, _ in _BUILD_LOCAL_MOUNTS)
@@ -889,6 +891,8 @@ def service_env() -> dict[str, str]:
             "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
             "H3_BASALT_DIR": BASALT_DIR.as_posix(),
             "H3_BASALT_DATA": BASALT_DATA.as_posix(),
+            "H3_TELA_DIR": (COMFY.parent / "tela").as_posix(),
+            "H3_TELA_DATA": "/tmp/tela-serving",
             # The Drama 3 server commits its kernel caches to this volume.
             "H3_MODAL_COMMIT_VOLUME": VOL,
             "SERVER_ATTENTION_BACKEND": "sla" if pytorch_attention else "sol",

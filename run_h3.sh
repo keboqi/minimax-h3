@@ -596,6 +596,17 @@ fi
 [[ -f "$MODELS_CONFIG" ]] || die "Model setup failed"
 log "GPU profile: $H3_GPU_PROFILE; dense/fallback attention: $SERVER_DENSE_ATTENTION_BACKEND"
 
+if [[ "$H3_GPU_PROFILE" == default ]]; then
+  case "${H3_TELA_ENABLED:-auto}" in
+    0|false|FALSE|no|NO|off|OFF|none|NONE|disabled|DISABLED) ;;
+    *)
+      if ! "$PYTHON_BIN" -m h3_app.tela_sidecar --prepare; then
+        log "WARNING: Tela sidecar preparation did not complete; MiniMax H3 will fall back to ComfyUI"
+      fi
+      ;;
+  esac
+fi
+
 # The rest of the selected defaults (environments and checkpoints, or everything when the
 # files could not start early) prepare while the servers start; failures only warn.
 case "${PREPARE_MODELS,,}" in

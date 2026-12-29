@@ -383,6 +383,8 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_PODCAST_HARU_DATA"], "/data/haru-serving")
             self.assertEqual(env["H3_LIP_SYNC_VENV"], "/opt/h3/audio-tools-venv")
             self.assertEqual(env["H3_VIDU_S3_VENV"], "/opt/h3/vidu-s3-venv")
+            self.assertEqual(env["H3_TELA_DIR"], "/opt/h3/tela")
+            self.assertEqual(env["H3_TELA_DATA"], "/tmp/tela-serving")
 
 
 if __name__ == "__main__":

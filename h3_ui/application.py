@@ -150,6 +150,7 @@ from h3_app import outputs
 from h3_app.outputs import OutputContext
 from h3_app.config import RuntimeConfig
 from h3_app.llm import runtime as llm_runtime
+from h3_app import tela_sidecar
 from dataclasses import replace
 from h3_app.media_types import VideoMetadata
 from h3_app.generation import (
@@ -617,6 +618,7 @@ def wait_for_comfy(timeout: float = COMFY_START_WAIT) -> None:
 
 
 def submit_prompt(graph: dict[str, Any], client_id: str) -> str:
+    tela_sidecar.free_tela_vram()
     wait_for_comfy()
     return ExecutionRunner(
         _runtime_config(),
@@ -732,6 +734,7 @@ llm_runtime.services = llm_runtime.RuntimeServices(
     runtime=lambda: _runtime_config(),
     free_gpu=lambda: free_comfy_vram(),
 )
+tela_sidecar.configure_comfy_vram_releaser(lambda: free_comfy_vram())
 
 
 @gpu_maintenance("unload")
@@ -742,6 +745,7 @@ def unload_all_models() -> tuple[str, str]:
             from h3_app.gpu_runtime import release_local_gpu_workers
 
             release_local_gpu_workers()
+            tela_sidecar.stop_tela_server()
             label = "Local Studio" if is_local_studio() else "Local Workshop"
             return (f"{label} GPU workers unloaded and VRAM released.", backend_status())
         return (unavailable_backend_message(), backend_status())
@@ -755,11 +759,18 @@ def unload_all_models() -> tuple[str, str]:
             basalt_stopped = True
     except Exception:
         pass
+    tela_stopped = False
+    try:
+        tela_stopped = bool(tela_sidecar.stop_tela_server())
+    except Exception:
+        pass
     notes = []
     if local_was_loaded:
         notes.append("Local 8B prompt writer unloaded.")
     if basalt_stopped:
         notes.append("Local Basalt LLM stopped.")
+    if tela_stopped:
+        notes.append("Tela H3 sidecar unloaded.")
     extra = (" " + " ".join(notes)) if notes else ""
     try:
         unload_comfy_models()
