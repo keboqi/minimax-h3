@@ -12,6 +12,7 @@ from h3_app.catalog import (
     H3_REGENERATE_MODELS,
     LTX25_TILED_UPSCALE,
     RECAVSR_OPTIONS,
+    RELAYVSR_OPTIONS,
     SEEDVR2_UPSCALE,
 )
 from h3_app.policy import upscale_target_dimensions
@@ -19,7 +20,13 @@ from h3_app.progress import ProgressCallback
 from h3_app.jobs import CURRENT_JOB, record_failure
 from h3_app.provenance import write_snapshot
 from h3_app.status import StageTimings, progress_status
+from h3_app.tela_sidecar import (
+    build_upscaler_tela_command,
+    can_route_upscaler_to_tela,
+    shared_tela_server,
+)
 from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
+from h3_app.workflows.relayvsr import check_relayvsr_size, relayvsr_model_keys
 
 from .preparation import PreparedH3
 from .requests import H3Request
@@ -30,7 +37,9 @@ from .services import GenerationServices
 NO_FACE_ERROR = "No face detected in any frame"
 
 
-def make_finishing_retry(request, prepared, services, execution_snapshot, raw_source=None, output_prefix=None):
+def make_finishing_retry(
+    request, prepared, services, execution_snapshot, raw_source=None, output_prefix=None, runtime=None,
+):
     """Start at finishing using the retained source and resolved model policy.
 
     A retained clip other than ``raw_source`` already has its faces refined.
@@ -60,6 +69,7 @@ def make_finishing_retry(request, prepared, services, execution_snapshot, raw_so
                 lambda *args, **kwargs: None,
                 face_refined=raw_source is not None and source != Path(raw_source),
                 output_prefix=output_prefix,
+                runtime=runtime,
             )
             write_snapshot(result, execution_snapshot)
             yield GenerationUpdate(
@@ -161,6 +171,7 @@ def finish_video(
     *,
     face_refined: bool = False,
     output_prefix: str | None = None,
+    runtime=None,
 ) -> Generator[GenerationUpdate, None, Path]:
     """``output_prefix`` is where the take was saved; the face pass saves beside it."""
     if request.finishing.face_refine and not face_refined:
@@ -175,6 +186,10 @@ def finish_video(
             check_recavsr_size(option, metadata.width, metadata.height)
             scale = RECAVSR_OPTIONS[option]
             target_width, target_height = metadata.width * scale, metadata.height * scale
+        elif option in RELAYVSR_OPTIONS:
+            check_relayvsr_size(option, metadata.width, metadata.height)
+            scale = RELAYVSR_OPTIONS[option]
+            target_width, target_height = metadata.width * scale, metadata.height * scale
         else:
             target_width, target_height = upscale_target_dimensions(
                 metadata.width, metadata.height, request.finishing.upscale_resolution
@@ -183,6 +198,10 @@ def finish_video(
             stage_bucket = "recavsr_upscale"
             yield GenerationUpdate(None, progress_status(f"Checking {option} models", started=started))
             downloaded = services.models.ensure_model_keys(recavsr_model_keys(option))
+        elif option in RELAYVSR_OPTIONS:
+            stage_bucket = "relayvsr_upscale"
+            yield GenerationUpdate(None, progress_status(f"Checking {option} models", started=started))
+            downloaded = services.models.ensure_model_keys(relayvsr_model_keys(option))
         elif option in H3_REGENERATE_MODELS:
             stage_bucket = "h3_regenerate"
             yield GenerationUpdate(None, progress_status(
@@ -220,6 +239,38 @@ def finish_video(
                     started=started,
                 ),
             )
+        if runtime is not None and can_route_upscaler_to_tela(
+            option, runtime, seedvr2_model=request.finishing.seedvr2_model,
+        )[0]:
+            subdir = "relayvsr" if option in RELAYVSR_OPTIONS else "seedvr2"
+            token = (client_id or uuid.uuid4().hex)[:8]
+            target_mp4 = (Path(runtime.output_dir) / subdir / f"upscale_{int(time.time())}_{token}.mp4").resolve()
+            scale_factor = (
+                RELAYVSR_OPTIONS[option]
+                if option in RELAYVSR_OPTIONS
+                else max(1.0, round(max(target_width / max(1, metadata.width), target_height / max(1, metadata.height)), 2))
+            )
+            result = yield from shared_tela_server(runtime).run_cli_render(
+                lambda binary, pending: build_upscaler_tela_command(
+                    binary,
+                    runtime,
+                    option=option,
+                    source_path=source,
+                    output_path=pending,
+                    seed=prepared.actual_seed,
+                    scale=scale_factor,
+                    seedvr2_model=request.finishing.seedvr2_model,
+                    is_image=False,
+                ),
+                target_mp4,
+                stage_label=f"Upscaling with {option} (Tela)",
+                detail=f"{target_width}×{target_height}",
+                started=started,
+                timings=timings,
+                progress=progress,
+            )
+            return result
+
         # Narrative prompts can stamp subjects into each spatial tile.
         upscale_prompt = (
             ""

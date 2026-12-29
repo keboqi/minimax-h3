@@ -1,8 +1,22 @@
 """Ideogram 4.6 Dev generation and editing over the shared ComfyUI image job."""
 
+from dataclasses import asdict
+from pathlib import Path
+import random
+import time
+import uuid
+
 from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL
 from h3_app.errors import H3Error
+from h3_app.jobs import CURRENT_JOB, record_failure, variant_seed
 from h3_app.progress import no_progress
+from h3_app.provenance import write_snapshot
+from h3_app.status import StageTimings
+from h3_app.tela_sidecar import (
+    build_ideogram46_tela_command,
+    can_route_ideogram46_to_tela,
+    shared_tela_server,
+)
 from h3_app.workflows.ideogram46 import (
     IDEOGRAM46_EDIT_SIZES,
     IDEOGRAM46_GRID,
@@ -14,8 +28,16 @@ from h3_app.workflows.ideogram46 import (
 from h3_models import MODEL_SPECS
 
 from .checks import check_image_dimensions, check_seed, whole_number
-from .image_jobs import ImageEngine, PreparedImage, aspect_edit_dimensions, output_naming, run_image_job
+from .image_jobs import (
+    PRIVATE_FIELDS,
+    ImageEngine,
+    PreparedImage,
+    aspect_edit_dimensions,
+    output_naming,
+    run_image_job,
+)
 from .qwen import first_reference_dimensions
+from .results import GenerationUpdate
 
 
 def resolve_ideogram46_dimensions(request, *, input_dir=None):
@@ -99,5 +121,104 @@ ENGINE = ImageEngine(
 )
 
 
+def _resolve_ref_path(raw, runtime) -> Path:
+    candidate = Path(str(raw))
+    if candidate.is_absolute():
+        return candidate
+    input_dir = getattr(runtime, "input_dir", None)
+    if input_dir is not None:
+        staged = Path(input_dir) / candidate
+        if staged.is_file():
+            return staged.resolve()
+    return candidate.resolve()
+
+
+def _ideogram46_tela_output_path(runtime, stamp: str, nonce: str) -> Path:
+    subdir = getattr(runtime, "image_staging_subdir", "")
+    if subdir:
+        return (Path(runtime.output_dir) / "h3" / "image_staging" / subdir / f"ideogram46_{stamp}_{nonce}.png").resolve()
+    return (Path(runtime.output_dir) / "h3" / f"ideogram46_{stamp}_{nonce}.png").resolve()
+
+
+def _generate_ideogram46_tela(request, services, runtime, *, progress=no_progress):
+    family = ENGINE.family
+    started = time.monotonic()
+    timings = StageTimings(family, started, "Validating request")
+    try:
+        validate_ideogram46(request)
+        job = CURRENT_JOB.get()
+        seed = variant_seed(
+            job.variant if job else 0,
+            lambda: random.randrange(2**31 - 1) if request.seed < 0 else int(request.seed),
+        )
+        width, height = resolve_ideogram46_dimensions(
+            request,
+            input_dir=getattr(runtime, "input_dir", None),
+        )
+        keys = ideogram46_model_keys(
+            request.model_choice,
+            request.text_encoder_choice,
+            magic_prompt=False,
+            turbo_2step=request.turbo_2step,
+            turbo_3step=request.turbo_3step,
+        )
+        model_key, text_encoder_key = keys[0], keys[1]
+        lora_keys = tuple(keys[3:])
+        effective_steps = 3 if request.turbo_3step else (2 if request.turbo_2step else int(request.steps))
+        services.models.unload_prompt_rewriter()
+        yield GenerationUpdate(None, f"Preparing {family} models for Tela; missing weights download on first use.")
+        services.models.ensure_model_keys(keys)
+        naming = output_naming()
+        target_path = _ideogram46_tela_output_path(runtime, naming["output_stamp"], naming["output_nonce"])
+        ref_paths = tuple(_resolve_ref_path(ref, runtime) for ref in request.reference_images)
+        result = yield from shared_tela_server(runtime).run_cli_render(
+            lambda binary, pending: build_ideogram46_tela_command(
+                binary,
+                runtime,
+                prompt=request.prompt,
+                model_key=model_key,
+                text_encoder_key=text_encoder_key,
+                width=width,
+                height=height,
+                seed=seed,
+                steps=effective_steps,
+                reference_paths=ref_paths,
+                snapback=bool(request.snapback),
+                lora_keys=lora_keys,
+                output_path=pending,
+            ),
+            target_path,
+            stage_label=f"Generating {family} (Tela)",
+            detail=f"{width}×{height} · {effective_steps} steps · seed {seed}",
+            started=started,
+            timings=timings,
+            progress=progress,
+            unload_prompt_rewriter=services.models.unload_prompt_rewriter,
+        )
+        values = {**asdict(request), "seed": seed, "width": width, "height": height}
+        settings = {key: value for key, value in values.items() if key not in PRIVATE_FIELDS}
+        settings.update({
+            "backend": "tela",
+            "reference_count": len(request.reference_images),
+            "text_encoder": MODEL_SPECS[text_encoder_key].local_name,
+            "magic_prompt": False,
+            "snapback": bool(request.snapback and request.reference_images),
+            "turbo_2step": bool(request.turbo_2step),
+            "turbo_3step": bool(request.turbo_3step),
+            "steps": effective_steps,
+        })
+        job_id = f"tela_ideogram46_{naming['output_nonce']}"
+        write_snapshot(result, {"job_id": job_id, "family": family, "backend": "tela", "settings": settings})
+        progress(1, desc="Complete")
+        yield GenerationUpdate([str(result)], f"{family} complete (Tela) · seed {seed}\n\n{timings.summary()}")
+    except Exception as exc:
+        record_failure(exc)
+        yield GenerationUpdate(None, f"Error: {exc}\n\n{timings.summary()}")
+    finally:
+        timings.finish()
+
+
 def generate_ideogram46(request, services, runtime, *, progress=no_progress):
+    if can_route_ideogram46_to_tela(request, runtime)[0]:
+        return _generate_ideogram46_tela(request, services, runtime, progress=progress)
     return run_image_job(ENGINE, request, services, runtime, progress=progress)

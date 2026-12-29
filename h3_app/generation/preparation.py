@@ -71,6 +71,7 @@ from h3_app.settings import (
     BUILTIN_TURBO_REQUIRES_BAKED_MESSAGE,
 )
 from h3_app.tela_sidecar import (
+    can_route_upscaler_to_tela,
     resolve_tela_checkpoint_key,
     resolve_tela_latent_upscaler_choice,
     resolve_tela_video_vae_keys,
@@ -893,9 +894,21 @@ def prepare_h3(
     resolved_width, resolved_height = latent.size
 
     if use_tela_backend:
+        postprocess_on_tela = (
+            request.finishing.postprocess in COMFY_UPSCALE_OPTIONS
+            and can_route_upscaler_to_tela(
+                request.finishing.postprocess,
+                runtime,
+                seedvr2_model=request.finishing.seedvr2_model,
+            )[0]
+        )
+        needs_comfy_upscale = (
+            request.finishing.postprocess in COMFY_UPSCALE_OPTIONS
+            and not postprocess_on_tela
+        )
         needs_comfy_finishing = bool(
             request.finishing.face_refine
-            or request.finishing.postprocess in COMFY_UPSCALE_OPTIONS
+            or needs_comfy_upscale
         )
         available = set(services.execution.object_info()) if needs_comfy_finishing else set()
         if needs_comfy_finishing:
@@ -905,7 +918,7 @@ def prepare_h3(
                     "Face refine requires current ComfyUI nodes: " + ", ".join(sorted(missing_face_nodes))
                     + ". Update provisioning and restart ComfyUI."
                 )
-            if request.finishing.postprocess in COMFY_UPSCALE_OPTIONS:
+            if needs_comfy_upscale:
                 missing_upscale_nodes = (
                     required_upscale_nodes(request.finishing.postprocess, models) - available
                 )

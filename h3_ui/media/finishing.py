@@ -49,7 +49,7 @@ from h3_app.layered_images import create_layer_project
 from h3_app.media import history_output_candidates
 from h3_app.policy import normalize_paths
 from h3_app.provenance import copy_media
-from h3_app.status import progress_status
+from h3_app.status import StageTimings, progress_status
 from h3_app.unlimited_svg import validate_unlimited_svg_temperature
 from h3_app.workflows.kandinsky_imagesr import (
     build_kandinsky_imagesr_graph,
@@ -70,6 +70,11 @@ from h3_app.workflows.ming_layers import (
     validate_layer_resolution,
 )
 from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
+from h3_app.tela_sidecar import (
+    build_upscaler_tela_command,
+    can_route_upscaler_to_tela,
+    shared_tela_server,
+)
 from h3_app.workflows.relayvsr import (
     build_relayvsr_graph,
     check_relayvsr_size,
@@ -148,14 +153,20 @@ class MediaFinishingMixin:
                                  "_attention_backend": self.services._runtime_config().attention_backend,
                                  "_source_duration": metadata.duration,
                                  "_target_width": target_width, "_target_height": target_height}
-            available = set(self.services.object_info())
-            missing = (_mc.required_upscale_nodes(option, models, h3_refinement or {})
-                       if option == H3_REFINEMENT else _mc.required_upscale_nodes(option, models)) - available
-            if missing:
-                raise H3Error(
-                    f"{option} is unavailable. Missing ComfyUI nodes: "
-                    + ", ".join(sorted(missing))
-                )
+            runtime = self._runtime() if hasattr(self.services, "_runtime_config") else None
+            use_tela_upscale = (
+                runtime is not None
+                and can_route_upscaler_to_tela(option, runtime, seedvr2_model=seedvr2_model)[0]
+            )
+            if not use_tela_upscale:
+                available = set(self.services.object_info())
+                missing = (_mc.required_upscale_nodes(option, models, h3_refinement or {})
+                           if option == H3_REFINEMENT else _mc.required_upscale_nodes(option, models)) - available
+                if missing:
+                    raise H3Error(
+                        f"{option} is unavailable. Missing ComfyUI nodes: "
+                        + ", ".join(sorted(missing))
+                    )
             if option in H3_REGENERATE_MODELS or option == H3_REFINEMENT:
                 yield self.gallery_media_progress_result(f"Checking {option} models")
                 downloaded = self.services.ensure_h3_regenerate_models(
@@ -249,6 +260,46 @@ class MediaFinishingMixin:
                 return self.gallery_media_processed_result(
                     "Video", result, option, time.monotonic() - started, request
                 )
+
+            if use_tela_upscale:
+                subdir = "relayvsr" if option in RELAYVSR_OPTIONS else "seedvr2"
+                token = uuid.uuid4().hex[:8]
+                target_mp4 = (Path(runtime.output_dir) / subdir / f"upscale_{int(time.time())}_{token}.mp4").resolve()
+                scale_factor = (
+                    RELAYVSR_OPTIONS[option]
+                    if option in RELAYVSR_OPTIONS
+                    else max(1.0, round(max(target_width / max(1, metadata.width), target_height / max(1, metadata.height)), 2))
+                )
+                timings = StageTimings(option, started, f"Upscaling with {option} (Tela)")
+                gen = shared_tela_server(runtime).run_cli_render(
+                    lambda binary, pending: build_upscaler_tela_command(
+                        binary,
+                        runtime,
+                        option=option,
+                        source_path=source,
+                        output_path=pending,
+                        seed=actual_seed,
+                        scale=scale_factor,
+                        seedvr2_model=seedvr2_model,
+                        is_image=False,
+                    ),
+                    target_mp4,
+                    stage_label=f"Upscaling with {option} (Tela)",
+                    detail=f"{target_width}×{target_height}",
+                    started=started,
+                    timings=timings,
+                    progress=progress,
+                )
+                try:
+                    while True:
+                        update = next(gen)
+                        yield self.gallery_media_progress_result(update.status)
+                except StopIteration as stop:
+                    result = stop.value
+                finally:
+                    timings.finish()
+                yield completed_video(result)
+                return
 
             staged_source = self.services.stage_file(str(source), stage_bucket)
             if force_offload:
@@ -653,21 +704,28 @@ class MediaFinishingMixin:
                     )
                     return
 
-            available = set(self.services.object_info())
-            if kandinsky_img:
-                required = required_kandinsky_imagesr_nodes(kandinsky_model)
-            elif relay:
-                required = required_relayvsr_nodes(image=True)
-            elif cq_image:
-                required = required_cq_image_enhance_nodes()
-            else:
-                required = required_seedvr2_image_upscale_nodes()
-            missing = required - available
-            if missing:
-                raise H3Error(
-                    f"{family} requires current ComfyUI nodes: "
-                    + ", ".join(sorted(missing))
-                )
+            runtime = self._runtime() if hasattr(self.services, "_runtime_config") else None
+            use_tela_image_upscale = (
+                runtime is not None
+                and (relay or (not kandinsky_img and not cq_image))
+                and can_route_upscaler_to_tela(option, runtime, seedvr2_model=seedvr2_model)[0]
+            )
+            if not use_tela_image_upscale:
+                available = set(self.services.object_info())
+                if kandinsky_img:
+                    required = required_kandinsky_imagesr_nodes(kandinsky_model)
+                elif relay:
+                    required = required_relayvsr_nodes(image=True)
+                elif cq_image:
+                    required = required_cq_image_enhance_nodes()
+                else:
+                    required = required_seedvr2_image_upscale_nodes()
+                missing = required - available
+                if missing:
+                    raise H3Error(
+                        f"{family} requires current ComfyUI nodes: "
+                        + ", ".join(sorted(missing))
+                    )
             models = None
             if kandinsky_img:
                 downloaded = self.services.ensure_model_keys(kandinsky_imagesr_model_keys(option, kandinsky_model))
@@ -687,6 +745,66 @@ class MediaFinishingMixin:
                     f"Unloading resident models before {family}"
                 )
                 self.services.unload_comfy_models()
+            if use_tela_image_upscale:
+                output_token = uuid.uuid4().hex
+                target_png = (Path(runtime.output_dir) / "h3" / "input_upscale" / f"{output_token}_gallery.png").resolve()
+                scale_factor = RELAYVSR_OPTIONS[option] if relay else scale_by
+                timings = StageTimings(family, started, f"Upscaling image with {family} (Tela)")
+                gen = shared_tela_server(runtime).run_cli_render(
+                    lambda binary, pending: build_upscaler_tela_command(
+                        binary,
+                        runtime,
+                        option=option,
+                        source_path=source,
+                        output_path=pending,
+                        seed=actual_seed,
+                        scale=scale_factor,
+                        seedvr2_model=seedvr2_model,
+                        is_image=True,
+                    ),
+                    target_png,
+                    stage_label=f"Upscaling image with {family} (Tela)",
+                    detail=f"{target_width}×{target_height}",
+                    started=started,
+                    timings=timings,
+                    progress=progress,
+                )
+                try:
+                    while True:
+                        update = next(gen)
+                        yield self.gallery_media_progress_result(update.status)
+                except StopIteration as stop:
+                    result = stop.value
+                finally:
+                    timings.finish()
+                self.services.write_snapshot(
+                    result,
+                    {
+                        "source_asset_ids": [
+                            uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex
+                        ],
+                        "backend": "tela",
+                        "settings": {
+                            "backend": "tela",
+                            "source": source.name,
+                            "method": option,
+                            "seed": actual_seed,
+                            "source_resolution": f"{source_width}×{source_height}",
+                            "target_resolution": f"{target_width}×{target_height}",
+                            **({"seedvr2_model": seedvr2_model} if not relay else {}),
+                        },
+                    },
+                )
+                progress(1, desc="Complete")
+                yield self.gallery_media_processed_result(
+                    "Image",
+                    result,
+                    option,
+                    time.monotonic() - started,
+                    request,
+                )
+                return
+
             staged = self.services.stage_file(
                 str(source), "gallery_image_upscale", reuse=True
             )

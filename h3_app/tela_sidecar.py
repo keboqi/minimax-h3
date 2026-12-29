@@ -46,7 +46,9 @@ from h3_app.catalog import (
     LARRY_TURBO,
     PIKA_FLEX,
     PIKA_FLEX_SIGMAS,
+    RELAYVSR_OPTIONS,
     SAME_REFINEMENT_LORA,
+    SEEDVR2_UPSCALE,
     TURBO_SETTINGS,
 )
 from h3_app.config import RuntimeConfig
@@ -71,6 +73,7 @@ from h3_models import (
     PROFILE_MODEL_KEYS,
     QWEN35_H3_ENCODERS,
     QWEN35_H3_FILENAMES,
+    SEEDVR2_MODEL_CHOICES,
     is_baked_turbo_profile,
 )
 from h3_requirements import (
@@ -108,17 +111,29 @@ TELA_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "supported": (
         "Conditioning modes: Text to video (T2VA), First / last frame (FL2VA), Reference media (Ref2VA: up to 9 images, 3 videos, 3 audios)",
         "Storyboard: Opening, Fresh cut (Start fresh), AND 'Continues scene N' (22/39/56-frame overlap continuation via native Tela --extend; ~2.5×–2.8× faster on RTX PRO 6000)",
+        "Viggle Remake: Swap & Edit single-window runs (native Tela --remake, --pins, --keyframe-until)",
+        "Image engines: Ideogram 4.6 Dev (INT8/BF16, Snapback, 2/3-step Turbo LoRAs when Magic Prompt is off) and MiniMax-H3-Image (when prompt expansion is off)",
+        "Upscalers: RelayVSR (2× / 4×) and SeedVR2 (3B / 7B INT8 & FP16) for video and image upscaling",
         "Base models: Quality & Speed (run via Official INT8 ConvRot), Singularity v1.3 / V2 / V3 / V3 R32 LoRA (INT8), Original (BF16)",
         "Sampling: LightX2V / Turbo Fusion (4/8-step, default for Balanced), Pika H3 Flex (6-step LCM), DMAD (4/8-step), PDMD (4-step), Normal 25-step (with LiteCa step caching)",
         "Features: 2-stage 2× Native Latent Upscale (BF16/FP16), automatic legacy VAE mapping (CrispVAE/TRT/LynnReal/LightVAE → native INT8 Video VAE), CodecOPSD, Silent Acting LoRA, >15 s sliding windows, and ComfyUI post-upscale / Face refine handoff",
     ),
     "comfyui_only": (
-        "Viggle Remake (uses ComfyUI Remake swap/edit nodes)",
+        "Viggle Remake multi-window held-frame continuations (>345 frames or held overlap frames)",
+        "Ideogram 4.6 Magic Prompt, MiniMax-H3-Image prompt expansion, and SeedVR2 MXFP8 / NVFP4 quantizations",
         "10Eros v1.0 baked hybrid Turbo checkpoints and Larry v4-600 EMA custom sampler",
         "Qwen3.5 9B projection text encoder and FL2VA optional voice-reference audio slots",
         "Temporal 4× motion-de-smear latent upscaler and H3 Regenerate 2K Stage-2 refiner",
         "Cross-adapter Stage-2 refinement LoRA switching (when Stage-2 LoRA differs from generation LoRA)",
     ),
+}
+
+TELA_SEEDVR2_QUANT_MAP: dict[str, str] = {
+    "7B FP16": "fp16",
+    "7B INT8": "int8",
+    "3B FP16": "fp16",
+    "3B INT8": "int8",
+    "7B Sharp FP16": "fp16",
 }
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -789,9 +804,69 @@ def can_route_to_tela(
     return _tela_compatible(request, runtime, requested_values, storyboard, remake)
 
 
+def can_route_ideogram46_to_tela(
+    request: Any,
+    runtime: RuntimeConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Check whether an Ideogram 4.6 Dev request can run on Tela."""
+    enabled, reason = tela_routing_enabled(runtime, env=env)
+    if not enabled:
+        return False, reason
+    if bool(getattr(request, "magic_prompt", False)):
+        return False, "Ideogram 4.6 Magic Prompt uses ComfyUI"
+    return True, "Eligible for Tela sidecar"
+
+
+def can_route_h3_image_to_tela(
+    request: Any,
+    runtime: RuntimeConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Check whether a MiniMax-H3-Image request can run on Tela."""
+    enabled, reason = tela_routing_enabled(runtime, env=env)
+    if not enabled:
+        return False, reason
+    if bool(getattr(request, "expand_prompt", False)):
+        return False, "MiniMax H3 Image prompt expansion uses ComfyUI"
+    return True, "Eligible for Tela sidecar"
+
+
+def can_route_upscaler_to_tela(
+    option: str,
+    runtime: RuntimeConfig,
+    *,
+    seedvr2_model: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Check whether a RelayVSR (2x/4x) or SeedVR2 (3B/7B INT8/FP16) upscale can run on Tela."""
+    enabled, reason = tela_routing_enabled(runtime, env=env)
+    if not enabled:
+        return False, reason
+    if option in RELAYVSR_OPTIONS:
+        return True, "Eligible for Tela RelayVSR"
+    if option == SEEDVR2_UPSCALE:
+        choice = str(seedvr2_model or "").strip()
+        if choice in TELA_SEEDVR2_QUANT_MAP:
+            return True, f"Eligible for Tela SeedVR2 ({choice})"
+        return False, f"SeedVR2 {choice or 'model'} quantization uses ComfyUI"
+    return False, f"{option} uses ComfyUI"
+
+
 def _tela_compatible(request, runtime, requested_values, storyboard, remake) -> tuple[bool, str]:
     if remake is not None:
-        return False, "Viggle Remake uses ComfyUI Remake nodes"
+        from h3_app.remake.model import SINGLE_WINDOW_MAX_FRAMES
+
+        if getattr(remake, "held_frames", None):
+            return False, "Viggle Remake held-frame continuation uses ComfyUI"
+        if int(getattr(remake, "frames", 0) or 0) > SINGLE_WINDOW_MAX_FRAMES:
+            return False, "Viggle Remake multi-window (>345 frames) uses ComfyUI"
+        if not getattr(remake, "pictures", ()):
+            return False, "Viggle Remake requires at least one reference picture"
+        if bool(request.finishing.latent_upscale):
+            return False, "Viggle Remake 2-stage latent upscale uses ComfyUI"
     if _storyboard_has_continuation(storyboard):
         extend_info = resolve_storyboard_extend_video(storyboard, runtime)
         if extend_info is None:
@@ -1207,6 +1282,7 @@ class TelaRenderPlan:
     result_format: str
     output_prefix: str | None = None
     is_two_stage_ref2va: bool = False
+    prefer_cli: bool = False
 
     @property
     def spark_on(self) -> bool:
@@ -1232,6 +1308,7 @@ class TelaRenderPlan:
         return payload
 
     def cli_render_command(self, binary: Path, out_mp4: Path) -> list[str]:
+        has_knots = any(opt.startswith("knots=") for opt in self.options)
         cmd = [
             str(binary),
             "render",
@@ -1251,13 +1328,13 @@ class TelaRenderPlan:
             str(int(self.frames)),
             "--seed",
             str(int(self.seed)),
-            "--steps",
-            str(int(self.steps)),
             "--cfg",
             f"{self.cfg:g}",
             "--sampler",
             self.sampler,
         ]
+        if not has_knots:
+            cmd.extend(["--steps", str(int(self.steps))])
         for lora in self.loras:
             cmd.extend(["--lora", lora])
         for opt in self.options:
@@ -1267,6 +1344,207 @@ class TelaRenderPlan:
             cmd.extend(["--ref", ref])
         cmd.extend(["-o", str(out_mp4)])
         return cmd
+
+
+def _resolve_model_path(runtime: RuntimeConfig, model_key: str) -> Path:
+    spec = MODEL_SPECS[model_key]
+    return (runtime.comfy_dir / "models" / spec.folder / spec.local_name).resolve()
+
+
+def _resolve_input_media_path(raw: str, runtime: RuntimeConfig) -> Path:
+    candidate = Path(str(raw).strip())
+    if candidate.is_absolute():
+        return candidate
+    input_dir = getattr(runtime, "input_dir", None)
+    if input_dir is not None:
+        staged = Path(input_dir) / candidate
+        if staged.is_file():
+            return staged.resolve()
+    return candidate.resolve()
+
+
+def build_ideogram46_tela_command(
+    binary: Path,
+    runtime: RuntimeConfig,
+    *,
+    prompt: str,
+    model_key: str,
+    text_encoder_key: str,
+    width: int,
+    height: int,
+    seed: int,
+    steps: int,
+    reference_paths: tuple[Path | str, ...] = (),
+    snapback: bool = True,
+    lora_keys: tuple[str, ...] = (),
+    output_path: Path,
+) -> list[str]:
+    """Build a `tela render` command for Ideogram 4.6 Dev T2I or multi-ref editing."""
+    models_dir = (runtime.comfy_dir / "models").resolve()
+    dit_path = _resolve_model_path(runtime, model_key)
+    te_path = _resolve_model_path(runtime, text_encoder_key)
+    vae_path = _resolve_model_path(runtime, "flux3_vae")
+    dit_quant = "bf16" if "bf16" in model_key else "int8"
+    te_quant = "bf16" if "bf16" in text_encoder_key else "int8"
+    cmd = [
+        str(binary),
+        "render",
+        "--offline",
+        "--preview",
+        "off",
+        "--metadata",
+        "none",
+        "--models",
+        str(models_dir),
+        "--checkpoint",
+        str(dit_path),
+        "--text-encoder",
+        str(te_path),
+        "--vae",
+        str(vae_path),
+        "--quant",
+        f"dit={dit_quant}",
+        "--quant",
+        f"text={te_quant}",
+        "--sampler",
+        "euler",
+        "--steps",
+        str(int(steps)),
+        "--cfg",
+        "1.0",
+        "--size",
+        f"{int(width)}x{int(height)}",
+        "--seed",
+        str(int(seed)),
+    ]
+    if lora_keys:
+        for lora_key in lora_keys:
+            cmd.extend(["--lora", f"{_resolve_model_path(runtime, lora_key)}:1:fold"])
+    else:
+        cmd.extend(["--lora", "none"])
+    if reference_paths:
+        for ref in reference_paths:
+            cmd.extend(["--ref", str(Path(ref).resolve())])
+        cmd.extend(["--snapback", "on" if snapback else "off"])
+    cmd.extend(["--prompt", prompt, "-o", str(output_path)])
+    return cmd
+
+
+def build_h3_image_tela_command(
+    binary: Path,
+    runtime: RuntimeConfig,
+    *,
+    prompt: str,
+    width: int,
+    height: int,
+    seed: int,
+    reference_paths: tuple[Path | str, ...] = (),
+    output_path: Path,
+) -> list[str]:
+    """Build a `tela render` command for MiniMax-H3-Image T2I or multi-ref editing."""
+    models_dir = (runtime.comfy_dir / "models").resolve()
+    dit_path = _resolve_model_path(runtime, "h3_image_dit")
+    te_path = _resolve_model_path(runtime, "text_encoder_int8")
+    vae_path = _resolve_model_path(runtime, "h3_image_vae")
+    cmd = [
+        str(binary),
+        "render",
+        "--offline",
+        "--preview",
+        "off",
+        "--metadata",
+        "none",
+        "--models",
+        str(models_dir),
+        "--checkpoint",
+        str(dit_path),
+        "--text-encoder",
+        str(te_path),
+        "--image-vae",
+        str(vae_path),
+        "--quant",
+        "dit=int8",
+        "--quant",
+        "text=int8",
+        "--lora",
+        "none",
+        "--sampler",
+        "euler",
+        "--steps",
+        "6",
+        "--cfg",
+        "1.0",
+        "--size",
+        f"{int(width)}x{int(height)}",
+        "--frames",
+        "1",
+        "--seed",
+        str(int(seed)),
+    ]
+    for ref in reference_paths:
+        cmd.extend(["--ref", str(Path(ref).resolve())])
+    cmd.extend(["--prompt", prompt, "-o", str(output_path)])
+    return cmd
+
+
+def build_upscaler_tela_command(
+    binary: Path,
+    runtime: RuntimeConfig,
+    *,
+    option: str,
+    source_path: Path | str,
+    output_path: Path,
+    seed: int,
+    scale: int | float = 2,
+    seedvr2_model: str | None = None,
+    is_image: bool = False,
+) -> list[str]:
+    """Build a standalone `tela render -i <src> --upscaler <spec>` command for RelayVSR or SeedVR2."""
+    models_dir = (runtime.comfy_dir / "models").resolve()
+    if option in RELAYVSR_OPTIONS:
+        relay_scale = RELAYVSR_OPTIONS[option]
+        dit_path = _resolve_model_path(runtime, f"relayvsr_{relay_scale}x_dit")
+        vae_path = _resolve_model_path(runtime, f"relayvsr_{relay_scale}x_vae")
+        upscaler_spec = f"{dit_path}:x{relay_scale}:vae={vae_path}:quant=int8:seed={int(seed)}"
+    elif option == SEEDVR2_UPSCALE:
+        choice = str(seedvr2_model or "").strip()
+        if choice not in TELA_SEEDVR2_QUANT_MAP:
+            raise H3Error(f"SeedVR2 {choice} is not supported on Tela.")
+        dit_path = _resolve_model_path(runtime, SEEDVR2_MODEL_CHOICES[choice])
+        vae_path = _resolve_model_path(runtime, "seedvr2_vae")
+        quant = TELA_SEEDVR2_QUANT_MAP[choice]
+        scale_val = max(1.0, float(scale))
+        scale_str = str(int(scale_val)) if scale_val.is_integer() else f"{scale_val:g}"
+        upscaler_spec = f"{dit_path}:x{scale_str}:vae={vae_path}:quant={quant}:seed={int(seed)}"
+    else:
+        raise H3Error(f"Upscaler {option} is not supported on Tela.")
+
+    cmd = [
+        str(binary),
+        "render",
+        "--offline",
+        "--preview",
+        "off",
+        "--metadata",
+        "none",
+        "--models",
+        str(models_dir),
+        "-i",
+        str(Path(source_path).resolve()),
+        "--upscaler",
+        upscaler_spec,
+    ]
+    if not is_image:
+        is_rtx_default = gpu_profile() == "default"
+        use_nvenc = is_rtx_default and has_encoder("h264_nvenc")
+        cmd.extend([
+            "--video-codec",
+            "h264_nvenc" if use_nvenc else "libx264",
+            "--video-preset",
+            "p4" if use_nvenc else libx264_preset("fast"),
+        ])
+    cmd.extend(["-o", str(output_path)])
+    return cmd
 
 
 def build_tela_render_plan(
@@ -1281,8 +1559,69 @@ def build_tela_render_plan(
     vae_dec_quant: str,
     output_prefix: str | None = None,
     storyboard: Any = None,
+    remake: Any = None,
 ) -> TelaRenderPlan:
     """Construct the deterministic `TelaRenderPlan` for `tela serve` and `tela render` fallback."""
+    if remake is not None:
+        from h3_app.remake.model import KEYFRAME_UNTIL, STEPS as REMAKE_STEPS
+
+        remake_lora = MODEL_SPECS[remake.lora_key].local_name
+        loras_remake = (f"{remake_lora}:1:fold",)
+        knots_csv = ",".join(part.strip() for part in str(remake.sigmas).split(",") if part.strip())
+        options_remake: list[str] = [
+            "remake=on",
+            f"keyframe-until={KEYFRAME_UNTIL:g}",
+            "audio=forced",
+            f"knots={knots_csv}",
+        ]
+        if getattr(remake, "pins", ()):
+            pins_csv = ",".join("none" if pin is None else str(int(pin)) for pin in remake.pins)
+            options_remake.append(f"pins={pins_csv}")
+        attn_label = str(prepared.plan.effective.sampling.attention_mode).strip().lower()
+        spark_on = attn_label not in {"kitchen", "pytorch", "dense"}
+        options_remake.append("spark=on" if spark_on else "spark=off")
+        if spark_on:
+            options_remake.append("spark-min-rows=8192")
+        refs_remake = (
+            str(_resolve_input_media_path(remake.source_video, runtime)),
+            *(str(_resolve_input_media_path(pic, runtime)) for pic in remake.pictures),
+        )
+        is_rtx_default = gpu_profile() == "default"
+        use_nvenc = is_rtx_default and has_encoder("h264_nvenc")
+        server_key = TelaServerKey(
+            models_dir=str((runtime.comfy_dir / "models").resolve()),
+            text_encoder=prepared.selected_text_encoder,
+            video_vae=video_vae_name,
+            video_vae_decode=video_vae_decode_name,
+            audio_vae=prepared.models.audio_vae,
+            dit_quant=dit_quant,
+            text_quant=text_quant,
+            vae_dec_quant=vae_dec_quant,
+            attn_fp4=is_rtx_default,
+            video_codec="h264_nvenc" if use_nvenc else "libx264",
+            video_preset="p4" if use_nvenc else libx264_preset("fast"),
+        )
+        return TelaRenderPlan(
+            server_key=server_key,
+            model_filename=prepared.selected_model,
+            prompt=request.media.prompt,
+            stage1_width=int(prepared.resolved_width),
+            stage1_height=int(prepared.resolved_height),
+            output_width=int(prepared.resolved_width),
+            output_height=int(prepared.resolved_height),
+            frames=int(remake.frames),
+            seed=int(prepared.actual_seed),
+            steps=int(REMAKE_STEPS),
+            cfg=1.0,
+            sampler="euler",
+            loras=loras_remake,
+            options=tuple(options_remake),
+            refs=refs_remake,
+            result_format="Video",
+            output_prefix=remake.output_prefix or output_prefix,
+            is_two_stage_ref2va=False,
+            prefer_cli=True,
+        )
     use_turbo = str(prepared.plan.effective.generation_mode).strip().lower() == "turbo"
     use_pika = use_turbo and prepared.selected_turbo == PIKA_FLEX
     sampler = "lcm" if use_pika else "euler"
@@ -1776,35 +2115,21 @@ class ManagedTelaServer:
             video_path.unlink(missing_ok=True)
         return audio_dest
 
-    def _run_cli_fallback(
+    def _exec_cli_render(
         self,
         binary: Path,
-        plan: TelaRenderPlan,
-        target_mp4: Path,
+        cmd: list[str],
+        pending: Path,
+        target_path: Path,
         *,
-        started: float,
-        timings: StageTimings,
-        progress: Callable[..., Any],
-    ) -> Generator[GenerationUpdate, None, Path]:
-        """Run `tela render` CLI subprocess specifically when `tela serve` hits the v0.6.1 ledger gate bug."""
-        self.free_vram()
-        timings.transition("Running Tela CLI fallback (2-stage Ref2VA)")
-        progress(0, desc="Running Tela CLI fallback")
-        yield GenerationUpdate(
-            None,
-            progress_status(
-                "Running Tela render CLI fallback (2-stage Ref2VA)",
-                started=started,
-                detail=f"{plan.output_width}×{plan.output_height} · {plan.frames} frames",
-            ),
-        )
-        pending = target_mp4.with_name(f"{target_mp4.stem}.partial.mp4")
-        pending.unlink(missing_ok=True)
-        cmd = plan.cli_render_command(binary, pending)
+        error_label: str = "Tela render CLI",
+    ) -> Path:
+        env = self._child_env(binary)
+        env["TELA_OVERWRITE"] = "1"
         popen_kwargs: dict[str, Any] = {
             "cwd": str(binary.parent.parent),
             "stderr": subprocess.STDOUT,
-            "env": self._child_env(binary),
+            "env": env,
         }
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
@@ -1820,22 +2145,84 @@ class ManagedTelaServer:
                     check_cancelled()
                     if time.monotonic() >= deadline:
                         raise H3Error(
-                            f"Tela CLI generation timed out after {self.runtime.generation_timeout:.0f} seconds"
+                            f"{error_label} timed out after {self.runtime.generation_timeout:.0f} seconds"
                         )
                     time.sleep(TELA_POLL_INTERVAL_S)
                 if proc.returncode != 0:
                     log.seek(max(0, log.seek(0, os.SEEK_END) - 65536))
                     output_log = log.read().decode("utf-8", errors="replace")
                     tail = "\n".join(ANSI_RE.sub("", output_log).strip().splitlines()[-20:])
-                    raise H3Error(f"Tela render CLI failed (exit {proc.returncode}):\n{tail}")
+                    raise H3Error(f"{error_label} failed (exit {proc.returncode}):\n{tail}")
                 if not pending.is_file() or not pending.stat().st_size:
-                    raise H3Error("Tela render CLI completed, but no output MP4 was written.")
-                pending.replace(target_mp4)
-                return target_mp4
+                    raise H3Error(f"{error_label} completed, but no output file was written.")
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                pending.replace(target_path)
+                return target_path
             finally:
                 if proc.poll() is None:
                     self._terminate_subprocess(proc)
                 pending.unlink(missing_ok=True)
+
+    def run_cli_render(
+        self,
+        build_cmd: Callable[[Path, Path], list[str]],
+        target_path: Path,
+        *,
+        stage_label: str,
+        detail: str = "",
+        started: float,
+        timings: StageTimings,
+        progress: Callable[..., Any],
+        unload_prompt_rewriter: Callable[[], Any] | None = None,
+    ) -> Generator[GenerationUpdate, None, Path]:
+        """Run a standalone `tela render` CLI job with exclusive VRAM handoff."""
+        timings.transition("Releasing ComfyUI VRAM for Tela")
+        release_comfy_vram_for_tela(
+            self.runtime,
+            unload_prompt_rewriter=unload_prompt_rewriter,
+        )
+        self.free_vram()
+        binary = prepare_tela_runtime(self.runtime)
+        timings.transition(stage_label)
+        progress(0, desc=stage_label)
+        yield GenerationUpdate(
+            None,
+            progress_status(stage_label, started=started, detail=detail),
+        )
+        target_path = Path(target_path).resolve()
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        pending = target_path.with_name(f"{target_path.stem}.partial{target_path.suffix}")
+        pending.unlink(missing_ok=True)
+        cmd = build_cmd(binary, pending)
+        return self._exec_cli_render(binary, cmd, pending, target_path, error_label=stage_label)
+
+    def _run_cli_fallback(
+        self,
+        binary: Path,
+        plan: TelaRenderPlan,
+        target_mp4: Path,
+        *,
+        started: float,
+        timings: StageTimings,
+        progress: Callable[..., Any],
+        stage_label: str = "Running Tela render CLI fallback (2-stage Ref2VA)",
+    ) -> Generator[GenerationUpdate, None, Path]:
+        """Run `tela render` CLI subprocess for CLI-preferred plans or `tela serve` fallback."""
+        self.free_vram()
+        timings.transition(stage_label)
+        progress(0, desc=stage_label)
+        yield GenerationUpdate(
+            None,
+            progress_status(
+                stage_label,
+                started=started,
+                detail=f"{plan.output_width}×{plan.output_height} · {plan.frames} frames",
+            ),
+        )
+        pending = target_mp4.with_name(f"{target_mp4.stem}.partial.mp4")
+        pending.unlink(missing_ok=True)
+        cmd = plan.cli_render_command(binary, pending)
+        return self._exec_cli_render(binary, cmd, pending, target_mp4)
 
     @staticmethod
     def _terminate_subprocess(proc: subprocess.Popen) -> None:
@@ -1876,24 +2263,40 @@ class ManagedTelaServer:
             self.runtime,
             unload_prompt_rewriter=unload_prompt_rewriter,
         )
-        binary = self.ensure_started(plan.server_key, checkpoint=plan.model_filename)
+        binary = prepare_tela_runtime(self.runtime) if plan.prefer_cli else self.ensure_started(
+            plan.server_key, checkpoint=plan.model_filename
+        )
         job = CURRENT_JOB.get()
         token = uuid.uuid4().hex
         if job is not None:
             job.output_token = token
 
         target_mp4 = self._target_video_path(plan, token)
-        video_id = yield from self._render_http(
-            plan, target_mp4, started=started, timings=timings, progress=progress,
-        )
-        mode = "tela_serve"
-        if video_id is None:
+        if plan.prefer_cli:
             check_cancelled()
             target_mp4 = yield from self._run_cli_fallback(
-                binary, plan, target_mp4, started=started, timings=timings, progress=progress,
+                binary,
+                plan,
+                target_mp4,
+                started=started,
+                timings=timings,
+                progress=progress,
+                stage_label="Generating video (Tela CLI)",
             )
             video_id = f"tela_cli_{token[:8]}"
-            mode = "tela_cli_fallback"
+            mode = "tela_cli"
+        else:
+            video_id = yield from self._render_http(
+                plan, target_mp4, started=started, timings=timings, progress=progress,
+            )
+            mode = "tela_serve"
+            if video_id is None:
+                check_cancelled()
+                target_mp4 = yield from self._run_cli_fallback(
+                    binary, plan, target_mp4, started=started, timings=timings, progress=progress,
+                )
+                video_id = f"tela_cli_{token[:8]}"
+                mode = "tela_cli_fallback"
         output = self._convert_video_to_mp3(target_mp4, token) if plan.result_format == "Audio" else target_mp4
         return output, video_id, mode
 

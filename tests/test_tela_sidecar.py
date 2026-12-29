@@ -16,7 +16,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.generation.construct_graph import StoryboardGraph
 from h3_app.generation.requests import H3Request
 from h3_app.provenance import read_snapshot, write_snapshot
-from h3_app.remake import RemakeGraph, SWAP
+from h3_app.remake import EDIT, RemakeGraph, SWAP
 import h3_models
 import h3_requirements
 from h3_ui import application as app
@@ -295,10 +295,39 @@ def test_eligibility_matrix_routes_rtx_pro_6000_h3_and_falls_back_for_unsupporte
         frames=121,
         pictures=("p1.png",),
         pins=(0,),
-        held_frames=(),
+        held_frames=None,
         output_prefix="remake/out",
     )
-    assert tela_sidecar.can_route_to_tela(_default_h3_request(), runtime, remake=remake, env=base_env)[0] is False
+    assert tela_sidecar.can_route_to_tela(
+        _default_h3_request(latent_upscale=False), runtime, remake=remake, env=base_env
+    )[0] is True
+    assert tela_sidecar.can_route_to_tela(
+        _default_h3_request(latent_upscale=True), runtime, remake=remake, env=base_env
+    )[0] is False
+    remake_held = RemakeGraph(
+        mode=SWAP,
+        source_video="src.mp4",
+        frames=121,
+        pictures=("p1.png",),
+        pins=(0,),
+        held_frames="held.mp4",
+        output_prefix="remake/out",
+    )
+    assert tela_sidecar.can_route_to_tela(
+        _default_h3_request(latent_upscale=False), runtime, remake=remake_held, env=base_env
+    )[0] is False
+    remake_long = RemakeGraph(
+        mode=EDIT,
+        source_video="src.mp4",
+        frames=400,
+        pictures=("p1.png",),
+        pins=(0,),
+        held_frames=None,
+        output_prefix="remake/out",
+    )
+    assert tela_sidecar.can_route_to_tela(
+        _default_h3_request(latent_upscale=False), runtime, remake=remake_long, env=base_env
+    )[0] is False
 
 
 def test_balanced_preset_uses_turbo_fusion_8step_and_builds_2stage_int8_plan(
@@ -1132,4 +1161,179 @@ def test_effective_execution_marks_actual_model_loras_and_overrides_in_h3_ui(
     assert [l["file"] for l in comfy_eff["loras"]] == [
         "minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors"
     ]
+
+
+def test_ideogram46_h3_image_upscalers_and_remake_tela_routing_and_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from h3_app.generation.h3_image import H3ImageRequest, generate_h3_image
+    from h3_app.generation.ideogram46 import generate_ideogram46
+    from h3_app.generation.requests import Ideogram46Request
+    from h3_app.remake.model import EDIT, SWAP, RemakeGraph
+
+    runtime = _make_runtime(tmp_path)
+    fake_bin = tmp_path / "h3" / "tela" / "bin" / ("tela.exe" if tela_sidecar.os.name == "nt" else "tela")
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_bytes(b"binary")
+    monkeypatch.setenv("H3_GPU_PROFILE", "default")
+    monkeypatch.setenv("H3_TELA_ENABLED", "1")
+    monkeypatch.setenv("H3_TELA_BIN", str(fake_bin))
+
+    # 1. Ideogram 4.6 Dev routing & CLI command
+    ideo_req = Ideogram46Request(
+        prompt="Swiss poster",
+        width=1024,
+        height=1024,
+        seed=42,
+        steps=12,
+        magic_prompt=False,
+        snapback=True,
+        turbo_3step=True,
+    )
+    assert tela_sidecar.can_route_ideogram46_to_tela(ideo_req, runtime)[0] is True
+    assert tela_sidecar.can_route_ideogram46_to_tela(
+        Ideogram46Request(prompt="Swiss poster", magic_prompt=True), runtime
+    )[0] is False
+    ref_img = tmp_path / "ref.png"
+    ref_img.write_bytes(b"png")
+    ideo_cmd = tela_sidecar.build_ideogram46_tela_command(
+        fake_bin,
+        runtime,
+        prompt="Edit coat",
+        model_key="ideogram46_int8",
+        text_encoder_key="qwen_image21_text_int8",
+        width=1024,
+        height=1408,
+        seed=42,
+        steps=3,
+        reference_paths=(ref_img,),
+        snapback=True,
+        lora_keys=("ideogram46_edmd_3step_lora",),
+        output_path=tmp_path / "out.png",
+    )
+    assert "--checkpoint" in ideo_cmd and "ideogram_4.6_int8_convrot.safetensors" in ideo_cmd[ideo_cmd.index("--checkpoint") + 1]
+    assert "--vae" in ideo_cmd and "flux2-vae.safetensors" in ideo_cmd[ideo_cmd.index("--vae") + 1]
+    assert "--snapback" in ideo_cmd and ideo_cmd[ideo_cmd.index("--snapback") + 1] == "on"
+    assert any("ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors:1:fold" in a for a in ideo_cmd)
+
+    # 2. MiniMax-H3-Image routing & CLI command
+    h3img_req = H3ImageRequest(prompt="Portrait", width=1024, height=1024, seed=7, expand_prompt=False)
+    assert tela_sidecar.can_route_h3_image_to_tela(h3img_req, runtime)[0] is True
+    assert tela_sidecar.can_route_h3_image_to_tela(
+        H3ImageRequest(prompt="Portrait", expand_prompt=True), runtime
+    )[0] is False
+    h3img_cmd = tela_sidecar.build_h3_image_tela_command(
+        fake_bin,
+        runtime,
+        prompt="Portrait",
+        width=1024,
+        height=1024,
+        seed=7,
+        reference_paths=(ref_img,),
+        output_path=tmp_path / "h3img.png",
+    )
+    assert "minimax_h3_image_pruned_int8_convrot.safetensors" in h3img_cmd[h3img_cmd.index("--checkpoint") + 1]
+    assert "minimax_h3_image_vae_fp16.safetensors" in h3img_cmd[h3img_cmd.index("--image-vae") + 1]
+    assert h3img_cmd[h3img_cmd.index("--frames") + 1] == "1"
+
+    # 3. RelayVSR (2x / 4x) & SeedVR2 (3B / 7B INT8 & FP16) routing & CLI commands
+    for opt in catalog.RELAYVSR_OPTIONS:
+        assert tela_sidecar.can_route_upscaler_to_tela(opt, runtime)[0] is True
+    for sv_model in ("7B INT8", "7B FP16", "3B INT8", "3B FP16", "7B Sharp FP16"):
+        assert tela_sidecar.can_route_upscaler_to_tela(catalog.SEEDVR2_UPSCALE, runtime, seedvr2_model=sv_model)[0] is True
+    for unsupported_sv in ("7B NVFP4", "3B NVFP4", "7B MXFP8"):
+        assert tela_sidecar.can_route_upscaler_to_tela(catalog.SEEDVR2_UPSCALE, runtime, seedvr2_model=unsupported_sv)[0] is False
+
+    src_mp4 = tmp_path / "clip.mp4"
+    src_mp4.write_bytes(b"mp4")
+    relay_cmd = tela_sidecar.build_upscaler_tela_command(
+        fake_bin, runtime, option="RelayVSR 4x", source_path=src_mp4,
+        output_path=tmp_path / "clip_4x.mp4", seed=11, is_image=False,
+    )
+    assert "-i" in relay_cmd
+    up_spec = relay_cmd[relay_cmd.index("--upscaler") + 1]
+    assert "relayvsr_x4_int8_convrot.safetensors:x4:vae=" in up_spec
+    assert "relayvsr_flash_vae_x4_fp32.safetensors:quant=int8:seed=11" in up_spec
+
+    sv_cmd = tela_sidecar.build_upscaler_tela_command(
+        fake_bin, runtime, option=catalog.SEEDVR2_UPSCALE, source_path=ref_img,
+        output_path=tmp_path / "img_2x.png", seed=13, scale=2, seedvr2_model="7B INT8", is_image=True,
+    )
+    assert "--video-codec" not in sv_cmd
+    sv_spec = sv_cmd[sv_cmd.index("--upscaler") + 1]
+    assert ":x2:vae=" in sv_spec and ":quant=int8:seed=13" in sv_spec
+
+    # 4. Viggle Remake Swap & Edit TelaRenderPlan
+    runtime.input_dir.mkdir(parents=True, exist_ok=True)
+    (runtime.input_dir / "src.mp4").write_bytes(b"mp4")
+    (runtime.input_dir / "p1.png").write_bytes(b"png")
+    (runtime.input_dir / "p2.png").write_bytes(b"png")
+    fake_prepared = SimpleNamespace(
+        selected_model="minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        selected_text_encoder="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        models=MODELS,
+        resolved_width=960,
+        resolved_height=544,
+        actual_seed=123,
+        plan=SimpleNamespace(effective=SimpleNamespace(sampling=SimpleNamespace(attention_mode="SLA"))),
+    )
+    for mode, expected_lora in (
+        (SWAP, "viggle_remake_swap_comfyui.safetensors:1:fold"),
+        (EDIT, "viggle_remake_edit_comfyui.safetensors:1:fold"),
+    ):
+        rm = RemakeGraph(
+            mode=mode, source_video="src.mp4", pictures=("p1.png", "p2.png"),
+            pins=(None, 0), frames=107, output_prefix="remake/w01",
+        )
+        plan = tela_sidecar.build_tela_render_plan(
+            _default_h3_request(latent_upscale=False),
+            fake_prepared,
+            runtime,
+            dit_quant="int8",
+            text_quant="nvfp4a8",
+            video_vae_name=MODELS.video_vae_int8,
+            video_vae_decode_name=None,
+            vae_dec_quant="int8",
+            remake=rm,
+        )
+        assert plan.prefer_cli is True
+        assert plan.loras == (expected_lora,)
+        assert "remake=on" in plan.options
+        assert "keyframe-until=0.9" in plan.options
+        assert "audio=forced" in plan.options
+        assert "pins=none,0" in plan.options
+        cli = plan.cli_render_command(fake_bin, tmp_path / "remake.mp4")
+        assert "--knots" in cli and "--steps" not in cli
+        assert cli[cli.index("--remake") + 1] == "on"
+        assert cli[cli.index("--pins") + 1] == "none,0"
+
+    # 5. End-to-end generator routing for Ideogram 4.6 & H3-Image skips ComfyUI
+    captured: list[list[str]] = []
+
+    def fake_run_cli(build_cmd, target_path, **kwargs):
+        cmd = build_cmd(fake_bin, target_path)
+        captured.append(cmd)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(b"png-bytes")
+        if False:
+            yield
+        return target_path
+
+    fake_server = MagicMock()
+    fake_server.run_cli_render.side_effect = fake_run_cli
+    fake_services = SimpleNamespace(
+        models=SimpleNamespace(unload_prompt_rewriter=lambda: None, ensure_model_keys=lambda keys: False),
+        execution=SimpleNamespace(submit_prompt=MagicMock(side_effect=AssertionError("ComfyUI should not run"))),
+    )
+    with patch("h3_app.generation.ideogram46.shared_tela_server", return_value=fake_server):
+        ideo_updates = list(generate_ideogram46(ideo_req, fake_services, runtime))
+    assert "(Tela)" in ideo_updates[-1].status
+    assert Path(ideo_updates[-1].output[0]).is_file()
+
+    with patch("h3_app.generation.h3_image.shared_tela_server", return_value=fake_server):
+        h3img_updates = list(generate_h3_image(h3img_req, fake_services, runtime))
+    assert "(Tela)" in h3img_updates[-1].status
+    assert Path(h3img_updates[-1].output[0]).is_file()
+    assert len(captured) == 2
 

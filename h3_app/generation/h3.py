@@ -118,9 +118,13 @@ def _storyboard_latents(runtime: RuntimeConfig, history: Mapping[str, Any]) -> d
 
 
 def _render_tela(
-    request: H3Request, prepared: PreparedH3, runtime: RuntimeConfig, storyboard: StoryboardGraph | None,
+    request: H3Request, prepared: PreparedH3, services: GenerationServices, runtime: RuntimeConfig,
+    storyboard: StoryboardGraph | None, remake: RemakeGraph | None,
     started: float, timings: StageTimings, progress: ProgressCallback,
 ) -> Generator[GenerationUpdate, None, tuple[Path, str, str, TelaRenderPlan]]:
+    if remake is not None:
+        yield GenerationUpdate(None, progress_status(f"Checking Viggle Remake {remake.mode} LoRA", started=started))
+        services.models.ensure_model_keys((remake.lora_key,))
     profile_key = prepared.models.profile_key(request.sampling.model_profile)
     _, dit_quant = resolve_tela_checkpoint_key(profile_key, request.media.mode)
     text_quant = resolve_tela_text_quant(request.sampling.text_encoder)
@@ -135,7 +139,10 @@ def _render_tela(
         if vae_decode_key == "video_vae_sol_int8"
         else None
     )
-    storyboard_prefix = storyboard.output_prefix if storyboard is not None else None
+    output_prefix = (
+        remake.output_prefix if remake is not None
+        else (storyboard.output_prefix if storyboard is not None else None)
+    )
     tela_plan = build_tela_render_plan(
         request,
         prepared,
@@ -145,16 +152,22 @@ def _render_tela(
         video_vae_name=video_vae_name,
         video_vae_decode_name=video_vae_decode_name,
         vae_dec_quant=vae_dec_quant,
-        output_prefix=storyboard_prefix,
+        output_prefix=output_prefix,
         storyboard=storyboard,
+        remake=remake,
+    )
+    adapter_label = (
+        f"Viggle Remake {remake.mode}"
+        if remake is not None
+        else prepared.selected_turbo
     )
     tela_queued = (
         f"Routing to Tela sidecar · seed {prepared.actual_seed} · "
         f"{prepared.resolved_width}×{prepared.resolved_height} · "
-        f"{prepared.generation_frames} sampled frames · "
+        f"{tela_plan.frames} sampled frames · "
         f"result {request.output.result_format.lower()} · "
         f"model `{prepared.selected_model}` ({dit_quant.upper()}) · "
-        f"adapter `{prepared.selected_turbo}` ({prepared.effective_steps} steps/{tela_plan.sampler}) · "
+        f"adapter `{adapter_label}` ({tela_plan.steps} steps/{tela_plan.sampler}) · "
         f"attention {'Spark FP4 (min_rows=8192)' if tela_plan.spark_on else 'Dense FP4'} · "
         f"video VAE `{video_vae_decode_name or video_vae_name}`"
     )
@@ -637,7 +650,7 @@ def generate(
         audio = request.output.result_format == "Audio"
         if use_tela:
             source, prompt_id, backend_mode, tela_plan = yield from _render_tela(
-                request, prepared, runtime, storyboard, started, timings, progress,
+                request, prepared, services, runtime, storyboard, remake, started, timings, progress,
             )
         else:
             history, prompt_id, prepared = yield from _render_comfy(
@@ -681,7 +694,7 @@ def generate(
                 job.recoverable_sources[job.variant] = str(source)
                 job.finishing_callbacks[job.variant] = make_finishing_retry(
                     request, prepared, services, execution_snapshot, raw_source=source,
-                    output_prefix=output_prefix,
+                    output_prefix=output_prefix, runtime=runtime,
                 )
                 job.finishing_offsets[job.variant] = sum(
                     entry["variant"] == job.variant for entry in job.ledger
@@ -704,7 +717,7 @@ def generate(
             )
             result = yield from finish_video(
                 request, prepared, services, source, client_id, started, timings, progress,
-                output_prefix=output_prefix,
+                output_prefix=output_prefix, runtime=runtime,
             )
         write_snapshot(result, execution_snapshot)
         finished_at = time.monotonic()
