@@ -74,7 +74,6 @@ from h3_app.tela_sidecar import (
     resolve_tela_checkpoint_key,
     resolve_tela_latent_upscaler_choice,
     resolve_tela_video_vae_keys,
-    should_switch_balanced_to_pika,
 )
 from h3_models import MODEL_SPECS, is_baked_turbo_profile
 
@@ -688,25 +687,6 @@ def prepare_h3(
     if plan.issues:
         raise H3Error(" ".join(plan.issues))
     effective = plan.effective
-    if use_tela_backend and should_switch_balanced_to_pika(
-        preset=requested_values.get("preset"),
-        generation_mode=effective.generation_mode,
-        turbo_variant=effective.sampling.turbo_variant,
-        model_profile=request.sampling.model_profile,
-    ):
-        effective = replace(
-            effective,
-            sampling=replace(
-                effective.sampling,
-                turbo_variant=PIKA_FLEX,
-                steps=6,
-                scheduler="simple",
-            ),
-        )
-        plan = replace(plan, effective=effective)
-        request.sampling.turbo_variant = PIKA_FLEX
-        request.sampling.steps = 6
-        request.sampling.scheduler = "simple"
     request.output.use_trt_vae = effective.use_trt_vae
     request.output.use_int8_vae = effective.use_int8_vae
     request.output.use_sol_vae = effective.use_sol_vae

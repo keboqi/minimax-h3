@@ -276,7 +276,7 @@ def test_eligibility_matrix_routes_rtx_pro_6000_h3_and_falls_back_for_unsupporte
         ({"lightvae_decoder": "lite", "use_crisp_vae": False}, "LightVAE decoder → Official INT8 Video VAE"),
         (
             {"latent_upscale_refine_lora": catalog.LIGHTX2V_FUSION_8STEP_FULL},
-            "Balanced Turbo → Pika H3 Flex (6-step LCM)",
+            "Quality base → Official INT8 ConvRot DiT",
         ),
     ):
         legacy_req = _default_h3_request(**legacy_overrides)
@@ -301,7 +301,7 @@ def test_eligibility_matrix_routes_rtx_pro_6000_h3_and_falls_back_for_unsupporte
     assert tela_sidecar.can_route_to_tela(_default_h3_request(), runtime, remake=remake, env=base_env)[0] is False
 
 
-def test_balanced_preset_switches_to_pika_flex_and_builds_2stage_int8_plan(
+def test_balanced_preset_uses_turbo_fusion_8step_and_builds_2stage_int8_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime = _make_runtime(tmp_path)
@@ -387,18 +387,18 @@ def test_balanced_preset_switches_to_pika_flex_and_builds_2stage_int8_plan(
     assert read_snapshot(rendered_mp4)["settings"]["attention_mode"] == "Tela Dense FP4"
 
     assert plan.model_filename == "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
-    assert plan.sampler == "lcm"
-    assert plan.steps == 6
+    assert plan.sampler == "euler"
+    assert plan.steps == 8
     assert plan.cfg == 1.0
     assert (plan.stage1_width, plan.stage1_height) == (704, 384)
     assert (plan.output_width, plan.output_height) == (1408, 768)
     assert plan.frames == 124
-    assert plan.loras == ("pika_h3_flex_fl2va_v1_bf16.safetensors:1:fold",)
+    assert plan.loras == ("minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors:1:fold",)
     assert "shift=12/3" in plan.options
-    assert "knots=1,0.972973,0.923077,0.8,0.571429,0.333333,0" in plan.options
+    assert not any(o.startswith("knots=") for o in plan.options)
     assert (
         "latent-upscaler=minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
-        ":x2:denoise=0.571429:steps=2:sampler=lcm"
+        ":x2:denoise=0.8:steps=2:sampler=euler"
     ) in plan.options
     assert plan.server_key.dit_quant == "int8"
     assert plan.server_key.text_quant == "nvfp4a8"
@@ -419,8 +419,8 @@ def test_balanced_preset_switches_to_pika_flex_and_builds_2stage_int8_plan(
     assert snap["settings"]["attention_mode"] == "Tela Spark FP4"
     assert snap["backend"] == "tela"
     assert snap["backend_mode"] == "tela_serve"
-    assert snap["sampling_profile"]["name"] == catalog.PIKA_FLEX
-    assert snap["sampling_profile"]["adapter"] == "pika_h3_flex_fl2va_v1_bf16.safetensors"
+    assert snap["sampling_profile"]["name"] == catalog.LIGHTX2V_FUSION_8STEP_FULL
+    assert snap["sampling_profile"]["adapter"] == "minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors"
 
 
 def test_2stage_ref2va_tela_serve_and_automatic_cli_fallback_on_ledger_gate_bug(
@@ -950,7 +950,7 @@ def test_h3_page_exposes_transparent_backend_routing_and_live_mode_selector(
     assert "comfyui_only" in boot["tela_capabilities"]
     assert boot["state"]["backend_routing"]["mode"] == "auto"
     assert boot["state"]["backend_routing"]["active_backend"] == "tela"
-    assert "Balanced Turbo → Pika H3 Flex (6-step LCM)" in boot["state"]["backend_routing"]["adaptations"]
+    assert "Quality base → Official INT8 ConvRot DiT" in boot["state"]["backend_routing"]["adaptations"]
 
     # Selecting a ComfyUI-only base model (`10Eros v1.0`) in Auto mode transparently routes to ComfyUI.
     eros = client.post(
@@ -1020,7 +1020,7 @@ def test_soundstage_video_slots_route_to_tela_and_preserve_backend_metadata(
     assert ss_routing["mode"] == "auto"
     assert ss_routing["active_backend"] == "tela"
     assert ss_routing["blocked"] is False
-    assert "Balanced Turbo → Pika H3 Flex (6-step LCM)" in ss_routing["adaptations"]
+    assert "Quality base → Official INT8 ConvRot DiT" in ss_routing["adaptations"]
     assert "TensorRT VAE → Official INT8 Video VAE" in ss_routing["adaptations"]
     assert [c["value"] for c in ss_routing["choices"]] == ["auto", "tela", "comfyui"]
 
@@ -1082,24 +1082,23 @@ def test_effective_execution_marks_actual_model_loras_and_overrides_in_h3_ui(
     install_h3_page(api_app, page_services, gpu=True)
     client = TestClient(api_app)
 
-    # 1. Default Balanced preset on Tela: exposes actual INT8 ConvRot model + Pika H3 Flex LoRA + field overrides.
+    # 1. Default Balanced preset on Tela: exposes actual INT8 ConvRot model + Turbo Fusion 8-step LoRA + field overrides.
     boot_state = client.get("/h3/api/boot").json()["state"]
     eff = boot_state["backend_routing"]["effective"]
     assert eff["backend"] == "tela"
     assert eff["model_file"] == "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
     assert eff["model_overridden"] is True
-    assert eff["turbo_overridden"] is True
-    assert eff["steps"] == 6
-    assert eff["sampler"] == "LCM"
-    assert [l["file"] for l in eff["loras"]] == ["pika_h3_flex_fl2va_v1_bf16.safetensors"]
-    assert eff["loras"][0]["overridden"] is True
+    assert eff["turbo_overridden"] is False
+    assert eff["steps"] == 8
+    assert eff["sampler"] == "Euler"
+    assert [l["file"] for l in eff["loras"]] == ["minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors"]
+    assert eff["loras"][0]["overridden"] is False
     assert "model_profile" in eff["field_overrides"]
-    assert "turbo_variant" in eff["field_overrides"]
-    assert "steps" in eff["field_overrides"]
+    assert "turbo_variant" not in eff["field_overrides"]
+    assert "steps" not in eff["field_overrides"]
     assert "video_decoder" in eff["field_overrides"]
     assert "Official INT8 ConvRot" in boot_state["summary"]
-    assert "pika_h3_flex_fl2va_v1_bf16.safetensors" in boot_state["summary"]
-    assert "6 steps (LCM · Tela)" in boot_state["summary"]
+    assert "minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors" in boot_state["summary"]
 
     # 2. Ref2VA with a visual reference on Balanced + Tela includes CodecOPSD Ref2VA LoRA.
     from h3_app.storyboard.model import request_defaults
@@ -1118,7 +1117,7 @@ def test_effective_execution_marks_actual_model_loras_and_overrides_in_h3_ui(
     ref_eff = ref_routing["effective"]
     assert ref_eff["model_file"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
     assert [l["file"] for l in ref_eff["loras"]] == [
-        "pika_h3_flex_ref2va_v1_bf16.safetensors",
+        "minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors",
         "codecopsd_minimax_h3_ref2va.safetensors",
     ]
 

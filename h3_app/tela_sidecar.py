@@ -2,9 +2,8 @@
 
 Implements Option B (Hybrid Sidecar: `tela serve` + ComfyUI) scoped specifically to
 MiniMax H3 (`T2VA`, `FL2VA`, `Ref2VA`) on RTX PRO 6000 (`gpu_profile() == "default"`):
-  1. Switches `Balanced` preset Turbo routing on Tela to `Pika H3 Flex (6-step)` (`:fold`),
-     which loads 100% of video + audio LoRA tensors cleanly in Tela with 2-stage native
-     latent upscaling (6 Stage-1 LCM steps + 2 Stage-2 LCM refine steps at `denoise=0.571429`).
+  1. Uses the same Turbo adapter as ComfyUI (including `LightX2V Turbo Fusion v1.0 / 8-step Full`
+     for the `Balanced` preset) with `:fold` loading and 2-stage native latent upscaling.
   2. Builds Tela from pinned source with the `http.cpp` RAII `Grant` fix for 2-stage `Ref2VA`
      in `tela serve`, and retains automatic fallback to `tela render` CLI subprocess execution
      specifically if `tela serve` ever returns `"cannot upgrade shared ledger gate"`.
@@ -45,7 +44,6 @@ from h3_app.catalog import (
     DMAD_8STEP_LORA,
     H3_REGENERATE_MODELS,
     LARRY_TURBO,
-    LIGHTX2V_FUSION_8STEP_FULL,
     PIKA_FLEX,
     PIKA_FLEX_SIGMAS,
     SAME_REFINEMENT_LORA,
@@ -111,7 +109,7 @@ TELA_CAPABILITIES: dict[str, tuple[str, ...]] = {
         "Conditioning modes: Text to video (T2VA), First / last frame (FL2VA), Reference media (Ref2VA: up to 9 images, 3 videos, 3 audios)",
         "Storyboard: Opening, Fresh cut (Start fresh), AND 'Continues scene N' (22/39/56-frame overlap continuation via native Tela --extend; ~2.5×–2.8× faster on RTX PRO 6000)",
         "Base models: Quality & Speed (run via Official INT8 ConvRot), Singularity v1.3 / V2 / V3 / V3 R32 LoRA (INT8), Original (BF16)",
-        "Sampling: Balanced Turbo (auto-switches to Pika H3 Flex 6-step LCM), LightX2V / Turbo Fusion (4/8-step), DMAD (4/8-step), Normal 25-step (with LiteCa step caching)",
+        "Sampling: LightX2V / Turbo Fusion (4/8-step, default for Balanced), Pika H3 Flex (6-step LCM), DMAD (4/8-step), PDMD (4-step), Normal 25-step (with LiteCa step caching)",
         "Features: 2-stage 2× Native Latent Upscale (BF16/FP16), automatic legacy VAE mapping (CrispVAE/TRT/LynnReal/LightVAE → native INT8 Video VAE), CodecOPSD, Silent Acting LoRA, >15 s sliding windows, and ComfyUI post-upscale / Face refine handoff",
     ),
     "comfyui_only": (
@@ -733,27 +731,6 @@ def backend_routing_context(runtime: RuntimeConfig, *, env: Mapping[str, str] | 
     return BackendRoutingContext(mode, hardware, _routing_enabled(mode, hardware, env))
 
 
-def should_switch_balanced_to_pika(
-    *,
-    preset: str | None,
-    generation_mode: str,
-    turbo_variant: str,
-    model_profile: str | None = None,
-) -> bool:
-    """True when `Balanced` preset's default Turbo adapter should switch to `Pika H3 Flex (6-step)` on Tela."""
-    raw_preset = "" if preset is None else str(preset).strip()
-    if raw_preset:
-        if raw_preset != "Balanced":
-            return False
-    elif model_profile is not None and str(model_profile).strip() not in {"", "Quality"}:
-        # Storyboard profiles omit `preset`; only `Quality` corresponds to the `Balanced` preset.
-        return False
-    if str(generation_mode).strip().lower() != "turbo":
-        return False
-    normalized = normalize_turbo_variant(turbo_variant)
-    return normalized in {LIGHTX2V_FUSION_8STEP_FULL, PIKA_FLEX}
-
-
 def _storyboard_has_continuation(storyboard: Any) -> bool:
     return storyboard is not None and any(
         getattr(storyboard, attr, None)
@@ -858,26 +835,13 @@ def _tela_compatible(request, runtime, requested_values, storyboard, remake) -> 
     if gen_mode == "turbo" and turbo_variant == LARRY_TURBO:
         return False, "Larry v4-600 EMA custom sampler uses ComfyUI"
 
-    preset = (requested_values or {}).get("preset")
-    effective_turbo = (
-        PIKA_FLEX
-        if should_switch_balanced_to_pika(
-            preset=preset,
-            generation_mode=request.sampling.generation_mode,
-            turbo_variant=turbo_variant,
-            model_profile=request.sampling.model_profile,
-        )
-        else turbo_variant
-    )
     raw_refine = str(request.finishing.latent_upscale_refine_lora or SAME_REFINEMENT_LORA).strip()
     norm_refine = (
         SAME_REFINEMENT_LORA
         if raw_refine in {"", SAME_REFINEMENT_LORA}
         else normalize_turbo_variant(raw_refine)
     )
-    allowed_refine = {SAME_REFINEMENT_LORA, effective_turbo}
-    if gen_mode == "turbo":
-        allowed_refine.add(turbo_variant)
+    allowed_refine = {SAME_REFINEMENT_LORA, turbo_variant}
     if bool(request.finishing.latent_upscale) and norm_refine not in allowed_refine:
         return False, f"Cross-adapter Stage-2 refinement LoRA ({raw_refine}) uses ComfyUI"
 
@@ -895,16 +859,6 @@ def describe_tela_adaptations(
     if _storyboard_has_continuation(storyboard):
         overlap = max(1, int(getattr(storyboard, "continuation_frames", 39) or 39))
         notes.append(f"Continues previous scene via Tela --extend ({overlap}f overlap)")
-    preset = (requested_values or {}).get("preset")
-    gen_mode = str(request.sampling.generation_mode).strip()
-    turbo_variant = normalize_turbo_variant(request.sampling.turbo_variant)
-    if should_switch_balanced_to_pika(
-        preset=preset,
-        generation_mode=gen_mode,
-        turbo_variant=turbo_variant,
-        model_profile=request.sampling.model_profile,
-    ):
-        notes.append("Balanced Turbo → Pika H3 Flex (6-step LCM)")
     profile_label = str(request.sampling.model_profile).strip()
     if profile_label in {"Quality", "Speed"}:
         notes.append(f"{profile_label} base → Official INT8 ConvRot DiT")
@@ -996,18 +950,10 @@ def resolve_effective_execution(
     model_spec = MODEL_SPECS.get(ckpt_key)
     model_file = model_spec.local_name if model_spec is not None else ckpt_key
 
-    preset = (requested_values or {}).get("preset")
     gen_mode = str(request.sampling.generation_mode).strip()
     is_turbo = gen_mode.lower() == "turbo" or is_baked_turbo_profile(profile_label)
-    requested_turbo = normalize_turbo_variant(request.sampling.turbo_variant)
-    switched_to_pika = use_tela and should_switch_balanced_to_pika(
-        preset=preset,
-        generation_mode=gen_mode,
-        turbo_variant=requested_turbo,
-        model_profile=profile_label,
-    )
-    effective_turbo = PIKA_FLEX if switched_to_pika else requested_turbo
-    turbo_overridden = bool(is_turbo and switched_to_pika and effective_turbo != requested_turbo)
+    effective_turbo = normalize_turbo_variant(request.sampling.turbo_variant)
+    turbo_overridden = False
 
     loras: list[dict[str, Any]] = []
     if is_turbo:
@@ -1045,20 +991,14 @@ def resolve_effective_execution(
             "overridden": False,
         })
 
-    effective_steps = 6 if switched_to_pika else int(request.sampling.steps)
+    effective_steps = int(request.sampling.steps)
     effective_sampler = "LCM" if (is_turbo and effective_turbo == PIKA_FLEX) else "Euler"
-    effective_scheduler = "simple" if switched_to_pika else str(request.sampling.scheduler)
+    effective_scheduler = str(request.sampling.scheduler)
 
     field_overrides: dict[str, str] = {}
     if use_tela:
         if model_overridden:
             field_overrides["model_profile"] = f"Tela uses Official INT8 ConvRot ({model_file})"
-        if turbo_overridden:
-            field_overrides["turbo_variant"] = f"Tela uses {PIKA_FLEX}"
-        if switched_to_pika and int(request.sampling.steps) != 6:
-            field_overrides["steps"] = "Tela uses 6 steps (Pika LCM)"
-        if switched_to_pika and str(request.sampling.scheduler).strip().lower() != "simple":
-            field_overrides["scheduler"] = "Tela uses simple (Pika LCM)"
         if (
             bool(request.output.use_trt_vae)
             or bool(request.output.use_lynnreal_vae)
