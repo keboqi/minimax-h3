@@ -17,8 +17,7 @@ from h3_app.tela_sidecar import (
     H3_BACKEND_CHOICES,
     TELA_CAPABILITIES,
     describe_h3_backend_routing,
-    get_h3_backend_mode,
-    tela_hardware_available,
+    backend_routing_context,
 )
 
 MODE_NAMES = {sb.TEXT: "text only", sb.FRAMES: "picture frames", sb.REFERENCES: "references"}
@@ -149,7 +148,7 @@ def _previous_ending_url(storyboard_id: str, scene_id: str, prev_take_id: str) -
             + urlencode({"take": prev_take_id}))
 
 
-def _scene_backend_routing(board: dict[str, Any], index: int, runtime: Any) -> dict[str, Any] | None:
+def _scene_backend_routing(board: dict[str, Any], index: int, runtime: Any, routing) -> dict[str, Any] | None:
     scene = board["scenes"][index]
     if sb.is_media(scene):
         return None
@@ -163,8 +162,7 @@ def _scene_backend_routing(board: dict[str, Any], index: int, runtime: Any) -> d
             continuation_frames=int(scene.get("overlap", sb.model.DEFAULT_OVERLAP)),
             tela_continuation_video="preview.mp4" if flow else None,
         )
-        rt = runtime if runtime is not None else RuntimeConfig.from_environment(Path(__file__).resolve().parents[2])
-        info = describe_h3_backend_routing(req, rt, requested_values=values, storyboard=preview_graph)
+        info = describe_h3_backend_routing(req, runtime, requested_values=values, storyboard=preview_graph, context=routing)
         return {
             "mode": info["mode"],
             "active_backend": info["active_backend"],
@@ -178,7 +176,7 @@ def _scene_backend_routing(board: dict[str, Any], index: int, runtime: Any) -> d
 
 
 def _scene(storyboard_id, board, index, states, continuations, *, start_seconds: float, added_raw: float,
-           can_reshape: bool, diagnostics: list[dict[str, Any]] | None = None, runtime: Any = None) -> dict[str, Any]:
+           can_reshape: bool, diagnostics: list[dict[str, Any]] | None = None, runtime, routing) -> dict[str, Any]:
     scene = board["scenes"][index]
     media = sb.scene_media(scene)
     flow = sb.flows_from_previous(board, index)
@@ -239,7 +237,7 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "silent_acting": bool(scene.get("silent_acting", False)),
         "silent_acting_strength": round(float(scene.get("silent_acting_strength", DEFAULT_SILENT_ACTING_STRENGTH)), 2),
         "mode": media["mode"], "runs_as": sb.runs_as(board, index), "effective_mode": spec["h3_mode"], "state": state,
-        "backend_routing": _scene_backend_routing(board, index, runtime),
+        "backend_routing": _scene_backend_routing(board, index, runtime, routing),
         "state_label": "Needs input" if state == sb.DRAFT and own else sb.STATE_NAMES[state],
         "previous_done": (not flow) or states[index - 1] == sb.DONE,
         "summary": scene_summary(board, index), "context": _context(board, index, flow),
@@ -324,6 +322,7 @@ def _video(storyboard_id, board, index, can_reshape) -> dict[str, Any] | None:
 
 def board_payload(storyboard_id: str, board: dict[str, Any], *, runtime: Any = None) -> dict[str, Any]:
     rt = runtime if runtime is not None else RuntimeConfig.from_environment(Path(__file__).resolve().parents[2])
+    routing = backend_routing_context(rt)
     states = sb.scene_states(board)
     validation = sb.validate_board(board, allow_draft_prompts=True, include_media_review=False, check_files=False)
     by_scene = validation["by_scene"]
@@ -340,14 +339,14 @@ def board_payload(storyboard_id: str, board: dict[str, Any], *, runtime: Any = N
         sid = board["scenes"][index]["id"]
         scenes.append(_scene(storyboard_id, board, index, states, continuations,
                              start_seconds=elapsed, added_raw=added, can_reshape=can_reshape,
-                             diagnostics=by_scene.get(sid, ()), runtime=rt))
+                             diagnostics=by_scene.get(sid, ()), runtime=rt, routing=routing))
         elapsed += added
     done = states.count(sb.DONE)
-    tela_avail, tela_hw_reason = tela_hardware_available(rt)
+    tela_avail, tela_hw_reason = routing.hardware
     return {
         "id": storyboard_id, "name": board["name"], "settings": sb.profile_summary(board["profile"]),
         "h3_backend": {
-            "mode": get_h3_backend_mode(rt),
+            "mode": routing.mode,
             "choices": [{"label": label, "value": val} for label, val in H3_BACKEND_CHOICES],
             "tela_available": tela_avail,
             "hardware_note": tela_hw_reason,

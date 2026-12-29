@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import replace
 import inspect
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ from h3_app import catalog, tela_sidecar
 from h3_app.config import RuntimeConfig
 from h3_app.generation.construct_graph import StoryboardGraph
 from h3_app.generation.requests import H3Request
-from h3_app.provenance import read_snapshot
+from h3_app.provenance import read_snapshot, write_snapshot
 from h3_app.remake import RemakeGraph, SWAP
 import h3_models
 import h3_requirements
@@ -367,11 +368,24 @@ def test_balanced_preset_switches_to_pika_flex_and_builds_2stage_int8_plan(
             postprocess="None",
             progress=lambda *a, **kw: None,
         )
-        updates = list(app.generate(**kwargs))
+        with patch("h3_app.generation.h3.write_snapshot", wraps=write_snapshot) as save:
+            updates = list(app.generate(**kwargs))
+        save.assert_called_once()
+        assert "unload_prompt_rewriter" not in fake_server.render.call_args.kwargs
+        snap = read_snapshot(rendered_mp4)
+        dense_updates = list(app.generate(**{**kwargs, "attention_mode": "Kitchen"}))
+        assert "(Tela)" in dense_updates[-1].status
 
     assert not submit_mock.called
-    assert len(captured_plans) == 1
-    plan = captured_plans[0]
+    plan, dense = captured_plans
+    assert dense.server_key == plan.server_key
+    assert not dense.spark_on
+    assert [o for o in dense.http_video_payload()["options"] if o.startswith("spark")] == ["spark=off"]
+    cli = dense.cli_render_command(fake_bin, rendered_mp4)
+    assert cli[cli.index("--spark") + 1] == "off"
+    assert "--spark-min-rows" not in cli
+    assert read_snapshot(rendered_mp4)["settings"]["attention_mode"] == "Tela Dense FP4"
+
     assert plan.model_filename == "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
     assert plan.sampler == "lcm"
     assert plan.steps == 6
@@ -391,13 +405,18 @@ def test_balanced_preset_switches_to_pika_flex_and_builds_2stage_int8_plan(
     assert plan.server_key.vae_dec_quant == "int8"
     assert plan.server_key.video_vae == MODELS.video_vae_int8
     assert plan.server_key.attn_fp4 is True
-    assert plan.server_key.spark_on is True
-    assert plan.server_key.spark_min_rows == 8192
+    assert plan.spark_on
+    assert "--spark" not in plan.server_key.cli_args()
+    opts = plan.http_video_payload()["options"]
+    assert "spark=on" in opts and "spark-min-rows=8192" in opts
+    cli = plan.cli_render_command(fake_bin, rendered_mp4)
+    assert cli.count("--spark") == 1 and cli[cli.index("--spark") + 1] == "on"
+    assert cli[cli.index("--spark-min-rows") + 1] == "8192"
     assert (plan.server_key.video_codec, plan.server_key.video_preset) == ("h264_nvenc", "p4")
     assert "Completed" in updates[-1].status
     assert "(Tela)" in updates[-1].status
 
-    snap = read_snapshot(rendered_mp4)
+    assert snap["settings"]["attention_mode"] == "Tela Spark FP4"
     assert snap["backend"] == "tela"
     assert snap["backend_mode"] == "tela_serve"
     assert snap["sampling_profile"]["name"] == catalog.PIKA_FLEX
@@ -424,8 +443,6 @@ def test_2stage_ref2va_tela_serve_and_automatic_cli_fallback_on_ledger_gate_bug(
         text_quant="nvfp4a8",
         vae_dec_quant="int8",
         attn_fp4=True,
-        spark_on=True,
-        spark_min_rows=8192,
         video_codec="h264_nvenc",
         video_preset="p4",
     )
@@ -462,7 +479,11 @@ def test_2stage_ref2va_tela_serve_and_automatic_cli_fallback_on_ledger_gate_bug(
 
     # Case 1: Patched `tela serve` completes 2-stage Ref2VA directly over `/v1/videos`.
     srv = tela_sidecar.ManagedTelaServer(runtime, port=18192)
-    monkeypatch.setattr(srv, "ensure_started", lambda *_a, **_kw: fake_bin)
+    monkeypatch.setattr(tela_sidecar, "prepare_tela_runtime", lambda *_a, **_kw: fake_bin)
+    monkeypatch.setattr(srv, "health", lambda **_kw: {"ready": True})
+    launch = MagicMock()
+    launch.return_value.poll.return_value = None
+    monkeypatch.setattr(tela_sidecar.subprocess, "Popen", launch)
     monkeypatch.setattr(tela_sidecar, "release_comfy_vram_for_tela", lambda *_a, **_kw: None)
 
     srv._session = MagicMock()
@@ -474,17 +495,23 @@ def test_2stage_ref2va_tela_serve_and_automatic_cli_fallback_on_ledger_gate_bug(
     ]
     srv._session.delete.return_value = _fake_http_response(200, {"deleted": True})
 
-    gen = srv.render(
-        plan,
-        started=0.0,
-        timings=StageTimings("test", 0.0, "init"),
-        progress=lambda *a, **kw: None,
-    )
-    try:
-        while True:
-            next(gen)
-    except StopIteration as stop:
-        out_path, vid_id, mode = stop.value
+    def render(server, render_plan):
+        updates = server.render(
+            render_plan,
+            started=0.0,
+            timings=StageTimings("test", 0.0, "init"),
+            progress=lambda *a, **kw: None,
+        )
+        try:
+            while True:
+                next(updates)
+        except StopIteration as done:
+            return done.value
+
+    out_path, vid_id, mode = render(srv, plan)
+    cmd = launch.call_args.args[0]
+    assert cmd[cmd.index("--checkpoint") + 1] == plan.model_filename
+    assert "--spark" not in cmd
     assert mode == "tela_serve"
     assert vid_id == "vid_ref_ok"
     assert out_path.read_bytes() == b"mp4-from-patched-serve"
@@ -517,24 +544,13 @@ def test_2stage_ref2va_tela_serve_and_automatic_cli_fallback_on_ledger_gate_bug(
             Path(cmd[out_idx]).write_bytes(b"mp4-from-cli-fallback")
             self.returncode = 0
             self.pid = 43210
-            self.stdout = MagicMock()
-            self.stdout.read.return_value = "render done\n"
+            kwargs["stdout"].write(b"progress\n" * 20000)
 
         def poll(self):
             return 0
 
     monkeypatch.setattr(tela_sidecar.subprocess, "Popen", FakeCliPopen)
-    gen2 = srv2.render(
-        plan,
-        started=0.0,
-        timings=StageTimings("test-fallback", 0.0, "init"),
-        progress=lambda *a, **kw: None,
-    )
-    try:
-        while True:
-            next(gen2)
-    except StopIteration as stop2:
-        out_path2, vid_id2, mode2 = stop2.value
+    out_path2, vid_id2, mode2 = render(srv2, plan)
     assert mode2 == "tela_cli_fallback"
     assert vid_id2.startswith("tela_cli_")
     assert free_called == [True]
@@ -543,6 +559,36 @@ def test_2stage_ref2va_tela_serve_and_automatic_cli_fallback_on_ledger_gate_bug(
     assert "--checkpoint" in captured_cli_cmd
     assert "--ref" in captured_cli_cmd
     assert "codecopsd_minimax_h3_ref2va.safetensors:1:ref" in captured_cli_cmd
+
+    # The same bug can be reported immediately, before the server assigns a job ID.
+    srv2._session.post.return_value = _fake_http_response(500, {"error": "cannot upgrade shared ledger gate"})
+    audio = tmp_path / "audio.mp3"
+    convert = MagicMock(return_value=audio)
+    monkeypatch.setattr(srv2, "_convert_video_to_mp3", convert)
+    audio_out, _, audio_mode = render(srv2, replace(plan, result_format="Audio"))
+    assert audio_out == audio
+    assert audio_mode == "tela_cli_fallback"
+    convert.assert_called_once()
+
+    with pytest.raises(tela_sidecar.H3Error, match="rejected video request"):
+        render(srv2, replace(plan, is_two_stage_ref2va=False))
+    assert free_called == [True, True]
+
+    srv._session.post.return_value = _fake_http_response(202, {})
+    with pytest.raises(tela_sidecar.H3Error, match="without a video ID"):
+        render(srv, plan)
+    srv._session.post.return_value = _fake_http_response(202, {"id": "empty"})
+    srv._session.get.side_effect = [
+        _fake_http_response(200, {"status": "completed"}),
+        _fake_http_response(200, content=b""),
+    ]
+    with pytest.raises(tela_sidecar.H3Error, match="empty video"):
+        render(srv, plan)
+    assert not list(runtime.output_dir.rglob("*.partial"))
+    srv._session.delete.assert_called_with("http://127.0.0.1:18192/v1/videos/empty", timeout=5.0)
+    launch.assert_called_once()
+    launch.return_value.poll.return_value = 0
+    srv.stop()
 
 
 def test_exclusive_vram_handoff_no_coresidency(
@@ -738,7 +784,13 @@ def test_storyboard_fresh_and_continuing_scenes_run_on_tela_and_backend_mode_swi
     from h3_ui.storyboard.payload import board_payload
 
     board_doc = sb_service.load("owner-1", board_id)
-    payload = board_payload(board_id, board_doc, runtime=runtime)
+    with (
+        patch.object(tela_sidecar, "get_h3_backend_mode", wraps=tela_sidecar.get_h3_backend_mode) as mode,
+        patch.object(tela_sidecar, "tela_hardware_available", wraps=tela_sidecar.tela_hardware_available) as probe,
+    ):
+        payload = board_payload(board_id, board_doc, runtime=runtime)
+    mode.assert_called_once()
+    probe.assert_called_once()
     assert payload["h3_backend"]["mode"] == "auto"
     assert payload["h3_backend"]["tela_scenes"] == 2
     assert payload["h3_backend"]["comfy_scenes"] == 1

@@ -40,7 +40,6 @@ import requests
 
 from h3_app import gpu_runtime
 from h3_app.catalog import (
-    DEFAULT_PRESET,
     DMAD_4STEP_LORA,
     DMAD_8STEP_LORA,
     H3_REGENERATE_MODELS,
@@ -693,11 +692,17 @@ def tela_routing_enabled(
     mode = get_h3_backend_mode(runtime, env=env)
     if mode == H3_BACKEND_COMFYUI:
         return False, "Backend set to ComfyUI"
+    return _routing_enabled(mode, tela_hardware_available(runtime, env=env), env)
+
+
+def _routing_enabled(mode, hardware, env):
+    if mode == H3_BACKEND_COMFYUI:
+        return False, "Backend set to ComfyUI"
     source = os.environ if env is None else env
     raw = str(source.get("H3_TELA_ENABLED", "auto")).strip().lower()
     if raw in _FALSY and mode != H3_BACKEND_TELA:
         return False, "H3_TELA_ENABLED is disabled"
-    avail, reason = tela_hardware_available(runtime, env=env)
+    avail, reason = hardware
     if avail:
         return True, reason
     if mode == H3_BACKEND_TELA:
@@ -707,6 +712,21 @@ def tela_routing_enabled(
         if profile == "default" or allow_any_gpu:
             return True, "Backend explicitly set to Tela"
     return False, reason
+
+
+@dataclass(frozen=True)
+class BackendRoutingContext:
+    """One preference and hardware snapshot per request or storyboard refresh."""
+
+    mode: str
+    hardware: tuple[bool, str]
+    enabled: tuple[bool, str]
+
+
+def backend_routing_context(runtime: RuntimeConfig, *, env: Mapping[str, str] | None = None) -> BackendRoutingContext:
+    mode = get_h3_backend_mode(runtime, env=env)
+    hardware = tela_hardware_available(runtime, env=env)
+    return BackendRoutingContext(mode, hardware, _routing_enabled(mode, hardware, env))
 
 
 def should_switch_balanced_to_pika(
@@ -785,6 +805,10 @@ def can_route_to_tela(
     enabled, reason = tela_routing_enabled(runtime, env=env)
     if not enabled:
         return False, reason
+    return _tela_compatible(request, runtime, requested_values, storyboard, remake)
+
+
+def _tela_compatible(request, runtime, requested_values, storyboard, remake) -> tuple[bool, str]:
     if remake is not None:
         return False, "Viggle Remake uses ComfyUI Remake nodes"
     if _storyboard_has_continuation(storyboard):
@@ -902,66 +926,39 @@ def describe_h3_backend_routing(
     storyboard_outputs: dict[str, str] | None = None,
     remake: Any = None,
     env: Mapping[str, str] | None = None,
+    context: BackendRoutingContext | None = None,
 ) -> dict[str, Any]:
-    """Return structured routing and capability telemetry for MiniMax H3 & Storyboard UIs."""
-    mode = get_h3_backend_mode(runtime, env=env)
-    hw_ok, hw_reason = tela_hardware_available(runtime, env=env)
-    eligible, reason = can_route_to_tela(
-        request,
-        runtime,
-        requested_values=requested_values,
-        storyboard=storyboard,
-        storyboard_outputs=storyboard_outputs,
-        remake=remake,
-        env=env,
-    )
-    if mode == H3_BACKEND_COMFYUI:
-        return {
-            "mode": mode,
-            "active_backend": H3_BACKEND_COMFYUI,
-            "blocked": False,
-            "tela_available": hw_ok,
-            "headline": "ComfyUI (selected)",
-            "reason": "Backend manually set to ComfyUI.",
-            "adaptations": [],
-            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
-        }
+    """Describe the backend using the same eligibility rules as generation."""
+    context = context or backend_routing_context(runtime, env=env)
+    mode = context.mode
+    hw_ok, hw_reason = context.hardware
+    eligible, reason = context.enabled
     if eligible:
-        adaptations = describe_tela_adaptations(
-            request,
-            requested_values=requested_values,
-            storyboard=storyboard,
-        )
-        detail = " · ".join(adaptations) if adaptations else "Native sm_120 C++/CUDA execution"
-        return {
-            "mode": mode,
-            "active_backend": H3_BACKEND_TELA,
-            "blocked": False,
-            "tela_available": True,
-            "headline": "Tela C++ sidecar",
-            "reason": detail,
-            "adaptations": adaptations,
-            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
-        }
-    if mode == H3_BACKEND_TELA:
-        return {
-            "mode": mode,
-            "active_backend": H3_BACKEND_TELA,
-            "blocked": True,
-            "tela_available": hw_ok,
-            "headline": "Incompatible with Tela-only mode",
-            "reason": f"{reason}. Switch Backend to Auto or ComfyUI, or change that setting.",
-            "adaptations": [],
-            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
-        }
+        eligible, reason = _tela_compatible(request, runtime, requested_values, storyboard, remake)
+    blocked = mode == H3_BACKEND_TELA and not eligible
+    adaptations = []
+    if mode == H3_BACKEND_COMFYUI:
+        headline = "ComfyUI (selected)"
+        reason = "Backend manually set to ComfyUI."
+    elif eligible:
+        headline = "Tela C++ sidecar"
+        adaptations = describe_tela_adaptations(request, requested_values=requested_values, storyboard=storyboard)
+        reason = " · ".join(adaptations) if adaptations else "Native sm_120 C++/CUDA execution"
+    elif blocked:
+        headline = "Incompatible with Tela-only mode"
+        reason = f"{reason}. Switch Backend to Auto or ComfyUI, or change that setting."
+    else:
+        headline = "ComfyUI (auto fallback)" if hw_ok else "ComfyUI"
+        if not hw_ok:
+            reason = hw_reason
     return {
         "mode": mode,
-        "active_backend": H3_BACKEND_COMFYUI,
-        "blocked": False,
-        "tela_available": hw_ok,
-        "headline": "ComfyUI (auto fallback)" if hw_ok else "ComfyUI",
-        "reason": reason if hw_ok else hw_reason,
-        "adaptations": [],
+        "active_backend": H3_BACKEND_TELA if eligible or blocked else H3_BACKEND_COMFYUI,
+        "blocked": blocked,
+        "tela_available": hw_ok or eligible,
+        "headline": headline,
+        "reason": reason,
+        "adaptations": adaptations,
         "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
     }
 
@@ -1043,8 +1040,6 @@ class TelaServerKey:
     text_quant: str
     vae_dec_quant: str
     attn_fp4: bool
-    spark_on: bool
-    spark_min_rows: int
     video_codec: str
     video_preset: str
 
@@ -1069,10 +1064,6 @@ class TelaServerKey:
             args.extend(["--video-vae-decode", self.video_vae_decode])
         if self.attn_fp4:
             args.extend(["--quant", "attn=fp4"])
-        if self.spark_on:
-            args.extend(["--spark", "on", "--spark-min-rows", str(self.spark_min_rows)])
-        else:
-            args.extend(["--spark", "off"])
         if self.video_codec:
             args.extend(["--video-codec", self.video_codec])
         if self.video_preset:
@@ -1100,6 +1091,10 @@ class TelaRenderPlan:
     result_format: str
     output_prefix: str | None = None
     is_two_stage_ref2va: bool = False
+
+    @property
+    def spark_on(self) -> bool:
+        return "spark=on" in self.options
 
     def http_video_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1263,6 +1258,12 @@ def build_tela_render_plan(
 
     attn_label = str(prepared.plan.effective.sampling.attention_mode).strip().lower()
     spark_on = attn_label not in {"kitchen", "pytorch", "dense"}
+    # Tela 0.6.1 only inherits family-specific serve options after a successful
+    # startup probe. Make the job authoritative, including an explicit dense
+    # override, and reuse the same options for the CLI fallback.
+    options.append("spark=on" if spark_on else "spark=off")
+    if spark_on:
+        options.append("spark-min-rows=8192")
     is_rtx_default = gpu_profile() == "default"
     use_nvenc = is_rtx_default and has_encoder("h264_nvenc")
     server_key = TelaServerKey(
@@ -1275,8 +1276,6 @@ def build_tela_render_plan(
         text_quant=text_quant,
         vae_dec_quant=vae_dec_quant,
         attn_fp4=is_rtx_default,
-        spark_on=spark_on,
-        spark_min_rows=8192,
         video_codec="h264_nvenc" if use_nvenc else "libx264",
         video_preset="p4" if use_nvenc else libx264_preset("fast"),
     )
@@ -1479,7 +1478,9 @@ class ManagedTelaServer:
                 pass
         return env
 
-    def ensure_started(self, server_key: TelaServerKey, *, report: Callable[[str], None] = lambda _m: None) -> Path:
+    def ensure_started(
+        self, server_key: TelaServerKey, *, checkpoint: str, report: Callable[[str], None] = lambda _m: None,
+    ) -> Path:
         """Start (or restart on engine-flag change) `tela serve --start-free`."""
         if is_cpu_only():
             raise H3Error(CPU_ONLY_MESSAGE)
@@ -1506,6 +1507,10 @@ class ManagedTelaServer:
                 f"127.0.0.1:{self.port}",
                 "--allow-local-paths",
                 "--start-free",
+                # Probe the first job's H3 family instead of Tela's bundled preset.
+                # Each HTTP job still selects its own checkpoint.
+                "--checkpoint",
+                checkpoint,
                 "--offline",
                 "--work-dir",
                 str(work_dir),
@@ -1682,9 +1687,7 @@ class ManagedTelaServer:
         cmd = plan.cli_render_command(binary, pending)
         popen_kwargs: dict[str, Any] = {
             "cwd": str(binary.parent.parent),
-            "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
-            "text": True,
             "env": self._child_env(binary),
         }
         if os.name == "posix":
@@ -1692,39 +1695,31 @@ class ManagedTelaServer:
         elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-        deadline = time.monotonic() + float(self.runtime.generation_timeout)
-        try:
-            while proc.poll() is None:
-                try:
+        # A PIPE drained only after poll() can stall a verbose render indefinitely.
+        with tempfile.TemporaryFile() as log:
+            proc = subprocess.Popen(cmd, stdout=log, **popen_kwargs)
+            try:
+                deadline = time.monotonic() + float(self.runtime.generation_timeout)
+                while proc.poll() is None:
                     check_cancelled()
-                except JobCancelled:
+                    if time.monotonic() >= deadline:
+                        raise H3Error(
+                            f"Tela CLI generation timed out after {self.runtime.generation_timeout:.0f} seconds"
+                        )
+                    time.sleep(TELA_POLL_INTERVAL_S)
+                if proc.returncode != 0:
+                    log.seek(max(0, log.seek(0, os.SEEK_END) - 65536))
+                    output_log = log.read().decode("utf-8", errors="replace")
+                    tail = "\n".join(ANSI_RE.sub("", output_log).strip().splitlines()[-20:])
+                    raise H3Error(f"Tela render CLI failed (exit {proc.returncode}):\n{tail}")
+                if not pending.is_file() or not pending.stat().st_size:
+                    raise H3Error("Tela render CLI completed, but no output MP4 was written.")
+                pending.replace(target_mp4)
+                return target_mp4
+            finally:
+                if proc.poll() is None:
                     self._terminate_subprocess(proc)
-                    pending.unlink(missing_ok=True)
-                    raise
-                if time.monotonic() >= deadline:
-                    self._terminate_subprocess(proc)
-                    pending.unlink(missing_ok=True)
-                    raise H3Error(
-                        f"Tela CLI generation timed out after {self.runtime.generation_timeout:.0f} seconds"
-                    )
-                time.sleep(TELA_POLL_INTERVAL_S)
-            output_log = (proc.stdout.read() if proc.stdout else "") or ""
-            if proc.returncode != 0:
                 pending.unlink(missing_ok=True)
-                tail = "\n".join(ANSI_RE.sub("", output_log).strip().splitlines()[-20:])
-                raise H3Error(f"Tela render CLI failed (exit {proc.returncode}):\n{tail}")
-            if not pending.is_file():
-                raise H3Error("Tela render CLI completed, but no output MP4 was written.")
-            pending.replace(target_mp4)
-            return target_mp4
-        finally:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            pending.unlink(missing_ok=True)
 
     @staticmethod
     def _terminate_subprocess(proc: subprocess.Popen) -> None:
@@ -1765,13 +1760,38 @@ class ManagedTelaServer:
             self.runtime,
             unload_prompt_rewriter=unload_prompt_rewriter,
         )
-        binary = self.ensure_started(plan.server_key)
+        binary = self.ensure_started(plan.server_key, checkpoint=plan.model_filename)
         job = CURRENT_JOB.get()
         token = uuid.uuid4().hex
         if job is not None:
             job.output_token = token
 
         target_mp4 = self._target_video_path(plan, token)
+        video_id = yield from self._render_http(
+            plan, target_mp4, started=started, timings=timings, progress=progress,
+        )
+        mode = "tela_serve"
+        if video_id is None:
+            check_cancelled()
+            target_mp4 = yield from self._run_cli_fallback(
+                binary, plan, target_mp4, started=started, timings=timings, progress=progress,
+            )
+            video_id = f"tela_cli_{token[:8]}"
+            mode = "tela_cli_fallback"
+        output = self._convert_video_to_mp3(target_mp4, token) if plan.result_format == "Audio" else target_mp4
+        return output, video_id, mode
+
+    def _render_http(
+        self,
+        plan: TelaRenderPlan,
+        target_mp4: Path,
+        *,
+        started: float,
+        timings: StageTimings,
+        progress: Callable[..., Any],
+    ) -> Generator[GenerationUpdate, None, str | None]:
+        """Return the saved video ID, or None only for the two-stage ledger bug."""
+        job = CURRENT_JOB.get()
         payload = plan.http_video_payload()
         timings.transition("Submitting to Tela sidecar")
         resp = self._session.post(
@@ -1786,19 +1806,12 @@ class ManagedTelaServer:
                 err_body = None
             err_msg = _extract_tela_error(err_body, resp.text.strip()[:500])
             if LEDGER_GATE_BUG_SUBSTRING in err_msg and plan.is_two_stage_ref2va:
-                video_out = yield from self._run_cli_fallback(
-                    binary, plan, target_mp4, started=started, timings=timings, progress=progress
-                )
-                final_out = (
-                    self._convert_video_to_mp3(video_out, token)
-                    if plan.result_format == "Audio"
-                    else video_out
-                )
-                return final_out, f"tela_cli_{token[:8]}", "tela_cli_fallback"
+                return None
             raise H3Error(f"Tela sidecar rejected video request (HTTP {resp.status_code}): {err_msg}")
 
-        created = resp.json()
-        video_id = str(created.get("id") or f"vid_{token[:8]}")
+        video_id = str(resp.json().get("id") or "").strip()
+        if not video_id:
+            raise H3Error("Tela accepted the request without a video ID.")
         timings.label = f"Tela job {video_id}"
         timings.transition("Generating video and audio (Tela)")
         progress(0, desc="Queued in Tela sidecar")
@@ -1857,15 +1870,7 @@ class ManagedTelaServer:
                 except requests.RequestException:
                     pass
                 if LEDGER_GATE_BUG_SUBSTRING in err_msg and plan.is_two_stage_ref2va:
-                    video_out = yield from self._run_cli_fallback(
-                        binary, plan, target_mp4, started=started, timings=timings, progress=progress
-                    )
-                    final_out = (
-                        self._convert_video_to_mp3(video_out, token)
-                        if plan.result_format == "Audio"
-                        else video_out
-                    )
-                    return final_out, f"tela_cli_{token[:8]}", "tela_cli_fallback"
+                    return None
                 raise H3Error(f"Tela generation failed: {err_msg}")
 
             time.sleep(TELA_POLL_INTERVAL_S)
@@ -1892,6 +1897,8 @@ class ManagedTelaServer:
                         check_cancelled()
                         if chunk:
                             handle.write(chunk)
+            if not pending.stat().st_size:
+                raise H3Error(f"Tela returned an empty video for {video_id}.")
             pending.replace(target_mp4)
         finally:
             pending.unlink(missing_ok=True)
@@ -1899,13 +1906,7 @@ class ManagedTelaServer:
                 self._session.delete(f"{self.base_url}/v1/videos/{video_id}", timeout=5.0)
             except requests.RequestException:
                 pass
-
-        final_out = (
-            self._convert_video_to_mp3(target_mp4, token)
-            if plan.result_format == "Audio"
-            else target_mp4
-        )
-        return final_out, video_id, "tela_serve"
+        return video_id
 
 
 _TELA_SERVER: ManagedTelaServer | None = None
