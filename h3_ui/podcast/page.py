@@ -1303,6 +1303,311 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "status": status,
         }
 
+    @app.post(f"{API}/project/auto-produce", include_in_schema=False)
+    @guarded
+    def auto_produce_route(id: str, request: Request, body: dict = Body(default={})):
+        """Hands-free multi-stage pipeline: Voices -> Render -> Align -> Auto-Cut -> SFX -> 4-Bus Mix."""
+        owner = owner_of(request)
+        session = session_of(request)
+        st = store()
+        proj_snap = st.load(id)
+        _require_haru_target(proj_snap, "Auto-Produce")
+
+        opt_voices = bool(body.get("synthesize_voices", True))
+        opt_qc = bool(body.get("auto_qc", True))
+        opt_align = bool(body.get("align_words", True))
+        opt_auto_cut = bool(body.get("auto_cut", False))
+        opt_sfx = bool(body.get("include_sfx", True))
+        opt_mix = bool(body.get("build_mix", True))
+        writer_kw = _writer_kwargs(body)
+
+        def _do(active_run: PageRun):
+            completed_steps: list[str] = []
+            cur = st.load(id)
+            pdir = st.project_dir(id)
+
+            # 1. Script generation if episode has no chapters yet and has topic/draft notes.
+            if not (cur.get("scenes") or []):
+                topic = str(cur.get("topic_or_draft") or "").strip()
+                if not topic:
+                    raise H3Error("Add chapters or enter a topic/draft in Step 1 before running Auto-Produce.")
+                _set_run_progress(active_run.id, stage="1/6 · Planning script", current=0, total=6, percent=5)
+                active_run.status = "Planning podcast chapters & host briefs…"
+                yield active_run.status
+                with owner_context(owner):
+                    res = planner.generate_script_scenes(**_script_options({}, cur), **writer_kw)
+
+                def _apply_plan(latest: dict[str, Any]) -> None:
+                    if res.get("title"):
+                        latest["title"] = res["title"]
+                    if res.get("relationship"):
+                        latest["relationship"] = res["relationship"]
+                    _apply_parsed_speakers(latest, res.get("speakers"))
+                    latest["scenes"] = res["scenes"]
+
+                st.edit(id, _apply_plan)
+                active_run.revision += 1
+                completed_steps.append(f"Planned {len(res['scenes'])} chapters")
+                cur = st.load(id)
+
+            # 2. Voice Design for missing host presets (local GPU & non-cloud backends only).
+            is_cloud = podcast_schema.is_cloud_serving_backend((cur.get("serving") or {}).get("backend"))
+            missing_roles = [
+                r for r in ("host_a", "host_b")
+                if not str((cur.get("speakers") or {}).get(r, {}).get("preset_id") or "").strip()
+            ]
+            if opt_voices and missing_roles and not is_cloud and supports_local_gpu("voice_design"):
+                targets = _build_design_targets(cur, {"only_missing": True}, "both")
+                _set_run_progress(active_run.id, stage="2/6 · Voice Design", current=1, total=6, percent=15)
+                try:
+                    for item in targets:
+                        if active_run.stop_requested:
+                            return
+                        active_run.status = f"Synthesizing missing voice for {item['name']}…"
+                        yield active_run.status
+                        preset, _prepared = podcast_speakers.design_and_save_preset(
+                            name=item["name"],
+                            description=item["description"],
+                            preview_text=item["preview_text"],
+                            runtime=services.runtime(),
+                            engine=shared_vd.ENGINE_QWEN,
+                            language=item["language"],
+                            group="Podcast",
+                            free_gpu=services.free_gpu,
+                            hf_token=services.hf_token(),
+                            unload_after=False,
+                            report=lambda m: setattr(active_run, "status", m),
+                        )
+
+                        def _bind_voice(latest: dict[str, Any], t=item, saved=preset) -> None:
+                            spk = latest["speakers"][t["role"]]
+                            spk["preset_id"] = saved.key
+                            spk["name"] = saved.name
+
+                        st.edit(id, _bind_voice)
+                        active_run.revision += 1
+                finally:
+                    audio_tools.stop()
+                completed_steps.append(f"Synthesized {len(targets)} voice(s)")
+                cur = st.load(id)
+
+            # 3. Render pending / flagged dual-stem chapters.
+            if active_run.stop_requested:
+                return
+            tl = podcast_schema.compute_timeline(cur, pdir)
+            tl_by_id = {row["scene_id"]: row for row in tl["scenes"]}
+            pending_indices = [
+                idx for idx, sc in enumerate(cur["scenes"])
+                if not tl_by_id.get(sc["scene_id"], {}).get("rendered_stems") or bool(sc.get("needs_retake"))
+            ]
+            if pending_indices:
+                _set_run_progress(active_run.id, stage="3/6 · Dual-Stem Render", current=2, total=6, percent=30)
+                active_run.status = f"Rendering {len(pending_indices)} pending chapter(s)…"
+                yield active_run.status
+
+                def _on_scene_done(idx: int, res: dict[str, Any]) -> None:
+                    sid = res["scene_id"]
+                    fallback_sc = cur["scenes"][idx]
+
+                    def _apply_rendered(latest: dict[str, Any]) -> None:
+                        target = next((s for s in latest["scenes"] if s["scene_id"] == sid), None)
+                        if target is not None:
+                            target["duration_samples"] = res["duration_samples"]
+                            target["target_duration_s"] = res.get("target_duration_s", fallback_sc["target_duration_s"])
+                            target["guidance_scale"] = res.get("guidance_scale", fallback_sc["guidance_scale"])
+                            target["director_tweak"] = res.get("director_tweak", fallback_sc["director_tweak"])
+                            podcast_schema.reset_take_analysis(target)
+                            target["needs_retake"] = bool(res.get("needs_retake", False))
+                            if isinstance(res.get("decision"), dict):
+                                target["decision"] = res["decision"]
+                            if isinstance(res.get("take_history"), list):
+                                target["take_history"] = res["take_history"]
+                            if isinstance(res.get("render_transcript"), dict):
+                                target["render_transcript"] = res["render_transcript"]
+
+                    st.edit(id, _apply_rendered)
+                    active_run.revision += 1
+
+                haru_serving.render_dual_stem_scenes_batch(
+                    cur,
+                    pdir,
+                    pending_indices,
+                    services.runtime(),
+                    free_gpu=services.free_gpu,
+                    hf_token=services.hf_token(),
+                    auto_qc=opt_qc,
+                    on_scene_done=_on_scene_done,
+                    on_progress=lambda info: _set_run_progress(
+                        active_run.id,
+                        stage=f"3/6 · {info.get('stage') or 'Rendering'}",
+                        current=info.get("current"),
+                        total=info.get("total"),
+                        percent=30 + int(round((float(info.get("percent") or 0) / 100.0) * 30)),
+                        active_scenes=info.get("active_scenes"),
+                    ),
+                    report=lambda m: setattr(active_run, "status", m),
+                )
+                completed_steps.append(f"Rendered {len(pending_indices)} chapter(s)")
+                cur = st.load(id)
+
+            # 4. Isolated Stem Word Alignment (local GPU).
+            if active_run.stop_requested:
+                return
+            if opt_align and supports_local_gpu("dub_tools"):
+                tl = podcast_schema.compute_timeline(cur, pdir)
+                tl_by_id = {row["scene_id"]: row for row in tl["scenes"]}
+                align_indices = [
+                    idx for idx, sc in enumerate(cur["scenes"])
+                    if tl_by_id.get(sc["scene_id"], {}).get("needs_align")
+                ]
+                if align_indices:
+                    _set_run_progress(active_run.id, stage="4/6 · Stem Alignment", current=3, total=6, percent=65)
+                    for step_num, idx in enumerate(align_indices, start=1):
+                        if active_run.stop_requested:
+                            return
+                        sid = cur["scenes"][idx]["scene_id"]
+                        active_run.status = f"Aligning isolated stems for {sid} ({step_num}/{len(align_indices)})…"
+                        yield active_run.status
+                        words = post.align_scene_stems(
+                            cur,
+                            pdir,
+                            idx,
+                            services.runtime(),
+                            engine=audio_transcribe.ASR_QWEN3,
+                            free_gpu=services.free_gpu,
+                            hf_token=services.hf_token(),
+                            report=lambda m: setattr(active_run, "status", m),
+                        )
+                        sig = podcast_schema.scene_stems_signature(pdir, cur["scenes"][idx])
+
+                        def _apply_words(latest: dict[str, Any], target_sid=sid, aligned=words, s=sig) -> None:
+                            target = next((x for x in latest["scenes"] if x["scene_id"] == target_sid), None)
+                            if target is not None:
+                                target["words"] = aligned
+                                target["aligned_stems_sig"] = s
+
+                        st.edit(id, _apply_words)
+                        active_run.revision += 1
+                    completed_steps.append(f"Aligned {len(align_indices)} chapter(s)")
+                    cur = st.load(id)
+
+            # 5. Optional AI Auto-Cut.
+            if active_run.stop_requested:
+                return
+            if opt_auto_cut:
+                _set_run_progress(active_run.id, stage="5/6 · AI Auto-Cut", current=4, total=6, percent=75)
+                refined_n = 0
+                for idx, sc in enumerate(cur["scenes"]):
+                    if active_run.stop_requested:
+                        return
+                    if not (sc.get("words") or []):
+                        continue
+                    sid = sc["scene_id"]
+                    active_run.status = f"Analyzing {sid} for repeats & dead air…"
+                    yield active_run.status
+                    with owner_context(owner):
+                        proposal = podcast_refine.propose_scene_cuts(cur, idx, **writer_kw)
+                    cuts = proposal.get("cuts") or []
+                    if cuts:
+                        def _apply_cuts(latest: dict[str, Any], t_sid=sid, c_list=cuts, c_sum=proposal.get("summary") or "") -> None:
+                            t_idx = next((i for i, x in enumerate(latest["scenes"]) if x["scene_id"] == t_sid), None)
+                            if t_idx is not None:
+                                podcast_refine.apply_scene_cuts(latest, pdir, t_idx, c_list, summary=c_sum)
+
+                        st.edit(id, _apply_cuts)
+                        refined_n += 1
+                        active_run.revision += 1
+                if refined_n:
+                    completed_steps.append(f"Auto-Cut {refined_n} chapter(s)")
+                cur = st.load(id)
+
+            # 6. Optional Track 3 SFX propose + render.
+            if active_run.stop_requested:
+                return
+            if opt_sfx and supports_local_gpu("stable_audio"):
+                total_existing_cues = sum(len(sc.get("sfx_cues") or []) for sc in cur["scenes"])
+                if total_existing_cues == 0:
+                    _set_run_progress(active_run.id, stage="5/6 · Proposing SFX", current=4, total=6, percent=80)
+                    active_run.status = "Proposing adaptive Track 3 SFX cues…"
+                    yield active_run.status
+                    with owner_context(owner):
+                        sfx_res = planner.propose_sfx_cues(cur, **writer_kw)
+
+                    def _apply_sfx(latest: dict[str, Any]) -> None:
+                        _apply_scene_sfx_cues(latest, sfx_res["by_scene"])
+                        if sfx_res.get("sound_identity"):
+                            latest["sfx_identity"] = sfx_res["sound_identity"]
+
+                    st.edit(id, _apply_sfx)
+                    active_run.revision += 1
+                    cur = st.load(id)
+
+                rendered_motifs: set[str] = set()
+                sfx_rendered = 0
+                for idx, sc in enumerate(cur["scenes"]):
+                    if active_run.stop_requested:
+                        return
+                    missing = [
+                        c for c in (sc.get("sfx_cues") or [])
+                        if not podcast_schema.resolve_project_file(pdir, c["file"]).is_file()
+                    ]
+                    if not missing:
+                        continue
+                    _set_run_progress(active_run.id, stage=f"5/6 · Rendering SFX ({sc['scene_id']})", current=4, total=6, percent=86)
+                    active_run.status = f"Synthesizing {len(missing)} SFX cue(s) for {sc['scene_id']}…"
+                    yield active_run.status
+                    post.render_scene_sfx_cues(
+                        cur,
+                        pdir,
+                        idx,
+                        services.runtime(),
+                        only_missing=True,
+                        rendered_motifs=rendered_motifs,
+                        free_gpu=services.free_gpu,
+                        hf_token=services.hf_token(),
+                        report=lambda m: setattr(active_run, "status", m),
+                    )
+                    sfx_rendered += len(missing)
+                    active_run.revision += 1
+                if sfx_rendered:
+                    completed_steps.append(f"Rendered {sfx_rendered} SFX cue(s)")
+                cur = st.load(id)
+
+            # 7. Final 4-Bus Mixdown & MP3 pre-warm.
+            if active_run.stop_requested:
+                return
+            if opt_mix:
+                tl = podcast_schema.compute_timeline(cur, pdir)
+                if tl["scenes"] and all(r.get("rendered_stems") for r in tl["scenes"]):
+                    _set_run_progress(active_run.id, stage="6/6 · 4-Bus Master Mix", current=5, total=6, percent=94)
+                    active_run.status = "Building 4-Bus Stems & Stereo Master…"
+                    yield active_run.status
+                    post.build_episode_stems_and_master(cur, pdir)
+                    _prepare_mix_mp3s(pdir)
+                    completed_steps.append("Built 4-Bus Master")
+
+            _set_run_progress(active_run.id, stage="Auto-Produce complete", current=6, total=6, percent=100, active_scenes=[])
+            _persist_podcast_volume()
+            active_run.message = (
+                "Auto-Produce complete: " + " → ".join(completed_steps) + "."
+                if completed_steps
+                else "Auto-Produce checked all stages — everything is already up to date."
+            )
+            active_run.status = "Done."
+            yield active_run.status
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=id,
+            kind="auto_produce",
+            family="podcast_auto_produce",
+            values=[id],
+            status="Starting Auto-Produce pipeline…",
+            work_gen=_do,
+        )
+        return {"run": _public_run(run, id)}
+
     # --- Step 4: Isolated Stem Alignment & Track 3 SFX ---
 
     @app.post(f"{API}/project/align", include_in_schema=False)

@@ -40,6 +40,7 @@ window.H3PodcastMixer = (() => {
       _renderedSceneId: "",
       _renderedWordsSource: null,
       _activeSceneId: "",
+      _duckGain: 1.0,
     };
 
     function _currentStamp(state) {
@@ -241,24 +242,44 @@ window.H3PodcastMixer = (() => {
       if (!mixer.playing) return;
       if (!mixer.vuData) mixer.vuData = new Uint8Array(128);
       const anySolo = BUS_KEYS.some((k) => mixer.solo[k]);
+      const busRms = { a: 0, b: 0, sfx: 0, music: 0 };
       for (const k of BUS_KEYS) {
         const track = $(`bus-vu-${k}`);
         const analyser = mixer.analysers[k];
-        if (!track) continue;
         const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
+        let rms = 0;
         let litCount = 0;
-        if (analyser && !silenced && mixer.hasTrack[k]) {
+        if (analyser && typeof analyser.getByteTimeDomainData === "function" && !silenced && mixer.hasTrack[k]) {
           analyser.getByteTimeDomainData(mixer.vuData);
           let sumSq = 0;
           for (let i = 0; i < mixer.vuData.length; i++) {
             const v = (mixer.vuData[i] - 128) / 128;
             sumSq += v * v;
           }
-          const rms = Math.sqrt(sumSq / mixer.vuData.length);
+          rms = Math.sqrt(sumSq / mixer.vuData.length);
           litCount = Math.min(VU_SEGS, Math.round(rms * 36));
         }
+        busRms[k] = rms;
+        if (!track) continue;
         for (let i = 0; i < track.children.length; i++) {
           track.children[i].classList.toggle("is-lit", i < litCount);
+        }
+      }
+      // Real-time WebAudio ducking preview when Track 4 ducking is enabled in the UI.
+      const mbus = getState()?.project?.music_bus;
+      const musicGain = mixer.gains.music;
+      if (musicGain && mixer.hasTrack.music) {
+        const musicSilenced = mixer.mute.music || (anySolo && !mixer.solo.music);
+        if (!musicSilenced && mbus?.ducking) {
+          const depthDb = Math.max(0, Math.min(18, Number(mbus.duck_depth_db ?? 7.5)));
+          const speechActive = Math.max(busRms.a, busRms.b) > 0.025;
+          const targetDuck = speechActive ? 10 ** (-depthDb / 20) : 1.0;
+          const alpha = speechActive ? 0.25 : 0.08;
+          mixer._duckGain += (targetDuck - mixer._duckGain) * alpha;
+          musicGain.gain.value = mixer.vol.music * mixer._duckGain;
+        } else {
+          mixer._duckGain = 1.0;
+          musicGain.gain.value = musicSilenced ? 0 : mixer.vol.music;
         }
       }
     }
@@ -301,6 +322,8 @@ window.H3PodcastMixer = (() => {
       cancelAnimationFrame(mixer.raf);
       const playBtn = $("btn-mix-play");
       if (playBtn) playBtn.textContent = "▶";
+      const miniPlay = $("btn-mini-play");
+      if (miniPlay) miniPlay.textContent = "▶";
     }
 
     // Prime the same elements Play will use, without creating an AudioContext
@@ -467,7 +490,10 @@ window.H3PodcastMixer = (() => {
 
     function updateKaraokeAt(sec) {
       const ms = sec * 1000;
-      $("mix-clock").textContent = fmtTime(ms);
+      const clockText = fmtTime(ms);
+      $("mix-clock").textContent = clockText;
+      const miniClock = $("mini-clock");
+      if (miniClock) miniClock.textContent = clockText;
       if (mixer.durationSec > 0) {
         $("mix-scrub").value = String(Math.round((sec / mixer.durationSec) * 1000));
       }
@@ -586,6 +612,8 @@ window.H3PodcastMixer = (() => {
       mixer.buffering = false;
       mixer._lastResyncAt = performance.now();
       if (playBtn) playBtn.textContent = "❚❚";
+      const miniPlay = $("btn-mini-play");
+      if (miniPlay) miniPlay.textContent = "❚❚";
 
       const tick = () => {
         if (!mixer.playing || gen !== mixer._playGen) return;

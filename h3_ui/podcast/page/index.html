@@ -78,6 +78,11 @@
         </div>
       </details>
       <span id="save-state" class="muted small mono" role="status"></span>
+      <div class="mini-player" id="mini-player" hidden>
+        <button type="button" class="btn btn-xs btn-icon" id="btn-mini-play" aria-label="Play or pause episode mix">▶</button>
+        <span class="mono small" id="mini-clock">0:00.00</span>
+        <button type="button" class="btn btn-xs" id="btn-mini-open" title="Jump to Mix &amp; Export">Mix</button>
+      </div>
     </div>
 
     <div class="topbar-spacer"></div>
@@ -89,8 +94,30 @@
       <button type="button" class="btn btn-xs" id="btn-interrupt">Interrupt</button>
     </div>
 
-    <!-- VRAM Stage-Offload Pill + Serving Config + Planner Toggle + Next Stage CTA -->
+    <!-- Auto-Produce + VRAM Stage-Offload Pill + Serving Config -->
     <div class="topbar-group">
+      <div class="auto-split" id="auto-produce-split">
+        <button type="button" class="btn btn-small btn-primary" id="btn-auto-produce" title="Run the full production pipeline automatically (Voices → Render → Align → SFX → 4-Bus Mix)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
+          <span>Auto-Produce</span>
+        </button>
+        <details class="menu" id="auto-produce-menu">
+          <summary class="btn btn-small btn-icon" aria-label="Auto-Produce options" title="Configure Auto-Produce pipeline stages">▾</summary>
+          <div class="popover popover-auto">
+            <div class="popover-head">
+              <strong>Auto-Produce Pipeline</strong>
+              <span class="mono small muted">Hands-free</span>
+            </div>
+            <p class="small muted" style="margin:0">Runs pending stages in order and manages GPU VRAM offload automatically.</p>
+            <label class="inline-field small"><input type="checkbox" id="auto-opt-voices" checked><span>Synthesize missing host voices</span></label>
+            <label class="inline-field small"><input type="checkbox" id="auto-opt-qc" checked><span>Auto-QC &amp; retry bad takes</span></label>
+            <label class="inline-field small"><input type="checkbox" id="auto-opt-align" checked><span>Isolated stem word alignment</span></label>
+            <label class="inline-field small"><input type="checkbox" id="auto-opt-refine"><span>AI Auto-Cut (repeats &amp; dead air)</span></label>
+            <label class="inline-field small"><input type="checkbox" id="auto-opt-sfx" checked><span>Propose &amp; render Track 3 SFX</span></label>
+            <label class="inline-field small"><input type="checkbox" id="auto-opt-mix" checked><span>Build 4-Bus Stems &amp; Master</span></label>
+          </div>
+        </details>
+      </div>
       <button type="button" class="btn btn-small" id="btn-reload-volume" hidden title="Reload shared volume to pick up new renders from Studio">Reload from Studio</button>
 
       <details class="menu" id="vram-menu">
@@ -359,7 +386,12 @@
                     <button type="button" data-first="host_b" aria-pressed="false">Host B opens</button>
                   </div>
                   <button type="button" class="rail-link" id="btn-script-try-live">Test in Live →</button>
-                  <button type="button" class="btn btn-xs danger-btn" id="btn-delete-scene">Remove</button>
+                  <div class="row-gap-sm" role="group" aria-label="Chapter actions">
+                    <button type="button" class="btn btn-xs" id="btn-move-scene-up" title="Move chapter up">↑</button>
+                    <button type="button" class="btn btn-xs" id="btn-move-scene-down" title="Move chapter down">↓</button>
+                    <button type="button" class="btn btn-xs" id="btn-duplicate-scene" title="Duplicate chapter">Duplicate</button>
+                    <button type="button" class="btn btn-xs danger-btn" id="btn-delete-scene">Remove</button>
+                  </div>
                 </div>
               </div>
               <div id="script-decision-bar" class="decision-bar" hidden></div>
@@ -778,17 +810,25 @@
                     <audio id="audio-scene-b" controls class="audio-bar audio-bar-dark"></audio>
                   </div>
 
-                  <div class="stage-transport">
-                    <div class="row-gap wrap-gap">
-                      <button type="button" class="btn btn-small btn-stage-primary" id="btn-play-dual-scene">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
-                        <span>Play Both Stems Together</span>
-                      </button>
+                  <div class="stage-transport stack-xs">
+                    <div class="row-between wrap-gap">
+                      <div class="row-gap wrap-gap">
+                        <button type="button" class="btn btn-small btn-stage-primary" id="btn-play-dual-scene">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
+                          <span id="btn-play-dual-label">Play Both Stems</span>
+                        </button>
+                        <div class="seg seg-stage" role="group" aria-label="Stem monitor mode" id="render-monitor-seg">
+                          <button type="button" data-mon="both" aria-pressed="true">Both</button>
+                          <button type="button" data-mon="a" aria-pressed="false">Solo A</button>
+                          <button type="button" data-mon="b" aria-pressed="false">Solo B</button>
+                        </div>
+                        <span class="mono small stage-mint" id="render-dual-clock">0:00.00 / 0:00.00</span>
+                      </div>
                       <button type="button" class="btn btn-small btn-stage-ghost" id="btn-pin-active-take" aria-pressed="false" title="Secure this active take so it stays pinned in history and is never auto-pruned when regenerating">
                         <span>Pin Active Take</span>
                       </button>
                     </div>
-                    <span class="small stage-muted">Sample-locked isolated stems — zero acoustic cross-talk between hosts.</span>
+                    <input type="range" id="render-dual-scrub" min="0" max="1000" value="0" aria-label="Chapter dual-stem playback position" class="scrub-range" disabled>
                   </div>
                 </div>
 
@@ -950,11 +990,14 @@
                   <span class="chip chip-ok">Pre-mix isolated stems</span>
                 </div>
                 <div class="row-gap-sm wrap-gap">
+                  <button type="button" class="btn btn-xs" id="btn-align-audition-word" title="Play dialogue + SFX starting 1.5s before the selected word">▶ Audition Word</button>
+                  <button type="button" class="btn btn-xs" id="btn-align-edit-word" title="Fix ASR typo on selected word before exporting subtitles">Edit Word</button>
                   <button type="button" class="btn btn-xs" id="btn-align-one">Re-align Chapter</button>
-                  <span class="small muted">Click any word chip to pin an SFX anchor</span>
+                  <span class="small muted">Click word to pin · Alt+Click to edit</span>
                 </div>
               </div>
               <div class="card-body stack-md scroll-y">
+                <div id="align-mini-timeline" class="align-mini-timeline" hidden></div>
                 <div id="align-refine-box" class="refine-box stack-sm" hidden></div>
                 <div class="lane-card lane-a">
                   <div class="row-between">
@@ -1077,6 +1120,7 @@
                     <div class="row-gap wrap-gap">
                       <button type="button" class="btn btn-xs mono" id="btn-nudge-minus">−50 ms</button>
                       <button type="button" class="btn btn-xs mono" id="btn-nudge-plus">+50 ms</button>
+                      <button type="button" class="btn btn-xs" id="btn-audition-cue-context" title="Play Host A + Host B + Track 3 SFX around this cue's anchor word">▶ In Context</button>
                       <button type="button" class="btn btn-xs" id="btn-render-one-cue">Render Cue</button>
                       <button type="button" class="btn btn-xs btn-primary" id="btn-save-cue">Save &amp; Composite</button>
                       <button type="button" class="btn btn-xs danger-btn" id="btn-delete-cue">Delete</button>
@@ -1146,7 +1190,10 @@
 
               <div class="master-scrub-stage">
                 <input type="range" id="mix-scrub" min="0" max="1000" value="0" aria-label="Episode playback position" class="scrub-range">
-                <div id="mix-chapter-markers" class="mix-chapter-markers mono"></div>
+                <div class="row-between wrap-gap">
+                  <div id="mix-chapter-markers" class="mix-chapter-markers mono"></div>
+                  <span class="mono small stage-muted kbd-hint">Space Play · ←/→ 5s · [ / ] Chapters · Ctrl+S Save</span>
+                </div>
               </div>
             </div>
 
@@ -1441,8 +1488,9 @@
                   <div class="export-links" id="export-audio-links"></div>
                 </div>
                 <div class="export-group">
-                  <strong>Word-Level Subtitles</strong>
+                  <strong>Word-Level Subtitles &amp; Show Notes</strong>
                   <div class="export-links" id="export-sub-links"></div>
+                  <button type="button" class="btn btn-xs" id="btn-copy-chapters" title="Copy formatted timestamps (00:00 Chapter Title) for YouTube &amp; Podcast show notes">Copy Chapter Timestamps</button>
                 </div>
                 <div class="export-group">
                   <strong>Per-Chapter Isolated Stems</strong>
@@ -1516,6 +1564,10 @@
                 <button type="button" class="btn btn-stage-primary" id="btn-live-start">Go Live</button>
                 <button type="button" class="btn btn-stage-ghost" id="btn-live-nudge" disabled title="Steer hosts onto a fresh angle / hand over the mic without restarting">Fresh Angle</button>
                 <button type="button" class="btn btn-stage-danger" id="btn-live-stop" disabled>Stop</button>
+                <select id="live-save-mode" class="select-compact select-stage" aria-label="Live take save destination" title="Choose whether Save Take replaces the active chapter or appends a new chapter">
+                  <option value="scene">Replace chapter</option>
+                  <option value="new">New chapter</option>
+                </select>
                 <button type="button" class="btn btn-stage-ghost" id="btn-live-save" disabled>Save Take as Chapter</button>
               </div>
             </div>
@@ -1652,6 +1704,7 @@
                       <span class="chip mono" id="live-mic-status">Mic standby</span>
                     </div>
                     <div class="row-gap-sm wrap-gap">
+                      <select id="live-mic-device" class="select-compact" aria-label="Microphone device" title="Select microphone input device" hidden></select>
                       <div class="seg" role="group" aria-label="Microphone mode" id="live-vad-seg">
                         <button type="button" data-vad="auto" aria-pressed="true" title="Open mic with automatic turn detection">Open Mic</button>
                         <button type="button" data-vad="ptt" aria-pressed="false" title="Hold button or Spacebar to speak">Push-to-Talk</button>
@@ -1659,6 +1712,9 @@
                       <button type="button" class="btn btn-xs" id="btn-live-mic-mute" aria-pressed="false" title="Mute or unmute your microphone">Mic Live</button>
                       <button type="button" class="btn btn-xs btn-ptt" id="btn-live-ptt" hidden disabled>Hold to Talk (Space)</button>
                     </div>
+                  </div>
+                  <div class="meter-track live-mic-meter" aria-label="Microphone input level">
+                    <div class="meter-fill is-mic" id="live-mic-level"></div>
                   </div>
                   <div class="live-cohost-chat row-gap-sm">
                     <input type="text" id="live-user-chat-input" class="flex-1-min" placeholder="Or type a line to say to your AI co-host (Enter to send)…" disabled aria-label="Message to your AI co-host">

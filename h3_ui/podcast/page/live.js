@@ -61,6 +61,8 @@ window.H3PodcastLive = (() => {
       micZeroGain: null,
       micReady: false,
       micError: "",
+      micDeviceId: "",
+      saveMode: "scene",
       firstSpeaker: "host_a",
       firstSpeakerExplicit: false,
       relationship: "",
@@ -799,11 +801,47 @@ window.H3PodcastLive = (() => {
     function sendMicFloatChunk(float32, inputRate) {
       if (!liveSim.active || !liveSim.humanRole || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) return;
       const shouldTransmit = !liveSim.micMuted && (liveSim.vadMode === "auto" || liveSim.pttActive);
+      const micBar = $("live-mic-level");
+      if (micBar && float32 && float32.length) {
+        if (!shouldTransmit) {
+          micBar.style.width = "0%";
+        } else {
+          let sumSq = 0;
+          for (let i = 0; i < float32.length; i += 4) {
+            const v = float32[i] || 0;
+            sumSq += v * v;
+          }
+          const rmsVal = Math.sqrt(sumSq / Math.max(1, Math.ceil(float32.length / 4)));
+          micBar.style.width = `${Math.min(100, Math.round(rmsVal * 420))}%`;
+        }
+      }
       if (!shouldTransmit) return;
       const buf = downsampleToPcm16(float32, inputRate, 24000);
       if (buf && buf.byteLength > 0) {
         try { liveSim.ws.send(buf); } catch { /* ignore */ }
       }
+    }
+
+    async function refreshMicDevices() {
+      const sel = $("live-mic-device");
+      if (!sel || !navigator?.mediaDevices?.enumerateDevices) return;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices.filter((d) => d.kind === "audioinput");
+        if (!inputs.length) {
+          sel.hidden = true;
+          return;
+        }
+        sel.hidden = false;
+        sel.replaceChildren(
+          h("option", { value: "", selected: !liveSim.micDeviceId, text: "Default Mic" }),
+          ...inputs.map((d, idx) => h("option", {
+            value: d.deviceId,
+            selected: d.deviceId === liveSim.micDeviceId,
+            text: d.label || `Microphone ${idx + 1}`,
+          })),
+        );
+      } catch { /* ignore */ }
     }
 
     async function startMicCapture(ws) {
@@ -817,14 +855,17 @@ window.H3PodcastLive = (() => {
         return;
       }
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
+        const audioConstraints = {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        };
+        if (liveSim.micDeviceId) {
+          audioConstraints.deviceId = { exact: liveSim.micDeviceId };
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+        refreshMicDevices();
         if (liveSim.ws !== ws) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -906,6 +947,8 @@ window.H3PodcastLive = (() => {
       liveSim.pttActive = false;
       liveSim.micReady = false;
       liveSim.micError = "";
+      const micBar = $("live-mic-level");
+      if (micBar) micBar.style.width = "0%";
       if (liveSim.micWorkletNode) {
         try { liveSim.micWorkletNode.disconnect(); } catch { /* ignore */ }
         liveSim.micWorkletNode = null;
@@ -1053,27 +1096,36 @@ window.H3PodcastLive = (() => {
 
     function updateButtons() {
       const state = getState();
-      const canLive = Boolean(state.boot?.gpu) || Boolean((state.project?.serving?.endpoint_url || "").trim());
+      const backend = state.project?.serving?.backend || "";
+      const isCloud = backend === "gemini_live" || backend === "gemini_live_duplex";
+      const canLive = Boolean(state.boot?.gpu) || Boolean((state.project?.serving?.endpoint_url || "").trim()) || isCloud;
       const stepBtn = document.querySelector(".step-live");
       if (stepBtn) stepBtn.classList.toggle("is-live", liveSim.active);
       $("step-sub-live").textContent = liveSim.active ? "ON AIR" : (canLive ? "Real-time sim" : "Scenarios (CPU)");
       const startBtn = $("btn-live-start");
       startBtn.disabled = !canLive || liveSim.active || Boolean(liveSim.preparing || liveSim.saving);
       startBtn.textContent = liveSim.humanRole ? "Talk Live" : "Go Live";
-      startBtn.title = canLive ? "" : "Requires Studio (GPU) or a remote Haru Server URL. Scenarios and AI generator work here in Workshop.";
+      startBtn.title = canLive ? "" : "Requires Studio (GPU), Gemini Live cloud backend, or a remote Haru Server URL. Scenarios and AI generator work here in Workshop.";
       $("btn-live-stop").disabled = !liveSim.active;
       $("btn-live-pivot").disabled = !liveSim.active;
       const nudgeBtn = $("btn-live-nudge");
       if (nudgeBtn) nudgeBtn.disabled = !liveSim.active;
       renderLiveBeatsUI();
       updateCohostControls();
+      const saveModeEl = $("live-save-mode");
+      const rawTargetSid = liveSim.takeId ? (liveSim.takeSceneId || "") : selectedSceneIdFromDropdown();
+      if (saveModeEl) {
+        saveModeEl.disabled = !rawTargetSid;
+        if (!rawTargetSid) saveModeEl.value = "new";
+        else saveModeEl.value = liveSim.saveMode === "new" ? "new" : "scene";
+      }
+      const effectiveTargetSid = liveSim.saveMode === "new" ? "" : rawTargetSid;
       const saveBtn = $("btn-live-save");
       if (saveBtn) {
         saveBtn.disabled = !liveSim.takeId || Boolean(liveSim.saving || liveSim.preparing);
-        const targetSid = liveSim.takeId ? (liveSim.takeSceneId || "") : selectedSceneIdFromDropdown();
-        if (targetSid) {
-          saveBtn.textContent = `Save Take → ${targetSid}`;
-          saveBtn.title = `Save this live recording as the active take for ${targetSid} (any existing take is archived in Saved Takes).`;
+        if (effectiveTargetSid) {
+          saveBtn.textContent = `Save Take → ${effectiveTargetSid}`;
+          saveBtn.title = `Save this live recording as the active take for ${effectiveTargetSid} (any existing take is archived in Saved Takes).`;
         } else {
           saveBtn.textContent = "Save Take as New Chapter";
           saveBtn.title = "Save this live recording as a new dual-stem chapter in your episode.";
@@ -1087,7 +1139,7 @@ window.H3PodcastLive = (() => {
       const liveBanner = $("workshop-banner-live");
       if (liveBanner) {
         if (!canLive) {
-          liveBanner.textContent = "Workshop CPU Mode: You can create, edit, and LLM-generate Live Studio scenarios here. Open Studio (GPU) — or configure a remote Haru Server URL — to Go Live.";
+          liveBanner.textContent = "Workshop CPU Mode: You can create, edit, and LLM-generate Live Studio scenarios here. Select Gemini Live (Cloud), open Studio (GPU), or configure a remote Haru Server URL to Go Live.";
           liveBanner.hidden = false;
         } else {
           liveBanner.hidden = true;
@@ -1616,8 +1668,18 @@ window.H3PodcastLive = (() => {
         b.addEventListener("click", () => {
           if (liveSim.active || liveSim.preparing) return;
           liveSim.humanRole = b.dataset.role || "";
+          if (liveSim.humanRole) refreshMicDevices();
           render();
         });
+      });
+
+      $("live-mic-device")?.addEventListener("change", (e) => {
+        liveSim.micDeviceId = String(e.target.value || "");
+      });
+
+      $("live-save-mode")?.addEventListener("change", (e) => {
+        liveSim.saveMode = e.target.value === "new" ? "new" : "scene";
+        updateButtons();
       });
 
       document.querySelectorAll?.("#live-vad-seg button")?.forEach((b) => {
@@ -1727,10 +1789,11 @@ window.H3PodcastLive = (() => {
         const state = getState();
         if (!state.project || !liveSim.takeId || liveSim.preparing || liveSim.saving) return;
         const projectId = state.project.project_id;
+        const targetSid = liveSim.saveMode === "new" ? "" : (liveSim.takeSceneId || "");
         const take = {
           session_id: liveSim.takeId,
           title: $("live-topic").value.trim(),
-          target_scene_id: liveSim.takeSceneId || "",
+          target_scene_id: targetSid,
         };
         liveSim.saving = take;
         updateButtons();

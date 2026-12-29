@@ -802,3 +802,82 @@ test("Mix & Export auto-builds missing stems once, skips rebuild when current, a
   assert.equal(mixCalls, 2);
   assert.equal(startedAt, 0);
 });
+
+test("Chapter reorder, duplicate, and Step 2 Persona Card live sync preserve edits", () => {
+  const { element, state } = editor();
+  state.project.speakers = {
+    host_a: { name: "Alex", pan: -0.2, gender: "male", speaking_style: "Old A", backchannels: [] },
+    host_b: { name: "Maya", pan: 0.2, gender: "female", speaking_style: "Old B", backchannels: [] },
+  };
+  // Edit Host A style via live input event without clicking Save Card, then verify it stays in state.
+  state.hostSlot = "host_a";
+  element("card-style").input({ target: { value: "Sharp investigative host" } });
+  assert.equal(state.project.speakers.host_a.speaking_style, "Sharp investigative host");
+  assert.equal(state.dirty, true);
+
+  // Duplicate and reorder chapters cleanly.
+  state.sceneIdx = 0;
+  element("btn-duplicate-scene").click();
+  assert.equal(state.project.scenes.length, 2);
+  assert.equal(state.sceneIdx, 1);
+  assert.notEqual(state.project.scenes[1].scene_id, state.project.scenes[0].scene_id);
+  assert.match(state.project.scenes[1].stems.host_a_wav, new RegExp(`scenes/${state.project.scenes[1].scene_id}/host_a\\.wav$`));
+
+  const dupId = state.project.scenes[1].scene_id;
+  element("btn-move-scene-up").click();
+  assert.equal(state.sceneIdx, 0);
+  assert.equal(state.project.scenes[0].scene_id, dupId);
+  assert.equal(state.project.scenes[0].order, 0);
+  assert.equal(state.project.scenes[1].order, 1);
+});
+
+test("Cloud Gemini Live backend unlocks Live Studio on CPU and allows Auto Gemini Voice in Step 3", () => {
+  const liveSource = readFileSync(new URL("../h3_ui/podcast/page/live.js", import.meta.url), "utf8");
+  const nodes = new Map();
+  const element = (id) => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        id, value: "", textContent: "", title: "", hidden: false, disabled: false, checked: false,
+        style: {}, dataset: {}, options: [],
+        classList: { add() {}, remove() {}, toggle() {} },
+        addEventListener(name, fn) { this[`_on_${name}`] = fn; },
+        setAttribute() {}, replaceChildren() {}, appendChild() {},
+      });
+    }
+    return nodes.get(id);
+  };
+  const h = (tag, props = {}, ...children) => ({ tag, props, children });
+  const state = {
+    boot: { gpu: false },
+    sceneIdx: 0,
+    scriptLanguage: "en",
+    project: {
+      project_id: "ep_cloud",
+      title: "Cloud Show",
+      language: "en",
+      relationship: "Friends",
+      serving: { backend: "gemini_live", endpoint_url: "" },
+      speakers: {
+        host_a: { name: "Alex", preset_id: "", speaking_style: "A" },
+        host_b: { name: "Maya", preset_id: "", speaking_style: "B" },
+      },
+      scenes: [{ scene_id: "sc_01", title: "Intro", display_script: [], haru_cues: {} }],
+    },
+  };
+  const liveCtx = vm.createContext({
+    window: {},
+    document: { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
+  });
+  vm.runInContext(liveSource, liveCtx);
+  const ctrl = liveCtx.window.H3PodcastLive.createLiveController({
+    $: element, h, api: {}, toast() {}, guard: (fn) => fn, fmtTime: String, copyText: async () => {},
+    getState: () => state, getActiveScene: () => state.project.scenes[0],
+    populateLanguageSelect() {}, renderLanguageWarnings() {}, setProjectPayload() {},
+    showRunProgress() {}, showRunError() {}, stopMixer() {}, currentWriterPayload: () => ({}),
+    bindTabs() {}, waitForRun: async () => null,
+  });
+  ctrl.render();
+  assert.equal(element("btn-live-start").disabled, false);
+  assert.equal(element("workshop-banner-live").hidden, true);
+});
+

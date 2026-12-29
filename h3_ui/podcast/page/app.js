@@ -90,10 +90,14 @@
     sfxResolved: null,
     sfxPresetsAll: false,
     retryTakes: 1,
+    dualMonitor: "both",
+    dualRaf: 0,
+    contextPreview: { sceneId: "", a: null, b: null, sfx: null, timer: null },
     takePreview: { sceneId: "", takeId: "", a: null, b: null },
     refineProposals: {},
     refinePreview: { sceneId: "", cutId: "", a: null, b: null, timer: null },
     dirty: false,
+    autoSaveTimer: null,
     autoMixAttemptKey: "",
     busyOps: new Set(),
     activeRun: null,
@@ -151,12 +155,24 @@
     }
     try { $("audio-scene-a")?.pause(); } catch { /* ignore */ }
     try { $("audio-scene-b")?.pause(); } catch { /* ignore */ }
+    const startOffsetSec = Number($("audio-scene-a")?.currentTime || 0);
     const pid = encodeURIComponent(state.project.project_id);
     const sid = encodeURIComponent(sceneId);
     const tid = encodeURIComponent(takeId);
     const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&take_id=${tid}`);
     const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&take_id=${tid}`);
     state.takePreview = { sceneId, takeId, a: audioA, b: audioB };
+    const startSynced = () => {
+      if (state.takePreview.takeId !== takeId) return;
+      if (startOffsetSec > 0.05) {
+        try {
+          if (Number.isFinite(audioA.duration) && startOffsetSec < audioA.duration - 0.1) audioA.currentTime = startOffsetSec;
+          if (Number.isFinite(audioB.duration) && startOffsetSec < audioB.duration - 0.1) audioB.currentTime = startOffsetSec;
+        } catch { /* ignore */ }
+      }
+      audioA.play().catch(() => {});
+      audioB.play().catch(() => {});
+    };
     const onEnd = () => {
       if (state.takePreview.takeId !== takeId) return;
       if ((audioA.ended || audioA.paused) && (audioB.ended || audioB.paused)) {
@@ -166,9 +182,75 @@
     };
     audioA.addEventListener("ended", onEnd);
     audioB.addEventListener("ended", onEnd);
-    audioA.play().catch(() => {});
-    audioB.play().catch(() => {});
+    if (startOffsetSec > 0.05) {
+      let ready = 0;
+      const onMeta = () => { if (++ready >= 2) startSynced(); };
+      audioA.addEventListener("loadedmetadata", onMeta, { once: true });
+      audioB.addEventListener("loadedmetadata", onMeta, { once: true });
+    } else {
+      startSynced();
+    }
     renderStep3Render();
+  }
+
+  function stopContextPreview() {
+    const ctx = state.contextPreview;
+    if (!ctx) return;
+    if (ctx.timer) {
+      clearTimeout(ctx.timer);
+      ctx.timer = null;
+    }
+    for (const k of ["a", "b", "sfx"]) {
+      const el = ctx[k];
+      if (el) {
+        try { el.pause(); } catch { /* ignore */ }
+        try { el.src = ""; } catch { /* ignore */ }
+      }
+      ctx[k] = null;
+    }
+    ctx.sceneId = "";
+  }
+
+  function auditionSceneInContext(sc, startSec = 0, durationSec = 6.0) {
+    if (!state.project || !sc) return;
+    const row = (state.timeline?.scenes || []).find((r) => r.scene_id === sc.scene_id);
+    if (!row?.rendered_stems) {
+      toast("Render chapter stems in Step 3 before auditioning in context.", true);
+      return;
+    }
+    stopContextPreview();
+    stopRefinePreview();
+    const pid = encodeURIComponent(state.project.project_id);
+    const sid = encodeURIComponent(sc.scene_id);
+    const stemVer = row.stems_sig ? `&v=${encodeURIComponent(row.stems_sig)}` : "";
+    const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}${stemVer}`);
+    const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}${stemVer}`);
+    const audioSfx = row.rendered_sfx
+      ? new Audio(`/podcast/api/project/audio/scene_sfx?id=${pid}&scene_id=${sid}${row.sfx_sig ? `&v=${encodeURIComponent(row.sfx_sig)}` : ""}`)
+      : null;
+    const targets = [audioA, audioB, ...(audioSfx ? [audioSfx] : [])];
+    const clampedStart = Math.max(0, Number(startSec || 0));
+    let readyCount = 0;
+    const startAll = () => {
+      if (state.contextPreview.a !== audioA) return;
+      for (const el of targets) {
+        try {
+          if (Number.isFinite(el.duration) && clampedStart < el.duration) el.currentTime = clampedStart;
+        } catch { /* ignore */ }
+        el.play().catch(() => {});
+      }
+    };
+    const onReady = () => {
+      readyCount += 1;
+      if (readyCount >= targets.length) startAll();
+    };
+    for (const el of targets) el.addEventListener("loadedmetadata", onReady, { once: true });
+    const stopTimer = typeof setTimeout === "function"
+      ? setTimeout(() => {
+        if (state.contextPreview.a === audioA) stopContextPreview();
+      }, Math.max(1500, Math.round(durationSec * 1000) + 400))
+      : null;
+    state.contextPreview = { sceneId: sc.scene_id, a: audioA, b: audioB, sfx: audioSfx, timer: stopTimer };
   }
 
   function stopRefinePreview() {
@@ -480,6 +562,15 @@
   function syncContextWindowSelect(sel, rawTokens, { compact = false, remoteOverride = null, backendOverride = null, modelOverride = null } = {}) {
     if (!sel) return;
     const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
+    if (isCloudBackend(backend)) {
+      sel.replaceChildren?.(h("option", {
+        value: "131072",
+        selected: true,
+        text: compact ? "Cloud Live (128K)" : "Cloud Live API (128K · managed by Google)",
+      }));
+      sel.value = "131072";
+      return;
+    }
     const allowAll = !hasGpu() || (remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru());
     if (isFishRealtimeBackend(backend)) {
       const baseFish = state.boot?.fish_realtime_context_options || FISH_REALTIME_CONTEXT_OPTIONS;
@@ -691,15 +782,52 @@
     outro_bed: "Outro Bed",
   };
 
+  const WORKSPACE_STORAGE_KEY = "h3_podcast_workspace_state";
+  function saveWorkspacePrefs() {
+    try {
+      if (!window.localStorage || !state.project) return;
+      window.localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({
+        project_id: state.project.project_id,
+        step: state.step,
+        sceneIdx: state.sceneIdx,
+      }));
+    } catch { /* ignore */ }
+  }
+  function loadWorkspacePrefs() {
+    try {
+      const raw = window.localStorage?.getItem(WORKSPACE_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function scheduleAutoSave() {
+    if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") return;
+    if (state.autoSaveTimer) clearTimeout(state.autoSaveTimer);
+    state.autoSaveTimer = setTimeout(() => {
+      state.autoSaveTimer = null;
+      if (!state.dirty || !state.project || isJobActive() || pendingSave) return;
+      persistProject().catch(() => {});
+    }, 900);
+  }
+
   function markDirty() {
     state.dirty = true;
     const el = $("save-state");
     if (el) el.textContent = "Unsaved edits";
     $("btn-save-script")?.classList.add("is-dirty");
+    scheduleAutoSave();
   }
 
   function clearDirty() {
     state.dirty = false;
+    if (state.autoSaveTimer && typeof clearTimeout === "function") {
+      clearTimeout(state.autoSaveTimer);
+      state.autoSaveTimer = null;
+    }
     $("btn-save-script")?.classList.remove("is-dirty");
   }
 
@@ -1191,6 +1319,7 @@
       mixer.stop(true);
       stopTakePreview();
       stopRefinePreview();
+      stopContextPreview();
       state.refineProposals = {};
       state.autoMixAttemptKey = "";
       syncAudioSrc($("audio-scene-a"), "", "");
@@ -1470,9 +1599,27 @@
       else btn.removeAttribute("aria-current");
     });
     if (state.step !== "render" && state.takePreview?.takeId) stopTakePreview();
+    if (state.step !== "align" && state.contextPreview?.sceneId) stopContextPreview();
     for (const k of ["script", "speakers", "render", "align", "mix", "live"]) {
       $(`screen-${k}`).hidden = state.step !== k;
     }
+
+    const miniPlayer = $("mini-player");
+    if (miniPlayer) {
+      const hasBuiltMix = Boolean(state.exports?.track_1_host_a && state.exports?.track_2_host_b);
+      miniPlayer.hidden = !hasBuiltMix || state.step === "mix" || state.step === "live";
+      const miniPlay = $("btn-mini-play");
+      if (miniPlay) miniPlay.textContent = mixer.playing ? "❚❚" : "▶";
+    }
+    const autoBtn = $("btn-auto-produce");
+    if (autoBtn) {
+      const canAuto = canRunHaru() && !isJobActive() && !isBusy();
+      autoBtn.disabled = !canAuto;
+      autoBtn.title = !canRunHaru()
+        ? NO_HARU_TIP
+        : (isJobActive() ? JOB_BUSY_TIP : "Run pending stages automatically (Voices → Render → Align → SFX → 4-Bus Mix)");
+    }
+    saveWorkspacePrefs();
   }
 
   function effectiveSceneLangCode(sc) {
@@ -1623,6 +1770,10 @@
 
     const nameA = state.project.speakers.host_a.name;
     const nameB = state.project.speakers.host_b.name;
+    const moveUpSceneBtn = $("btn-move-scene-up");
+    const moveDownSceneBtn = $("btn-move-scene-down");
+    if (moveUpSceneBtn) moveUpSceneBtn.disabled = state.sceneIdx <= 0 || jobBusy;
+    if (moveDownSceneBtn) moveDownSceneBtn.disabled = state.sceneIdx >= scenes.length - 1 || jobBusy;
     $("edit-scene-id").textContent = sc.scene_id;
     $("edit-scene-title").value = sc.title;
     $("edit-scene-duration").value = String(sc.target_duration_s || 60);
@@ -2060,7 +2211,15 @@
       const haruOpts = [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)];
       const ampOpts = [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)];
       const fishOpts = [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)];
-      const known = new Set([...haruOpts.map((m) => m.id), ...ampOpts.map((m) => m.id), ...fishOpts.map((m) => m.id)]);
+      const gemLiveOpts = [...(state.boot?.gemini_live_models || DEFAULT_GEMINI_LIVE_MODELS)];
+      const gemDuplexOpts = [...(state.boot?.gemini_live_duplex_models || DEFAULT_GEMINI_LIVE_DUPLEX_MODELS)];
+      const known = new Set([
+        ...haruOpts.map((m) => m.id),
+        ...ampOpts.map((m) => m.id),
+        ...fishOpts.map((m) => m.id),
+        ...gemLiveOpts.map((m) => m.id),
+        ...gemDuplexOpts.map((m) => m.id),
+      ]);
       const groups = [];
       if (curModel && !known.has(curModel)) {
         groups.push(h("option", { value: curModel, selected: true, text: curModel }));
@@ -2080,6 +2239,12 @@
           ...fishOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
         ),
       );
+      groups.push(
+        h("optgroup", { label: "Gemini Live (Cloud API · No GPU)" },
+          ...gemLiveOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
+          ...gemDuplexOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
+        ),
+      );
       modelSel.replaceChildren(...groups);
       modelSel.value = curModel;
     }
@@ -2093,7 +2258,7 @@
         backendOverride: activeBackend,
         modelOverride: curModel,
       });
-      ctxSel.disabled = !supportsParallelBackend(activeBackend);
+      ctxSel.disabled = isCloudBackend(activeBackend) || !supportsParallelBackend(activeBackend);
       const peak = isAmphionBackend(activeBackend) ? amphionGpuPeakSlots(curModel) : gpuPeakContextTokens();
       ctxSel.title = isAmphionBackend(activeBackend)
         ? `AmphionLive Thinker cache (--max-slots up to ${formatCtxK(amphionModelMaxSlots(curModel))} native; peak ${formatCtxK(peak)} on this GPU)`
@@ -2115,8 +2280,10 @@
     const spkA = state.project.speakers?.host_a;
     const spkB = state.project.speakers?.host_b;
     const missingCast = [];
-    if (!spkA?.preset_id) missingCast.push(`Host A (${spkA?.name || "Alex"})`);
-    if (!spkB?.preset_id) missingCast.push(`Host B (${spkB?.name || "Maya"})`);
+    if (!isCloudBackend(activeBackend)) {
+      if (!spkA?.preset_id) missingCast.push(`Host A (${spkA?.name || "Alex"})`);
+      if (!spkB?.preset_id) missingCast.push(`Host B (${spkB?.name || "Maya"})`);
+    }
     const castReady = missingCast.length === 0;
     const prereqBanner = $("render-prereq-banner");
     if (prereqBanner) {
@@ -2245,6 +2412,18 @@
     const stemsKey = `${state.project.project_id}:${sc.scene_id}:${stemsSig}`;
     const playDualBtn = $("btn-play-dual-scene");
     if (playDualBtn) playDualBtn.disabled = !row.rendered_stems;
+    const dualScrub = $("render-dual-scrub");
+    if (dualScrub) dualScrub.disabled = !row.rendered_stems;
+    const dualClock = $("render-dual-clock");
+    if (dualClock) {
+      const aEl = $("audio-scene-a");
+      const curMs = Number(aEl?.currentTime || 0) * 1000;
+      const totMs = Number(row.duration_ms || 0);
+      dualClock.textContent = `${fmtTime(curMs)} / ${fmtTime(totMs)}`;
+    }
+    document.querySelectorAll("#render-monitor-seg button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.mon === (state.dualMonitor || "both")));
+    });
     const pinActiveBtn = $("btn-pin-active-take");
     if (pinActiveBtn) {
       const isActivePinned = Boolean(sc.take_pinned);
@@ -2995,6 +3174,89 @@
 
     const cueByWord = new Map((sc.sfx_cues || []).map((c) => [c.anchor_word_id, c.cue_id]));
     const row = tl.scenes[state.sceneIdx] || {};
+
+    // Visual 2-Track Mini-Timeline for Step 4
+    const miniTl = $("align-mini-timeline");
+    if (miniTl) {
+      const durMs = Math.max(1000, Number(row.duration_ms || 0));
+      if (row.rendered_stems && (wordsA.length || wordsB.length)) {
+        const makeLaneBlocks = (list, cls) => {
+          const blocks = [];
+          let cur = null;
+          for (const w of list) {
+            const s = Number(w.start_ms || 0);
+            const e = Number(w.end_ms || s + 100);
+            if (cur && s - cur.end <= 350) {
+              cur.end = Math.max(cur.end, e);
+            } else {
+              cur = { start: s, end: e };
+              blocks.push(cur);
+            }
+          }
+          return blocks.map((b) => {
+            const left = Math.max(0, Math.min(100, (b.start / durMs) * 100));
+            const width = Math.max(0.4, Math.min(100 - left, ((b.end - b.start) / durMs) * 100));
+            return h("span", {
+              class: `align-tl-seg ${cls}`,
+              style: `left:${left.toFixed(2)}%;width:${width.toFixed(2)}%`,
+            });
+          });
+        };
+        const cutBlocks = enabledProposedCuts.map((c) => {
+          const left = Math.max(0, Math.min(100, (Number(c.start_ms || 0) / durMs) * 100));
+          const width = Math.max(0.5, Math.min(100 - left, (Math.max(0, Number(c.end_ms || 0) - Number(c.start_ms || 0)) / durMs) * 100));
+          return h("span", { class: "align-tl-seg is-cut", style: `left:${left.toFixed(2)}%;width:${width.toFixed(2)}%` });
+        });
+        const wordById = new Map(sceneWords.map((w) => [w.id, w]));
+        const sfxPins = (sc.sfx_cues || []).filter((c) => !c.muted).map((c) => {
+          const anchor = wordById.get(c.anchor_word_id || "");
+          const tMs = Math.max(0, (anchor ? Number(anchor.start_ms || 0) : 0) + Number(c.offset_ms || 0));
+          const left = Math.max(0, Math.min(99.5, (tMs / durMs) * 100));
+          return h("span", { class: "align-tl-pin", style: `left:${left.toFixed(2)}%`, title: `${c.cue_id} @ ${fmtTime(tMs)}` });
+        });
+        const onSeekTimeline = (ev) => {
+          const rect = ev.currentTarget?.getBoundingClientRect?.();
+          if (!rect || rect.width <= 0) return;
+          const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+          auditionSceneInContext(sc, (frac * durMs) / 1000, 6.0);
+        };
+        miniTl.replaceChildren(
+          h("div", { class: "align-tl-head mono" },
+            h("span", { text: `2-Track Speech + SFX Map · ${fmtTime(durMs)}` }),
+            h("span", { text: "Click anywhere to audition dialogue + SFX" }),
+          ),
+          h("div", { class: "align-tl-lane", title: `${nameA} lane — click to audition`, onclick: onSeekTimeline },
+            ...makeLaneBlocks(wordsA, "is-a"), ...cutBlocks, ...sfxPins,
+          ),
+          h("div", { class: "align-tl-lane", title: `${nameB} lane — click to audition`, onclick: onSeekTimeline },
+            ...makeLaneBlocks(wordsB, "is-b"), ...cutBlocks, ...sfxPins,
+          ),
+        );
+        miniTl.hidden = false;
+      } else {
+        miniTl.hidden = true;
+      }
+    }
+
+    const audWordBtn = $("btn-align-audition-word");
+    if (audWordBtn) audWordBtn.disabled = !row.rendered_stems || !state.selectedWordId;
+    const editWordBtn = $("btn-align-edit-word");
+    if (editWordBtn) editWordBtn.disabled = !state.selectedWordId || jobBusy;
+
+    const editSelectedWord = (wordObj) => {
+      if (!wordObj || typeof prompt !== "function") return;
+      const next = prompt(`Edit aligned word (${wordObj.id} · ${wordObj.start_ms}–${wordObj.end_ms}ms):`, wordObj.word);
+      if (next === null) return;
+      const clean = next.trim();
+      if (!clean || clean === wordObj.word) return;
+      const target = (sc.words || []).find((item) => item.id === wordObj.id);
+      if (!target) return;
+      target.word = clean;
+      markDirty();
+      renderStep4Align();
+      toast(`Updated word ${wordObj.id} → "${clean}".`);
+    };
+
     const renderLane = (el, list) => {
       if (!list.length) {
         el.replaceChildren(h("span", {
@@ -3015,8 +3277,16 @@
           return h("button", {
             type: "button",
             class: `word-chip ${state.selectedWordId === w.id ? "is-picked" : ""} ${w.overlap ? "is-ovl" : ""} ${cutCls}`,
-            onclick: () => {
+            title: `${w.id} · ${w.start_ms}–${w.end_ms}ms · Click to pin · Shift+Click to audition · Alt+Click to edit`,
+            onclick: (ev) => {
               state.selectedWordId = w.id;
+              if (ev?.altKey) {
+                editSelectedWord(w);
+                return;
+              }
+              if (ev?.shiftKey) {
+                auditionSceneInContext(sc, Math.max(0, Number(w.start_ms || 0) / 1000 - 1.2), 5.0);
+              }
               if (tag) {
                 const cIdx = (sc.sfx_cues || []).findIndex((c) => c.cue_id === tag);
                 if (cIdx >= 0) state.selectedCueIdx = cIdx;
@@ -3181,8 +3451,17 @@
     if (mixPrereq) mixPrereq.hidden = allRendered;
     const buildMixBtn = $("btn-build-mix");
     if (buildMixBtn) {
+      const hasBuiltStems = Boolean(state.exports?.track_1_host_a && state.exports?.track_2_host_b);
+      const musicMismatch = Boolean(state.musicReady && state.project.music_bus?.enabled && !state.exports?.track_4_music);
+      const masterStale = hasBuiltStems && (!state.exports?.podcast_master_stereo || musicMismatch);
       buildMixBtn.disabled = !allRendered || isJobActive() || isBusy("mix_build");
-      buildMixBtn.title = !allRendered ? "Render all chapters in Step 3 before building the 4-bus master mix." : (isJobActive() ? JOB_BUSY_TIP : "");
+      buildMixBtn.classList.toggle("is-stale", masterStale && !isBusy("mix_build"));
+      if (!isBusy("mix_build")) {
+        buildMixBtn.textContent = masterStale ? "Rebuild Master (Changes Pending)" : "Build 4-Bus Stems & Master";
+      }
+      buildMixBtn.title = !allRendered
+        ? "Render all chapters in Step 3 before building the 4-bus master mix."
+        : (isJobActive() ? JOB_BUSY_TIP : (masterStale ? "Mix levels or Track 4 music changed — click to update exported master WAV/MP3." : ""));
     }
     const playMixBtn = $("btn-mix-play");
     if (playMixBtn) {
@@ -3971,11 +4250,61 @@
 
   $("btn-delete-scene").addEventListener("click", () => {
     if (!state.project || !state.project.scenes.length) return;
+    const sc = state.project.scenes[state.sceneIdx];
+    const row = (state.timeline?.scenes || [])[state.sceneIdx];
+    if (row?.rendered_stems && typeof confirm === "function") {
+      if (!confirm(`Remove chapter "${sc.title || sc.scene_id}" and its rendered stems?`)) return;
+    }
     state.project.scenes.splice(state.sceneIdx, 1);
     state.project.scenes.forEach((s, i) => { s.order = i; });
     state.sceneIdx = Math.max(0, state.sceneIdx - 1);
     markDirty();
     renderAll();
+  });
+
+  const moveActiveScene = (delta) => {
+    if (!state.project) return;
+    const scenes = state.project.scenes || [];
+    const nextIdx = state.sceneIdx + delta;
+    if (nextIdx < 0 || nextIdx >= scenes.length) return;
+    const [moved] = scenes.splice(state.sceneIdx, 1);
+    scenes.splice(nextIdx, 0, moved);
+    scenes.forEach((s, i) => { s.order = i; });
+    state.sceneIdx = nextIdx;
+    markDirty();
+    renderAll();
+  };
+  $("btn-move-scene-up")?.addEventListener("click", () => moveActiveScene(-1));
+  $("btn-move-scene-down")?.addEventListener("click", () => moveActiveScene(1));
+
+  $("btn-duplicate-scene")?.addEventListener("click", () => {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    const sid = newMediaId("sc");
+    const copy = structuredClone(sc);
+    copy.scene_id = sid;
+    copy.title = `${sc.title || "Chapter"} (Copy)`;
+    copy.duration_samples = 0;
+    copy.needs_retake = false;
+    copy.take_history = [];
+    copy.take_pinned = false;
+    copy.words = [];
+    copy.aligned_stems_sig = "";
+    copy.render_transcript = { host_a: "", host_b: "" };
+    copy.stems = { host_a_wav: `scenes/${sid}/host_a.wav`, host_b_wav: `scenes/${sid}/host_b.wav`, sfx_wav: `scenes/${sid}/sfx.wav` };
+    copy.sfx_cues = (copy.sfx_cues || []).map((c) => {
+      const cid = newMediaId("sfx");
+      return { ...c, cue_id: cid, file: c.motif_id ? c.file : `scenes/${sid}/${cid}.wav` };
+    });
+    delete copy.decision;
+    delete copy.script_decision;
+    delete copy.last_refine;
+    state.project.scenes.splice(state.sceneIdx + 1, 0, copy);
+    state.project.scenes.forEach((s, i) => { s.order = i; });
+    state.sceneIdx += 1;
+    markDirty();
+    renderAll();
+    toast(`Duplicated chapter as "${copy.title}".`);
   });
 
   $("btn-add-turn").addEventListener("click", () => {
@@ -4076,6 +4405,45 @@
       state.speakerPath = b.dataset.path;
       renderStep2Speakers();
     });
+  });
+
+  // Live-sync Step 2 Persona Card & Chemistry fields to state so switching Host A <-> Host B never loses edits.
+  $("card-relationship")?.addEventListener("input", (e) => {
+    if (!state.project) return;
+    state.project.relationship = e.target.value;
+    markDirty();
+  });
+  $("card-name")?.addEventListener("input", (e) => {
+    if (!state.project) return;
+    state.project.speakers[state.hostSlot].name = e.target.value;
+    markDirty();
+  });
+  $("card-pan")?.addEventListener("input", (e) => {
+    if (!state.project) return;
+    const v = Number(e.target.value || 0);
+    state.project.speakers[state.hostSlot].pan = v;
+    mixer.pan[state.hostSlot === "host_a" ? "a" : "b"] = v;
+    markDirty();
+  });
+  $("card-gender")?.addEventListener("input", (e) => {
+    if (!state.project) return;
+    state.project.speakers[state.hostSlot].gender = e.target.value;
+    markDirty();
+  });
+  $("card-style")?.addEventListener("input", (e) => {
+    if (!state.project) return;
+    state.project.speakers[state.hostSlot].speaking_style = e.target.value;
+    markDirty();
+  });
+  $("card-backchannel-level")?.addEventListener("change", (e) => {
+    if (!state.project) return;
+    state.project.speakers[state.hostSlot].backchannel_level = e.target.value || "";
+    markDirty();
+  });
+  $("card-backchannels")?.addEventListener("input", (e) => {
+    if (!state.project) return;
+    state.project.speakers[state.hostSlot].backchannels = e.target.value.split(",").map((s) => s.trim()).filter(Boolean);
+    markDirty();
   });
 
   $("btn-save-relationship")?.addEventListener("click", guard(async () => {
@@ -4514,15 +4882,76 @@
     }
   }));
 
+  function applyDualMonitorVolumes() {
+    const a = $("audio-scene-a");
+    const b = $("audio-scene-b");
+    const mode = state.dualMonitor || "both";
+    if (a) a.muted = mode === "b";
+    if (b) b.muted = mode === "a";
+    document.querySelectorAll("#render-monitor-seg button").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.mon === mode));
+    });
+  }
+
+  function updateDualTransportUI() {
+    const a = $("audio-scene-a");
+    const b = $("audio-scene-b");
+    const playing = Boolean((a && !a.paused) || (b && !b.paused));
+    const lbl = $("btn-play-dual-label");
+    if (lbl) lbl.textContent = playing ? "Pause Stems" : "Play Both Stems";
+    const dur = Math.max(Number(a?.duration || 0), Number(b?.duration || 0), Number((state.timeline?.scenes?.[state.sceneIdx]?.duration_ms || 0) / 1000));
+    const cur = Math.max(Number(a?.currentTime || 0), Number(b?.currentTime || 0));
+    const clockEl = $("render-dual-clock");
+    if (clockEl) clockEl.textContent = `${fmtTime(cur * 1000)} / ${fmtTime(dur * 1000)}`;
+    const scrubEl = $("render-dual-scrub");
+    if (scrubEl && dur > 0) scrubEl.value = String(Math.round(Math.min(1, cur / dur) * 1000));
+    if (playing && typeof requestAnimationFrame === "function") {
+      state.dualRaf = requestAnimationFrame(updateDualTransportUI);
+    } else if (state.dualRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(state.dualRaf);
+      state.dualRaf = 0;
+    }
+  }
+
+  document.querySelectorAll("#render-monitor-seg button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.dualMonitor = btn.dataset.mon || "both";
+      applyDualMonitorVolumes();
+    });
+  });
+
+  $("render-dual-scrub")?.addEventListener("input", (e) => {
+    const a = $("audio-scene-a");
+    const b = $("audio-scene-b");
+    const dur = Math.max(Number(a?.duration || 0), Number(b?.duration || 0), Number((state.timeline?.scenes?.[state.sceneIdx]?.duration_ms || 0) / 1000));
+    if (!dur) return;
+    const t = (Number(e.target.value) / 1000) * dur;
+    try { if (a?.src) a.currentTime = t; } catch { /* ignore */ }
+    try { if (b?.src) b.currentTime = t; } catch { /* ignore */ }
+    updateDualTransportUI();
+  });
+
   $("btn-play-dual-scene").addEventListener("click", () => {
     stopTakePreview();
     const a = $("audio-scene-a");
     const b = $("audio-scene-b");
     if (!a.src || !b.src) { toast("Render this scene first.", true); return; }
-    a.currentTime = 0;
-    b.currentTime = 0;
+    const isPlaying = !a.paused || !b.paused;
+    if (isPlaying) {
+      try { a.pause(); } catch { /* ignore */ }
+      try { b.pause(); } catch { /* ignore */ }
+      updateDualTransportUI();
+      return;
+    }
+    applyDualMonitorVolumes();
+    const dur = Math.max(Number(a.duration || 0), Number(b.duration || 0));
+    const restart = (dur > 0 && a.currentTime >= dur - 0.1) || a.ended;
+    const startAtSec = restart ? 0 : Number(a.currentTime || 0);
+    a.currentTime = startAtSec;
+    b.currentTime = startAtSec;
     a.play()?.catch?.(() => {});
     b.play()?.catch?.(() => {});
+    updateDualTransportUI();
   });
 
   $("btn-pin-active-take")?.addEventListener("click", guard(async () => {
@@ -4711,6 +5140,41 @@
   $("cue-edit-pan")?.addEventListener("input", (e) => { $("cue-edit-pan-val").textContent = fmtPan(Number(e.target.value)); });
   $("btn-nudge-minus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) - 50); });
   $("btn-nudge-plus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) + 50); });
+
+  $("btn-align-audition-word")?.addEventListener("click", () => {
+    const sc = activeScene();
+    if (!sc) return;
+    const w = (sc.words || []).find((item) => item.id === state.selectedWordId);
+    const startSec = w ? Math.max(0, Number(w.start_ms || 0) / 1000 - 1.2) : 0;
+    auditionSceneInContext(sc, startSec, 5.5);
+  });
+
+  $("btn-align-edit-word")?.addEventListener("click", () => {
+    const sc = activeScene();
+    if (!sc || typeof prompt !== "function") return;
+    const w = (sc.words || []).find((item) => item.id === state.selectedWordId);
+    if (!w) { toast("Select a word chip first.", true); return; }
+    const next = prompt(`Edit aligned word (${w.id} · ${w.start_ms}–${w.end_ms}ms):`, w.word);
+    if (next === null) return;
+    const clean = next.trim();
+    if (!clean || clean === w.word) return;
+    w.word = clean;
+    markDirty();
+    renderStep4Align();
+    toast(`Updated word ${w.id} → "${clean}".`);
+  });
+
+  $("btn-audition-cue-context")?.addEventListener("click", () => {
+    const sc = activeScene();
+    const cue = sc?.sfx_cues?.[state.selectedCueIdx];
+    if (!sc || !cue) return;
+    const w = (sc.words || []).find((item) => item.id === cue.anchor_word_id);
+    const anchorMs = w ? Number(w.start_ms || 0) : 0;
+    const triggerSec = Math.max(0, (anchorMs + Number(cue.offset_ms || 0)) / 1000);
+    const startSec = Math.max(0, triggerSec - 1.5);
+    const durSec = Math.max(4.5, Number(cue.duration_s || 2.0) + 3.0);
+    auditionSceneInContext(sc, startSec, durSec);
+  });
 
   function applyCueEditorTo(cue, sc) {
     cue.role = $("cue-edit-role")?.value || cue.role || "reveal_accent";
@@ -5103,6 +5567,87 @@
     await buildMixStems({ silentToast: false });
   }));
 
+  $("btn-mini-play")?.addEventListener("click", () => $("btn-mix-play")?.click());
+  $("btn-mini-open")?.addEventListener("click", () => navToStep("mix"));
+
+  $("btn-copy-chapters")?.addEventListener("click", guard(async () => {
+    const scenes = state.project?.scenes || [];
+    const tlScenes = state.timeline?.scenes || [];
+    if (!scenes.length) { toast("No chapters to copy.", true); return; }
+    const fmtChap = (ms) => {
+      const totalSec = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+      const hVal = Math.floor(totalSec / 3600);
+      const mVal = Math.floor((totalSec % 3600) / 60);
+      const sVal = totalSec % 60;
+      const pad = (n) => (n < 10 ? `0${n}` : String(n));
+      return hVal > 0 ? `${hVal}:${pad(mVal)}:${pad(sVal)}` : `${pad(mVal)}:${pad(sVal)}`;
+    };
+    const lines = scenes.map((sc, idx) => `${fmtChap(tlScenes[idx]?.start_ms || 0)} ${sc.title || sc.scene_id}`);
+    await copyText(lines.join("\n"));
+    toast(`Copied ${lines.length} chapter timestamps for show notes.`);
+  }));
+
+  $("btn-auto-produce")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const menu = $("auto-produce-menu");
+    if (menu) menu.open = false;
+    const body = {
+      synthesize_voices: Boolean($("auto-opt-voices")?.checked ?? true),
+      auto_qc: Boolean($("auto-opt-qc")?.checked ?? true),
+      align_words: Boolean($("auto-opt-align")?.checked ?? true),
+      auto_cut: Boolean($("auto-opt-refine")?.checked ?? false),
+      include_sfx: Boolean($("auto-opt-sfx")?.checked ?? true),
+      build_mix: Boolean($("auto-opt-mix")?.checked ?? true),
+      writer: currentWriterPayload(),
+    };
+    if (!await startProjectRun("/project/auto-produce", body)) return;
+    toast("Auto-Produce started — running pending stages end-to-end.");
+  }));
+
+  // Global DAW keyboard shortcuts & unsaved-changes guard
+  document.addEventListener?.("keydown", (e) => {
+    const tag = String(e.target?.tagName || "").toUpperCase();
+    const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(e.target?.isContentEditable);
+    if ((e.ctrlKey || e.metaKey) && String(e.key || "").toLowerCase() === "s") {
+      e.preventDefault();
+      if (state.project && !isJobActive()) {
+        persistProject().then(() => toast("Saved.")).catch((err) => toast(err?.message || "Save failed.", true));
+      }
+      return;
+    }
+    if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code === "Space") {
+      if (state.step === "mix") {
+        e.preventDefault();
+        $("btn-mix-play")?.click();
+      } else if (state.step === "render") {
+        e.preventDefault();
+        $("btn-play-dual-scene")?.click();
+      }
+    } else if (state.step === "mix" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      const delta = e.key === "ArrowLeft" ? -5 : 5;
+      const cur = mixer.playing ? mixer.currentPlayheadSec() : mixer.offsetSec;
+      const dur = mixer.durationSec || (state.timeline?.total_seconds || 0);
+      const next = Math.max(0, Math.min(dur || 0, cur + delta));
+      if (mixer.playing) mixer.startAt(next);
+      else { mixer.offsetSec = next; mixer.updateKaraokeAt(next); }
+    } else if ((e.key === "[" || e.key === "]") && state.project?.scenes?.length) {
+      const nextIdx = Math.max(0, Math.min(state.project.scenes.length - 1, state.sceneIdx + (e.key === "[" ? -1 : 1)));
+      if (nextIdx !== state.sceneIdx) {
+        state.sceneIdx = nextIdx;
+        renderAll();
+      }
+    }
+  });
+
+  window.addEventListener?.("beforeunload", (e) => {
+    if (state.dirty) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
   // Live Studio event bindings (delegated to live.js)
   liveSim.bindEvents();
 
@@ -5149,7 +5694,21 @@
     ));
 
     if (state.projects.length) {
-      const first = await api.request("GET", `/project?id=${encodeURIComponent(state.projects[0].project_id)}`);
+      const savedPrefs = loadWorkspacePrefs();
+      const preferred = savedPrefs?.project_id && state.projects.some((p) => p.project_id === savedPrefs.project_id)
+        ? savedPrefs.project_id
+        : state.projects[0].project_id;
+      const first = await api.request("GET", `/project?id=${encodeURIComponent(preferred)}`);
+      if (savedPrefs?.project_id === preferred) {
+        const validSteps = new Set(["script", "speakers", "render", "align", "mix", "live"]);
+        if (validSteps.has(savedPrefs.step)) {
+          state.step = savedPrefs.step;
+          if (savedPrefs.step !== "live") state.lastEpisodeStep = savedPrefs.step;
+        }
+        if (Number.isInteger(savedPrefs.sceneIdx) && savedPrefs.sceneIdx >= 0) {
+          state.sceneIdx = savedPrefs.sceneIdx;
+        }
+      }
       setProjectPayload(first);
     } else {
       const created = await api.post("/projects", { example: true });
