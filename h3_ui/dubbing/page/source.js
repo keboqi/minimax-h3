@@ -231,8 +231,13 @@ function transcription(app) {
       <div class="row row-wrap align-center">
         <div class="grow">
           <h2 id="tr-h">How to find the lines</h2>
-          <p class="muted small">Who speaks when, every line transcribed${same ? "" : ", then translated"}.</p>
+          <p class="muted small">Who speaks when, every line transcribed${same ? "" : ", then translated"} — or import an existing SRT / VTT / CSV file.</p>
         </div>
+        <button type="button" class="btn btn-small" data-action="import-source-subtitles" ${app.source ? "" : "disabled"}
+          title="${app.source ? "Skip transcription and create lines directly from an SRT, VTT, CSV, or JSON subtitle file" : "Choose a video or audio source first"}">
+          ${icon("upload", 14)} Import SRT / VTT / CSV…
+        </button>
+        <input type="file" data-source-subtitles-file accept=".srt,.vtt,.csv,.tsv,.json,text/plain,text/vtt,text/csv" hidden>
         <div class="vocal-inline-pill" title="Keeps music and effects under the dub and gives clean voice references. Off: original is ducked under the dub.">
           <label class="check">
             <input type="checkbox" data-setting="separate" data-redraw ${s.separate ? "checked" : ""}>
@@ -614,7 +619,12 @@ export function bindSource(app) {
     } else if (action === "open-session") {
       await app.flushSettings?.();
       if (app.isDirty?.() && (app.source || app.sessionId)
-          && !window.confirm("Discard unsaved project changes and open this earlier session?")) return;
+          && !(await (app.confirmAction?.({
+            title: "Open earlier session?",
+            message: "Discard unsaved project changes and open this earlier session?",
+            confirmLabel: "Discard & open",
+            danger: true,
+          }) ?? Promise.resolve(window.confirm("Discard unsaved project changes and open this earlier session?"))))) return;
       app.sessionId = target.dataset.id;
       app.project = null;
       await app.refresh();
@@ -681,6 +691,12 @@ export function bindSource(app) {
       } catch (error) {
         toast(error.message, {error: true});
       }
+    } else if (action === "import-source-subtitles") {
+      if (!app.source?.path) {
+        toast("Choose a video or audio file first.", {error: true});
+        return;
+      }
+      screen.querySelector("[data-source-subtitles-file]")?.click();
     } else if (action === "to-review") {
       app.go("review");
     }
@@ -729,6 +745,28 @@ export function bindSource(app) {
       app.render();
     }
     if (action === "upload") upload(app, event.target.files[0]);
+    if (event.target.matches("[data-source-subtitles-file]")) {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file || !app.source?.path) return;
+      toast(`Importing ${file.name}…`);
+      try {
+        const form = new FormData();
+        form.append("file", file, file.name);
+        form.append("source", app.source.path);
+        form.append("mode", "new_session");
+        form.append("target_language", app.settings.target_language || "English");
+        form.append("source_language", app.settings.source_language || "Auto-detect");
+        form.append("separate", String(Boolean(app.settings.separate)));
+        form.append("separator_model", app.settings.separator_model || "");
+        const data = await api.post("lines/import", form);
+        app.setSession(data.session);
+        toast(data.status || `Imported ${file.name}.`);
+        app.go("review");
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
+    }
     if (action === "media") {
       const path = event.target.value;
       if (!path) return;

@@ -63,6 +63,7 @@
           </svg>
           <span>Auto-dub</span>
         </button>
+        <button type="button" class="btn btn-small btn-ink btn-key-help" id="shortcuts-open" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
         <span class="chrome-divider" aria-hidden="true"></span>
         <div class="project-save-split">
           <button type="button" class="btn btn-small btn-primary" id="project-save">Save project</button>
@@ -104,12 +105,54 @@
   <dialog id="name-dialog" aria-labelledby="name-heading">
     <form method="dialog" class="dialog-form">
       <h2 id="name-heading">Save project as</h2>
-      <label class="field">Project name<input id="name-input" required maxlength="120"></label>
+      <label class="field"><span id="name-label">Project name</span><input id="name-input" required maxlength="120"></label>
       <div class="row-end">
         <button type="button" class="btn" value="cancel" id="name-cancel">Cancel</button>
-        <button type="submit" class="btn btn-primary" value="save">Save</button>
+        <button type="submit" class="btn btn-primary" value="save" id="name-submit">Save</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-heading">
+    <form method="dialog" class="dialog-form">
+      <h2 id="confirm-heading">Confirm</h2>
+      <p class="muted" id="confirm-message"></p>
+      <div class="row-end">
+        <button type="button" class="btn" value="cancel" id="confirm-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" value="confirm" id="confirm-submit">Continue</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="shortcuts-dialog" aria-labelledby="shortcuts-heading">
+    <div class="dialog-form stack-14">
+      <div class="row align-center">
+        <h2 id="shortcuts-heading" class="grow">Keyboard shortcuts</h2>
+        <button type="button" class="btn btn-small" id="shortcuts-close">Close</button>
+      </div>
+      <div class="shortcuts-grid">
+        <div class="stack-8">
+          <span class="rail-label">Review lines (ADR &amp; Script)</span>
+          <div class="shortcut-row"><span>Previous / next line</span><span><kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd></span></div>
+          <div class="shortcut-row"><span>Save field &amp; step to next</span><span><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span></div>
+          <div class="shortcut-row"><span>Play / pause active clip</span><span><kbd>Space</kbd></span></div>
+          <div class="shortcut-row"><span>Listen to Original</span><span><kbd>Alt</kbd>+<kbd>O</kbd></span></div>
+          <div class="shortcut-row"><span>Preview dub take</span><span><kbd>Alt</kbd>+<kbd>P</kbd></span></div>
+          <div class="shortcut-row"><span>Generate fresh take</span><span><kbd>Alt</kbd>+<kbd>N</kbd></span></div>
+          <div class="shortcut-row"><span>Toggle Dub switch</span><span><kbd>Alt</kbd>+<kbd>D</kbd></span></div>
+          <div class="shortcut-row"><span>Pick a range of lines</span><span><kbd>Shift</kbd>+Click</span></div>
+          <div class="shortcut-row"><span>Search lines / Find &amp; Replace</span><span><kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Ctrl</kbd>+<kbd>H</kbd></span></div>
+          <div class="shortcut-row"><span>Undo / Redo line edits</span><span><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></span></div>
+        </div>
+        <div class="stack-8">
+          <span class="rail-label">Result Player &amp; Global</span>
+          <div class="shortcut-row"><span>Play / pause result</span><span><kbd>Space</kbd> or <kbd>K</kbd></span></div>
+          <div class="shortcut-row"><span>Shuttle back / forward 3s</span><span><kbd>J</kbd> / <kbd>L</kbd> (<kbd>←</kbd>/<kbd>→</kbd>)</span></div>
+          <div class="shortcut-row"><span>Shuttle back / forward 10s</span><span><kbd>Shift</kbd>+<kbd>J</kbd> / <kbd>L</kbd></span></div>
+          <div class="shortcut-row"><span>Quick-edit active cue inline</span><span><kbd>E</kbd></span></div>
+          <div class="shortcut-row"><span>Open cue directly in Review</span><span><kbd>Shift</kbd>+Click Edit</span></div>
+          <div class="shortcut-row"><span>Show this shortcut sheet</span><span><kbd>?</kbd></span></div>
+        </div>
+      </div>
+    </div>
   </dialog>
   <script type="module" src="app.js"></script>
   <dialog id="batch-dialog" aria-labelledby="batch-heading">

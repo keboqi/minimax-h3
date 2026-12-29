@@ -7,6 +7,7 @@ from functools import lru_cache
 from html import unescape
 import json
 from pathlib import Path
+import re
 import time
 from typing import Any
 from urllib.parse import quote
@@ -29,7 +30,8 @@ from .handlers import DubbingHandlers
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {name: "application/javascript"
-                for name in ("app.js", "api.js", "source.js", "review.js", "dub.js", "lipsync.js", "lipsync_model.js", "lipsync_views.js", "result.js", "ui.js", "batch.js")}
+                for name in ("app.js", "api.js", "source.js", "review.js", "review_tools.js", "dub.js",
+                             "lipsync.js", "lipsync_model.js", "lipsync_views.js", "result.js", "ui.js", "batch.js")}
 ROUTE = "/dubbing"
 API = f"{ROUTE}/api"
 UPLOAD_SUFFIXES = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | {".m4v"}
@@ -88,11 +90,41 @@ class DubRun(PageRun):
     batch: bool = False
     dub_video: str | None = None
     shot_progress: dict[str, dict[str, str]] | None = None
+    progress: float | None = None
 
     def public(self, scene_id=None) -> dict[str, Any]:
         return {**super().public(scene_id), "task": self.task, "session": self.session, "step": self.step,
                 "audio": self.audio is not None, "file": Path(self.file).name if self.file else None,
-                "batch": self.batch, "dub_video": self.dub_video, "shot_progress": self.shot_progress}
+                "batch": self.batch, "dub_video": self.dub_video, "shot_progress": self.shot_progress,
+                "progress": self.progress}
+
+
+_PROGRESS_PCT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%")
+_PROGRESS_RANGE_OF_RE = re.compile(r"\b(\d+)\s*[–\-]\s*(\d+)\s+of\s+(\d+)\b", re.I)
+_PROGRESS_FRAC_RE = re.compile(r"\b(\d+)\s*(?:/|of)\s*(\d+)\b", re.I)
+
+
+def _progress_from_status(status: str) -> float | None:
+    """Extract a determinate 0.0..1.0 progress ratio from a status message when present."""
+    text = str(status or "").strip()
+    if not text:
+        return None
+    m_pct = _PROGRESS_PCT_RE.search(text)
+    if m_pct:
+        val = float(m_pct.group(1))
+        if 0.0 <= val <= 100.0:
+            return round(val / 100.0, 3)
+    m_rng = _PROGRESS_RANGE_OF_RE.search(text)
+    if m_rng:
+        end_n, total_n = int(m_rng.group(2)), int(m_rng.group(3))
+        if total_n > 0 and 0 <= end_n <= total_n:
+            return round(end_n / total_n, 3)
+    m_frac = _PROGRESS_FRAC_RE.search(text)
+    if m_frac:
+        cur_n, total_n = int(m_frac.group(1)), int(m_frac.group(2))
+        if total_n > 1 and 0 <= cur_n <= total_n:
+            return round(cur_n / total_n, 3)
+    return None
 
 
 def _plain(text: str) -> str:
@@ -242,10 +274,22 @@ def result_payload(session: sessions.Session, *, include_player: bool = True) ->
     player = result.player
     html = _result_player_html(sid, output, player) if include_player or player is None else None
     cues, timed, failed = 0, 0, []
+    cue_lines: list[int] = []
     if player is not None:
         cues = len(player.lines)
         timed = sum(bool(cue.get("translation_words")) for cue in player.lines)
         failed = [cue.get("line_number") for cue in player.lines if cue.get("take_problem")]
+        segs = session.segments
+        by_start_src: dict[tuple[float, str], int] = {}
+        for idx, seg in enumerate(segs):
+            by_start_src.setdefault((round(float(seg["start"]), 3), str(seg.get("source") or "").strip()), idx)
+        for idx, cue in enumerate(player.lines):
+            ln_num = cue.get("line_number")
+            if isinstance(ln_num, int) and 1 <= ln_num <= len(segs):
+                cue_lines.append(ln_num - 1)
+                continue
+            matched = by_start_src.get((round(float(cue.get("start") or 0.0), 3), str(cue.get("source") or "").strip()))
+            cue_lines.append(matched if matched is not None else min(idx, max(0, len(segs) - 1)))
     snapshot = read_snapshot(result.audio or result.video or result.lip_sync) or {}
     settings = snapshot.get("settings") or {}
     latest_file = Path(output) if Path(output).is_file() else result.lip_sync
@@ -253,14 +297,20 @@ def result_payload(session: sessions.Session, *, include_player: bool = True) ->
     vocals = session.path("vocals")
     backing = session.path("backing")
     separated = getattr(player, "music", None) is not None
+    alignment_ok = (folder / "alignment.json").is_file() and (folder / "alignment.npz").is_file()
     can_fill_gaps = bool(
         separated
         and player is not None
-        and (folder / "alignment.json").is_file()
-        and (folder / "alignment.npz").is_file()
+        and alignment_ok
         and vocals is not None and vocals.is_file()
         and backing is not None and backing.is_file()
     )
+    vocal_stem_url = (
+        f"{API}/vocal-stem?session={sid}&v={_version(folder / 'alignment.npz')}"
+        if alignment_ok else None
+    )
+    speech_vol = round(float(settings.get("speech_volume", 100.0)))
+    bg_vol = round(float(settings.get("background_volume", 100.0)))
     fill_empty = bool(settings.get("fill_empty_with_original", getattr(player, "fill_empty_with_original", False)))
     return {"html": html, "files": files, "label": getattr(player, "target_language", "") or "",
             "when": time.strftime("%b %d, %H:%M", time.localtime(latest_file.stat().st_mtime)) if latest_file else "",
@@ -271,8 +321,14 @@ def result_payload(session: sessions.Session, *, include_player: bool = True) ->
             "has_video_player": bool(player and player.video),
             "fill_empty_with_original": fill_empty,
             "can_fill_gaps": can_fill_gaps,
+            "can_remix_mix": can_fill_gaps,
+            "speech_volume": speech_vol,
+            "background_volume": bg_vol,
+            "vocal_stem_url": vocal_stem_url,
+            "cue_lines": cue_lines,
             "settings": {key: settings.get(key) for key in (
                 "timing", "preset", "voice_mode", "word_timing", "fill_empty_with_original", "denoise_references",
+                "speech_volume", "background_volume",
             )}}
 
 

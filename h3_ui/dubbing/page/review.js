@@ -3,6 +3,18 @@
 
 import {api} from "./api.js";
 import {clock, copyText, esc, icon, plural, promptOptions, ranges, rich, seg, toast} from "./ui.js";
+import {
+  CONTEXT_PAD_SECONDS,
+  bindInspectorAudioVideoSync,
+  countReplaceMatches,
+  editTimeMs,
+  matchesReviewSearch,
+  mountWaveformStrip,
+  renderCastDrawer,
+  renderReplaceDrawer,
+  renderSubtitlesMenu,
+  renderWaveformStrip,
+} from "./review_tools.js";
 
 const TONES = ["#c92a2a", "#1864ab", "#2b8a3e", "#6741d9", "#d9480f", "#9c36b5", "#c2255c", "#a07800"];
 
@@ -38,6 +50,7 @@ function filters(app) {
 }
 
 function visible(app, line, index) {
+  if (!matchesReviewSearch(app, line, index)) return false;
   const f = app.filter;
   if (f === "ready") return kindOf(line, app.session.same) === "ready";
   if (f === "attention") return needsAttention(line);
@@ -140,6 +153,11 @@ function readiness(app) {
       </div>
       <div class="readiness-actions">
         ${fillable ? `<button type="button" class="btn btn-small" data-action="fill" data-busy="lines">Fill untranslated (${session.readiness.untranslated})</button>` : ""}
+        ${(() => {
+          const rushedSet = new Set([...(session.readiness.long || []), ...(session.readiness.rushed || [])]);
+          return rushedSet.size ? `<button type="button" class="btn btn-small btn-tentative" data-action="shorten-all" data-busy="lines"
+            title="Shorten all ${rushedSet.size} rushed or over-long lines with the configured LLM so they fit their speaking slots naturally">Shorten long (${rushedSet.size})</button>` : "";
+        })()}
         ${lines.some((line) => line.translation && line.dub) ? `
           <button type="button" class="btn btn-small" data-action="refine-all" data-busy="lines"
             title="Refine existing ${same ? "rewrites" : "translations"} with the configured LLM for natural spoken dubbing, accuracy, and timing. Uses picked lines, or every voiced line.">Refine${app.picks.size ? ` (${app.picks.size})` : same ? " rewrites" : " translations"}</button>
@@ -166,6 +184,11 @@ function readiness(app) {
               title="Combine selected neighbouring lines into one (keeps the speaker heard longest if speakers differ)">${label}</button>`;
           })()}
         </span>
+        <button type="button" class="btn btn-small ${app.castOpen ? "ls-pill-active" : ""}" data-action="toggle-cast" aria-expanded="${!!app.castOpen}"
+          title="Audition speaker voices, pin reference lines, or rename/merge speakers across the script">
+          ${icon("speaker", 14)} Speakers (${session.board.speakers.length})
+        </button>
+        ${renderSubtitlesMenu(app)}
         <div class="seg" role="group" aria-label="View mode">
           <button type="button" data-action="table-close" aria-pressed="${!app.table}">Board</button>
           <button type="button" data-action="table-open" aria-pressed="${!!app.table}">Table</button>
@@ -212,9 +235,11 @@ function timeline(app) {
   const board = app.session.board;
   const lines = board.lines;
   const focused = lines[app.focus];
-  const {winStart, winEnd, winDur, fullDuration, span} = timelineWindow(app);
+  const win = timelineWindow(app);
+  const {winStart, winEnd, winDur, fullDuration, span} = win;
   const ticks = 5;
   const collapsed = !!app.timelineCollapsed;
+  const showWf = app.waveformOpen !== false;
   let lanesHtml = "";
   if (!collapsed) {
     const overlapped = computeOverlaps(lines);
@@ -234,8 +259,17 @@ function timeline(app) {
         const leftPct = (clampedStart - winStart) / winDur * 100;
         const widthPct = Math.max(0.35, (clampedEnd - clampedStart) / winDur * 100);
         const isOver = overlapped[index] === 1;
-        const label = `Line ${index + 1} (${speaker.label}, ${clock(line.s)}–${clock(line.e)})${isOver ? " · overlaps another line" : ""}`;
-        return `<button type="button" class="block ${needsAttention(line) ? "stripe" : ""} ${line.dub ? "" : "faded"} ${isOver ? "overlap" : ""} ${index === app.focus ? "focused" : ""}"
+        const placed = Array.isArray(line.placed) && line.placed.length === 2 ? line.placed : null;
+        let placedHtml = "";
+        if (placed && placed[1] > winStart && placed[0] < winEnd) {
+          const p0 = Math.max(winStart, placed[0]);
+          const p1 = Math.min(winEnd, placed[1]);
+          const pLeft = (p0 - winStart) / winDur * 100;
+          const pWidth = Math.max(0.35, (p1 - p0) / winDur * 100);
+          placedHtml = `<span class="placed-bar" style="left:${pLeft}%;width:${pWidth}%" title="Fitted dub take: ${clock(placed[0])}–${clock(placed[1])}" aria-hidden="true"></span>`;
+        }
+        const label = `Line ${index + 1} (${speaker.label}, ${clock(line.s)}–${clock(line.e)})${placed ? ` · Dubbed ${clock(placed[0])}–${clock(placed[1])}` : ""}${isOver ? " · overlaps another line" : ""}`;
+        return `${placedHtml}<button type="button" class="block ${needsAttention(line) ? "stripe" : ""} ${line.dub ? "" : "faded"} ${isOver ? "overlap" : ""} ${index === app.focus ? "focused" : ""}"
           style="left:${leftPct}%;width:${widthPct}%;background-color:${TONES[speaker.tone]}"
           title="${esc(label)}" aria-pressed="${index === app.focus}"
           data-action="focus" data-line="${index}" aria-label="${esc(label)}"></button>`;
@@ -251,10 +285,11 @@ function timeline(app) {
         <button type="button" class="timeline-toggle" data-action="toggle-timeline" aria-expanded="${!collapsed}">
           ${icon("chevron", 14)}<span>Speaker timeline</span>
         </button>
-        <span class="muted small">Click a block to jump. Striped = needs attention · amber = overlap · faded = original ${app.session.same ? "audio" : "voice"}.</span>
+        <span class="muted small">Click a block to jump · drag waveform handles to trim Start/End. Striped = attention · bottom bar = fitted dub.</span>
         <span class="spacer"></span>
-        ${!collapsed && fullDuration > 20 ? `<div class="seg seg-tiny" role="group" aria-label="Timeline zoom">
-          ${[[0, "All"], [120, "±60s"], [30, "±15s"]].map(([val, lbl]) => `
+        ${!collapsed ? `<button type="button" class="btn btn-small seg-tiny-btn ${showWf ? "ls-pill-active" : ""}" data-action="toggle-waveform" aria-pressed="${showWf}">Waveform</button>` : ""}
+        ${!collapsed && fullDuration > 8 ? `<div class="seg seg-tiny" role="group" aria-label="Timeline zoom">
+          ${[[0, "All"], [120, "±60s"], [30, "±15s"], [12, "±6s"]].map(([val, lbl]) => `
             <button type="button" data-action="timeline-zoom" data-span="${val}" aria-pressed="${span === val}">${lbl}</button>`).join("")}
         </div>` : ""}
         ${focused ? `<span class="mono muted" data-timeline-focus>Line ${app.focus + 1} · ${clock(focused.s)} – ${clock(focused.e)}</span>` : ""}</div>
@@ -262,6 +297,7 @@ function timeline(app) {
         <span></span>
         <div class="ticks mono">${Array.from({length: ticks}, (_, i) => `<span>${clock(winStart + winDur * i / (ticks - 1), false)}</span>`).join("")}</div>
         ${lanesHtml}
+        ${showWf ? renderWaveformStrip(app, win) : ""}
         ${focused && focused.s >= winStart && focused.s <= winEnd ? `<span></span><div class="playhead-track" aria-hidden="true"><span class="playhead" style="left:${(focused.s - winStart) / winDur * 100}%"></span></div>` : ""}
       </div>`}
     </section>`;
@@ -341,11 +377,17 @@ function picksBarHtml(app) {
   const picksCount = app.picks.size;
   if (!picksCount) return "";
   const same = app.session.same;
+  const speakers = [...new Set(app.session.board.lines.map((l) => l.speakerId))];
   return `
         <div class="picks-bar">
           <strong>${picksCount} picked</strong>
           <span class="muted small">Line actions use these; Listen and Preview play the first.</span>
           <span class="spacer"></span>
+          <select class="picks-speaker-select" data-action="bulk-assign-speaker" aria-label="Assign speaker to picked lines">
+            <option value="">Set speaker…</option>
+            ${speakers.map((spk) => `<option value="${esc(spk)}">${esc(spk)}</option>`).join("")}
+            <option value="__new__">+ New speaker…</option>
+          </select>
           ${(() => {
             const {groups, detected, count} = combinePlan(app);
             if (groups.length === 1 && !detected.length) {
@@ -360,6 +402,8 @@ function picksBarHtml(app) {
               title="Pick 2 or more neighbouring lines (or Shift+click a range) to combine">Combine</button>`;
           })()}
           <button type="button" class="btn btn-small" data-action="translate" data-busy="lines">${againLabel(app)}</button>
+          <button type="button" class="btn btn-small" data-action="shorten-picked" data-busy="lines"
+            title="Shorten picked lines to fit their available speaking slots">Shorten</button>
           <button type="button" class="btn btn-small" data-action="refine-picked" data-busy="lines"
             title="Refine picked ${same ? "rewrites" : "translations"} with the configured LLM">Refine ${same ? "rewrites" : "translations"}</button>
           <span class="combine-tools enhance-tools">
@@ -413,17 +457,28 @@ function board(app) {
     const line = lines[index];
     if (visible(app, line, index)) shown.push([line, index]);
   }
+  const hasSearch = Boolean(String(app.reviewSearch || "").trim());
   return `
     <section class="card board" aria-label="Lines">
       <div class="board-head">
         <div class="seg" role="group" aria-label="Show">${filters(app).map(([key, label]) => `
           <button type="button" data-action="filter" data-filter="${esc(key)}" aria-pressed="${app.filter === key}">${esc(label)}</button>`).join("")}</div>
         <span class="spacer"></span>
-        <div class="row align-center">
+        <div class="row align-center row-wrap">
+          <label class="search review-search">
+            ${icon("search", 14)}
+            <input type="search" placeholder="Search lines… (Ctrl+F)" aria-label="Search review lines"
+              data-review-search value="${esc(app.reviewSearch || "")}">
+            ${hasSearch ? `<span class="mono small muted" data-review-search-count>${shown.length}/${lines.length}</span>` : ""}
+          </label>
+          <button type="button" class="btn btn-small ${app.replaceOpen ? "ls-pill-active" : ""}" data-action="toggle-replace" aria-expanded="${!!app.replaceOpen}" title="Find and replace across lines (Ctrl+H)">
+            ${icon("replace", 14)} Replace
+          </button>
           <button type="button" class="btn btn-small" data-action="undo" ${canUndo(app) ? "" : "disabled"} title="Undo line change (Ctrl+Z)">${icon("undo", 14)} Undo</button>
           <button type="button" class="btn btn-small" data-action="redo" ${canRedo(app) ? "" : "disabled"} title="Redo line change (Ctrl+Shift+Z)">${icon("redo", 14)} Redo</button>
         </div>
       </div>
+      ${renderReplaceDrawer(app)}
       ${picksBarHtml(app)}
       <div class="line-row head">
         <span><input type="checkbox" data-action="pick-all" aria-label="Pick every shown line" ${shown.length && shown.every(([, i]) => app.picks.has(i)) ? "checked" : ""}></span>
@@ -584,16 +639,29 @@ function fit(line) {
   const speed = speedOf(line);
   const scale = Math.max(1, speed || 1);
   const over = speed > RUSHED;
+  const rawSpan = Math.max(0.05, Number(line.e || 0) - Number(line.s || 0));
+  const slotAvail = typeof line.slot_s === "number" && line.slot_s > rawSpan + 0.08 ? line.slot_s : null;
+  const placed = Array.isArray(line.placed) && line.placed.length === 2 ? line.placed : null;
+  const canShorten = Boolean(line.dub && line.translation);
   return `
     <div class="fit">
-      <div class="fit-head"><strong class="small">Fit in the slot</strong>
-        ${speed ? `<span class="mono small ${over ? "warn-text" : "ok-text"}">about ${speed.toFixed(1)}×</span>` : ""}</div>
+      <div class="fit-head">
+        <strong class="small">Fit in the slot</strong>
+        <span class="spacer"></span>
+        ${speed ? `<span class="mono small ${over ? "warn-text" : "ok-text"}">about ${speed.toFixed(1)}×</span>` : ""}
+        ${canShorten ? `<button type="button" class="btn btn-small fit-shorten-btn ${speed > 1.25 ? "btn-tentative" : ""}" data-action="shorten-line" data-busy="lines"
+          title="Shorten this line with the configured LLM to fit its ${(slotAvail || rawSpan).toFixed(1)}s speaking slot">Shorten to fit</button>` : ""}
+      </div>
       ${speed ? `
       <div class="fit-bars" aria-hidden="true">
         <span class="small muted">Original</span><span class="fit-track"><span class="fit-slot" style="width:${100 / scale}%"></span></span>
         <span class="small muted">Dub take</span><span class="fit-track"><span class="fit-take ${over ? "over" : ""}" style="width:${speed / scale * 100}%"></span><span class="fit-edge" style="left:${100 / scale}%"></span></span>
       </div>` : ""}
       <p class="small">${rich(line.fit || "")}</p>
+      ${(slotAvail || placed) ? `<div class="row row-wrap small muted fit-meta-strip">
+        ${slotAvail ? `<span>Smart timing room: <strong class="mono">${slotAvail.toFixed(1)}s</strong> (+${(slotAvail - rawSpan).toFixed(1)}s gap)</span>` : ""}
+        ${placed ? `<span>Last dub: <strong class="mono">${clock(placed[0])}–${clock(placed[1])}</strong> (${(placed[1] - placed[0]).toFixed(1)}s)</span>` : ""}
+      </div>` : ""}
       ${speed ? `<span class="muted small">The mark is the end of the original slot. Past ${RUSHED}× a take starts to sound rushed.</span>` : ""}
     </div>`;
 }
@@ -633,12 +701,17 @@ function inspector(app) {
   const hasMatchingPreview = app.previewRun && (app.previewLine === null || app.previewLine === undefined || app.previewLine === app.focus);
   const previewSrc = hasMatchingPreview ? api.url("run-audio", {id: app.previewRun}) : "";
   const sourceVer = app.session.source?.version || "";
-  const origVer = sourceVer ? `${sourceVer}:${line.start}:${line.end}` : `${line.start}-${line.end}`;
-  const originalSrc = api.url("original", {session: app.session.id, line: app.focus, v: origVer});
+  const padSec = app.previewContext ? CONTEXT_PAD_SECONDS : 0;
+  const origVer = sourceVer ? `${sourceVer}:${line.s}:${line.e}` : `${line.s}-${line.e}`;
+  const originalSrc = api.url("original", {
+    session: app.session.id,
+    line: app.focus,
+    ...(padSec ? {pad: padSec} : {}),
+    v: padSec ? `${origVer}:p${padSec}` : origVer,
+  });
   const isVideo = app.session.source?.kind === "Video";
   const videoSrc = isVideo ? api.url("source-media", {session: app.session.id, ...(sourceVer ? {v: sourceVer} : {})}) : "";
   const activeEngine = app.settings.tts_engine || app.boot.default_tts_engine || "drama3";
-  const showDrama3 = true;
   const hasEnhance = Boolean(line.drama3_text);
   const tab = app.inspectorTab === "enhance" ? "enhance" : "edit";
   return `
@@ -658,14 +731,17 @@ function inspector(app) {
           <div class="review-video-slot" data-review-video-slot data-src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></div>
           <div class="review-video-bar">
             <span class="mono small muted">${clock(line.s)} – ${clock(line.e)}</span>
+            <span class="muted small">· synced with audio</span>
             <span class="spacer"></span>
             <button type="button" class="btn btn-small" data-action="play-video-span">${icon("play", 12)} Play clip</button>
           </div>
         </div>` : ""}
       <div class="inspector-audition">
-        <button type="button" class="btn" data-action="listen">${icon("speaker")} Original</button>
-        ${app.boot.gpu ? `<button type="button" class="btn btn-primary" data-action="preview" data-busy="lines">${icon("play", 14)} Preview dub</button>`
+        <button type="button" class="btn" data-action="listen" title="Play original audio${isVideo ? " synced with video" : ""} (Alt+O)">${icon("speaker")} Original</button>
+        ${app.boot.gpu ? `<button type="button" class="btn btn-primary" data-action="preview" data-busy="lines" title="Play dubbed take${isVideo ? " synced with video" : ""} (Alt+P)">${icon("play", 14)} Preview dub</button>`
           : '<span class="small info-text" style="align-self:center">Preview runs in Studio</span>'}
+        <button type="button" class="btn btn-small audition-ctx-btn ${app.previewContext ? "ls-pill-active" : ""}" data-action="toggle-preview-context" aria-pressed="${!!app.previewContext}"
+          title="Include ±${CONTEXT_PAD_SECONDS}s surrounding context when listening to Original">±${CONTEXT_PAD_SECONDS}s context</button>
       </div>
       <div class="inspector-tabs" role="tablist" aria-label="Inspector sections">
         <button type="button" role="tab" class="inspector-tab" data-action="inspector-tab" data-tab="edit" aria-selected="${tab === "edit"}">Edit &amp; Fit</button>
@@ -679,8 +755,26 @@ function inspector(app) {
         ${tab === "edit" ? `
         <div class="inspector-tab-body">
           <div class="grid-3">
-            <label class="field">Start<input class="mono" data-line-field="start" value="${esc(editTime(line.s))}"></label>
-            <label class="field">End<input class="mono" data-line-field="end" value="${esc(editTime(line.e))}"></label>
+            <div class="field">
+              <div class="row align-center">
+                <label class="grow" for="insp-start">Start</label>
+                <span class="nudge-group" role="group" aria-label="Nudge start time">
+                  <button type="button" class="nudge-btn" data-action="nudge-time" data-field="start" data-delta="-0.05" title="Start 50ms earlier">−50</button>
+                  <button type="button" class="nudge-btn" data-action="nudge-time" data-field="start" data-delta="0.05" title="Start 50ms later">+50</button>
+                </span>
+              </div>
+              <input id="insp-start" class="mono" data-line-field="start" value="${esc(editTime(line.s))}">
+            </div>
+            <div class="field">
+              <div class="row align-center">
+                <label class="grow" for="insp-end">End</label>
+                <span class="nudge-group" role="group" aria-label="Nudge end time">
+                  <button type="button" class="nudge-btn" data-action="nudge-time" data-field="end" data-delta="-0.05" title="End 50ms earlier">−50</button>
+                  <button type="button" class="nudge-btn" data-action="nudge-time" data-field="end" data-delta="0.05" title="End 50ms later">+50</button>
+                </span>
+              </div>
+              <input id="insp-end" class="mono" data-line-field="end" value="${esc(editTime(line.e))}">
+            </div>
             <label class="field">Speaker<input data-line-field="speaker" list="speaker-list" value="${esc(line.speakerId)}">
               <datalist id="speaker-list">${speakers.map((s) => `<option value="${esc(s)}"></option>`).join("")}</datalist>
             </label>
@@ -788,6 +882,7 @@ export function renderReview(app) {
   return `
     <div class="stack-16 wide">
       ${readiness(app)}
+      ${renderCastDrawer(app)}
       ${timeline(app)}
       <div class="layout">
         <div class="main-col">${app.table ? table(app) : board(app)}</div>
@@ -905,7 +1000,8 @@ function patchTimelineFocus(app, prevFocus, nextFocus) {
   if (!tl) return;
   const board = app.session.board;
   const focused = board.lines[nextFocus];
-  const {winStart, winEnd, winDur, span} = timelineWindow(app);
+  const win = timelineWindow(app);
+  const {winStart, winEnd, winDur, span} = win;
   const oldStart = Number(tl.dataset.winStart);
   const oldEnd = Number(tl.dataset.winEnd);
   if (!app.timelineCollapsed && span > 0 && (Math.abs(oldStart - winStart) > 0.01 || Math.abs(oldEnd - winEnd) > 0.01)) {
@@ -929,6 +1025,19 @@ function patchTimelineFocus(app, prevFocus, nextFocus) {
   const playhead = tl.querySelector(".playhead");
   if (playhead && focused && focused.s >= winStart && focused.s <= winEnd) {
     playhead.style.left = `${(focused.s - winStart) / winDur * 100}%`;
+  }
+  const wfStrip = tl.querySelector("[data-wf-strip]");
+  if (wfStrip) {
+    const labelEl = wfStrip.previousElementSibling;
+    const temp = document.createElement("div");
+    temp.innerHTML = renderWaveformStrip(app, win);
+    const [newLabel, newStrip] = temp.children;
+    if (labelEl?.classList.contains("wf-lane-label") && newLabel) labelEl.replaceWith(newLabel);
+    if (newStrip) wfStrip.replaceWith(newStrip);
+  }
+  if (app.castOpen) {
+    const castEl = screen.querySelector(".review-cast-drawer");
+    if (castEl) castEl.outerHTML = renderCastDrawer(app);
   }
 }
 
@@ -1534,7 +1643,10 @@ function mountReviewEnhancements(app) {
       vid.muted = true;
       vid.src = src;
       vid.addEventListener("timeupdate", () => {
-        if (!vid.paused && mountedReviewVideo.end > mountedReviewVideo.start && vid.currentTime >= mountedReviewVideo.end) {
+        const origAudio = document.querySelector('.inspector [data-player="original"]');
+        const prevAudio = document.querySelector('.inspector [data-player="preview"]');
+        const audioDriving = (origAudio && !origAudio.paused) || (prevAudio && !prevAudio.paused);
+        if (!audioDriving && !vid.paused && mountedReviewVideo.end > mountedReviewVideo.start && vid.currentTime >= mountedReviewVideo.end) {
           vid.pause();
         }
       });
@@ -1557,6 +1669,22 @@ function mountReviewEnhancements(app) {
   } else if (mountedReviewVideo.node) {
     try { mountedReviewVideo.node.pause(); } catch (_) { /* ignore */ }
   }
+  bindInspectorAudioVideoSync(app, () => mountedReviewVideo.node);
+  void mountWaveformStrip(app, {
+    onCommitTrim: (fields) => saveLine(app, fields),
+    onFocusLine: (nextIdx) => {
+      queueDirtyReviewEdit(app);
+      deferredSavePatch = null;
+      const prev = app.focus;
+      app.focus = nextIdx;
+      patchFocus(app, prev, nextIdx);
+    },
+    onSeekTime: (sec) => {
+      if (mountedReviewVideo.node && mountedReviewVideo.node.isConnected) {
+        try { mountedReviewVideo.node.currentTime = Math.max(0, sec); } catch (_) { /* ignore */ }
+      }
+    },
+  });
   if (app.autoPlayPreview) {
     app.autoPlayPreview = false;
     const player = document.querySelector('[data-player="preview"]');
@@ -1657,6 +1785,7 @@ export function bindReview(app) {
       let filterReset = false;
       if (fromTimeline && !app.table && !visible(app, app.session.board.lines[index], index)) {
         app.filter = "all";
+        app.reviewSearch = "";
         filterReset = true;
       }
       if (filterReset) {
@@ -1679,13 +1808,111 @@ export function bindReview(app) {
     } else if (action === "timeline-zoom") {
       app.timelineSpan = Number(target.dataset.span) || 0;
       const tl = screen.querySelector(".timeline");
-      if (tl) tl.outerHTML = timeline(app);
-      else app.render();
+      if (tl) {
+        tl.outerHTML = timeline(app);
+        mountReviewEnhancements(app);
+      } else {
+        app.render();
+      }
     } else if (action === "toggle-timeline") {
       app.timelineCollapsed = !app.timelineCollapsed;
       const tl = screen.querySelector(".timeline");
-      if (tl) tl.outerHTML = timeline(app);
-      else app.render();
+      if (tl) {
+        tl.outerHTML = timeline(app);
+        mountReviewEnhancements(app);
+      } else {
+        app.render();
+      }
+    } else if (action === "toggle-waveform") {
+      app.waveformOpen = app.waveformOpen === false;
+      const tl = screen.querySelector(".timeline");
+      if (tl) {
+        tl.outerHTML = timeline(app);
+        mountReviewEnhancements(app);
+      } else {
+        app.render();
+      }
+    } else if (action === "toggle-cast") {
+      app.castOpen = !app.castOpen;
+      app.render();
+    } else if (action === "review-audition-speaker") {
+      const idx = Number(target.dataset.speaker);
+      const audioEl = screen.querySelector(`[data-review-speaker-audio="${idx}"]`);
+      const voiceSel = screen.querySelector(`[data-action="review-speaker-voice"][data-speaker="${idx}"]`);
+      if (audioEl) {
+        const chosenVoice = voiceSel?.value || "";
+        const card = app.session.speakers?.cards?.[idx];
+        const refTag = card?.upload?.file || (typeof card?.ref_line === "number" ? `ref${card.ref_line}` : "auto");
+        const params = {session: app.session.id, speaker: idx, voice: chosenVoice};
+        if (!chosenVoice) params.v = `${app.session.source?.version || "1"}:${refTag}`;
+        const nextSrc = api.url("speaker-sample", params);
+        audioEl.hidden = false;
+        if (audioEl.dataset.src !== nextSrc) {
+          audioEl.src = nextSrc;
+          audioEl.dataset.src = nextSrc;
+        }
+        audioEl.currentTime = 0;
+        audioEl.play().catch(() => {});
+      }
+    } else if (action === "pin-focus-ref") {
+      const idx = Number(target.dataset.speaker);
+      const card = app.session.speakers?.cards?.[idx];
+      const nextRef = card && card.ref_line === app.focus ? null : app.focus;
+      try {
+        const data = await api.post("speaker/reference", {session: app.session.id, speaker: idx, ref_line: nextRef});
+        app.setSession(data.session, {focus: app.focus, keepSettings: true});
+        toast(nextRef === null ? "Restored automatic speaker reference." : `Pinned Line ${app.focus + 1} as speaker reference.`);
+        app.render();
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
+    } else if (action === "rename-speaker") {
+      const fromSpk = target.dataset.fromSpeaker;
+      const inputEl = screen.querySelector(`[data-rename-for="${CSS.escape(fromSpk)}"]`);
+      const toSpk = inputEl?.value?.trim() || "";
+      if (!toSpk) {
+        toast("Enter a new speaker name (or choose an existing speaker to merge).", {error: true});
+        inputEl?.focus();
+        return;
+      }
+      await edit(app, "speaker/rename", {from_speaker: fromSpk, to_speaker: toSpk, focus: app.focus});
+    } else if (action === "toggle-replace") {
+      app.replaceOpen = !app.replaceOpen;
+      app.render();
+      if (app.replaceOpen) {
+        screen.querySelector('[data-replace-input="find"]')?.focus();
+      }
+    } else if (action === "apply-replace") {
+      const ok = await edit(app, "lines/replace", {
+        find: app.replaceFind || "",
+        replace: app.replaceWith ?? "",
+        field: app.replaceField || "translation",
+        case_sensitive: Boolean(app.replaceCase),
+        picked_only: Boolean(app.replacePickedOnly && app.picks.size),
+        picked: [...app.picks],
+        focus: app.focus,
+      });
+      if (ok) app.render();
+    } else if (action === "import-lines-file") {
+      const menu = target.closest("details");
+      if (menu) menu.open = false;
+      app.pendingImportMode = target.dataset.importMode || "replace";
+      screen.querySelector("[data-review-import-input]")?.click();
+    } else if (action === "toggle-preview-context") {
+      app.previewContext = !app.previewContext;
+      replaceInspector(app, {restoreFocus: true});
+    } else if (action === "nudge-time") {
+      const line = app.session.board.lines[app.focus];
+      if (!line) return;
+      const field = target.dataset.field;
+      const delta = Number(target.dataset.delta) || 0;
+      if (field === "start") {
+        const nextS = Math.max(0, Math.min(line.e - 0.06, line.s + delta));
+        saveLine(app, {start: editTimeMs(nextS)});
+      } else if (field === "end") {
+        const nextE = Math.max(line.s + 0.06, line.e + delta);
+        saveLine(app, {end: editTimeMs(nextE)});
+      }
     } else if (action === "inspector-tab") {
       queueDirtyReviewEdit(app);
       deferredSavePatch = null;
@@ -1695,10 +1922,21 @@ export function bindReview(app) {
       app.videoOpen = !app.videoOpen;
       replaceInspector(app, {restoreFocus: false});
     } else if (action === "play-video-span") {
-      const vid = screen.querySelector("[data-review-video]");
-      if (vid) {
-        vid.currentTime = Number(vid.dataset.start) || 0;
-        vid.play().catch(() => {});
+      const origPlayer = screen.querySelector('.inspector [data-player="original"]');
+      if (origPlayer) {
+        if (!origPlayer.paused) {
+          origPlayer.pause();
+        } else {
+          app.originalLine = app.focus;
+          origPlayer.currentTime = 0;
+          origPlayer.play().catch(() => {});
+        }
+      } else {
+        const vid = screen.querySelector("[data-review-video]");
+        if (vid) {
+          vid.currentTime = Number(vid.dataset.start) || 0;
+          vid.play().catch(() => {});
+        }
       }
     } else if (action === "switch-tts-engine") {
       const order = (app.boot.tts_engines || []).map((e) => e.key);
@@ -1842,6 +2080,12 @@ export function bindReview(app) {
       app.startRun("translate", translateBody(app, [...app.picks]));
     } else if (action === "fill") {
       app.startRun("translate", translateBody(app, []));
+    } else if (action === "shorten-all") {
+      app.startRun("shorten", refineBody(app, []));
+    } else if (action === "shorten-picked") {
+      app.startRun("shorten", refineBody(app, [...app.picks]));
+    } else if (action === "shorten-line") {
+      app.startRun("shorten", refineBody(app, lineNumbers(app)));
     } else if (action === "refine-all" || action === "refine-picked") {
       app.startRun("refine", refineBody(app, [...app.picks]));
     } else if (action === "refine-line") {
@@ -1910,7 +2154,13 @@ export function bindReview(app) {
       }
       await edit(app, "line/split", body);
     } else if (action === "delete-line") {
-      if (confirm(`Delete line ${app.focus + 1}?`)) edit(app, "line/delete", {focus: app.focus});
+      const ok = await (app.confirmAction?.({
+        title: `Delete line ${app.focus + 1}?`,
+        message: "You can undo this deletion anytime with Undo (Ctrl+Z).",
+        confirmLabel: "Delete line",
+        danger: true,
+      }) ?? Promise.resolve(confirm(`Delete line ${app.focus + 1}?`)));
+      if (ok) edit(app, "line/delete", {focus: app.focus});
     } else if (action === "table-open") {
       await flushPendingReviewEdits(app);
       app.table = true;
@@ -1925,7 +2175,12 @@ export function bindReview(app) {
       }
     } else if (action === "table-close") {
       const hasTypedNew = (app.newRows || []).some((row) => row && (row[1] || row[2] || row[4] || row[5]));
-      if (hasTypedNew && !window.confirm("Discard unfinished new table rows?")) return;
+      if (hasTypedNew && !(await (app.confirmAction?.({
+        title: "Discard unfinished rows?",
+        message: "New rows without a Start, End, and text have not been saved yet.",
+        confirmLabel: "Discard rows",
+        danger: true,
+      }) ?? Promise.resolve(window.confirm("Discard unfinished new table rows?"))))) return;
       await flushPendingReviewEdits(app);
       app.table = false;
       app.newRows = [];
@@ -1986,8 +2241,70 @@ export function bindReview(app) {
       app.go("dub");
     }
   });
-  screen.addEventListener("change", (event) => {
+  screen.addEventListener("change", async (event) => {
     if (app.screen !== "review" || !app.session) return;
+    if (event.target.matches("[data-review-import-input]")) {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
+      await flushPendingReviewEdits(app);
+      pushUndo(app);
+      try {
+        const form = new FormData();
+        form.append("file", file, file.name);
+        form.append("session", app.session.id);
+        form.append("mode", app.pendingImportMode || "replace");
+        form.append("rev", app.session.board.rev || "");
+        form.append("lite", "true");
+        const data = await api.post("lines/import", form);
+        app.applyEditResponse(data, {focus: data.focus ?? 0});
+        toast(data.status || `Imported ${file.name}.`);
+        app.render();
+      } catch (error) {
+        undoStack.pop();
+        syncHistoryButtons();
+        toast(error.message, {error: true});
+      }
+      return;
+    }
+    if (event.target.matches('[data-action="bulk-assign-speaker"]')) {
+      let chosen = event.target.value;
+      event.target.value = "";
+      if (!chosen) return;
+      if (chosen === "__new__") {
+        const typed = await (app.promptText?.({
+          title: "Assign new speaker",
+          label: `Speaker name for ${app.picks.size} picked line(s)`,
+          placeholder: "e.g. Narrator",
+        }) ?? Promise.resolve(window.prompt("New speaker name:")?.trim()));
+        if (!typed) return;
+        chosen = typed;
+      }
+      await edit(app, "lines/assign-speaker", {picked: [...app.picks], speaker: chosen, focus: app.focus});
+      return;
+    }
+    if (event.target.matches('[data-action="review-speaker-voice"]')) {
+      const idx = Number(event.target.dataset.speaker);
+      const voice = event.target.value;
+      const volume = app.session.speakers?.cards?.[idx]?.volume ?? 100;
+      try {
+        const data = await api.post("speaker", {session: app.session.id, index: idx, voice, volume});
+        app.setSession(data.session, {focus: app.focus, keepSettings: true});
+        app.render();
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
+      return;
+    }
+    if (event.target.matches('[data-replace-input="field"], [data-replace-input="case"], [data-replace-input="picked"]')) {
+      const kind = event.target.dataset.replaceInput;
+      if (kind === "field") app.replaceField = event.target.value;
+      else if (kind === "case") app.replaceCase = event.target.checked;
+      else if (kind === "picked") app.replacePickedOnly = event.target.checked;
+      const drawer = screen.querySelector("[data-replace-drawer]");
+      if (drawer) drawer.outerHTML = renderReplaceDrawer(app);
+      return;
+    }
     if (event.target.matches("[data-line-voice-file]")) {
       const file = event.target.files?.[0];
       if (file) {
@@ -2053,6 +2370,46 @@ export function bindReview(app) {
       if (activeField) document.querySelector(`[data-line-field="${activeField}"]`)?.focus();
       return;
     }
+    if (isMod && !event.altKey && event.key.toLowerCase() === "f") {
+      const searchEl = screen.querySelector("[data-review-search]");
+      if (searchEl) {
+        event.preventDefault();
+        searchEl.focus();
+        searchEl.select();
+        return;
+      }
+    }
+    if (isMod && !event.altKey && event.key.toLowerCase() === "h") {
+      event.preventDefault();
+      if (!app.replaceOpen) {
+        app.replaceOpen = true;
+        app.render();
+      }
+      screen.querySelector('[data-replace-input="find"]')?.focus();
+      return;
+    }
+    if (!inEditor && !isMod && !event.altKey && event.key === " ") {
+      const onInteractive = event.target.matches("button, a, summary, [role='switch'], [role='tab']");
+      if (!onInteractive) {
+        event.preventDefault();
+        const prevAudio = document.querySelector('.inspector [data-player="preview"]');
+        const origAudio = document.querySelector('.inspector [data-player="original"]');
+        if (prevAudio && !prevAudio.paused) prevAudio.pause();
+        else if (origAudio && !origAudio.paused) origAudio.pause();
+        else if (origAudio) origAudio.play().catch(() => {});
+        return;
+      }
+    }
+    if (event.altKey && event.key.toLowerCase() === "n" && app.boot.gpu) {
+      event.preventDefault();
+      document.querySelector('.inspector [data-action="take"]')?.click();
+      return;
+    }
+    if (event.altKey && event.key.toLowerCase() === "d") {
+      event.preventDefault();
+      document.querySelector(`.inspector [data-action="dub"][data-line="${app.focus}"]`)?.click();
+      return;
+    }
     if (event.altKey && event.key.toLowerCase() === "p" && app.boot.gpu) {
       event.preventDefault();
       document.querySelector('.inspector [data-action="preview"]')?.click();
@@ -2084,6 +2441,47 @@ export function bindReview(app) {
     }
   }, true);
   screen.addEventListener("input", (event) => {
+    if (event.target.matches("[data-review-search]")) {
+      app.reviewSearch = event.target.value;
+      const listEl = screen.querySelector(".board .line-list");
+      if (listEl && !app.table) {
+        const lines = app.session.board.lines;
+        const same = app.session.same;
+        const groupMap = buildGroupMap(app);
+        const shown = [];
+        for (let i = 0; i < lines.length; i++) {
+          if (visible(app, lines[i], i)) shown.push([lines[i], i]);
+        }
+        listEl.innerHTML = shown.length
+          ? shown.map(([ln, i]) => renderLineRow(app, ln, i, same, groupMap.has(i) ? groupMap.get(i) : null)).join("")
+          : '<p class="empty muted">No line matches this search or filter.</p>';
+        let countEl = screen.querySelector("[data-review-search-count]");
+        const hasSearch = Boolean(String(app.reviewSearch || "").trim());
+        if (hasSearch) {
+          if (!countEl) {
+            countEl = document.createElement("span");
+            countEl.className = "mono small muted";
+            countEl.setAttribute("data-review-search-count", "");
+            event.target.after(countEl);
+          }
+          countEl.textContent = `${shown.length}/${lines.length}`;
+        } else if (countEl) {
+          countEl.remove();
+        }
+      }
+      return;
+    }
+    if (event.target.matches("[data-replace-input]")) {
+      const kind = event.target.dataset.replaceInput;
+      if (kind === "find") app.replaceFind = event.target.value;
+      else if (kind === "with") app.replaceWith = event.target.value;
+      const {matches, lines} = countReplaceMatches(app);
+      const countEl = screen.querySelector("[data-replace-count]");
+      if (countEl) countEl.textContent = app.replaceFind ? `${matches} in ${plural(lines, "line")}` : "";
+      const btn = screen.querySelector('[data-action="apply-replace"]');
+      if (btn) btn.disabled = matches === 0;
+      return;
+    }
     if (event.target.matches("[data-line-field], [data-cell], [data-line-voice-transcript]")) {
       dirtyInputEl = event.target;
       editVersion++;

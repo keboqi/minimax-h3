@@ -220,9 +220,16 @@ def nearest_clean(lines: list[dict], index: int, clean: set[int]) -> int | None:
     return min(found, key=lambda other: (distance(lines[other]), lines[other]["start"])) if found else None
 
 
+_KEEP = object()
+
+
 def speaker_settings_available(session: sessions.Session) -> bool:
-    """Per-speaker settings need real speakers (MOSS, Nemotron, MAI, Gemini, or Pyannote diarization)."""
-    return session.data.get("pipeline") in SPEAKER_PIPELINES or session_has_diarization(session)
+    """Per-speaker settings need real speakers (MOSS, Nemotron, MAI, Gemini, diarization, or explicit speaker edits)."""
+    return (
+        session.data.get("pipeline") in SPEAKER_PIPELINES
+        or session_has_diarization(session)
+        or bool(session.data.get("custom_speakers"))
+    )
 
 
 def _speaker_volume(value: Any) -> float:
@@ -233,13 +240,26 @@ def _speaker_volume(value: Any) -> float:
     return min(SPEAKER_VOLUME[1], max(SPEAKER_VOLUME[0], volume)) if volume == volume else 100.0
 
 
+def _normalize_speaker_entry(entry: dict) -> dict:
+    item: dict[str, Any] = {
+        "voice": str(entry.get("voice") or ORIGINAL_VOICE),
+        "volume": _speaker_volume(entry.get("volume")),
+    }
+    ref_line = entry.get("ref_line")
+    if isinstance(ref_line, int) and not isinstance(ref_line, bool) and ref_line >= 0:
+        item["ref_line"] = ref_line
+    upload = segment_tools.normalize_line_voice(entry.get("upload"))
+    if upload is not None and upload.get("kind") == "upload":
+        item["upload"] = upload
+    return item
+
+
 def speaker_settings(session: sessions.Session) -> dict[str, dict]:
-    """``{speaker: {"voice": key or ORIGINAL_VOICE, "volume": percent}}``; empty without real speakers."""
+    """``{speaker: {"voice": key or ORIGINAL_VOICE, "volume": percent, ...}}``; empty without real speakers."""
     stored = session.data.get("speaker_settings")
     if not speaker_settings_available(session) or not isinstance(stored, dict):
         return {}
-    return {str(speaker): {"voice": str(entry.get("voice") or ORIGINAL_VOICE),
-                           "volume": _speaker_volume(entry.get("volume"))}
+    return {str(speaker): _normalize_speaker_entry(entry)
             for speaker, entry in stored.items() if isinstance(entry, dict)}
 
 
@@ -248,20 +268,50 @@ def session_speakers(session: sessions.Session) -> list[str]:
     return list(dict.fromkeys(segment["speaker"] for segment in session.segments))
 
 
-def set_speaker(runtime, session_id: str, speaker: str, *, voice: str, volume: float) -> sessions.Session:
-    """Save one speaker's voice and volume; the default voice at 100% clears its entry."""
+def set_speaker(
+    runtime,
+    session_id: str,
+    speaker: str,
+    *,
+    voice: str | None = None,
+    volume: float | None = None,
+    ref_line: Any = _KEEP,
+    upload: Any = _KEEP,
+) -> sessions.Session:
+    """Save one speaker's voice, volume, pinned reference line, or uploaded reference clip."""
     from h3_app.audio.speakers import load_speaker
 
     session = sessions.load(runtime, session_id)
     if not speaker_settings_available(session):
         raise H3Error("Per-speaker voices need a session transcribed with MOSS, Nemotron, MAI Transcribe 2.5 "
                       "or Gemini, or with speaker diarization enabled.")
-    speaker, voice = str(speaker or "").strip(), str(voice or ORIGINAL_VOICE)
+    speaker = str(speaker or "").strip()
     if speaker not in session_speakers(session):
         raise H3Error("Choose one of this session's speakers.")
-    if voice != ORIGINAL_VOICE:
-        load_speaker(voice, runtime)  # still saved
-    entry = {"voice": voice, "volume": _speaker_volume(volume)}
+
+    current = _normalize_speaker_entry((session.data.get("speaker_settings") or {}).get(speaker) or {})
+    next_voice = str(voice if voice is not None else current["voice"]) or ORIGINAL_VOICE
+    if next_voice != ORIGINAL_VOICE:
+        load_speaker(next_voice, runtime)  # still saved
+    next_volume = _speaker_volume(volume if volume is not None else current["volume"])
+    entry: dict[str, Any] = {"voice": next_voice, "volume": next_volume}
+
+    next_ref = current.get("ref_line") if ref_line is _KEEP else ref_line
+    if next_ref is not None:
+        if not isinstance(next_ref, int) or isinstance(next_ref, bool) or not 0 <= next_ref < len(session.segments):
+            raise H3Error("Choose a valid line from this session as the speaker reference.")
+        entry["ref_line"] = next_ref
+
+    next_upload = current.get("upload") if upload is _KEEP else upload
+    if next_upload is not None:
+        norm_up = segment_tools.normalize_line_voice(next_upload)
+        if norm_up is None or norm_up.get("kind") != "upload":
+            raise H3Error("Upload a valid audio clip for this speaker.")
+        allowed_root = (session.root / segment_tools.LINE_VOICE_DIR).resolve()
+        candidate = (session.root / norm_up["file"]).resolve()
+        if not candidate.is_relative_to(allowed_root) or not candidate.is_file():
+            raise H3Error("That uploaded speaker clip is no longer available; upload it again.")
+        entry["upload"] = norm_up
 
     def change(latest: sessions.Session) -> None:
         settings = latest.data.setdefault("speaker_settings", {})

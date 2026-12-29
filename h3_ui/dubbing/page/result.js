@@ -7,6 +7,91 @@ import {copyText, esc, icon, plural, size, toast} from "./ui.js";
 let mounted = {key: null, node: null};
 let bindPlayers = null;
 const playerRequests = new WeakMap();
+let liveGainState = {node: null, ctx: null, voiceGain: null, musicGain: null};
+
+function ensureGainNodes(root) {
+  if (!root) return null;
+  const voiceEl = root.querySelector("[data-voice]");
+  const musicEl = root.querySelector("[data-music]");
+  if (!voiceEl) return null;
+  if (liveGainState.node === root && liveGainState.ctx) return liveGainState;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    const ctx = liveGainState.ctx || new AudioCtx();
+    let voiceGain = null;
+    let musicGain = null;
+    if (!voiceEl.__h3GainNode) {
+      const src = ctx.createMediaElementSource(voiceEl);
+      voiceGain = ctx.createGain();
+      src.connect(voiceGain).connect(ctx.destination);
+      voiceEl.__h3GainNode = voiceGain;
+    } else {
+      voiceGain = voiceEl.__h3GainNode;
+    }
+    if (musicEl) {
+      if (!musicEl.__h3GainNode) {
+        const mSrc = ctx.createMediaElementSource(musicEl);
+        musicGain = ctx.createGain();
+        mSrc.connect(musicGain).connect(ctx.destination);
+        musicEl.__h3GainNode = musicGain;
+      } else {
+        musicGain = musicEl.__h3GainNode;
+      }
+    }
+    liveGainState = {node: root, ctx, voiceGain, musicGain};
+    return liveGainState;
+  } catch (_) {
+    return null;
+  }
+}
+
+function applyLiveMixPreview(app) {
+  const root = playerRoot();
+  const result = app.session?.result;
+  if (!root || !result?.can_remix_mix) return;
+  const baseSp = Math.max(1, Number(result.speech_volume ?? 100));
+  const baseBg = Math.max(1, Number(result.background_volume ?? 100));
+  const curSp = Number(app.liveMixSpeech ?? result.speech_volume ?? 100);
+  const curBg = Number(app.liveMixBg ?? result.background_volume ?? 100);
+  const ratioSp = curSp / baseSp;
+  const ratioBg = curBg / baseBg;
+  if (Math.abs(ratioSp - 1) < 0.01 && Math.abs(ratioBg - 1) < 0.01 && liveGainState.node !== root) return;
+  const state = ensureGainNodes(root);
+  if (state) {
+    if (state.ctx.state === "suspended") state.ctx.resume().catch(() => {});
+    if (state.voiceGain) state.voiceGain.gain.value = Math.max(0, Math.min(3, ratioSp));
+    if (state.musicGain) state.musicGain.gain.value = Math.max(0, Math.min(3, ratioBg));
+  } else {
+    const voiceEl = root.querySelector("[data-voice]");
+    const musicEl = root.querySelector("[data-music]");
+    if (voiceEl) voiceEl.volume = Math.max(0, Math.min(1, ratioSp));
+    if (musicEl) musicEl.volume = Math.max(0, Math.min(1, ratioBg));
+  }
+}
+
+function activePlayerLineIndex(app) {
+  const root = playerRoot();
+  const result = app.session?.result;
+  if (!root || !result) return null;
+  const cues = [...root.querySelectorAll("[data-cues] li")];
+  let cueIdx = cues.findIndex((li) => li.classList.contains("active"));
+  if (cueIdx < 0) {
+    const voice = root.querySelector("[data-voice]");
+    const t = Number(voice?.currentTime || 0);
+    if (t > 0) {
+      cueIdx = cues.findIndex((li) => t >= Number(li.dataset.shownStart || li.dataset.start) && t <= Number(li.dataset.shownEnd || li.dataset.end) + 0.3);
+    }
+  }
+  if (cueIdx < 0) return null;
+  const mapped = Array.isArray(result.cue_lines) ? result.cue_lines[cueIdx] : cueIdx;
+  const total = app.session?.board?.lines?.length || 0;
+  return typeof mapped === "number" && mapped >= 0 && mapped < total ? mapped : null;
+}
+
+export function getActiveResultLineIndex(app) {
+  return activePlayerLineIndex(app);
+}
 function chips(result) {
   const s = result.settings || {};
   const list = [
@@ -57,6 +142,66 @@ function controls(app, result) {
         ${button("subtitles", "translation", same ? "New text" : esc(app.session.target_language || "Translation"))}
         ${button("subtitles", "source", same ? "What was said" : esc(app.session.spoken || "Original"))}
         ${button("subtitles", "both", "Both")}${button("subtitles", "off", "Off")}</div></div>
+      ${result.can_remix_mix ? `
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-small ${app.resultMixOpen ? "ls-pill-active" : ""}" data-action="toggle-result-mix" aria-expanded="${!!app.resultMixOpen}">
+          ${icon("sliders", 14)} Mix (${Math.round(app.liveMixSpeech ?? result.speech_volume ?? 100)}% / ${Math.round(app.liveMixBg ?? result.background_volume ?? 100)}%)
+        </button>` : ""}
+    </div>
+    ${result.can_remix_mix && app.resultMixOpen ? liveMixBarHtml(app, result) : ""}
+    ${quickFixDrawerHtml(app)}`;
+}
+
+function liveMixBarHtml(app, result) {
+  const baseSp = Math.round(result.speech_volume ?? 100);
+  const baseBg = Math.round(result.background_volume ?? 100);
+  const sp = Math.round(app.liveMixSpeech ?? baseSp);
+  const bg = Math.round(app.liveMixBg ?? baseBg);
+  const dirty = sp !== baseSp || bg !== baseBg;
+  return `
+    <div class="result-mix-bar" data-result-mix-bar>
+      <label class="result-fader">
+        <span class="small"><strong>Voice</strong> <output class="mono" data-live-mix-out="speech">${sp}%</output></span>
+        <input type="range" min="0" max="200" step="5" value="${sp}" data-live-mix="speech" aria-label="Live dub voice volume">
+      </label>
+      <label class="result-fader">
+        <span class="small"><strong>Music &amp; FX</strong> <output class="mono" data-live-mix-out="bg">${bg}%</output></span>
+        <input type="range" min="0" max="200" step="5" value="${bg}" data-live-mix="bg" aria-label="Live background music volume">
+      </label>
+      <div class="row align-center">
+        <button type="button" class="btn btn-small" data-action="reset-live-mix" ${dirty ? "" : "disabled"}>Reset</button>
+        <button type="button" class="btn btn-small btn-primary" data-action="apply-live-mix" data-busy="remix" ${dirty ? "" : "disabled"}
+          title="Remix the MP4 and MP3 outputs on CPU in seconds without regenerating voices">Apply mix (CPU)</button>
+      </div>
+    </div>`;
+}
+
+function quickFixDrawerHtml(app) {
+  const idx = app.resultEditLine;
+  const lines = app.session?.board?.lines || [];
+  if (typeof idx !== "number" || idx < 0 || idx >= lines.length) return "";
+  const line = lines[idx];
+  const same = Boolean(app.session?.same);
+  return `
+    <div class="result-quickfix" data-result-quickfix="${idx}">
+      <div class="row row-wrap align-center">
+        <strong>Quick fix · Line ${idx + 1}</strong>
+        <span class="chip chip-quiet">${esc(line.label)} · ${esc(line.time)}</span>
+        <span class="muted small ellipsis grow">${esc(line.source)}</span>
+        <button type="button" class="btn btn-small" data-action="quickfix-to-review" data-line="${idx}">Open in Review lines →</button>
+        <button type="button" class="btn btn-small" data-action="close-quickfix">Close</button>
+      </div>
+      <div class="row row-wrap align-end">
+        <label class="field grow">
+          <span class="small">${same ? "New text" : "Translation"}</span>
+          <textarea rows="2" data-quickfix-translation>${esc(app.resultEditDraft ?? line.translation ?? "")}</textarea>
+        </label>
+        <div class="row row-wrap">
+          <button type="button" class="btn btn-small" data-action="quickfix-save" data-line="${idx}">Save text</button>
+          ${app.boot.gpu ? `<button type="button" class="btn btn-small btn-primary" data-action="quickfix-redub" data-line="${idx}" data-busy="dub"
+            title="Save this line, voice only changed lines (reusing all other cached takes), and return right to this spot">Save &amp; patch dub</button>` : ""}
+        </div>
+      </div>
     </div>`;
 }
 
@@ -71,6 +216,12 @@ function downloads(result) {
           <span class="grow"><strong>${esc(file.label)}</strong><span class="muted small ellipsis">${esc(file.name)} · ${size(file.size)}</span></span>
           <a class="btn btn-icon" href="${esc(file.url)}" download aria-label="Download ${esc(file.label)}">${icon("download")}</a>
         </div>`).join("")}
+        ${result.vocal_stem_url ? `
+        <div class="file-row">
+          <span class="file-badge badge-amber">WAV</span>
+          <span class="grow"><strong>Dubbed vocal stem</strong><span class="muted small ellipsis">Isolated dialogue stem (PCM WAV) for Premiere / Resolve / Pro Tools</span></span>
+          <a class="btn btn-icon" href="${esc(result.vocal_stem_url)}" download aria-label="Download Dubbed vocal stem WAV">${icon("download")}</a>
+        </div>` : ""}
       </div>
     </section>`;
 }
@@ -335,6 +486,7 @@ export function renderResult(app) {
       <section class="card result-player" aria-label="Player">
         ${standaloneLipSyncUrl(result) ? "" : controls(app, result)}
         <div class="run-status" data-run="remix" style="margin:8px 16px" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
+        <div class="run-status" data-run="dub" style="margin:8px 16px" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
         <div class="player-slot" id="player-slot"></div>
       </section>
       <div class="output-primary-grid">
@@ -444,6 +596,16 @@ export async function afterResult(app) {
           data-cue-search value="${esc(app.search || "")}"></label>
         <label class="check small"><input type="checkbox" data-cue-follow ${app.follow ? "checked" : ""}> Follow playback</label>`;
       cues.before(tools);
+      const cueLines = Array.isArray(result.cue_lines) ? result.cue_lines : [];
+      [...cues.querySelectorAll("li")].forEach((li, cueIdx) => {
+        const lineIdx = typeof cueLines[cueIdx] === "number" ? cueLines[cueIdx] : cueIdx;
+        const bar = document.createElement("span");
+        bar.className = "cue-item-actions";
+        bar.innerHTML = `
+          <button type="button" class="cue-act-btn" data-action="cue-quickfix" data-line="${lineIdx}" title="Quick-edit Line ${lineIdx + 1} inline (or Shift+click to open in Review lines)">Edit #${lineIdx + 1}</button>
+          ${app.boot?.gpu ? `<button type="button" class="cue-act-btn" data-action="cue-retake" data-line="${lineIdx}" data-busy="dub" title="Generate a fresh take for Line ${lineIdx + 1} and patch this dub">Re-take</button>` : ""}`;
+        li.appendChild(bar);
+      });
     }
     mounted = {key, node};
     slot.replaceChildren(node);
@@ -453,9 +615,22 @@ export async function afterResult(app) {
     mounted.node.__h3SyncPlayers?.();
   }
   applyView(app);
+  applyLiveMixPreview(app);
   playerRoot()?.__h3SetSubtitleOptions?.(getDubSubtitleOptions(app));
   mountDubSubtitleControls(app);
   filterCues(app);
+  if (typeof app.resumeResultTime === "number" && app.resumeResultTime > 0) {
+    const resumeAt = app.resumeResultTime;
+    delete app.resumeResultTime;
+    const voice = playerRoot()?.querySelector("[data-voice]");
+    if (voice) {
+      const doSeek = () => {
+        try { voice.currentTime = Math.min(resumeAt, Math.max(0, (voice.duration || resumeAt) - 0.1)); } catch (_) { /* ignore */ }
+      };
+      if (voice.readyState >= 1) doSeek();
+      else voice.addEventListener("loadedmetadata", doSeek, {once: true});
+    }
+  }
 }
 
 function jumpTo(lineNumber) {
@@ -492,8 +667,128 @@ export function bindResult(app) {
     const session = app.session;
     if (action === "to-dub") app.go("dub");
     else if (action === "to-lipsync") app.go("lipsync");
-    else if (action === "to-review") app.go("review");
-    else if (action === "save-project-inline") app.promptSaveProject?.();
+    else if (action === "to-review") {
+      const activeIdx = activePlayerLineIndex(app);
+      if (typeof activeIdx === "number") app.focus = activeIdx;
+      await app.go("review");
+      document.querySelector(".line-row.selected")?.scrollIntoView({block: "center"});
+    } else if (action === "toggle-result-mix") {
+      app.resultMixOpen = !app.resultMixOpen;
+      app.render();
+    } else if (action === "reset-live-mix") {
+      delete app.liveMixSpeech;
+      delete app.liveMixBg;
+      applyLiveMixPreview(app);
+      app.render();
+    } else if (action === "apply-live-mix") {
+      const sp = Math.round(app.liveMixSpeech ?? session.result?.speech_volume ?? 100);
+      const bg = Math.round(app.liveMixBg ?? session.result?.background_volume ?? 100);
+      app.settings.speech_volume = sp;
+      app.settings.background_volume = bg;
+      app.settingsChanged?.({immediate: true});
+      const voiceEl = playerRoot()?.querySelector("[data-voice]");
+      if (voiceEl) app.resumeResultTime = Number(voiceEl.currentTime || 0);
+      delete app.liveMixSpeech;
+      delete app.liveMixBg;
+      app.startRun("remix-mix", {session: session.id, speech_volume: sp, background_volume: bg});
+    } else if (action === "cue-quickfix") {
+      event.stopPropagation();
+      const idx = Number(target.dataset.line);
+      if (event.shiftKey) {
+        app.focus = idx;
+        await app.go("review");
+        document.querySelector(".line-row.selected")?.scrollIntoView({block: "center"});
+        return;
+      }
+      app.resultEditLine = idx;
+      app.resultEditDraft = session.board?.lines?.[idx]?.translation ?? "";
+      app.render();
+      document.querySelector("[data-quickfix-translation]")?.focus();
+    } else if (action === "close-quickfix") {
+      app.resultEditLine = null;
+      app.resultEditDraft = null;
+      app.render();
+    } else if (action === "quickfix-to-review") {
+      app.focus = Number(target.dataset.line);
+      app.resultEditLine = null;
+      await app.go("review");
+      document.querySelector(".line-row.selected")?.scrollIntoView({block: "center"});
+    } else if (action === "quickfix-save" || action === "quickfix-redub") {
+      const idx = Number(target.dataset.line);
+      const line = session.board?.lines?.[idx];
+      if (!line) return;
+      const newText = document.querySelector("[data-quickfix-translation]")?.value ?? app.resultEditDraft ?? line.translation;
+      try {
+        const key = {index: idx, start: line.s, speaker: line.speakerId, source: line.source};
+        const data = await api.patch("line", {
+          session: session.id,
+          key,
+          start: line.s,
+          end: line.e,
+          speaker: line.speakerId,
+          original: line.source,
+          translation: newText,
+          dub: true,
+          lite: true,
+        });
+        app.applyEditResponse(data, {focus: idx, prevLine: line});
+        app.resultEditLine = null;
+        app.resultEditDraft = null;
+        if (action === "quickfix-redub" && app.boot.gpu) {
+          const voiceEl = playerRoot()?.querySelector("[data-voice]");
+          app.resumeResultTime = Number(voiceEl?.currentTime || line.s || 0);
+          const s = app.settings;
+          app.startRun("dub", {
+            session: session.id,
+            voice_mode: s.voice_mode,
+            preset: s.preset,
+            timing: s.timing,
+            max_speed: s.max_speed,
+            parallel: s.parallel,
+            speech_takes: Number(s.speech_takes || 1),
+            speech_volume: s.speech_volume,
+            background_volume: s.background_volume,
+            keep_original: s.keep_original,
+            regenerate: String((data.focus ?? idx) + 1),
+            word_timing: s.word_timing,
+            tts_engine: s.tts_engine || app.boot.default_tts_engine || "drama3",
+            fallback_failed_takes: !!s.fallback_failed_takes,
+            fill_empty_with_original: Boolean(session.result?.fill_empty_with_original ?? s.fill_empty_with_original),
+            denoise_references: !!s.denoise_references,
+          });
+        } else {
+          toast(`Saved Line ${idx + 1}. Generate dub when ready to re-voice.`);
+          app.render();
+        }
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
+    } else if (action === "cue-retake") {
+      event.stopPropagation();
+      const idx = Number(target.dataset.line);
+      const line = session.board?.lines?.[idx];
+      const voiceEl = playerRoot()?.querySelector("[data-voice]");
+      app.resumeResultTime = Number(line?.s ?? voiceEl?.currentTime ?? 0);
+      const s = app.settings;
+      app.startRun("dub", {
+        session: session.id,
+        voice_mode: s.voice_mode,
+        preset: s.preset,
+        timing: s.timing,
+        max_speed: s.max_speed,
+        parallel: s.parallel,
+        speech_takes: Number(s.speech_takes || 1),
+        speech_volume: s.speech_volume,
+        background_volume: s.background_volume,
+        keep_original: s.keep_original,
+        regenerate: String(idx + 1),
+        word_timing: s.word_timing,
+        tts_engine: s.tts_engine || app.boot.default_tts_engine || "drama3",
+        fallback_failed_takes: !!s.fallback_failed_takes,
+        fill_empty_with_original: Boolean(session.result?.fill_empty_with_original ?? s.fill_empty_with_original),
+        denoise_references: !!s.denoise_references,
+      });
+    } else if (action === "save-project-inline") app.promptSaveProject?.();
     else if (action === "redub-failed") {
       const s = app.settings;
       const failedNums = (session.result?.failed || []).join(", ");
@@ -554,6 +849,64 @@ export function bindResult(app) {
     if (event.target.matches("[data-cue-search]")) {
       app.search = event.target.value;
       filterCues(app);
+      return;
+    }
+    if (event.target.matches("[data-quickfix-translation]")) {
+      app.resultEditDraft = event.target.value;
+      return;
+    }
+    if (event.target.matches("[data-live-mix]")) {
+      const kind = event.target.dataset.liveMix;
+      const val = Number(event.target.value);
+      if (kind === "speech") app.liveMixSpeech = val;
+      else if (kind === "bg") app.liveMixBg = val;
+      const out = screen.querySelector(`[data-live-mix-out="${kind}"]`);
+      if (out) out.textContent = `${Math.round(val)}%`;
+      const baseSp = Math.round(app.session?.result?.speech_volume ?? 100);
+      const baseBg = Math.round(app.session?.result?.background_volume ?? 100);
+      const curSp = Math.round(app.liveMixSpeech ?? baseSp);
+      const curBg = Math.round(app.liveMixBg ?? baseBg);
+      const dirty = curSp !== baseSp || curBg !== baseBg;
+      const resetBtn = screen.querySelector('[data-action="reset-live-mix"]');
+      const applyBtn = screen.querySelector('[data-action="apply-live-mix"]');
+      if (resetBtn) resetBtn.disabled = !dirty;
+      if (applyBtn && !app.runs?.remix?.active) applyBtn.disabled = !dirty;
+      const mixBtn = screen.querySelector('[data-action="toggle-result-mix"]');
+      if (mixBtn) mixBtn.innerHTML = `${icon("sliders", 14)} Mix (${curSp}% / ${curBg}%)`;
+      applyLiveMixPreview(app);
+    }
+  });
+  screen.addEventListener("keydown", (event) => {
+    if (app.screen !== "result" || !app.session?.result) return;
+    if (event.target.matches("input, textarea, select") || event.ctrlKey || event.metaKey || event.altKey) return;
+    const root = playerRoot();
+    const voice = root?.querySelector("[data-voice]");
+    const playBtn = root?.querySelector("[data-play]");
+    if (!voice || !playBtn) return;
+    const key = event.key.toLowerCase();
+    if ((event.key === " " || key === "k") && !event.target.matches("button, a, summary")) {
+      event.preventDefault();
+      playBtn.click();
+    } else if (key === "j" || event.key === "ArrowLeft") {
+      if (event.target.matches("input[type='range']")) return;
+      event.preventDefault();
+      const step = event.shiftKey ? 10 : 3;
+      voice.currentTime = Math.max(0, (voice.currentTime || 0) - step);
+    } else if (key === "l" || event.key === "ArrowRight") {
+      if (event.target.matches("input[type='range']")) return;
+      event.preventDefault();
+      const step = event.shiftKey ? 10 : 3;
+      const maxDur = Number.isFinite(voice.duration) ? voice.duration : Infinity;
+      voice.currentTime = Math.min(maxDur, (voice.currentTime || 0) + step);
+    } else if (key === "e") {
+      const idx = activePlayerLineIndex(app);
+      if (typeof idx === "number") {
+        event.preventDefault();
+        app.resultEditLine = idx;
+        app.resultEditDraft = app.session.board?.lines?.[idx]?.translation ?? "";
+        app.render();
+        document.querySelector("[data-quickfix-translation]")?.focus();
+      }
     }
   });
   screen.addEventListener("change", (event) => {

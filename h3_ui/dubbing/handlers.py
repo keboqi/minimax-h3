@@ -675,6 +675,207 @@ class DubbingHandlers:
 
         return self._edit_lines(session_id, board, change, "", _fast=_fast)
 
+    def assign_speaker_lines(self, session_id, board, picked, speaker, *, _fast: bool = True):
+        """Assign ``speaker`` to every picked line index in one atomic revision-checked edit."""
+        numbers = sorted({int(n) for n in picked or [] if isinstance(n, int) and not isinstance(n, bool)})
+        new_spk = segment_tools.speaker_id(speaker)
+
+        def change(lines, latest, meta):
+            _require_revision(board, lines)
+            if not numbers:
+                raise H3Error("Pick one or more lines first.")
+            if numbers[0] < 0 or numbers[-1] >= len(lines):
+                raise H3Error("Those lines have changed; pick them again.")
+            changed_any = False
+            for idx in numbers:
+                if lines[idx]["speaker"] != new_spk:
+                    lines[idx]["speaker"] = new_spk
+                    changed_any = True
+            if changed_any or new_spk != segment_tools.DEFAULT_SPEAKER:
+                latest.data["custom_speakers"] = True
+            meta["speaker_changed"] = changed_any
+            return lines[numbers[0]]
+
+        label = presenters.speaker_label(new_spk)
+        return self._edit_lines(
+            session_id, board, change,
+            f"Assigned {len(numbers)} line(s) to {label}.",
+            _fast=_fast, with_session=True,
+        )
+
+    def rename_speaker_global(self, session_id, board, from_speaker: str, to_speaker: str, *, _fast: bool = True):
+        """Rename (or merge) ``from_speaker`` to ``to_speaker`` across all lines and speaker settings."""
+        src_spk = str(from_speaker or "").strip()
+        dst_spk = segment_tools.speaker_id(to_speaker)
+        if not src_spk or not str(to_speaker or "").strip():
+            raise H3Error("Enter both the speaker to rename and the new speaker name.")
+        if src_spk == dst_spk:
+            raise H3Error("The new speaker name is the same as the current one.")
+        count_holder = [0]
+        merged_holder = [False]
+
+        def change(lines, latest, meta):
+            _require_revision(board, lines)
+            existing = {line["speaker"] for line in lines}
+            if src_spk not in existing:
+                raise H3Error("That speaker is no longer in this session.")
+            merged_holder[0] = dst_spk in existing
+            count = 0
+            for line in lines:
+                if line["speaker"] == src_spk:
+                    line["speaker"] = dst_spk
+                    count += 1
+            count_holder[0] = count
+            latest.data["custom_speakers"] = True
+            meta["speaker_changed"] = True
+            spk_cfg = latest.data.get("speaker_settings")
+            if isinstance(spk_cfg, dict) and src_spk in spk_cfg:
+                prev_entry = spk_cfg.pop(src_spk)
+                if dst_spk not in spk_cfg:
+                    spk_cfg[dst_spk] = prev_entry
+            spk_desc = latest.data.get("speakers")
+            if isinstance(spk_desc, dict) and src_spk in spk_desc:
+                prev_desc = spk_desc.pop(src_spk)
+                if dst_spk not in spk_desc and prev_desc:
+                    spk_desc[dst_spk] = prev_desc
+            return None
+
+        session, focus, status, meta = self._mutate_lines(session_id, board, change, with_session=True)
+        if session is not None and not status:
+            verb = "Merged" if merged_holder[0] else "Renamed"
+            status = (
+                f"{verb} {presenters.speaker_label(src_spk)} → {presenters.speaker_label(dst_spk)} "
+                f"across {count_holder[0]} line(s)."
+            )
+        return session, focus, status, meta
+
+    def replace_in_lines(
+        self,
+        session_id,
+        board,
+        find_text: str,
+        replace_text: str,
+        *,
+        field: str = "translation",
+        case_sensitive: bool = False,
+        picked: list[int] | None = None,
+        _fast: bool = True,
+    ):
+        """Find & replace text across ``translation``, ``original``, or ``both`` in all or picked lines."""
+        needle = str(find_text or "")
+        if not needle:
+            raise H3Error("Enter text to find first.")
+        replacement = str(replace_text if replace_text is not None else "")
+        if field not in {"translation", "original", "both"}:
+            raise H3Error("Choose where to replace: translation, original, or both.")
+        flags = 0 if case_sensitive else re.IGNORECASE
+        pattern = re.compile(re.escape(needle), flags)
+        picked_set = (
+            {int(n) for n in picked if isinstance(n, int) and not isinstance(n, bool)}
+            if picked else None
+        )
+        stats = [0, 0]  # [replacements, lines_touched]
+
+        def change(lines, _latest, _meta):
+            _require_revision(board, lines)
+            first_hit = None
+            for idx, line in enumerate(lines):
+                if picked_set is not None and idx not in picked_set:
+                    continue
+                touched = False
+                if field in {"original", "both"} and line.get("source"):
+                    new_src, n_src = pattern.subn(replacement, line["source"])
+                    if n_src and new_src.strip():
+                        line["source"] = new_src.strip()
+                        stats[0] += n_src
+                        touched = True
+                if field in {"translation", "both"} and line.get("translation"):
+                    new_trn, n_trn = pattern.subn(replacement, line["translation"])
+                    if n_trn:
+                        cleaned = new_trn.strip()
+                        if cleaned != line["translation"]:
+                            line["translation"] = cleaned
+                            line.pop("drama3_text", None)
+                            stats[0] += n_trn
+                            touched = True
+                if touched:
+                    stats[1] += 1
+                    if first_hit is None:
+                        first_hit = line
+            if stats[0] == 0:
+                raise H3Error(f'No matches found for "{needle}".')
+            return first_hit
+
+        session, focus, status, meta = self._mutate_lines(session_id, board, change, with_session=True)
+        if session is not None and not status:
+            status = f"Replaced {stats[0]} occurrence(s) across {stats[1]} line(s)."
+        return session, focus, status, meta
+
+    def apply_imported_lines(
+        self,
+        session_id,
+        board,
+        imported_segments: list[dict],
+        *,
+        mode: str = "replace",
+        _fast: bool = True,
+    ):
+        """Import parsed subtitle segments into an existing session (replace all lines or match translations)."""
+        cleaned = segment_tools.normalize(imported_segments)
+        if not cleaned:
+            raise H3Error("The uploaded subtitle file has no timed lines.")
+        matched_count = [0]
+
+        def change(lines, latest, meta):
+            _require_revision(board, lines)
+            if mode == "translations":
+                # Match 1-to-1 when cue counts match; otherwise match each existing line to best overlapping cue.
+                if len(cleaned) == len(lines):
+                    for idx, src_cue in enumerate(cleaned):
+                        trn = (src_cue.get("translation") or src_cue.get("source") or "").strip()
+                        if trn and trn != lines[idx]["translation"]:
+                            lines[idx]["translation"] = trn
+                            lines[idx].pop("drama3_text", None)
+                            matched_count[0] += 1
+                else:
+                    for line in lines:
+                        l_start, l_end = float(line["start"]), float(line["end"])
+                        best_cue = None
+                        best_score = -1e9
+                        for cue in cleaned:
+                            c_start, c_end = float(cue["start"]), float(cue["end"])
+                            overlap = min(l_end, c_end) - max(l_start, c_start)
+                            dist = abs(((l_start + l_end) - (c_start + c_end)) * 0.5)
+                            score = overlap * 4.0 - dist
+                            if (overlap > 0.05 or dist < 1.2) and score > best_score:
+                                best_score = score
+                                best_cue = cue
+                        if best_cue is not None:
+                            trn = (best_cue.get("translation") or best_cue.get("source") or "").strip()
+                            if trn and trn != line["translation"]:
+                                line["translation"] = trn
+                                line.pop("drama3_text", None)
+                                matched_count[0] += 1
+                if matched_count[0] == 0:
+                    raise H3Error("No matching lines or updated translations found in the imported file.")
+                return lines[0] if lines else None
+            speakers_set = {seg["speaker"] for seg in cleaned}
+            if len(speakers_set) > 1 or any(s != segment_tools.DEFAULT_SPEAKER for s in speakers_set):
+                meta["speaker_changed"] = True
+                latest.data["custom_speakers"] = True
+            lines[:] = cleaned
+            matched_count[0] = len(cleaned)
+            return lines[0] if lines else None
+
+        session, focus, status, meta = self._mutate_lines(session_id, board, change, with_session=True)
+        if session is not None and not status:
+            status = (
+                f"Applied imported translations to {matched_count[0]} line(s)."
+                if mode == "translations"
+                else f"Imported {matched_count[0]} subtitle line(s)."
+            )
+        return session, focus, status, meta
+
     def save_lines(self, session_id, rows, *, _fast: bool = False):
         """Save the table's rows as the session's lines (runs on every edit).
 
@@ -1005,6 +1206,36 @@ class DubbingHandlers:
         except Exception as exc:
             yield gr.skip(), gr.skip(), self._failed(exc)
 
+    def shorten_lines(self, session_id, board, target_language="", gemini_model="", api_key="", notes="",
+                      style=pipeline.DEFAULT_STYLE, readings=False):
+        """Shorten overly long translations/rewrites to fit each line's speaking slot."""
+        try:
+            session = sessions.load(self._runtime(), session_id)
+            indices = [index for index in presenters.board_picks(board) if index < len(session.segments)] or None
+            request = pipeline.AnalyzeRequest(
+                "",
+                target_language=str(target_language or "").strip(),
+                translator=pipeline.TRANSLATOR_GEMINI,
+                gemini_model=gemini_model,
+                api_key=str(api_key or ""),
+                notes=str(notes or ""),
+                style=str(style or ""),
+                shorten_lines=True,
+                readings=bool(readings),
+                drama3_tags=False,
+            )
+            for update in self._cloud(
+                lambda **kw: pipeline.shorten_to_fit(session_id, indices, request, **kw),
+                without_gpu=True,
+            ):
+                if isinstance(update, pipeline.Analysis):
+                    yield (presenters.board_value(update.session, board),
+                           segment_tools.to_rows(update.session.segments), update.message)
+                else:
+                    yield gr.skip(), gr.skip(), update
+        except Exception as exc:
+            yield gr.skip(), gr.skip(), self._failed(exc)
+
     def enhance_lines(self, session_id, board, target="drama3", gemini_model="", api_key="",
                       refine_translations=False, style=pipeline.DEFAULT_STYLE, notes="",
                       shorten_lines=False, readings=False):
@@ -1243,6 +1474,23 @@ class DubbingHandlers:
         """Toggle filling empty gaps with original vocals on CPU (works in both Studio and Workshop)."""
         try:
             for update in pipeline.remix_dub_gaps(session_id, bool(fill_empty_with_original), runtime=self._runtime()):
+                if isinstance(update, pipeline.Dub):
+                    yield panel_update(dub_html(update.player, scope="dub")), update.message
+                else:
+                    yield gr.skip(), update
+        except Exception as exc:
+            yield gr.skip(), self._failed(exc)
+
+    def remix_mix(self, session_id, speech_volume=None, background_volume=None, fill_empty_with_original=None):
+        """Adjust dub voice/background volume and/or empty gap filling on CPU without regenerating voices."""
+        try:
+            for update in pipeline.remix_dub_mix(
+                session_id,
+                speech_volume=speech_volume,
+                background_volume=background_volume,
+                fill_empty_with_original=fill_empty_with_original,
+                runtime=self._runtime(),
+            ):
                 if isinstance(update, pipeline.Dub):
                     yield panel_update(dub_html(update.player, scope="dub")), update.message
                 else:

@@ -35,6 +35,7 @@ from .page_payloads import (
     DubRun,
     _error,
     _plain,
+    _progress_from_status,
     _result_player_html,
     _status,
     _step,
@@ -60,7 +61,7 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         if job and gpu:
             from . import page as _page
 
-            family = {"refine": "dubbing_refine", "enhance": "dubbing_enhance",
+            family = {"refine": "dubbing_refine", "shorten": "dubbing_refine", "enhance": "dubbing_enhance",
                       "lip-sync-assemble": "dubbing_lip_sync_assemble"}.get(run.task, FAMILIES[kind])
             yield from _page.run_job(run, owner, request_session, family,
                                      values, _page.owned_generation(callback, family))
@@ -115,7 +116,13 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                     run.status = "Stopped."
                 else:
                     run.status = _plain(status).replace("**", "").strip()
-                    run.step = _step(status) or run.step
+                    next_step = _step(status)
+                    if next_step and next_step != run.step:
+                        run.progress = None
+                    run.step = next_step or run.step
+                    prog = _progress_from_status(run.status)
+                    if prog is not None:
+                        run.progress = prog
             if session_index is not None and (found := value(update[session_index])) not in (SKIP, None, ""):
                 run.session = str(found)
             if audio_index is not None and isinstance(found := value(update[audio_index]), bytes):
@@ -244,6 +251,24 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         return start(request, LINES, session_id, "refine", handlers.refine_lines, values, reader(2),
                      session_id=session_id)
 
+    @app.post(f"{API}/shorten", include_in_schema=False)
+    @guarded
+    def shorten_lines_route(request: Request, body: dict = Body(...)):
+        session_id = str(body.get("session") or "")
+        load(session_id)
+        values = [
+            session_id,
+            picked(body),
+            body.get("target_language") or "",
+            body.get("gemini_model") or DEFAULT_GEMINI_PROMPT_MODEL,
+            body.get("api_key") or "",
+            body.get("notes") or "",
+            body.get("style") or pipeline.DEFAULT_STYLE,
+            bool(body.get("readings", False)),
+        ]
+        return start(request, LINES, session_id, "shorten", handlers.shorten_lines, values, reader(2),
+                     session_id=session_id)
+
     @app.post(f"{API}/enhance", include_in_schema=False)
     @guarded
     def enhance_lines_route(request: Request, body: dict = Body(...)):
@@ -348,6 +373,34 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         enabled = bool(body.get("fill_empty_with_original", False))
         return start(request, REMIX, session_id, "remix", handlers.remix_gaps, [session_id, enabled],
                      reader(1), job=False, session_id=session_id)
+
+    @app.post(f"{API}/remix-mix", include_in_schema=False)
+    @guarded
+    def remix_mix_route(request: Request, body: dict = Body(...)):
+        session_id = str(body.get("session") or "")
+        load(session_id)
+        sp_vol = float(body["speech_volume"]) if body.get("speech_volume") is not None else None
+        bg_vol = float(body["background_volume"]) if body.get("background_volume") is not None else None
+        fill_gaps = bool(body["fill_empty_with_original"]) if "fill_empty_with_original" in body and body["fill_empty_with_original"] is not None else None
+        return start(
+            request, REMIX, session_id, "remix", handlers.remix_mix,
+            [session_id, sp_vol, bg_vol, fill_gaps],
+            reader(1), job=False, session_id=session_id,
+        )
+
+    @app.get(f"{API}/vocal-stem", include_in_schema=False)
+    @guarded
+    def download_vocal_stem(session: str, request: Request):
+        owner_of(request)
+        wav_bytes, stem_name = pipeline.build_dub_vocal_stem_wav(session, runtime=runtime())
+        return Response(
+            wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Content-Disposition": f'attachment; filename="{stem_name}"',
+                "Cache-Control": "private, no-cache",
+            },
+        )
 
 
     ctx.start = start

@@ -687,7 +687,13 @@ async function clearHistoryTakes(app) {
   const target = reviewTarget(app);
   const targetKey = JSON.stringify(target);
   if (!target || lsState.targetKey !== targetKey || lsState.loading || lsState.saving || isLipSyncBusy(app)) return;
-  if (!confirm("Clear unused lip-sync takes across every shot in this dubbing project? Each shot keeps only the take currently in use.")) return;
+  const ok = await (app.confirmAction?.({
+    title: "Clear unused lip-sync takes?",
+    message: "Remove unused history takes across every shot in this dubbing project? Each shot keeps its active take.",
+    confirmLabel: "Clear history takes",
+    danger: true,
+  }) ?? Promise.resolve(confirm("Clear unused lip-sync takes across every shot in this dubbing project? Each shot keeps only the take currently in use.")));
+  if (!ok) return;
   lsState.saving = true;
   rerenderLipSync(app, {preserveVideo: true});
   try {

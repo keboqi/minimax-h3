@@ -17,6 +17,41 @@ function latest(app) {
     </button>`;
 }
 
+function speakerCloneRefControl(app, card, index) {
+  if (card.voice) return "";
+  const lines = app.session?.board?.lines || [];
+  const spkId = card.speakerId;
+  const ownLines = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!spkId || lines[i].speakerId === spkId) ownLines.push([i, lines[i]]);
+  }
+  const up = card.upload;
+  const pinned = typeof card.ref_line === "number" ? card.ref_line : null;
+  const autoIdx = typeof card.auto_ref_line === "number" ? card.auto_ref_line : null;
+  const autoDesc = autoIdx !== null && lines[autoIdx]
+    ? `Auto · Line ${autoIdx + 1} (${(lines[autoIdx].e - lines[autoIdx].s).toFixed(1)}s)`
+    : "Auto · best clean line";
+  return `
+          <div class="field small-label spk-ref-box">
+            <div class="row align-center">
+              <span class="grow">Clone reference</span>
+              ${up ? `<button type="button" class="linkish small" data-action="clear-speaker-upload" data-speaker="${index}">Reset clip</button>`
+                : pinned !== null ? `<button type="button" class="linkish small" data-action="clear-speaker-ref" data-speaker="${index}">Auto</button>` : ""}
+              <button type="button" class="linkish small" data-action="upload-speaker-voice" data-speaker="${index}" title="Upload a clean reference audio clip for ${esc(card.label)}">${icon("upload", 12)} ${up ? "Replace clip" : "Upload clip"}</button>
+              <input type="file" data-speaker-voice-file="${index}" accept=".wav,.flac,.mp3,.ogg,.m4a,.aac,.opus,.webm,audio/*" hidden>
+            </div>
+            ${up ? `<div class="small chip chip-voice" style="max-width:100%" title="${esc(up.name || "Uploaded reference")}">${icon("speaker", 11)} Uploaded: ${esc(up.name || "reference clip")}</div>` : `
+            <select aria-label="Clone reference line for ${esc(card.label)}" data-speaker-ref="${index}">
+              <option value="" ${pinned === null ? "selected" : ""}>${esc(autoDesc)}</option>
+              ${ownLines.map(([i, ln]) => {
+                const dur = (ln.e - ln.s).toFixed(1);
+                const text = String(ln.source || ln.translation || "").slice(0, 38);
+                return `<option value="${i}" ${pinned === i ? "selected" : ""}>Line ${i + 1} (${dur}s)${text ? ` · ${esc(text)}` : ""}</option>`;
+              }).join("")}
+            </select>`}
+          </div>`;
+}
+
 function speakers(app) {
   const panel = app.session.speakers;
   if (!panel) return "";
@@ -26,7 +61,7 @@ function speakers(app) {
   return `
     <section class="card card-pad stack-14" aria-labelledby="cast-h">
       <div class="card-title"><h2 id="cast-h">Speakers</h2>
-        <span class="muted small">Cloned from the original audio with ${esc(engineName)}. Give a speaker a saved voice instead, audition their voice, or adjust volume. Changes save at once.${app.session.readiness?.voice_overrides ? ` ${plural(app.session.readiness.voice_overrides, "line")} with a per-line voice in Review lines override these settings.` : ""}</span></div>
+        <span class="muted small">Cloned from the original audio with ${esc(engineName)}. Pin a specific clean reference line, upload a reference clip, pick a saved voice, or adjust volume.${app.session.readiness?.voice_overrides ? ` ${plural(app.session.readiness.voice_overrides, "line")} with a per-line voice in Review lines override these settings.` : ""}</span></div>
       <div class="speaker-grid">${panel.cards.map((card, index) => `
         <div class="speaker-card">
           <div class="row align-center">
@@ -43,6 +78,7 @@ function speakers(app) {
             <select aria-label="Voice for ${esc(card.label)}" data-speaker="${index}" data-speaker-field="voice">${panel.voices.map(([label, key]) => `
               <option value="${esc(key)}" ${key === card.voice ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
           </div>
+          ${speakerCloneRefControl(app, card, index)}
           <label class="slider-row compact"><span>Volume</span>
             <input type="range" min="0" max="200" step="5" value="${card.volume}" data-speaker="${index}" data-speaker-field="volume"
               aria-label="${esc(card.label)} volume">
@@ -260,8 +296,10 @@ export function bindDub(app) {
       target.closest(".speaker-card")?.classList.add("is-auditioning");
       if (audioEl) {
         const chosenVoice = voiceSel?.value || "";
+        const card = app.session.speakers?.cards?.[idx];
+        const refTag = card?.upload?.file || (typeof card?.ref_line === "number" ? `ref${card.ref_line}` : "auto");
         const params = {session: app.session.id, speaker: idx, voice: chosenVoice};
-        if (!chosenVoice && app.session.source?.version) params.v = app.session.source.version;
+        if (!chosenVoice) params.v = `${app.session.source?.version || "1"}:${refTag}`;
         const nextSrc = api.url("speaker-sample", params);
         audioEl.hidden = false;
         if (audioEl.dataset.src !== nextSrc) {
@@ -270,6 +308,29 @@ export function bindDub(app) {
         }
         audioEl.currentTime = 0;
         audioEl.play().catch(() => {});
+      }
+    } else if (action === "upload-speaker-voice") {
+      const idx = Number(target.dataset.speaker);
+      screen.querySelector(`[data-speaker-voice-file="${idx}"]`)?.click();
+    } else if (action === "clear-speaker-ref") {
+      const idx = Number(target.dataset.speaker);
+      try {
+        const data = await api.post("speaker/reference", {session: app.session.id, speaker: idx, ref_line: null});
+        app.setSession(data.session, {keepSettings: true});
+        toast("Restored automatic clean reference selection.");
+        app.render();
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
+    } else if (action === "clear-speaker-upload") {
+      const idx = Number(target.dataset.speaker);
+      try {
+        const data = await api.post("speaker/reference", {session: app.session.id, speaker: idx, clear_upload: true});
+        app.setSession(data.session, {keepSettings: true});
+        toast("Cleared uploaded speaker clip.");
+        app.render();
+      } catch (error) {
+        toast(error.message, {error: true});
       }
     } else if (action === "browse-voices") {
       const idx = Number(target.dataset.speaker);
@@ -316,8 +377,47 @@ export function bindDub(app) {
       document.querySelector(`[data-volume-out="${field.dataset.speaker}"]`).textContent = `${field.value}%`;
     }
   });
-  screen.addEventListener("change", (event) => {
+  screen.addEventListener("change", async (event) => {
     if (app.screen !== "dub") return;
-    if (event.target.dataset.speakerField) saveSpeaker(app, Number(event.target.dataset.speaker));
+    if (event.target.dataset.speakerField) {
+      saveSpeaker(app, Number(event.target.dataset.speaker));
+      return;
+    }
+    if (event.target.dataset.speakerRef !== undefined) {
+      const idx = Number(event.target.dataset.speakerRef);
+      const val = event.target.value;
+      try {
+        const data = await api.post("speaker/reference", {
+          session: app.session.id,
+          speaker: idx,
+          ref_line: val === "" ? null : Number(val),
+        });
+        app.setSession(data.session, {keepSettings: true});
+        toast(val === "" ? "Using automatic reference line." : `Pinned Line ${Number(val) + 1} as speaker reference.`);
+        app.render();
+      } catch (error) {
+        toast(error.message, {error: true});
+        app.render();
+      }
+      return;
+    }
+    if (event.target.dataset.speakerVoiceFile !== undefined) {
+      const idx = Number(event.target.dataset.speakerVoiceFile);
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
+      try {
+        const form = new FormData();
+        form.append("file", file, file.name);
+        form.append("session", app.session.id);
+        form.append("speaker", String(idx));
+        const data = await api.post("speaker/voice-upload", form);
+        app.setSession(data.session, {keepSettings: true});
+        toast(`Uploaded reference clip "${file.name}".`);
+        app.render();
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
+    }
   });
 }

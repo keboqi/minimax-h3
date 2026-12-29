@@ -9,7 +9,7 @@ import {bindBatch} from "./batch.js";
 import {renderReview, bindReview} from "./review.js";
 import {renderDub, bindDub, selectedTiming} from "./dub.js";
 import {renderLipSync, bindLipSync, afterLipSync, loadLipSyncPlan, syncLipSyncShotProgress} from "./lipsync.js";
-import {renderResult, bindResult, afterResult, pauseResultPlayer} from "./result.js";
+import {renderResult, bindResult, afterResult, pauseResultPlayer, getActiveResultLineIndex} from "./result.js";
 
 const STORE = "h3-dubbing-page";
 const SCREENS = [["source", "Source"], ["review", "Review lines"], ["dub", "Dub"], ["lipsync", "Lip sync"], ["result", "Result"]];
@@ -62,7 +62,9 @@ export const app = {
   needsSave: needsExplicitSave,
   settingsChanged: scheduleSettingsSave,
   flushSettings: flushSettingsSave,
-  promptSaveProject: () => { if (app.project?.name) saveProject(app.project.name); else askName(); },
+  promptSaveProject: () => { if (app.project?.name) saveProject(app.project.name); else void askName(); },
+  promptText,
+  confirmAction,
   render,
   renderSteps,
   updateRunViews,
@@ -221,7 +223,12 @@ function renderTop() {
   const banner = document.getElementById("banner");
   banner.hidden = app.boot.gpu;
   if (!app.boot.gpu && hasLocalTools) {
-    banner.textContent = "Local GPU active: Qwen3-ASR, Cohere Transcribe 2.0, speaker diarization, vocal separation, Hy-MT2 translation, and word alignment run locally. Voice dubbing & lip sync require full GPU Studio.";
+    const strongEl = banner.querySelector("strong");
+    const spanEl = banner.querySelector("span");
+    if (strongEl) strongEl.textContent = "Local GPU";
+    if (spanEl) {
+      spanEl.textContent = "Qwen3-ASR, Cohere Transcribe 2.0, speaker diarization, vocal separation, Hy-MT2 translation, and word alignment run locally. Voice dubbing & lip sync require full GPU Studio.";
+    }
   }
   document.getElementById("auto-dub").disabled = !app.boot.gpu || !!app.runs.auto?.active;
 }
@@ -720,6 +727,38 @@ async function finished(kind, run) {
   else render();
 }
 
+function syncRunProgressBar(host, run) {
+  if (!host) return;
+  const hasProg = Boolean(run?.active && typeof run.progress === "number" && Number.isFinite(run.progress));
+  let wrap = host.querySelector("[data-run-progress]");
+  let pctEl = host.querySelector("[data-run-pct]");
+  if (!hasProg) {
+    wrap?.remove();
+    pctEl?.remove();
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, Math.round(run.progress * 100)));
+  if (!wrap) {
+    wrap = document.createElement("span");
+    wrap.className = "run-progress-wrap";
+    wrap.setAttribute("data-run-progress", "");
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.innerHTML = '<span class="run-progress-fill"></span>';
+    const stopBtn = host.querySelector("[data-stop], #auto-stop");
+    if (stopBtn) stopBtn.before(wrap);
+    else host.appendChild(wrap);
+  }
+  const fill = wrap.querySelector(".run-progress-fill");
+  if (fill) fill.style.width = `${pct}%`;
+  if (!pctEl) {
+    pctEl = document.createElement("span");
+    pctEl.className = "mono small run-progress-pct";
+    pctEl.setAttribute("data-run-pct", "");
+    wrap.after(pctEl);
+  }
+  pctEl.textContent = `${pct}%`;
+}
+
 // The run cards update their status in place, so typing elsewhere on the screen is never interrupted.
 function updateRunViews(root = document) {
   const auto = app.runs.auto;
@@ -730,6 +769,7 @@ function updateRunViews(root = document) {
     status.classList.toggle("error", !!auto?.error);
     document.getElementById("auto-message").textContent = auto ? `Auto · ${auto.error || auto.status}` : "";
     document.getElementById("auto-stop").disabled = !auto?.active;
+    syncRunProgressBar(status, auto);
     const autoDub = document.getElementById("auto-dub");
     autoDub.disabled = !app.boot.gpu || !!auto?.active;
     autoDub.hidden = !!auto?.active;
@@ -744,6 +784,7 @@ function updateRunViews(root = document) {
     box.querySelector("[data-run-status]").textContent = run.error || run.status || "";
     box.classList.toggle("error", !!run.error);
     box.classList.toggle("active", !!run.active);
+    syncRunProgressBar(box, run);
   }
   for (const button of root.querySelectorAll("[data-busy]")) {
     const run = app.runs[button.dataset.busy];
@@ -771,10 +812,12 @@ const RUN_KIND_FOR_PATH = {
   "prepare-audio": "analyze",
   "translate": "lines",
   "refine": "lines",
+  "shorten": "lines",
   "enhance": "lines",
   "preview": "lines",
   "align": "words",
   "remix-gaps": "remix",
+  "remix-mix": "remix",
   "lip-sync-shots": "lip-sync",
   "lip-sync-score-takes": "lip-sync",
   "lip-sync-assemble": "lip-sync",
@@ -787,7 +830,7 @@ export async function startRun(path, body) {
   const optimisticTask = path === "prepare-audio" ? "prepare"
     : path === "preview" ? (body?.fresh ? "take" : "preview")
     : path === "align" ? "words"
-    : path === "remix-gaps" ? "remix"
+    : (path === "remix-gaps" || path === "remix-mix") ? "remix"
     : path;
   app.runs = {
     ...app.runs,
@@ -848,6 +891,101 @@ function applyProject(data, {keepSettings = false} = {}) {
 }
 
 let projectLoadSeq = 0;
+let activePromptResolver = null;
+let activeConfirmResolver = null;
+
+function promptText({
+  title = "Save project as",
+  label = "Project name",
+  initial = "",
+  placeholder = "",
+  submitLabel = "Save",
+} = {}) {
+  const dialog = document.getElementById("name-dialog");
+  const heading = document.getElementById("name-heading");
+  const labelEl = document.getElementById("name-label");
+  const input = document.getElementById("name-input");
+  const submit = document.getElementById("name-submit");
+  if (!dialog || !input || typeof dialog.showModal !== "function") {
+    return Promise.resolve(window.prompt(`${title}:`, initial)?.trim() || null);
+  }
+  if (activePromptResolver) {
+    const prev = activePromptResolver;
+    activePromptResolver = null;
+    prev(null);
+  }
+  if (heading) heading.textContent = title;
+  if (labelEl) labelEl.textContent = label;
+  if (submit) submit.textContent = submitLabel;
+  input.placeholder = placeholder;
+  input.value = initial;
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    activePromptResolver = resolve;
+    dialog.showModal();
+    input.focus();
+    input.select();
+  });
+}
+
+function confirmAction({
+  title = "Confirm",
+  message = "",
+  confirmLabel = "Continue",
+  danger = false,
+} = {}) {
+  const dialog = document.getElementById("confirm-dialog");
+  const heading = document.getElementById("confirm-heading");
+  const msgEl = document.getElementById("confirm-message");
+  const submit = document.getElementById("confirm-submit");
+  if (!dialog || typeof dialog.showModal !== "function") {
+    return Promise.resolve(window.confirm(message || title));
+  }
+  if (activeConfirmResolver) {
+    const prev = activeConfirmResolver;
+    activeConfirmResolver = null;
+    prev(false);
+  }
+  if (heading) heading.textContent = title;
+  if (msgEl) msgEl.textContent = message;
+  if (submit) {
+    submit.textContent = confirmLabel;
+    submit.className = danger ? "btn btn-fail" : "btn btn-primary";
+  }
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    activeConfirmResolver = resolve;
+    dialog.showModal();
+    submit?.focus();
+  });
+}
+
+function resetToNewProject() {
+  cancelSettingsAutoSave();
+  pauseResultPlayer();
+  app.project = null;
+  app.projectSettings = null;
+  app.projectSource = null;
+  app.source = null;
+  app.sourceAudition = false;
+  app.manualReply = "";
+  app.reviewSearch = "";
+  app.replaceOpen = false;
+  app.castOpen = false;
+  app.resultEditLine = null;
+  app.resultEditDraft = null;
+  delete app.liveMixSpeech;
+  delete app.liveMixBg;
+  app.sourceTab = "upload";
+  app.screen = "source";
+  app.settings = defaults(app.boot);
+  app.completedAuto = app.runs.auto?.id || app.completedAuto;
+  for (const kind of Object.keys(app.pendingRuns)) {
+    if (kind !== "auto") delete app.pendingRuns[kind];
+  }
+  setSession(null, {keepSettings: true});
+  render();
+}
 
 async function loadProject(name = document.getElementById("project-list").value) {
   if (!name) {
@@ -856,7 +994,12 @@ async function loadProject(name = document.getElementById("project-list").value)
   }
   await flushSettingsSave();
   if (isProjectDirty() && (app.source || app.sessionId)
-      && !window.confirm(`Discard unsaved changes and open "${name}"?`)) {
+      && !(await confirmAction({
+        title: "Discard unsaved changes?",
+        message: `Open "${name}" and discard your unsaved changes in the current workspace?`,
+        confirmLabel: "Discard & open",
+        danger: true,
+      }))) {
     renderTop();
     return;
   }
@@ -878,7 +1021,12 @@ async function renameProject() {
   if (!app.project?.name) return;
   await flushSettingsSave();
   const oldName = app.project.name;
-  const next = window.prompt("Rename project:", oldName)?.trim();
+  const next = (await promptText({
+    title: "Rename project",
+    label: "New project name",
+    initial: oldName,
+    submitLabel: "Rename",
+  }))?.trim();
   if (!next || next === oldName) return;
   try {
     const data = await api.post("project/rename", {old_name: oldName, name: next});
@@ -894,7 +1042,12 @@ async function renameProject() {
 async function deleteProject() {
   if (!app.project?.name) return;
   const name = app.project.name;
-  if (!window.confirm(`Delete saved project "${name}"? Its generated media files in Media are kept.`)) return;
+  if (!(await confirmAction({
+    title: `Delete project "${name}"?`,
+    message: "The saved project record will be removed. Any generated video, audio, and subtitle files in Media are kept.",
+    confirmLabel: "Delete project",
+    danger: true,
+  }))) return;
   try {
     cancelSettingsAutoSave();
     const data = await api.post("project/delete", {name});
@@ -925,12 +1078,15 @@ async function saveProject(name) {
   }
 }
 
-function askName() {
-  const dialog = document.getElementById("name-dialog");
-  const input = document.getElementById("name-input");
-  input.value = app.project?.name || app.session?.name || app.source?.name?.replace(/\.[^.]+$/, "") || "";
-  dialog.showModal();
-  input.select();
+async function askName() {
+  const initial = app.project?.name || app.session?.name || app.source?.name?.replace(/\.[^.]+$/, "") || "";
+  const name = (await promptText({
+    title: "Save project as",
+    label: "Project name",
+    initial,
+    submitLabel: "Save",
+  }))?.trim();
+  if (name) await saveProject(name);
 }
 
 let studioSyncInFlight = false;
@@ -939,7 +1095,7 @@ async function syncFromStudio({opening = false, showRecent = false} = {}) {
   if (studioSyncInFlight) return;
   studioSyncInFlight = true;
   const retry = document.getElementById("reload-studio");
-  retry.disabled = true;
+  if (retry) retry.disabled = true;
   const refreshOptions = {includePlayer: app.screen === "result", followProject: true, preserveSession: true};
   try {
     try {
@@ -967,9 +1123,9 @@ async function syncFromStudio({opening = false, showRecent = false} = {}) {
       }
       render();
     }
-    retry.hidden = true;
+    if (retry) retry.hidden = true;
   } catch (error) {
-    retry.hidden = false;
+    if (retry) retry.hidden = false;
     if (opening) {
       try {
         if (app.sessionId) await refresh(refreshOptions);
@@ -982,7 +1138,7 @@ async function syncFromStudio({opening = false, showRecent = false} = {}) {
     toast(error.message, {error: true});
   } finally {
     studioSyncInFlight = false;
-    retry.disabled = false;
+    if (retry) retry.disabled = false;
   }
 }
 
@@ -1039,35 +1195,49 @@ function bindChrome() {
   document.getElementById("project-new").addEventListener("click", async () => {
     await flushSettingsSave();
     if (!app.project && (app.source || app.sessionId || app.manualReply)
-        && !window.confirm("Leave this unsaved draft and start a new project?")) return;
-    try {
-      localStorage.removeItem(STORE);
-      localStorage.setItem(STORE, JSON.stringify({sourceTab: "upload", completedAuto: app.runs.auto?.id || app.completedAuto}));
-    } catch (_) { /* Storage can be unavailable in private windows. */ }
-    window.location.reload();
+        && !(await confirmAction({
+          title: "Start a new project?",
+          message: "Leave this unsaved draft and open a blank Source workspace?",
+          confirmLabel: "Start new project",
+          danger: true,
+        }))) return;
+    resetToNewProject();
   });
   document.getElementById("project-save").addEventListener("click", () => {
-    if (app.project?.name) saveProject(app.project.name); else askName();
+    if (app.project?.name) saveProject(app.project.name); else void askName();
   });
   const saveMenu = document.getElementById("save-menu");
   document.getElementById("project-save-as").addEventListener("click", () => {
     if (saveMenu) saveMenu.open = false;
-    askName();
+    void askName();
   });
   document.getElementById("project-rename")?.addEventListener("click", () => {
     if (saveMenu) saveMenu.open = false;
-    renameProject();
+    void renameProject();
   });
   document.getElementById("project-delete")?.addEventListener("click", () => {
     if (saveMenu) saveMenu.open = false;
-    deleteProject();
+    void deleteProject();
   });
   document.addEventListener("click", (event) => {
     if (saveMenu?.open && !saveMenu.contains(event.target)) saveMenu.open = false;
+    for (const ioMenu of document.querySelectorAll("[data-review-io-menu][open]")) {
+      if (!ioMenu.contains(event.target)) ioMenu.open = false;
+    }
   });
   document.getElementById("step-lang").addEventListener("click", () => go("source"));
   const stepCta = document.getElementById("step-cta");
-  stepCta.addEventListener("click", () => { if (stepCta.dataset.go) go(stepCta.dataset.go); });
+  stepCta.addEventListener("click", async () => {
+    if (!stepCta.dataset.go) return;
+    if (app.screen === "result" && stepCta.dataset.go === "review") {
+      const activeIdx = getActiveResultLineIndex(app);
+      if (typeof activeIdx === "number") app.focus = activeIdx;
+      await go("review");
+      document.querySelector(".line-row.selected")?.scrollIntoView({block: "center"});
+      return;
+    }
+    go(stepCta.dataset.go);
+  });
   const chrome = document.getElementById("dub-chrome");
   const syncChromeHeight = () => {
     if (chrome) document.documentElement.style.setProperty("--chrome-h", `${Math.ceil(chrome.getBoundingClientRect().height)}px`);
@@ -1077,8 +1247,35 @@ function bindChrome() {
   const dialog = document.getElementById("name-dialog");
   document.getElementById("name-cancel").addEventListener("click", () => dialog.close("cancel"));
   dialog.addEventListener("close", () => {
+    const resolver = activePromptResolver;
+    activePromptResolver = null;
     const name = document.getElementById("name-input").value.trim();
-    if (dialog.returnValue === "save" && name) saveProject(name);
+    if (resolver) {
+      resolver(dialog.returnValue === "save" && name ? name : null);
+    } else if (dialog.returnValue === "save" && name) {
+      saveProject(name);
+    }
+  });
+  const confirmDialog = document.getElementById("confirm-dialog");
+  document.getElementById("confirm-cancel")?.addEventListener("click", () => confirmDialog.close("cancel"));
+  confirmDialog?.addEventListener("close", () => {
+    const resolver = activeConfirmResolver;
+    activeConfirmResolver = null;
+    if (resolver) resolver(confirmDialog.returnValue === "confirm");
+  });
+  const shortcutsDialog = document.getElementById("shortcuts-dialog");
+  document.getElementById("shortcuts-open")?.addEventListener("click", () => shortcutsDialog?.showModal());
+  document.getElementById("shortcuts-close")?.addEventListener("click", () => shortcutsDialog?.close());
+  shortcutsDialog?.addEventListener("click", (event) => {
+    if (event.target === shortcutsDialog) shortcutsDialog.close();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "?" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.target.matches("input, textarea, select, [contenteditable='true']")) return;
+      event.preventDefault();
+      if (shortcutsDialog?.open) shortcutsDialog.close();
+      else shortcutsDialog?.showModal();
+    }
   });
   // Segmented controls write the setting they name, then the screen draws itself again.
   document.getElementById("screen").addEventListener("click", (event) => {

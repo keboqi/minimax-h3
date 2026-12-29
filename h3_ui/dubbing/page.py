@@ -724,6 +724,148 @@ def install_dubbing_page(
         session, focus, status, meta = handlers.restore_lines(session_id, board, body.get("segments") or [], _fast=True)
         return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
 
+    @app.post(f"{API}/lines/assign-speaker", include_in_schema=False)
+    @guarded
+    def assign_speaker_route(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = body.get("session")
+        picked = body.get("picked") or []
+        board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
+        session, focus, status, meta = handlers.assign_speaker_lines(
+            session_id, board, picked, body.get("speaker"), _fast=True,
+        )
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
+
+    @app.post(f"{API}/speaker/rename", include_in_schema=False)
+    @guarded
+    def rename_speaker_route(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = body.get("session")
+        board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
+        session, focus, status, meta = handlers.rename_speaker_global(
+            session_id, board, str(body.get("from_speaker") or ""), str(body.get("to_speaker") or ""), _fast=True,
+        )
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
+
+    @app.post(f"{API}/lines/replace", include_in_schema=False)
+    @guarded
+    def replace_lines_route(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = body.get("session")
+        board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
+        picked = body.get("picked") if body.get("picked_only") else None
+        session, focus, status, meta = handlers.replace_in_lines(
+            session_id,
+            board,
+            str(body.get("find") or ""),
+            str(body.get("replace") if body.get("replace") is not None else ""),
+            field=str(body.get("field") or "translation"),
+            case_sensitive=bool(body.get("case_sensitive", False)),
+            picked=picked,
+            _fast=True,
+        )
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
+
+    @app.get(f"{API}/lines/export", include_in_schema=False)
+    @guarded
+    def export_lines_route(session: str, request: Request, format: str = "srt_translation"):
+        import re as _re
+
+        owner_of(request)
+        loaded = load(session)
+        if not loaded.segments:
+            raise H3Error("No lines to export yet.")
+        stem = _re.sub(r"[^\w\-]+", "_", str(loaded.data.get("name") or "dub_lines")).strip("_")[:60] or "dub_lines"
+        fmt = str(format or "srt_translation").strip().lower()
+        if fmt == "csv":
+            content = segment_tools.to_csv_text(loaded.segments)
+            filename = f"{stem}.csv"
+            media_type = "text/csv; charset=utf-8"
+        elif fmt == "srt_source":
+            content = segment_tools.to_srt(loaded.segments, "source")
+            filename = f"{stem}.original.srt"
+            media_type = "application/x-subrip; charset=utf-8"
+        elif fmt == "srt_bilingual":
+            content = segment_tools.to_bilingual_srt(loaded.segments)
+            filename = f"{stem}.bilingual.srt"
+            media_type = "application/x-subrip; charset=utf-8"
+        else:
+            content = segment_tools.to_srt(loaded.segments, "translation") or segment_tools.to_srt(loaded.segments, "source")
+            filename = f"{stem}.translated.srt"
+            media_type = "application/x-subrip; charset=utf-8"
+        return Response(
+            content.encode("utf-8"),
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post(f"{API}/lines/import", include_in_schema=False)
+    @guarded
+    def import_lines_route(
+        request: Request,
+        file: UploadFile = File(...),
+        session: str = Form(""),
+        source: str = Form(""),
+        mode: str = Form("replace"),
+        target_field: str = Form("auto"),
+        target_language: str = Form("English"),
+        source_language: str = Form("Auto-detect"),
+        separate: str = Form("true"),
+        separator_model: str = Form(DEFAULT_SEPARATOR),
+        rev: str = Form(""),
+        lite: str = Form("true"),
+    ):
+        owner_of(request)
+        raw_bytes = file.file.read(10 * 1024 * 1024 + 1)
+        if len(raw_bytes) > 10 * 1024 * 1024:
+            raise H3Error("Subtitle file exceeds the 10 MB limit.")
+        try:
+            text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("latin-1")
+        effective_field = "translation" if mode == "translations" and target_field == "auto" else target_field
+        try:
+            imported = segment_tools.parse_subtitle_file(file.filename or "subtitles.srt", text, target_field=effective_field)
+        except ValueError as exc:
+            raise H3Error(str(exc)) from exc
+
+        if mode == "new_session" or (not session.strip() and source.strip()):
+            valid_source = checked_source(source)
+            if not valid_source:
+                raise H3Error("Choose a video or audio file first, then import subtitles.")
+            created = pipeline.import_subtitles_session(
+                valid_source,
+                imported,
+                target_language=target_language,
+                source_language=source_language,
+                separate=str(separate).strip().lower() not in {"", "0", "false", "no"},
+                separator_model=separator_model or DEFAULT_SEPARATOR,
+                runtime=runtime(),
+            )
+            return session_answer(
+                request,
+                created.id,
+                include_player=False,
+                loaded=created,
+                status=f"Imported {len(created.segments)} line(s) from {Path(file.filename or 'subtitles').name}.",
+            )
+
+        board = {"session": session, "rev": rev or None, "focus": 0}
+        updated, focus, status, meta = handlers.apply_imported_lines(
+            session, board, imported, mode=mode, _fast=True,
+        )
+        return edited_fast(
+            request,
+            updated,
+            focus,
+            status,
+            meta,
+            lite=str(lite).strip().lower() not in {"", "0", "false", "no"},
+        )
+
     @app.post(f"{API}/combine-suggestions", include_in_schema=False)
     @guarded
     def combine_suggestions(request: Request, body: dict = Body(...)):
@@ -805,8 +947,92 @@ def install_dubbing_page(
             raise H3Error(problem)
         return session_answer(request, session_id)
 
+    @app.post(f"{API}/speaker/reference", include_in_schema=False)
+    @guarded
+    def save_speaker_reference(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = str(body.get("session") or "")
+        loaded = load(session_id)
+        names = pipeline.session_speakers(loaded)
+        spk_raw = body.get("speaker")
+        if isinstance(spk_raw, int) and not isinstance(spk_raw, bool) and 0 <= spk_raw < len(names):
+            spk = names[spk_raw]
+        else:
+            spk = str(spk_raw or "").strip()
+        if not spk or spk not in names:
+            raise H3Error("Pick a valid speaker in this session.")
+        if not pipeline.speaker_settings_available(loaded):
+            loaded.data["pipeline"] = pipeline.PIPELINE_MANUAL
+            loaded.save()
+        kwargs: dict[str, Any] = {}
+        if "ref_line" in body:
+            ref_val = body.get("ref_line")
+            kwargs["ref_line"] = None if ref_val is None or ref_val == "" else int(ref_val)
+            if kwargs["ref_line"] is not None:
+                kwargs["upload"] = None
+        if body.get("clear_upload"):
+            kwargs["upload"] = None
+        updated = pipeline.set_speaker(runtime(), session_id, spk, **kwargs)
+        return session_answer(request, session_id, include_player=False, loaded=updated)
+
+    @app.post(f"{API}/speaker/voice-upload", include_in_schema=False)
+    @guarded
+    def upload_speaker_voice(
+        request: Request,
+        file: UploadFile = File(...),
+        session: str = Form(...),
+        speaker: str = Form(...),
+        transcript: str = Form(""),
+    ):
+        owner_of(request)
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in segment_tools.LINE_VOICE_AUDIO_SUFFIXES:
+            raise H3Error("Upload a WAV, FLAC, MP3, OGG, M4A, AAC, Opus or WebM audio clip.")
+        loaded = load(session)
+        names = pipeline.session_speakers(loaded)
+        if speaker.isdigit() and 0 <= int(speaker) < len(names) and speaker not in names:
+            spk = names[int(speaker)]
+        else:
+            spk = speaker.strip()
+        if spk not in names:
+            raise H3Error("Choose one of this session's speakers.")
+        if not pipeline.speaker_settings_available(loaded):
+            loaded.data["pipeline"] = pipeline.PIPELINE_MANUAL
+            loaded.save()
+        voice_dir = loaded.root / segment_tools.LINE_VOICE_DIR
+        voice_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4().hex[:16]}{suffix}"
+        target = voice_dir / filename
+        max_bytes = 50 * 1024 * 1024
+        written = 0
+        try:
+            with target.open("wb") as handle:
+                while True:
+                    chunk = file.file.read(1 << 20)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise H3Error("Voice clip exceeds the 50 MB limit.")
+                    handle.write(chunk)
+            if written == 0:
+                raise H3Error("The uploaded audio clip is empty.")
+            voice_spec = {
+                "kind": "upload",
+                "file": f"{segment_tools.LINE_VOICE_DIR}/{filename}",
+                "name": Path(file.filename or filename).name,
+                "transcript": str(transcript or "").strip(),
+            }
+            updated = pipeline.set_speaker(
+                runtime(), session, spk, voice="", ref_line=None, upload=voice_spec,
+            )
+            return session_answer(request, session, include_player=False, loaded=updated)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+
     @app.get(f"{API}/original", include_in_schema=False)
-    def original_audio(session: str, line: int, request: Request):
+    def original_audio(session: str, line: int, request: Request, pad: float = 0.0):
         import hashlib
 
         with found():
@@ -816,23 +1042,87 @@ def install_dubbing_page(
             if not 0 <= idx < len(loaded.segments):
                 raise not_found()
             seg = loaded.segments[idx]
+            pad_s = round(max(0.0, min(5.0, float(pad or 0.0))), 3)
+            duration = float(loaded.data.get("duration") or 0.0)
+            actual_start = round(max(0.0, float(seg.get("start") or 0.0) - pad_s), 3)
+            actual_end = float(seg.get("end") or 0.0) + pad_s
+            if duration > 0:
+                actual_end = min(duration, max(actual_end, actual_start + 0.05))
+            actual_end = round(actual_end, 3)
             src_ver = file_version(loaded.path("source"))
-            span_ver = f"{src_ver}:{seg.get('start')}:{seg.get('end')}"
+            span_ver = f"{src_ver}:{seg.get('start')}:{seg.get('end')}:{pad_s}"
             etag = f'"{hashlib.sha256(f"dub-orig:{session}:{span_ver}".encode()).hexdigest()[:24]}"'
             provided = (request.query_params.get("v") or "").strip()
             cache_hdr = (
                 IMMUTABLE_MEDIA_CACHE
-                if (provided and provided in {span_ver, f"{seg.get('start')}-{seg.get('end')}"})
+                if (pad_s == 0.0 and provided and provided in {f"{src_ver}:{seg.get('start')}:{seg.get('end')}", f"{seg.get('start')}-{seg.get('end')}"})
                 else "private, max-age=3600"
             )
-            clip = pipeline.original_line(session, idx, runtime=runtime())
-        return conditional_response(
+            clip = pipeline.original_line(session, idx, runtime=runtime(), pad=pad_s)
+        resp = conditional_response(
             request,
             encode_wav(clip.samples, clip.rate),
             media_type="audio/wav",
             etag=etag,
             cache=cache_hdr,
         )
+        resp.headers["X-Clip-Start"] = str(actual_start)
+        resp.headers["X-Clip-End"] = str(actual_end)
+        return resp
+
+    from functools import lru_cache as _lru_cache
+
+    @_lru_cache(maxsize=256)
+    def _cached_waveform_peaks(audio_path: str, mtime_ns: int, start_s: float, end_s: float, bins: int) -> list[float]:
+        import numpy as _np
+
+        del mtime_ns
+        samples = pipeline.read_slice(Path(audio_path), start_s, end_s)
+        if samples.size == 0 or bins <= 0:
+            return [0.0] * max(1, bins)
+        abs_samples = _np.abs(samples)
+        peak_global = float(_np.percentile(abs_samples, 99.2)) if abs_samples.size > 32 else float(_np.max(abs_samples))
+        norm = max(0.02, peak_global)
+        edges = _np.linspace(0, abs_samples.size, bins + 1, dtype=_np.int64)
+        peaks: list[float] = []
+        for b in range(bins):
+            lo, hi = int(edges[b]), int(edges[b + 1])
+            if hi <= lo:
+                val = float(abs_samples[min(lo, abs_samples.size - 1)])
+            else:
+                val = float(_np.max(abs_samples[lo:hi]))
+            peaks.append(round(min(1.0, val / norm), 3))
+        return peaks
+
+    @app.get(f"{API}/waveform", include_in_schema=False)
+    @guarded
+    def session_waveform(session: str, request: Request, start: float = 0.0, end: float = 0.0, bins: int = 320):
+        owner_of(request)
+        loaded = load(session)
+        audio = loaded.speech_audio
+        if audio is None or not audio.is_file():
+            return {"peaks": [], "start": 0.0, "end": 0.0, "source": "none"}
+        duration = float(loaded.data.get("duration") or 0.0)
+        if duration <= 0.0:
+            from h3_app.media_tools import probe_audio_seconds
+            duration = float(probe_audio_seconds(audio) or 0.0)
+        w_start = round(max(0.0, float(start or 0.0)), 3)
+        w_end = round(float(end) if (end and end > w_start) else max(w_start + 0.5, duration), 3)
+        if duration > 0:
+            w_end = round(min(duration, max(w_start + 0.1, w_end)), 3)
+        n_bins = max(32, min(960, int(bins or 320)))
+        try:
+            mtime_ns = audio.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        peaks = _cached_waveform_peaks(str(audio), mtime_ns, w_start, w_end, n_bins)
+        return {
+            "peaks": peaks,
+            "start": w_start,
+            "end": w_end,
+            "duration": duration,
+            "source": "vocals" if loaded.path("vocals") == audio else "audio",
+        }
 
     @app.get(f"{API}/source-media", include_in_schema=False)
     def source_media(request: Request, session: str = "", path: str = ""):
@@ -931,9 +1221,11 @@ def install_dubbing_page(
             names = pipeline.session_speakers(loaded)
             if not 0 <= int(speaker) < len(names):
                 raise not_found()
+            spk_name = names[int(speaker)]
+            spk_entry = pipeline.speaker_settings(loaded).get(spk_name, {})
             chosen_voice = str(voice or "").strip()
             if not chosen_voice:
-                chosen_voice = pipeline.speaker_settings(loaded).get(names[int(speaker)], {}).get("voice", "")
+                chosen_voice = spk_entry.get("voice", "")
             if chosen_voice:
                 from h3_app.soundstage.speakers import load_speaker
 
@@ -944,11 +1236,27 @@ def install_dubbing_page(
                     version=file_version(preset.audio),
                     unversioned_cache=REVALIDATE_MEDIA_CACHE,
                 )
-            best_idx = pipeline.speaker_reference(
-                loaded.segments,
-                names[int(speaker)],
-                clean=pipeline.clean_lines(loaded.segments, pipeline.speaker_activity(loaded)),
-            )
+            upload_spec = spk_entry.get("upload") if isinstance(spk_entry.get("upload"), dict) else None
+            if upload_spec and upload_spec.get("kind") == "upload":
+                rel = str(upload_spec.get("file") or "").strip()
+                allowed_root = (loaded.root / segment_tools.LINE_VOICE_DIR).resolve()
+                target = (loaded.root / rel).resolve() if rel else None
+                if target is not None and target.is_relative_to(allowed_root) and target.is_file():
+                    return file_response(
+                        str(target),
+                        request=request,
+                        version=file_version(target),
+                        unversioned_cache="private, max-age=3600",
+                    )
+            pinned_idx = spk_entry.get("ref_line")
+            if isinstance(pinned_idx, int) and not isinstance(pinned_idx, bool) and 0 <= pinned_idx < len(loaded.segments):
+                best_idx = pinned_idx
+            else:
+                best_idx = pipeline.speaker_reference(
+                    loaded.segments,
+                    spk_name,
+                    clean=pipeline.clean_lines(loaded.segments, pipeline.speaker_activity(loaded)),
+                )
             if best_idx is None:
                 raise not_found()
             src_ver = file_version(loaded.path("source"))

@@ -350,6 +350,195 @@ def to_srt(segments: Iterable[dict], field: str) -> str:
     return "\n".join(blocks)
 
 
+def to_bilingual_srt(segments: Iterable[dict], *, translation_first: bool = True) -> str:
+    """Export segments as a bilingual SRT (translation + original stacked per cue)."""
+    blocks = []
+    for segment in segments:
+        src = str(segment.get("source") or "").strip()
+        trn = str(segment.get("translation") or "").strip()
+        lines = [trn, src] if translation_first else [src, trn]
+        body = "\n".join(part for part in lines if part)
+        if body:
+            blocks.append(f"{len(blocks) + 1}\n{srt_time(segment['start'])} --> {srt_time(segment['end'])}\n{body}\n")
+    return "\n".join(blocks)
+
+
+def to_csv_text(segments: Iterable[dict]) -> str:
+    """Export segments as UTF-8 CSV for external translation/editing."""
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["index", "start", "end", "speaker", "source", "translation", "dub", "drama3_text"])
+    for idx, seg in enumerate(segments, 1):
+        writer.writerow([
+            idx,
+            format_time(seg["start"]),
+            format_time(seg["end"]),
+            seg.get("speaker") or DEFAULT_SPEAKER,
+            seg.get("source") or "",
+            seg.get("translation") or "",
+            "true" if seg.get("dub", True) else "false",
+            seg.get("drama3_text") or "",
+        ])
+    return buf.getvalue()
+
+
+_CUE_TIMING_RE = re.compile(
+    r"^\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(?:\s+.*)?$"
+)
+_VTT_VOICE_RE = re.compile(r"^<v(?:\.[^>\s]+)*\s+([^>]+)>(.*?)(?:</v>)?\s*$", re.DOTALL)
+_BRACKET_SPEAKER_RE = re.compile(r"^\s*(?:\[([^\]\n]{1,36})\]|([A-Za-z0-9_\u4e00-\u9fff ]{1,28}):)\s+(.+)$", re.DOTALL)
+
+
+def parse_srt_or_vtt(text: str, *, target_field: str = "auto") -> list[dict]:
+    """Parse SRT or WebVTT text into normalized dubbing segments.
+
+    ``target_field``:
+      - ``"source"``: single-line cues populate ``source`` (``translation`` empty).
+      - ``"translation"``: single-line cues populate ``translation`` (``source`` copied if needed).
+      - ``"bilingual"``: 2+ line cues split first line -> ``translation`` and remaining -> ``source``.
+      - ``"auto"``: 2-line cues treat line 1 as ``source`` and line 2 as ``translation`` when ``bilingual`` is not set,
+        and single-line cues populate ``source``.
+    """
+    cleaned = str(text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    raw_blocks = re.split(r"\n\s*\n", cleaned)
+    parsed: list[dict] = []
+    for block in raw_blocks:
+        lines = [ln.strip() for ln in block.strip().splitlines() if ln.strip()]
+        if not lines:
+            continue
+        if lines[0].upper().startswith("WEBVTT") or lines[0].startswith("NOTE"):
+            continue
+        timing_idx = next((i for i, ln in enumerate(lines[:3]) if _CUE_TIMING_RE.match(ln)), None)
+        if timing_idx is None:
+            continue
+        match = _CUE_TIMING_RE.match(lines[timing_idx])
+        if not match:
+            continue
+        start = parse_time(match.group(1))
+        end = parse_time(match.group(2))
+        body_lines = lines[timing_idx + 1:]
+        if start is None or end is None or not body_lines:
+            continue
+        speaker = DEFAULT_SPEAKER
+        first_line = body_lines[0]
+        vtt_m = _VTT_VOICE_RE.match(first_line)
+        if vtt_m:
+            speaker = speaker_id(vtt_m.group(1))
+            body_lines[0] = vtt_m.group(2).strip()
+        else:
+            spk_m = _BRACKET_SPEAKER_RE.match(first_line)
+            if spk_m:
+                raw_spk = spk_m.group(1) or spk_m.group(2)
+                if raw_spk and not re.match(r"^https?$", raw_spk, re.I):
+                    speaker = speaker_id(raw_spk)
+                    body_lines[0] = spk_m.group(3).strip()
+        # Strip inline HTML/VTT tags like <i>...</i> or <c>...</c>
+        body_lines = [re.sub(r"</?[a-zA-Z][^>]*>", "", ln).strip() for ln in body_lines]
+        body_lines = [ln for ln in body_lines if ln]
+        if not body_lines:
+            continue
+        if target_field == "translation":
+            joined = " ".join(body_lines)
+            source, translation = "", joined
+        elif target_field == "source":
+            joined = " ".join(body_lines)
+            source, translation = joined, ""
+        elif target_field == "bilingual" and len(body_lines) >= 2:
+            translation = body_lines[0]
+            source = " ".join(body_lines[1:])
+        elif target_field == "auto" and len(body_lines) == 2:
+            source, translation = body_lines[0], body_lines[1]
+        else:
+            joined = " ".join(body_lines)
+            source, translation = joined, ""
+        parsed.append({
+            "start": start,
+            "end": max(end, start + MIN_SEGMENT_SECONDS),
+            "speaker": speaker,
+            "source": source,
+            "translation": translation,
+            "dub": True,
+        })
+    return normalize(parsed)
+
+
+def parse_csv_text(text: str) -> list[dict]:
+    """Parse CSV or TSV subtitle tables into normalized dubbing segments."""
+    import csv
+    import io
+
+    cleaned = str(text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return []
+    first_line = cleaned.splitlines()[0]
+    delimiter = "\t" if ("\t" in first_line and "," not in first_line) else ","
+    reader = csv.reader(io.StringIO(cleaned), delimiter=delimiter)
+    rows = [row for row in reader if any(str(cell).strip() for cell in row)]
+    if not rows:
+        return []
+    header = [str(col).strip().lower() for col in rows[0]]
+    has_header = any(col in {"start", "start_time", "original", "source", "translation", "text"} for col in header)
+    parsed: list[dict] = []
+    if has_header:
+        col_idx = {name: idx for idx, name in enumerate(header)}
+
+        def get(row: list[str], *names: str) -> str:
+            for name in names:
+                idx = col_idx.get(name)
+                if idx is not None and idx < len(row):
+                    return str(row[idx]).strip()
+            return ""
+
+        for row in rows[1:]:
+            start = parse_time(get(row, "start", "start_time", "begin"))
+            end = parse_time(get(row, "end", "end_time", "finish"))
+            source = get(row, "source", "original", "source_text", "what_was_said", "text")
+            translation = get(row, "translation", "translated_text", "new_text", "target")
+            if start is None or end is None or not (source or translation):
+                continue
+            dub_raw = get(row, "dub", "voiced")
+            seg: dict[str, Any] = {
+                "start": start,
+                "end": max(end, start + MIN_SEGMENT_SECONDS),
+                "speaker": speaker_id(get(row, "speaker", "actor", "character") or DEFAULT_SPEAKER),
+                "source": source,
+                "translation": translation,
+                "dub": _truthy(dub_raw) if dub_raw else True,
+            }
+            d3 = get(row, "drama3_text", "drama3")
+            if d3:
+                seg["drama3_text"] = d3
+            parsed.append(seg)
+        return normalize(parsed)
+    for row in rows:
+        seg = row_segment(row if len(row) >= 6 else [None, *row])
+        if seg is not None:
+            parsed.append(seg)
+    return normalize(parsed)
+
+
+def parse_subtitle_file(filename: str, text: str, *, target_field: str = "auto") -> list[dict]:
+    """Parse an uploaded ``.srt``, ``.vtt``, ``.csv``, ``.tsv``, or JSON transcript string into segments."""
+    ext = str(filename or "").lower().rsplit(".", 1)[-1] if "." in str(filename or "") else ""
+    stripped = str(text or "").lstrip("\ufeff").strip()
+    if not stripped:
+        raise ValueError("The uploaded subtitle file is empty.")
+    if ext in {"csv", "tsv"}:
+        found = parse_csv_text(stripped)
+    elif ext in {"json"} or stripped[:1] in {"{", "["}:
+        found, _ = parse_transcript_reply(stripped)
+    else:
+        found = parse_srt_or_vtt(stripped, target_field=target_field)
+        if not found:
+            found = parse_csv_text(stripped)
+    if not found:
+        raise ValueError("No timed subtitle cues were found in the file.")
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Editor table
 # ---------------------------------------------------------------------------

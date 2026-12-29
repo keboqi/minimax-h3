@@ -94,6 +94,37 @@ def _line_voice_payload(line: dict) -> tuple[dict | None, str]:
     return None, ""
 
 
+def _latest_placed_map(session: sessions.Session) -> dict[tuple[float, str, str], list[float]]:
+    """Map ``(start, speaker, translation)`` -> ``[placed_start, placed_end]`` from the latest dub's alignment."""
+    import json
+    from h3_app.dubbing.results import player_folder
+
+    last_out = session.data.get("last_output")
+    if not last_out:
+        return {}
+    align_path = player_folder(last_out) / "alignment.json"
+    if not align_path.is_file():
+        return {}
+    try:
+        saved = json.loads(align_path.read_text(encoding="utf-8"))
+        saved_lines = saved.get("lines") or []
+        spoken = saved.get("spoken") or {}
+    except (OSError, ValueError, TypeError):
+        return {}
+    mapping: dict[tuple[float, str, str], list[float]] = {}
+    for raw_idx, bounds in spoken.items():
+        try:
+            idx = int(raw_idx)
+            if not (0 <= idx < len(saved_lines)) or not isinstance(bounds, (list, tuple)) or len(bounds) < 2:
+                continue
+            seg = saved_lines[idx]
+            key = (round(float(seg["start"]), 3), str(seg.get("speaker") or ""), str(seg.get("translation") or ""))
+            mapping[key] = [round(float(bounds[0]), 3), round(float(bounds[1]), 3)]
+        except (KeyError, TypeError, ValueError):
+            continue
+    return mapping
+
+
 def _build_board_and_readiness(
     session: sessions.Session,
     previous=None,
@@ -108,6 +139,8 @@ def _build_board_and_readiness(
     from h3_app.dubbing.text import spoken_estimate_text
 
     lines = session.segments
+    duration = float(session.data.get("duration") or 0.0)
+    placed_map = _latest_placed_map(session) if plain_text else {}
     previous = previous if isinstance(previous, dict) and previous.get("session") == session.id else {}
     display = str if plain_text else escape
     counts = Counter(s["speaker"] for s in lines)
@@ -130,6 +163,8 @@ def _build_board_and_readiness(
         entry = history.get(pipeline.take_mark(line), {})
         flags = []
         speed: float | None = None
+        slot_avail = round(max(float(line["end"]) - float(line["start"]),
+                               pipeline.slot_end(lines, number, duration) - float(line["start"])), 3) if plain_text else 0.0
         if not dub:
             kept += 1
             flags.append("off")
@@ -172,8 +207,15 @@ def _build_board_and_readiness(
             "timing": display(rushed.get(number, "")),
         }
         if plain_text:
-            item.update(speakerId=spk, edited=not pipeline.unchanged(line),
-                        fit_speed=speed, fit=_fit_note(line, speed, suspect=number in suspect))
+            placed_bounds = placed_map.get((round(float(line["start"]), 3), str(spk), str(translation))) if dub else None
+            item.update(
+                speakerId=spk,
+                edited=not pipeline.unchanged(line),
+                fit_speed=speed,
+                slot_s=slot_avail,
+                placed=placed_bounds,
+                fit=_fit_note(line, speed, suspect=number in suspect),
+            )
         items.append(item)
     count = len(items)
     focus = previous.get("focus") if focus is None else focus
@@ -183,8 +225,9 @@ def _build_board_and_readiness(
         focus = None
     picked = (previous.get("picked") or []) if picked is None else picked
     picked = sorted({int(number) for number in picked if isinstance(number, (int, float)) and 0 <= number < count})
-    speakers = [{"k": number, "label": display(speaker_label(speaker)), "tone": number % TONES,
-                 "count": counts[speaker]} for number, speaker in enumerate(counts)]
+    speakers = [{"k": number, "id": display(speaker), "label": display(speaker_label(speaker)),
+                 "tone": number % TONES, "count": counts[speaker]}
+                for number, speaker in enumerate(counts)]
     duration = float(session.data.get("duration") or 0.0)
     board = {"session": session.id, "rev": lines_revision(lines), "lines": items, "speakers": speakers,
              "duration": max([duration] + [line["end"] for line in lines]),
@@ -252,6 +295,12 @@ def single_line_item(session: sessions.Session, index: int, *, speaker_order: li
             flags.append("long")
         speed = round(exp / max(0.05, span), 3)
     line_voice, voice_label = _line_voice_payload(line)
+    duration = float(session.data.get("duration") or 0.0)
+    slot_avail = round(max(float(line["end"]) - float(line["start"]),
+                           pipeline.slot_end(session.segments, index, duration) - float(line["start"])), 3)
+    placed_bounds = _latest_placed_map(session).get(
+        (round(float(line["start"]), 3), str(spk), str(translation))
+    ) if dub else None
     return {
         "s": line["start"], "e": line["end"], "time": f"{clock(line['start'])} – {clock(line['end'])}",
         "speaker": spk_idx, "label": speaker_label(spk),
@@ -266,6 +315,8 @@ def single_line_item(session: sessions.Session, index: int, *, speaker_order: li
         "speakerId": spk,
         "edited": not pipeline.unchanged(line),
         "fit_speed": speed,
+        "slot_s": slot_avail,
+        "placed": placed_bounds,
         "fit": _fit_note(line, speed, suspect=suspect),
     }
 
@@ -503,11 +554,13 @@ def recent_value(runtime, limit: int = 30) -> dict:
 
 
 def speakers_value(session: sessions.Session, voices: list[tuple[str, str]], *, plain_text: bool = False) -> dict:
-    """One card per speaker: its line count, description, voice and volume."""
+    """One card per speaker: its line count, description, voice, volume, and clone reference."""
     settings = pipeline.speaker_settings(session)
     described = session.data.get("speakers") or {}
     display = str if plain_text else escape
-    counts = Counter(line["speaker"] for line in session.segments)
+    lines = session.segments
+    counts = Counter(line["speaker"] for line in lines)
+    clean_set = pipeline.clean_lines(lines, pipeline.speaker_activity(session)) if lines else set()
     cards = []
     choices = list(voices)
     voice_ids = {key for _label, key in choices}
@@ -518,9 +571,33 @@ def speakers_value(session: sessions.Session, voices: list[tuple[str, str]], *, 
             choices.append((f"{entry['voice']} (no longer saved)", entry["voice"]))
         detail = plural(count, "line") + (f" · {described[speaker]}" if described.get(speaker) else "")
         label = speaker_label(speaker)
-        cards.append({"k": number, "label": display(label), "detail": display(detail), "tone": number % TONES,
-                      "initials": display("".join(part[0] for part in label.split()[:2]).upper() or "S"),
-                      "voice": display(entry["voice"]), "volume": entry["volume"]})
+        auto_ref = pipeline.speaker_reference(lines, speaker, clean=clean_set)
+        pinned_ref = entry.get("ref_line")
+        if not (isinstance(pinned_ref, int) and not isinstance(pinned_ref, bool) and 0 <= pinned_ref < len(lines)):
+            pinned_ref = None
+        active_ref = pinned_ref if pinned_ref is not None else auto_ref
+        ref_label = ""
+        if active_ref is not None and 0 <= active_ref < len(lines):
+            seg = lines[active_ref]
+            snippet = str(seg.get("source") or "").strip()
+            if len(snippet) > 36:
+                snippet = snippet[:35] + "…"
+            ref_label = f"Line {active_ref + 1} ({clock(seg['start'])}–{clock(seg['end'])})" + (f" · {snippet}" if snippet else "")
+        upload_meta = entry.get("upload") if isinstance(entry.get("upload"), dict) else None
+        cards.append({
+            "k": number,
+            "speakerId": display(speaker),
+            "label": display(label),
+            "detail": display(detail),
+            "tone": number % TONES,
+            "initials": display("".join(part[0] for part in label.split()[:2]).upper() or "S"),
+            "voice": display(entry["voice"]),
+            "volume": entry["volume"],
+            "ref_line": pinned_ref,
+            "auto_ref_line": auto_ref,
+            "ref_label": display(ref_label),
+            "upload": upload_meta,
+        })
     return {"speakers": cards, "voices": [[display(label), display(key)] for label, key in choices],
             "changed": None}
 
