@@ -275,7 +275,8 @@ class LocalStudioCapabilitiesTests(unittest.TestCase):
         self.assertTrue(caps["local_gpu"])
         feats = caps["features"]
         for cap in ("diarization", "dub_tools", "voice_design", "cohere_transcribe",
-                    "moss_asr", "kandinsky_imagesr_flash", "stable_audio", "unlimited_svg"):
+                    "moss_asr", "kandinsky_imagesr_flash", "soundstage_geometry",
+                    "stable_audio", "unlimited_svg"):
             self.assertTrue(feats[cap], f"expected {cap} enabled on 12 GB Local Studio")
         for heavy in ("video_gen", "image_local", "music_gen", "lip_sync", "zonos3_small",
                       "nemotron_asr", "podcast_local", "basalt_local"):

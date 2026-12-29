@@ -33,6 +33,7 @@ LOCAL_GPU_CAPABILITIES: frozenset[str] = frozenset({
     "diarization",
     "moss_asr",
     "kandinsky_imagesr_flash",
+    "soundstage_geometry",
     "unlimited_svg",
 })
 
@@ -56,6 +57,7 @@ CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
     "kandinsky_imagesr_flash": CapabilitySpec(min_vram_mib=7 * 1024, label="Kandinsky ImageSR Flash"),
     "stable_audio": CapabilitySpec(min_vram_mib=8 * 1024, label="Stable Audio 3 Medium"),
     "moss_asr": CapabilitySpec(min_vram_mib=8 * 1024, label="MOSS ASR"),
+    "soundstage_geometry": CapabilitySpec(min_vram_mib=8 * 1024, label="Soundstage Masks & Depth"),
     "unlimited_svg": CapabilitySpec(min_vram_mib=10 * 1024, label="Unlimited-SVG"),
     # Linux Native / SGLang-Omni / vLLM local servers (remote endpoint URLs remain available anywhere)
     "drama3_serve": CapabilitySpec(min_vram_mib=24 * 1024, linux_only=True, label="Drama 3 (h3-serve)"),
@@ -72,7 +74,6 @@ CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
     "music_gen": CapabilitySpec(min_vram_mib=16 * 1024, requires_comfy=True, label="Local Music Generation"),
     "video_gen": CapabilitySpec(min_vram_mib=24 * 1024, requires_comfy=True, label="Local Video Generation"),
     "lip_sync": CapabilitySpec(min_vram_mib=24 * 1024, requires_comfy=True, label="Lip Sync"),
-    "soundstage_geometry": CapabilitySpec(min_vram_mib=12 * 1024, requires_comfy=True, label="Soundstage Masks & Depth"),
 }
 
 _LOCAL_GPU_CACHE: tuple[bool, tuple[str, int] | None] = (False, None)
