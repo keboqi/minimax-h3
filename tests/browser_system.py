@@ -109,7 +109,24 @@ def check_system_page(browser):
             "projects": {"projects": [local_board, local_host, broken_proj], "counts": {"all": 3, "storyboard": 1, "virtual_host": 1, "soundstage": 1}},
             "projects/tailscale": {"peers": [{"id": "test-peer", "name": "Test Workshop"}]},
             "jobs": {"jobs": [], "counts": {"queued": 0, "active": 0, "completed": 0, "needs_attention": 0, "cancelled": 0, "total": 0}},
-            "engines": {"engines": []},
+            "engines": {"engines": [
+                {"id": "drama3", "label": "Soundstage (Drama 3)", "tasks": ["Soundstage"], "tasks_display": "Soundstage", "group": "production", "runtime": "h3_serve", "runtime_label": "Unified h3-serve", "description": "Speech"},
+                {"id": "h3", "label": "MiniMax H3", "tasks": ["Video", "Image"], "tasks_display": "Video · Image", "group": "video", "runtime": "comfyui", "runtime_label": "ComfyUI", "description": "Video"},
+            ]},
+            "serve": {"serve": {
+                "engine": "h3-serve",
+                "state": "standby",
+                "state_label": "Standby (starts on demand)",
+                "base_url": "http://127.0.0.1:8090",
+                "port": 8090,
+                "is_remote": False,
+                "loaded_models": [],
+                "ready_count": 0,
+                "sleeping_count": 0,
+                "runner_count": 23,
+                "runners": [{"kind": "drama3", "label": "Drama 3", "group": "Speech & Audio", "detail": "NVFP4 / FP8 TTS"}],
+                "can_control": False,
+            }},
             "llm": {"llm": {}},
             "gemini-key": {"gemini_key": {}},
             "hf-token": {"hf_token": {}},
@@ -130,6 +147,8 @@ def check_system_page(browser):
     page.goto("https://system.test/system/")
     expect(page.locator("#tile-vram-val")).to_have_text("25.0 / 80.0 GiB used")
     expect(page.locator("#tile-vram-sub")).to_have_text("55.0 GiB free")
+    expect(page.locator("#serve-overview-pill")).to_have_text("Standby (starts on demand)")
+    expect(page.locator("#comfy-overview-pill")).to_have_text("Connected")
 
     page.get_by_role("tab", name="Maintenance").click()
     page.get_by_role("button", name="Scan historical media").click()
@@ -195,9 +214,15 @@ def check_system_page(browser):
 
     page.get_by_role("tab", name="Models & Engines").click()
     expect(page.locator("#models-load")).to_contain_text("Inventory unavailable")
-    expect(page.get_by_role("heading", name="Engine capabilities (0)")).to_be_visible()
+    expect(page.get_by_role("heading", name="Engine capabilities (2)")).to_be_visible()
+    expect(page.locator("#engine-runtime-filters")).to_be_visible()
+    page.locator("#engine-runtime-filters").get_by_role("button", name="Unified h3-serve 1").click()
+    expect(page.locator("#engines-grid")).to_contain_text("Soundstage (Drama 3)")
+    expect(page.locator("#engines-grid")).not_to_contain_text("MiniMax H3")
+    page.locator("#engine-runtime-filters").get_by_role("button", name="All runtimes 2").click()
     page.get_by_role("button", name="Retry").click()
     expect(page.locator("#models-content")).to_be_visible()
+    expect(page.locator("#models-runtime-filters")).to_be_visible()
 
     page.get_by_role("tab", name="Speech & LLM").click()
     expect(page.locator("#llm-content")).to_be_visible()

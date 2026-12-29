@@ -168,6 +168,103 @@ _ALLOWED_THUMB_MIMES = frozenset({"image/webp", "image/jpeg", "image/png"})
 _MAX_REMOTE_TARGETS_PER_OWNER = 8
 _RemoteTarget = tuple[str, dict[str, str], str | None]
 
+RUNTIME_UNIFIED = "h3_serve"
+RUNTIME_COMFYUI = "comfyui"
+RUNTIME_SELFHOST = "selfhost"
+RUNTIME_CLOUD = "cloud"
+
+RUNTIME_LABELS: dict[str, str] = {
+    RUNTIME_UNIFIED: "Unified h3-serve",
+    RUNTIME_COMFYUI: "ComfyUI",
+    RUNTIME_SELFHOST: "Self-hosted",
+    RUNTIME_CLOUD: "Cloud API",
+}
+
+_UNIFIED_FAMILIES = frozenset({
+    "Drama 3",
+    "Fish Audio S2-Pro",
+    "ZONOS3-Small",
+    "Qwen VoiceDesign / Stable Audio",
+    "Podcast (Haru)",
+    "Podcast (AmphionLive)",
+    "Podcast (Fish Realtime1-Mini)",
+    "Dubbing",
+    "Unlimited-SVG",
+    "Kandinsky ImageSR 2.0",
+})
+_SELFHOST_FAMILIES = frozenset({
+    "Local LLM (Basalt)",
+    "Vidu S3",
+    "Dubbing (Lip-Sync)",
+})
+_UNIFIED_KEY_PREFIXES = (
+    "soundstage_sam31",
+    "soundstage_depthpro2_",
+    "soundstage_moge3_",
+)
+_SELFHOST_KEYS = frozenset({
+    "dubbing_audio_separator",
+    "dubbing_align",
+})
+
+_ENGINE_RUNTIME: dict[str, str] = {
+    # Unified h3-serve engines
+    "drama3": RUNTIME_UNIFIED,
+    "podcast": RUNTIME_UNIFIED,
+    "dub": RUNTIME_UNIFIED,
+    # ComfyUI workflow engines
+    "h3": RUNTIME_COMFYUI,
+    "ltx": RUNTIME_COMFYUI,
+    "qwen": RUNTIME_COMFYUI,
+    "flux3": RUNTIME_COMFYUI,
+    "moss_image": RUNTIME_COMFYUI,
+    "fibo2": RUNTIME_COMFYUI,
+    "ming_image": RUNTIME_COMFYUI,
+    "nemotron_image": RUNTIME_COMFYUI,
+    "ideogram46": RUNTIME_COMFYUI,
+    "music": RUNTIME_COMFYUI,
+    "yue2": RUNTIME_COMFYUI,
+    "ace_music_flash": RUNTIME_COMFYUI,
+    "remake": RUNTIME_COMFYUI,
+    "storyboard": RUNTIME_COMFYUI,
+    # Self-hosted dedicated workers
+    "avatar": RUNTIME_SELFHOST,
+    # Cloud API engines
+    "gpt_image": RUNTIME_CLOUD,
+    "nano_banana": RUNTIME_CLOUD,
+    "mai_image": RUNTIME_CLOUD,
+}
+
+_SERVE_RUNNER_CATALOG: tuple[dict[str, str], ...] = (
+    # Speech & Audio
+    {"kind": "drama3", "label": "Drama 3", "group": "Speech & Audio", "detail": "NVFP4 / FP8 multi-speaker TTS & sound effects"},
+    {"kind": "s2pro", "label": "Fish Audio S2-Pro", "group": "Speech & Audio", "detail": "Zero-shot voice cloning & expressive TTS"},
+    {"kind": "zonos3", "label": "ZONOS3-Small", "group": "Speech & Audio", "detail": "Native NVFP4 / Q8 / BF16 audio-language omni"},
+    {"kind": "qwen_voice", "label": "Qwen3-TTS VoiceDesign", "group": "Speech & Audio", "detail": "Prompt-guided synthetic voice design"},
+    {"kind": "stable_audio3", "label": "Stable Audio 3", "group": "Speech & Audio", "detail": "Text-to-SFX and ambient audio generation"},
+    {"kind": "voice_isolator", "label": "Voice Isolator v1.5", "group": "Speech & Audio", "detail": "Inworld speech denoising & isolation"},
+    {"kind": "sr_corrnet", "label": "SR-CorrNet", "group": "Speech & Audio", "detail": "Single-channel speaker separation"},
+    {"kind": "wespeaker", "label": "WeSpeaker ResNet34", "group": "Speech & Audio", "detail": "Speaker embeddings & voice matching"},
+    # ASR & Translation
+    {"kind": "qwen_asr", "label": "Qwen3-ASR 1.7B", "group": "ASR & Translation", "detail": "Multilingual speech transcription"},
+    {"kind": "qwen_aligner", "label": "Qwen3-ForcedAligner", "group": "ASR & Translation", "detail": "Word-level timestamp alignment"},
+    {"kind": "cohere_transcribe", "label": "Cohere Transcribe 2.0", "group": "ASR & Translation", "detail": "High-accuracy multilingual ASR"},
+    {"kind": "nemotron_transcribe", "label": "Nemotron 3.5 Transcribe", "group": "ASR & Translation", "detail": "30B-A4B NVFP4 ASR"},
+    {"kind": "nemotron_diar", "label": "Nemotron 3 Diarization", "group": "ASR & Translation", "detail": "Multi-speaker diarization"},
+    {"kind": "moss", "label": "MOSS-Transcribe-Diarize", "group": "ASR & Translation", "detail": "Joint transcription & diarization"},
+    {"kind": "hymt2", "label": "Hy-MT2 1.8B", "group": "ASR & Translation", "detail": "Fast local subtitle & dialogue translation"},
+    # Duplex & Podcast
+    {"kind": "haru", "label": "Haru Duplex", "group": "Duplex & Podcast", "detail": "122B NVFP4 / 4B conversational podcast engine"},
+    {"kind": "amphion_live", "label": "AmphionLive 1.0", "group": "Duplex & Podcast", "detail": "Full-duplex RNNT ASR + live talker"},
+    {"kind": "fish_realtime", "label": "Fish Realtime1-Mini", "group": "Duplex & Podcast", "detail": "Real-time thinker + ATD podcast engine"},
+    # Vision, Geometry & Vector
+    {"kind": "kandinsky_imagesr", "label": "Kandinsky ImageSR 2.0", "group": "Vision & Geometry", "detail": "4B & Flash super-resolution"},
+    {"kind": "sam31", "label": "SAM 3.1", "group": "Vision & Geometry", "detail": "Multiplex segmentation & mask regions"},
+    {"kind": "depth_pro2", "label": "Depth Pro 2", "group": "Vision & Geometry", "detail": "Metric depth & focal estimation"},
+    {"kind": "moge3", "label": "MoGe-3", "group": "Vision & Geometry", "detail": "Surface normal & 3D geometry"},
+    {"kind": "unlimited_svg", "label": "Unlimited-SVG", "group": "Vision & Geometry", "detail": "Vector SVG generation"},
+)
+
 
 def model_family(key: str) -> str:
     """Classify a ``MODEL_SPECS`` key under its user-facing engine family."""
@@ -175,6 +272,20 @@ def model_family(key: str) -> str:
         if key.startswith(prefixes):
             return family
     return "MiniMax H3"
+
+
+def model_runtime(key: str, family: str | None = None) -> str:
+    """Classify a model key / family into its serving runtime tier."""
+    if key in _SELFHOST_KEYS:
+        return RUNTIME_SELFHOST
+    if key.startswith(_UNIFIED_KEY_PREFIXES):
+        return RUNTIME_UNIFIED
+    resolved_family = family or model_family(key)
+    if resolved_family in _SELFHOST_FAMILIES:
+        return RUNTIME_SELFHOST
+    if resolved_family in _UNIFIED_FAMILIES:
+        return RUNTIME_UNIFIED
+    return RUNTIME_COMFYUI
 
 
 def _snapshot_dir_size(path: Path) -> int:
@@ -278,6 +389,7 @@ def engine_entries() -> list[dict[str, Any]]:
             group = "audio"
         else:
             group = "production"
+        runtime = _ENGINE_RUNTIME.get(engine.id, RUNTIME_COMFYUI)
         items.append(
             {
                 "id": engine.id,
@@ -285,6 +397,8 @@ def engine_entries() -> list[dict[str, Any]]:
                 "tasks": tasks,
                 "tasks_display": " · ".join(tasks),
                 "group": group,
+                "runtime": runtime,
+                "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
                 "description": engine.description,
             }
         )
@@ -583,6 +697,7 @@ class SystemPageServices:
     model_manager: Any = None
     model_groups: Mapping[str, Sequence[str]] | None = None
     model_presets: Mapping[str, Sequence[str]] | None = None
+    serve_manager: Callable[[], Any] | None = None
 
 
 @dataclass
@@ -666,6 +781,182 @@ class SystemPageState:
 
     def backend(self) -> dict[str, Any]:
         return parse_backend_status(self.services.backend_status())
+
+    def _resolve_serve_manager(self):
+        if self.services.serve_manager is not None:
+            return self.services.serve_manager()
+        from h3_app.serve.client import active_h3_serve
+
+        return active_h3_serve()
+
+    def serve_status(self) -> dict[str, Any]:
+        """Inspect live unified `h3-serve` daemon state without auto-starting it."""
+        from h3_app.serve import DEFAULT_H3_SERVE_HOST, DEFAULT_H3_SERVE_PORT
+
+        remote_url = os.environ.get("H3_SERVE_URL", "").strip().rstrip("/")
+        raw_port = os.environ.get("H3_SERVE_PORT", "").strip()
+        try:
+            port = int(raw_port) if raw_port else DEFAULT_H3_SERVE_PORT
+        except ValueError:
+            port = DEFAULT_H3_SERVE_PORT
+        base_url = remote_url or f"http://{DEFAULT_H3_SERVE_HOST}:{port}"
+        is_remote = bool(remote_url)
+        cpu_only = is_cpu_only()
+
+        mgr = self._resolve_serve_manager()
+        if mgr is not None and getattr(mgr, "settings", None) is not None:
+            base_url = mgr.base_url
+            port = int(getattr(mgr.settings, "port", port) or port)
+            is_remote = bool(getattr(mgr.settings, "endpoint_url", ""))
+
+        runners = [dict(item) for item in _SERVE_RUNNER_CATALOG]
+        base_payload: dict[str, Any] = {
+            "engine": "h3-serve",
+            "state": "standby",
+            "state_label": "Standby (starts on demand)",
+            "base_url": base_url,
+            "port": port,
+            "is_remote": is_remote,
+            "cpu_only": cpu_only,
+            "device": None,
+            "free_vram_mib": None,
+            "total_vram_mib": None,
+            "loaded_models": [],
+            "ready_count": 0,
+            "sleeping_count": 0,
+            "runner_count": len(runners),
+            "runners": runners,
+            "can_control": False,
+        }
+        if cpu_only and not is_remote:
+            base_payload["state"] = "disabled"
+            base_payload["state_label"] = "Disabled (CPU Workshop)"
+            return base_payload
+
+        health: dict[str, Any] | None = None
+        if mgr is not None and (is_remote or mgr.running()):
+            health = mgr.health_info(timeout=1.0)
+        elif is_remote:
+            try:
+                with httpx.Client(timeout=1.0) as client:
+                    resp = client.get(f"{base_url}/health")
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict):
+                            health = data
+            except Exception:
+                health = None
+
+        if health is None:
+            if is_remote:
+                base_payload["state"] = "unreachable"
+                base_payload["state_label"] = "Remote unreachable"
+            return base_payload
+
+        raw_models = health.get("models") if isinstance(health.get("models"), dict) else {}
+        loaded_models: list[dict[str, Any]] = []
+        ready_count = 0
+        sleeping_count = 0
+        for mid in sorted(raw_models):
+            info = raw_models.get(mid)
+            if not isinstance(info, dict):
+                continue
+            mstate = str(info.get("state") or "unloaded").strip().lower()
+            if mstate == "unloaded":
+                continue
+            if mstate == "ready":
+                ready_count += 1
+            elif mstate == "sleeping":
+                sleeping_count += 1
+            loaded_models.append(
+                {
+                    "id": str(mid),
+                    "state": mstate,
+                    "footprint_mib": info.get("footprint_mib") or info.get("estimated_footprint_mib"),
+                    "active_requests": int(info.get("active_requests") or info.get("active_leases") or 0),
+                }
+            )
+
+        all_sleeping = bool(health.get("sleeping")) or (sleeping_count > 0 and ready_count == 0)
+        if is_remote:
+            state = "sleeping" if all_sleeping else "remote"
+            state_label = (
+                f"Remote · {sleeping_count} sleeping"
+                if all_sleeping
+                else (f"Remote · {ready_count} ready" if ready_count else "Remote ready")
+            )
+        elif all_sleeping:
+            state = "sleeping"
+            state_label = f"Sleeping ({sleeping_count} in RAM)"
+        elif ready_count > 0:
+            state = "running"
+            state_label = f"Running ({ready_count} ready)"
+        else:
+            state = "running"
+            state_label = "Running (idle)"
+
+        base_payload.update(
+            {
+                "state": state,
+                "state_label": state_label,
+                "device": health.get("device"),
+                "free_vram_mib": health.get("free_vram_mib"),
+                "total_vram_mib": health.get("total_vram_mib"),
+                "loaded_models": loaded_models,
+                "ready_count": ready_count,
+                "sleeping_count": sleeping_count,
+                "can_control": not is_remote and mgr is not None and mgr.running(),
+            }
+        )
+        return base_payload
+
+    def serve_action(self, action: str, model: str | None = None) -> dict[str, Any]:
+        """Run a lifecycle action (`sleep`, `wake`, `unload`, `stop`) on the managed `h3-serve` daemon."""
+        mgr = self._resolve_serve_manager()
+        target = str(model or "").strip() or None
+        if mgr is None or (not mgr.running() and not getattr(getattr(mgr, "settings", None), "endpoint_url", "")):
+            return {"serve": self.serve_status(), "message": "h3-serve is not currently running."}
+
+        if action == "stop":
+            if getattr(getattr(mgr, "settings", None), "endpoint_url", ""):
+                raise H3Error("Cannot stop a remote h3-serve endpoint.")
+            mgr.stop()
+            return {"serve": self.serve_status(), "message": "Unified h3-serve daemon stopped and VRAM/RAM released."}
+
+        if action == "sleep":
+            ok = mgr.sleep_model(target) if target else mgr.sleep_all()
+            msg = (
+                f"Put {target} to sleep in pinned RAM."
+                if (ok and target)
+                else (
+                    "Put all idle h3-serve models to sleep in pinned RAM."
+                    if ok
+                    else "Could not sleep h3-serve (models may be busy or daemon is remote)."
+                )
+            )
+            return {"serve": self.serve_status(), "message": msg}
+
+        if action == "wake":
+            if not target:
+                raise H3Error("Specify a model id to wake.")
+            ok = mgr.wake_model(target)
+            msg = f"Woke {target} into VRAM." if ok else f"Could not wake {target}."
+            return {"serve": self.serve_status(), "message": msg}
+
+        if action == "unload":
+            ok = mgr.unload_model(target) if target else mgr.release_vram(need_free_mib=0.0, unload=True)
+            msg = (
+                f"Unloaded {target} from h3-serve."
+                if (ok and target)
+                else (
+                    "Unloaded all idle models from h3-serve."
+                    if ok
+                    else "Could not unload h3-serve models (models may be busy or daemon is remote)."
+                )
+            )
+            return {"serve": self.serve_status(), "message": msg}
+
+        raise H3Error(f"Unsupported h3-serve action: {action!r}")
 
     def drama3(self) -> dict[str, Any]:
         cfg = load_drama3_settings(self.services.store)
@@ -886,10 +1177,19 @@ class SystemPageState:
         unavailable_count = 0
         total_bytes = 0
         has_unmeasured = False
+        runtime_counts = {
+            "all": 0,
+            RUNTIME_UNIFIED: 0,
+            RUNTIME_COMFYUI: 0,
+            RUNTIME_SELFHOST: 0,
+        }
         for row in rows:
             key, folder, name, state, size, repo = row
             path = "/".join(part for part in (str(folder or ""), str(name or "")) if part)
             family = meta["families"].get(key) or model_family(key)
+            runtime = model_runtime(key, family)
+            runtime_counts["all"] += 1
+            runtime_counts[runtime] = runtime_counts.get(runtime, 0) + 1
             seen_families.add(family)
             canonical_id = meta["canonical"].get(key, key)
             uses = meta["uses"].get(canonical_id, [])
@@ -917,6 +1217,8 @@ class SystemPageState:
                     "key": key,
                     "canonical_id": canonical_id,
                     "family": family,
+                    "runtime": runtime,
+                    "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
                     "folder": str(folder or ""),
                     "file": str(name or ""),
                     "path": path,
@@ -942,6 +1244,7 @@ class SystemPageState:
             "total_bytes": total_bytes,
             "has_unmeasured": has_unmeasured,
             "families": ordered_families,
+            "runtime_counts": runtime_counts,
             "presets": meta["presets"],
             "cached_seconds": int(MODEL_CACHE_TTL),
             "checked_at": time.time(),
@@ -972,6 +1275,12 @@ class SystemPageState:
             seen_files: set[str] = set()
             present_count = 0
             total_bytes = 0
+            runtime_counts = {
+                "all": 0,
+                RUNTIME_UNIFIED: 0,
+                RUNTIME_COMFYUI: 0,
+                RUNTIME_SELFHOST: 0,
+            }
             for key, spec in dict(self.services.model_specs).items():
                 path = root / spec.folder / spec.local_name
                 size_bytes = 0
@@ -988,11 +1297,16 @@ class SystemPageState:
                         seen_files.add(rel_path)
                         total_bytes += size_bytes
                 family = model_family(key)
+                runtime = model_runtime(key, family)
+                runtime_counts["all"] += 1
+                runtime_counts[runtime] = runtime_counts.get(runtime, 0) + 1
                 seen_families.add(family)
                 items.append(
                     {
                         "key": key,
                         "family": family,
+                        "runtime": runtime,
+                        "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
                         "folder": spec.folder,
                         "file": spec.local_name,
                         "path": f"{spec.folder}/{spec.local_name}",
@@ -1028,11 +1342,16 @@ class SystemPageState:
                         seen_files.add(rel_path)
                         total_bytes += size_bytes
                 family = str(getattr(spec, "family", "") or model_family(key))
+                runtime = model_runtime(key, family)
+                runtime_counts["all"] += 1
+                runtime_counts[runtime] = runtime_counts.get(runtime, 0) + 1
                 seen_families.add(family)
                 items.append(
                     {
                         "key": key,
                         "family": family,
+                        "runtime": runtime,
+                        "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
                         "folder": folder,
                         "file": file_label,
                         "path": rel_path,
@@ -1056,6 +1375,7 @@ class SystemPageState:
                 "total_bytes": total_bytes,
                 "has_unmeasured": False,
                 "families": ordered_families,
+                "runtime_counts": runtime_counts,
                 "presets": {},
                 "cached_seconds": int(MODEL_CACHE_TTL),
                 "checked_at": time.time(),
@@ -1424,6 +1744,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         with gemini.owner_context(owner):
             return {
                 "backend": pages.backend(),
+                "serve": pages.serve_status(),
                 "drama3": pages.drama3(),
                 "zonos3_small": zonos3_settings(),
                 "llm": pages.llm(owner),
@@ -1458,6 +1779,39 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     def backend(request: Request):
         with gemini.owner_context(_owner(request)):
             return {"backend": pages.backend()}
+
+    @app.get(f"{API}/serve", include_in_schema=False)
+    @guarded
+    def read_serve(request: Request):
+        _owner(request)
+        return {"serve": pages.serve_status()}
+
+    @app.post(f"{API}/serve/sleep", include_in_schema=False)
+    @guarded
+    def sleep_serve(request: Request, body: dict = Body(default_factory=dict)):
+        _owner(request)
+        model = str(body.get("model") or "").strip() or None if isinstance(body, dict) else None
+        return pages.serve_action("sleep", model=model)
+
+    @app.post(f"{API}/serve/wake", include_in_schema=False)
+    @guarded
+    def wake_serve(request: Request, body: dict = Body(default_factory=dict)):
+        _owner(request)
+        model = str(body.get("model") or "").strip() or None if isinstance(body, dict) else None
+        return pages.serve_action("wake", model=model)
+
+    @app.post(f"{API}/serve/unload", include_in_schema=False)
+    @guarded
+    def unload_serve(request: Request, body: dict = Body(default_factory=dict)):
+        _owner(request)
+        model = str(body.get("model") or "").strip() or None if isinstance(body, dict) else None
+        return pages.serve_action("unload", model=model)
+
+    @app.post(f"{API}/serve/stop", include_in_schema=False)
+    @guarded
+    def stop_serve(request: Request):
+        _owner(request)
+        return pages.serve_action("stop")
 
     @app.post(f"{API}/unload", include_in_schema=False)
     @guarded

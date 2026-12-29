@@ -79,7 +79,7 @@ ENGINES += (
                      "Speech powered by Drama 3, Fish Audio S2-Pro, ZONOS3-Small, Qwen3-TTS VoiceDesign, and Stable Audio 3."),
     EngineCapability("podcast", "Podcast (Haru / AmphionLive / Fish)", ("Podcast",),
                      "Scene-based 4-track podcast workstation (Host A, Host B, SFX, Background Music) supporting "
-                     "Haru 122B / 4B (vLLM-Omni), AmphionLive-1.0, Fish Realtime1-Mini + S2-Pro, and Gemini Live."),
+                     "Haru 122B / 4B, AmphionLive-1.0, and Fish Realtime1-Mini + S2-Pro on h3-serve, plus Gemini Live."),
     EngineCapability("dub", "Dubbing", ("Dub",),
                      "Translate and dub video speech with cloned voices: Cohere / MOSS / Nemotron / Qwen3-ASR "
                      "transcription, diarization, Drama 3 / S2-Pro / ZONOS3-Small speech, and MuseTalk / LatentSync / TBDub lip-sync."),

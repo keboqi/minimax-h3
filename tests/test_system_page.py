@@ -27,9 +27,14 @@ from h3_models import MODEL_SPECS
 from h3_ui.page_fields import writer_defaults, writer_rows
 from h3_ui.page_runs import Run, Runs
 from h3_ui.system.page import (
+    RUNTIME_CLOUD,
+    RUNTIME_COMFYUI,
+    RUNTIME_SELFHOST,
+    RUNTIME_UNIFIED,
     SystemPageServices,
     SystemPageState,
     install_system_page,
+    model_runtime,
     parse_backend_status,
 )
 
@@ -1394,6 +1399,139 @@ class SystemPageTests(unittest.TestCase):
         other_client = TestClient(self.app)
         other_client.get(f"{API}/boot")
         self.assertEqual(other_client.get(thumb_url).status_code, 404)
+
+    def test_runtime_tier_classification_and_inventory_counts(self):
+        self.assertEqual(model_runtime("drama3_asr"), RUNTIME_UNIFIED)
+        self.assertEqual(model_runtime("soundstage_sam31"), RUNTIME_UNIFIED)
+        self.assertEqual(model_runtime("soundstage_depthpro2_l"), RUNTIME_UNIFIED)
+        self.assertEqual(model_runtime("kandinsky_imagesr_int8"), RUNTIME_UNIFIED)
+        self.assertEqual(model_runtime("h3_image_dit"), RUNTIME_COMFYUI)
+        self.assertEqual(model_runtime("ltx25_distilled_int8"), RUNTIME_COMFYUI)
+        self.assertEqual(model_runtime("remake_swap_lora"), RUNTIME_COMFYUI)
+        self.assertEqual(model_runtime("basalt_qwen4_35b_official"), RUNTIME_SELFHOST)
+        self.assertEqual(model_runtime("dubbing_audio_separator", "Dubbing"), RUNTIME_SELFHOST)
+        self.assertEqual(model_runtime("vidu_s3_avatar_mini", "Vidu S3"), RUNTIME_SELFHOST)
+
+        models = self.boot["models"]
+        self.assertEqual(models["runtime_counts"]["all"], 3)
+        self.assertEqual(models["runtime_counts"][RUNTIME_UNIFIED], 1)
+        self.assertEqual(models["runtime_counts"][RUNTIME_COMFYUI], 2)
+        self.assertEqual(models["runtime_counts"][RUNTIME_SELFHOST], 0)
+        by_key = {item["key"]: item for item in models["items"]}
+        self.assertEqual(by_key["drama3_asr"]["runtime"], RUNTIME_UNIFIED)
+        self.assertEqual(by_key["h3_image_dit"]["runtime"], RUNTIME_COMFYUI)
+
+        engines = {eng["id"]: eng for eng in self.boot["engines"]}
+        self.assertEqual(engines["drama3"]["runtime"], RUNTIME_UNIFIED)
+        self.assertEqual(engines["podcast"]["runtime"], RUNTIME_UNIFIED)
+        self.assertEqual(engines["dub"]["runtime"], RUNTIME_UNIFIED)
+        self.assertEqual(engines["h3"]["runtime"], RUNTIME_COMFYUI)
+        self.assertEqual(engines["avatar"]["runtime"], RUNTIME_SELFHOST)
+        self.assertEqual(engines["gpt_image"]["runtime"], RUNTIME_CLOUD)
+
+    def test_unified_serve_status_and_lifecycle_actions(self):
+        # Default standby when no daemon is running
+        serve = self.ok(self.client.get(f"{API}/serve"))["serve"]
+        self.assertEqual(serve["state"], "standby")
+        self.assertGreaterEqual(serve["runner_count"], 20)
+        self.assertFalse(serve["can_control"])
+
+        # CPU Workshop disables local h3-serve
+        with patch.dict(os.environ, {"H3_CPU_ONLY": "1"}):
+            disabled = self.ok(self.client.get(f"{API}/serve"))["serve"]
+            self.assertEqual(disabled["state"], "disabled")
+
+        # Live managed h3-serve daemon with loaded and sleeping models
+        class FakeServeManager:
+            def __init__(self):
+                self.is_running = True
+                self.base_url = "http://127.0.0.1:8090"
+                self.settings = SimpleNamespace(port=8090, endpoint_url="")
+                self.models = {
+                    "dangvansam/drama-3-nvfp4": {"state": "ready", "footprint_mib": 29184.0, "active_requests": 0},
+                    "fishaudio/s2-pro": {"state": "sleeping", "footprint_mib": 11776.0, "active_requests": 0},
+                }
+
+            def running(self):
+                return self.is_running
+
+            def health_info(self, *, model_id=None, timeout=1.0):
+                if not self.is_running:
+                    return None
+                return {
+                    "status": "ok",
+                    "device": "cuda:0",
+                    "free_vram_mib": 40960.0,
+                    "total_vram_mib": 81920.0,
+                    "models": dict(self.models),
+                }
+
+            def sleep_model(self, mid):
+                if mid in self.models:
+                    self.models[mid]["state"] = "sleeping"
+                    return True
+                return False
+
+            def sleep_all(self):
+                for v in self.models.values():
+                    v["state"] = "sleeping"
+                return True
+
+            def wake_model(self, mid):
+                if mid in self.models:
+                    self.models[mid]["state"] = "ready"
+                    return True
+                return False
+
+            def unload_model(self, mid):
+                return self.models.pop(mid, None) is not None
+
+            def release_vram(self, need_free_mib=0.0, *, exclude=None, unload=False):
+                if unload:
+                    self.models.clear()
+                return True
+
+            def stop(self):
+                self.is_running = False
+                self.models.clear()
+
+        fake_mgr = FakeServeManager()
+        services = SystemPageServices(
+            backend_status=lambda: self.backend_text,
+            unload_all_models=self.unloaded,
+            store=self.store,
+            runtime_config=lambda: self.runtime,
+            index=lambda: self.index,
+            model_specs=self.specs,
+            models_root=lambda: self.models_root,
+            serve_manager=lambda: fake_mgr,
+        )
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_system_page(app, pages=SystemPageState(services))
+        client = TestClient(app)
+
+        live = self.ok(client.get(f"{API}/serve"))["serve"]
+        self.assertEqual(live["state"], "running")
+        self.assertEqual(live["ready_count"], 1)
+        self.assertEqual(live["sleeping_count"], 1)
+        self.assertTrue(live["can_control"])
+
+        slept = self.ok(client.post(f"{API}/serve/sleep", json={"model": "dangvansam/drama-3-nvfp4"}))["serve"]
+        self.assertEqual(slept["state"], "sleeping")
+        self.assertEqual(slept["ready_count"], 0)
+        self.assertEqual(slept["sleeping_count"], 2)
+
+        woke = self.ok(client.post(f"{API}/serve/wake", json={"model": "fishaudio/s2-pro"}))["serve"]
+        self.assertEqual(woke["state"], "running")
+        self.assertEqual(woke["ready_count"], 1)
+
+        unloaded = self.ok(client.post(f"{API}/serve/unload", json={"model": "fishaudio/s2-pro"}))["serve"]
+        self.assertEqual(len(unloaded["loaded_models"]), 1)
+
+        stopped = self.ok(client.post(f"{API}/serve/stop"))["serve"]
+        self.assertEqual(stopped["state"], "standby")
+        self.assertFalse(stopped["can_control"])
 
 
 if __name__ == "__main__":

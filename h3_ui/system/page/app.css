@@ -588,6 +588,125 @@ a:hover { text-decoration: underline; }
 .callout.warn { background: var(--warn); border-color: var(--warn-line); color: var(--warn-ink); }
 .callout.fail { background: var(--fail); border-color: var(--fail-line); color: var(--fail-ink); }
 
+/* Runtime Architecture Tier Cards & h3-serve Pool */
+.runtime-tiers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr));
+  gap: 14px;
+}
+.tier-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.tier-card.tier-unified { border-top: 3px solid var(--accent); }
+.tier-card.tier-comfy { border-top: 3px solid var(--info-ink); }
+.tier-card.tier-selfhost { border-top: 3px solid var(--warn-ink); }
+.tier-title { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+.tier-meta {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--sub-bg);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.tier-actions { margin-top: auto; padding-top: 2px; }
+
+.tier-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 4px;
+}
+
+.runtime-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--muted);
+}
+.runtime-badge.runtime-h3_serve {
+  background: var(--ok-bg);
+  border-color: var(--ok-line);
+  color: var(--ok-ink);
+}
+.runtime-badge.runtime-comfyui {
+  background: var(--info-bg);
+  border-color: var(--info-line);
+  color: var(--info-ink);
+}
+.runtime-badge.runtime-selfhost {
+  background: var(--warn);
+  border-color: var(--warn-line);
+  color: var(--warn-ink);
+}
+.runtime-badge.runtime-cloud {
+  background: var(--raised);
+  border-color: var(--dash);
+  color: var(--muted);
+}
+
+.serve-loaded-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.serve-model-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--sub-bg);
+}
+.serve-runners-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 10px;
+}
+.serve-runner-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--sub-bg);
+}
+.serve-runner-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.serve-runner-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+}
+.serve-runner-item strong { font-size: 12.5px; }
+
 /* Runtime Capabilities Grid */
 .caps-grid {
   display: grid;

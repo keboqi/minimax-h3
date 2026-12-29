@@ -745,6 +745,12 @@ def _same_daemon_target(a: H3ServeSettings, b: H3ServeSettings) -> bool:
     )
 
 
+def active_h3_serve() -> H3ServeManager | None:
+    """Return the active shared `h3-serve` manager if initialized, without creating one."""
+    with _MANAGER_LOCK:
+        return _MANAGER
+
+
 def shared_h3_serve(runtime, settings: H3ServeSettings | None = None) -> H3ServeManager:
     """Return the shared local `h3-serve` manager for the Studio process."""
     global _MANAGER
@@ -788,6 +794,7 @@ __all__ = [
     "H3ServeManager",
     "H3ServeSettings",
     "H3_SERVE_FAMILIES",
+    "active_h3_serve",
     "python_supports_h3_serve",
     "release_h3_serve_for_job",
     "resolve_h3_serve_python",

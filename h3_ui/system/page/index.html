@@ -138,10 +138,17 @@
     <!-- Compact Node Summary Footer -->
     <dl class="rail-foot" aria-label="Node summary">
       <div class="rail-foot-row">
-        <dt>Runtime</dt>
+        <dt>ComfyUI</dt>
         <dd class="rail-foot-val">
           <span id="tile-runtime-val">—</span>
           <span class="rail-foot-sub mono" id="tile-runtime-sub"></span>
+        </dd>
+      </div>
+      <div class="rail-foot-row">
+        <dt>h3-serve</dt>
+        <dd class="rail-foot-val">
+          <span id="tile-serve-val">—</span>
+          <span class="rail-foot-sub mono" id="tile-serve-sub"></span>
         </dd>
       </div>
       <div class="rail-foot-row">
@@ -168,12 +175,97 @@
         <div class="stack-4">
           <span class="eyebrow">Infrastructure</span>
           <h1>Runtime &amp; GPU</h1>
-          <p class="muted small">Inspect GPU worker availability, active kernels, loaded model profiles, and release cached VRAM.</p>
+          <p class="muted small">Monitor the three runtime tiers — Unified h3-serve, ComfyUI workflows, and Self-hosted services — and manage shared GPU VRAM.</p>
         </div>
         <button type="button" class="btn compact" id="unload-btn" disabled>Unload all models / free VRAM</button>
       </div>
 
-      <section class="panel" aria-label="Backend and VRAM">
+      <!-- 3-Tier Runtime Overview -->
+      <div class="runtime-tiers-grid" aria-label="Runtime architecture overview">
+        <article class="tier-card tier-unified">
+          <div class="row between">
+            <div class="stack-0">
+              <span class="eyebrow ink">Unified Serve Engine</span>
+              <h2 class="tier-title">h3-serve</h2>
+            </div>
+            <span class="pill muted-pill" id="serve-overview-pill">Standby</span>
+          </div>
+          <p class="small muted">Single-process PyTorch + Triton daemon for speech, ASR, translation, duplex podcasts, geometry &amp; vision with fast pinned-RAM sleep/wake.</p>
+          <div class="tier-meta mono small" id="serve-overview-meta">port 8090 · 23 runners</div>
+          <div class="row tight tier-actions">
+            <button type="button" class="btn compact" id="serve-sleep-btn" disabled>Sleep all</button>
+            <button type="button" class="btn compact" id="serve-unload-btn" disabled>Unload</button>
+            <button type="button" class="btn compact danger" id="serve-stop-btn" disabled>Stop</button>
+            <button type="button" class="btn compact ghost" id="serve-goto-serving">Configure →</button>
+          </div>
+        </article>
+
+        <article class="tier-card tier-comfy">
+          <div class="row between">
+            <div class="stack-0">
+              <span class="eyebrow">Workflow Backend</span>
+              <h2 class="tier-title">ComfyUI</h2>
+            </div>
+            <span class="pill muted-pill" id="comfy-overview-pill">Checking…</span>
+          </div>
+          <p class="small muted">Node-graph GPU backend powering MiniMax H3, LTX 2.5, Qwen Image, FLUX 3, Music 3, YuE2, ACE Music, and VSR upscalers.</p>
+          <div class="tier-meta mono small" id="comfy-overview-meta">—</div>
+          <div class="row tight tier-actions">
+            <a class="btn compact" id="comfy-overview-link" href="/comfyui/" target="_top" rel="noopener">Open ComfyUI ↗</a>
+            <button type="button" class="btn compact ghost" id="comfy-goto-models">Models →</button>
+          </div>
+        </article>
+
+        <article class="tier-card tier-selfhost">
+          <div class="row between">
+            <div class="stack-0">
+              <span class="eyebrow">Self-hosted Services</span>
+              <h2 class="tier-title">Local Workers &amp; LLM</h2>
+            </div>
+            <span class="pill muted-pill" id="selfhost-overview-pill">Standby</span>
+          </div>
+          <p class="small muted">Dedicated self-hosted runtimes outside h3-serve and ComfyUI: local Basalt LLM, Vidu S3 worker, and Lip-Sync / DSP tools.</p>
+          <div class="tier-meta mono small" id="selfhost-overview-meta">Basalt · Vidu S3 · Lip-Sync</div>
+          <div class="row tight tier-actions">
+            <button type="button" class="btn compact" id="selfhost-goto-llm">Manage LLM →</button>
+            <button type="button" class="btn compact ghost" id="selfhost-goto-models">Models →</button>
+          </div>
+        </article>
+      </div>
+
+      <!-- Unified h3-serve Live Pool -->
+      <section class="panel" id="serve-runtime-panel" aria-label="Unified h3-serve runtime">
+        <div class="panel-head">
+          <div class="stack-4">
+            <div class="row tight">
+              <h2>Unified h3-serve Pool</h2>
+              <span class="pill muted-pill" id="serve-pool-pill">Standby</span>
+              <span class="small muted mono" id="serve-pool-endpoint"></span>
+            </div>
+            <p class="muted small">Loaded models share one CUDA context with automatic VRAM budgeting and &lt;0.5s pinned-RAM sleep/wake.</p>
+          </div>
+          <button type="button" class="btn compact" id="serve-refresh">Refresh h3-serve</button>
+        </div>
+
+        <div id="serve-load" role="status"></div>
+        <div id="serve-loaded-list" class="serve-loaded-list"></div>
+
+        <details class="disclosure" id="serve-runners-details">
+          <summary><span id="serve-runners-summary">Supported unified h3-serve runners (23)</span></summary>
+          <div class="disclosure-body">
+            <div class="serve-runners-grid" id="serve-runners-grid"></div>
+          </div>
+        </details>
+      </section>
+
+      <!-- ComfyUI Backend & GPU Telemetry -->
+      <section class="panel" aria-label="ComfyUI backend and VRAM">
+        <div class="panel-head">
+          <div class="stack-4">
+            <h2>ComfyUI Backend &amp; GPU Telemetry</h2>
+            <p class="muted small">Live GPU allocation, ComfyUI kernel hooks, and active diffusion profiles.</p>
+          </div>
+        </div>
         <div id="backend-load" role="status"></div>
         <div id="unload-status" class="callout soft" role="status" hidden></div>
 
@@ -181,14 +273,14 @@
           <div id="runtime-banner"></div>
           <div class="stack-8">
             <div class="row between">
-              <h2 class="section-subhead">Runtime configuration</h2>
-              <span class="small muted">Detected kernels and acceleration hooks</span>
+              <h3 class="section-subhead">ComfyUI kernels &amp; acceleration</h3>
+              <span class="small muted">Detected attention, memory profile, and cache hooks</span>
             </div>
             <dl class="caps-grid" id="runtime-caps"></dl>
           </div>
 
           <details class="disclosure" id="diagnostics-details" open>
-            <summary>Runtime diagnostics &amp; active model profiles</summary>
+            <summary>ComfyUI diagnostics &amp; active model profiles</summary>
             <div class="disclosure-body" id="diagnostics-body"></div>
           </details>
         </div>
@@ -201,9 +293,124 @@
         <div class="stack-4">
           <span class="eyebrow">AI Serving &amp; Keys</span>
           <h1>Speech &amp; LLM Serving</h1>
-          <p class="muted small">Global prompt-writing LLM and speech engines shared across Soundstage, Storyboard, Podcast Studio, and Dubbing.</p>
+          <p class="muted small">Configure unified h3-serve speech checkpoints alongside self-hosted Basalt and cloud LLM providers.</p>
         </div>
         <button type="button" class="btn compact" id="serving-open-creds">Manage session keys</button>
+      </div>
+
+      <!-- Tier 1: Unified h3-serve Models -->
+      <div class="tier-section-head">
+        <div class="row tight">
+          <span class="runtime-badge runtime-h3_serve">Unified h3-serve</span>
+          <h2 class="section-subhead">Unified Served Models</h2>
+        </div>
+        <span class="pill muted-pill" id="serving-h3serve-pill">Standby</span>
+      </div>
+
+      <!-- 2-Column Unified Speech Serving Grid -->
+      <div class="serving-grid">
+        <!-- Drama 3 -->
+        <section class="panel" aria-label="Drama 3 speech serving">
+          <div class="panel-head">
+            <div class="panel-head-col">
+              <h2>Drama 3</h2>
+              <p class="muted small">Global checkpoint used across Soundstage, Voice Design, and Dubbing via unified h3-serve.</p>
+            </div>
+            <span class="runtime-badge runtime-h3_serve">h3-serve</span>
+          </div>
+
+          <div id="drama3-load" role="status"></div>
+          <div id="drama3-content" class="stack-10" hidden>
+            <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
+
+            <label class="stack small muted">
+              <span class="label-strong">Model checkpoint</span>
+              <select class="field" id="drama3-model"></select>
+            </label>
+
+            <div class="stack-8" id="drama3-experts-wrap" hidden>
+              <span class="label-strong small muted">ComfyUI expert placement</span>
+              <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
+            </div>
+
+            <div id="drama3-error" class="callout fail" role="alert" hidden></div>
+
+            <div class="callout soft" id="drama3-summary-box">
+              <span class="eyebrow ink">Active configuration</span>
+              <p class="small" id="drama3-summary-text"></p>
+              <p class="small muted">Persisted across tabs. Changing checkpoint unloads the active Drama 3 runner in h3-serve.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ZONOS3-Small -->
+        <section class="panel" aria-label="ZONOS3-Small audio-language serving">
+          <div class="panel-head">
+            <div class="panel-head-col">
+              <h2>ZONOS3-Small</h2>
+              <p class="muted small">Served locally through unified h3-serve (NVFP4 / Q8 / BF16 on SM80–SM120) or connected to a Remote URL / Zyphra Cloud API.</p>
+            </div>
+            <span class="runtime-badge runtime-h3_serve">h3-serve · Remote</span>
+          </div>
+
+          <div id="zonos3-load" role="status"></div>
+          <form id="zonos3-serving-form" class="stack-10" hidden>
+            <label class="stack small muted">
+              <span class="label-strong">Serving backend</span>
+              <select class="field" id="zonos3-backend"></select>
+            </label>
+            <div class="stack-10" id="zonos3-native-wrap">
+              <label class="stack small muted">
+                <span class="label-strong">Model / Checkpoint (HF repo or local path)</span>
+                <input class="field mono" id="zonos3-model-id" type="text" list="zonos3-model-presets" placeholder="Zyphra/ZONOS3-Small">
+                <datalist id="zonos3-model-presets">
+                  <option value="Zyphra/ZONOS3-Small"></option>
+                </datalist>
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">Quantization / Precision</span>
+                <select class="field" id="zonos3-precision"></select>
+              </label>
+              <div class="auth-grid">
+                <label class="stack small muted">
+                  <span class="label-strong">Local port</span>
+                  <input class="field mono" id="zonos3-port" type="number" min="1024" max="65535" required>
+                </label>
+                <label class="stack small muted">
+                  <span class="label-strong">Max streams</span>
+                  <input class="field mono" id="zonos3-max-streams" type="number" min="1" max="64" required>
+                </label>
+              </div>
+              <label class="stack small muted">
+                <span class="label-strong">CUDA devices</span>
+                <input class="field mono" id="zonos3-devices" type="text" placeholder="0 (or 0,1 for bf16)">
+              </label>
+            </div>
+            <div class="stack-10" id="zonos3-remote-wrap">
+              <label class="stack small muted">
+                <span class="label-strong">Endpoint URL</span>
+                <input class="field mono" id="zonos3-url" type="url" placeholder="http://127.0.0.1:8090">
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">API key (optional Bearer token)</span>
+                <input class="field mono" id="zonos3-api-key" type="password" placeholder="Leave blank to keep existing key">
+              </label>
+              <p class="small muted">Leave URL blank for managed local h3-serve. Remote / Zyphra Cloud requires a URL.</p>
+            </div>
+            <div class="row between">
+              <span></span>
+              <button class="btn compact primary" type="submit">Save ZONOS3 settings</button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <!-- Tier 2: Global LLM (Self-hosted Basalt & Cloud APIs) -->
+      <div class="tier-section-head">
+        <div class="row tight">
+          <span class="runtime-badge runtime-selfhost">Self-hosted · Cloud</span>
+          <h2 class="section-subhead">Global LLM Provider</h2>
+        </div>
       </div>
 
       <!-- Global LLM Full-Width Card -->
@@ -239,7 +446,7 @@
           <div id="llm-panel-basalt" class="sub-panel stack-12" hidden>
             <div class="row between">
               <div class="row tight">
-                <span class="label-strong small">Basalt runtime</span>
+                <span class="label-strong small">Basalt self-hosted runtime</span>
                 <span class="pill muted-pill" id="llm-basalt-state-pill">Stopped</span>
                 <span class="small muted mono" id="llm-basalt-meta"></span>
               </div>
@@ -297,7 +504,7 @@
               </details>
 
               <div class="row between">
-                <span class="small muted">Runs Qwen4-35B-A3B NVFP4 locally on Blackwell. Automatically sleeps when ComfyUI/TTS needs VRAM and wakes on the next LLM request.</span>
+                <span class="small muted">Runs Qwen4-35B-A3B NVFP4 locally on Blackwell. Automatically sleeps when ComfyUI or h3-serve needs VRAM and wakes on the next LLM request.</span>
                 <button type="submit" class="btn primary compact">Save Basalt settings</button>
               </div>
             </form>
@@ -335,104 +542,6 @@
           </div>
         </div>
       </section>
-
-      <!-- 2-Column Speech Serving Grid -->
-      <div class="serving-grid">
-        <!-- Drama 3 -->
-        <section class="panel" aria-label="Drama 3 speech serving">
-          <div class="panel-head">
-            <div class="panel-head-col">
-              <h2>Drama 3</h2>
-              <p class="muted small">Global engine and checkpoint used across Soundstage, Voice Design, and Dubbing.</p>
-            </div>
-            <span class="pill">Global speech</span>
-          </div>
-
-          <div id="drama3-load" role="status"></div>
-          <div id="drama3-content" class="stack-10" hidden>
-            <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
-
-            <label class="stack small muted">
-              <span class="label-strong">Model checkpoint</span>
-              <select class="field" id="drama3-model"></select>
-            </label>
-
-            <div class="stack-8" id="drama3-experts-wrap" hidden>
-              <span class="label-strong small muted">ComfyUI expert placement</span>
-              <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
-            </div>
-
-            <div id="drama3-error" class="callout fail" role="alert" hidden></div>
-
-            <div class="callout soft" id="drama3-summary-box">
-              <span class="eyebrow ink">Active configuration</span>
-              <p class="small" id="drama3-summary-text"></p>
-              <p class="small muted">Persisted across tabs. Changing SGLang backend or checkpoint stops any running SGLang server.</p>
-            </div>
-          </div>
-        </section>
-
-        <!-- ZONOS3-Small -->
-        <section class="panel" aria-label="ZONOS3-Small audio-language serving">
-          <div class="panel-head">
-            <div class="panel-head-col">
-              <h2>ZONOS3-Small</h2>
-              <p class="muted small">Native zonos3-serve (H100/H200 or single RTX PRO 6000 with official NVFP4), vLLM-Omni (Blackwell / A100), SGLang-Omni, or Remote / Zyphra Cloud API.</p>
-            </div>
-            <span class="pill muted-pill">TTS · ASR · Omni</span>
-          </div>
-
-          <div id="zonos3-load" role="status"></div>
-          <form id="zonos3-serving-form" class="stack-10" hidden>
-            <label class="stack small muted">
-              <span class="label-strong">Serving backend</span>
-              <select class="field" id="zonos3-backend"></select>
-            </label>
-            <div class="stack-10" id="zonos3-native-wrap">
-              <label class="stack small muted">
-                <span class="label-strong">Model / Checkpoint (HF repo or local path)</span>
-                <input class="field mono" id="zonos3-model-id" type="text" list="zonos3-model-presets" placeholder="Zyphra/ZONOS3-Small">
-                <datalist id="zonos3-model-presets">
-                  <option value="Zyphra/ZONOS3-Small"></option>
-                </datalist>
-              </label>
-              <label class="stack small muted">
-                <span class="label-strong">Quantization / Precision</span>
-                <select class="field" id="zonos3-precision"></select>
-              </label>
-              <div class="auth-grid">
-                <label class="stack small muted">
-                  <span class="label-strong">Local port</span>
-                  <input class="field mono" id="zonos3-port" type="number" min="1024" max="65535" required>
-                </label>
-                <label class="stack small muted">
-                  <span class="label-strong">Max streams</span>
-                  <input class="field mono" id="zonos3-max-streams" type="number" min="1" max="64" required>
-                </label>
-              </div>
-              <label class="stack small muted">
-                <span class="label-strong">CUDA devices</span>
-                <input class="field mono" id="zonos3-devices" type="text" placeholder="0 (or 0,1 for bf16)">
-              </label>
-            </div>
-            <div class="stack-10" id="zonos3-remote-wrap">
-              <label class="stack small muted">
-                <span class="label-strong">Endpoint URL</span>
-                <input class="field mono" id="zonos3-url" type="url" placeholder="http://127.0.0.1:8098">
-              </label>
-              <label class="stack small muted">
-                <span class="label-strong">API key (optional Bearer token)</span>
-                <input class="field mono" id="zonos3-api-key" type="password" placeholder="Leave blank to keep existing key">
-              </label>
-              <p class="small muted">Leave URL blank for managed local zonos3-serve or vLLM-Omni. Remote / SGLang-Omni / Zyphra Cloud requires a URL.</p>
-            </div>
-            <div class="row between">
-              <span></span>
-              <button class="btn compact primary" type="submit">Save ZONOS3 settings</button>
-            </div>
-          </form>
-        </section>
-      </div>
     </section>
 
     <!-- TAB 3: Credentials & QC Gates -->
@@ -1102,6 +1211,7 @@
           </div>
 
           <div class="filter-bar">
+            <div class="seg wrap" role="group" aria-label="Filter by runtime" id="models-runtime-filters"></div>
             <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
             <select class="field" id="models-family" aria-label="Filter by model family"></select>
             <input type="search" class="field grow" id="models-search" placeholder="Search component or filename…" aria-label="Search model inventory">
@@ -1146,6 +1256,7 @@
                 <tr>
                   <th scope="col" class="models-check-col"><span class="sr-only">Select</span></th>
                   <th scope="col">Component</th>
+                  <th scope="col">Runtime</th>
                   <th scope="col">Family</th>
                   <th scope="col">Folder / File</th>
                   <th scope="col" class="models-size-col">Size</th>
@@ -1164,9 +1275,12 @@
         <div class="panel-head">
           <div>
             <h2 id="engines-heading">Engine capabilities</h2>
-            <p class="muted small">Execution checks required nodes, model compatibility, and TensorRT engine currency before submitting a workflow.</p>
+            <p class="muted small">Browse registered engines by runtime tier (Unified h3-serve, ComfyUI, Self-hosted, or Cloud API) and creative task.</p>
           </div>
-          <div class="seg wrap" role="group" aria-label="Filter engines by task" id="engine-task-filters"></div>
+          <div class="row tight">
+            <div class="seg wrap" role="group" aria-label="Filter engines by runtime" id="engine-runtime-filters"></div>
+            <div class="seg wrap" role="group" aria-label="Filter engines by task" id="engine-task-filters"></div>
+          </div>
         </div>
 
         <div id="engines-load" role="status"></div>

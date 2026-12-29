@@ -59,10 +59,31 @@
     ["audio", "Audio / Music"],
     ["production", "Production"],
   ];
+  const MODEL_RUNTIME_FILTERS = [
+    ["all", "All runtimes"],
+    ["h3_serve", "Unified h3-serve"],
+    ["comfyui", "ComfyUI"],
+    ["selfhost", "Self-hosted"],
+  ];
+  const ENGINE_RUNTIME_FILTERS = [
+    ["all", "All runtimes"],
+    ["h3_serve", "Unified h3-serve"],
+    ["comfyui", "ComfyUI"],
+    ["selfhost", "Self-hosted"],
+    ["cloud", "Cloud API"],
+  ];
+  const RUNTIME_SHORT_LABELS = {
+    h3_serve: "h3-serve",
+    comfyui: "ComfyUI",
+    selfhost: "Self-hosted",
+    cloud: "Cloud API",
+  };
 
   const app = {
     tab: "runtime",
     backend: null,
+    serve: null,
+    serveBusy: false,
     drama3: null,
     zonos3: null,
     llm: null,
@@ -108,6 +129,7 @@
     conflict: "rename",
     storyboardTakes: "all",
     models: null,
+    modelRuntimeFilter: "all",
     presenceFilter: "all",
     familyFilter: "all",
     modelQuery: "",
@@ -130,6 +152,7 @@
     jobsBusy: false,
     jobsPollTimer: null,
     engines: [],
+    engineRuntimeFilter: "all",
     engineFilter: "all",
     runs: {},
     startingRuns: new Set(),
@@ -272,14 +295,20 @@
     const svcEl = $("topbar-services");
     if (svcEl) {
       const l = app.llm || {};
+      const s = app.serve || {};
       const bsState = l.basalt_status?.state;
       const llmText = l.provider === "basalt"
         ? `Basalt ${bsState === "awake" ? "Awake" : bsState === "asleep" ? "Asleep" : "Standby"}`
         : (l.provider_label || "");
-      const svcText = [llmText, d.backend_label].filter(Boolean).join(" · ");
+      const serveText = s.state === "running"
+        ? `h3-serve (${s.ready_count || 0} ready)`
+        : (s.state === "sleeping" ? "h3-serve (Sleeping)" : (s.state === "remote" ? "h3-serve (Remote)" : ""));
+      const svcText = [serveText, llmText, d.backend_label].filter(Boolean).join(" · ");
       svcEl.hidden = !svcText;
       svcEl.textContent = svcText;
     }
+
+    renderRuntimeOverview();
 
     // Tile 4: Local readiness (rail summary)
     $("tile-ready-val").textContent = app.models ? `${m.present_count} / ${m.total_count} local` : "—";
@@ -305,6 +334,175 @@
     $("tab-models-count").textContent = app.models ? `${m.present_count}/${m.total_count}` : "";
     const qcBadge = $("rail-qc-badge");
     if (qcBadge) qcBadge.hidden = !app.decision?.enabled;
+  };
+
+  const serveAction = (route, body = {}, busyText = "Updating h3-serve…") => guard(async () => {
+    app.serveBusy = true;
+    renderServe();
+    toast(busyText);
+    try {
+      const data = await post(route, body);
+      if (data.serve) app.serve = data.serve;
+      toast(data.message || "Updated h3-serve.");
+    } finally {
+      app.serveBusy = false;
+      renderServe();
+      renderHeroAndTiles();
+      reloadSection("backend");
+      queueFit();
+    }
+  });
+
+  const renderRuntimeOverview = () => {
+    const b = app.backend || {};
+    const l = app.llm || {};
+
+    // ComfyUI card
+    const comfyPill = $("comfy-overview-pill");
+    const comfyMeta = $("comfy-overview-meta");
+    const comfyLink = $("comfy-overview-link");
+    if (comfyPill && comfyMeta) {
+      if (b.mode === "studio") {
+        setPill(comfyPill, "", "Connected");
+        const v = b.vram;
+        comfyMeta.textContent = [
+          b.gpu || "GPU ready",
+          v && v.free_gib !== null ? `${v.free_gib.toFixed(1)} / ${v.total_gib.toFixed(1)} GiB free` : "",
+        ].filter(Boolean).join(" · ");
+      } else if (b.mode === "local_studio") {
+        setPill(comfyPill, "muted-pill", "Not attached");
+        comfyMeta.textContent = b.gpu ? `${b.gpu} · Local Studio mode` : "ComfyUI not attached";
+      } else if (b.mode === "workshop") {
+        setPill(comfyPill, "warn", "Disabled");
+        comfyMeta.textContent = "CPU Workshop · ComfyUI disabled";
+      } else if (b.mode === "attention") {
+        setPill(comfyPill, "fail", "Attention");
+        comfyMeta.textContent = b.headline || "Backend unavailable";
+      } else {
+        setPill(comfyPill, "muted-pill", "Checking…");
+        comfyMeta.textContent = "—";
+      }
+    }
+    if (comfyLink) comfyLink.hidden = !b.can_open_comfyui;
+
+    // Self-hosted services card
+    const shPill = $("selfhost-overview-pill");
+    const shMeta = $("selfhost-overview-meta");
+    if (shPill && shMeta) {
+      const bs = l.basalt_status || {};
+      const st = bs.state || "stopped";
+      if (st === "awake" || st === "remote") setPill(shPill, "", st === "remote" ? "Basalt Remote" : "Basalt Awake");
+      else if (st === "asleep" || st === "starting") setPill(shPill, "warn", st === "asleep" ? "Basalt Asleep" : "Starting…");
+      else if (st === "unreachable") setPill(shPill, "fail", "Basalt Unreachable");
+      else setPill(shPill, "muted-pill", "Standby");
+      const basaltBit = l.provider === "basalt"
+        ? `Basalt :${l.basalt_port || 8095} (${st})`
+        : `LLM: ${l.provider_label || "Gemini"}`;
+      shMeta.textContent = `${basaltBit} · Vidu S3 · Lip-Sync`;
+    }
+  };
+
+  const renderServe = () => {
+    const s = app.serve;
+    if (!s) return;
+    const state = s.state || "standby";
+    const variant = state === "running" || state === "remote"
+      ? ""
+      : (state === "sleeping" || state === "disabled" ? "warn" : (state === "unreachable" ? "fail" : "muted-pill"));
+    const label = s.state_label || "Standby";
+
+    for (const id of ["serve-overview-pill", "serve-pool-pill", "serving-h3serve-pill"]) {
+      const el = $(id);
+      if (el) setPill(el, variant, label);
+    }
+
+    const loaded = Array.isArray(s.loaded_models) ? s.loaded_models : [];
+    const endpoint = s.is_remote ? s.base_url : `port ${s.port || 8090}`;
+    const metaEl = $("serve-overview-meta");
+    if (metaEl) {
+      const bits = [
+        endpoint,
+        loaded.length ? `${s.ready_count || 0} ready · ${s.sleeping_count || 0} sleeping` : `${s.runner_count || 23} runners`,
+      ];
+      if (s.free_vram_mib != null && s.total_vram_mib != null) {
+        bits.push(`${(s.free_vram_mib / 1024).toFixed(1)} / ${(s.total_vram_mib / 1024).toFixed(1)} GiB free`);
+      }
+      metaEl.textContent = bits.join(" · ");
+    }
+
+    const poolEp = $("serve-pool-endpoint");
+    if (poolEp) poolEp.textContent = endpoint;
+
+    const tileVal = $("tile-serve-val");
+    const tileSub = $("tile-serve-sub");
+    if (tileVal) {
+      tileVal.textContent = state === "running" ? "Running" : (state === "sleeping" ? "Sleeping" : (state === "remote" ? "Remote" : (state === "disabled" ? "Disabled" : "Standby")));
+      tileVal.className = state === "running" || state === "remote" ? "ink" : (state === "sleeping" || state === "disabled" ? "warn" : (state === "unreachable" ? "fail" : ""));
+    }
+    if (tileSub) {
+      tileSub.textContent = loaded.length ? `${s.ready_count || 0} ready · ${s.sleeping_count || 0} sleep` : endpoint;
+    }
+
+    const canCtrl = Boolean(s.can_control) && !app.serveBusy;
+    const hasReady = (s.ready_count || 0) > 0;
+    const hasLoaded = loaded.length > 0;
+    const sleepBtn = $("serve-sleep-btn");
+    const unloadBtn = $("serve-unload-btn");
+    const stopBtn = $("serve-stop-btn");
+    if (sleepBtn) sleepBtn.disabled = !canCtrl || !hasReady;
+    if (unloadBtn) unloadBtn.disabled = !canCtrl || !hasLoaded;
+    if (stopBtn) stopBtn.disabled = !canCtrl;
+
+    // Loaded models list
+    const listEl = $("serve-loaded-list");
+    if (listEl) {
+      if (loaded.length) {
+        listEl.replaceChildren(...loaded.map((m) => {
+          const isReady = m.state === "ready";
+          const isSleeping = m.state === "sleeping";
+          const fp = m.footprint_mib ? `${(Number(m.footprint_mib) / 1024).toFixed(1)} GiB est.` : "";
+          const activeReq = m.active_requests > 0 ? `${m.active_requests} active` : "";
+          return h("div", {class: "serve-model-row"},
+            h("div", {class: "row tight"},
+              h("span", {class: isReady ? "pill" : (isSleeping ? "pill warn" : "pill muted-pill"), text: isReady ? "Ready (VRAM)" : (isSleeping ? "Sleeping (RAM)" : m.state)}),
+              h("strong", {class: "mono", text: m.id}),
+              fp || activeReq ? h("span", {class: "small muted mono", text: [fp, activeReq].filter(Boolean).join(" · ")}) : null),
+            h("div", {class: "row tight"},
+              isReady
+                ? h("button", {type: "button", class: "btn compact", disabled: !canCtrl, onclick: serveAction("/serve/sleep", {model: m.id}, `Sleeping ${m.id}…`)}, "Sleep")
+                : h("button", {type: "button", class: "btn compact", disabled: app.serveBusy || (!s.can_control && !s.is_remote), onclick: serveAction("/serve/wake", {model: m.id}, `Waking ${m.id}…`)}, "Wake"),
+              h("button", {type: "button", class: "btn compact danger", disabled: !canCtrl, onclick: serveAction("/serve/unload", {model: m.id}, `Unloading ${m.id}…`)}, "Unload")));
+        }));
+      } else {
+        const emptyText = state === "disabled"
+          ? "Unified h3-serve is disabled in CPU Workshop mode."
+          : (state === "unreachable"
+            ? `Configured remote h3-serve endpoint (${s.base_url}) is currently unreachable.`
+            : "h3-serve is in standby — it starts automatically on the first Speech, ASR, Podcast, Translation, Vision, or Geometry request.");
+        listEl.replaceChildren(h("div", {class: "callout soft small"}, emptyText));
+      }
+    }
+
+    // Supported runners catalog grouped by domain
+    const runners = Array.isArray(s.runners) ? s.runners : [];
+    const summaryEl = $("serve-runners-summary");
+    if (summaryEl) summaryEl.textContent = `Supported unified h3-serve runners (${runners.length})`;
+    const gridEl = $("serve-runners-grid");
+    if (gridEl && runners.length) {
+      const grouped = new Map();
+      for (const r of runners) {
+        const grp = r.group || "Other";
+        if (!grouped.has(grp)) grouped.set(grp, []);
+        grouped.get(grp).push(r);
+      }
+      gridEl.replaceChildren(...[...grouped.entries()].map(([grp, items]) =>
+        h("div", {class: "serve-runner-group"},
+          h("span", {class: "eyebrow ink", text: `${grp} (${items.length})`}),
+          h("ul", {class: "serve-runner-list"}, ...items.map((r) =>
+            h("li", {class: "serve-runner-item"},
+              h("strong", {text: r.label}),
+              h("span", {class: "small muted", text: r.detail})))))));
+    }
   };
 
   const refreshZonos3Fields = () => {
@@ -1733,6 +1931,8 @@
     const managed = isManagedModels();
     const terms = app.modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return (m.items || []).filter((item) => {
+      const rt = item.runtime || "comfyui";
+      if (app.modelRuntimeFilter !== "all" && rt !== app.modelRuntimeFilter) return false;
       if (managed) {
         if (app.presenceFilter !== "all" && item.state !== app.presenceFilter) return false;
         if (app.modelsSelectedOnly && !app.selectedModels.has(item.key)) return false;
@@ -1742,7 +1942,7 @@
       }
       if (app.familyFilter !== "all" && item.family !== app.familyFilter) return false;
       if (terms.length) {
-        const haystack = [item.key, item.path, item.family, item.repo || "", ...(item.uses || [])]
+        const haystack = [item.key, item.path, item.family, item.runtime_label || rt, item.repo || "", ...(item.uses || [])]
           .join(" ").toLowerCase();
         if (!terms.every((t) => haystack.includes(t))) return false;
       }
@@ -1856,6 +2056,31 @@
       $("models-reset-filters").disabled = busy;
     }
 
+    // Runtime tier filters
+    const rtCounts = m.runtime_counts || (() => {
+      const counts = {all: (m.items || []).length, h3_serve: 0, comfyui: 0, selfhost: 0};
+      for (const it of m.items || []) {
+        const rt = it.runtime || "comfyui";
+        counts[rt] = (counts[rt] || 0) + 1;
+      }
+      return counts;
+    })();
+    const rtWrap = $("models-runtime-filters");
+    if (rtWrap) {
+      rtWrap.replaceChildren(...MODEL_RUNTIME_FILTERS.map(([id, label]) =>
+        h("button", {
+          type: "button",
+          "aria-pressed": String(app.modelRuntimeFilter === id),
+          disabled: busy,
+          onclick: () => {
+            app.modelRuntimeFilter = id;
+            app.familyFilter = "all";
+            renderModels();
+            queueFit();
+          },
+        }, label, h("span", {class: "count mono", text: String(rtCounts[id] ?? 0)}))));
+    }
+
     // Status / presence filters
     const filterChoices = managed
       ? [
@@ -1872,10 +2097,14 @@
         onclick: () => { app.presenceFilter = id; renderModels(); queueFit(); },
       }, label)));
 
+    const scopedFamilies = app.modelRuntimeFilter === "all"
+      ? (m.families || [])
+      : (m.families || []).filter((f) => (m.items || []).some((it) => it.family === f && (it.runtime || "comfyui") === app.modelRuntimeFilter));
+    if (app.familyFilter !== "all" && !scopedFamilies.includes(app.familyFilter)) app.familyFilter = "all";
     const familySel = $("models-family");
     familySel.replaceChildren(
       h("option", {value: "all", text: "All families"}),
-      ...(m.families || []).map((f) => h("option", {value: f, text: f})));
+      ...scopedFamilies.map((f) => h("option", {value: f, text: f})));
     familySel.value = app.familyFilter;
     familySel.disabled = busy;
     $("models-search").placeholder = managed
@@ -2026,6 +2255,11 @@
             })
             : null),
         h("td", {class: "mono", text: item.key}),
+        h("td", {},
+          h("span", {
+            class: `runtime-badge runtime-${item.runtime || "comfyui"}`,
+            text: RUNTIME_SHORT_LABELS[item.runtime || "comfyui"] || item.runtime_label || "ComfyUI",
+          })),
         h("td", {class: "muted", text: item.family}),
         pathCell,
         h("td", {class: "mono small muted models-size-col", text: sizeText}),
@@ -2314,6 +2548,22 @@
     const engines = app.engines;
     $("engines-grid").hidden = false;
     $("engines-heading").textContent = `Engine capabilities (${engines.length})`;
+
+    const rtCounts = {all: engines.length, h3_serve: 0, comfyui: 0, selfhost: 0, cloud: 0};
+    for (const eng of engines) {
+      const rt = eng.runtime || "comfyui";
+      rtCounts[rt] = (rtCounts[rt] || 0) + 1;
+    }
+    const rtFilterEl = $("engine-runtime-filters");
+    if (rtFilterEl) {
+      rtFilterEl.replaceChildren(...ENGINE_RUNTIME_FILTERS.map(([rt, label]) =>
+        h("button", {
+          type: "button",
+          "aria-pressed": String(app.engineRuntimeFilter === rt),
+          onclick: () => { app.engineRuntimeFilter = rt; renderEngines(); queueFit(); },
+        }, label, h("span", {class: "count mono", text: String(rtCounts[rt] ?? 0)}))));
+    }
+
     $("engine-task-filters").replaceChildren(...ENGINE_FILTERS.map(([group, label]) =>
       h("button", {
         type: "button",
@@ -2322,17 +2572,23 @@
       }, group === "all" ? `All ${engines.length}` : label)));
 
     const visibleEngines = engines.filter((eng) => {
+      const rt = eng.runtime || "comfyui";
+      if (app.engineRuntimeFilter !== "all" && rt !== app.engineRuntimeFilter) return false;
       if (app.engineFilter === "all") return true;
       if (app.engineFilter === "image") return eng.tasks.includes("Image");
       if (app.engineFilter === "video") return eng.tasks.includes("Video");
       return eng.group === app.engineFilter;
     });
-    $("engines-grid").replaceChildren(...visibleEngines.map((eng) =>
-      h("article", {class: "engine-card"},
+    $("engines-grid").replaceChildren(...visibleEngines.map((eng) => {
+      const rt = eng.runtime || "comfyui";
+      return h("article", {class: "engine-card"},
         h("div", {class: "engine-head"},
           h("strong", {text: eng.label}),
-          h("span", {class: "pill", text: eng.tasks_display})),
-        h("p", {class: "small muted", text: eng.description}))));
+          h("div", {class: "row tight"},
+            h("span", {class: `runtime-badge runtime-${rt}`, text: eng.runtime_label || RUNTIME_SHORT_LABELS[rt] || rt}),
+            h("span", {class: "pill", text: eng.tasks_display}))),
+        h("p", {class: "small muted", text: eng.description}));
+    }));
   };
 
   const renderMaintenance = () => {
@@ -2649,6 +2905,7 @@
       if (run.error) continue;
       if (kind === "unload") {
         reloadSection("backend");
+        reloadSection("serve");
         reloadSection("llm");
       }
       if (kind === "import") {
@@ -2704,6 +2961,10 @@
       app.backend = data.backend;
       renderBackend();
     }],
+    serve: ["unified h3-serve status", "/serve", (data) => {
+      app.serve = data.serve;
+      renderServe();
+    }],
     drama3: ["Drama 3 settings", "/drama3", (data) => {
       app.drama3 = data.drama3;
       renderDrama3();
@@ -2758,7 +3019,7 @@
   };
 
   const pendingSections = new Map();
-  const refreshButtons = {backend: "refresh-backend", projects: "projects-refresh", models: "models-refresh", jobs: "jobs-refresh"};
+  const refreshButtons = {backend: "refresh-backend", serve: "serve-refresh", projects: "projects-refresh", models: "models-refresh", jobs: "jobs-refresh"};
   const loadSection = (key, overridePath) => {
     if (pendingSections.has(key)) return pendingSections.get(key);
     const [label, path, apply] = sections[key];
@@ -2823,7 +3084,29 @@
     });
 
     $("refresh-backend").addEventListener("click", async () => {
-      if (await loadSection("backend")) toast("Backend telemetry refreshed.");
+      const [okBackend] = await Promise.all([loadSection("backend"), loadSection("serve")]);
+      if (okBackend) toast("Runtime telemetry refreshed.");
+    });
+
+    $("serve-refresh")?.addEventListener("click", async () => {
+      if (await loadSection("serve")) toast("Unified h3-serve status refreshed.");
+    });
+    $("serve-sleep-btn")?.addEventListener("click", serveAction("/serve/sleep", {}, "Putting h3-serve models to sleep…"));
+    $("serve-unload-btn")?.addEventListener("click", serveAction("/serve/unload", {}, "Unloading h3-serve models…"));
+    $("serve-stop-btn")?.addEventListener("click", serveAction("/serve/stop", {}, "Stopping h3-serve daemon…"));
+    $("serve-goto-serving")?.addEventListener("click", () => switchTab("serving"));
+    $("selfhost-goto-llm")?.addEventListener("click", () => switchTab("serving"));
+    $("comfy-goto-models")?.addEventListener("click", () => {
+      app.modelRuntimeFilter = "comfyui";
+      app.familyFilter = "all";
+      switchTab("models");
+      renderModels();
+    });
+    $("selfhost-goto-models")?.addEventListener("click", () => {
+      app.modelRuntimeFilter = "selfhost";
+      app.familyFilter = "all";
+      switchTab("models");
+      renderModels();
     });
 
     const onUnload = guard(async () => {
@@ -3152,6 +3435,7 @@
     $("models-retry-failed").addEventListener("click", () => {
       app.selectedModels.clear();
       for (const key of app.modelsFailed) selectModelKey(key);
+      app.modelRuntimeFilter = "all";
       app.presenceFilter = "all";
       app.familyFilter = "all";
       app.modelQuery = "";
@@ -3169,6 +3453,7 @@
     });
 
     $("models-reset-filters").addEventListener("click", () => {
+      app.modelRuntimeFilter = "all";
       app.presenceFilter = "all";
       app.familyFilter = "all";
       app.modelQuery = "";
@@ -3449,7 +3734,7 @@
       }).observe(frame || document.documentElement);
     };
     whenShown(() => {
-      for (const key of ["backend", "llm", "gemini", "hf", "projects", "jobs", "session"]) loadSection(key);
+      for (const key of ["backend", "serve", "llm", "gemini", "hf", "projects", "jobs", "session"]) loadSection(key);
       scheduleJobsPoll(2000);
     });
     document.addEventListener("visibilitychange", () => {
