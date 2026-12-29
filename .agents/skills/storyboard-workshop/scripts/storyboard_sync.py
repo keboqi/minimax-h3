@@ -422,398 +422,37 @@ def _effective_scene_spec(board: dict[str, Any], index: int) -> dict[str, Any]:
     }
 
 
+def _validate_storyboard_report(
+    workspace: Path,
+    selector: str,
+    *,
+    allow_draft_prompts: bool = False,
+) -> tuple[str, str, dict[str, Any]]:
+    """Run shared Storyboard model, file, slot-binding, and MiniMax H3 prompt validators."""
+    from h3_app.storyboard.validation import validate_board
+
+    store, runtime, _service = _make_runtime(workspace)
+    board_id, board_name, board = _resolve_local_board(store, selector)
+    report = validate_board(
+        board,
+        output_dir=runtime.output_dir,
+        allow_draft_prompts=allow_draft_prompts,
+        include_media_review=True,
+        check_files=True,
+    )
+    return board_id, board_name, report
+
+
 def _validate_storyboard(
     workspace: Path,
     selector: str,
     *,
     allow_draft_prompts: bool = False,
 ) -> tuple[str, str, list[str], list[str]]:
-    """Run real Storyboard model, file, slot-binding, and MiniMax H3 prompt validators."""
-    from h3_app import media_review, storyboard as sb
-    from h3_app.storyboard.text import SEPARATOR_LINE
-
-    store, runtime, _service = _make_runtime(workspace)
-    board_id, board_name, board = _resolve_local_board(store, selector)
-    errors: list[str] = []
-    warnings: list[str] = []
-
-    scenes = board.get("scenes") or []
-    if not scenes:
-        errors.append("Storyboard has 0 scenes.")
-        return board_id, board_name, errors, warnings
-
-    # 1. Board profile & cast checks
-    profile = board.get("profile") or {}
-    if not profile.get("width") or not profile.get("height"):
-        errors.append("Storyboard profile is missing width/height.")
-
-    cast = board.get("cast") or []
-    if len(cast) > sb.model.MAX_CAST:
-        errors.append(f"Storyboard has {len(cast)} cast members (max {sb.model.MAX_CAST}).")
-    seen_cast: set[str] = set()
-    for member in cast:
-        cname = str(member.get("name") or "").strip()
-        cimg = str(member.get("image") or "").strip()
-        if not cname:
-            errors.append("Cast entry has an empty name.")
-            continue
-        if cname in seen_cast:
-            errors.append(f"Duplicate cast member name: {cname!r}.")
-        seen_cast.add(cname)
-        img_path = _resolve_output_or_abs(cimg, runtime.output_dir)
-        if img_path is None or not img_path.is_file():
-            errors.append(f"Cast member {cname!r} portrait file missing on disk: {cimg}")
-
-    states = sb.scene_states(board)
-    takes_map = board.get("takes") or {}
-    generated_count = 0
-    t2va_count = 0
-    has_dialogue_any = False
-    flow_run = 0
-    max_flow_run = 0
-    outdated_nums: list[int] = []
-
-    for idx, scene in enumerate(scenes):
-        snum = idx + 1
-        label = f"Scene {snum} ({scene.get('key') or scene.get('title') or scene['id'][:8]})"
-
-        # 2. Core model validation
-        try:
-            sb.model.validate_scene(scene)
-        except Exception as exc:
-            errors.append(f"{label}: model.validate_scene failed: {exc}")
-            continue
-
-        for own_issue in sb.own_issues(board, idx, states):
-            if "wasn't transferred" in own_issue:
-                warnings.append(f"{label}: {own_issue} (expected after partial pull; preserved on remote overwrite)")
-            else:
-                errors.append(f"{label}: {own_issue}")
-
-        # 3. Referenced media files on disk
-        for media_path in sb.media_paths(scene):
-            resolved = _resolve_output_or_abs(media_path, runtime.output_dir)
-            if resolved is None or not resolved.is_file():
-                errors.append(f"{label}: referenced media file missing on disk: {media_path}")
-
-        # 4. Active take integrity & health
-        in_use_id = scene.get("in_use")
-        if in_use_id:
-            take = takes_map.get(in_use_id)
-            if take is None:
-                errors.append(f"{label}: active take {in_use_id!r} missing from board['takes'].")
-            else:
-                if take.get("omitted"):
-                    warnings.append(f"{label}: active take {in_use_id[:8]} is omitted (from partial pull).")
-                else:
-                    vid_path = _resolve_output_or_abs(take.get("video"), runtime.output_dir)
-                    if vid_path is None or not vid_path.is_file():
-                        errors.append(f"{label}: active take video missing on disk: {take.get('video')}")
-                    else:
-                        rev = media_review.public(str(vid_path))
-                        if rev and rev.get("status") == media_review.DONE:
-                            score = rev.get("score")
-                            if isinstance(score, (int, float)) and score < 65:
-                                warnings.append(f"{label}: active take has low Gemini Decision score ({score}/100).")
-                if take.get("subtitle_error"):
-                    warnings.append(f"{label}: active take has subtitle error: {take['subtitle_error']}")
-
-        if states[idx] == sb.OUTDATED:
-            outdated_nums.append(snum)
-
-        spec = _effective_scene_spec(board, idx)
-        if spec["kind"] == "media":
-            flow_run = 0
-            continue
-
-        generated_count += 1
-        h3_mode = spec["h3_mode"]
-        if h3_mode == "T2VA":
-            t2va_count += 1
-
-        if idx == 0 and scene.get("link") == sb.FLOW:
-            warnings.append(f"{label}: link is 'flow' on Scene 1 (opening scene has nothing to continue).")
-        if spec["flow"]:
-            flow_run += 1
-            max_flow_run = max(max_flow_run, flow_run)
-        else:
-            flow_run = 0
-
-        if spec["redundant_first"]:
-            warnings.append(
-                f"{label}: continuing First/last frame scene has first_image set, but Storyboard ignores "
-                "first_image on 'flow' scenes (runs as Last frame / L2VA)."
-            )
-
-        seconds = int(scene["seconds"])
-        if seconds > 15:
-            warnings.append(
-                f"{label}: duration is {seconds}s (> 15s single H3 window; uses sequential context windows)."
-            )
-
-        prompt = str(scene.get("prompt") or "").strip()
-        if not prompt:
-            continue
-
-        if SEPARATOR_LINE.search(prompt):
-            warnings.append(f"{label}: prompt contains a standalone '---' separator line.")
-
-        # 5. Reference slot bounds (<Picture N>, <Video N>, <Audio N>)
-        counts = {"Picture": spec["pictures"], "Video": spec["videos"], "Audio": spec["audios"]}
-        for kind_tok, num_str in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", prompt):
-            num = int(num_str)
-            if not 1 <= num <= counts[kind_tok]:
-                errors.append(
-                    f"{label}: prompt cites <{kind_tok} {num}> but effective {h3_mode} scene only has {counts[kind_tok]} {kind_tok.lower()} slot(s)."
-                )
-
-        # 6. Parse structured H3 fields
-        masked_prompt = re.sub(r"<d>.*?</d>", "<d></d>", prompt, flags=re.S)
-        field_matches = list(re.finditer(r"(?m)^([a-z][a-z_]*):", masked_prompt))
-        field_names = tuple(m.group(1) for m in field_matches)
-        raw_field_matches = list(re.finditer(r"(?m)^([a-z][a-z_]*):", prompt))
-        raw_values = {
-            m.group(1): prompt[m.end() : raw_field_matches[i + 1].start() if i + 1 < len(raw_field_matches) else len(prompt)].strip()
-            for i, m in enumerate(raw_field_matches)
-        }
-        expected_fields = REF_FIELDS if h3_mode == "Ref2VA" else BASE_FIELDS
-        visual_field = "detailed_description" if h3_mode == "Ref2VA" else "integrated_multimodal_description"
-
-        if not allow_draft_prompts:
-            if field_names != expected_fields:
-                errors.append(
-                    f"{label}: {h3_mode} requires exact fields {list(expected_fields)}; found {list(field_names) or ['none']} "
-                    "(pass --allow-draft-prompts only for rough unenhanced drafts)."
-                )
-            else:
-                for fname, fval in raw_values.items():
-                    if not fval:
-                        errors.append(f"{label}: empty prompt field '{fname}:'.")
-
-        # 7. Visual timeline [Shot N] & timestamp validation
-        visual_text = raw_values.get(visual_field, prompt)
-        visual_masked = re.sub(r"<d>.*?</d>", "<d></d>", visual_text, flags=re.S)
-        raw_markers = list(re.finditer(r"\[Shot (\d+)\]", visual_masked))
-        markers = [
-            m
-            for m in raw_markers
-            if not re.search(r"\b(?:with|from|in|of|to)\s+$", visual_masked[: m.start()], re.I)
-        ]
-        shot_nums = [int(m.group(1)) for m in markers]
-        if not allow_draft_prompts and (not shot_nums or shot_nums != list(range(1, len(shot_nums) + 1))):
-            errors.append(f"{label}: visual description must use sequential [Shot 1], [Shot 2], ... markers.")
-        elif shot_nums and shot_nums != list(range(1, len(shot_nums) + 1)):
-            errors.append(f"{label}: non-sequential [Shot N] markers: {shot_nums}.")
-
-        if markers:
-            if re.match(r"\s+At \d{2}:\d{2}\.\d{3},", visual_masked[markers[0].end() :]):
-                errors.append(f"{label}: [Shot 1] starts at 0.00s and must not carry an 'At MM:SS.mmm,' cut timestamp.")
-            prev_t = 0.0
-            for marker in markers[1:]:
-                tm = re.match(r"\s+At (\d{2}):(\d{2})\.(\d{3}),", visual_masked[marker.end() :])
-                if not tm:
-                    errors.append(f"{label}: [Shot {marker.group(1)}] must start with 'At MM:SS.mmm,' timestamp.")
-                    continue
-                mm, ss, ms = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
-                moment = mm * 60 + ss + ms / 1000.0
-                if ss >= 60 or not (prev_t < moment < seconds):
-                    errors.append(
-                        f"{label}: [Shot {marker.group(1)}] timestamp {mm:02d}:{ss:02d}.{ms:03d} "
-                        f"must strictly increase and precede scene end ({seconds}s)."
-                    )
-                prev_t = moment
-            if len(markers) > 1:
-                later_text = visual_masked[markers[1].start() :]
-                if not re.search(r"consistent|continuity|same face|same outfit|same character|remain", later_text, re.I):
-                    warnings.append(
-                        f"{label}: multi-shot clip ({len(markers)} internal shots) has no explicit cross-cut visual continuity clause."
-                    )
-
-        # 8. Alignment header checks for base modes (I2VA / FL2VA / L2VA / T2VA)
-        last_shot = shot_nums[-1] if shot_nums else 1
-        if field_matches and not allow_draft_prompts:
-            prefix = masked_prompt[: field_matches[0].start()].strip()
-            if h3_mode == "T2VA" and prefix:
-                errors.append(f"{label}: T2VA must start directly with 'integrated_multimodal_description:' (found unexpected header).")
-            elif h3_mode == "I2VA":
-                if not _I2VA_HEADER_RE.match(prefix):
-                    errors.append(
-                        f"{label}: I2VA must start with exact header: "
-                        "'For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.'"
-                    )
-            elif h3_mode == "FL2VA":
-                m_fl = _FL2VA_HEADER_RE.match(prefix)
-                if not m_fl:
-                    errors.append(
-                        f"{label}: FL2VA alignment header missing or malformed "
-                        f"(expected Shot {last_shot} at {seconds:05.2f}s)."
-                    )
-                else:
-                    hdr_shot, hdr_sec = int(m_fl.group(1)), float(m_fl.group(2))
-                    if hdr_shot != last_shot:
-                        errors.append(f"{label}: FL2VA header names Shot {hdr_shot} but final shot is [Shot {last_shot}].")
-                    if abs(hdr_sec - float(seconds)) > 0.01:
-                        errors.append(f"{label}: FL2VA header duration {hdr_sec:.2f}s does not match scene duration {seconds:.2f}s.")
-            elif h3_mode == "L2VA":
-                m_l2 = _L2VA_HEADER_RE.match(prefix)
-                if not m_l2:
-                    errors.append(
-                        f"{label}: L2VA (Last frame) alignment header missing or malformed "
-                        f"(expected <Picture 1> from [Shot {last_shot}] at {seconds:05.2f}s)."
-                    )
-                else:
-                    hdr_shot, hdr_sec = int(m_l2.group(1)), float(m_l2.group(2))
-                    if hdr_shot != last_shot:
-                        errors.append(f"{label}: L2VA header names [Shot {hdr_shot}] but final shot is [Shot {last_shot}].")
-                    if abs(hdr_sec - float(seconds)) > 0.01:
-                        errors.append(f"{label}: L2VA header duration {hdr_sec:.2f}s does not match scene duration {seconds:.2f}s.")
-
-        # 9. Ref2VA subject/audio definition & retention checks
-        if h3_mode == "Ref2VA" and "subject_definitions" in raw_values:
-            sub_defs = raw_values["subject_definitions"]
-            defined_subjects = {int(n) for n in re.findall(r"<Subject\s+(\d+)>", sub_defs)}
-            used_subjects = {int(n) for n in re.findall(r"<Subject\s+(\d+)>", raw_values.get("detailed_description", ""))}
-            undef_subj = sorted(used_subjects - defined_subjects)
-            if undef_subj:
-                errors.append(f"{label}: detailed_description cites undefined <Subject {undef_subj}>.")
-            for a_idx in range(1, spec["audios"] + 1):
-                if f"<Audio {a_idx}>" not in sub_defs:
-                    warnings.append(
-                        f"{label}: Ref2VA binds <Audio {a_idx}> but subject_definitions does not define <Audio {a_idx}>."
-                    )
-            if re.search(r"\(\s*S\d+\s*\)", raw_values.get("retention_analysis", "")):
-                warnings.append(f"{label}: retention_analysis should not contain (S#) speaker IDs.")
-            if spec["pictures"] >= 3 and not re.search(r"scene|room|street|hall|interior|exterior|location|environment|background|setting", sub_defs, re.I):
-                warnings.append(
-                    f"{label}: Ref2VA uses {spec['pictures']} pictures with no obvious scene/environment anchor in subject_definitions."
-                )
-
-        # 10. Speech separation, speaker definitions, audio dual-binding & speech budget
-        for fname, fval in raw_values.items():
-            if fname != visual_field and "<d>" in fval:
-                errors.append(f"{label}: spoken <d> dialogue must only appear in '{visual_field}:', not '{fname}:'.")
-
-        summary_val = re.sub(r"^\[[^\]\n]+\]\s*", "", raw_values.get("summary", "").strip())
-        norm_summary = _normalize_alnum(summary_val)
-        norm_title = _normalize_alnum(str(scene.get("title") or ""))
-        if norm_summary and norm_title and norm_summary == norm_title:
-            errors.append(f"{label}: editorial scene title copied verbatim into 'summary:' (risk of spoken title leakage).")
-
-        entries = _dialogue_entries(prompt)
-        if entries:
-            has_dialogue_any = True
-            for entry in entries:
-                if norm_summary and norm_summary == _normalize_alnum(entry["text"]):
-                    errors.append(f"{label}: dialogue duplicated verbatim inside 'summary:'.")
-                    break
-            # Dual-binding check for configured voice references
-            if spec["audios"] > 0:
-                for a_idx in range(1, spec["audios"] + 1):
-                    if f"<Audio {a_idx}>" not in prompt:
-                        errors.append(
-                            f"{label}: scene binds {spec['audios']} audio reference(s) with dialogue, but prompt never cites '<Audio {a_idx}>'."
-                        )
-            # Bare speaker token check
-            for entry in entries:
-                snippet = prompt[: entry["start"]][-120:]
-                for bm in re.finditer(
-                    r"(?:^|[\s,;:\"\'(\[])((?:(?:\w+[-–]?\w*)\s+){0,4}(?:speaker|speakers|voice))\s*\(\s*(S\d+)\s*\)",
-                    snippet,
-                    re.I,
-                ):
-                    words = bm.group(1).strip().lower().split()
-                    generic = {"the", "a", "an", "off-screen", "offscreen", "on-screen", "onscreen", "speaker", "speakers", "voice", "dialogue"}
-                    if set(words).issubset(generic):
-                        errors.append(
-                            f"{label}: bare speaker token '{bm.group(0).strip()}' lacks character/role/timbre description."
-                        )
-            # Speech timing budget & dead air
-            speech_s, total_req_s = _estimate_speech_seconds(entries)
-            avail_s = max(0.1, seconds - 0.70)
-            if speech_s > avail_s * 1.25:
-                errors.append(
-                    f"{label}: estimated speech ({speech_s:.1f}s) far exceeds available {avail_s:.1f}s in {seconds}s scene (extend or split)."
-                )
-            elif speech_s > avail_s:
-                warnings.append(
-                    f"{label}: estimated speech ({speech_s:.1f}s) is tight for {seconds}s scene (recommend >= {math.ceil(total_req_s)}s)."
-                )
-            elif avail_s - speech_s > 2.2:
-                warnings.append(
-                    f"{label}: {avail_s - speech_s:.1f}s unused dialogue time in {seconds}s clip (review for dead-air repetition risk)."
-                )
-            # Sentence atomicity
-            for entry in entries:
-                txt = entry["text"].strip()
-                if not txt:
-                    continue
-                if re.search(r"[,，、;；:：—\-]+\s*$|\b(?:and|or|but|because|so|then|if|when|although)\s*$", txt, re.I):
-                    warnings.append(f"{label}: dialogue ends on a trailing comma/conjunction ('{txt[-16:]}').")
-                elif len(txt) > 4 and not re.search(r"[。！？.!?…]+[\"”']?\s*$", txt) and "<scenetrans>" not in txt and "<cutoff>" not in txt:
-                    warnings.append(f"{label}: dialogue lacks terminal punctuation ('{txt[-16:]}').")
-            # Kinetic-dialogue collision
-            for entry in entries:
-                clause = re.split(r"[.!?。！？\n]", prompt[: entry["start"]])[-1].lower()
-                for kp in _KINETIC_DIALOGUE_TERMS:
-                    if kp in clause:
-                        warnings.append(
-                            f"{label}: heavy kinetic action ('{kp}') scheduled in the same clause as dialogue (decouple speech and action)."
-                        )
-                        break
-
-        # 11. Voiceover closed-lips rule & soundscape cleanliness
-        if "(S0)" in prompt:
-            warnings.append(f"{label}: uses '(S0)'; official MiniMax H3 syntax uses 1-based '(S1)', '(S2)', ... speaker IDs.")
-        has_vo = bool(entries) and any(k in prompt.lower() for k in ("off-screen", "voiceover", "画外音", "旁白"))
-        if has_vo:
-            if not re.search(r"</d>\s*[^.\n]{0,140}\b(?:lips?|mouth|beak)\b[^.\n]{0,60}\b(?:closed|shut)\b", visual_text, re.I):
-                warnings.append(
-                    f"{label}: off-screen voiceover missing official post-</d> closed-lips clause in '{visual_field}:'."
-                )
-        if _should_auto_enable_silent_acting(prompt, scene.get("cast") or ()) and not scene.get("silent_acting"):
-            warnings.append(
-                f"{label}: off-screen-only voiceover with on-stage character(s) has 'silent_acting' off "
-                "(enable 'silent_acting: true' or re-import with import-spec to suppress unintended lip sync)."
-            )
-        soundscape = raw_values.get("overall_soundscape", "")
-        if soundscape and re.search(r"\blips?\s+(?:remain|stay)\s+closed|mouth\s+closed|silent lips", soundscape, re.I):
-            warnings.append(
-                f"{label}: lip-closure direction found inside 'overall_soundscape:' (move immediately after </d> in '{visual_field}:')."
-            )
-
-        # 12. Meta-speech leakage, abstract emotions, and positive UI requests
-        lower_prompt = prompt.lower()
-        for meta in _META_SPEECH_TERMS:
-            if meta in lower_prompt:
-                warnings.append(f"{label}: contains meta-speech phrase {meta!r} that H3 may speak aloud; use physical closure instead.")
-        bad_abs = [t for t in _ABSTRACT_TERMS if t in lower_prompt or t in prompt]
-        if bad_abs:
-            warnings.append(f"{label}: abstract mood phrase(s) {bad_abs[:3]}; replace with observable physical cues.")
-        for ui_term in _UI_TEXT_TERMS:
-            if _positive_ui_request(prompt, ui_term):
-                warnings.append(f"{label}: prompt requests in-video '{ui_term}'; use Storyboard subtitles instead unless intentional.")
-
-    # Board-wide advisories
-    if generated_count >= 2 and t2va_count == generated_count and (has_dialogue_any or len(cast) > 0):
-        warnings.append(
-            f"All {generated_count} generated scenes are Text to video (T2VA) despite dialogue/cast; "
-            "recurring characters should use Reference media (Ref2VA) or First / last frame (I2VA/FL2VA)."
-        )
-    if max_flow_run >= 4:
-        warnings.append(
-            f"Storyboard has a long unbroken flow chain ({max_flow_run} consecutive continuing scenes); "
-            "long chains compound drift and cascade 'outdated' invalidations."
-        )
-    if outdated_nums:
-        warnings.append(f"Outdated scene(s) needing re-render on GPU Studio: {outdated_nums}.")
-    if isinstance(board.get("_partial_takes"), dict):
-        omitted = board["_partial_takes"].get("omitted_takes") or []
-        warnings.append(
-            f"Local board holds partial takes (mode={board['_partial_takes'].get('mode')}, omitted_takes={len(omitted)}). "
-            "Pushing with conflict=overwrite preserves omitted remote takes automatically."
-        )
-
-    return board_id, board_name, errors, warnings
+    board_id, board_name, report = _validate_storyboard_report(
+        workspace, selector, allow_draft_prompts=allow_draft_prompts
+    )
+    return board_id, board_name, report["errors"], report["warnings"]
 
 
 # ---------------------------------------------------------------------------
@@ -1170,11 +809,24 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_validate(args: argparse.Namespace) -> int:
-    board_id, board_name, errors, warnings = _validate_storyboard(
+    board_id, board_name, report = _validate_storyboard_report(
         args.workspace,
         args.project,
         allow_draft_prompts=args.allow_draft_prompts,
     )
+    errors = report["errors"]
+    warnings = report["warnings"]
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "board_id": board_id,
+            "board_name": board_name,
+            "ok": report["ok"] and not (args.strict and warnings),
+            "summary": report["summary"],
+            "diagnostics": report["diagnostics"],
+        }, indent=2, ensure_ascii=False))
+        if errors or (args.strict and warnings):
+            raise SystemExit(1)
+        return 0
     print(
         f"Validation for Storyboard '{board_name}' (id={board_id}): "
         f"{len(errors)} error(s), {len(warnings)} warning(s)"
@@ -1692,46 +1344,84 @@ def cmd_review(args: argparse.Namespace) -> int:
     api_key = str(args.gemini_api_key or _env_or_dotenv("GEMINI_API_KEY") or "").strip()
 
     if args.action == "continuity":
-        shot_entries: list[tuple[int, str, Path]] = []
-        context_lines = [f"Storyboard: {board_name}"]
-        for idx, sc in enumerate(board.get("scenes") or []):
+        scenes_list = board.get("scenes") or []
+        present: list[tuple[int, str, Path] | None] = []
+        for idx, sc in enumerate(scenes_list):
             take = sb.active_take(board, sc)
             vpath = _resolve_output_or_abs(take.get("video") if take else None, runtime.output_dir)
             if vpath and vpath.is_file():
-                shot_entries.append((idx + 1, str(sc.get("title") or ""), vpath))
-                prompt_head = " ".join(str(sc.get("prompt") or "").split())[:140]
-                context_lines.append(f"Shot {len(shot_entries)} (Scene {idx + 1} - {sc.get('title', '')}): {prompt_head}")
-        if len(shot_entries) < 2:
-            print("Need at least 2 scenes with active take videos on disk to run continuity audit.")
+                present.append((idx + 1, str(sc.get("title") or ""), vpath))
+            else:
+                present.append(None)
+
+        # Preserve true scene adjacency: split into contiguous runs and report missing boundaries separately.
+        runs: list[list[tuple[int, str, Path]]] = []
+        current_run: list[tuple[int, str, Path]] = []
+        unverified_boundaries: list[dict[str, Any]] = []
+        for idx, entry in enumerate(present):
+            if entry is not None:
+                current_run.append(entry)
+            else:
+                if current_run:
+                    runs.append(current_run)
+                    current_run = []
+            if idx + 1 < len(present) and (present[idx] is None or present[idx + 1] is None):
+                missing_nums = [n for n, item in ((idx + 1, present[idx]), (idx + 2, present[idx + 1])) if item is None]
+                unverified_boundaries.append({
+                    "from_scene": idx + 1,
+                    "to_scene": idx + 2,
+                    "reason": f"Missing active take video on disk for Scene {', '.join(str(n) for n in missing_nums)}",
+                })
+        if current_run:
+            runs.append(current_run)
+
+        auditable_runs = [r for r in runs if len(r) >= 2]
+        if not auditable_runs:
+            print(json.dumps({
+                "storyboard": board_name,
+                "overall_ok": not unverified_boundaries,
+                "issues": [],
+                "pairs": [],
+                "unverified_boundaries": unverified_boundaries,
+            }, indent=2, ensure_ascii=False))
             return 0
-        # audit_storyboard_continuity checks up to 6 clips per call; slide overlapping windows for longer boards.
+
+        # audit_storyboard_continuity checks up to 6 clips per call; slide overlapping windows within each contiguous run.
         all_pairs: list[dict[str, Any]] = []
         all_issues: list[str] = []
         step = 5
-        for start in range(0, len(shot_entries) - 1, step):
-            window = shot_entries[start : start + 6]
-            if len(window) < 2:
-                break
-            win_ctx = "\n".join([context_lines[0], *context_lines[1 + start : 1 + start + len(window)]])
-            res = take_review.audit_storyboard_continuity(
-                [p for _, _, p in window],
-                scene_context=win_ctx,
-                api_key=api_key,
-            )
-            for pair in res.get("pairs") or []:
-                f_idx = start + int(pair["from_shot"]) - 1
-                t_idx = start + int(pair["to_shot"]) - 1
-                mapped = {
-                    **pair,
-                    "from_scene": window[int(pair["from_shot"]) - 1][0],
-                    "to_scene": window[int(pair["to_shot"]) - 1][0],
-                }
-                all_pairs.append(mapped)
-                if not mapped.get("ok"):
-                    all_issues.append(
-                        f"Scene {mapped['from_scene']} -> Scene {mapped['to_scene']}: {', '.join(mapped.get('issues') or [])}"
-                    )
-        print(json.dumps({"storyboard": board_name, "overall_ok": not all_issues, "issues": all_issues, "pairs": all_pairs}, indent=2, ensure_ascii=False))
+        for run_entries in auditable_runs:
+            for start in range(0, len(run_entries) - 1, step):
+                window = run_entries[start : start + 6]
+                if len(window) < 2:
+                    break
+                win_ctx_lines = [f"Storyboard: {board_name}"]
+                for shot_pos, (snum, stitle, _vpath) in enumerate(window, 1):
+                    prompt_head = " ".join(str(scenes_list[snum - 1].get("prompt") or "").split())[:140]
+                    win_ctx_lines.append(f"Shot {shot_pos} (Scene {snum} - {stitle}): {prompt_head}")
+                res = take_review.audit_storyboard_continuity(
+                    [p for _, _, p in window],
+                    scene_context="\n".join(win_ctx_lines),
+                    api_key=api_key,
+                )
+                for pair in res.get("pairs") or []:
+                    mapped = {
+                        **pair,
+                        "from_scene": window[int(pair["from_shot"]) - 1][0],
+                        "to_scene": window[int(pair["to_shot"]) - 1][0],
+                    }
+                    all_pairs.append(mapped)
+                    if not mapped.get("ok"):
+                        all_issues.append(
+                            f"Scene {mapped['from_scene']} -> Scene {mapped['to_scene']}: {', '.join(mapped.get('issues') or [])}"
+                        )
+        print(json.dumps({
+            "storyboard": board_name,
+            "overall_ok": not all_issues and not unverified_boundaries,
+            "issues": all_issues,
+            "pairs": all_pairs,
+            "unverified_boundaries": unverified_boundaries,
+        }, indent=2, ensure_ascii=False))
         return 0
 
     indices = _select_scene_indices(board, args.scene)
@@ -1927,6 +1617,38 @@ def cmd_push(args: argparse.Namespace) -> int:
         )
 
     headers = _auth_headers(args.api_key, args.modal_key, args.modal_secret)
+    if getattr(args, "dry_run", False):
+        base = url.rstrip("/")
+        summary: dict[str, Any] = {
+            "dry_run": True,
+            "board_id": board_id,
+            "board_name": board_name,
+            "local_scenes": len(board.get("scenes") or ()),
+            "local_takes": len(board.get("takes") or ()),
+            "takes_policy": args.takes,
+            "conflict": args.conflict,
+            "partial_takes": isinstance(board.get("_partial_takes"), dict),
+            "remote_exists": False,
+        }
+        try:
+            with httpx.Client(timeout=30.0, headers=headers) as client:
+                r = client.get(f"{base}/storyboard/api/boards/{board_id}")
+                if r.status_code == 200:
+                    remote = r.json()
+                    summary["remote_exists"] = True
+                    summary["remote_scenes"] = len(remote.get("scenes") or ())
+                    r_by_id = {sc["id"]: sc for sc in (remote.get("scenes") or ()) if sc.get("id")}
+                    modified_prompts = 0
+                    for sc in board.get("scenes") or ():
+                        rsc = r_by_id.get(sc.get("id"))
+                        if rsc and str(rsc.get("prompt") or "") != str(sc.get("prompt") or ""):
+                            modified_prompts += 1
+                    summary["modified_prompts"] = modified_prompts
+        except Exception as exc:
+            summary["remote_check_warning"] = str(exc)
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
     print(
         f"Pushing storyboard '{board_name}' (id={board_id}, takes={args.takes}, conflict={args.conflict}) "
         f"-> {url} ..."
@@ -1946,10 +1668,12 @@ def cmd_push(args: argparse.Namespace) -> int:
     if bad:
         raise SystemExit(f"Push failed for: {bad}")
 
-    if args.verify:
+    if args.verify or getattr(args, "verify_all", False):
+        verify_all = bool(getattr(args, "verify_all", False))
         target_id = str(results[0].get("target_id") or board_id)
         base = url.rstrip("/")
-        print(f"\nVerifying Storyboard (id={target_id}) live on Workshop...")
+        mode_label = "FULL" if verify_all else "SAMPLED"
+        print(f"\nVerifying Storyboard (id={target_id}) live on Workshop ({mode_label})...")
         with httpx.Client(timeout=45.0, headers=headers) as client:
             resp = client.get(f"{base}/storyboard/api/boards/{target_id}")
             resp.raise_for_status()
@@ -1966,7 +1690,7 @@ def cmd_push(args: argparse.Namespace) -> int:
                     cast_ok += 1
 
             media_urls: list[str] = []
-            vid_ok = 0
+            vid_statuses: dict[int, int] = {}
             sub_ok = 0
             for sc in r_scenes:
                 for key in ("first_image", "last_image"):
@@ -1984,24 +1708,34 @@ def cmd_push(args: argparse.Namespace) -> int:
                         rv = client.get(f"{base}{tk['video']}", headers={"Range": "bytes=0-31"})
                         if rv.status_code not in (200, 206):
                             raise SystemExit(f"Active take video HTTP {rv.status_code}: {tk['video']}")
-                        vid_ok += 1
+                        vid_statuses[rv.status_code] = vid_statuses.get(rv.status_code, 0) + 1
                     if tk and tk.get("subtitles"):
                         rs = client.get(f"{base}{tk['subtitles']}")
                         if rs.status_code != 200 or not rs.text.lstrip().startswith("WEBVTT"):
                             raise SystemExit(f"Subtitle VTT invalid ({rs.status_code}): {tk['subtitles']}")
                         sub_ok += 1
 
-            sampled_media = list(dict.fromkeys(media_urls))[:16]
-            for m_url in sampled_media:
+            unique_media = list(dict.fromkeys(media_urls))
+            checked_media = unique_media if verify_all else unique_media[:16]
+            skipped_media = len(unique_media) - len(checked_media)
+            media_statuses: dict[int, int] = {}
+            for m_url in checked_media:
                 rm = client.get(f"{base}{m_url}", headers={"Range": "bytes=0-31"})
                 if rm.status_code not in (200, 206):
                     raise SystemExit(f"Scene media HTTP {rm.status_code}: {m_url}")
+                media_statuses[rm.status_code] = media_statuses.get(rm.status_code, 0) + 1
 
+            vid_ok = sum(vid_statuses.values())
+            vid_breakdown = ", ".join(f"{cnt}x HTTP {code}" for code, cnt in sorted(vid_statuses.items())) or "0"
+            media_summary = (
+                f"{len(checked_media)}/{len(unique_media)} checked OK"
+                + (f" ({skipped_media} skipped; pass --verify-all for full check)" if skipped_media else "")
+            )
             print(
-                f"VERIFIED LIVE: '{remote.get('name')}' (id={target_id}) | "
+                f"VERIFIED LIVE ({mode_label}): '{remote.get('name')}' (id={target_id}) | "
                 f"{len(r_scenes)} scenes (done={remote.get('done', 0)}, pending={remote.get('pending', 0)}) | "
-                f"cast={cast_ok} HTTP 200 | media={len(media_urls)} (sampled {len(sampled_media)} OK) | "
-                f"active takes={vid_ok} HTTP 206 | VTT tracks={sub_ok} OK"
+                f"cast={cast_ok} HTTP 200 | media={media_summary} | "
+                f"active takes={vid_ok} ({vid_breakdown}) | VTT tracks={sub_ok} OK"
             )
     return 0
 
@@ -2097,6 +1831,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--project", required=True, help="Storyboard ID or name.")
     p_val.add_argument("--allow-draft-prompts", action="store_true", help="Skip strict H3 header/section checks on rough drafts.")
     p_val.add_argument("--strict", action="store_true", help="Treat warnings as errors.")
+    p_val.add_argument("--json", action="store_true", help="Emit structured JSON diagnostics.")
     p_val.set_defaults(func=cmd_validate)
 
     p_img = sub.add_parser(
@@ -2198,7 +1933,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--workspace", default="", help=ws_help)
     p_push.add_argument("--takes", default="all", choices=("all", "in_use", "none"), help="Take transfer policy (default: all).")
     p_push.add_argument("--conflict", default="overwrite", choices=("overwrite", "rename", "skip"))
-    p_push.add_argument("--verify", action="store_true", help="Run live HTTP verification after pushing.")
+    p_push.add_argument("--verify", action="store_true", help="Run sampled live HTTP verification after pushing.")
+    p_push.add_argument("--verify-all", action="store_true", help="Verify every unique remote asset URL after pushing.")
+    p_push.add_argument("--dry-run", action="store_true", help="Preview local-to-remote push summary without uploading.")
     p_push.add_argument("--skip-validate", action="store_true", help="Bypass pre-push Storyboard validation.")
     p_push.add_argument("--allow-draft-prompts", action="store_true", help="Skip strict H3 prompt schema checks.")
     p_push.add_argument("--strict", action="store_true", help="Treat validation warnings as errors.")

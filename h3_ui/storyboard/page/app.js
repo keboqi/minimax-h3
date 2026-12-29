@@ -25,11 +25,18 @@
     get(key) { try { return sessionStorage.getItem(key); } catch { return null; } },
     set(key, value) { try { sessionStorage.setItem(key, value); } catch { /* Private windows refuse it. */ } },
   };
+  const persistent = {
+    get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch { /* Storage unavailable. */ } },
+    remove(key) { try { localStorage.removeItem(key); } catch { /* Storage unavailable. */ } },
+  };
+  const draftStorageKey = (boardId) => `h3-storyboard-drafts:${boardId}`;
 
   const state = {
     boot: null, board: null, sceneId: null, previewTake: null, compareTakeId: null, pendingSeekTime: null,
     panel: null, inspectorTab: "prompt", question: null,
     confirmProfile: false, skipProfileResolution: true, confirmClearTakes: false, confirmDeleteBoard: false, confirmDeleteScene: false,
+    confirmExport: null,
     editingCast: null, confirmVersionAction: null, pendingMove: null, storage: null,
     previousPrompts: new Map(), dragSceneId: null, dragInsertAfter: false, deletingTake: null, addingTake: false,
     manualTakeFit: "resize",
@@ -38,7 +45,12 @@
     hymtContext: stored.get("h3-storyboard-hymt-context") === "true",
     subtitleCues: null, subtitleCuesKey: null, subtitleCuesLoading: false,
     autoBurnSubtitles: false, autoTranslateSubtitles: false,
-    saveLabel: "All changes saved",
+    saveStatus: "saved", saveLabel: "All changes saved", saveError: "", lastSavedAt: null,
+    pendingDraft: null, undoStack: [], redoStack: [],
+    compactTimeline: persistent.get("h3-storyboard-timeline-compact") !== "false",
+    inspectorWidth: Number(persistent.get("h3-storyboard-inspector-width")) || 460,
+    focusMode: null, sceneScrollPos: new Map(), stripFilter: "all",
+    pendingImpact: null,
     run: null, seenRevision: null, pollTimer: null, reviewTimer: null, previewKey: null,
     stripKey: null, topbarKey: null, pendingJoinPreview: false,
     auto: null, autoBoards: null, autoSelected: new Set(), autoTimer: null,
@@ -71,6 +83,7 @@
     state.deletingTake = null;
     state.confirmDeleteScene = false;
     state.pendingMove = null;
+    state.pendingImpact = null;
     state.batchScoreBusy = null;
   };
   const boardUrl = (path = "") => `${API}/boards/${state.board.id}${path}`;
@@ -93,32 +106,197 @@
   // Saving ----------------------------------------------------------------
   const dirty = new Map();  // Waiting for their turn, by URL.
   const sending = new Map();  // The one request under way.
+  const rejectedEdits = new Map();  // 4xx rejected edits retained for user correction/retry.
   let saveTimer = null;
   let saves = Promise.resolve();
   let savesFinished = 0;
 
-  const saveStatusClass = (label) => {
-    if (label.includes("Couldn't")) return "save-status is-error";
-    if (label.includes("Saving") || label.includes("retrying")) return "save-status is-saving";
-    return "save-status";
+  const hasUnsavedChanges = () => dirty.size > 0 || sending.size > 0 || rejectedEdits.size > 0;
+  const formatSavedTime = (ts) => {
+    if (!ts) return "";
+    try {
+      return new Date(ts).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+    } catch { return ""; }
+  };
+  const saveStatusClass = (label, status = state.saveStatus) => {
+    if (status === "error" || label.includes("Couldn't") || label.includes("failed")) return "save-status is-error";
+    if (status === "offline" || label.includes("retrying") || label.includes("Offline")) return "save-status is-offline";
+    if (status === "saving" || status === "editing" || label.includes("Saving") || label.includes("Unsaved")) return "save-status is-saving";
+    return "save-status is-saved";
+  };
+  const persistDrafts = (boardId) => {
+    if (!boardId) return;
+    const entries = [];
+    for (const [url, entry] of [...dirty.entries(), ...sending.entries(), ...rejectedEdits.entries()]) {
+      if (entry.boardId === boardId) {
+        entries.push({url, method: entry.method, sceneId: entry.sceneId, fields: entry.fields});
+      }
+    }
+    if (entries.length) {
+      persistent.set(draftStorageKey(boardId), JSON.stringify({savedAt: Date.now(), entries}));
+    } else {
+      persistent.remove(draftStorageKey(boardId));
+    }
+  };
+  const checkDraftRecovery = (boardData) => {
+    state.pendingDraft = null;
+    if (!boardData?.id) return;
+    const raw = persistent.get(draftStorageKey(boardData.id));
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw);
+      const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+      const changed = entries.filter((entry) => {
+        const target = entry.sceneId
+          ? (boardData.scenes || []).find((item) => item.id === entry.sceneId)
+          : boardData;
+        if (!target || !entry.fields) return false;
+        return Object.entries(entry.fields).some(([k, v]) => JSON.stringify(target[k]) !== JSON.stringify(v));
+      });
+      if (changed.length) {
+        state.pendingDraft = {boardId: boardData.id, savedAt: parsed.savedAt || Date.now(), entries: changed};
+      } else {
+        persistent.remove(draftStorageKey(boardData.id));
+      }
+    } catch {
+      persistent.remove(draftStorageKey(boardData.id));
+    }
+  };
+  const restorePendingDraft = async () => {
+    const draft = state.pendingDraft;
+    if (!draft || draft.boardId !== state.board?.id) return;
+    state.pendingDraft = null;
+    for (const entry of draft.entries) {
+      const target = entry.sceneId
+        ? scenes().find((item) => item.id === entry.sceneId)
+        : state.board;
+      if (!target) continue;
+      for (const [field, value] of Object.entries(entry.fields || {})) {
+        target[field] = value;
+        queueSave(entry.method || "PATCH", entry.url, field, value, entry.sceneId);
+      }
+    }
+    render();
+    const res = await flush();
+    if (res.ok) toast("Restored and saved unsaved edits.");
+  };
+  const discardPendingDraft = () => {
+    if (state.board?.id) persistent.remove(draftStorageKey(state.board.id));
+    state.pendingDraft = null;
+    renderStage();
+  };
+  const retryFailedSaves = async () => {
+    for (const [url, entry] of rejectedEdits.entries()) {
+      const existing = dirty.get(url);
+      dirty.set(url, {...entry, fields: {...entry.fields, ...existing?.fields}});
+    }
+    rejectedEdits.clear();
+    const res = await flush();
+    if (res.ok) toast("All changes saved.");
+    else toast(res.error || "Save still failed.", true);
+  };
+  const discardFailedSaves = async () => {
+    const boardId = state.board?.id;
+    rejectedEdits.clear();
+    for (const [url, entry] of [...dirty.entries()]) {
+      if (entry.boardId === boardId) dirty.delete(url);
+    }
+    if (boardId) persistent.remove(draftStorageKey(boardId));
+    setSaveState("saved", "All changes saved");
+    await refreshBoard();
+    toast("Reverted unsaved edits.");
+  };
+  const syncSaveControls = () => {
+    const node = $("save-state");
+    if (node) node.textContent = state.saveLabel;
+    const wrap = $("save-state-wrap");
+    if (wrap) {
+      wrap.className = saveStatusClass(state.saveLabel, state.saveStatus);
+      wrap.title = state.saveError
+        ? state.saveError
+        : (state.lastSavedAt ? `Last saved at ${formatSavedTime(state.lastSavedAt)}` : state.saveLabel);
+      const retryBtn = $("save-retry-btn");
+      if (retryBtn) retryBtn.hidden = !(state.saveStatus === "offline" || state.saveStatus === "error");
+      const discardBtn = $("save-discard-btn");
+      if (discardBtn) discardBtn.hidden = state.saveStatus !== "error";
+    }
+  };
+  const setSaveState = (status, label, error = "") => {
+    state.saveStatus = status;
+    state.saveLabel = label;
+    state.saveError = error;
+    if (status === "saved") state.lastSavedAt = Date.now();
+    syncSaveControls();
   };
   const setSaveLabel = (label) => {
-    state.saveLabel = label;
-    const node = $("save-state");
-    if (node) node.textContent = label;
-    const wrap = $("save-state-wrap");
-    if (wrap) wrap.className = saveStatusClass(label);
+    const status = label.includes("Couldn't") || label.includes("failed")
+      ? "error"
+      : label.includes("retrying") || label.includes("Offline")
+        ? "offline"
+        : label.includes("Saving")
+          ? "saving"
+          : label.includes("Unsaved")
+            ? "editing"
+            : "saved";
+    setSaveState(status, label, status === "saved" ? "" : state.saveError);
   };
-  const edit = (field, value) => {
+  const recordUndo = (sceneId, field, before, after) => {
+    if (JSON.stringify(before) === JSON.stringify(after)) return;
+    const now = Date.now();
+    const last = state.undoStack[state.undoStack.length - 1];
+    if (last && last.sceneId === sceneId && last.field === field && (now - last.at) < 1000) {
+      last.after = after;
+      last.at = now;
+    } else {
+      state.undoStack.push({sceneId, field, before, after, at: now});
+      if (state.undoStack.length > 50) state.undoStack.shift();
+    }
+    state.redoStack = [];
+  };
+  const applyHistoryEntry = (entry, direction) => {
+    const target = scenes().find((item) => item.id === entry.sceneId);
+    if (!target) return false;
+    const val = direction === "undo" ? entry.before : entry.after;
+    target[entry.field] = val;
+    queueSave("PATCH", boardUrl(`/scenes/${target.id}`), entry.field, val, target.id);
+    if (state.sceneId !== target.id) state.sceneId = target.id;
+    render();
+    return true;
+  };
+  const undoEdit = () => {
+    const entry = state.undoStack.pop();
+    if (!entry) return false;
+    if (applyHistoryEntry(entry, "undo")) {
+      state.redoStack.push(entry);
+      toast(`Undid ${entry.field.replace(/_/g, " ")} change.`);
+      return true;
+    }
+    return false;
+  };
+  const redoEdit = () => {
+    const entry = state.redoStack.pop();
+    if (!entry) return false;
+    if (applyHistoryEntry(entry, "redo")) {
+      state.undoStack.push(entry);
+      toast(`Redid ${entry.field.replace(/_/g, " ")} change.`);
+      return true;
+    }
+    return false;
+  };
+  const edit = (field, value, {recordHistory = true} = {}) => {
     const item = scene();
+    if (recordHistory) recordUndo(item.id, field, item[field], value);
     item[field] = value;
     queueSave("PATCH", boardUrl(`/scenes/${item.id}`), field, value, item.id);
   };
   const queueSave = (method, url, field, value, sceneId = null) => {
-    const entry = dirty.get(url) || {method, boardId: state.board.id, sceneId, fields: {}};
+    const rejected = rejectedEdits.get(url);
+    if (rejected) rejectedEdits.delete(url);
+    const entry = dirty.get(url) || {method, boardId: state.board.id, sceneId, fields: {...(rejected?.fields || {})}};
     entry.fields[field] = value;
     dirty.set(url, entry);
-    setSaveLabel("Saving…");
+    persistDrafts(entry.boardId);
+    setSaveState("saving", "Saving…");
     clearTimeout(saveTimer);
     saveTimer = setTimeout(flush, SAVE_DELAY_MS);
   };
@@ -132,20 +310,28 @@
       const data = await request(method, url, fields, {keepalive: true});
       sending.delete(url);
       savesFinished += 1;
+      persistDrafts(boardId);
       if (state.board?.id === boardId) applyBoard(data, {keepInspector: true});
-      if (!dirty.size) setSaveLabel("All changes saved");
+      if (!dirty.size && !sending.size && !rejectedEdits.size) {
+        setSaveState("saved", "All changes saved");
+      }
     } catch (error) {
       sending.delete(url);
-      if (error.status < 500) {
-        setSaveLabel("Couldn't save");
-        toast(error.message, true);
-        if (state.board?.id === boardId) refreshBoard();
+      const status = Number(error?.status || 0);
+      if (status >= 400 && status < 500) {
+        // Retain rejected edits locally so users can fix or discard them rather than silently losing work.
+        const newer = dirty.get(url);
+        rejectedEdits.set(url, {...entry, fields: {...fields, ...newer?.fields}});
+        persistDrafts(boardId);
+        setSaveState("error", "Couldn't save", error.message || `HTTP ${status}`);
+        toast(error.message || "Couldn't save changes.", true);
         return;
       }
-      // A lost connection loses nothing: the edit waits for the next try, under anything newer.
+      // A lost connection or 5xx loses nothing: the edit waits for the next try, under anything newer.
       const newer = dirty.get(url);
       dirty.set(url, {...entry, fields: {...fields, ...newer?.fields}});
-      setSaveLabel("Connection lost, retrying…");
+      persistDrafts(boardId);
+      setSaveState("offline", "Connection lost, retrying…", error.message || "Server unavailable");
       clearTimeout(saveTimer);
       saveTimer = setTimeout(flush, SAVE_RETRY_MS);
     }
@@ -159,15 +345,31 @@
       batch = saves;
       await batch;
     } while (saves !== batch);
+    const ok = !hasUnsavedChanges() && state.saveStatus !== "error" && state.saveStatus !== "offline";
+    return {ok, error: ok ? "" : (state.saveError || state.saveLabel || "Unsaved changes could not be saved.")};
+  };
+  const ensureSaved = async (actionLabel = "continue") => {
+    const res = await flush();
+    if (!res.ok) {
+      toast(`Cannot ${actionLabel} while changes are unsaved (${res.error}). Retry saving first.`, true);
+      return false;
+    }
+    return true;
   };
   // The page is closing, so what's waiting can't take its turn behind the request under way.
-  const flushNow = () => {
+  const flushNow = (event) => {
     clearTimeout(saveTimer);
+    const unsaved = hasUnsavedChanges();
+    if (state.board?.id) persistDrafts(state.board.id);
     for (const [url, {method, fields}] of dirty) {
       // Keepalive lets the request finish after the page has gone.
       request(method, url, fields, {keepalive: true}).catch(() => {});
     }
     dirty.clear();
+    if (unsaved && event && typeof event.preventDefault === "function") {
+      event.preventDefault();
+      event.returnValue = "";
+    }
   };
   const refreshBoard = async () => {
     const before = savesFinished;
@@ -181,7 +383,7 @@
   const applyBoard = (data, {keepInspector = false} = {}) => {
     // An upload or writer reply may arrive after the user opens another storyboard.
     if (data.id !== state.board?.id) return;
-    for (const edits of [sending, dirty]) {
+    for (const edits of [rejectedEdits, sending, dirty]) {
       for (const {boardId, sceneId, fields} of edits.values()) {
         if (boardId !== data.id) continue;
         const target = sceneId ? data.scenes.find((item) => item.id === sceneId) : data;
@@ -226,6 +428,7 @@
         return [
           item.id, item.number, item.title, item.kind, item.flow, item.seconds,
           item.added_seconds, item.start_seconds, item.end_seconds, item.state, item.state_label,
+          Boolean(item.approved),
           item.mode, item.thumb, item.cast?.length || 0, item.ref_images?.length || 0,
           inUse?.id || "", inUse?.missing || false, inUse?.subtitle_source || "",
           Boolean(inUse?.subtitles && savedTranslation(inUse, lang)),
@@ -291,6 +494,14 @@
       h("span", {className: "topbar-brand-icon", "aria-hidden": "true"},
         icon("M4 6h16v12H4z M10 9.5l5 2.5-5 2.5z")),
       h("strong", {}, "Storyboard"));
+    const preflightSummary = state.board.preflight?.summary;
+    const preflightErrors = preflightSummary?.errors || 0;
+    const preflightWarns = preflightSummary?.warnings || 0;
+    const preflightLabel = preflightErrors
+      ? ["Preflight", h("span", {className: "nav-pill-count is-error mono"}, String(preflightErrors))]
+      : preflightWarns
+        ? ["Preflight", h("span", {className: "nav-pill-count is-warn mono"}, String(preflightWarns))]
+        : "Preflight";
     $("topbar").replaceChildren(...[
       brand,
       h("span", {className: "topbar-sep", "aria-hidden": "true"}),
@@ -298,13 +509,23 @@
       button("New storyboard", showStart, "btn sm"),
       h("div", {className: "stat-pill mono small"},
         `${scenes().length} scenes · ${state.board.total} · ${state.board.done} done`),
-      h("div", {className: saveStatusClass(state.saveLabel), id: "save-state-wrap"},
+      h("div", {className: saveStatusClass(state.saveLabel, state.saveStatus), id: "save-state-wrap",
+        title: state.saveError || (state.lastSavedAt ? `Last saved at ${formatSavedTime(state.lastSavedAt)}` : state.saveLabel)},
         h("span", {className: "save-dot", "aria-hidden": "true"}),
-        h("span", {id: "save-state", role: "status"}, state.saveLabel)),
+        h("span", {id: "save-state", role: "status"}, state.saveLabel),
+        button("Retry", retryFailedSaves, "btn xs save-inline-btn", {
+          id: "save-retry-btn",
+          hidden: !(state.saveStatus === "offline" || state.saveStatus === "error"),
+        }),
+        button("Discard", discardFailedSaves, "btn xs danger save-inline-btn", {
+          id: "save-discard-btn",
+          hidden: state.saveStatus !== "error",
+        })),
       h("div", {className: "grow"}),
       state.auto?.active ? h("div", {className: "small muted", id: "auto-state", role: "status"}, autoSummary()) : null,
       h("nav", {className: "chips topbar-nav", role: "group", "aria-label": "Panels"},
         directorButton,
+        panelButton("preflight", preflightLabel),
         panelButton("subtitles", "Subtitles"),
         panelButton("auto", "Auto render"),
         panelButton("cast", "Cast"), panelButton("versions", "Versions"), panelButton("settings", "Settings")),
@@ -335,8 +556,18 @@
           {"aria-label": "Next scene", disabled: index === scenes().length - 1})),
       h("h1", {id: "scene-heading"}, `Scene ${item.number} · ${item.title || "Untitled scene"}`),
       stateBadge(item, false, "scene-state"),
+      item.approved ? h("span", {className: "approved-pill mono", id: "scene-approved-pill"}, "✓ Approved") : null,
       h("span", {className: "stage-continuity-pill mono"}, continuityLabel),
       h("span", {className: "small muted"}, `Runs as ${item.runs_as}`),
+      index > 0 && item.previous_video && shownTake() && !shownTake().missing
+        ? button("Play boundary", () => playBoundary(index), "btn sm", {
+          id: "play-boundary-btn",
+          title: `Play last 2s of Scene ${item.number - 1} into first 2s of Scene ${item.number} (shortcut: B)`,
+        }) : null,
+      button(state.focusMode === "cinema" ? "Exit cinema" : "Cinema", () => toggleFocusMode("cinema"), "btn sm", {
+        id: "toggle-cinema-mode",
+        title: "Expand preview to cinema width (shortcut: F)",
+      }),
       h("details", {className: "stage-actions", id: "scene-actions", open: Boolean(actionsOpen)},
         h("summary", {className: "btn sm"}, "Scene actions"),
         h("div", {className: "stage-action-list", onclick: (event) => {
@@ -355,11 +586,40 @@
     );
     renderPreview();
     const notes = [];
+    if (state.pendingDraft && state.pendingDraft.boardId === state.board.id) {
+      const count = state.pendingDraft.entries.length;
+      notes.push(h("div", {className: "confirm draft-recovery-banner", role: "alertdialog", "aria-label": "Recover unsaved edits"},
+        h("p", {}, `Found unsaved local edits for ${count} ${count === 1 ? "item" : "items"} from a previous session.`),
+        button("Restore unsaved edits", restorePendingDraft, "btn primary sm"),
+        button("Discard draft", discardPendingDraft, "btn sm")));
+    }
+    if (state.confirmExport) {
+      const info = state.confirmExport;
+      notes.push(h("div", {className: "confirm", role: "alertdialog", "aria-label": "Final export checklist"},
+        h("p", {},
+          `Final export check (${info.canvas} · ${info.total} · ${info.subtitled}/${info.totalScenes} subtitled): `
+          + `${info.outdatedCount} scene${info.outdatedCount === 1 ? " is" : "s are"} out of date (${info.outdatedLabels}). `
+          + "Regenerate outdated scenes first, or confirm exporting with outdated takes."),
+        button("Export anyway (include outdated)", () => exportToMedia({confirmed: true}), "btn primary sm"),
+        button("Cancel", () => { state.confirmExport = null; renderStage(); }, "btn sm")));
+    }
     if (state.confirmDeleteScene) {
       notes.push(h("div", {className: "confirm", role: "alertdialog", "aria-label": "Delete scene"},
         h("p", {}, `Delete scene ${item.number} ("${item.title || "Untitled scene"}") and its unreferenced takes?`),
         button("Delete scene permanently", confirmDeleteScene, "btn danger sm"),
         button("Cancel", () => { state.confirmDeleteScene = false; renderStage(); }, "btn sm")));
+    }
+    if (state.pendingImpact && state.pendingImpact.sceneId === item.id) {
+      const {fields, affected} = state.pendingImpact;
+      const list = affected.map((n) => `Scene ${n}`).join(", ");
+      notes.push(h("div", {className: "confirm", role: "alertdialog", "aria-label": "Downstream scene impact"},
+        h("p", {}, `This change affects ${affected.length} downstream continuing scene${affected.length === 1 ? "" : "s"} (${list} will become out of date; existing takes are kept).`),
+        button("Apply changes", () => executeChoose(item.id, fields), "btn primary sm"),
+        state.boot.gpu ? button("Apply & regenerate", async () => {
+          const ok = await executeChoose(item.id, fields);
+          if (ok) startGeneration({action: "remaining"});
+        }, "btn quiet sm") : null,
+        button("Cancel", () => { state.pendingImpact = null; renderStage(); }, "btn sm")));
     }
     if (state.pendingMove) {
       const {fromNumber, toNumber, affectedCount, fromId, offset} = state.pendingMove;
@@ -369,9 +629,14 @@
         button("Cancel", () => { state.pendingMove = null; renderStage(); }, "btn sm")));
     }
     if (item.state === "outdated") {
-      notes.push(h("div", {className: "warning", role: "status"}, item.kind === "media"
-        ? "This clip is out of date: its video, In, Out, Fit or the storyboard's size changed since it was prepared. Prepare it again to update it."
-        : "This take is out of date: the scene, its settings, or the scene it continues from changed since it was made. Generate it again, or mark the selected take up to date."));
+      const reasons = Array.isArray(item.outdated_reasons) ? item.outdated_reasons : [];
+      notes.push(h("div", {className: "warning", role: "status"},
+        h("div", {}, item.kind === "media"
+          ? "This clip is out of date: its video, In, Out, Fit or the storyboard's size changed since it was prepared. Prepare it again to update it."
+          : "This take is out of date: the scene, its settings, or the scene it continues from changed since it was made. Generate it again, or mark the selected take up to date."),
+        reasons.length ? h("details", {className: "why-outdated"},
+          h("summary", {className: "why-outdated-summary"}, "Why outdated?"),
+          h("ul", {className: "why-outdated-list"}, reasons.map((r) => h("li", {}, r)))) : null));
     }
     if (item.takes.length) notes.push(h("div", {className: "small muted"}, state.board.take_note));
     if (state.board.queue.length && !activeGenerate()) {
@@ -645,7 +910,7 @@
     const key = compareTake
       ? `compare:${take?.id || ""}:${compareTake.id}`
       : take ? (take.missing ? `missing:${take.id}:${Boolean(take.omitted)}` : take.id)
-        : `empty:${item.id}:${item.flow ? (item.previous_ending || "") : ""}`;
+        : `empty:${item.id}:${item.mode}:${item.flow ? (item.previous_ending || "") : ""}:${item.first_image?.path || ""}:${item.last_image?.path || ""}:${(item.pictures || []).map((p) => p.path).join(",")}:${(item.ref_audios || []).length}:${(item.ref_videos || []).length}`;
     const node = $("preview");
     if (key === state.previewKey) {
       if (!compareTake) updatePreviewSubtitles(node.querySelector("video"), take);
@@ -710,6 +975,14 @@
         vidB.currentTime = Math.min(target, vidB.duration || target);
         syncUi();
       };
+      const stepBoth = (delta) => {
+        vidA.pause(); vidB.pause();
+        playing = false; playBtn.textContent = "Play both";
+        const next = Math.max(0, (vidA.currentTime || 0) + delta);
+        vidA.currentTime = next;
+        vidB.currentTime = Math.min(next, vidB.duration || next);
+        syncUi();
+      };
       const badgeA = takeBadgeInfo(take);
       const badgeB = takeBadgeInfo(compareTake);
       node.replaceChildren(h("div", {className: "ab-compare"},
@@ -728,6 +1001,8 @@
             vidB)),
         h("div", {className: "ab-compare-controls"},
           playBtn,
+          button("‹ 1f", () => stepBoth(-1 / 24), "btn sm", {title: "Step back 1 frame"}),
+          button("1f ›", () => stepBoth(1 / 24), "btn sm", {title: "Step forward 1 frame"}),
           scrubber,
           clockLabel,
           audioBtn,
@@ -757,7 +1032,7 @@
       });
       node.replaceChildren(video);
       updatePreviewSubtitles(video, take);
-    } else if (!take && item.kind !== "media" && item.flow && item.previous_ending) {
+    } else if (!take && item.kind !== "media" && item.flow && item.previous_ending && !item.last_image) {
       updatePreviewSubtitles(null, null);
       node.replaceChildren(h("div", {className: "prev-ending-preview"},
         h("img", {className: "prev-ending-img", src: item.previous_ending, alt: `Ending frame of Scene ${item.number - 1}`,
@@ -769,6 +1044,9 @@
             : "Prepare the prompt here, then generate on the GPU endpoint."),
           button("Use this frame as First frame (Start fresh)", usePreviousEndingFrame, "btn sm",
             {title: "Switch this scene to Start fresh and attach Scene N-1's ending frame as First frame"}))));
+    } else if (!take && item.kind !== "media") {
+      updatePreviewSubtitles(null, null);
+      node.replaceChildren(renderConditioningPreview(item));
     } else {
       updatePreviewSubtitles(null, null);
       node.replaceChildren(h("div", {className: "empty"},
@@ -781,6 +1059,72 @@
             ? "Choose a video, set In, Out and Fit, then press Prepare clip."
             : state.boot.gpu ? "Finish the scene, then generate it." : "Prepare it here, then generate it on the GPU endpoint.")));
     }
+  };
+
+  const EFFECTIVE_MODE_INFO = {
+    T2VA: ["T2VA", "Generate directly from the prompt"],
+    I2VA: ["I2VA", "Start from the supplied first frame"],
+    FL2VA: ["FL2VA", "Connect the supplied first and last frames"],
+    L2VA: ["L2VA", "Continue previous scene toward the target last frame"],
+    Ref2VA: ["Ref2VA", "Preserve supplied identities, references, and voices"],
+    MEDIA: ["Media", "Play the chosen video clip as-is"],
+  };
+  const effectiveModeInfo = (item) => {
+    const code = item.effective_mode
+      || (item.kind === "media" ? "MEDIA"
+        : item.mode === "Reference media" ? "Ref2VA"
+          : item.mode === "First / last frame"
+            ? (item.flow ? "L2VA" : (item.first_image && item.last_image ? "FL2VA" : item.last_image ? "L2VA" : "I2VA"))
+            : "T2VA");
+    return EFFECTIVE_MODE_INFO[code] || [code, item.runs_as || ""];
+  };
+
+  const renderConditioningPreview = (item) => {
+    const [modeCode, modeDesc] = effectiveModeInfo(item);
+    const visuals = [];
+    if (item.mode === "Reference media") {
+      (item.pictures || []).slice(0, 6).forEach((pic) => {
+        visuals.push(h("figure", {className: "cond-card"},
+          h("img", {src: pic.thumb || pic.url, alt: pic.tag || pic.name, loading: "lazy"}),
+          h("figcaption", {className: "mono"}, pic.tag || pic.name)));
+      });
+    } else if (item.mode === "First / last frame") {
+      if (item.flow && item.previous_ending) {
+        visuals.push(h("figure", {className: "cond-card"},
+          h("img", {src: item.previous_ending, alt: `Scene ${item.number - 1} ending`}),
+          h("figcaption", {className: "mono"}, `Scene ${item.number - 1} ending`)));
+      } else if (item.first_image) {
+        visuals.push(h("figure", {className: "cond-card"},
+          h("img", {src: item.first_image.thumb || item.first_image.url, alt: "First frame"}),
+          h("figcaption", {className: "mono"}, "First frame")));
+      }
+      if (item.last_image) {
+        visuals.push(h("figure", {className: "cond-card"},
+          h("img", {src: item.last_image.thumb || item.last_image.url, alt: "Last frame"}),
+          h("figcaption", {className: "mono"}, "Last frame")));
+      }
+    }
+    const audios = (item.ref_audios || []).slice(0, 2);
+    const missingMedia = (item.mode === "First / last frame" && !visuals.length)
+      || (item.mode === "Reference media" && !visuals.length && !audios.length && !(item.ref_videos || []).length);
+    return h("div", {className: "cond-preview"},
+      h("div", {className: "cond-preview-head"},
+        h("span", {className: "cond-mode-pill mono"}, modeCode),
+        h("span", {className: "small"}, modeDesc)),
+      visuals.length
+        ? h("div", {className: `cond-grid count-${Math.min(visuals.length, 3)}`}, visuals)
+        : h("div", {className: "empty"},
+          h("strong", {}, "No take yet"),
+          h("span", {}, missingMedia
+            ? `Attach conditioning media for ${modeCode} in the Media tab before generating.`
+            : (state.boot.gpu ? "Review the prompt and generate this scene when ready." : "Prepare it here, then generate on the GPU endpoint."))),
+      audios.length ? h("div", {className: "cond-audios"}, audios.map((aud, i) => h("div", {className: "cond-audio-pill"},
+        h("span", {className: "mono"}, `<Audio ${i + 1}> ${aud.name}`),
+        h("audio", {src: aud.url, controls: true, preload: "none"})))) : null,
+      missingMedia ? button("Open Media tab", () => {
+        state.inspectorTab = "media";
+        renderInspector();
+      }, "btn sm quiet") : null);
   };
 
   const activeGenerate = () => (state.run?.active && state.run.kind === "generate" ? state.run : null);
@@ -1108,6 +1452,17 @@
     if (shown && !shown.missing) {
       choices.push(button("Inspect review →", openReviewTab, "btn sm quiet",
         {id: "inspect-take-review", title: "Open the Review & Score tab in the right inspector"}));
+    }
+    if (shown && shown.id === item.in_use && !shown.missing) {
+      const isApproved = Boolean(item.approved && item.approved_take === shown.id);
+      choices.push(button(isApproved ? "✓ Approved (Unlock)" : "Approve take", () => toggleApproveTake(shown),
+        isApproved ? "btn sm approved-btn" : "btn sm", {
+          id: "approve-take-btn",
+          disabled: busy,
+          title: isApproved
+            ? "Unlock this approved take so it can be replaced"
+            : "Mark this take as editorially approved and protect it from accidental replacement (shortcut: A)",
+        }));
     }
     if (shown && shown.id === item.in_use && item.state === "outdated" && !shown.missing) {
       const blockedByPrev = item.flow && item.previous_done === false;
@@ -1491,8 +1846,27 @@
     applyBoard(data, {keepInspector: true});
   };
 
+  const toggleApproveTake = async (take) => {
+    if (!take) return;
+    const item = scene();
+    const isApproved = Boolean(item.approved && item.approved_take === take.id);
+    const data = await act(
+      () => request("POST", sceneUrl("/approve"), {take_id: isApproved ? null : take.id}),
+      isApproved ? "Take approval unlocked." : `Approved Take ${take.number} for Scene ${item.number}.`,
+    );
+    if (data) applyBoard(data, {keepInspector: true});
+  };
+
   const useTake = async () => {
-    const data = await act(() => request("POST", sceneUrl("/use-take"), {take_id: shownTake().id}));
+    const item = scene();
+    const take = shownTake();
+    if (!take || take.id === item.in_use) return;
+    if (item.approved && !state.question) {
+      state.question = `Scene ${item.number}'s current take is approved. Unlock and switch to Take ${take.number}?`;
+      renderTakes();
+      return;
+    }
+    const data = await act(() => request("POST", sceneUrl("/use-take"), {take_id: take.id}));
     if (!data) return;
     state.question = data.question ? `Use this take for scene ${scene().number}? ${data.question}` : null;
     if (!data.question) state.previewTake = null;
@@ -1827,6 +2201,12 @@
     if (busy) {
       actions.push(h("div", {className: "run-status", role: "status", id: "run-status"}, run.status));
     }
+    actions.push(
+      button(state.compactTimeline ? "Expand timeline" : "Compact timeline", toggleCompactTimeline, "btn sm", {
+        id: "toggle-compact-timeline",
+        title: "Switch between compact and expanded filmstrip height",
+      }),
+    );
     $("strip-actions").replaceChildren(...actions);
   };
 
@@ -1839,9 +2219,9 @@
   };
 
   const playFullVideo = async () => {
-    if (!state.includeOutdated && (dirty.size || sending.size)) {
+    if (!state.includeOutdated && hasUnsavedChanges()) {
       const boardId = state.board.id;
-      await flush();
+      if (!(await ensureSaved("play full video"))) return;
       if (state.board.id !== boardId || $("editor").hidden) return;
     }
     const playlist = [];
@@ -2102,9 +2482,64 @@
       video));
   };
 
+  const applyLayoutPrefs = () => {
+    const filmstrip = document.querySelector(".filmstrip");
+    if (filmstrip) filmstrip.classList.toggle("is-compact", Boolean(state.compactTimeline));
+    const workarea = document.querySelector(".workarea");
+    if (workarea) {
+      workarea.style.setProperty("--inspector-width", `${Math.min(680, Math.max(340, state.inspectorWidth))}px`);
+      workarea.classList.toggle("is-focus-prompt", state.focusMode === "prompt" && !state.panel);
+      workarea.classList.toggle("is-cinema", state.focusMode === "cinema" && !state.panel);
+    }
+  };
+  const toggleCompactTimeline = () => {
+    state.compactTimeline = !state.compactTimeline;
+    persistent.set("h3-storyboard-timeline-compact", String(state.compactTimeline));
+    applyLayoutPrefs();
+    renderStripActions();
+    queueFit();
+  };
+  const toggleFocusMode = (mode) => {
+    state.focusMode = state.focusMode === mode ? null : mode;
+    applyLayoutPrefs();
+    renderStage();
+    renderInspector();
+    queueFit();
+  };
+  const initInspectorResizer = () => {
+    const resizer = $("inspector-resizer");
+    if (!resizer || resizer.dataset.bound) return;
+    resizer.dataset.bound = "true";
+    const setWidth = (px) => {
+      state.inspectorWidth = Math.min(680, Math.max(340, Math.round(px)));
+      persistent.set("h3-storyboard-inspector-width", String(state.inspectorWidth));
+      applyLayoutPrefs();
+    };
+    resizer.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      resizer.classList.add("is-dragging");
+      const startX = event.clientX;
+      const startWidth = state.inspectorWidth;
+      const onMove = (moveEvent) => setWidth(startWidth + (startX - moveEvent.clientX));
+      const onUp = () => {
+        resizer.classList.remove("is-dragging");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+    resizer.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowLeft") { setWidth(state.inspectorWidth + 24); event.preventDefault(); }
+      if (event.key === "ArrowRight") { setWidth(state.inspectorWidth - 24); event.preventDefault(); }
+    });
+  };
+
   // Moving between scenes -------------------------------------------------
   const select = (sceneId) => {
     if (sceneId === state.sceneId && !state.panel) return;
+    const insp = $("inspector");
+    if (insp && state.sceneId && !state.panel) state.sceneScrollPos.set(state.sceneId, insp.scrollTop);
     flush();
     state.sceneId = sceneId;
     resetSceneViewState();
@@ -2119,14 +2554,108 @@
     renderTopbar();
     renderStage();
     renderInspector();
+    if (insp) insp.scrollTop = state.sceneScrollPos.get(sceneId) || 0;
     revealSelectedFrame();
   };
+  const playBoundary = (index) => {
+    const list = scenes();
+    if (index <= 0 || index >= list.length) return;
+    const prev = list[index - 1];
+    const curr = list[index];
+    const prevTake = (prev.takes || []).find((t) => t.id === prev.in_use && !t.missing);
+    const currTake = (curr.takes || []).find((t) => t.id === (state.previewTake ?? curr.in_use) && !t.missing);
+    if (!prevTake?.video || !currTake?.video) {
+      toast(`Need active video takes on both Scene ${prev.number} and Scene ${curr.number} to preview the transition.`, true);
+      return;
+    }
+    closeFullVideo();
+    const status = h("span", {className: "mono small muted"},
+      `Boundary: Scene ${prev.number} → Scene ${curr.number} (${curr.flow ? `Flow · ${curr.overlap}f overlap` : "Fresh cut"})`);
+    const vPrev = h("video", {src: prevTake.video, preload: "auto", controls: true, playsInline: true});
+    const vCurr = h("video", {src: currTake.video, preload: "auto", controls: true, playsInline: true, hidden: true});
+    const currStart = curr.flow ? Number(currTake.preview_start || 0) : 0;
+    const startPlayback = () => {
+      vCurr.pause();
+      vCurr.hidden = true;
+      vPrev.hidden = false;
+      const beginPrev = () => {
+        const dur = Number.isFinite(vPrev.duration) ? vPrev.duration : 0;
+        vPrev.currentTime = Math.max(0, dur - 2.0);
+        vPrev.play().catch(() => {});
+      };
+      if (vPrev.readyState >= 1) beginPrev();
+      else vPrev.onloadedmetadata = beginPrev;
+    };
+    vPrev.onended = () => {
+      vPrev.hidden = true;
+      vCurr.hidden = false;
+      const beginCurr = () => {
+        vCurr.currentTime = currStart;
+        vCurr.play().catch(() => {});
+      };
+      if (vCurr.readyState >= 1) beginCurr();
+      else vCurr.onloadedmetadata = beginCurr;
+    };
+    vCurr.ontimeupdate = () => {
+      if (vCurr.currentTime >= currStart + 2.2) vCurr.pause();
+    };
+    $("full-video").replaceChildren(h("div", {className: "full-video", id: "boundary-player"},
+      h("div", {className: "row"},
+        status,
+        h("div", {className: "chips"},
+          button("Replay boundary", startPlayback, "btn sm quiet"),
+          button("Close", closeFullVideo, "btn sm"))),
+      vPrev, vCurr));
+    startPlayback();
+  };
+
+  const stepTake = (offset) => {
+    const item = scene();
+    const takes = item.takes || [];
+    if (takes.length < 2) return;
+    const currentId = state.previewTake ?? item.in_use;
+    const idx = Math.max(0, takes.findIndex((t) => t.id === currentId));
+    const next = takes[(idx + offset + takes.length) % takes.length];
+    if (!next) return;
+    state.previewTake = next.id === item.in_use ? null : next.id;
+    renderPreview();
+    renderTakes();
+  };
+
+  const toggleShortcutsHelp = () => {
+    toast("Shortcuts: ←/→ Scene · Space Play/Pause · ,/. Frame ±1 · [/] Take · A Approve · C Compare · B Boundary · F Cinema · Ctrl+S Save · Ctrl+Z Undo");
+  };
+
   const step = (offset) => {
     const next = scenes()[scenes().indexOf(scene()) + offset];
     if (next) select(next.id);
   };
   document.addEventListener("keydown", (event) => {
-    if (event.defaultPrevented || $("editor").hidden || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.defaultPrevented || $("editor").hidden) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+      const key = String(event.key || "").toLowerCase();
+      if (key === "s") {
+        event.preventDefault();
+        flush().then((res) => {
+          if (res.ok) toast("All changes saved.");
+          else toast(res.error || "Couldn't save changes.", true);
+        });
+        return;
+      }
+      if (key === "z" && !event.target.closest("input, textarea, select, [contenteditable]")) {
+        event.preventDefault();
+        if (event.shiftKey) redoEdit();
+        else undoEdit();
+        return;
+      }
+      if (key === "y" && !event.target.closest("input, textarea, select, [contenteditable]")) {
+        event.preventDefault();
+        redoEdit();
+        return;
+      }
+      return;
+    }
+    if (event.altKey) return;
     if (event.key === "Escape" && !$("library").open && !document.fullscreenElement) {
       const actions = $("scene-actions");
       if (state.panel) closePanel();
@@ -2137,14 +2666,141 @@
       event.preventDefault();
       return;
     }
-    if (event.target.closest("input, textarea, select, video, audio, dialog")) return;
-    if (event.key === "ArrowLeft") { step(-1); event.preventDefault(); }
-    if (event.key === "ArrowRight") { step(1); event.preventDefault(); }
+    if (event.target.closest("input, textarea, select, video, audio, dialog, [contenteditable]")) return;
+    const key = event.key;
+    if (key === "ArrowLeft") { step(-1); event.preventDefault(); return; }
+    if (key === "ArrowRight") { step(1); event.preventDefault(); return; }
+    if (key === " " && !event.target.closest("button, a, summary")) {
+      const video = $("preview")?.querySelector("video");
+      if (video) {
+        event.preventDefault();
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+      }
+      return;
+    }
+    if (key === "," || key === ".") {
+      const video = $("preview")?.querySelector("video");
+      if (video) {
+        event.preventDefault();
+        video.pause();
+        video.currentTime = Math.max(0, (video.currentTime || 0) + (key === "." ? 1 / 24 : -1 / 24));
+      }
+      return;
+    }
+    if (key === "[") { stepTake(-1); event.preventDefault(); return; }
+    if (key === "]") { stepTake(1); event.preventDefault(); return; }
+    if (key === "a" || key === "A") {
+      const shown = shownTake();
+      if (shown && shown.id === scene().in_use && !shown.missing) {
+        event.preventDefault();
+        toggleApproveTake(shown);
+      }
+      return;
+    }
+    if (key === "c" || key === "C") {
+      const item = scene();
+      const shown = shownTake();
+      const others = (item.takes || []).filter((t) => !t.missing && t.id !== shown?.id);
+      if (shown && !shown.missing && others.length) {
+        event.preventDefault();
+        state.compareTakeId = state.compareTakeId ? null : others[0].id;
+        renderPreview();
+        renderTakes();
+      }
+      return;
+    }
+    if (key === "f" || key === "F") { event.preventDefault(); toggleFocusMode("cinema"); return; }
+    if (key === "b" || key === "B") {
+      const idx = scenes().indexOf(scene());
+      if (idx > 0) { event.preventDefault(); playBoundary(idx); }
+      return;
+    }
+    if (key === "?") { event.preventDefault(); toggleShortcutsHelp(); }
   });
+
+  // Preflight & diagnostics -----------------------------------------------
+  const navigateDiagnostic = (diag) => {
+    if (!diag) return;
+    const panelTabs = new Set(["cast", "settings", "subtitles", "versions"]);
+    if (panelTabs.has(diag.tab) && !diag.scene_id) {
+      state.panel = diag.tab;
+      clearPanelState();
+      renderTopbar();
+      renderInspector();
+      return;
+    }
+    if (diag.scene_id && scenes().some((s) => s.id === diag.scene_id)) {
+      state.sceneId = diag.scene_id;
+      stored.set("h3-storyboard-scene", diag.scene_id);
+    }
+    state.panel = null;
+    clearPanelState();
+    const validSceneTabs = new Set(["prompt", "media", "timing", "review"]);
+    if (validSceneTabs.has(diag.tab)) state.inspectorTab = diag.tab;
+    renderTopbar();
+    renderStage();
+    renderInspector();
+    revealSelectedFrame();
+    if (state.inspectorTab === "prompt") {
+      const promptEl = $("scene-prompt");
+      if (promptEl) promptEl.focus();
+    }
+  };
+
+  const preflightPanel = () => {
+    const preflight = state.board.preflight || {ok: true, summary: {}, diagnostics: []};
+    const sum = preflight.summary || {};
+    const diags = preflight.diagnostics || [];
+    const blocking = diags.filter((d) => d.severity === "error");
+    const warnings = diags.filter((d) => d.severity === "warning");
+    const deps = diags.filter((d) => d.severity === "dependency");
+    const readyCount = Number(sum.ready || 0);
+
+    const renderGroup = (title, items, badgeClass, actionLabel) => {
+      if (!items.length) return null;
+      return h("div", {className: "preflight-group"},
+        h("h3", {className: `preflight-group-title ${badgeClass}`}, `${title} (${items.length})`),
+        h("div", {className: "preflight-list"}, items.map((d) => h("button", {
+          type: "button",
+          className: `preflight-item is-${d.severity}`,
+          onclick: () => navigateDiagnostic(d),
+        },
+          h("span", {className: "preflight-scene mono"}, d.scene_number ? `Scene ${String(d.scene_number).padStart(2, "0")}` : "Board"),
+          h("span", {className: "preflight-msg"}, d.message),
+          h("span", {className: "preflight-action"}, `${actionLabel} →`)))));
+    };
+
+    return [
+      h("div", {className: "row"},
+        h("h2", {}, "Production preflight"),
+        h("div", {className: "chips"},
+          button("Run again", refreshBoard, "btn sm"),
+          button("Close", closePanel, "btn sm"))),
+      h("div", {className: "preflight-summary"},
+        h("div", {className: "preflight-stat"}, h("strong", {className: "mono"}, String(sum.total_scenes ?? scenes().length)), h("span", {}, "scenes")),
+        h("div", {className: "preflight-stat is-done"}, h("strong", {className: "mono"}, String(sum.done ?? state.board.done ?? 0)), h("span", {}, "done")),
+        h("div", {className: "preflight-stat is-ready"}, h("strong", {className: "mono"}, String(readyCount)), h("span", {}, "ready")),
+        h("div", {className: "preflight-stat is-error"}, h("strong", {className: "mono"}, String(blocking.length)), h("span", {}, "blocking")),
+        h("div", {className: "preflight-stat is-warn"}, h("strong", {className: "mono"}, String(warnings.length)), h("span", {}, "warnings"))),
+      blocking.length || warnings.length || deps.length
+        ? h("div", {className: "column", style: "gap:12px"},
+          renderGroup("Blocking", blocking, "is-error", "Fix"),
+          renderGroup("Warnings", warnings, "is-warn", "Review"),
+          renderGroup("Dependencies", deps, "is-dep", "Inspect"))
+        : h("div", {className: "ready"}, "All checks passed. No blocking issues or warnings detected."),
+      state.boot.gpu && readyCount > 0 ? h("div", {className: "row", style: "margin-top:8px"},
+        button(`Generate ${readyCount} ready scene${readyCount === 1 ? "" : "s"}`, () => {
+          closePanel();
+          startGeneration({action: "remaining"});
+        }, "btn primary")) : null,
+    ];
+  };
 
   // The inspector ---------------------------------------------------------
   const renderInspector = () => {
     const panels = {
+      preflight: preflightPanel,
       cast: castPanel, versions: versionsPanel, settings: settingsPanel,
       auto: autoPanel, subtitles: subtitlesStudioPanel,
     };
@@ -2175,9 +2831,32 @@
     if (fit && item.video) fit.replaceWith(fitPreview(item));
   };
 
-  const checklist = (item) => (item.issues.length
-    ? h("div", {className: "needs", id: "checklist"}, h("ul", {}, item.issues.map((issue) => h("li", {}, issue))))
-    : h("div", {className: "ready", id: "checklist"}, item.kind === "media" ? "Ready to prepare." : "Ready to generate."));
+  const checklist = (item) => {
+    const diags = Array.isArray(item.diagnostics) ? item.diagnostics : [];
+    const errors = diags.filter((d) => d.severity === "error");
+    const deps = diags.filter((d) => d.severity === "dependency");
+    const warnings = diags.filter((d) => d.severity === "warning");
+    if (errors.length || deps.length || item.issues.length) {
+      const list = (errors.length || deps.length)
+        ? [...errors, ...deps].map((d) => h("li", {},
+          h("button", {type: "button", className: "diag-inline-link", onclick: () => navigateDiagnostic(d)}, d.message)))
+        : item.issues.map((issue) => h("li", {}, issue));
+      return h("div", {className: "needs", id: "checklist"},
+        h("ul", {}, list),
+        warnings.length ? h("div", {className: "diag-warn-count small muted"},
+          `${warnings.length} advisory warning${warnings.length === 1 ? "" : "s"} — `,
+          h("button", {type: "button", className: "diag-inline-link", onclick: () => {
+            state.panel = "preflight"; renderTopbar(); renderInspector();
+          }}, "View preflight")) : null);
+    }
+    return h("div", {className: "ready", id: "checklist"},
+      item.kind === "media" ? "Ready to prepare." : "Ready to generate.",
+      warnings.length ? h("span", {className: "diag-warn-inline"},
+        ` · ${warnings.length} warning${warnings.length === 1 ? "" : "s"} `,
+        h("button", {type: "button", className: "diag-inline-link", onclick: () => {
+          state.panel = "preflight"; renderTopbar(); renderInspector();
+        }}, "(review)")) : null);
+  };
 
   const escapeHtml = (text) => text.replace(/[&<>"]/g, (ch) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[ch]);
   const PROMPT_TOKEN = /(<d\b[^>]*>[\s\S]*?<\/d>|<\/?d\b[^>]*>)|(^[\t ]*[^\s:：<>[\]{}|][^:：<>[\]{}|\n]{0,47}?[\t ]*[:：])|(<(?:Picture|Video)\s+\d+>)|(<Audio\s+\d+>)|(<\|[^|]*\|>|<[^>\n]*>)|(\[[^\]\n]*\])|(\{[^{}\n]*\})/gim;
@@ -2306,34 +2985,159 @@
       }
     }, ...attributes}));
 
-  const choose = async (fields) => {
-    const url = sceneUrl();  // Taken first: the selection can move during the wait.
+  const downstreamDoneScenes = (sceneId) => {
+    const list = scenes();
+    const idx = list.findIndex((item) => item.id === sceneId);
+    if (idx < 0) return [];
+    const affected = [];
+    for (let i = idx + 1; i < list.length; i += 1) {
+      if (!list[i].flow) break;
+      if (list[i].state === "done") affected.push(list[i].number);
+    }
+    return affected;
+  };
+  const executeChoose = async (sceneId, fields) => {
+    state.pendingImpact = null;
+    const url = boardUrl(`/scenes/${sceneId}`);
     await flush();
     const data = await act(() => request("PATCH", url, fields));
-    if (data) applyBoard(data);
+    if (data) { applyBoard(data); return true; }
+    return false;
+  };
+  const choose = async (fields) => {
+    const item = scene();
+    const structural = ["link", "mode", "cast"].some((k) => k in fields);
+    if (structural && item.state === "done") {
+      const affected = downstreamDoneScenes(item.id);
+      if (affected.length > 0) {
+        state.pendingImpact = {sceneId: item.id, fields, affected};
+        renderStage();
+        return;
+      }
+    }
+    await executeChoose(item.id, fields);
+  };
+
+  const promptTokenCandidates = (item) => {
+    const out = [];
+    if (item.mode === "Reference media") {
+      (item.pictures || []).forEach((pic, idx) => {
+        const num = idx + 1;
+        out.push({token: `<Picture ${num}>`, label: pic.tag || pic.name || `Picture ${num}`, thumb: pic.thumb || pic.url, kind: "Picture"});
+      });
+    } else if (item.mode === "First / last frame") {
+      let n = 0;
+      if (item.first_image && !item.flow) {
+        n += 1;
+        out.push({token: `<Picture ${n}>`, label: "First frame", thumb: item.first_image.thumb || item.first_image.url, kind: "Picture"});
+      }
+      if (item.last_image) {
+        n += 1;
+        out.push({token: `<Picture ${n}>`, label: "Last frame", thumb: item.last_image.thumb || item.last_image.url, kind: "Picture"});
+      }
+    }
+    (item.ref_audios || []).forEach((aud, idx) => {
+      out.push({token: `<Audio ${idx + 1}>`, label: aud.name || `Audio ${idx + 1}`, kind: "Audio"});
+    });
+    (item.ref_videos || []).forEach((vid, idx) => {
+      out.push({token: `<Video ${idx + 1}>`, label: vid.name || `Video ${idx + 1}`, kind: "Video"});
+    });
+    out.push({token: "<d></d>", label: "Spoken dialogue", kind: "Syntax"});
+    return out;
   };
 
   const promptField = (item) => {
     const mirror = h("div", {className: "prompt-mirror", id: "prompt-mirror", "aria-hidden": "true"});
     mirror.innerHTML = highlightPrompt(item.prompt ?? "");
+    const menu = h("div", {className: "prompt-autocomplete", id: "prompt-autocomplete", role: "listbox", hidden: true});
+    let activeIdx = 0;
+    let currentMatches = [];
+    let triggerStart = -1;
+
+    const closeMenu = () => {
+      menu.hidden = true;
+      currentMatches = [];
+      triggerStart = -1;
+    };
+    const applyToken = (candidate) => {
+      const val = textarea.value;
+      const caret = textarea.selectionStart ?? val.length;
+      const start = triggerStart >= 0 ? triggerStart : caret;
+      const next = val.slice(0, start) + candidate.token + val.slice(caret);
+      textarea.value = next;
+      const nextPos = candidate.token === "<d></d>" ? start + 3 : start + candidate.token.length;
+      textarea.setSelectionRange?.(nextPos, nextPos);
+      edit("prompt", next);
+      mirror.innerHTML = highlightPrompt(next);
+      closeMenu();
+      textarea.focus();
+    };
+    const renderMenu = () => {
+      if (!currentMatches.length) { closeMenu(); return; }
+      menu.hidden = false;
+      menu.replaceChildren(...currentMatches.map((cand, idx) => h("button", {
+        type: "button",
+        role: "option",
+        className: `prompt-ac-item${idx === activeIdx ? " is-active" : ""}`,
+        "aria-selected": String(idx === activeIdx),
+        onmousedown: (event) => { event.preventDefault(); applyToken(cand); },
+      },
+        cand.thumb ? h("img", {className: "prompt-ac-thumb", src: cand.thumb, alt: ""}) : h("span", {className: "prompt-ac-kind mono"}, cand.kind),
+        h("span", {className: "prompt-ac-tok mono"}, cand.token),
+        h("span", {className: "prompt-ac-label muted"}, cand.label))));
+    };
+    const updateAutocomplete = () => {
+      const val = textarea.value;
+      const caret = textarea.selectionStart ?? val.length;
+      const before = val.slice(0, caret);
+      const match = before.match(/<([A-Za-z0-9 ]{0,14})$/);
+      if (!match) { closeMenu(); return; }
+      triggerStart = caret - match[0].length;
+      const query = match[1].trim().toLowerCase();
+      const all = promptTokenCandidates(scene());
+      currentMatches = all.filter((c) => !query || c.token.toLowerCase().includes(query) || c.label.toLowerCase().includes(query));
+      activeIdx = 0;
+      renderMenu();
+    };
+
     const textarea = h("textarea", {
       id: "scene-prompt",
       rows: 9,
       value: item.prompt ?? "",
-      placeholder: "Describe what happens, the camera and the sound.",
+      placeholder: "Describe what happens, the camera and the sound. Type < to insert references.",
       oninput: (event) => {
         edit("prompt", event.target.value);
         mirror.innerHTML = highlightPrompt(event.target.value);
         mirror.scrollTop = event.target.scrollTop;
         mirror.scrollLeft = event.target.scrollLeft;
+        updateAutocomplete();
       },
+      onkeydown: (event) => {
+        if (menu.hidden || !currentMatches.length) return;
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          activeIdx = (activeIdx + 1) % currentMatches.length;
+          renderMenu();
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          activeIdx = (activeIdx - 1 + currentMatches.length) % currentMatches.length;
+          renderMenu();
+        } else if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          applyToken(currentMatches[activeIdx]);
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          closeMenu();
+        }
+      },
+      onblur: () => { setTimeout(closeMenu, 120); },
       onscroll: (event) => {
         mirror.scrollTop = event.target.scrollTop;
         mirror.scrollLeft = event.target.scrollLeft;
       },
     });
-    return h("div", {className: "field"}, h("label", {htmlFor: "scene-prompt"}, "Prompt"),
-      h("div", {className: "prompt-editor"}, mirror, textarea));
+    return h("div", {className: "field prompt-field-wrap"}, h("label", {htmlFor: "scene-prompt"}, "Prompt"),
+      h("div", {className: "prompt-editor"}, mirror, textarea), menu);
   };
 
   const timingMeterSummary = (item) => {
@@ -2414,7 +3218,11 @@
             event.preventDefault();
             activateTab(tabs[next][0]);
           },
-        }, label))));
+        }, label))),
+      button(state.focusMode === "prompt" ? "Exit focus" : "Focus", () => toggleFocusMode("prompt"), "btn sm", {
+        id: "toggle-focus-prompt",
+        title: "Expand inspector for focused prompt editing",
+      }));
 
     const titleField = textField("Scene title", "title", {maxLength: 120});
 
@@ -2433,7 +3241,12 @@
             h("div", {className: "segmented three"},
               chip("Text", item.mode === "Text to video", () => choose({mode: "Text to video"})),
               chip(item.flow ? "Last frame" : "Frames", item.mode === "First / last frame", () => choose({mode: "First / last frame"})),
-              chip(item.flow ? "References ★" : "References", item.mode === "Reference media", () => choose({mode: "Reference media"})))),
+              chip(item.flow ? "References ★" : "References", item.mode === "Reference media", () => choose({mode: "Reference media"}))),
+            (() => {
+              const [code, desc] = effectiveModeInfo(item);
+              return h("div", {className: "mode-explain small muted"},
+                h("strong", {className: "mono"}, code), ` — ${desc}`);
+            })()),
           h("fieldset", {},
             h("div", {className: "inspector-config-head"},
               h("legend", {}, "Silent acting"),
@@ -3266,7 +4079,7 @@
 
   // Long work -------------------------------------------------------------
   const startGeneration = async (body) => {
-    await flush();
+    if (!(await ensureSaved("generate"))) return;
     const data = await act(() => request("POST", boardUrl("/generate"), body));
     if (data) followRun(data.run, {started: true});
     renderStage();
@@ -3274,7 +4087,7 @@
     renderStripActions();
   };
   const joinPreview = async () => {
-    await flush();
+    if (!(await ensureSaved("render preview"))) return;
     const data = await act(() => request("POST", boardUrl("/join"), {
       include_outdated: state.includeOutdated,
       export: false,
@@ -3285,11 +4098,35 @@
     }
     renderStripActions();
   };
-  const exportToMedia = async () => {
-    await flush();
+  const exportToMedia = async ({confirmed = false} = {}) => {
+    if (!(await ensureSaved("export"))) return;
+    const allScenes = scenes();
+    const missing = allScenes.filter((item) => {
+      const tk = (item.takes || []).find((t) => t.id === item.in_use);
+      return !tk || tk.missing;
+    });
+    if (missing.length) {
+      toast(`Cannot export: ${missing.length} scene(s) are missing active video media (Scene ${missing.map((s) => s.number).join(", ")}).`, true);
+      return;
+    }
+    const outdated = allScenes.filter((item) => item.state === "outdated");
+    if (outdated.length && !confirmed) {
+      const [w, hVal] = state.board.canvas || [0, 0];
+      state.confirmExport = {
+        canvas: w && hVal ? `${w}×${hVal}` : "default",
+        total: state.board.total || "",
+        totalScenes: allScenes.length,
+        subtitled: subtitleTakes().length,
+        outdatedCount: outdated.length,
+        outdatedLabels: outdated.map((s) => `Scene ${s.number}`).join(", "),
+      };
+      renderStage();
+      return;
+    }
+    state.confirmExport = null;
     const hasSubtitles = subtitleTakes().length > 0;
     const data = await act(() => request("POST", boardUrl("/join"), {
-      include_outdated: state.includeOutdated,
+      include_outdated: outdated.length > 0 ? true : state.includeOutdated,
       export: true,
       burn_subtitles: state.burnSubtitles && hasSubtitles,
       ...(hasSubtitles ? {
@@ -3298,6 +4135,7 @@
       ...(state.exportTranslation && hasSubtitles ? {translation: translationOptions()} : {}),
     }));
     if (data) followRun(data.run, {started: true});
+    renderStage();
     renderStripActions();
   };
   const startSubtitles = async (force = false, target = null) => {
@@ -3396,7 +4234,7 @@
     toast(`Auto render finished: ${parts.join(", ")}.`, Boolean(count("failed") || auto.error));
   };
   const startAuto = async (options = {}) => {
-    await flush();
+    if (!(await ensureSaved("start auto render"))) return;
     const ids = state.autoBoards.filter((board) => state.autoSelected.has(board.id)).map((board) => board.id);
     const data = await act(() => request("POST", `${API}/auto`, {ids, ...options}), "Auto render started.");
     if (!data) return;
@@ -3412,7 +4250,7 @@
     followAuto(data.auto, {render: true});
   };
   const resumeAuto = async () => {
-    await flush();
+    if (!(await ensureSaved("resume auto render"))) return;
     const data = await act(() => request("POST", `${API}/auto/resume`), "Resumed auto render.");
     if (!data) return;
     followAuto(data.auto, {render: true});
@@ -3637,6 +4475,9 @@
     state.reviewTimer = null;
     state.run = null;
     state.board = data;
+    state.undoStack = [];
+    state.redoStack = [];
+    checkDraftRecovery(data);
     state.previewKey = null;
     state.stripKey = null;
     state.topbarKey = null;
@@ -3653,6 +4494,8 @@
     followRun(data.run ?? null);
     $("start").hidden = true;
     $("editor").hidden = false;
+    applyLayoutPrefs();
+    initInspectorResizer();
     render();
     revealSelectedFrame();
   };
@@ -3738,7 +4581,7 @@
     subtitlesStudioPanel, writerForm, settingsPanel,
   } = globalThis.H3StoryboardPanels.createStoryboardPanels({
     state, h, $, button, chip, toast, stored, act, request, boardUrl,
-    scenes, scene, closePanel, applyBoard, adoptBoard, flush, dirty,
+    scenes, scene, closePanel, applyBoard, adoptBoard, flush, ensureSaved, dirty,
     openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
     projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
     renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,

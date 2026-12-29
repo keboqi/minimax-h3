@@ -943,6 +943,21 @@ class StoryboardService:
                 board["queue"] = [sid for sid in board["queue"] if sid != scene_id]
         return self.change(owner, storyboard_id, edit)[0]
 
+    def set_approved_take(self, owner, storyboard_id, scene_id, take_id: str | None):
+        """Mark a take as editorially approved (or pass None to unlock)."""
+        def edit(board):
+            index = self.scene_index(board, scene_id)
+            scene = board["scenes"][index]
+            if take_id is None:
+                scene.pop("approved_take", None)
+                return
+            if take_id not in scene["takes"]:
+                raise H3Error("That take belongs to another scene.")
+            if take_id not in board["takes"]:
+                raise H3Error("That take is no longer available.")
+            scene["approved_take"] = take_id
+        return self.change(owner, storyboard_id, edit)[0]
+
     def save_subtitles(self, owner, storyboard_id, take_id, lines, *, error=None):
         def edit(board):
             take = board["takes"].get(take_id)

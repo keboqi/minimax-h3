@@ -738,6 +738,83 @@ class StoryboardWorkshopSkillTests(unittest.TestCase):
             self.assertEqual(iso_ss_rt.outputs_dir, (iso / "outputs").resolve())
             self.assertEqual(iso_ss_store.database, (iso / "state" / "workspace.sqlite3").resolve())
 
+    def test_shared_validation_json_and_outdated_reasons(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from h3_app import storyboard as sb
+
+        store, runtime, service = ss._make_runtime(self.root)
+        board_id = service.create("owner", "Validation Board", sb.make_profile(sb.request_defaults(), sb.request_defaults()))
+        service.sync("owner", board_id, [
+            {"key": "s1", "title": "One", "prompt": "Uses <Picture 4> with no pics", "seconds": 6, "link": sb.CUT, "mode": sb.TEXT, "cast": []},
+        ], cast=[])
+        board = service.load("owner", board_id)
+        report = sb.validate_board(board, allow_draft_prompts=True, check_files=False)
+        self.assertFalse(report["ok"])
+        codes = {d["code"] for d in report["diagnostics"]}
+        self.assertIn("REFERENCE_SLOT_MISSING", codes)
+
+        # CLI validate --json outputs the same structured diagnostic
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                ss.main(["validate", "--workspace", str(self.root), "--project", board_id, "--allow-draft-prompts", "--json"])
+        self.assertEqual(ctx.exception.code, 1)
+        parsed = json.loads(buf.getvalue())
+        self.assertFalse(parsed["ok"])
+        self.assertIn("REFERENCE_SLOT_MISSING", {d["code"] for d in parsed["diagnostics"]})
+
+        # Outdated reasons explain prompt & duration drift
+        board["takes"]["t1"] = {
+            "id": "t1",
+            "video": str(self.root / "v1.mp4"),
+            "inputs": {**sb.scene_inputs(board, 0), "prompt": "Different prompt", "seconds": 8},
+        }
+        board["scenes"][0]["takes"] = ["t1"]
+        board["scenes"][0]["in_use"] = "t1"
+        reasons = sb.outdated_reasons(board, 0)
+        self.assertTrue(any("Prompt" in r for r in reasons))
+        self.assertTrue(any("Duration" in r for r in reasons))
+
+    def test_continuity_audit_splits_across_missing_takes(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from h3_app import storyboard as sb
+
+        store, runtime, service = ss._make_runtime(self.root)
+        board_id = service.create("owner", "Continuity Gap", sb.make_profile(sb.request_defaults(), sb.request_defaults()))
+        service.sync("owner", board_id, [
+            {"key": "s1", "title": "One", "prompt": "First", "seconds": 5, "link": sb.CUT, "mode": sb.TEXT, "cast": []},
+            {"key": "s2", "title": "Two", "prompt": "Second", "seconds": 5, "link": sb.FLOW, "mode": sb.TEXT, "cast": []},
+            {"key": "s3", "title": "Three", "prompt": "Third", "seconds": 5, "link": sb.CUT, "mode": sb.TEXT, "cast": []},
+        ], cast=[])
+        v1 = self.root / "v1.mp4"
+        v3 = self.root / "v3.mp4"
+        v1.write_bytes(b"fake1")
+        v3.write_bytes(b"fake3")
+
+        def attach(board):
+            board["takes"]["t1"] = {"id": "t1", "video": str(v1), "inputs": sb.scene_inputs(board, 0)}
+            board["scenes"][0]["takes"] = ["t1"]
+            board["scenes"][0]["in_use"] = "t1"
+            board["takes"]["t3"] = {"id": "t3", "video": str(v3), "inputs": sb.scene_inputs(board, 2)}
+            board["scenes"][2]["takes"] = ["t3"]
+            board["scenes"][2]["in_use"] = "t3"
+
+        service.change("owner", board_id, attach)
+        buf = io.StringIO()
+        with patch("h3_app.take_review.audit_storyboard_continuity") as mock_audit, redirect_stdout(buf):
+            rc = ss.main(["review", "--workspace", str(self.root), "--project", board_id, "--action", "continuity"])
+        self.assertEqual(rc, 0)
+        mock_audit.assert_not_called()
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["pairs"], [])
+        self.assertEqual(len(report["unverified_boundaries"]), 2)
+        self.assertEqual(
+            [(b["from_scene"], b["to_scene"]) for b in report["unverified_boundaries"]],
+            [(1, 2), (2, 3)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

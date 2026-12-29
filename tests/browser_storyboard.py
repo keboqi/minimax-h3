@@ -71,7 +71,8 @@ def check(context, url):
     page.get_by_label("Name", exact=True).fill("Started here")
     page.get_by_role("button", name="Create storyboard").click()
     expect(page.locator("#scene-heading")).to_contain_text("Scene 1")
-    subtitles = page.get_by_role("button", name="Generate word-aligned subtitles")
+    page.get_by_role("button", name="Subtitles", exact=True).click()
+    subtitles = page.locator("#inspector").get_by_role("button", name=re.compile(r"Transcribe|subtitle", re.I)).first
     expect(subtitles).to_be_disabled()
     page.get_by_role("button", name="Settings", exact=True).click()
     auto_subtitles = page.get_by_role("checkbox", name="Automatically generate word-aligned subtitles after each take")
@@ -96,9 +97,8 @@ def check(context, url):
     picker.select_option(label="Board 0")
     expect(page.locator("#strip .frame")).to_have_count(8)
     stage_top = page.locator("main").bounding_box()["y"]
-    for region in ("Filmstrip", "Subtitles"):
-        bounds = page.get_by_role("region", name=region, exact=True).bounding_box()
-        assert bounds["y"] + bounds["height"] <= stage_top
+    filmstrip_bounds = page.get_by_role("region", name="Filmstrip", exact=True).bounding_box()
+    assert filmstrip_bounds["y"] + filmstrip_bounds["height"] <= stage_top
     actions = page.get_by_text("Scene actions", exact=True)
     duplicate = page.get_by_role("button", name="Duplicate scene")
     expect(duplicate).to_be_hidden()

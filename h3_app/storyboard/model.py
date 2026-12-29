@@ -315,6 +315,57 @@ def affected_by(board: dict[str, Any], index: int) -> list[int]:
     return affected
 
 
+def outdated_reasons(board: dict[str, Any], index: int, states: list[str] | None = None) -> list[str]:
+    """Human-readable list of what changed since this scene's active take was generated."""
+    scene = board["scenes"][index]
+    take = active_take(board, scene)
+    if take is None:
+        return []
+    st = states if states is not None else scene_states(board)
+    if st[index] != OUTDATED:
+        return []
+    old = take.get("inputs") or {}
+    cur = scene_inputs(board, index)
+    reasons: list[str] = []
+    if is_media(scene):
+        if old.get("video") != cur.get("video"):
+            reasons.append("Source video clip changed")
+        if old.get("in") != cur.get("in") or old.get("out") != cur.get("out"):
+            reasons.append(f"Trim range changed (was {old.get('in')}s–{old.get('out')}s, now {cur.get('in')}s–{cur.get('out')}s)")
+        if old.get("fit") != cur.get("fit"):
+            reasons.append(f"Fit mode changed (was {old.get('fit')}, now {cur.get('fit')})")
+        if old.get("size") != cur.get("size"):
+            reasons.append("Storyboard resolution changed")
+        return reasons or ["Clip settings changed since preparation"]
+    if old.get("prompt") != cur.get("prompt"):
+        reasons.append("Prompt text changed")
+    if old.get("seconds") != cur.get("seconds"):
+        reasons.append(f"Duration changed (was {old.get('seconds')}s, now {cur.get('seconds')}s)")
+    if old.get("mode") != cur.get("mode"):
+        reasons.append(f"Conditioning mode changed (was {old.get('mode')}, now {cur.get('mode')})")
+    if old.get("cast") != cur.get("cast"):
+        reasons.append("Cast selection or portrait changed")
+    if old.get("first_image") != cur.get("first_image") or old.get("last_image") != cur.get("last_image"):
+        reasons.append("First or last frame image changed")
+    if old.get("ref_images") != cur.get("ref_images"):
+        reasons.append("Reference images changed")
+    if old.get("ref_videos") != cur.get("ref_videos") or old.get("ref_audios") != cur.get("ref_audios"):
+        reasons.append("Reference video or audio changed")
+    if bool(old.get("silent_acting")) != bool(cur.get("silent_acting")) or (
+        bool(cur.get("silent_acting")) and old.get("silent_acting_strength") != cur.get("silent_acting_strength")
+    ):
+        reasons.append("Silent acting setting changed")
+    if old.get("flow") != cur.get("flow") or old.get("overlap") != cur.get("overlap"):
+        reasons.append("Scene link (flow/cut) or overlap changed")
+    if old.get("source_take") != cur.get("source_take"):
+        reasons.append(f"Previous scene (Scene {index}) active take changed")
+    elif flows_from_previous(board, index) and st[index - 1] != DONE:
+        reasons.append(f"Previous scene (Scene {index}) is not up to date")
+    if old.get("profile") != cur.get("profile"):
+        reasons.append("Storyboard H3 settings or resolution changed")
+    return reasons or ["Scene inputs changed since this take was generated"]
+
+
 def overlap_seconds(frames: int) -> float:
     return int(frames) / FPS
 

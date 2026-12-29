@@ -2180,3 +2180,82 @@ test("subtitle preview reuses lines and ignores late responses from another take
   syncPreviewOverlayNow();
   assert.equal(frame.lines[0].text, "こんにちは");
 });
+
+test("failed PATCH 503 blocks POST /generate and retains unsaved edit", async () => {
+  const calls = [];
+  const toasts = [];
+  const nodeStub = (id = "") => ({
+    id, style: {}, children: [], textContent: "", className: "", hidden: false,
+    replaceChildren(...n) { this.children = n; },
+    setAttribute() {}, addEventListener() {}, append(...n) { this.children.push(...n); },
+    querySelector: () => null, querySelectorAll: () => [],
+    classList: {toggle() {}, add() {}, remove() {}},
+  });
+  const nodes = {};
+  const getNode = (id) => (nodes[id] ||= nodeStub(id));
+  const context = pageContext({
+    setTimeout: () => 1, clearTimeout() {},
+    H3PageCommon: {
+      $: getNode,
+      createToast: () => ({toast: (msg, err) => toasts.push({msg, err})}),
+      createClient: () => ({
+        request: async (method, url, body) => {
+          calls.push({method, url, body});
+          if (method === "PATCH") {
+            const err = new Error("Service Unavailable");
+            err.status = 503;
+            throw err;
+          }
+          return {run: {active: true, kind: "generate"}};
+        },
+      }),
+    },
+    document: {addEventListener() {}, createElementNS: () => nodeStub(), querySelector: () => null, querySelectorAll: () => []},
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, edit, startGeneration, exportToMedia};\n})();"), context);
+  const {state, edit, startGeneration} = context.page;
+  state.boot = {gpu: true, boards: [{id: "b1", name: "Film"}], seconds: [2, 15]};
+  state.board = {
+    id: "b1", name: "Film", total: "0:08", done: 1, pending: 0, queue: [], cast: [], versions: [], canvas: [1280, 720],
+    scenes: [{
+      id: "s1", number: 1, title: "Opening", prompt: "Old prompt", seconds: 8, kind: "generated",
+      mode: "Text to video", runs_as: "Text to video", state: "outdated", state_label: "Outdated",
+      issues: [], diagnostics: [], takes: [{id: "t1", number: 1, video: "/v1.mp4", missing: false}], in_use: "t1",
+      pictures: [], ref_images: [], ref_videos: [], ref_audios: [],
+    }],
+  };
+  state.sceneId = "s1";
+
+  edit("prompt", "New unsaved prompt");
+  await startGeneration({action: "scene", scene_id: "s1"});
+  assert.equal(calls.filter((c) => c.url.endsWith("/generate")).length, 0, "POST /generate must be blocked when PATCH 503 fails");
+  assert.equal(state.saveStatus, "offline");
+  assert.equal(state.board.scenes[0].prompt, "New unsaved prompt");
+  assert.ok(toasts.some((t) => t.err && t.msg.includes("Cannot generate")));
+
+  // Verify exportToMedia requires explicit confirmation when outdated scenes exist
+  const context2 = pageContext({
+    setTimeout: () => 1, clearTimeout() {},
+    H3PageCommon: {
+      $: getNode,
+      createToast: () => ({toast: (msg, err) => toasts.push({msg, err})}),
+      createClient: () => ({
+        request: async (method, url, body) => {
+          calls.push({method, url, body});
+          return {run: {active: true, kind: "export"}};
+        },
+      }),
+    },
+    document: {addEventListener() {}, createElementNS: () => nodeStub(), querySelector: () => null, querySelectorAll: () => []},
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, exportToMedia};\n})();"), context2);
+  context2.page.state.boot = state.boot;
+  context2.page.state.board = state.board;
+  context2.page.state.sceneId = "s1";
+  context2.page.state.previewKey = "t1";
+  await context2.page.exportToMedia();
+  assert.ok(context2.page.state.confirmExport, "exportToMedia must prompt for confirmation when outdated scenes exist");
+  assert.equal(calls.filter((c) => c.url.endsWith("/join")).length, 0, "POST /join must wait for explicit confirmation");
+});

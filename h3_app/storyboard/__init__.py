@@ -42,6 +42,7 @@ from .model import (
     new_scene,
     new_seconds,
     next_runnable,
+    outdated_reasons,
     own_issues,
     pending_scenes,
     picture_tags,
@@ -59,16 +60,17 @@ from .model import (
     video_range,
 )
 from .service import StoryboardService
+from .validation import effective_scene_spec, validate_board
 
 __all__ = [
     "CUT", "DEFAULTED_FIELDS", "DONE", "DRAFT", "FLOW", "FRAMES", "MAX_REFERENCE_AUDIOS",
     "MAX_REFERENCE_IMAGES", "MAX_REFERENCE_VIDEOS", "MEDIA_FIELDS", "MODES", "OUTDATED", "OVERLAP_FRAMES",
     "PROFILE_FIELDS", "REFERENCES", "SCENE_SECONDS", "STATE_NAMES", "StoryboardService", "TEXT",
     "affected_by", "cast_count", "check_scene", "flows_from_previous", "make_profile", "media_paths",
-    "new_id", "new_scene", "new_seconds", "next_runnable", "own_issues", "pending_scenes", "picture_tags",
+    "new_id", "new_scene", "new_seconds", "next_runnable", "outdated_reasons", "own_issues", "pending_scenes", "picture_tags",
     "profile_summary", "request_defaults", "runnable_scenes", "runs_as", "scene_inputs", "scene_issues", "scene_media", "scene_request_values",
     "scene_states", "title_from", "total_seconds",
     "CROP", "FITS", "MANUAL_TAKE_SOURCES", "MEDIA", "RESIZE", "TAIL_FRAMES", "VIDEO_FROM_MEDIA",
-    "active_take", "canvas", "is_imported_take", "is_media", "is_waiting",
-    "new_media_scene", "video_range",
+    "active_take", "canvas", "effective_scene_spec", "is_imported_take", "is_media", "is_waiting",
+    "new_media_scene", "validate_board", "video_range",
 ]

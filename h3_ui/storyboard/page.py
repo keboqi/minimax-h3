@@ -881,6 +881,16 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         board = handlers.service.mark_take_current(owner, storyboard_id, scene_id, take_id)
         return payload(owner, storyboard_id, board=board)
 
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/approve", include_in_schema=False)
+    @guarded
+    def approve_take(storyboard_id: str, scene_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        take_id = body.get("take_id")
+        if take_id is not None and not isinstance(take_id, str):
+            raise H3Error("take_id must be a take identifier or null.")
+        board = handlers.service.set_approved_take(owner, storyboard_id, scene_id, take_id)
+        return payload(owner, storyboard_id, board=board)
+
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/use-take", include_in_schema=False)
     @guarded
     def use_take(storyboard_id: str, scene_id: str, request: Request, body: dict = Body(...)):

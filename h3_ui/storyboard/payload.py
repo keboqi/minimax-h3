@@ -139,13 +139,15 @@ def _previous_ending_url(storyboard_id: str, scene_id: str, prev_take_id: str) -
             + urlencode({"take": prev_take_id}))
 
 
-def _scene(storyboard_id, board, index, states, continuations, *, start_seconds: float, added_raw: float, can_reshape: bool) -> dict[str, Any]:
+def _scene(storyboard_id, board, index, states, continuations, *, start_seconds: float, added_raw: float,
+           can_reshape: bool, diagnostics: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     scene = board["scenes"][index]
     media = sb.scene_media(scene)
     flow = sb.flows_from_previous(board, index)
     state = states[index]
     issues = sb.scene_issues(board, index, states)
     own = [issue for issue in issues if not sb.is_waiting(issue)]
+    spec = sb.effective_scene_spec(board, index)
     takes = []
     for number, take_id in enumerate(scene["takes"], 1):
         take = board["takes"].get(take_id)
@@ -197,11 +199,11 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "seed": int(scene["seed"]), "takes_per_run": int(scene["takes_per_run"]), "cast": list(scene["cast"]),
         "silent_acting": bool(scene.get("silent_acting", False)),
         "silent_acting_strength": round(float(scene.get("silent_acting_strength", DEFAULT_SILENT_ACTING_STRENGTH)), 2),
-        "mode": media["mode"], "runs_as": sb.runs_as(board, index), "state": state,
+        "mode": media["mode"], "runs_as": sb.runs_as(board, index), "effective_mode": spec["h3_mode"], "state": state,
         "state_label": "Needs input" if state == sb.DRAFT and own else sb.STATE_NAMES[state],
         "previous_done": (not flow) or states[index - 1] == sb.DONE,
         "summary": scene_summary(board, index), "context": _context(board, index, flow),
-        "issues": issues, "hint": _prompt_hint(index, scene, media, flow), "added": _added(board, index, scene, flow),
+        "issues": issues, "diagnostics": list(diagnostics or ()), "hint": _prompt_hint(index, scene, media, flow), "added": _added(board, index, scene, flow),
         "added_seconds": max(added_raw, 0.5),
         "start_seconds": round(start_seconds, 2),
         "end_seconds": round(start_seconds + added_raw, 2),
@@ -213,7 +215,11 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "ref_images": [_media(storyboard_id, path, picture=True) for path in media["ref_images"]],
         "ref_videos": [{**_media(storyboard_id, path), "poster": poster_url(path)} for path in media["ref_videos"]],
         "ref_audios": [_media(storyboard_id, path) for path in media["ref_audios"]],
-        "takes": takes, "in_use": scene["in_use"], "thumb": _thumb(storyboard_id, board, scene, media),
+        "takes": takes, "in_use": scene["in_use"],
+        "approved_take": scene.get("approved_take"),
+        "approved": bool(scene.get("approved_take") and scene.get("approved_take") == scene.get("in_use")),
+        "outdated_reasons": sb.outdated_reasons(board, index, states) if state == sb.OUTDATED else [],
+        "thumb": _thumb(storyboard_id, board, scene, media),
         "kind": sb.MEDIA if sb.is_media(scene) else "generated", "video": _video(storyboard_id, board, index, can_reshape),
     }
 
@@ -278,6 +284,8 @@ def _video(storyboard_id, board, index, can_reshape) -> dict[str, Any] | None:
 
 def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
     states = sb.scene_states(board)
+    validation = sb.validate_board(board, allow_draft_prompts=True, include_media_review=False, check_files=False)
+    by_scene = validation["by_scene"]
     continuations: dict[str, list[int]] = {}
     for number, scene in enumerate(board["scenes"], 1):
         source = board["takes"].get(scene["in_use"], {}).get("inputs", {}).get("source_take")
@@ -288,8 +296,10 @@ def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
     can_reshape = not sb.model.generated_takes(board)
     for index in range(len(board["scenes"])):
         added = max(0.0, sb.new_seconds(board, index))
+        sid = board["scenes"][index]["id"]
         scenes.append(_scene(storyboard_id, board, index, states, continuations,
-                             start_seconds=elapsed, added_raw=added, can_reshape=can_reshape))
+                             start_seconds=elapsed, added_raw=added, can_reshape=can_reshape,
+                             diagnostics=by_scene.get(sid, ())))
         elapsed += added
     done = states.count(sb.DONE)
     return {
@@ -300,6 +310,12 @@ def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
         "subtitle_language": board.get("subtitle_language", subtitles.TARGET_LANGUAGES[0]),
         "subtitle_options": subtitles.SubtitleExportOptions.from_request(board.get("subtitle_options")).to_dict(),
         "total": clock(elapsed), "done": done, "pending": len(states) - done,
+        "approved_count": sum(1 for sc in scenes if sc.get("approved")),
+        "preflight": {
+            "ok": validation["ok"],
+            "summary": validation["summary"],
+            "diagnostics": validation["diagnostics"],
+        },
         "queue": list(board["queue"]), "scenes": scenes, "generated": bool(board["takes"]),
         "cast": [{**_media(storyboard_id, member["image"], picture=True), "name": member["name"]}
                  for member in board["cast"]],

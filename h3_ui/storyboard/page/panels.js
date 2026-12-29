@@ -3,7 +3,7 @@
   const createStoryboardPanels = (ctx) => {
     const {
       state, h, $, button, chip, toast, stored, act, request, boardUrl,
-      scenes, scene, closePanel, applyBoard, adoptBoard, flush, dirty,
+      scenes, scene, closePanel, applyBoard, adoptBoard, flush, ensureSaved, dirty,
       openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
       projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
       renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
@@ -210,7 +210,8 @@
         h("p", {className: "small muted"}, "Save the scene list to restore in place, branch into a new storyboard, or delete old snapshots to reclaim disk space."),
         h("label", {className: "field"}, "Version name", label),
         button("Save version", async () => {
-          await flush();
+          if (ensureSaved && !(await ensureSaved("save version"))) return;
+          else if (!ensureSaved) await flush();
           const data = await act(() => request("POST", boardUrl("/versions"), {label: label.value}), "Version saved.");
           if (data) applyBoard(data);
         }, "btn quiet"),
@@ -242,7 +243,8 @@
             confirmingRestore ? h("div", {className: "confirm", role: "alertdialog", "aria-label": "Restore version"},
               h("p", {}, `Replace the current scene list with "${version.label}"? Save a version first if you want to keep the current arrangement.`),
               button("Restore in place", async () => {
-                await flush();
+                if (ensureSaved && !(await ensureSaved("restore version"))) return;
+                else if (!ensureSaved) await flush();
                 const data = await act(() => request("POST", boardUrl(`/versions/${version.id}/restore`)), `Restored "${version.label}".`);
                 state.confirmVersionAction = null;
                 if (data) applyBoard(data);
