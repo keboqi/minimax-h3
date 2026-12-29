@@ -3409,24 +3409,40 @@
         h("div", {className: "small muted mono"},
           h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
           ` · ${item.added || item.runs_as}`),
-        item.backend_routing ? h("button", {
-          type: "button",
-          className: `inspector-backend-line small mono ${
-            item.backend_routing.blocked
-              ? "backend-blocked"
+        item.backend_routing ? (() => {
+          const eff = item.backend_routing.effective;
+          const loras = Array.isArray(eff?.loras) && eff.loras.length
+            ? eff.loras.map((l) => l.label).join(" + ")
+            : "No LoRA";
+          const actualSummary = eff && !item.backend_routing.blocked
+            ? `Model: ${eff.model_label} · LoRA: ${loras}`
+            : item.backend_routing.reason;
+          const actualTitle = eff && !item.backend_routing.blocked
+            ? `Actual model: ${eff.model_label} (${eff.model_file})\nActual LoRAs: ${
+                Array.isArray(eff.loras) && eff.loras.length
+                  ? eff.loras.map((l) => `${l.label} (${l.file})`).join(", ")
+                  : "None"
+              }\n${item.backend_routing.reason}\n(Click to open MiniMax H3 Execution Backend settings)`
+            : "Click to open MiniMax H3 Execution Backend settings & capability reference";
+          return h("button", {
+            type: "button",
+            className: `inspector-backend-line small mono ${
+              item.backend_routing.blocked
+                ? "backend-blocked"
+                : item.backend_routing.active_backend === "tela"
+                  ? "backend-tela"
+                  : "backend-comfy"
+            }`,
+            onclick: () => { state.panel = "settings"; renderTopbar(); renderInspector(); },
+            title: actualTitle,
+          },
+            h("strong", {}, item.backend_routing.blocked
+              ? "⚠ Tela blocked"
               : item.backend_routing.active_backend === "tela"
-                ? "backend-tela"
-                : "backend-comfy"
-          }`,
-          onclick: () => { state.panel = "settings"; renderTopbar(); renderInspector(); },
-          title: "Click to open MiniMax H3 Execution Backend settings & capability reference",
-        },
-          h("strong", {}, item.backend_routing.blocked
-            ? "⚠ Tela blocked"
-            : item.backend_routing.active_backend === "tela"
-              ? "⚡ Tela C++"
-              : "🧩 ComfyUI"),
-          ` · ${item.backend_routing.reason}`) : null),
+                ? "⚡ Tela C++"
+                : "🧩 ComfyUI"),
+            ` · ${actualSummary}`);
+        })() : null),
       state.boot.gpu ? h("div", {className: "inspector-footer-actions"},
         generateSceneButton(item, "inspector-generate-scene"),
         generateWithH3Button(item)) : null);

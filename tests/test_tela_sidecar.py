@@ -1046,3 +1046,91 @@ def test_soundstage_video_slots_route_to_tela_and_preserve_backend_metadata(
     ss_boot = boot_payload([("GPT Image", "gpt_image")])
     assert [c["value"] for c in ss_boot["h3_backend_choices"]] == ["auto", "tela", "comfyui"]
     assert "supported" in ss_boot["tela_capabilities"]
+
+
+def test_effective_execution_marks_actual_model_loras_and_overrides_in_h3_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.h3.handlers import H3Handlers, H3Services
+    from h3_ui.h3.page import H3PageServices, install_h3_page
+
+    monkeypatch.setattr(tela_sidecar, "_BACKEND_OVERRIDE_MEM", None)
+    runtime = _make_runtime(tmp_path)
+    fake_bin = tmp_path / "h3" / "tela" / "bin" / ("tela.exe" if tela_sidecar.os.name == "nt" else "tela")
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_bytes(b"binary")
+    monkeypatch.setenv("H3_GPU_PROFILE", "default")
+    monkeypatch.delenv("H3_TELA_ENABLED", raising=False)
+    monkeypatch.setenv("H3_TELA_BIN", str(fake_bin))
+
+    store = WorkspaceStore(tmp_path / "ws_h3_eff")
+    monkeypatch.setattr(tela_sidecar.JOBS, "store", store)
+    handlers = H3Handlers(H3Services(runtime_config=lambda: runtime, generate=None, download_url=None))
+    page_services = H3PageServices(
+        root=lambda: tmp_path / "pages",
+        resolve=handlers.resolve_request_settings,
+        describe=handlers.describe_settings,
+        enhance=lambda p, *a, **kw: (p, "ok"),
+        runtime=lambda: runtime,
+    )
+    api_app = FastAPI()
+    install_owner_cookie(api_app, store)
+    install_h3_page(api_app, page_services, gpu=True)
+    client = TestClient(api_app)
+
+    # 1. Default Balanced preset on Tela: exposes actual INT8 ConvRot model + Pika H3 Flex LoRA + field overrides.
+    boot_state = client.get("/h3/api/boot").json()["state"]
+    eff = boot_state["backend_routing"]["effective"]
+    assert eff["backend"] == "tela"
+    assert eff["model_file"] == "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+    assert eff["model_overridden"] is True
+    assert eff["turbo_overridden"] is True
+    assert eff["steps"] == 6
+    assert eff["sampler"] == "LCM"
+    assert [l["file"] for l in eff["loras"]] == ["pika_h3_flex_fl2va_v1_bf16.safetensors"]
+    assert eff["loras"][0]["overridden"] is True
+    assert "model_profile" in eff["field_overrides"]
+    assert "turbo_variant" in eff["field_overrides"]
+    assert "steps" in eff["field_overrides"]
+    assert "video_decoder" in eff["field_overrides"]
+    assert "Official INT8 ConvRot" in boot_state["summary"]
+    assert "pika_h3_flex_fl2va_v1_bf16.safetensors" in boot_state["summary"]
+    assert "6 steps (LCM · Tela)" in boot_state["summary"]
+
+    # 2. Ref2VA with a visual reference on Balanced + Tela includes CodecOPSD Ref2VA LoRA.
+    from h3_app.storyboard.model import request_defaults
+
+    ref_vals = {
+        **request_defaults(),
+        "preset": "Balanced",
+        "mode": "Reference media",
+        "prompt": "A character from <Picture 1> walks down a street.",
+        "ref_image_1": str(tmp_path / "ref.png"),
+    }
+    ref_req = H3Request.from_values(ref_vals)
+    ref_routing = tela_sidecar.describe_h3_backend_routing(
+        ref_req, runtime, requested_values=ref_vals
+    )
+    ref_eff = ref_routing["effective"]
+    assert ref_eff["model_file"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    assert [l["file"] for l in ref_eff["loras"]] == [
+        "pika_h3_flex_ref2va_v1_bf16.safetensors",
+        "codecopsd_minimax_h3_ref2va.safetensors",
+    ]
+
+    # 3. Switching backend to ComfyUI clears Tela overrides and reports the ComfyUI weights.
+    comfy_state = client.post("/h3/api/backend", json={"mode": "comfyui"}).json()["state"]
+    comfy_eff = comfy_state["backend_routing"]["effective"]
+    assert comfy_eff["backend"] == "comfyui"
+    assert comfy_eff["model_file"] == "minimax_h3_fl2va_pruned_nvfp4_convrot_int8.safetensors"
+    assert comfy_eff["model_overridden"] is False
+    assert comfy_eff["turbo_overridden"] is False
+    assert comfy_eff["field_overrides"] == {}
+    assert [l["file"] for l in comfy_eff["loras"]] == [
+        "minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors"
+    ]
+

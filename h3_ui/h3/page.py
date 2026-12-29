@@ -465,7 +465,7 @@ class H3PageState(OwnerPageState):
                            for b in mapping.bindings],
             "reference_version": mapping.version,
             "locked": locked, "inactive": inactive, "issues": issues, "differences": differences,
-            "decoder": decoder, "summary": self.services.describe(request),
+            "decoder": decoder, "summary": self.services.describe({**request, "_backend_routing": routing}),
             "backend_routing": routing,
             "resolution": ("Latent upscale 64-pixel alignment · " if latent else "")
             + plain(layout.resolution_summary(values["width"], values["height"])),

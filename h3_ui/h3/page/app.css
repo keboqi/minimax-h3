@@ -194,6 +194,7 @@ input[type="range"] { accent-color: var(--accent); }
 .h3-setup-metrics dd { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; }
 .h3-setup-context { display: flex; flex-wrap: wrap; gap: 6px; }
 .h3-setup-context span { display: inline-flex; padding: 1px 8px; border-radius: 999px; background: var(--raised); color: var(--muted); font-size: 12px; font-weight: 500; }
+.h3-setup-context span.h3-setup-override { background: var(--warn); color: var(--warn-ink); font-weight: 600; }
 .h3-setup-disclosure > :not(summary) { margin-top: 8px; }
 .h3-setup-card ul { margin: 6px 0 0; padding-left: 18px; }
 .h3-setup-card [role="alert"] { padding: 8px 12px; border-radius: 8px; background: var(--warn); color: var(--warn-ink); }
@@ -211,6 +212,7 @@ input[type="range"] { accent-color: var(--accent); }
 .fine-row .label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
 .fine-row .hint { font-size: 12px; color: var(--muted); }
 .fine-row .control { flex: 2 1 300px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fine-row .override-note { flex: 1 0 100%; color: var(--warn-ink); background: var(--warn); border-radius: 6px; padding: 5px 8px; }
 .fine-head { padding: 14px 0 6px; border-top: 1px solid var(--line); font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 .files { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 
@@ -249,6 +251,11 @@ input[type="range"] { accent-color: var(--accent); }
 
 .backend-box { display: flex; flex-direction: column; gap: 7px; padding-bottom: 10px; }
 .backend-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.backend-actual { display: flex; flex-direction: column; gap: 4px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.backend-actual-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; line-height: 1.45; }
+.backend-actual-row .actual-key { font-weight: 600; }
+.backend-actual-row .actual-override { color: var(--warn-ink); font-weight: 600; }
+.backend-actual-row .actual-file { font-size: 11.5px; overflow-wrap: anywhere; }
 .backend-caps > summary { cursor: pointer; color: var(--ink); font-weight: 500; user-select: none; }
 .backend-caps-body { display: flex; flex-direction: column; gap: 8px; margin-top: 7px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .backend-caps-group ul { margin: 4px 0 0; padding-left: 17px; display: flex; flex-direction: column; gap: 3px; }

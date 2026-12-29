@@ -170,6 +170,7 @@ def _scene_backend_routing(board: dict[str, Any], index: int, runtime: Any, rout
             "headline": info["headline"],
             "reason": info["reason"],
             "adaptations": info["adaptations"],
+            "effective": info.get("effective"),
         }
     except Exception:
         return None

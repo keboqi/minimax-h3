@@ -173,6 +173,7 @@
     const value = lockedValue !== undefined ? lockedValue : kind === "decoder" ? app.s.decoder : fieldValue(key, store);
     const commit = fieldCommit(key, store);
     const before = !store && app.s.differences[key];
+    const overrideNote = !store && app.s.backend_routing?.effective?.field_overrides?.[key];
     const control = h("div", {class: "control"});
     if (kind === "choice" || kind === "decoder") {
       const options = extra.options?.() ?? app.boot.choices[key] ?? [];
@@ -198,10 +199,17 @@
         control.append(h("div", {class: "files"}, app.files.map((file) => h("a", {href: file.url, download: file.name, text: file.name}))));
       }
     }
-    return h("div", {class: "fine-row"},
+    if (overrideNote) {
+      control.append(h("div", {
+        class: "override-note small",
+        text: `⚡ ${overrideNote} (switch Execution backend to ComfyUI to use this setting directly).`,
+      }));
+    }
+    return h("div", {class: `fine-row${overrideNote ? " is-overridden" : ""}`},
       h("div", {class: "about"},
         h("span", {class: "label"}, label,
           before ? h("span", {class: "chip warn", text: `recipe: ${before[0]}`}) : null,
+          overrideNote ? h("span", {class: "chip warn", text: `⚡ ${overrideNote}`, title: "Overridden at runtime by the active execution backend"}) : null,
           lockedValue !== undefined ? h("span", {class: "chip", text: "set automatically"}) : null),
         extra.hint ? h("span", {class: "hint", text: typeof extra.hint === "function" ? extra.hint() : extra.hint}) : null),
       control);
@@ -585,6 +593,41 @@
       h("span", {class: pillClass, text: pillText}),
       h("span", {class: "small muted", text: routing.reason || routing.headline || ""}),
     );
+    const actualBox = $("backend-actual");
+    const eff = routing.effective;
+    if (actualBox) {
+      if (eff && !routing.blocked) {
+        const loras = Array.isArray(eff.loras) ? eff.loras : [];
+        const loraLine = loras.length
+          ? loras.flatMap((item, idx) => [
+              idx > 0 ? h("span", {class: "muted", text: " + "}) : null,
+              h("span", {
+                class: item.overridden ? "actual-override" : "",
+                title: item.file || "",
+                text: item.label || item.file || "",
+              }),
+              item.file ? h("span", {class: "mono muted actual-file", text: ` (${item.file})`}) : null,
+              item.overridden ? h("span", {class: "chip warn", text: "override"}) : null,
+            ])
+          : [h("span", {class: "muted", text: eff.turbo_variant === "Built-in Turbo (no LoRA)" ? "None (built-in Turbo)" : "None"})];
+        actualBox.hidden = false;
+        actualBox.replaceChildren(
+          h("div", {class: "backend-actual-row"},
+            h("span", {class: "muted actual-key", text: "Actual model:"}),
+            h("span", {class: eff.model_overridden ? "actual-override" : "", text: eff.model_label || ""}),
+            eff.model_file ? h("span", {class: "mono muted actual-file", text: ` (${eff.model_file})`}) : null,
+            eff.model_overridden ? h("span", {class: "chip warn", text: "override"}) : null,
+          ),
+          h("div", {class: "backend-actual-row"},
+            h("span", {class: "muted actual-key", text: loras.length > 1 ? "Actual LoRAs:" : "Actual LoRA:"}),
+            ...loraLine,
+          ),
+        );
+      } else {
+        actualBox.hidden = true;
+        actualBox.replaceChildren();
+      }
+    }
     const caps = routing.capabilities || app.boot.tela_capabilities;
     const capsBody = $("backend-caps-body");
     if (caps && capsBody && !capsBody.dataset.ready) {

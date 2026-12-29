@@ -76,7 +76,12 @@ FINE_TUNE_TABS = {
 }
 
 
-def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
+def render_settings(
+    plan: ResolvedSettings,
+    extras: dict | None = None,
+    *,
+    backend_routing: dict | None = None,
+) -> str:
     extras = extras or {}
     effective = plan.effective
     output, sampling, finishing = (
@@ -84,6 +89,9 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
         effective.sampling,
         effective.finishing,
     )
+    routing = backend_routing if isinstance(backend_routing, dict) else extras.get("_backend_routing")
+    eff_exec = routing.get("effective") if isinstance(routing, dict) and isinstance(routing.get("effective"), dict) else None
+    tela_active = bool(isinstance(routing, dict) and routing.get("active_backend") == "tela" and not routing.get("blocked"))
 
     def esc(value):
         return escape(str(value), quote=True)
@@ -203,9 +211,33 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
             output_details += detail(
                 "Finished dimensions", "Resolved during post-processing"
             )
-    technical = detail("Base model", effective.model_profile) + detail(
-        "Text encoder", sampling.text_encoder
-    )
+    model_overridden = bool(eff_exec and eff_exec.get("model_overridden"))
+    turbo_overridden = bool(eff_exec and eff_exec.get("turbo_overridden"))
+    actual_model_label = str(eff_exec["model_label"]) if eff_exec else effective.model_profile
+    actual_model_file = str(eff_exec["model_file"]) if eff_exec else ""
+    actual_loras = list(eff_exec.get("loras") or []) if eff_exec else []
+    actual_turbo = str(eff_exec["turbo_variant"]) if eff_exec and eff_exec.get("turbo_variant") else sampling.turbo_variant
+    actual_steps = int(eff_exec["steps"]) if eff_exec and eff_exec.get("steps") is not None else sampling.steps
+
+    if eff_exec:
+        model_detail = f"{actual_model_label} ({actual_model_file})"
+        if model_overridden:
+            model_detail += f" · replaces {effective.model_profile} on Tela"
+        technical = detail("Base model (actual)", model_detail)
+        if actual_loras:
+            lora_detail = ", ".join(
+                f"{item['label']} ({item['file']})"
+                + (f" [replaces {sampling.turbo_variant} on Tela]" if item.get("overridden") else "")
+                for item in actual_loras
+            )
+        elif builtin_turbo:
+            lora_detail = "None (built-in Turbo)"
+        else:
+            lora_detail = "None"
+        technical += detail("LoRAs (actual)", lora_detail)
+    else:
+        technical = detail("Base model", effective.model_profile)
+    technical += detail("Text encoder", sampling.text_encoder)
     technical += detail(
         "Qwen attention",
         (
@@ -217,19 +249,17 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
     technical += detail(
         "Stage offload", "On" if sampling.stage_model_offload else "Off"
     )
-    technical += detail(
-        "Generation",
-        effective.generation_mode
-        + (
-            f" / {sampling.turbo_variant}"
-            if effective.generation_mode == "Turbo"
-            else ""
-        ),
-    )
-    pika = effective.generation_mode == "Turbo" and sampling.turbo_variant == PIKA_FLEX
+    gen_detail = effective.generation_mode
+    if effective.generation_mode == "Turbo":
+        gen_detail += f" / {actual_turbo}"
+        if turbo_overridden:
+            gen_detail += f" (Tela replaces {sampling.turbo_variant})"
+    technical += detail("Generation", gen_detail)
+    pika = effective.generation_mode == "Turbo" and actual_turbo == PIKA_FLEX
     technical += detail(
         "Scheduler",
         "Pika fixed sigmas · LCM · 6 steps"
+        + (" (Tela)" if turbo_overridden else "")
         if pika
         else f"{sampling.scheduler} · Euler · shifts 12/3 · no LoRA"
         if builtin_turbo
@@ -323,14 +353,39 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
     if fmt != "Audio":
         metrics += detail("H3 output", dimensions)
     metrics += detail(
-        "Base sampling", f"{effective.generation_mode} · {sampling.steps} steps"
+        "Base sampling",
+        f"{effective.generation_mode} · {actual_steps} steps ({eff_exec['sampler']} · Tela)"
+        if turbo_overridden and eff_exec
+        else f"{effective.generation_mode} · {sampling.steps} steps",
     )
+    if eff_exec:
+        model_chip_text = (
+            f"Model: {actual_model_label} (Tela)"
+            if model_overridden
+            else f"Base model: {actual_model_label}"
+        )
+        model_chip_cls = ' class="h3-setup-override"' if model_overridden else ""
+        model_chip = f'<span{model_chip_cls} title="{esc(actual_model_file)}">{esc(model_chip_text)}</span>'
+        if actual_loras:
+            lora_names = " + ".join(str(item["label"]) for item in actual_loras)
+            lora_files = ", ".join(str(item["file"]) for item in actual_loras)
+            lora_chip_cls = ' class="h3-setup-override"' if any(item.get("overridden") for item in actual_loras) else ""
+            lora_prefix = "LoRAs" if len(actual_loras) > 1 else "LoRA"
+            lora_suffix = " (Tela)" if any(item.get("overridden") for item in actual_loras) else ""
+            lora_chip = f'<span{lora_chip_cls} title="{esc(lora_files)}">{lora_prefix}: {esc(lora_names)}{lora_suffix}</span>'
+        elif builtin_turbo:
+            lora_chip = '<span>LoRA: Built-in Turbo (none)</span>'
+        else:
+            lora_chip = '<span>LoRA: None</span>'
+        context_chips = model_chip + lora_chip + f"<span>{esc(seed)}</span>"
+    else:
+        context_chips = f"<span>Base model: {esc(effective.model_profile)}</span><span>{esc(seed)}</span>"
     return (
         f'<section class="h3-setup-card" aria-label="Next run" data-settings-ready="{str(bool(extras.get("_settings_ready"))).lower()}"'
         f' data-changed-tabs="{esc(json.dumps(changed_tabs))}">'
         f'<div class="h3-setup-heading"><strong>Next run</strong><span>{esc(title)}</span></div>'
         f'<dl class="h3-setup-metrics">{metrics}</dl>'
-        f'<div class="h3-setup-context"><span>Base model: {esc(effective.model_profile)}</span><span>{esc(seed)}</span>'
+        f'<div class="h3-setup-context">{context_chips}'
         + (f"<span>{esc(enhancement)}</span>" if fmt != "Audio" else "")
         + "</div>"
         + changes

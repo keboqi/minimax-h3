@@ -40,6 +40,7 @@ import requests
 
 from h3_app import gpu_runtime
 from h3_app.catalog import (
+    BUILTIN_TURBO,
     DMAD_4STEP_LORA,
     DMAD_8STEP_LORA,
     H3_REGENERATE_MODELS,
@@ -48,6 +49,7 @@ from h3_app.catalog import (
     PIKA_FLEX,
     PIKA_FLEX_SIGMAS,
     SAME_REFINEMENT_LORA,
+    TURBO_SETTINGS,
 )
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
@@ -67,8 +69,10 @@ from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, comfy_enabled, gpu_profile, is_cpu_only
 from h3_models import (
     MODEL_SPECS,
+    PROFILE_LABELS,
+    PROFILE_MODEL_KEYS,
     QWEN35_H3_ENCODERS,
-     QWEN35_H3_FILENAMES,
+    QWEN35_H3_FILENAMES,
     is_baked_turbo_profile,
 )
 from h3_requirements import (
@@ -917,6 +921,170 @@ def describe_tela_adaptations(
     return notes
 
 
+def _profile_key_from_label(profile_label: str) -> str:
+    raw = str(profile_label or "").strip().lower()
+    if raw in PROFILE_MODEL_KEYS:
+        return raw
+    for key, label in PROFILE_LABELS.items():
+        if label.strip().lower() == raw:
+            return key
+    return "quality"
+
+
+def _request_has_visual_refs(request: Any, requested_values: Mapping[str, Any] | None = None) -> bool:
+    media = getattr(request, "media", None)
+    if media is not None:
+        for index in range(1, 10):
+            if getattr(media, f"ref_image_{index}", None):
+                return True
+        for index in range(1, 4):
+            if getattr(media, f"ref_video_{index}", None):
+                return True
+    if requested_values:
+        for index in range(1, 10):
+            if requested_values.get(f"ref_image_{index}"):
+                return True
+        for index in range(1, 4):
+            if requested_values.get(f"ref_video_{index}"):
+                return True
+    return False
+
+
+def _turbo_lora_filename(variant: str, *, is_ref: bool) -> str | None:
+    spec = TURBO_SETTINGS.get(normalize_turbo_variant(variant))
+    if spec is None or spec.builtin:
+        return None
+    attr = spec.ref_lora_attr if is_ref else spec.lora_attr
+    if not attr:
+        return None
+    model_spec = MODEL_SPECS.get(attr)
+    if model_spec is None and attr == "larry_turbo_ref_lora":
+        model_spec = MODEL_SPECS.get("larry_turbo_lora")
+    return model_spec.local_name if model_spec is not None else None
+
+
+def resolve_effective_execution(
+    request: Any,
+    *,
+    active_backend: str,
+    blocked: bool = False,
+    requested_values: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve the actual base checkpoint, LoRAs, sampler/steps, and field overrides for UI display."""
+    use_tela = active_backend == H3_BACKEND_TELA and not blocked
+    mode = str(getattr(request.media, "mode", "Text to video")).strip()
+    is_ref = mode == "Reference media"
+    fmt = normalize_result_format(getattr(request.output, "result_format", "Video"))
+    profile_label = str(request.sampling.model_profile).strip()
+    profile_key = _profile_key_from_label(profile_label)
+
+    if use_tela:
+        ckpt_key, dit_quant = resolve_tela_checkpoint_key(profile_key, mode)
+        model_overridden = profile_key in {"quality", "speed"}
+        model_label = (
+            f"Official INT8 ConvRot ({'Ref2VA' if is_ref else 'FL2VA'})"
+            if model_overridden
+            else PROFILE_LABELS.get(profile_key, profile_label)
+        )
+    else:
+        fl2va_key, ref2va_key = PROFILE_MODEL_KEYS.get(profile_key, PROFILE_MODEL_KEYS["quality"])
+        ckpt_key = ref2va_key if is_ref else fl2va_key
+        dit_quant = "bf16" if profile_key == "original" else "int8" if "int8" in ckpt_key else "nvfp4"
+        model_overridden = False
+        model_label = PROFILE_LABELS.get(profile_key, profile_label)
+
+    model_spec = MODEL_SPECS.get(ckpt_key)
+    model_file = model_spec.local_name if model_spec is not None else ckpt_key
+
+    preset = (requested_values or {}).get("preset")
+    gen_mode = str(request.sampling.generation_mode).strip()
+    is_turbo = gen_mode.lower() == "turbo" or is_baked_turbo_profile(profile_label)
+    requested_turbo = normalize_turbo_variant(request.sampling.turbo_variant)
+    switched_to_pika = use_tela and should_switch_balanced_to_pika(
+        preset=preset,
+        generation_mode=gen_mode,
+        turbo_variant=requested_turbo,
+        model_profile=profile_label,
+    )
+    effective_turbo = PIKA_FLEX if switched_to_pika else requested_turbo
+    turbo_overridden = bool(is_turbo and switched_to_pika and effective_turbo != requested_turbo)
+
+    loras: list[dict[str, Any]] = []
+    if is_turbo:
+        if is_baked_turbo_profile(profile_label) or effective_turbo == BUILTIN_TURBO:
+            pass
+        else:
+            lora_file = _turbo_lora_filename(effective_turbo, is_ref=is_ref)
+            if lora_file:
+                loras.append({
+                    "role": "Turbo",
+                    "label": effective_turbo,
+                    "file": lora_file,
+                    "overridden": turbo_overridden,
+                })
+    if profile_key == "singularity_r32" and is_ref:
+        loras.append({
+            "role": "Base LoRA",
+            "label": "Singularity V3 R32",
+            "file": MODEL_SPECS["singularity_v3_r32_lora"].local_name,
+            "overridden": False,
+        })
+    if is_ref and bool(getattr(request.sampling, "codecopsd", False)) and _request_has_visual_refs(request, requested_values):
+        loras.append({
+            "role": "Ref pruning",
+            "label": "CodecOPSD Ref2VA",
+            "file": MODEL_SPECS["codecopsd_ref2va_lora"].local_name,
+            "overridden": False,
+        })
+    silent_strength = float(getattr(request.sampling, "silent_acting_strength", 0.0) or 0.0)
+    if bool(getattr(request.sampling, "silent_acting", False)) and silent_strength != 0.0 and fmt != "Image":
+        loras.append({
+            "role": "Facial motion",
+            "label": f"Silent Acting ({silent_strength:g})",
+            "file": MODEL_SPECS["silent_acting_lora"].local_name,
+            "overridden": False,
+        })
+
+    effective_steps = 6 if switched_to_pika else int(request.sampling.steps)
+    effective_sampler = "LCM" if (is_turbo and effective_turbo == PIKA_FLEX) else "Euler"
+    effective_scheduler = "simple" if switched_to_pika else str(request.sampling.scheduler)
+
+    field_overrides: dict[str, str] = {}
+    if use_tela:
+        if model_overridden:
+            field_overrides["model_profile"] = f"Tela uses Official INT8 ConvRot ({model_file})"
+        if turbo_overridden:
+            field_overrides["turbo_variant"] = f"Tela uses {PIKA_FLEX}"
+        if switched_to_pika and int(request.sampling.steps) != 6:
+            field_overrides["steps"] = "Tela uses 6 steps (Pika LCM)"
+        if switched_to_pika and str(request.sampling.scheduler).strip().lower() != "simple":
+            field_overrides["scheduler"] = "Tela uses simple (Pika LCM)"
+        if (
+            bool(request.output.use_trt_vae)
+            or bool(request.output.use_lynnreal_vae)
+            or str(request.output.lightvae_decoder).strip().lower() not in {"", "none"}
+            or bool(request.output.use_crisp_vae)
+        ):
+            field_overrides["video_decoder"] = "Tela uses Official INT8 Video VAE"
+        if bool(request.finishing.latent_upscale) and str(request.finishing.latent_upscaler_model).strip() == "Quality (FP32)":
+            field_overrides["latent_upscaler_model"] = "Tela uses Balanced (BF16)"
+
+    return {
+        "backend": H3_BACKEND_TELA if use_tela else H3_BACKEND_COMFYUI,
+        "model_label": model_label,
+        "model_file": model_file,
+        "model_quant": dit_quant,
+        "model_overridden": model_overridden,
+        "loras": loras,
+        "turbo_variant": effective_turbo if is_turbo else None,
+        "turbo_overridden": turbo_overridden,
+        "steps": effective_steps,
+        "sampler": effective_sampler,
+        "scheduler": effective_scheduler,
+        "field_overrides": field_overrides,
+    }
+
+
 def describe_h3_backend_routing(
     request: Any,
     runtime: RuntimeConfig,
@@ -951,14 +1119,22 @@ def describe_h3_backend_routing(
         headline = "ComfyUI (auto fallback)" if hw_ok else "ComfyUI"
         if not hw_ok:
             reason = hw_reason
+    active_backend = H3_BACKEND_TELA if eligible or blocked else H3_BACKEND_COMFYUI
+    effective = resolve_effective_execution(
+        request,
+        active_backend=active_backend,
+        blocked=blocked,
+        requested_values=requested_values,
+    )
     return {
         "mode": mode,
-        "active_backend": H3_BACKEND_TELA if eligible or blocked else H3_BACKEND_COMFYUI,
+        "active_backend": active_backend,
         "blocked": blocked,
         "tela_available": hw_ok or eligible,
         "headline": headline,
         "reason": reason,
         "adaptations": adaptations,
+        "effective": effective,
         "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
     }
 
