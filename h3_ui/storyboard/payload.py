@@ -7,9 +7,19 @@ from typing import Any
 from urllib.parse import urlencode
 
 from h3_app import media_review, storyboard as sb, take_review
+from h3_app.config import RuntimeConfig
+from h3_app.generation.construct_graph import StoryboardGraph
+from h3_app.generation.requests import H3Request
 from h3_app.settings import DEFAULT_SILENT_ACTING_STRENGTH
 from h3_app.http_cache import file_version
 from h3_app.storyboard import subtitles
+from h3_app.tela_sidecar import (
+    H3_BACKEND_CHOICES,
+    TELA_CAPABILITIES,
+    describe_h3_backend_routing,
+    get_h3_backend_mode,
+    tela_hardware_available,
+)
 
 MODE_NAMES = {sb.TEXT: "text only", sb.FRAMES: "picture frames", sb.REFERENCES: "references"}
 TAKE_NOTE = "Every take is kept. Generate again, upload a clip, or pick one from Media, then choose which one to use."
@@ -139,8 +149,36 @@ def _previous_ending_url(storyboard_id: str, scene_id: str, prev_take_id: str) -
             + urlencode({"take": prev_take_id}))
 
 
+def _scene_backend_routing(board: dict[str, Any], index: int, runtime: Any) -> dict[str, Any] | None:
+    scene = board["scenes"][index]
+    if sb.is_media(scene):
+        return None
+    try:
+        values = sb.scene_request_values(board, index, sb.model.request_defaults(), int(scene.get("seed", -1)))
+        req = H3Request.from_values(values)
+        flow = sb.flows_from_previous(board, index)
+        preview_graph = StoryboardGraph(
+            output_prefix="storyboard/preview",
+            continuation_source="previous" if flow else None,
+            continuation_frames=int(scene.get("overlap", sb.model.DEFAULT_OVERLAP)),
+            tela_continuation_video="preview.mp4" if flow else None,
+        )
+        rt = runtime if runtime is not None else RuntimeConfig.from_environment(Path(__file__).resolve().parents[2])
+        info = describe_h3_backend_routing(req, rt, requested_values=values, storyboard=preview_graph)
+        return {
+            "mode": info["mode"],
+            "active_backend": info["active_backend"],
+            "blocked": info["blocked"],
+            "headline": info["headline"],
+            "reason": info["reason"],
+            "adaptations": info["adaptations"],
+        }
+    except Exception:
+        return None
+
+
 def _scene(storyboard_id, board, index, states, continuations, *, start_seconds: float, added_raw: float,
-           can_reshape: bool, diagnostics: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+           can_reshape: bool, diagnostics: list[dict[str, Any]] | None = None, runtime: Any = None) -> dict[str, Any]:
     scene = board["scenes"][index]
     media = sb.scene_media(scene)
     flow = sb.flows_from_previous(board, index)
@@ -162,6 +200,7 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
             "h3_settings": take.get("profile_override") is not None,
             "source": take.get("source"),
             "source_name": take.get("source_name"),
+            "backend": take.get("backend") or ("comfyui" if take.get("latent") else None),
             "duration": take.get("duration"),
             "frames": take.get("frames"),
             "prefix_frames": int(take.get("prefix_frames", 0)),
@@ -200,6 +239,7 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "silent_acting": bool(scene.get("silent_acting", False)),
         "silent_acting_strength": round(float(scene.get("silent_acting_strength", DEFAULT_SILENT_ACTING_STRENGTH)), 2),
         "mode": media["mode"], "runs_as": sb.runs_as(board, index), "effective_mode": spec["h3_mode"], "state": state,
+        "backend_routing": _scene_backend_routing(board, index, runtime),
         "state_label": "Needs input" if state == sb.DRAFT and own else sb.STATE_NAMES[state],
         "previous_done": (not flow) or states[index - 1] == sb.DONE,
         "summary": scene_summary(board, index), "context": _context(board, index, flow),
@@ -282,7 +322,8 @@ def _video(storyboard_id, board, index, can_reshape) -> dict[str, Any] | None:
     return item
 
 
-def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
+def board_payload(storyboard_id: str, board: dict[str, Any], *, runtime: Any = None) -> dict[str, Any]:
+    rt = runtime if runtime is not None else RuntimeConfig.from_environment(Path(__file__).resolve().parents[2])
     states = sb.scene_states(board)
     validation = sb.validate_board(board, allow_draft_prompts=True, include_media_review=False, check_files=False)
     by_scene = validation["by_scene"]
@@ -299,11 +340,38 @@ def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
         sid = board["scenes"][index]["id"]
         scenes.append(_scene(storyboard_id, board, index, states, continuations,
                              start_seconds=elapsed, added_raw=added, can_reshape=can_reshape,
-                             diagnostics=by_scene.get(sid, ())))
+                             diagnostics=by_scene.get(sid, ()), runtime=rt))
         elapsed += added
     done = states.count(sb.DONE)
+    tela_avail, tela_hw_reason = tela_hardware_available(rt)
     return {
         "id": storyboard_id, "name": board["name"], "settings": sb.profile_summary(board["profile"]),
+        "h3_backend": {
+            "mode": get_h3_backend_mode(rt),
+            "choices": [{"label": label, "value": val} for label, val in H3_BACKEND_CHOICES],
+            "tela_available": tela_avail,
+            "hardware_note": tela_hw_reason,
+            "tela_scenes": sum(
+                1 for sc in scenes
+                if (sc.get("backend_routing") or {}).get("active_backend") == "tela"
+                and not (sc.get("backend_routing") or {}).get("blocked")
+            ),
+            "comfy_scenes": sum(
+                1 for sc in scenes
+                if (sc.get("backend_routing") or {}).get("active_backend") == "comfyui"
+            ),
+            "blocked_scenes": sum(
+                1 for sc in scenes
+                if (sc.get("backend_routing") or {}).get("blocked")
+            ),
+            "fallback_reasons": list(dict.fromkeys(
+                str((sc.get("backend_routing") or {}).get("reason") or "").strip()
+                for sc in scenes
+                if (sc.get("backend_routing") or {}).get("active_backend") == "comfyui"
+                and (sc.get("backend_routing") or {}).get("reason")
+            )),
+            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+        },
         "canvas": sb.canvas(board["profile"]),
         "auto_subtitles": board.get("auto_subtitles", False),
         "auto_score": bool(board.get("auto_score", False)),

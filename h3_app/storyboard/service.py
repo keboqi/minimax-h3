@@ -799,7 +799,9 @@ class StoryboardService:
             scene = board["scenes"][self.scene_index(board, scene_id)]
             board["takes"][take_id] = {
                 "id": take_id, "scene": scene_id, "created": time.time(), "video": str(video),
-                "latent": latents["latent"], "stage_latent": latents.get("stage_latent"),
+                "latent": latents.get("latent"), "stage_latent": latents.get("stage_latent"),
+                **({"tail": latents["tail"]} if latents.get("tail") else {}),
+                **({"backend": latents["backend"]} if latents.get("backend") else {}),
                 "prefix_frames": prefix_frames, "seed": int(seed), "job_id": job_id, "inputs": inputs,
             }
             if profile_override is not None:
@@ -1579,7 +1581,10 @@ class StoryboardService:
             prev_scene = board["scenes"][index - 1] if index > 0 else None
             prev_take = model.active_take(board, prev_scene) if prev_scene else None
             blend = bool(flows and trim and (
-                take.get("reencoded_source") or model.is_media(prev_scene) or (prev_take and not prev_take.get("latent"))
+                take.get("reencoded_source")
+                or model.is_media(prev_scene)
+                or not take.get("latent")
+                or (prev_take and not prev_take.get("latent"))
             ))
             clips.append({"video": take["video"], "trim_frames": trim, "blend": blend})
         return clips

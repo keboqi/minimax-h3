@@ -178,6 +178,21 @@ h1, h2, h3, p { margin: 0; }
   min-height: 22px; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line);
   font-size: 10.5px; font-weight: 600; line-height: 1.3;
 }
+.stage-backend-pill.backend-tela {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 700;
+}
+.stage-backend-pill.backend-blocked {
+  border-color: var(--danger-line); color: var(--danger); font-weight: 700;
+}
+.backend-caps-details > summary {
+  cursor: pointer; font-weight: 600; color: var(--accent); user-select: none; margin-top: 2px;
+}
+.backend-caps-lists {
+  display: flex; flex-direction: column; gap: 8px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line);
+}
+.backend-caps-lists ul {
+  margin: 4px 0 0; padding-left: 17px; display: flex; flex-direction: column; gap: 3px;
+}
 .syntax-chip.dialogue { background: var(--tok-dialogue-bg); color: var(--tok-dialogue); }
 .syntax-chip.cue { background: var(--tok-cue-bg); color: var(--tok-cue); }
 .syntax-chip.effect { background: var(--tok-effect-bg); color: var(--tok-effect); }
@@ -1208,6 +1223,14 @@ span.link-toggle { cursor: default; }
   font: 12px/1.55 "JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace;
 }
 .take-generation-settings { overflow-wrap: anywhere; }
+.inspector-backend-line {
+  display: block; width: 100%; margin-top: 4px; padding: 4px 8px;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--control);
+  color: var(--muted); text-align: left; cursor: pointer; line-height: 1.4;
+}
+.inspector-backend-line:hover { border-color: var(--accent); color: var(--text); }
+.inspector-backend-line.backend-tela strong { color: var(--accent); }
+.inspector-backend-line.backend-blocked { border-color: var(--warn-line); color: var(--text); }
 
 @media (max-width: 920px) {
   .workarea, .start-grid { flex-direction: column; }

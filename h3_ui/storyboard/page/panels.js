@@ -1241,8 +1241,52 @@
           h("p", {className: "small muted"},
             "Aligns the storyboard canvas to the selected video scene's resolution (nearest 32px grid). Scenes made at the old size will need preparing or generating again."));
       })() : null;
+      const backendInfo = state.board.h3_backend || null;
+      const backendCard = backendInfo ? (() => {
+        const busy = Boolean(state.run?.active);
+        const curMode = backendInfo.mode || "auto";
+        const choices = Array.isArray(backendInfo.choices) && backendInfo.choices.length
+          ? backendInfo.choices
+          : [{label: "Auto", value: "auto"}, {label: "Tela", value: "tela"}, {label: "ComfyUI", value: "comfyui"}];
+        const segBar = h("div", {className: "segmented three", role: "group", "aria-label": "MiniMax H3 execution backend"},
+          choices.map((opt) => chip(opt.label, curMode === opt.value, async () => {
+            if (curMode === opt.value) return;
+            const data = await act(
+              () => request("POST", boardUrl("/h3-backend"), {mode: opt.value}),
+              `Execution backend set to ${opt.label}.`,
+            );
+            if (data) applyBoard(data, {keepInspector: true});
+          }, {disabled: busy})));
+        const countsParts = [];
+        if (backendInfo.tela_scenes > 0) countsParts.push(`⚡ ${backendInfo.tela_scenes} scene${backendInfo.tela_scenes === 1 ? "" : "s"} on Tela`);
+        if (backendInfo.comfy_scenes > 0) countsParts.push(`🧩 ${backendInfo.comfy_scenes} scene${backendInfo.comfy_scenes === 1 ? "" : "s"} on ComfyUI`);
+        if (backendInfo.blocked_scenes > 0) countsParts.push(`⚠ ${backendInfo.blocked_scenes} blocked in Tela-only mode`);
+        const caps = backendInfo.capabilities || {};
+        const fallbackReasons = Array.isArray(backendInfo.fallback_reasons)
+          ? backendInfo.fallback_reasons.filter(Boolean)
+          : [];
+        return h("div", {className: "settings-card"},
+          h("span", {className: "settings-card-title"}, "MiniMax H3 Execution Backend"),
+          segBar,
+          h("p", {className: "small mono"}, countsParts.join(" · ") || backendInfo.hardware_note || ""),
+          fallbackReasons.length && curMode !== "comfyui"
+            ? h("p", {className: "small muted"}, `ComfyUI reason: ${fallbackReasons.join(" · ")}`)
+            : null,
+          h("p", {className: "small muted"},
+            "Auto runs Opening, Fresh cut, and Continuing (22/39/56-frame overlap via native --extend) scenes on Tela C++ (sm_120, ~2.5×–2.8× faster), adapts legacy ComfyUI VAEs/profiles automatically, and falls back to ComfyUI only for ComfyUI-exclusive nodes."),
+          (caps.supported || caps.comfyui_only) ? h("details", {className: "backend-caps-details"},
+            h("summary", {className: "small"}, "What Tela supports vs ComfyUI"),
+            h("div", {className: "backend-caps-lists"},
+              caps.supported ? h("div", {},
+                h("strong", {className: "small"}, "⚡ Supported on Tela"),
+                h("ul", {className: "small muted"}, caps.supported.map((line) => h("li", {}, line)))) : null,
+              caps.comfyui_only ? h("div", {},
+                h("strong", {className: "small"}, "🧩 Runs on ComfyUI"),
+                h("ul", {className: "small muted"}, caps.comfyui_only.map((line) => h("li", {}, line)))) : null)) : null);
+      })() : null;
       return [
         panelHead("Storyboard settings"),
+        backendCard,
         state.board.settings && h("div", {className: "settings-card"},
           h("span", {className: "settings-card-title"}, "MiniMax H3 Generation Profile"),
           h("p", {className: "small mono muted"}, state.board.settings)),

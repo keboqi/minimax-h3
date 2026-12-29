@@ -12,6 +12,7 @@ export function createMotionStudio({
   clock,
   editShot,
   videoCall,
+  setH3Backend,
   saveVideo,
   writerService,
   toast,
@@ -259,17 +260,49 @@ export function createMotionStudio({
         !enabled
           ? h("p", {class: "muted small"}, "Turn this on to pre-plan a video clip (description, placement, time window) or attach one from Media.")
           : [
+              (() => {
+                const hb = state.project?.video?.h3_backend;
+                if (!hb) return null;
+                const choices = hb.choices || [
+                  {label: "Auto", value: "auto"},
+                  {label: "Tela", value: "tela"},
+                  {label: "ComfyUI", value: "comfyui"},
+                ];
+                const pillText = hb.blocked
+                  ? "⚠ Tela blocked"
+                  : hb.active_backend === "tela"
+                    ? "⚡ Tela C++"
+                    : "🧩 ComfyUI";
+                return h("div", {class: "ss-h3-backend-box"},
+                  h("div", {class: "ss-h3-backend-head"},
+                    h("span", {class: `shot-pill ${hb.blocked ? "is-warn" : hb.active_backend === "tela" ? "is-video-ready" : ""}`}, pillText),
+                    setH3Backend ? h("div", {class: "seg", role: "group", "aria-label": "MiniMax H3 execution backend"},
+                      choices.map((opt) => h("button", {
+                        type: "button",
+                        "aria-pressed": String((hb.mode || "auto") === opt.value),
+                        onclick: async () => {
+                          if ((hb.mode || "auto") === opt.value) return;
+                          await setH3Backend(opt.value);
+                          renderStudio();
+                        },
+                      }, opt.label))) : null),
+                  h("span", {class: "muted small"}, hb.reason || hb.headline || ""));
+              })(),
               h("div", {class: `ms-slot-banner ${ready ? "is-ready" : "is-planned"}`},
                 h("div", {},
                   h("strong", {}, ready ? `Clip attached: ${v.media_file}` : "Pre-planned placeholder (no file yet)"),
                   h("p", {class: "muted small"}, ready
-                    ? `Source: ${v.source || "media"} · Plays natively inside this HyperFrame during ${Number(win.start).toFixed(1)}s–${Number(win.end ?? dur).toFixed(1)}s.`
+                    ? `Source: ${v.source || "media"}${v.backend === "tela" ? " (⚡ Tela)" : v.backend === "comfyui" ? " (🧩 ComfyUI)" : ""} · Plays natively inside this HyperFrame during ${Number(win.start).toFixed(1)}s–${Number(win.end ?? dur).toFixed(1)}s.`
                     : "Plays and exports cleanly with this slot hidden until you generate, select from Media, or upload a clip.")),
                 h("div", {class: "ms-btn-row"},
                   h("button", {
                     type: "button", class: "btn btn-small btn-primary",
-                    disabled: !state.boot?.gpu,
-                    title: state.boot?.gpu ? "Generate this planned video clip on GPU" : "Video generation needs Studio GPU",
+                    disabled: !state.boot?.gpu || Boolean(state.project?.video?.h3_backend?.blocked),
+                    title: !state.boot?.gpu
+                      ? "Video generation needs Studio GPU"
+                      : state.project?.video?.h3_backend?.blocked
+                        ? state.project.video.h3_backend.reason
+                        : `Generate this planned video clip on ${state.project?.video?.h3_backend?.active_backend === "tela" ? "⚡ Tela" : "🧩 ComfyUI"}`,
                     onclick: () => generateShotVideo(row.index),
                   }, ready ? "Regenerate" : "Generate now"),
                   h("button", {

@@ -69,6 +69,7 @@ from .hyperframe_routes import (
     install_hyperframe_routes,
     resolve_shot_video_path,
     shot_video_url,
+    soundstage_h3_routing_payload,
 )
 from .page_common import (PageRun, apply_fields, file_response, file_version, found, not_found, run_job, timeline_payload,
                           value, writer_service)
@@ -817,10 +818,11 @@ def project_export(audio, data):
 
 
 def video_payload(name: str, data: dict, result, export, *, store=None, result_snapshot=None,
-                  timeline=None, view: str = "full") -> dict:
+                  timeline=None, view: str = "full", owner: str = "local") -> dict:
     """The video settings, the shot plan drawing would use, the mix's stills and its newest saved video."""
     playback_only = str(view or "full").strip().lower() == "playback"
     settings = video_settings(data, export.engines)
+    h3_backend = None if playback_only else soundstage_h3_routing_payload(owner, export)
     root = export.deps.runtime_config().output_dir
     plan = {"rows": [], "subjects": [], "art_style": "", "counts": {}, "stale": False, "saved": False, "saved_settings": None}
     latest = None
@@ -837,7 +839,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
             audio, mix_settings = view.audio, view.settings
         except H3Error as exc:
             # A cleared script must remain editable even when it still has an old plan.
-            return {**settings, "timing_pending": not bool(result),
+            return {**settings, "h3_backend": h3_backend, "timing_pending": not bool(result),
                     "plan": {**plan, "saved": bool(data.get("visual_plan")), "error": str(exc)},
                     "stills": None, "latest": None, "previews": {}, "depth_missing": 0, "normal_missing": 0}
         timing_error = mix_settings.get("visual_timing_error")
@@ -968,7 +970,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                       "effects_revision": made.get("effects_revision")}
     previews = {preset: preview_url(settings["engine"], file)
                 for preset, file in visuals.preview_images(root, settings["engine"]).items()}
-    return {**settings, "protected_shots": data.get("protected_shots", []), **({"timing_pending": True} if not result else {}), "plan": plan, "stills": stills,
+    return {**settings, "h3_backend": h3_backend, "protected_shots": data.get("protected_shots", []), **({"timing_pending": True} if not result else {}), "plan": plan, "stills": stills,
             "latest": latest, "previews": previews, "depth_missing": depth_missing,
             "normal_missing": normal_missing,
             "effects_revision": scene.revision if scene else None,
@@ -1071,6 +1073,14 @@ def boot_payload(engines: list) -> dict:
             "planned_video_policies": list(PLANNED_VIDEO_POLICIES.values()),
             "video_layout_presets": list(VIDEO_LAYOUT_PRESETS.values()),
             "hyperframe_templates": template_catalog_payload(),
+            "h3_backend_choices": [
+                {"label": label, "value": val}
+                for label, val in __import__("h3_app.tela_sidecar", fromlist=["H3_BACKEND_CHOICES"]).H3_BACKEND_CHOICES
+            ],
+            "tela_capabilities": {
+                k: list(v)
+                for k, v in __import__("h3_app.tela_sidecar", fromlist=["TELA_CAPABILITIES"]).TELA_CAPABILITIES.items()
+            },
             "plan_timeout": visuals.PLAN_TIMEOUT}
 
 
@@ -1310,7 +1320,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     @guarded
     def save_video_settings(name: str, request: Request, body: dict = Body(...), patch: bool = False):
         from h3_app.soundstage.visuals import EXPORT_RESOLUTIONS
-        owner_of(request)
+        owner = owner_of(request)
         with editing(store, name) as data:
             apply_fields(data, body, VIDEO_FIELDS, VIDEO_RANGES,
                          choices={"video_engine": [key for _, key in export.engines],
@@ -1328,7 +1338,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         mix_settings = result_settings(result) if result else None
         return {
             "name": name,
-            "video": video_payload(name, data, result, export, store=store, result_snapshot=mix_settings),
+            "video": video_payload(name, data, result, export, store=store, result_snapshot=mix_settings, owner=owner),
         }
 
     def start_drawing(request: Request, owner: str, name: str, kind: str, generate, input_names, values,

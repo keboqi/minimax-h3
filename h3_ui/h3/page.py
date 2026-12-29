@@ -32,6 +32,7 @@ from h3_models import (
 from h3_app.contracts import GENERATION_FIELDS
 from h3_app.decoder_intent import VideoDecoder
 from h3_app.errors import H3Error
+from h3_app.generation.requests import H3Request
 from h3_app.jobs import JOBS
 from h3_app.provenance import render_snapshot
 from h3_app.reference_bindings import KINDS, ReferenceBinding, ReferenceMap
@@ -39,6 +40,12 @@ from h3_app.reference_metadata import describe_reference
 from h3_app.settings import DEFAULT_PRESET, PRESET_CHOICES, transition_modes
 from h3_app.storyboard import PROFILE_FIELDS
 from h3_app.storyboard.model import request_defaults
+from h3_app.tela_sidecar import (
+    H3_BACKEND_CHOICES,
+    TELA_CAPABILITIES,
+    describe_h3_backend_routing,
+    set_h3_backend_mode,
+)
 
 from ..job_admission import execute_accepted
 from ..page_fields import (
@@ -421,6 +428,33 @@ class H3PageState(OwnerPageState):
             decoder = ""
         latent = bool(values["latent_upscale"])
         edit = self.active_storyboard_edit(state)
+        rt = (
+            self.services.runtime()
+            if callable(self.services.runtime)
+            else RuntimeConfig.from_environment(Path(__file__).resolve().parents[2])
+        )
+        try:
+            routing = describe_h3_backend_routing(
+                H3Request.from_values(request),
+                rt,
+                requested_values=request,
+            )
+        except Exception:
+            routing = {
+                "mode": "auto",
+                "active_backend": "comfyui",
+                "blocked": False,
+                "tela_available": False,
+                "headline": "ComfyUI",
+                "reason": "Inspecting current settings…",
+                "adaptations": [],
+                "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+            }
+        backend_blocked = bool(routing.get("blocked"))
+        readiness_msg = (
+            " ".join(issues)
+            or (str(routing["reason"]) if backend_blocked else readiness_line(ready))
+        )
         return {
             "values": values, "writer": state["writer"], "global_llm": global_llm_summary(owner),
             "prompt": state["prompt"], "ui": state["ui"],
@@ -432,10 +466,11 @@ class H3PageState(OwnerPageState):
             "reference_version": mapping.version,
             "locked": locked, "inactive": inactive, "issues": issues, "differences": differences,
             "decoder": decoder, "summary": self.services.describe(request),
+            "backend_routing": routing,
             "resolution": ("Latent upscale 64-pixel alignment · " if latent else "")
             + plain(layout.resolution_summary(values["width"], values["height"])),
-            "readiness": {"ready": ready.ready and not issues,
-                          "message": " ".join(issues) or readiness_line(ready)},
+            "readiness": {"ready": ready.ready and not issues and not backend_blocked,
+                          "message": readiness_msg},
             "results": self.results(owner, state),
         }
 
@@ -563,6 +598,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                 for engine in engines_for_task("Video")
             ],
             "choices": {
+                "h3_backend": [[label, val] for label, val in H3_BACKEND_CHOICES],
                 "preset": list(PRESET_CHOICES),
                 "mode": ["Text to video", "First / last frame", "Reference media"],
                 "model_profile": list(catalog.MODEL_PROFILE_CHOICES),
@@ -615,7 +651,18 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
             "uses_pytorch_attention": uses_pytorch_attention(),
             "input_kandinsky_models": list(catalog.INPUT_IMAGE_KANDINSKY_OPTIONS),
             "default_input_model": catalog.DEFAULT_INPUT_IMAGE_UPSCALE_MODEL,
+            "tela_capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
         }
+
+    @app.post(f"{API}/backend", include_in_schema=False)
+    @guarded
+    def set_backend(request: Request, body: dict = Body(...)):
+        rt = services.runtime() if callable(services.runtime) else None
+        set_h3_backend_mode(str((body or {}).get("mode") or ""), runtime=rt)
+        owner = owner_of(request)
+        with pages.lock:
+            state = pages.load(owner)
+            return answer(owner, state)
 
     # Settings --------------------------------------------------------------
     @app.post(f"{API}/settings", include_in_schema=False)

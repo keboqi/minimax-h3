@@ -57,9 +57,11 @@ from h3_app.jobs import CURRENT_JOB, JOBS, JobCancelled, check_cancelled
 from h3_app.media_tools import has_encoder, libx264_preset
 from h3_app.policy import (
     active_fl2va_voice_references,
+    frame_length,
     normalize_result_format,
     normalize_turbo_variant,
     resolve_h3_latent_upscale_method,
+    turbo_sigma_shifts,
 )
 from h3_app.status import StageTimings, progress_status
 from h3_app.workers import env as worker_env
@@ -87,6 +89,36 @@ TELA_STARTUP_TIMEOUT_S = float(os.getenv("H3_TELA_STARTUP_TIMEOUT", "120") or "1
 TELA_POLL_INTERVAL_S = float(os.getenv("H3_TELA_POLL_SECONDS", "0.25") or "0.25")
 LEDGER_GATE_BUG_SUBSTRING = "cannot upgrade shared ledger gate"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+H3_BACKEND_AUTO = "auto"
+H3_BACKEND_TELA = "tela"
+H3_BACKEND_COMFYUI = "comfyui"
+H3_BACKEND_CHOICES: tuple[tuple[str, str], ...] = (
+    ("Auto", H3_BACKEND_AUTO),
+    ("Tela", H3_BACKEND_TELA),
+    ("ComfyUI", H3_BACKEND_COMFYUI),
+)
+_VALID_BACKEND_MODES = frozenset({H3_BACKEND_AUTO, H3_BACKEND_TELA, H3_BACKEND_COMFYUI})
+_BACKEND_SETTINGS_FILENAME = "h3_backend_settings.json"
+_BACKEND_OVERRIDE_MEM: str | None = None
+_BACKEND_LOCK = threading.Lock()
+
+TELA_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "supported": (
+        "Conditioning modes: Text to video (T2VA), First / last frame (FL2VA), Reference media (Ref2VA: up to 9 images, 3 videos, 3 audios)",
+        "Storyboard: Opening, Fresh cut (Start fresh), AND 'Continues scene N' (22/39/56-frame overlap continuation via native Tela --extend; ~2.5×–2.8× faster on RTX PRO 6000)",
+        "Base models: Quality & Speed (run via Official INT8 ConvRot), Singularity v1.3 / V2 / V3 / V3 R32 LoRA (INT8), Original (BF16)",
+        "Sampling: Balanced Turbo (auto-switches to Pika H3 Flex 6-step LCM), LightX2V / Turbo Fusion (4/8-step), DMAD (4/8-step), Normal 25-step (with LiteCa step caching)",
+        "Features: 2-stage 2× Native Latent Upscale (BF16/FP16), automatic legacy VAE mapping (CrispVAE/TRT/LynnReal/LightVAE → native INT8 Video VAE), CodecOPSD, Silent Acting LoRA, >15 s sliding windows, and ComfyUI post-upscale / Face refine handoff",
+    ),
+    "comfyui_only": (
+        "Viggle Remake (uses ComfyUI Remake swap/edit nodes)",
+        "10Eros v1.0 baked hybrid Turbo checkpoints and Larry v4-600 EMA custom sampler",
+        "Qwen3.5 9B projection text encoder and FL2VA optional voice-reference audio slots",
+        "Temporal 4× motion-de-smear latent upscaler and H3 Regenerate 2K Stage-2 refiner",
+        "Cross-adapter Stage-2 refinement LoRA switching (when Stage-2 LoRA differs from generation LoRA)",
+    ),
+}
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off", "none", "disabled"})
@@ -536,31 +568,145 @@ def prepare_tela_runtime(
         return binary
 
 
+def _backend_settings_path(runtime: RuntimeConfig | None = None) -> Path | None:
+    ws_dir = os.getenv("H3_WORKSPACE_DIR", "").strip()
+    if ws_dir:
+        return Path(ws_dir).expanduser().resolve() / _BACKEND_SETTINGS_FILENAME
+    out_dir = getattr(runtime, "outputs_dir", None) or getattr(runtime, "output_dir", None)
+    if out_dir is not None:
+        return Path(out_dir).resolve() / ".h3-page" / _BACKEND_SETTINGS_FILENAME
+    script_dir = getattr(runtime, "script_dir", None)
+    if script_dir is not None:
+        return Path(script_dir).resolve() / "h3" / _BACKEND_SETTINGS_FILENAME
+    return None
+
+
+def _normalize_backend_mode(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    if val in _VALID_BACKEND_MODES:
+        return val
+    if val in _FALSY or val == "comfy":
+        return H3_BACKEND_COMFYUI
+    if val in _TRUTHY or val in {"strict", "tela_only", "tela-only"}:
+        return H3_BACKEND_TELA
+    return H3_BACKEND_AUTO
+
+
+def get_h3_backend_mode(
+    runtime: RuntimeConfig | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Return the active H3 backend preference (`'auto'`, `'tela'`, or `'comfyui'`)."""
+    if env is not None and "H3_BACKEND_MODE" in env:
+        return _normalize_backend_mode(env.get("H3_BACKEND_MODE"))
+    if env is not None and "H3_TELA_ENABLED" in env:
+        raw = str(env.get("H3_TELA_ENABLED", "")).strip().lower()
+        if raw in _FALSY:
+            return H3_BACKEND_COMFYUI
+        if raw in {"tela", "strict", "tela_only"}:
+            return H3_BACKEND_TELA
+        return H3_BACKEND_AUTO
+
+    with _BACKEND_LOCK:
+        if _BACKEND_OVERRIDE_MEM in _VALID_BACKEND_MODES:
+            return str(_BACKEND_OVERRIDE_MEM)
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            path = _backend_settings_path(runtime)
+            if path is not None and path.is_file():
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                    saved = str(payload.get("mode", "")).strip().lower()
+                    if saved in _VALID_BACKEND_MODES:
+                        return saved
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+
+    source = os.environ if env is None else env
+    if "H3_BACKEND_MODE" in source:
+        return _normalize_backend_mode(source.get("H3_BACKEND_MODE"))
+    raw_env = str(source.get("H3_TELA_ENABLED", "auto")).strip().lower()
+    if raw_env in _FALSY:
+        return H3_BACKEND_COMFYUI
+    if raw_env in {"tela", "strict", "tela_only"}:
+        return H3_BACKEND_TELA
+    return H3_BACKEND_AUTO
+
+
+def set_h3_backend_mode(mode: str, runtime: RuntimeConfig | None = None) -> str:
+    """Persist and apply the H3 backend preference (`'auto'`, `'tela'`, or `'comfyui'`)."""
+    global _BACKEND_OVERRIDE_MEM
+    cleaned = str(mode or "").strip().lower()
+    if cleaned not in _VALID_BACKEND_MODES:
+        raise H3Error(f"Backend must be one of: {', '.join(val for _, val in H3_BACKEND_CHOICES)}.")
+    with _BACKEND_LOCK:
+        _BACKEND_OVERRIDE_MEM = cleaned
+        if "PYTEST_CURRENT_TEST" not in os.environ or runtime is not None:
+            path = _backend_settings_path(runtime)
+            if path is not None:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps({"mode": cleaned}, indent=2) + "\n", encoding="utf-8")
+                    tmp.replace(path)
+                except OSError:
+                    pass
+    if cleaned == H3_BACKEND_COMFYUI:
+        free_tela_vram()
+    return cleaned
+
+
+def reset_h3_backend_mode_for_tests() -> None:
+    global _BACKEND_OVERRIDE_MEM
+    with _BACKEND_LOCK:
+        _BACKEND_OVERRIDE_MEM = None
+
+
+def tela_hardware_available(
+    runtime: RuntimeConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Return `(available, reason)` for Tela sidecar hardware/runtime availability (ignoring ComfyUI mode toggle)."""
+    source = os.environ if env is None else env
+    allow_any_gpu = str(source.get("H3_TELA_ALLOW_ANY_GPU", "")).strip().lower() in _TRUTHY
+    profile = gpu_profile(source)
+    if profile != "default" and not allow_any_gpu:
+        return False, f"Tela sidecar targets RTX PRO 6000 (sm_120), current GPU profile is '{profile}'"
+    raw = str(source.get("H3_TELA_ENABLED", "auto")).strip().lower()
+    if raw in _TRUTHY:
+        return True, "H3_TELA_ENABLED=1"
+    if tela_binary_exists(runtime):
+        return True, "Tela sm_120 binary installed on RTX PRO 6000"
+    allow_bundled_in_pytest = str(source.get("H3_TELA_ALLOW_BUNDLED_AUTO", "")).strip().lower() in _TRUTHY
+    if ("PYTEST_CURRENT_TEST" not in os.environ or allow_bundled_in_pytest) and bundled_tela_archive_is_available(runtime):
+        return True, "Bundled Tela sm_120 runtime ready on RTX PRO 6000"
+    return False, "Tela binary not installed"
+
+
 def tela_routing_enabled(
     runtime: RuntimeConfig,
     *,
     env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Return `(enabled, reason)` for Tela sidecar routing on the current GPU profile."""
+    """Return `(enabled, reason)` for Tela sidecar routing on the current GPU profile and backend preference."""
+    mode = get_h3_backend_mode(runtime, env=env)
+    if mode == H3_BACKEND_COMFYUI:
+        return False, "Backend set to ComfyUI"
     source = os.environ if env is None else env
     raw = str(source.get("H3_TELA_ENABLED", "auto")).strip().lower()
-    if raw in _FALSY:
+    if raw in _FALSY and mode != H3_BACKEND_TELA:
         return False, "H3_TELA_ENABLED is disabled"
-    allow_any_gpu = str(source.get("H3_TELA_ALLOW_ANY_GPU", "")).strip().lower() in _TRUTHY
-    profile = gpu_profile(source)
-    if profile != "default" and not allow_any_gpu:
-        return False, f"Tela sidecar is scoped to RTX PRO 6000 (default profile), not {profile}"
-    if raw in _TRUTHY:
-        return True, "H3_TELA_ENABLED=1"
-    # In default 'auto' mode, enable when the Tela binary is installed on disk or when the
-    # bundled Linux x86_64 sm_120 archive is available (skipping implicit archive auto-enable
-    # inside unrelated pytest tests unless `H3_TELA_ALLOW_BUNDLED_AUTO=1` is passed).
-    if tela_binary_exists(runtime):
-        return True, "Tela binary installed on RTX PRO 6000"
-    allow_bundled_in_pytest = str(source.get("H3_TELA_ALLOW_BUNDLED_AUTO", "")).strip().lower() in _TRUTHY
-    if ("PYTEST_CURRENT_TEST" not in os.environ or allow_bundled_in_pytest) and bundled_tela_archive_is_available(runtime):
-        return True, "Bundled Tela sm_120 runtime available on RTX PRO 6000"
-    return False, "Tela binary not installed"
+    avail, reason = tela_hardware_available(runtime, env=env)
+    if avail:
+        return True, reason
+    if mode == H3_BACKEND_TELA:
+        # Allow explicit UI 'Tela' selection on RTX PRO 6000 to unpack or build on demand.
+        profile = gpu_profile(source)
+        allow_any_gpu = str(source.get("H3_TELA_ALLOW_ANY_GPU", "")).strip().lower() in _TRUTHY
+        if profile == "default" or allow_any_gpu:
+            return True, "Backend explicitly set to Tela"
+    return False, reason
 
 
 def should_switch_balanced_to_pika(
@@ -568,15 +714,61 @@ def should_switch_balanced_to_pika(
     preset: str | None,
     generation_mode: str,
     turbo_variant: str,
+    model_profile: str | None = None,
 ) -> bool:
     """True when `Balanced` preset's default Turbo adapter should switch to `Pika H3 Flex (6-step)` on Tela."""
-    active_preset = str(preset or DEFAULT_PRESET).strip()
-    if active_preset != "Balanced":
+    raw_preset = "" if preset is None else str(preset).strip()
+    if raw_preset:
+        if raw_preset != "Balanced":
+            return False
+    elif model_profile is not None and str(model_profile).strip() not in {"", "Quality"}:
+        # Storyboard profiles omit `preset`; only `Quality` corresponds to the `Balanced` preset.
         return False
     if str(generation_mode).strip().lower() != "turbo":
         return False
     normalized = normalize_turbo_variant(turbo_variant)
     return normalized in {LIGHTX2V_FUSION_8STEP_FULL, PIKA_FLEX}
+
+
+def _storyboard_has_continuation(storyboard: Any) -> bool:
+    return storyboard is not None and any(
+        getattr(storyboard, attr, None)
+        for attr in (
+            "continuation_source",
+            "continuation_stage_source",
+            "continuation_video",
+            "tela_continuation_video",
+        )
+    )
+
+
+def resolve_storyboard_extend_video(
+    storyboard: Any,
+    runtime: RuntimeConfig,
+) -> tuple[Path, int] | None:
+    """Return `(resolved_video_path, overlap_frames)` when `storyboard` continues a previous clip."""
+    if not _storyboard_has_continuation(storyboard):
+        return None
+    overlap = max(1, int(getattr(storyboard, "continuation_frames", 39) or 39))
+    raw_tela = getattr(storyboard, "tela_continuation_video", None)
+    raw_staged = getattr(storyboard, "continuation_video", None)
+    raw = str(raw_tela or raw_staged or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate, overlap
+    input_dir = getattr(runtime, "input_dir", None)
+    if input_dir is not None:
+        in_cand = Path(input_dir) / candidate
+        if in_cand.is_file() or not raw_tela:
+            return in_cand.resolve(), overlap
+    output_dir = getattr(runtime, "output_dir", None) or getattr(runtime, "outputs_dir", None)
+    if output_dir is not None:
+        out_cand = Path(output_dir) / candidate
+        if out_cand.is_file():
+            return out_cand.resolve(), overlap
+    return candidate.resolve(), overlap
 
 
 def can_route_to_tela(
@@ -595,18 +787,14 @@ def can_route_to_tela(
         return False, reason
     if remake is not None:
         return False, "Viggle Remake uses ComfyUI Remake nodes"
-    if storyboard_outputs is not None:
-        return False, "Storyboard latent continuation output requires ComfyUI AV latents"
-    if storyboard is not None and any(
-        getattr(storyboard, attr, None)
-        for attr in (
-            "latent_output_prefix",
-            "continuation_source",
-            "continuation_stage_source",
-            "continuation_video",
-        )
-    ):
-        return False, "Storyboard latent/video continuation requires ComfyUI"
+    if _storyboard_has_continuation(storyboard):
+        extend_info = resolve_storyboard_extend_video(storyboard, runtime)
+        if extend_info is None:
+            return False, "Latent-only scene continuation without source video uses ComfyUI"
+        _, overlap = extend_info
+        target_frames = frame_length(request.output.duration)
+        if overlap >= target_frames:
+            return False, f"Overlap ({overlap} frames) must be shorter than scene length ({target_frames} frames)"
 
     fmt = normalize_result_format(request.output.result_format)
     if fmt not in {"Video", "Audio"}:
@@ -642,29 +830,140 @@ def can_route_to_tela(
     if gen_mode == "turbo" and turbo_variant == LARRY_TURBO:
         return False, "Larry v4-600 EMA custom sampler uses ComfyUI"
 
-    if bool(request.output.use_trt_vae) or bool(request.output.use_lynnreal_vae):
-        return False, "Selected custom TensorRT/LynnReal VAE uses ComfyUI"
-    if str(request.output.lightvae_decoder).strip().lower() not in {"", "none"}:
-        return False, "LightVAE decoder uses ComfyUI"
-
-    preset = (requested_values or {}).get("preset", DEFAULT_PRESET)
+    preset = (requested_values or {}).get("preset")
     effective_turbo = (
         PIKA_FLEX
         if should_switch_balanced_to_pika(
             preset=preset,
             generation_mode=request.sampling.generation_mode,
             turbo_variant=turbo_variant,
+            model_profile=request.sampling.model_profile,
         )
         else turbo_variant
     )
-    refine_choice = str(request.finishing.latent_upscale_refine_lora or SAME_REFINEMENT_LORA).strip()
-    if (
-        bool(request.finishing.latent_upscale)
-        and refine_choice not in {SAME_REFINEMENT_LORA, effective_turbo}
-    ):
-        return False, "Cross-adapter Stage-2 refinement LoRA switching uses ComfyUI"
+    raw_refine = str(request.finishing.latent_upscale_refine_lora or SAME_REFINEMENT_LORA).strip()
+    norm_refine = (
+        SAME_REFINEMENT_LORA
+        if raw_refine in {"", SAME_REFINEMENT_LORA}
+        else normalize_turbo_variant(raw_refine)
+    )
+    allowed_refine = {SAME_REFINEMENT_LORA, effective_turbo}
+    if gen_mode == "turbo":
+        allowed_refine.add(turbo_variant)
+    if bool(request.finishing.latent_upscale) and norm_refine not in allowed_refine:
+        return False, f"Cross-adapter Stage-2 refinement LoRA ({raw_refine}) uses ComfyUI"
 
     return True, "Eligible for Tela sidecar"
+
+
+def describe_tela_adaptations(
+    request: Any,
+    *,
+    requested_values: Mapping[str, Any] | None = None,
+    storyboard: Any = None,
+) -> list[str]:
+    """Human-readable list of automatic Tela parameter adaptations for `request`."""
+    notes: list[str] = []
+    if _storyboard_has_continuation(storyboard):
+        overlap = max(1, int(getattr(storyboard, "continuation_frames", 39) or 39))
+        notes.append(f"Continues previous scene via Tela --extend ({overlap}f overlap)")
+    preset = (requested_values or {}).get("preset")
+    gen_mode = str(request.sampling.generation_mode).strip()
+    turbo_variant = normalize_turbo_variant(request.sampling.turbo_variant)
+    if should_switch_balanced_to_pika(
+        preset=preset,
+        generation_mode=gen_mode,
+        turbo_variant=turbo_variant,
+        model_profile=request.sampling.model_profile,
+    ):
+        notes.append("Balanced Turbo → Pika H3 Flex (6-step LCM)")
+    profile_label = str(request.sampling.model_profile).strip()
+    if profile_label in {"Quality", "Speed"}:
+        notes.append(f"{profile_label} base → Official INT8 ConvRot DiT")
+    if bool(request.output.use_trt_vae):
+        notes.append("TensorRT VAE → Official INT8 Video VAE")
+    elif bool(request.output.use_lynnreal_vae):
+        notes.append("LynnReal INT8 VAE → Official INT8 Video VAE")
+    elif str(request.output.lightvae_decoder).strip().lower() not in {"", "none"}:
+        notes.append("LightVAE decoder → Official INT8 Video VAE")
+    elif bool(request.output.use_crisp_vae):
+        notes.append("CrispVAE → Official INT8 Video VAE")
+    if bool(request.finishing.latent_upscale) and str(request.finishing.latent_upscaler_model).strip() == "Quality (FP32)":
+        notes.append("Latent upscaler → Balanced (BF16)")
+    return notes
+
+
+def describe_h3_backend_routing(
+    request: Any,
+    runtime: RuntimeConfig,
+    *,
+    requested_values: Mapping[str, Any] | None = None,
+    storyboard: Any = None,
+    storyboard_outputs: dict[str, str] | None = None,
+    remake: Any = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return structured routing and capability telemetry for MiniMax H3 & Storyboard UIs."""
+    mode = get_h3_backend_mode(runtime, env=env)
+    hw_ok, hw_reason = tela_hardware_available(runtime, env=env)
+    eligible, reason = can_route_to_tela(
+        request,
+        runtime,
+        requested_values=requested_values,
+        storyboard=storyboard,
+        storyboard_outputs=storyboard_outputs,
+        remake=remake,
+        env=env,
+    )
+    if mode == H3_BACKEND_COMFYUI:
+        return {
+            "mode": mode,
+            "active_backend": H3_BACKEND_COMFYUI,
+            "blocked": False,
+            "tela_available": hw_ok,
+            "headline": "ComfyUI (selected)",
+            "reason": "Backend manually set to ComfyUI.",
+            "adaptations": [],
+            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+        }
+    if eligible:
+        adaptations = describe_tela_adaptations(
+            request,
+            requested_values=requested_values,
+            storyboard=storyboard,
+        )
+        detail = " · ".join(adaptations) if adaptations else "Native sm_120 C++/CUDA execution"
+        return {
+            "mode": mode,
+            "active_backend": H3_BACKEND_TELA,
+            "blocked": False,
+            "tela_available": True,
+            "headline": "Tela C++ sidecar",
+            "reason": detail,
+            "adaptations": adaptations,
+            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+        }
+    if mode == H3_BACKEND_TELA:
+        return {
+            "mode": mode,
+            "active_backend": H3_BACKEND_TELA,
+            "blocked": True,
+            "tela_available": hw_ok,
+            "headline": "Incompatible with Tela-only mode",
+            "reason": f"{reason}. Switch Backend to Auto or ComfyUI, or change that setting.",
+            "adaptations": [],
+            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+        }
+    return {
+        "mode": mode,
+        "active_backend": H3_BACKEND_COMFYUI,
+        "blocked": False,
+        "tela_available": hw_ok,
+        "headline": "ComfyUI (auto fallback)" if hw_ok else "ComfyUI",
+        "reason": reason if hw_ok else hw_reason,
+        "adaptations": [],
+        "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+    }
 
 
 def resolve_tela_checkpoint_key(profile_key: str, mode: str) -> tuple[str, str]:
@@ -700,8 +999,13 @@ def resolve_tela_video_vae_keys(output_settings: Any) -> tuple[str, str | None, 
     if bool(getattr(output_settings, "use_sol_vae", False)):
         # Sol INT8 is decoder-only; pair with official INT8 video VAE for frame/video encoding.
         return "video_vae_int8", "video_vae_sol_int8", "int8"
-    if bool(getattr(output_settings, "use_crisp_vae", False)) or bool(
-        getattr(output_settings, "use_int8_vae", False)
+    lightvae = str(getattr(output_settings, "lightvae_decoder", "none") or "none").strip().lower()
+    if (
+        bool(getattr(output_settings, "use_crisp_vae", False))
+        or bool(getattr(output_settings, "use_int8_vae", False))
+        or bool(getattr(output_settings, "use_trt_vae", False))
+        or bool(getattr(output_settings, "use_lynnreal_vae", False))
+        or lightvae not in {"", "none"}
     ):
         return "video_vae_int8", None, "int8"
     return "video_vae", None, "fp16"
@@ -865,18 +1169,29 @@ def build_tela_render_plan(
     video_vae_decode_name: str | None,
     vae_dec_quant: str,
     output_prefix: str | None = None,
+    storyboard: Any = None,
 ) -> TelaRenderPlan:
     """Construct the deterministic `TelaRenderPlan` for `tela serve` and `tela render` fallback."""
     use_turbo = str(prepared.plan.effective.generation_mode).strip().lower() == "turbo"
     use_pika = use_turbo and prepared.selected_turbo == PIKA_FLEX
     sampler = "lcm" if use_pika else "euler"
-    cfg = 1.0 if use_turbo else 3.0
-    video_shift = 12.0
-    audio_shift = (
-        2.0
-        if use_turbo and prepared.selected_turbo in {DMAD_4STEP_LORA, DMAD_8STEP_LORA}
-        else 3.0
+    cfg = 1.0
+    shifts = (
+        turbo_sigma_shifts(prepared.selected_turbo, prepared.turbo_lora_name)
+        if use_turbo
+        else None
     )
+    if shifts is not None:
+        video_shift, audio_shift = float(shifts[0]), float(shifts[1])
+    elif use_turbo:
+        video_shift = 12.0
+        audio_shift = (
+            2.0
+            if prepared.selected_turbo in {DMAD_4STEP_LORA, DMAD_8STEP_LORA}
+            else 3.0
+        )
+    else:
+        video_shift, audio_shift = 6.0, 3.0
 
     loras: list[str] = []
     if use_turbo and prepared.turbo_lora_name:
@@ -891,10 +1206,15 @@ def build_tela_render_plan(
         codec_name = MODEL_SPECS["codecopsd_ref2va_lora"].local_name
         loras.append(f"{codec_name}:1.0:ref")
 
+    result_format = normalize_result_format(request.output.result_format)
     options: list[str] = [f"shift={video_shift:g}/{audio_shift:g}"]
+    if result_format in {"Video", "Audio"}:
+        options.append("audio=generate")
     if use_pika:
         knots = ",".join(f"{k:g}" if k in {0.0, 1.0} else f"{k:.6f}".rstrip("0").rstrip(".") for k in _PIKA_KNOTS)
         options.append(f"knots={knots}")
+    if not use_turbo and int(prepared.effective_steps) >= 10 and not prepared.context_windows:
+        options.append("step-cache=liteca")
 
     has_upscale = bool(request.finishing.latent_upscale and prepared.latent_upscale_model_name)
     stage1_w = int(prepared.latent_source_width if has_upscale else prepared.resolved_width)
@@ -911,6 +1231,13 @@ def build_tela_render_plan(
             f"latent-upscaler={prepared.latent_upscale_model_name}:x2"
             f":denoise={denoise:g}:steps={refine_steps}:sampler={sampler}"
         )
+
+    extend_info = resolve_storyboard_extend_video(storyboard, runtime)
+    if extend_info is not None:
+        ext_path, overlap = extend_info
+        use_soft = bool(has_upscale or overlap != 39 or prepared.context_windows)
+        suffix = f":{overlap}:tail:soft" if use_soft else f":{overlap}:tail"
+        options.append(f"extend={ext_path}{suffix}")
 
     refs: list[str] = []
     mode = str(request.media.mode).strip()
@@ -969,7 +1296,7 @@ def build_tela_render_plan(
         loras=tuple(loras),
         options=tuple(options),
         refs=tuple(refs),
-        result_format=normalize_result_format(request.output.result_format),
+        result_format=result_format,
         output_prefix=output_prefix,
         is_two_stage_ref2va=bool(has_upscale and mode == "Reference media" and refs),
     )

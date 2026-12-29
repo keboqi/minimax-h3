@@ -689,9 +689,10 @@ def prepare_h3(
         raise H3Error(" ".join(plan.issues))
     effective = plan.effective
     if use_tela_backend and should_switch_balanced_to_pika(
-        preset=requested_values.get("preset", DEFAULT_PRESET),
+        preset=requested_values.get("preset"),
         generation_mode=effective.generation_mode,
         turbo_variant=effective.sampling.turbo_variant,
+        model_profile=request.sampling.model_profile,
     ):
         effective = replace(
             effective,

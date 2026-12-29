@@ -319,7 +319,9 @@ def normalize_video_slot(raw: Any, *, shot_duration: float | None = None, defaul
     if not media_file:
         state = "planned"
     match_style = True if raw.get("match_style") is None else bool(raw.get("match_style"))
-    return {
+    backend_raw = str(raw.get("backend") or "").strip().lower()
+    backend = backend_raw if backend_raw in ("tela", "comfyui") else ""
+    out = {
         "enabled": enabled,
         "state": state,
         "description": description,
@@ -330,6 +332,9 @@ def normalize_video_slot(raw: Any, *, shot_duration: float | None = None, defaul
         "rect": normalize_video_rect(raw.get("rect"), default_preset=default_preset),
         "window": normalize_video_window(raw.get("window"), shot_duration=shot_duration),
     }
+    if backend:
+        out["backend"] = backend
+    return out
 
 
 def video_slot_is_ready(slot: Any) -> bool:

@@ -34,6 +34,7 @@ from h3_app.remake import REMAKE_NODES, STEPS as REMAKE_STEPS, RemakeGraph
 from h3_app.tela_sidecar import (
     build_tela_render_plan,
     can_route_to_tela,
+    describe_h3_backend_routing,
     resolve_tela_checkpoint_key,
     resolve_tela_text_quant,
     resolve_tela_video_vae_keys,
@@ -154,7 +155,7 @@ def generate(
                 "Switch Base model in MiniMax H3 before running Remake."
             )
         services.models.unload_prompt_rewriter()
-        use_tela, _tela_reason = can_route_to_tela(
+        routing = describe_h3_backend_routing(
             request,
             runtime,
             requested_values=requested_values,
@@ -162,6 +163,9 @@ def generate(
             storyboard_outputs=storyboard_outputs,
             remake=remake,
         )
+        if routing["blocked"]:
+            raise H3Error(routing["reason"])
+        use_tela = routing["active_backend"] == "tela"
         progress(0, desc="Validating request")
         yield GenerationUpdate(
             None, progress_status("Validating request", started=started)
@@ -201,6 +205,7 @@ def generate(
                 video_vae_decode_name=video_vae_decode_name,
                 vae_dec_quant=vae_dec_quant,
                 output_prefix=storyboard_prefix,
+                storyboard=storyboard,
             )
             tela_queued = (
                 f"Routing to Tela sidecar · seed {prepared.actual_seed} · "
@@ -319,6 +324,9 @@ def generate(
                 return
             source = rendered_output
             fallback_video = source
+            if storyboard_outputs is not None:
+                storyboard_outputs["backend"] = "tela"
+                storyboard_outputs["latent"] = None
             job = CURRENT_JOB.get()
             finishing_needed = request.finishing.postprocess != "None" or request.finishing.face_refine
             output_prefix = None
@@ -751,6 +759,7 @@ def generate(
         fallback_video = source
         if storyboard_outputs is not None:
             storyboard_outputs.update(_storyboard_latents(runtime, history))
+            storyboard_outputs.setdefault("backend", "comfyui")
         job = CURRENT_JOB.get()
         finishing_needed = request.finishing.postprocess != "None" or request.finishing.face_refine
         # A Remake window's face pass stays in its project, out of Media.

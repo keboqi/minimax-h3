@@ -3674,3 +3674,7 @@ button.chain-link:hover { border-color: var(--accent); color: var(--accent); bac
 .review-pf-heading.is-error { color:var(--danger, #ff8585); }
 .review-pf-heading.is-warn { color:var(--warn, #f5c26b); }
 .review-pf-list { margin:0 0 8px 18px; padding:0; font-size:13px; display:grid; gap:4px; }
+.ss-h3-backend-box { display:grid; gap:6px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--raised); margin-bottom:6px; }
+.ss-h3-backend-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.ss-h3-backend-status { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; }
+.ss-h3-backend-caps ul { margin:4px 0 8px 18px; padding:0; display:grid; gap:3px; }

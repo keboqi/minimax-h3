@@ -430,7 +430,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 "run": run_state,
                 "cast_run": cast_run_state,
                 "video": video_payload(name, data, result, video_export, store=store, result_snapshot=mix_settings,
-                                       timeline=snapshot["result"], view=view)
+                                       timeline=snapshot["result"], view=view, owner=owner)
                 if video_export else None,
                 "video_run": video_run_state}
 

@@ -515,8 +515,8 @@ class StoryboardHandlers(StoryboardApiHandlers):
                     f"Scene {index}'s continuation data wasn't transferred. "
                     f"Regenerate scene {index} or re-import with takes in use."
                 )
-            elif sb.is_media(board["scenes"][index - 1]) and source.get("video") and Path(source["video"]).is_file():
-                # Cut the continuation tail lazily if the Media scene was prepared before a continuing scene existed.
+            elif source.get("video") and Path(source["video"]).is_file():
+                # Cut the continuation tail lazily for Media clips or Tela-generated takes without saved latents.
                 total = clip.video_frame_total(source["video"])
                 if total < sb.TAIL_FRAMES:
                     raise H3Error(
@@ -546,6 +546,14 @@ class StoryboardHandlers(StoryboardApiHandlers):
                     ending = clip.cut_tail(video, Path(directory) / "tail.mkv", frames=clip.video_frame_total(video))
                     tail = stage_file(str(ending), TAIL_CATEGORY, reuse=True, runtime=service.runtime())
                 reencoded_source = True
+        tela_continuation_video = None
+        if source is not None:
+            if source.get("tail") and Path(source["tail"]).is_file():
+                tela_continuation_video = str(Path(source["tail"]).resolve())
+            elif tail:
+                tela_continuation_video = str((service.runtime().input_dir / tail).resolve())
+            elif source.get("video") and Path(source["video"]).is_file():
+                tela_continuation_video = str(Path(source["video"]).resolve())
         graph = StoryboardGraph(
             output_prefix=prefix,
             latent_output_prefix=prefix,
@@ -553,6 +561,7 @@ class StoryboardHandlers(StoryboardApiHandlers):
             continuation_stage_source=source.get("stage_latent") if source and not tail else None,
             continuation_video=tail,
             continuation_frames=int(scene["overlap"]),
+            tela_continuation_video=tela_continuation_video,
         )
         # Scene freshness follows the storyboard's inputs. The per-take profile is saved separately.
         inputs = sb.scene_inputs(board, index)
@@ -564,9 +573,24 @@ class StoryboardHandlers(StoryboardApiHandlers):
                 raise H3Error(update.status.removeprefix("Error:").strip().split("\n\n")[0])
             video = update.output or video
             yield f"Scene {index + 1} · {update.status.splitlines()[0]}"
-        if video is None or "latent" not in outputs:
+        has_comfy_latent = bool(outputs.get("latent"))
+        is_tela_take = outputs.get("backend") == "tela"
+        if video is None or (not has_comfy_latent and not is_tela_take):
             raise H3Error(f"Scene {index + 1} finished without a saved take.")
-        outputs["prefix_frames"] = latent_prefix_frames(service.output_path(outputs["latent"])) if source else 0
+        if is_tela_take and not has_comfy_latent:
+            outputs["prefix_frames"] = int(scene["overlap"]) if source else 0
+            reencoded_source = bool(reencoded_source or source is not None)
+            try:
+                total_frames = clip.video_frame_total(video)
+                if total_frames >= sb.TAIL_FRAMES:
+                    tail_dest = service.output_path(f"{prefix}_tail.mp4")
+                    tail_dest.parent.mkdir(parents=True, exist_ok=True)
+                    clip.cut_tail(video, tail_dest, frames=total_frames)
+                    outputs["tail"] = str(tail_dest)
+            except Exception:
+                LOG.warning("Could not cut continuation tail for Tela storyboard take %s", take_id, exc_info=True)
+        else:
+            outputs["prefix_frames"] = latent_prefix_frames(service.output_path(outputs["latent"])) if source else 0
         job = CURRENT_JOB.get()
         saved = service.record_take(owner, storyboard_id, scene["id"], take_id, video=video, latents=outputs,
                                     seed=seed, inputs=inputs, job_id=job.id if job else None,

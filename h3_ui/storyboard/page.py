@@ -143,7 +143,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
 
     def payload(owner, storyboard_id, *, board=None):
         loaded = handlers.service.load(owner, storyboard_id) if board is None else board
-        data = board_payload(storyboard_id, loaded)
+        data = board_payload(storyboard_id, loaded, runtime=handlers.service.runtime())
         data["run"] = run_payload(owner, storyboard_id)
         return data
 
@@ -454,6 +454,15 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         stats = handlers.service.clear_history_takes(owner, storyboard_id)
         outcome = build_clear_takes_outcome("storyboard", storyboard_id, stats)
         return {**payload(owner, storyboard_id, board=stats["board"]), "outcome": outcome, "message": outcome["message"]}
+
+    @app.post(f"{api}/boards/{{storyboard_id}}/h3-backend", include_in_schema=False)
+    @guarded
+    def set_board_h3_backend(storyboard_id: str, request: Request, body: dict = Body(...)):
+        from h3_app.tela_sidecar import set_h3_backend_mode
+
+        owner = owner_of(request)
+        set_h3_backend_mode(str((body or {}).get("mode") or ""), runtime=handlers.service.runtime())
+        return payload(owner, storyboard_id)
 
     @app.post(f"{api}/boards/{{storyboard_id}}/profile", include_in_schema=False)
     @guarded

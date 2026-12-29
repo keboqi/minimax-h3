@@ -246,3 +246,9 @@ input[type="range"] { accent-color: var(--accent); }
 .llm-review-issues li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .llm-review-prompt { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
 .llm-review-prompt pre { margin: 0; max-height: 220px; overflow: auto; white-space: pre-wrap; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font: inherit; font-size: 13px; line-height: 1.55; }
+
+.backend-box { display: flex; flex-direction: column; gap: 7px; padding-bottom: 10px; }
+.backend-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.backend-caps > summary { cursor: pointer; color: var(--ink); font-weight: 500; user-select: none; }
+.backend-caps-body { display: flex; flex-direction: column; gap: 8px; margin-top: 7px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.backend-caps-group ul { margin: 4px 0 0; padding-left: 17px; display: flex; flex-direction: column; gap: 3px; }

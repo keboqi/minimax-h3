@@ -30,6 +30,7 @@
     if (Object.values(app.runs).some((run) => run?.active)) poll();
   };
   const change = guard(async (action, changes = {}, size) => take(await post("/settings", {action, changes, size})));
+  const changeBackend = guard(async (mode) => take(await post("/backend", {mode})));
   const changeWriter = guard(async (changes) => take(await post("/writer", {changes})));
   const saveUi = (patch) => {
     app.s.ui = {...app.s.ui, ...patch};
@@ -564,6 +565,38 @@
     const auto = v("mode") === "First / last frame" && app.s.media.first_image;
     $("resolution").replaceChildren(h("span", {class: "mono", text: `${v("width")} × ${v("height")}`}),
       h("span", {class: "muted", text: ` · ${auto ? "from the first frame's ratio and the start-frame cap · " : ""}${app.s.resolution.replace(/\d+×\d+ · /, "")}`}));
+    renderBackendRouting(busy);
+  };
+
+  const renderBackendRouting = (busy = false) => {
+    const box = $("backend-box");
+    if (!box) return;
+    const routing = app.s.backend_routing || {};
+    const choices = app.boot.choices.h3_backend || [["Auto", "auto"], ["Tela", "tela"], ["ComfyUI", "comfyui"]];
+    seg($("h3-backend"), choices, routing.mode || "auto", (chosen) => changeBackend(chosen), {disabled: busy});
+    const isTela = routing.active_backend === "tela" && !routing.blocked;
+    const pillClass = routing.blocked ? "chip warn" : isTela ? "chip good" : "chip";
+    const pillText = routing.blocked
+      ? "⚠ Tela blocked"
+      : isTela
+        ? "⚡ Tela sidecar"
+        : "🧩 ComfyUI";
+    $("backend-routing").replaceChildren(
+      h("span", {class: pillClass, text: pillText}),
+      h("span", {class: "small muted", text: routing.reason || routing.headline || ""}),
+    );
+    const caps = routing.capabilities || app.boot.tela_capabilities;
+    const capsBody = $("backend-caps-body");
+    if (caps && capsBody && !capsBody.dataset.ready) {
+      capsBody.dataset.ready = "1";
+      const makeList = (title, items) => h("div", {class: "backend-caps-group"},
+        h("strong", {class: "small", text: title}),
+        h("ul", {class: "small muted"}, (items || []).map((line) => h("li", {text: line}))));
+      capsBody.replaceChildren(
+        makeList("⚡ Supported on Tela (RTX PRO 6000 · ~2.5×–2.8× faster)", caps.supported),
+        makeList("🧩 Runs on ComfyUI (auto fallback in Auto mode)", caps.comfyui_only),
+      );
+    }
   };
 
   // Prompt ------------------------------------------------------------------

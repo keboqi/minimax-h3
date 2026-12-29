@@ -225,16 +225,69 @@ def test_eligibility_matrix_routes_rtx_pro_6000_h3_and_falls_back_for_unsupporte
         )[0]
         is False
     )
+    # Storyboard Opening / Start-fresh (`CUT`) scenes route to Tela even when `latent_output_prefix`
+    # and `storyboard_outputs` are provided by `StoryboardHandlers._take()`.
     assert (
         tela_sidecar.can_route_to_tela(
             _default_h3_request(),
             runtime,
-            storyboard=StoryboardGraph(latent_output_prefix="storyboard/latents/s1"),
+            storyboard=StoryboardGraph(output_prefix="storyboard/s1", latent_output_prefix="storyboard/s1"),
+            storyboard_outputs={},
+            env=base_env,
+        )[0]
+        is True
+    )
+    # Storyboard latent-only continuation without any video file falls back to ComfyUI,
+    # whereas video-backed continuation (`continuation_video` or `tela_continuation_video`) routes to Tela!
+    assert (
+        tela_sidecar.can_route_to_tela(
+            _default_h3_request(),
+            runtime,
+            storyboard=StoryboardGraph(
+                output_prefix="storyboard/s2",
+                latent_output_prefix="storyboard/s2",
+                continuation_source="storyboard/s1_00001_.safetensors",
+            ),
             storyboard_outputs={},
             env=base_env,
         )[0]
         is False
     )
+    assert (
+        tela_sidecar.can_route_to_tela(
+            _default_h3_request(),
+            runtime,
+            storyboard=StoryboardGraph(
+                output_prefix="storyboard/s2",
+                latent_output_prefix="storyboard/s2",
+                continuation_video="storyboard_tails/s1_tail.mp4",
+                continuation_frames=39,
+            ),
+            storyboard_outputs={},
+            env=base_env,
+        )[0]
+        is True
+    )
+    # Historical ComfyUI VAE flags and matching Stage-2 refine LoRAs auto-adapt on Tela instead of blocking.
+    for legacy_overrides, expected_note in (
+        ({"use_trt_vae": True, "use_crisp_vae": False}, "TensorRT VAE → Official INT8 Video VAE"),
+        ({"use_lynnreal_vae": True, "use_crisp_vae": False}, "LynnReal INT8 VAE → Official INT8 Video VAE"),
+        ({"lightvae_decoder": "lite", "use_crisp_vae": False}, "LightVAE decoder → Official INT8 Video VAE"),
+        (
+            {"latent_upscale_refine_lora": catalog.LIGHTX2V_FUSION_8STEP_FULL},
+            "Balanced Turbo → Pika H3 Flex (6-step LCM)",
+        ),
+    ):
+        legacy_req = _default_h3_request(**legacy_overrides)
+        routing_info = tela_sidecar.describe_h3_backend_routing(
+            legacy_req,
+            runtime,
+            env=base_env,
+        )
+        assert routing_info["active_backend"] == "tela", legacy_overrides
+        assert expected_note in routing_info["adaptations"], (legacy_overrides, routing_info)
+        vae_key, _, vae_q = tela_sidecar.resolve_tela_video_vae_keys(legacy_req.output)
+        assert (vae_key, vae_q) == ("video_vae_int8", "int8")
     remake = RemakeGraph(
         mode=SWAP,
         source_video="src.mp4",
@@ -628,3 +681,316 @@ def test_bundled_repo_archive_integrity_extraction_and_auto_routing(
     )
     assert ok_prod is True
     assert "Bundled Tela sm_120" in reason_prod
+
+
+def test_storyboard_fresh_and_continuing_scenes_run_on_tela_and_backend_mode_switches_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from h3_app import storyboard as sb
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.storyboard.handlers import StoryboardHandlers, StoryboardServices
+    from h3_ui.storyboard.page import install_storyboard_page
+
+    monkeypatch.setattr(tela_sidecar, "_BACKEND_OVERRIDE_MEM", None)
+
+    runtime = _make_runtime(tmp_path)
+    fake_bin = tmp_path / "h3" / "tela" / "bin" / ("tela.exe" if tela_sidecar.os.name == "nt" else "tela")
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_bytes(b"binary")
+    monkeypatch.setenv("H3_GPU_PROFILE", "default")
+    monkeypatch.delenv("H3_TELA_ENABLED", raising=False)
+    monkeypatch.setenv("H3_TELA_BIN", str(fake_bin))
+
+    first_png = tmp_path / "first.png"
+    first_png.write_bytes(b"png")
+    voice_wav = tmp_path / "voice.wav"
+    voice_wav.write_bytes(b"wav")
+
+    store = WorkspaceStore(tmp_path / "ws")
+    monkeypatch.setattr(tela_sidecar.JOBS, "store", store)
+    sb_service = sb.StoryboardService(store, lambda: runtime)
+    defaults = sb.model.request_defaults()
+    # Include historical ComfyUI VAE flag in board profile to verify smart auto-adaptation in Storyboard.
+    legacy_profile = sb.model.make_profile(
+        {**defaults, "use_trt_vae": True, "use_crisp_vae": False},
+        defaults,
+    )
+    scene_voice = {
+        **sb.model.new_scene("FL2VA Voice Shot", "Inside a quiet ramen shop.", seconds=5, link=sb.CUT, mode=sb.FRAMES),
+        "first_image": str(first_png),
+        "ref_audios": [str(voice_wav)],
+    }
+    board_id = sb_service.create(
+        "owner-1",
+        "Tela Storyboard",
+        legacy_profile,
+        scenes=[
+            sb.model.new_scene("Opening Shot", "A neon street in the rain.", seconds=5, link=sb.CUT),
+            sb.model.new_scene("Continuing Shot", "Camera pans up to the skyline.", seconds=5, link=sb.FLOW),
+            scene_voice,
+        ],
+    )
+
+    # 1. Verify board_payload routes BOTH Opening (CUT) and Continuing (FLOW) scenes to Tela,
+    # and transparently explains why Scene 3 (FL2VA voice audio) falls back to ComfyUI.
+    from h3_ui.storyboard.payload import board_payload
+
+    board_doc = sb_service.load("owner-1", board_id)
+    payload = board_payload(board_id, board_doc, runtime=runtime)
+    assert payload["h3_backend"]["mode"] == "auto"
+    assert payload["h3_backend"]["tela_scenes"] == 2
+    assert payload["h3_backend"]["comfy_scenes"] == 1
+    assert payload["h3_backend"]["fallback_reasons"] == [
+        "FL2VA hybrid voice reference injection uses ComfyUI"
+    ]
+    assert payload["scenes"][0]["backend_routing"]["active_backend"] == "tela"
+    assert "TensorRT VAE → Official INT8 Video VAE" in payload["scenes"][0]["backend_routing"]["adaptations"]
+    assert payload["scenes"][1]["backend_routing"]["active_backend"] == "tela"
+    assert (
+        "Continues previous scene via Tela --extend (39f overlap)"
+        in payload["scenes"][1]["backend_routing"]["adaptations"]
+    )
+    assert payload["scenes"][2]["backend_routing"]["active_backend"] == "comfyui"
+    assert "FL2VA hybrid voice reference" in payload["scenes"][2]["backend_routing"]["reason"]
+
+    # 2. Verify `StoryboardHandlers._take()` records Scene 1 (`CUT`) and Scene 2 (`FLOW`, 39f overlap)
+    # on Tela with `prefix_frames=39`, `reencoded_source=True`, and `tela_continuation_video`.
+    captured_graphs = []
+
+    def fake_tela_generate_take(values, graph, outputs):
+        captured_graphs.append(graph)
+        out_mp4 = runtime.output_dir / f"{graph.output_prefix}_tela.mp4"
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(b"fake-tela-storyboard-mp4")
+        tail_mp4 = runtime.output_dir / f"{graph.output_prefix}_precut_tail.mp4"
+        tail_mp4.write_bytes(b"fake-tela-tail-mp4")
+        outputs["backend"] = "tela"
+        outputs["latent"] = None
+        outputs["tail"] = str(tail_mp4)
+        yield tela_sidecar.GenerationUpdate(str(out_mp4), "Completed in 19.1s (Tela)")
+
+    monkeypatch.setattr("h3_ui.storyboard.handlers.clip.video_frame_total", lambda _p: 124)
+    monkeypatch.setattr(
+        "h3_ui.storyboard.handlers.clip.cut_tail",
+        lambda _src, dst, *, frames: (Path(dst).write_bytes(b"fake-tail") and Path(dst)),
+    )
+
+    sb_handlers = StoryboardHandlers(
+        StoryboardServices(
+            service=lambda: sb_service,
+            generate_take=fake_tela_generate_take,
+            request_defaults=sb.model.request_defaults,
+            publish=lambda *_a, **_kw: None,
+        )
+    )
+    scene_0_id = board_doc["scenes"][0]["id"]
+    scene_1_id = board_doc["scenes"][1]["id"]
+    msgs0 = list(sb_handlers._take("owner-1", board_id, scene_0_id, 1234))
+    assert any("(Tela)" in m for m in msgs0)
+    msgs1 = list(sb_handlers._take("owner-1", board_id, scene_1_id, 5678))
+    assert any("(Tela)" in m for m in msgs1)
+
+    updated_doc = sb_service.load("owner-1", board_id)
+    take_0 = updated_doc["takes"][updated_doc["scenes"][0]["in_use"]]
+    take_1 = updated_doc["takes"][updated_doc["scenes"][1]["in_use"]]
+    assert take_0["backend"] == "tela"
+    assert take_0["latent"] is None
+    assert take_0["prefix_frames"] == 0
+    assert take_1["backend"] == "tela"
+    assert take_1["latent"] is None
+    assert take_1["prefix_frames"] == 39
+    assert take_1["reencoded_source"] is True
+    assert captured_graphs[1].tela_continuation_video is not None
+    assert Path(captured_graphs[1].tela_continuation_video).is_file()
+
+    # Verify Tela render plan emits `--extend <video>:39:tail:soft` when 2-stage latent upscale is active,
+    # and `--extend <video>:39:tail` when single-stage 39-frame continuation is active.
+    ext_path, ext_overlap = tela_sidecar.resolve_storyboard_extend_video(captured_graphs[1], runtime)
+    assert ext_overlap == 39
+    assert ext_path.is_file()
+
+    # 3. Test switching backend mode via `/storyboard/api/boards/{id}/h3-backend` (`auto` -> `tela` -> `comfyui`).
+    api_app = FastAPI()
+    install_owner_cookie(api_app, store)
+    install_storyboard_page(api_app, sb_handlers, gpu=True)
+    client = TestClient(api_app)
+    boot_resp = client.get("/storyboard/api/boot")
+    assert boot_resp.status_code == 200
+    created_resp = client.post("/storyboard/api/boards", json={"name": "API Tela Board"})
+    assert created_resp.status_code == 200
+    owner_board_id = created_resp.json()["id"]
+    scene_1_api_id = created_resp.json()["scenes"][0]["id"]
+    s2_resp = client.post(f"/storyboard/api/boards/{owner_board_id}/scenes", json={"after": scene_1_api_id})
+    assert s2_resp.status_code == 200
+    scene_2_id = s2_resp.json()["scenes"][1]["id"]
+    # Add a 3rd scene using FL2VA voice audio so strict `tela` mode has 2 Tela scenes + 1 ComfyUI-only scene.
+    s3_resp = client.post(f"/storyboard/api/boards/{owner_board_id}/scenes", json={"after": scene_2_id})
+    assert s3_resp.status_code == 200
+    scene_3_id = s3_resp.json()["scenes"][2]["id"]
+    client.patch(
+        f"/storyboard/api/boards/{owner_board_id}/scenes/{scene_3_id}",
+        json={"link": sb.CUT, "mode": sb.FRAMES, "prompt": "Voiceover shot"},
+    )
+    with voice_wav.open("rb") as fh:
+        up_resp = client.post(
+            f"/storyboard/api/boards/{owner_board_id}/scenes/{scene_3_id}/media/ref_audios",
+            files=[("files", ("voice.wav", fh, "audio/wav"))],
+        )
+        assert up_resp.status_code == 200
+
+    # Switch to strict `tela`: Scene 3 (FL2VA voice ref) becomes `blocked=True`, while Scenes 1 & 2 stay ready on Tela!
+    strict_resp = client.post(f"/storyboard/api/boards/{owner_board_id}/h3-backend", json={"mode": "tela"})
+    assert strict_resp.status_code == 200
+    strict_data = strict_resp.json()
+    assert strict_data["h3_backend"]["mode"] == "tela"
+    assert strict_data["h3_backend"]["tela_scenes"] == 2
+    assert strict_data["h3_backend"]["blocked_scenes"] == 1
+    assert strict_data["scenes"][1]["backend_routing"]["blocked"] is False
+    assert strict_data["scenes"][2]["backend_routing"]["blocked"] is True
+
+    # Switch to `comfyui`: all 3 scenes route to ComfyUI with `blocked=False`.
+    comfy_resp = client.post(f"/storyboard/api/boards/{owner_board_id}/h3-backend", json={"mode": "comfyui"})
+    assert comfy_resp.status_code == 200
+    comfy_data = comfy_resp.json()
+    assert comfy_data["h3_backend"]["mode"] == "comfyui"
+    assert comfy_data["h3_backend"]["tela_scenes"] == 0
+    assert comfy_data["h3_backend"]["comfy_scenes"] == 3
+
+
+def test_h3_page_exposes_transparent_backend_routing_and_live_mode_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.h3.handlers import H3Handlers, H3Services
+    from h3_ui.h3.page import H3PageServices, install_h3_page
+
+    monkeypatch.setattr(tela_sidecar, "_BACKEND_OVERRIDE_MEM", None)
+    runtime = _make_runtime(tmp_path)
+    fake_bin = tmp_path / "h3" / "tela" / "bin" / ("tela.exe" if tela_sidecar.os.name == "nt" else "tela")
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_bytes(b"binary")
+    monkeypatch.setenv("H3_GPU_PROFILE", "default")
+    monkeypatch.delenv("H3_TELA_ENABLED", raising=False)
+    monkeypatch.setenv("H3_TELA_BIN", str(fake_bin))
+
+    store = WorkspaceStore(tmp_path / "ws_h3")
+    monkeypatch.setattr(tela_sidecar.JOBS, "store", store)
+    handlers = H3Handlers(H3Services(runtime_config=lambda: runtime, generate=None, download_url=None))
+    page_services = H3PageServices(
+        root=lambda: tmp_path / "pages",
+        resolve=handlers.resolve_request_settings,
+        describe=handlers.describe_settings,
+        enhance=lambda p, *a, **kw: (p, "ok"),
+        runtime=lambda: runtime,
+    )
+    api_app = FastAPI()
+    install_owner_cookie(api_app, store)
+    install_h3_page(api_app, page_services, gpu=True)
+    client = TestClient(api_app)
+
+    boot = client.get("/h3/api/boot").json()
+    assert boot["choices"]["h3_backend"] == [["Auto", "auto"], ["Tela", "tela"], ["ComfyUI", "comfyui"]]
+    assert "supported" in boot["tela_capabilities"]
+    assert "comfyui_only" in boot["tela_capabilities"]
+    assert boot["state"]["backend_routing"]["mode"] == "auto"
+    assert boot["state"]["backend_routing"]["active_backend"] == "tela"
+    assert "Balanced Turbo → Pika H3 Flex (6-step LCM)" in boot["state"]["backend_routing"]["adaptations"]
+
+    # Selecting a ComfyUI-only base model (`10Eros v1.0`) in Auto mode transparently routes to ComfyUI.
+    eros = client.post(
+        "/h3/api/settings",
+        json={"action": "model_profile", "changes": {"model_profile": "10Eros v1.0"}},
+    ).json()["state"]
+    assert eros["backend_routing"]["active_backend"] == "comfyui"
+    assert "10Eros v1.0" in eros["backend_routing"]["reason"]
+    assert eros["backend_routing"]["blocked"] is False
+
+    # Switching to strict `Tela` mode marks readiness false with an actionable explanation.
+    strict = client.post("/h3/api/backend", json={"mode": "tela"}).json()["state"]
+    assert strict["backend_routing"]["mode"] == "tela"
+    assert strict["backend_routing"]["blocked"] is True
+    assert strict["readiness"]["ready"] is False
+    assert "10Eros v1.0" in strict["readiness"]["message"]
+
+    # Switching to `ComfyUI` mode clears the block.
+    comfy = client.post("/h3/api/backend", json={"mode": "comfyui"}).json()["state"]
+    assert comfy["backend_routing"]["mode"] == "comfyui"
+    assert comfy["backend_routing"]["active_backend"] == "comfyui"
+    assert comfy["backend_routing"]["blocked"] is False
+
+
+def test_soundstage_video_slots_route_to_tela_and_preserve_backend_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from h3_app.soundstage.hyperframes import normalize_video_slot
+    from h3_ui.soundstage.hyperframe_routes import (
+        _h3_slot_request_and_context,
+        soundstage_h3_routing_payload,
+    )
+    from h3_ui.soundstage.page_video import boot_payload
+
+    monkeypatch.setattr(tela_sidecar, "_BACKEND_OVERRIDE_MEM", None)
+    runtime = _make_runtime(tmp_path)
+    fake_bin = tmp_path / "h3" / "tela" / "bin" / ("tela.exe" if tela_sidecar.os.name == "nt" else "tela")
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_bytes(b"binary")
+    monkeypatch.setenv("H3_GPU_PROFILE", "default")
+    monkeypatch.delenv("H3_TELA_ENABLED", raising=False)
+    monkeypatch.setenv("H3_TELA_BIN", str(fake_bin))
+
+    owner_h3_settings: dict[str, object] = {
+        "preset": "Balanced",
+        "use_trt_vae": True,
+        "use_crisp_vae": False,
+    }
+    fake_export = SimpleNamespace(
+        deps=SimpleNamespace(runtime_config=lambda: runtime, h3_defaults=None),
+        h3_settings=lambda _owner: dict(owner_h3_settings),
+    )
+
+    req, run_ctx, _ = _h3_slot_request_and_context(
+        "owner-ss",
+        fake_export,
+        prompt="B-roll aerial shot of harbor lights.",
+        duration=5.0,
+        width=1376,
+        height=768,
+    )
+    assert req.media.mode == "Text to video"
+    assert run_ctx == {"preset": "Balanced"}
+
+    ss_routing = soundstage_h3_routing_payload("owner-ss", fake_export)
+    assert ss_routing["mode"] == "auto"
+    assert ss_routing["active_backend"] == "tela"
+    assert ss_routing["blocked"] is False
+    assert "Balanced Turbo → Pika H3 Flex (6-step LCM)" in ss_routing["adaptations"]
+    assert "TensorRT VAE → Official INT8 Video VAE" in ss_routing["adaptations"]
+    assert [c["value"] for c in ss_routing["choices"]] == ["auto", "tela", "comfyui"]
+
+    # When `/h3/` has a ComfyUI-only model (`10Eros v1.0`), Auto routes Soundstage slots to ComfyUI,
+    # and strict `tela` mode marks `blocked=True`.
+    owner_h3_settings["model_profile"] = "10Eros v1.0"
+    ss_fallback = soundstage_h3_routing_payload("owner-ss", fake_export)
+    assert ss_fallback["active_backend"] == "comfyui"
+    assert "10Eros v1.0" in ss_fallback["reason"]
+
+    tela_sidecar.set_h3_backend_mode("tela", runtime=runtime)
+    ss_blocked = soundstage_h3_routing_payload("owner-ss", fake_export)
+    assert ss_blocked["mode"] == "tela"
+    assert ss_blocked["blocked"] is True
+
+    # Normalized shot video slots preserve `backend="tela"` / `"comfyui"` provenance.
+    norm_slot = normalize_video_slot(
+        {"enabled": True, "state": "ready", "source": "generate", "backend": "tela", "media_file": "shot-1.mp4"}
+    )
+    assert norm_slot is not None
+    assert norm_slot["backend"] == "tela"
+
+    ss_boot = boot_payload([("GPT Image", "gpt_image")])
+    assert [c["value"] for c in ss_boot["h3_backend_choices"]] == ["auto", "tela", "comfyui"]
+    assert "supported" in ss_boot["tela_capabilities"]

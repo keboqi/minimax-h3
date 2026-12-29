@@ -180,7 +180,7 @@ def _slot_target_resolution(settings: dict[str, Any], rect: dict[str, Any] | Non
     return validate_resolution(raw_w, raw_h)
 
 
-def _h3_slot_request(
+def _h3_slot_request_and_context(
     owner: str,
     export,
     *,
@@ -189,7 +189,7 @@ def _h3_slot_request(
     width: int,
     height: int,
 ):
-    """Build an H3Request from the owner's current MiniMax H3 settings, overriding only target size/duration/prompt."""
+    """Build `(H3Request, run_context)` from the owner's current MiniMax H3 settings."""
     from h3_app.generation.requests import H3Request
     from h3_app.settings import H3_MIN_DURATION_SECONDS, H3_SINGLE_WINDOW_MAX_SECONDS
     from h3_app.storyboard import request_defaults as storyboard_defaults
@@ -230,7 +230,69 @@ def _h3_slot_request(
         **{f"ref_audio_{i}": None for i in range(1, 4)},
         **{f"fl2va_audio_{i}": None for i in range(1, 4)},
     )
-    return H3Request.from_values(values)
+    run_context: dict[str, Any] = {}
+    if values.get("preset"):
+        run_context["preset"] = values["preset"]
+    return H3Request.from_values(values), run_context, values
+
+
+def _h3_slot_request(
+    owner: str,
+    export,
+    *,
+    prompt: str,
+    duration: float,
+    width: int,
+    height: int,
+):
+    """Build an H3Request from the owner's current MiniMax H3 settings, overriding only target size/duration/prompt."""
+    req, _ctx, _vals = _h3_slot_request_and_context(
+        owner,
+        export,
+        prompt=prompt,
+        duration=duration,
+        width=width,
+        height=height,
+    )
+    return req
+
+
+def soundstage_h3_routing_payload(owner: str, export) -> dict[str, Any]:
+    """Return live MiniMax H3 execution backend routing & capabilities for Soundstage video slots."""
+    from h3_app.tela_sidecar import (
+        H3_BACKEND_CHOICES,
+        TELA_CAPABILITIES,
+        describe_h3_backend_routing,
+        get_h3_backend_mode,
+    )
+
+    runtime_fn = getattr(getattr(export, "deps", None), "runtime_config", None)
+    runtime = runtime_fn() if callable(runtime_fn) else None
+    try:
+        req, _ctx, vals = _h3_slot_request_and_context(
+            owner,
+            export,
+            prompt="Soundstage video slot preview",
+            duration=5.0,
+            width=1376,
+            height=768,
+        )
+        info = describe_h3_backend_routing(req, runtime, requested_values=vals)
+    except Exception:
+        info = {
+            "mode": get_h3_backend_mode(runtime),
+            "active_backend": "comfyui",
+            "blocked": False,
+            "tela_available": False,
+            "headline": "ComfyUI",
+            "reason": "Inspecting current MiniMax H3 settings…",
+            "adaptations": [],
+            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+        }
+    return {
+        **info,
+        "choices": [{"label": label, "value": val} for label, val in H3_BACKEND_CHOICES],
+    }
 
 
 def _compose_slot_video_prompt(
@@ -755,6 +817,19 @@ def install_hyperframe_routes(
             await file.close()
             tmp_path.unlink(missing_ok=True)
 
+    @app.post(f"{api}/project/video/h3-backend", include_in_schema=False)
+    @guarded
+    def set_soundstage_h3_backend(name: str, request: Request, body: dict = Body(default={})):
+        """Switch the shared MiniMax H3 execution backend (`auto`, `tela`, or `comfyui`) from Soundstage."""
+        from h3_app.tela_sidecar import H3_BACKEND_CHOICES, set_h3_backend_mode
+
+        owner = owner_of(request)
+        runtime_fn = getattr(getattr(export, "deps", None), "runtime_config", None)
+        runtime = runtime_fn() if callable(runtime_fn) else None
+        chosen = set_h3_backend_mode(str((body or {}).get("mode") or ""), runtime=runtime)
+        label = dict((v, lbl) for lbl, v in H3_BACKEND_CHOICES).get(chosen, chosen)
+        return {**payload(owner, name), "message": f"MiniMax H3 video backend set to {label}."}
+
     @app.post(f"{api}/project/video/slot-video/generate", include_in_schema=False)
     @guarded
     def generate_slot_video(name: str, request: Request, body: dict = Body(default={})):
@@ -771,6 +846,9 @@ def install_hyperframe_routes(
             raise H3Error(
                 "No local video generator service is configured here. Select a clip from Media or Upload one."
             )
+        routing_preview = soundstage_h3_routing_payload(owner, export)
+        if routing_preview.get("blocked"):
+            raise H3Error(str(routing_preview.get("reason") or "Selected settings are incompatible with Tela-only mode."))
         which = str(body.get("which") or "").strip().lower()
         all_planned = bool(body.get("all_planned")) or which == "missing"
         all_enabled = bool(body.get("all_enabled")) or which == "all"
@@ -851,8 +929,9 @@ def install_hyperframe_routes(
                     )
                     if run.stop_requested:
                         return
-                    run.status = f"Generating video {pos}/{len(targets)} · Shot {target_idx + 1} ({width}×{height})…"
-                    req = _h3_slot_request(
+                    from h3_app.tela_sidecar import describe_h3_backend_routing
+
+                    req, run_ctx, req_vals = _h3_slot_request_and_context(
                         owner,
                         export,
                         prompt=prompt,
@@ -860,11 +939,15 @@ def install_hyperframe_routes(
                         width=width,
                         height=height,
                     )
+                    slot_routing = describe_h3_backend_routing(req, runtime, requested_values=req_vals)
+                    slot_backend = str(slot_routing.get("active_backend") or "comfyui")
+                    backend_tag = "Tela" if slot_backend == "tela" else "ComfyUI"
+                    run.status = f"Generating video {pos}/{len(targets)} · Shot {target_idx + 1} ({width}×{height} · {backend_tag})…"
                     output_path = None
                     last_status = ""
 
-                    def generate_clip(_batch_count=1, *, _req=req):
-                        yield from h3_generation.generate(_req, services, runtime, run_context={})
+                    def generate_clip(_batch_count=1, *, _req=req, _ctx=run_ctx):
+                        yield from h3_generation.generate(_req, services, runtime, run_context=_ctx)
 
                     callback = owned_generation(generate_clip, "h3", input_names=("batch_count",))
                     try:
@@ -897,6 +980,7 @@ def install_hyperframe_routes(
                             "enabled": True,
                             "state": "ready",
                             "source": "generate",
+                            "backend": slot_backend,
                             "media_file": stored_name,
                             "origin": "project",
                         }

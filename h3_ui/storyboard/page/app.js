@@ -562,6 +562,25 @@
       item.approved ? h("span", {className: "approved-pill mono", id: "scene-approved-pill"}, "✓ Approved") : null,
       h("span", {className: "stage-continuity-pill mono"}, continuityLabel),
       h("span", {className: "small muted"}, `Runs as ${item.runs_as}`),
+      item.backend_routing ? button(
+        item.backend_routing.blocked
+          ? "⚠ Tela blocked"
+          : item.backend_routing.active_backend === "tela"
+            ? "⚡ Tela"
+            : "🧩 ComfyUI",
+        () => { state.panel = "settings"; renderTopbar(); renderInspector(); },
+        `btn sm mono stage-backend-pill ${
+          item.backend_routing.blocked
+            ? "backend-blocked"
+            : item.backend_routing.active_backend === "tela"
+              ? "backend-tela"
+              : "backend-comfy"
+        }`,
+        {
+          id: "scene-backend-pill",
+          title: `${item.backend_routing.headline}: ${item.backend_routing.reason} (click to configure backend)`,
+        },
+      ) : null,
       index > 0 && item.previous_video && shownTake() && !shownTake().missing
         ? button("Play boundary", () => playBoundary(index), "btn sm", {
           id: "play-boundary-btn",
@@ -630,6 +649,16 @@
         h("p", {}, `Moving Scene ${fromNumber} to position ${toNumber} will mark ${affectedCount} completed continuing scene${affectedCount === 1 ? "" : "s"} out of date.`),
         button("Move anyway", () => executeSceneMove(fromId, offset), "btn primary sm"),
         button("Cancel", () => { state.pendingMove = null; renderStage(); }, "btn sm")));
+    }
+    if (item.backend_routing?.blocked) {
+      notes.push(h("div", {className: "warning", role: "status"},
+        h("div", {}, `Tela-only mode cannot generate this scene: ${item.backend_routing.reason}`),
+        h("div", {className: "chips", style: "margin-top:6px"},
+          button("Switch backend to Auto (Tela + ComfyUI)", async () => {
+            const data = await act(() => request("POST", boardUrl("/h3-backend"), {mode: "auto"}), "Switched backend to Auto.");
+            if (data) applyBoard(data, {keepInspector: true});
+          }, "btn sm primary"),
+          button("Open backend settings", () => { state.panel = "settings"; renderTopbar(); renderInspector(); }, "btn sm"))));
     }
     if (item.state === "outdated") {
       const reasons = Array.isArray(item.outdated_reasons) ? item.outdated_reasons : [];
@@ -1132,7 +1161,7 @@
 
   const activeGenerate = () => (state.run?.active && state.run.kind === "generate" ? state.run : null);
   const generateSceneLabel = (item) => item.takes.length ? "Generate another take" : "Generate this scene";
-  const generateSceneDisabled = (item) => Boolean(state.run?.active) || item.issues.length > 0;
+  const generateSceneDisabled = (item) => Boolean(state.run?.active) || item.issues.length > 0 || Boolean(item.backend_routing?.blocked);
   const generateSceneButton = (item, id) => state.boot.gpu && button(generateSceneLabel(item),
     () => startGeneration({action: "scene", scene_id: item.id}), "btn primary",
     {disabled: generateSceneDisabled(item), id});
@@ -1161,9 +1190,10 @@
     if (take.source === "upload") return "Uploaded";
     if (take.source === "library") return "Media";
     if (take.source === "h3_edit") return "H3 edit";
-    if (take.h3_settings) return `H3 settings · #${take.seed}`;
-    if (take.seed !== undefined && take.seed !== null) return `#${take.seed}`;
-    return "";
+    const engineTag = take.backend === "tela" ? "⚡ Tela · " : take.backend === "comfyui" ? "🧩 ComfyUI · " : "";
+    if (take.h3_settings) return `${engineTag}H3 settings · #${take.seed}`;
+    if (take.seed !== undefined && take.seed !== null) return `${engineTag}#${take.seed}`;
+    return engineTag.replace(/ · $/, "");
   };
 
   const takeBadgeInfo = (take) => {
@@ -3378,7 +3408,25 @@
         checklist(item),
         h("div", {className: "small muted mono"},
           h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
-          ` · ${item.added || item.runs_as}`)),
+          ` · ${item.added || item.runs_as}`),
+        item.backend_routing ? h("button", {
+          type: "button",
+          className: `inspector-backend-line small mono ${
+            item.backend_routing.blocked
+              ? "backend-blocked"
+              : item.backend_routing.active_backend === "tela"
+                ? "backend-tela"
+                : "backend-comfy"
+          }`,
+          onclick: () => { state.panel = "settings"; renderTopbar(); renderInspector(); },
+          title: "Click to open MiniMax H3 Execution Backend settings & capability reference",
+        },
+          h("strong", {}, item.backend_routing.blocked
+            ? "⚠ Tela blocked"
+            : item.backend_routing.active_backend === "tela"
+              ? "⚡ Tela C++"
+              : "🧩 ComfyUI"),
+          ` · ${item.backend_routing.reason}`) : null),
       state.boot.gpu ? h("div", {className: "inspector-footer-actions"},
         generateSceneButton(item, "inspector-generate-scene"),
         generateWithH3Button(item)) : null);

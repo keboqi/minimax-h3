@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">
 <link rel="stylesheet" href="/page-common/typography.css">
-<link rel="stylesheet" href="app.css?v=4">
+<link rel="stylesheet" href="app.css?v=5">
 <link rel="stylesheet" href="score_radar.css?v=1">
 <link rel="stylesheet" href="motion_guide_kit.css?v=4">
 </head>
@@ -157,7 +157,18 @@
       </section>
 
       <section class="block last" aria-label="Output">
-        <div class="row between">
+        <div class="backend-box" id="backend-box">
+          <div class="row between">
+            <span class="strong">Execution backend</span>
+            <div class="seg" role="group" aria-label="Execution backend" id="h3-backend"></div>
+          </div>
+          <div class="backend-status" id="backend-routing" role="status"></div>
+          <details class="backend-caps" id="backend-caps">
+            <summary class="small">What Tela supports vs ComfyUI</summary>
+            <div class="backend-caps-body" id="backend-caps-body"></div>
+          </details>
+        </div>
+        <div class="row between line-above">
           <h3>Recipe</h3>
           <button type="button" class="link" id="open-model">Model &amp; sampling</button>
         </div>
@@ -196,6 +207,6 @@
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=3"></script>
 <script src="motion_guide_kit.js?v=8"></script>
-<script src="app.js?v=11"></script>
+<script src="app.js?v=12"></script>
 </body>
 </html>

@@ -103,6 +103,12 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     });
   }
 
+  async function setH3Backend(mode) {
+    const data = await effectCall("/project/video/h3-backend", {mode});
+    renderVideo();
+    return data;
+  }
+
   const motionStudio = createMotionStudio({
     state,
     $,
@@ -113,6 +119,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     clock,
     editShot,
     videoCall: effectCall,
+    setH3Backend,
     saveVideo,
     writerService,
     toast,
@@ -1760,6 +1767,43 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           ) : null,
           h("div", {class: "field"},
             h("span", {class: "label"}, "Video clip generation"),
+            (() => {
+              const hb = video.h3_backend;
+              const choices = hb?.choices || boot.h3_backend_choices || [
+                {label: "Auto", value: "auto"},
+                {label: "Tela", value: "tela"},
+                {label: "ComfyUI", value: "comfyui"},
+              ];
+              const curMode = hb?.mode || "auto";
+              const caps = hb?.capabilities || boot.tela_capabilities;
+              const pillText = hb?.blocked
+                ? "⚠ Tela blocked"
+                : hb?.active_backend === "tela"
+                  ? "⚡ Tela C++ sidecar"
+                  : "🧩 ComfyUI";
+              return h("div", {class: "ss-h3-backend-box"},
+                h("div", {class: "ss-h3-backend-head"},
+                  h("span", {class: "small muted"}, "MiniMax H3 backend"),
+                  h("div", {class: "seg", role: "group", "aria-label": "MiniMax H3 execution backend"},
+                    choices.map((opt) => h("button", {
+                      type: "button",
+                      disabled: busy,
+                      "aria-pressed": String(curMode === opt.value),
+                      onclick: () => { if (curMode !== opt.value) setH3Backend(opt.value); },
+                    }, opt.label)))),
+                hb ? h("div", {class: "ss-h3-backend-status small"},
+                  h("span", {class: `shot-pill ${hb.blocked ? "is-warn" : hb.active_backend === "tela" ? "is-video-ready" : ""}`}, pillText),
+                  h("span", {class: "muted"}, hb.reason || hb.headline || "")) : null,
+                caps ? h("details", {class: "more ss-h3-backend-caps"},
+                  h("summary", {class: "small"}, "What Tela supports vs ComfyUI"),
+                  h("div", {class: "more-body small muted"},
+                    caps.supported ? h("div", {},
+                      h("strong", {}, "⚡ Supported on Tela (~2.5×–2.8× faster on RTX PRO 6000)"),
+                      h("ul", {}, caps.supported.map((line) => h("li", {}, line)))) : null,
+                    caps.comfyui_only ? h("div", {},
+                      h("strong", {}, "🧩 Runs on ComfyUI (auto fallback)"),
+                      h("ul", {}, caps.comfyui_only.map((line) => h("li", {}, line)))) : null)) : null);
+            })(),
             h("label", {class: "check"},
               h("input", {
                 type: "checkbox",
@@ -1908,12 +1952,17 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     planButton.textContent = videoRunning("plan") ? "Planning…" : rows.length ? "Plan again" : "Plan shots";
     planButton.className = rows.length ? "btn" : "btn btn-primary";
     if (autoVidButton) {
+      const hb = video.h3_backend;
+      const backendBlocked = Boolean(hb?.blocked);
+      const engineTag = hb?.active_backend === "tela" ? "⚡ Tela" : "🧩 ComfyUI";
       autoVidButton.hidden = !rows.length || !plannedVids;
-      autoVidButton.disabled = busy || !state.boot?.gpu;
+      autoVidButton.disabled = busy || !state.boot?.gpu || backendBlocked;
       autoVidButton.textContent = `Generate ${plural(plannedVids, "video")}`;
-      autoVidButton.title = state.boot?.gpu
-        ? `Generate ${plural(plannedVids, "missing video slot")} with MiniMax H3's current settings at each slot's target resolution`
-        : NO_GPU;
+      autoVidButton.title = !state.boot?.gpu
+        ? NO_GPU
+        : backendBlocked
+          ? `Tela-only mode blocked: ${hb.reason}`
+          : `Generate ${plural(plannedVids, "missing video slot")} on ${engineTag} (${hb?.reason || "MiniMax H3 current settings"})`;
       autoVidButton.onclick = () => generateVideos("missing");
     }
     drawButton.hidden = !rows.length || !needs || (!state.project.result && !isApiEngine(video.engine));

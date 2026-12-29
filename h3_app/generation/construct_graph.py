@@ -27,6 +27,8 @@ class StoryboardGraph:
     # A scene from Media: its tail clip, staged in ComfyUI's input, encoded in this take's graph.
     continuation_video: str | None = None
     continuation_frames: int = 39
+    # Real filesystem path to the previous take's tail or full video clip for Tela `--extend`.
+    tela_continuation_video: str | None = None
 
 
 def graph_options(
@@ -94,7 +96,11 @@ def graph_options(
         reuse_unchanged_inputs=bool(request.media.reuse_unchanged_inputs),
         stage_model_offload=prepared.effective_stage_offload,
         smart_stage_offload=prepared.smart_stage_offload,
-        **asdict(storyboard or StoryboardGraph()),
+        **{
+            key: value
+            for key, value in asdict(storyboard or StoryboardGraph()).items()
+            if key != "tela_continuation_video"
+        },
     )
 
 
