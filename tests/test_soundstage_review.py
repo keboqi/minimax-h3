@@ -159,6 +159,38 @@ class SoundstageReviewTests(unittest.TestCase):
             self.assertEqual(res_del.status_code, 200)
             self.assertEqual(len(res_del.json()["notes"]), 0)
 
+    def test_review_project_with_spoken_audio_and_exported_video(self) -> None:
+        from h3_app.provenance import write_snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkspaceStore(root / "h3.sqlite3")
+            runtime = _make_runtime(root)
+            data = _seed_project(store, runtime, "SpokenDemo", bad_safe_band=False)
+
+            audio = runtime.output_dir / "drama3" / "spoken_demo.wav"
+            audio.parent.mkdir(parents=True, exist_ok=True)
+            audio.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+            write_snapshot(
+                audio,
+                {"family": "Drama 3", "settings": {"duration": 12.0, "lines": [{"start": 0.0, "end": 4.0, "speaker": "Elena", "text": "We have received the signal."}]}},
+            )
+            with store.edit_soundstage_project("SpokenDemo", result=str(audio)):
+                pass
+
+            # No stills drawn yet and no rendered video: must not raise 500.
+            report = review_project(store, runtime, "SpokenDemo")
+            self.assertEqual(report["project"], "SpokenDemo")
+            self.assertTrue(report["export_preflight"]["has_speech"])
+            self.assertFalse(report["export_preflight"]["export_current"])
+
+            # With an outdated illustrated video export on disk: flags export_outdated cleanly.
+            video = audio.parent / f"{audio.stem}_illustrated_001.mp4"
+            video.write_bytes(b"ftypmp42")
+            write_snapshot(video, {"family": "Sound Stage illustrated video", "settings": {"stills": "old-rev"}})
+            report2 = review_project(store, runtime, "SpokenDemo")
+            self.assertTrue(any(i["id"].endswith(":export_outdated") for i in report2["issues"]))
+
     def test_workshop_cli_review_and_validate_share_engine(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

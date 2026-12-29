@@ -42,6 +42,7 @@ export function startWorkspace() {
   const SCREENS = ["script", "cast", "mix", "illustrate", "timeline"];
   // The steps that show the mix player; it moves to whichever of them is open.
   const PLAYER_SCREENS = ["mix", "illustrate", "timeline"];
+  const DOCKED_PLAYER_SCREENS = ["script", "cast", "mix", "illustrate"];
 
   // -- Helpers ---------------------------------------------------------------
   const NO_GPU = "This needs the GPU: open the project in Studio to run it.";
@@ -722,14 +723,15 @@ export function startWorkspace() {
     const onScript = state.screen === "script";
     const onCast = state.screen === "cast";
     const onTimeline = state.screen === "timeline";
-    const onMixOrIllustrate = state.screen === "mix" || state.screen === "illustrate";
+    const onDockedScreen = DOCKED_PLAYER_SCREENS.includes(state.screen);
     const onMixOrTimeline = state.screen === "mix" || onTimeline;
     const running = isRunning();
     const savingVideo = Boolean(state.videoRun?.active && state.videoRun.kind === "save");
-    const busyOrError = running || savingVideo || Boolean(state.run?.error) || Boolean(state.videoRun?.active) || Boolean(state.videoRun?.error);
-    const showDockedPlayer = onMixOrIllustrate && Boolean(state.project?.result);
+    const castBusyOrError = onCast && (castRunning() || Boolean(state.castRun?.error));
+    const busyOrError = running || savingVideo || castBusyOrError || Boolean(state.run?.error) || Boolean(state.videoRun?.active) || Boolean(state.videoRun?.error);
+    const showDockedPlayer = onDockedScreen && Boolean(state.project?.result);
     const showTimelineQuickJumps = onTimeline && Boolean(state.project?.result) && !running && !savingVideo;
-    $("estimate").hidden = !onScript;
+    $("estimate").hidden = !onScript || showDockedPlayer;
     const dockedSlot = $("actionbar-player");
     if (dockedSlot) dockedSlot.hidden = !showDockedPlayer;
     $("action-text").hidden = onScript || showTimelineQuickJumps || (showDockedPlayer && !busyOrError);
@@ -850,10 +852,10 @@ export function startWorkspace() {
     if (screenTimeline) screenTimeline.hidden = state.screen !== "timeline";
     $("layout").hidden = state.screen !== "script";
     const kbdHints = $("kbd-hints");
-    if (kbdHints) kbdHints.hidden = !(PLAYER_SCREENS.includes(state.screen) && state.project?.result);
-    // One player for the mix: compact inside the left column on Speech tracks / Visual shots, full-width on Timeline.
+    if (kbdHints) kbdHints.hidden = !Boolean(state.project?.result);
+    // One player for the mix: docked in the bottom actionbar on Script / Cast / Speech tracks / Visual shots, full-width on Stage.
     if (state.screen !== "illustrate") mountStageVideo(null);
-    if (PLAYER_SCREENS.includes(state.screen)) {
+    if (state.screen === "timeline" || DOCKED_PLAYER_SCREENS.includes(state.screen)) {
       const host = state.screen === "timeline"
         ? $("screen-timeline")
         : ($("actionbar-player") || $("screen-mix"));
@@ -929,6 +931,10 @@ export function startWorkspace() {
     } else if (scroll && scrollLineIntoView(index)) {
       lastScrolledActive = index;
     }
+    if (state.screen === "script") {
+      const source = jump.findScriptLine("line", index);
+      if (source) scriptView.locate(source);
+    }
     const pickedLine = result.lines[index];
     if (pickedLine && pickedLine.start != null && pickedLine.end != null) {
       syncTimelineScroll({time: (pickedLine.start + pickedLine.end) / 2, reason: "pick"});
@@ -962,7 +968,7 @@ export function startWorkspace() {
     if (!pill) return;
     const result = state.project?.result;
     const playing = Boolean(result && playback.requested());
-    const showPill = Boolean(result && !PLAYER_SCREENS.includes(state.screen));
+    const showPill = Boolean(result && state.screen !== "timeline" && !DOCKED_PLAYER_SCREENS.includes(state.screen));
     pill.hidden = !showPill;
     if (!showPill) return;
     const btn = $("mini-play");

@@ -420,15 +420,18 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     return applyStageVideoMount();
   };
 
+  const isVoicesDockedScreen = (screen = state.screen) => screen === "mix" || screen === "script" || screen === "cast";
+
   const syncStageView = (enabled = Boolean(state.project?.result)) => {
     const onTimeline = state.screen === "timeline";
     const fullscreenActive = document.fullscreenElement === box;
-    const isDocked = enabled && (state.screen === "mix" || state.screen === "illustrate") && !fullscreenActive;
+    const voicesDocked = isVoicesDockedScreen();
+    const isDocked = enabled && (voicesDocked || state.screen === "illustrate") && !fullscreenActive;
     const isExpanded = isTimelineOpen();
     box.classList.toggle("is-compact", enabled && !onTimeline && !fullscreenActive);
     box.classList.toggle("is-docked", isDocked);
     box.classList.toggle("is-expanded", isDocked && isExpanded);
-    box.classList.toggle("is-overview-timeline", enabled && state.screen === "mix" && isTimelineOpen("mix") && !fullscreenActive);
+    box.classList.toggle("is-overview-timeline", enabled && voicesDocked && isExpanded && !fullscreenActive);
     box.classList.toggle("is-timeline-screen", enabled && onTimeline && !fullscreenActive);
     const expandBtn = box.querySelector?.("#player-timeline-expand") || $("player-timeline-expand");
     expandBtn?.setAttribute?.("aria-expanded", String(isExpanded));
@@ -462,7 +465,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     timelineSpotlight = null;
   };
   const isTrackGroupVisible = (grp) => {
-    if (state.screen === "mix") return grp === "voices";
+    if (isVoicesDockedScreen()) return grp === "voices";
     return trackGroups[grp];
   };
   const applyTrackVisibility = () => {
@@ -1429,7 +1432,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     }, svg(option.icon, 16)))) : null;
     const visualShotCount = state.project.video?.plan?.rows?.length || 0;
     const hasVisualShots = state.screen === "illustrate" && visualShotCount > 0;
-    const expandToggle = (state.screen === "mix" || hasVisualShots) ? (() => {
+    const expandToggle = (isVoicesDockedScreen() || hasVisualShots) ? (() => {
       const expanded = isTimelineOpen();
       const label = state.screen === "illustrate" ? "Shots timeline" : "Voices timeline";
       const meta = state.screen === "illustrate"
@@ -1769,7 +1772,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         style: {left: `${((s.pan + 1) / 2) * 100}%`, background: toneColor(s.tone)},
       }))),
       "R") : null;
-    const isMixScreen = state.screen === "mix";
+    const isMixScreen = isVoicesDockedScreen();
     const trackToggles = isMixScreen ? null : h("div", {class: "seg timeline-track-toggles", role: "group", "aria-label": "Visible timeline track groups"},
       [
         shots.length ? ["shots", "Shots"] : null,

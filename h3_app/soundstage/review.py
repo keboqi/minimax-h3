@@ -221,7 +221,13 @@ def review_project(store: Any, runtime: Any, project_name: str) -> dict[str, Any
     from h3_app.soundstage.geometry import depth as effect_depth, inventory as effects_pass, normal as effect_normal
     from h3_app.soundstage.hyperframes import read_hyperframe_bundle, validate_hyperframe_html
     from h3_app.soundstage.lint import direction_share, lint_drama3_script, shallow_direction, under_directed
-    from h3_app.soundstage.results import planning_audio, result_settings, script_fingerprint
+    from h3_app.soundstage.music_state import applied_music, music_mix_id
+    from h3_app.soundstage.results import (
+        latest_illustrated_video,
+        planning_audio,
+        result_settings,
+        script_fingerprint,
+    )
     from h3_app.soundstage.slots import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE
     from h3_app.soundstage.visual_plan import compile_plan, mentions as plan_mentions, subjects as plan_subjects
     from h3_app.soundstage.visual_production import project_cues
@@ -707,7 +713,11 @@ def review_project(store: Any, runtime: Any, project_name: str) -> dict[str, Any
             )
             compiled = []
 
-        stills_rec = visuals.read_stills(spoken_audio, runtime.output_dir) if spoken_audio is not None else {"shots": []}
+        stills_rec = (
+            (visuals.read_stills(spoken_audio, runtime.output_dir) or {"shots": []})
+            if spoken_audio is not None
+            else {"shots": []}
+        )
         stills_by_id = {s["shot_id"]: s for s in (stills_rec.get("shots") or []) if s.get("shot_id")}
 
         shot_times: dict[str, float] = {}
@@ -1098,9 +1108,18 @@ def review_project(store: Any, runtime: Any, project_name: str) -> dict[str, Any
 
         # Latest rendered video status
         if spoken_audio is not None:
-            latest = visuals.latest_video(spoken_audio, runtime.output_dir)
-            if latest:
-                export_current = bool(latest.get("current", True))
+            mix_id = music_mix_id(applied_music(data))
+            made: dict[str, Any] = {}
+
+            def _matches_export(path: Path) -> bool:
+                nonlocal made
+                made = result_settings(path)
+                return music_mix_id(made) == mix_id
+
+            latest_video = latest_illustrated_video(spoken_audio, matches=_matches_export)
+            if latest_video is not None:
+                stills_rev = stills_rec.get("revision")
+                export_current = bool(stills_rev) and made.get("stills") == stills_rev
                 if not export_current:
                     add_issue(
                         category="export",

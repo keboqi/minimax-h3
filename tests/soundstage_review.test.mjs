@@ -1209,6 +1209,29 @@ test("Step 3 is Voices-only with Mini/Full toggle; Step 4 defaults to Mini shots
     assert.equal(box.classList.contains("is-expanded"), true);
     assert.equal(box.classList.contains("is-overview-timeline"), true);
     assert.equal(expandMixBtn["aria-expanded"], "true");
+    expandMixBtn.onclick();
+    assert.equal(box.classList.contains("is-expanded"), false);
+
+    // Step 1 Script & Step 2 Cast & sounds: docked Voices-only player with Mini/Full toggle, matching Step 3.
+    for (const screen of ["script", "cast"]) {
+      state.screen = screen;
+      mix.renderPlayer();
+      const nodes = walk(box);
+      assert.equal(nodes.find((n) => String(n.class || "").includes("timeline-track-toggles")), undefined);
+      assert.equal(nodes.some((n) => n.children?.includes?.("Looped bed")), false);
+      assert.equal(box.classList.contains("is-docked"), true);
+      assert.equal(box.classList.contains("is-expanded"), false);
+      assert.equal(box.classList.contains("is-overview-timeline"), false);
+      const expandBtn = nodes.find((n) => n.id === "player-timeline-expand");
+      assert.ok(expandBtn);
+      assert.equal(expandBtn["aria-expanded"], "false");
+      expandBtn.onclick();
+      assert.equal(box.classList.contains("is-expanded"), true);
+      assert.equal(box.classList.contains("is-overview-timeline"), true);
+      assert.equal(expandBtn["aria-expanded"], "true");
+      expandBtn.onclick();
+      assert.equal(box.classList.contains("is-expanded"), false);
+    }
 
     // Step 4 Illustrate: starts collapsed with Mini single-strip shots timeline, clicking selects shot, expanding shows 3-lane grid.
     state.screen = "illustrate";
