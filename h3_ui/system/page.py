@@ -169,15 +169,45 @@ _MAX_REMOTE_TARGETS_PER_OWNER = 8
 _RemoteTarget = tuple[str, dict[str, str], str | None]
 
 RUNTIME_UNIFIED = "h3_serve"
+RUNTIME_TELA = "tela"
 RUNTIME_COMFYUI = "comfyui"
 RUNTIME_SELFHOST = "selfhost"
 RUNTIME_CLOUD = "cloud"
 
 RUNTIME_LABELS: dict[str, str] = {
     RUNTIME_UNIFIED: "Unified h3-serve",
+    RUNTIME_TELA: "Tela",
     RUNTIME_COMFYUI: "ComfyUI",
     RUNTIME_SELFHOST: "Self-hosted",
     RUNTIME_CLOUD: "Cloud API",
+}
+
+_TELA_MODEL_FAMILIES = frozenset({
+    "MiniMax H3",
+    "Ideogram 4.6 Dev",
+    "RelayVSR",
+    "SeedVR2",
+})
+_TELA_MODEL_KEY_PREFIXES = ("remake_",)
+_TELA_ENGINE_IDS = frozenset({
+    "h3",
+    "storyboard",
+    "remake",
+    "ideogram46",
+})
+_TELA_MODE_META: dict[str, tuple[str, str]] = {
+    "auto": (
+        "Recommended",
+        "Auto-routes compatible MiniMax H3, Storyboard, Viggle Remake, Ideogram 4.6, H3-Image, and VSR jobs to Tela on RTX PRO 6000 (sm_120) with ComfyUI fallback.",
+    ),
+    "tela": (
+        "Native sm_120",
+        "Prefer the Tela CUDA sidecar; surfaces an explicit compatibility notice when a job requires ComfyUI-only features.",
+    ),
+    "comfyui": (
+        "Workflows only",
+        "Route all video, image, and upscaling jobs to ComfyUI and keep Tela idle (releases any loaded Tela VRAM).",
+    ),
 }
 
 _UNIFIED_FAMILIES = frozenset({
@@ -286,6 +316,16 @@ def model_runtime(key: str, family: str | None = None) -> str:
     if resolved_family in _UNIFIED_FAMILIES:
         return RUNTIME_UNIFIED
     return RUNTIME_COMFYUI
+
+
+def model_supports_tela(key: str, family: str | None = None) -> bool:
+    """Return True when a ComfyUI-hosted model checkpoint is also accelerated by the Tela sidecar."""
+    if model_runtime(key, family) != RUNTIME_COMFYUI:
+        return False
+    if key.startswith(_TELA_MODEL_KEY_PREFIXES):
+        return True
+    resolved_family = family or model_family(key)
+    return resolved_family in _TELA_MODEL_FAMILIES
 
 
 def _snapshot_dir_size(path: Path) -> int:
@@ -399,6 +439,7 @@ def engine_entries() -> list[dict[str, Any]]:
                 "group": group,
                 "runtime": runtime,
                 "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
+                "tela_supported": engine.id in _TELA_ENGINE_IDS,
                 "description": engine.description,
             }
         )
@@ -698,6 +739,7 @@ class SystemPageServices:
     model_groups: Mapping[str, Sequence[str]] | None = None
     model_presets: Mapping[str, Sequence[str]] | None = None
     serve_manager: Callable[[], Any] | None = None
+    tela_server: Callable[[], Any] | None = None
 
 
 @dataclass
@@ -788,6 +830,172 @@ class SystemPageState:
         from h3_app.serve.client import active_h3_serve
 
         return active_h3_serve()
+
+    def _resolve_tela_server(self):
+        if self.services.tela_server is not None:
+            return self.services.tela_server()
+        from h3_app import tela_sidecar
+
+        lock = getattr(tela_sidecar, "_TELA_LOCK", None)
+        if lock is not None:
+            with lock:
+                return getattr(tela_sidecar, "_TELA_SERVER", None)
+        return getattr(tela_sidecar, "_TELA_SERVER", None)
+
+    def tela_status(self) -> dict[str, Any]:
+        """Inspect live Tela hybrid sidecar state and H3 backend mode without auto-starting it."""
+        from h3_app.tela_sidecar import (
+            DEFAULT_TELA_PORT,
+            H3_BACKEND_CHOICES,
+            H3_BACKEND_COMFYUI,
+            TELA_CAPABILITIES,
+            TELA_VERSION,
+            bundled_tela_archive_is_available,
+            get_h3_backend_mode,
+            tela_binary_exists,
+            tela_hardware_available,
+            tela_routing_enabled,
+        )
+
+        runtime = self.services.runtime_config()
+        cpu_only = is_cpu_only()
+        mode = get_h3_backend_mode(runtime)
+        mode_labels = {val: label for label, val in H3_BACKEND_CHOICES}
+        mode_label = mode_labels.get(mode, mode.title())
+
+        if runtime is not None:
+            hw_avail, hw_reason = tela_hardware_available(runtime)
+            routing_on, routing_reason = tela_routing_enabled(runtime)
+            binary_installed = tela_binary_exists(runtime)
+            bundled_available = bundled_tela_archive_is_available(runtime)
+        else:
+            hw_avail, hw_reason = False, "Runtime configuration unavailable"
+            routing_on, routing_reason = False, hw_reason
+            binary_installed = False
+            bundled_available = False
+
+        raw_port = os.environ.get("H3_TELA_PORT", "").strip()
+        try:
+            port = int(raw_port) if raw_port else int(DEFAULT_TELA_PORT)
+        except ValueError:
+            port = int(DEFAULT_TELA_PORT)
+        base_url = f"http://127.0.0.1:{port}"
+
+        srv = self._resolve_tela_server()
+        is_running = False
+        vram_loaded = False
+        jobs_in_progress = 0
+        if srv is not None:
+            port = int(getattr(srv, "port", port) or port)
+            base_url = str(getattr(srv, "base_url", base_url) or base_url)
+            if srv.running():
+                is_running = True
+                health = srv.health(timeout=1.0)
+                if isinstance(health, dict):
+                    vram_loaded = bool(health.get("vram_loaded", False))
+                    jobs_in_progress = int(health.get("jobs_in_progress", 0) or 0)
+
+        if cpu_only:
+            state = "disabled"
+            state_label = "Disabled (CPU Workshop)"
+        elif is_running:
+            if jobs_in_progress > 0:
+                state = "running"
+                state_label = f"Running ({jobs_in_progress} active)"
+            elif vram_loaded:
+                state = "running"
+                state_label = "Running (VRAM loaded)"
+            else:
+                state = "idle"
+                state_label = "Running (VRAM free)"
+        elif mode == H3_BACKEND_COMFYUI:
+            state = "bypassed"
+            state_label = "Bypassed (ComfyUI mode)"
+        elif not hw_avail and not routing_on:
+            state = "unavailable"
+            state_label = "Unavailable"
+        else:
+            state = "standby"
+            state_label = "Standby (starts on demand)"
+
+        modes = [
+            {
+                "id": val,
+                "label": label,
+                "badge": _TELA_MODE_META.get(val, ("", ""))[0],
+                "description": _TELA_MODE_META.get(val, ("", ""))[1],
+            }
+            for label, val in H3_BACKEND_CHOICES
+        ]
+
+        return {
+            "engine": "tela",
+            "version": TELA_VERSION,
+            "mode": mode,
+            "mode_label": mode_label,
+            "modes": modes,
+            "state": state,
+            "state_label": state_label,
+            "port": port,
+            "base_url": base_url,
+            "cpu_only": cpu_only,
+            "hardware_available": hw_avail,
+            "hardware_reason": hw_reason,
+            "routing_enabled": routing_on,
+            "routing_reason": routing_reason,
+            "binary_installed": binary_installed,
+            "bundled_available": bundled_available,
+            "running": is_running,
+            "vram_loaded": vram_loaded,
+            "jobs_in_progress": jobs_in_progress,
+            "can_control": is_running and not cpu_only,
+            "can_free_vram": is_running and not cpu_only and (vram_loaded or jobs_in_progress > 0),
+            "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
+        }
+
+    def update_tela_mode(self, mode: str) -> dict[str, Any]:
+        """Switch the shared H3 / Tela execution backend preference (`auto`, `tela`, or `comfyui`)."""
+        from h3_app.tela_sidecar import H3_BACKEND_CHOICES, set_h3_backend_mode
+
+        chosen = set_h3_backend_mode(mode, runtime=self.services.runtime_config())
+        if self.services.on_changed is not None:
+            self.services.on_changed()
+        labels = {val: label for label, val in H3_BACKEND_CHOICES}
+        label = labels.get(chosen, chosen)
+        return {
+            "tela": self.tela_status(),
+            "message": f"Tela / H3 backend preference set to {label}.",
+        }
+
+    def tela_action(self, action: str) -> dict[str, Any]:
+        """Run a lifecycle action (`free`, `stop`) on the managed Tela sidecar."""
+        from h3_app.tela_sidecar import free_tela_vram, stop_tela_server
+
+        srv = self._resolve_tela_server()
+        if action == "free":
+            if srv is None or not srv.running():
+                return {"tela": self.tela_status(), "message": "Tela sidecar is not currently running."}
+            freed = bool(srv.free_vram())
+            msg = (
+                "Released Tela GPU VRAM."
+                if freed
+                else "Tela sidecar VRAM was already free."
+            )
+            return {"tela": self.tela_status(), "message": msg}
+
+        if action == "stop":
+            if srv is not None:
+                stopped = bool(srv.stop())
+            else:
+                stopped = bool(stop_tela_server())
+            msg = (
+                "Tela sidecar stopped and VRAM/RAM released."
+                if stopped
+                else "Tela sidecar is not currently running."
+            )
+            return {"tela": self.tela_status(), "message": msg}
+
+        raise H3Error(f"Unsupported Tela action: {action!r}")
 
     def serve_status(self) -> dict[str, Any]:
         """Inspect live unified `h3-serve` daemon state without auto-starting it."""
@@ -1180,6 +1388,7 @@ class SystemPageState:
         runtime_counts = {
             "all": 0,
             RUNTIME_UNIFIED: 0,
+            RUNTIME_TELA: 0,
             RUNTIME_COMFYUI: 0,
             RUNTIME_SELFHOST: 0,
         }
@@ -1188,8 +1397,11 @@ class SystemPageState:
             path = "/".join(part for part in (str(folder or ""), str(name or "")) if part)
             family = meta["families"].get(key) or model_family(key)
             runtime = model_runtime(key, family)
+            tela_supported = model_supports_tela(key, family)
             runtime_counts["all"] += 1
             runtime_counts[runtime] = runtime_counts.get(runtime, 0) + 1
+            if tela_supported:
+                runtime_counts[RUNTIME_TELA] += 1
             seen_families.add(family)
             canonical_id = meta["canonical"].get(key, key)
             uses = meta["uses"].get(canonical_id, [])
@@ -1219,6 +1431,7 @@ class SystemPageState:
                     "family": family,
                     "runtime": runtime,
                     "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
+                    "tela_supported": tela_supported,
                     "folder": str(folder or ""),
                     "file": str(name or ""),
                     "path": path,
@@ -1278,6 +1491,7 @@ class SystemPageState:
             runtime_counts = {
                 "all": 0,
                 RUNTIME_UNIFIED: 0,
+                RUNTIME_TELA: 0,
                 RUNTIME_COMFYUI: 0,
                 RUNTIME_SELFHOST: 0,
             }
@@ -1298,8 +1512,11 @@ class SystemPageState:
                         total_bytes += size_bytes
                 family = model_family(key)
                 runtime = model_runtime(key, family)
+                tela_supported = model_supports_tela(key, family)
                 runtime_counts["all"] += 1
                 runtime_counts[runtime] = runtime_counts.get(runtime, 0) + 1
+                if tela_supported:
+                    runtime_counts[RUNTIME_TELA] += 1
                 seen_families.add(family)
                 items.append(
                     {
@@ -1307,6 +1524,7 @@ class SystemPageState:
                         "family": family,
                         "runtime": runtime,
                         "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
+                        "tela_supported": tela_supported,
                         "folder": spec.folder,
                         "file": spec.local_name,
                         "path": f"{spec.folder}/{spec.local_name}",
@@ -1343,8 +1561,11 @@ class SystemPageState:
                         total_bytes += size_bytes
                 family = str(getattr(spec, "family", "") or model_family(key))
                 runtime = model_runtime(key, family)
+                tela_supported = model_supports_tela(key, family)
                 runtime_counts["all"] += 1
                 runtime_counts[runtime] = runtime_counts.get(runtime, 0) + 1
+                if tela_supported:
+                    runtime_counts[RUNTIME_TELA] += 1
                 seen_families.add(family)
                 items.append(
                     {
@@ -1352,6 +1573,7 @@ class SystemPageState:
                         "family": family,
                         "runtime": runtime,
                         "runtime_label": RUNTIME_LABELS.get(runtime, runtime),
+                        "tela_supported": tela_supported,
                         "folder": folder,
                         "file": file_label,
                         "path": rel_path,
@@ -1745,6 +1967,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             return {
                 "backend": pages.backend(),
                 "serve": pages.serve_status(),
+                "tela": pages.tela_status(),
                 "drama3": pages.drama3(),
                 "zonos3_small": zonos3_settings(),
                 "llm": pages.llm(owner),
@@ -1812,6 +2035,32 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     def stop_serve(request: Request):
         _owner(request)
         return pages.serve_action("stop")
+
+    @app.get(f"{API}/tela", include_in_schema=False)
+    @guarded
+    def read_tela(request: Request):
+        _owner(request)
+        return {"tela": pages.tela_status()}
+
+    @app.post(f"{API}/tela/mode", include_in_schema=False)
+    @guarded
+    def update_tela_mode(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid Tela backend mode request.")
+        _owner(request)
+        return pages.update_tela_mode(str(body.get("mode") or ""))
+
+    @app.post(f"{API}/tela/free", include_in_schema=False)
+    @guarded
+    def free_tela(request: Request):
+        _owner(request)
+        return pages.tela_action("free")
+
+    @app.post(f"{API}/tela/stop", include_in_schema=False)
+    @guarded
+    def stop_tela(request: Request):
+        _owner(request)
+        return pages.tela_action("stop")
 
     @app.post(f"{API}/unload", include_in_schema=False)
     @guarded

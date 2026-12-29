@@ -62,18 +62,21 @@
   const MODEL_RUNTIME_FILTERS = [
     ["all", "All runtimes"],
     ["h3_serve", "Unified h3-serve"],
+    ["tela", "Tela-accelerated"],
     ["comfyui", "ComfyUI"],
     ["selfhost", "Self-hosted"],
   ];
   const ENGINE_RUNTIME_FILTERS = [
     ["all", "All runtimes"],
     ["h3_serve", "Unified h3-serve"],
+    ["tela", "Tela-accelerated"],
     ["comfyui", "ComfyUI"],
     ["selfhost", "Self-hosted"],
     ["cloud", "Cloud API"],
   ];
   const RUNTIME_SHORT_LABELS = {
     h3_serve: "h3-serve",
+    tela: "Tela",
     comfyui: "ComfyUI",
     selfhost: "Self-hosted",
     cloud: "Cloud API",
@@ -84,6 +87,8 @@
     backend: null,
     serve: null,
     serveBusy: false,
+    tela: null,
+    telaBusy: false,
     drama3: null,
     zonos3: null,
     llm: null,
@@ -296,6 +301,7 @@
     if (svcEl) {
       const l = app.llm || {};
       const s = app.serve || {};
+      const t = app.tela || {};
       const bsState = l.basalt_status?.state;
       const llmText = l.provider === "basalt"
         ? `Basalt ${bsState === "awake" ? "Awake" : bsState === "asleep" ? "Asleep" : "Standby"}`
@@ -303,7 +309,10 @@
       const serveText = s.state === "running"
         ? `h3-serve (${s.ready_count || 0} ready)`
         : (s.state === "sleeping" ? "h3-serve (Sleeping)" : (s.state === "remote" ? "h3-serve (Remote)" : ""));
-      const svcText = [serveText, llmText, d.backend_label].filter(Boolean).join(" · ");
+      const telaText = t.running
+        ? (t.vram_loaded || t.jobs_in_progress > 0 ? "Tela (VRAM)" : "Tela (Idle)")
+        : "";
+      const svcText = [serveText, telaText, llmText, d.backend_label].filter(Boolean).join(" · ");
       svcEl.hidden = !svcText;
       svcEl.textContent = svcText;
     }
@@ -352,6 +361,146 @@
       queueFit();
     }
   });
+
+  const telaAction = (route, body = {}, busyText = "Updating Tela sidecar…") => guard(async () => {
+    app.telaBusy = true;
+    renderTela();
+    toast(busyText);
+    try {
+      const data = await post(route, body);
+      if (data.tela) app.tela = data.tela;
+      toast(data.message || "Updated Tela sidecar.");
+    } finally {
+      app.telaBusy = false;
+      renderTela();
+      renderHeroAndTiles();
+      reloadSection("backend");
+      queueFit();
+    }
+  });
+
+  const saveTelaMode = guard(async (mode) => {
+    app.telaBusy = true;
+    renderTela();
+    try {
+      const data = await post("/tela/mode", {mode});
+      if (data.tela) app.tela = data.tela;
+      toast(data.message || "Updated Tela routing mode.");
+    } finally {
+      app.telaBusy = false;
+      renderTela();
+      renderHeroAndTiles();
+      reloadSection("backend");
+      queueFit();
+    }
+  });
+
+  const renderTela = () => {
+    const t = app.tela;
+    if (!t) return;
+    const state = t.state || "standby";
+    const variant = state === "running" || state === "idle"
+      ? ""
+      : (state === "disabled" || state === "bypassed" ? "warn" : "muted-pill");
+    const label = t.state_label || "Standby";
+
+    for (const id of ["tela-overview-pill", "tela-panel-pill"]) {
+      const el = $(id);
+      if (el) setPill(el, variant, label);
+    }
+
+    const endpoint = `port ${t.port || 8192}`;
+    const metaEl = $("tela-overview-meta");
+    if (metaEl) {
+      const bits = [
+        endpoint,
+        `Mode: ${t.mode_label || t.mode || "Auto"}`,
+        t.running
+          ? (t.jobs_in_progress > 0 ? `${t.jobs_in_progress} active` : (t.vram_loaded ? "VRAM loaded" : "VRAM free"))
+          : (t.binary_installed ? "binary ready" : (t.bundled_available ? "bundled sm_120" : (t.hardware_available ? "sm_120 ready" : "ComfyUI fallback"))),
+      ];
+      metaEl.textContent = bits.join(" · ");
+    }
+
+    const panelEp = $("tela-panel-endpoint");
+    if (panelEp) {
+      panelEp.textContent = [endpoint, t.version || ""].filter(Boolean).join(" · ");
+    }
+
+    const tileVal = $("tile-tela-val");
+    const tileSub = $("tile-tela-sub");
+    if (tileVal) {
+      tileVal.textContent = state === "running"
+        ? "Running"
+        : (state === "idle" ? "Idle" : (state === "bypassed" ? "ComfyUI" : (state === "disabled" ? "Disabled" : (state === "unavailable" ? "Unavailable" : "Standby"))));
+      tileVal.className = state === "running" || state === "idle" ? "ink" : (state === "disabled" || state === "bypassed" ? "warn" : "");
+    }
+    if (tileSub) {
+      tileSub.textContent = t.running
+        ? (t.vram_loaded ? `VRAM · :${t.port || 8192}` : `Free · :${t.port || 8192}`)
+        : `${t.mode_label || "Auto"} · :${t.port || 8192}`;
+    }
+
+    const freeBtn = $("tela-free-btn");
+    const stopBtn = $("tela-stop-btn");
+    if (freeBtn) freeBtn.disabled = app.telaBusy || !t.can_free_vram;
+    if (stopBtn) stopBtn.disabled = app.telaBusy || !t.can_control;
+
+    const content = $("tela-content");
+    if (content) content.hidden = false;
+
+    const banner = $("tela-status-banner");
+    if (banner) {
+      const runtimeBits = [
+        t.binary_installed ? "Binary installed" : (t.bundled_available ? "Bundled sm_120 archive ready (auto-extracts on first use)" : "Binary not installed"),
+        t.hardware_reason || "",
+      ].filter(Boolean).join(" · ");
+      const calloutClass = state === "running" || state === "idle"
+        ? "callout"
+        : (state === "disabled" || state === "bypassed" ? "callout warn" : "callout soft");
+      banner.replaceChildren(
+        h("div", {class: calloutClass},
+          h("div", {class: "row between"},
+            h("div", {class: "row tight"},
+              h("span", {class: variant ? `pill ${variant}` : "pill", text: label}),
+              h("strong", {text: `Active mode: ${t.mode_label || t.mode || "Auto"}`})),
+            h("span", {class: "mono small muted", text: t.base_url || `http://127.0.0.1:${t.port || 8192}`})),
+          h("p", {class: "small muted", text: runtimeBits || t.routing_reason || ""})));
+    }
+
+    const modesEl = $("tela-modes");
+    if (modesEl) {
+      modesEl.replaceChildren(...(t.modes || []).map((opt) => {
+        const checked = opt.id === t.mode;
+        return h("button", {
+          type: "button",
+          class: "card-radio",
+          role: "radio",
+          disabled: app.telaBusy,
+          "aria-checked": String(checked),
+          onclick: () => {
+            if (opt.id !== t.mode) saveTelaMode(opt.id);
+          },
+        },
+        h("div", {class: "card-radio-head"},
+          h("strong", {text: opt.label}),
+          h("span", {class: checked ? "pill" : "pill muted-pill", text: opt.badge})),
+        h("span", {class: "small muted", text: opt.description}));
+      }));
+    }
+
+    const capsGrid = $("tela-caps-grid");
+    const caps = t.capabilities || {};
+    if (capsGrid && (caps.supported?.length || caps.comfyui_only?.length)) {
+      capsGrid.replaceChildren(
+        h("div", {class: "tela-caps-group"},
+          h("span", {class: "eyebrow tela-ink", text: `Supported on Tela (${(caps.supported || []).length})`}),
+          h("ul", {class: "tela-caps-list"}, ...(caps.supported || []).map((line) => h("li", {text: line})))),
+        h("div", {class: "tela-caps-group"},
+          h("span", {class: "eyebrow", text: `Automatically routed to ComfyUI (${(caps.comfyui_only || []).length})`}),
+          h("ul", {class: "tela-caps-list"}, ...(caps.comfyui_only || []).map((line) => h("li", {text: line})))));
+    }
+  };
 
   const renderRuntimeOverview = () => {
     const b = app.backend || {};
@@ -1932,7 +2081,11 @@
     const terms = app.modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return (m.items || []).filter((item) => {
       const rt = item.runtime || "comfyui";
-      if (app.modelRuntimeFilter !== "all" && rt !== app.modelRuntimeFilter) return false;
+      if (app.modelRuntimeFilter === "tela") {
+        if (!item.tela_supported) return false;
+      } else if (app.modelRuntimeFilter !== "all" && rt !== app.modelRuntimeFilter) {
+        return false;
+      }
       if (managed) {
         if (app.presenceFilter !== "all" && item.state !== app.presenceFilter) return false;
         if (app.modelsSelectedOnly && !app.selectedModels.has(item.key)) return false;
@@ -1942,8 +2095,15 @@
       }
       if (app.familyFilter !== "all" && item.family !== app.familyFilter) return false;
       if (terms.length) {
-        const haystack = [item.key, item.path, item.family, item.runtime_label || rt, item.repo || "", ...(item.uses || [])]
-          .join(" ").toLowerCase();
+        const haystack = [
+          item.key,
+          item.path,
+          item.family,
+          item.runtime_label || rt,
+          item.tela_supported ? "tela" : "",
+          item.repo || "",
+          ...(item.uses || []),
+        ].join(" ").toLowerCase();
         if (!terms.every((t) => haystack.includes(t))) return false;
       }
       return true;
@@ -2058,10 +2218,11 @@
 
     // Runtime tier filters
     const rtCounts = m.runtime_counts || (() => {
-      const counts = {all: (m.items || []).length, h3_serve: 0, comfyui: 0, selfhost: 0};
+      const counts = {all: (m.items || []).length, h3_serve: 0, tela: 0, comfyui: 0, selfhost: 0};
       for (const it of m.items || []) {
         const rt = it.runtime || "comfyui";
         counts[rt] = (counts[rt] || 0) + 1;
+        if (it.tela_supported) counts.tela += 1;
       }
       return counts;
     })();
@@ -2099,7 +2260,10 @@
 
     const scopedFamilies = app.modelRuntimeFilter === "all"
       ? (m.families || [])
-      : (m.families || []).filter((f) => (m.items || []).some((it) => it.family === f && (it.runtime || "comfyui") === app.modelRuntimeFilter));
+      : (m.families || []).filter((f) => (m.items || []).some((it) => (
+        it.family === f
+        && (app.modelRuntimeFilter === "tela" ? Boolean(it.tela_supported) : (it.runtime || "comfyui") === app.modelRuntimeFilter)
+      )));
     if (app.familyFilter !== "all" && !scopedFamilies.includes(app.familyFilter)) app.familyFilter = "all";
     const familySel = $("models-family");
     familySel.replaceChildren(
@@ -2256,10 +2420,14 @@
             : null),
         h("td", {class: "mono", text: item.key}),
         h("td", {},
-          h("span", {
-            class: `runtime-badge runtime-${item.runtime || "comfyui"}`,
-            text: RUNTIME_SHORT_LABELS[item.runtime || "comfyui"] || item.runtime_label || "ComfyUI",
-          })),
+          h("span", {class: "runtime-badges-cell"},
+            h("span", {
+              class: `runtime-badge runtime-${item.runtime || "comfyui"}`,
+              text: RUNTIME_SHORT_LABELS[item.runtime || "comfyui"] || item.runtime_label || "ComfyUI",
+            }),
+            item.tela_supported
+              ? h("span", {class: "runtime-badge runtime-tela", text: "⚡ Tela"})
+              : null)),
         h("td", {class: "muted", text: item.family}),
         pathCell,
         h("td", {class: "mono small muted models-size-col", text: sizeText}),
@@ -2549,10 +2717,11 @@
     $("engines-grid").hidden = false;
     $("engines-heading").textContent = `Engine capabilities (${engines.length})`;
 
-    const rtCounts = {all: engines.length, h3_serve: 0, comfyui: 0, selfhost: 0, cloud: 0};
+    const rtCounts = {all: engines.length, h3_serve: 0, tela: 0, comfyui: 0, selfhost: 0, cloud: 0};
     for (const eng of engines) {
       const rt = eng.runtime || "comfyui";
       rtCounts[rt] = (rtCounts[rt] || 0) + 1;
+      if (eng.tela_supported) rtCounts.tela += 1;
     }
     const rtFilterEl = $("engine-runtime-filters");
     if (rtFilterEl) {
@@ -2573,7 +2742,11 @@
 
     const visibleEngines = engines.filter((eng) => {
       const rt = eng.runtime || "comfyui";
-      if (app.engineRuntimeFilter !== "all" && rt !== app.engineRuntimeFilter) return false;
+      if (app.engineRuntimeFilter === "tela") {
+        if (!eng.tela_supported) return false;
+      } else if (app.engineRuntimeFilter !== "all" && rt !== app.engineRuntimeFilter) {
+        return false;
+      }
       if (app.engineFilter === "all") return true;
       if (app.engineFilter === "image") return eng.tasks.includes("Image");
       if (app.engineFilter === "video") return eng.tasks.includes("Video");
@@ -2586,6 +2759,9 @@
           h("strong", {text: eng.label}),
           h("div", {class: "row tight"},
             h("span", {class: `runtime-badge runtime-${rt}`, text: eng.runtime_label || RUNTIME_SHORT_LABELS[rt] || rt}),
+            eng.tela_supported
+              ? h("span", {class: "runtime-badge runtime-tela", text: "⚡ Tela"})
+              : null,
             h("span", {class: "pill", text: eng.tasks_display}))),
         h("p", {class: "small muted", text: eng.description}));
     }));
@@ -2906,6 +3082,7 @@
       if (kind === "unload") {
         reloadSection("backend");
         reloadSection("serve");
+        reloadSection("tela");
         reloadSection("llm");
       }
       if (kind === "import") {
@@ -2965,6 +3142,10 @@
       app.serve = data.serve;
       renderServe();
     }],
+    tela: ["Tela sidecar status", "/tela", (data) => {
+      app.tela = data.tela;
+      renderTela();
+    }],
     drama3: ["Drama 3 settings", "/drama3", (data) => {
       app.drama3 = data.drama3;
       renderDrama3();
@@ -3019,7 +3200,7 @@
   };
 
   const pendingSections = new Map();
-  const refreshButtons = {backend: "refresh-backend", serve: "serve-refresh", projects: "projects-refresh", models: "models-refresh", jobs: "jobs-refresh"};
+  const refreshButtons = {backend: "refresh-backend", serve: "serve-refresh", tela: "tela-refresh", projects: "projects-refresh", models: "models-refresh", jobs: "jobs-refresh"};
   const loadSection = (key, overridePath) => {
     if (pendingSections.has(key)) return pendingSections.get(key);
     const [label, path, apply] = sections[key];
@@ -3073,7 +3254,7 @@
     });
 
     $("refresh-backend").addEventListener("click", async () => {
-      const [okBackend] = await Promise.all([loadSection("backend"), loadSection("serve")]);
+      const [okBackend] = await Promise.all([loadSection("backend"), loadSection("serve"), loadSection("tela")]);
       if (okBackend) toast("Runtime telemetry refreshed.");
     });
 
@@ -3084,6 +3265,17 @@
     $("serve-unload-btn")?.addEventListener("click", serveAction("/serve/unload", {}, "Unloading h3-serve models…"));
     $("serve-stop-btn")?.addEventListener("click", serveAction("/serve/stop", {}, "Stopping h3-serve daemon…"));
     $("serve-goto-serving")?.addEventListener("click", () => switchTab("serving"));
+    $("tela-refresh")?.addEventListener("click", async () => {
+      if (await loadSection("tela")) toast("Tela sidecar status refreshed.");
+    });
+    $("tela-free-btn")?.addEventListener("click", telaAction("/tela/free", {}, "Releasing Tela VRAM…"));
+    $("tela-stop-btn")?.addEventListener("click", telaAction("/tela/stop", {}, "Stopping Tela sidecar…"));
+    $("tela-goto-models")?.addEventListener("click", () => {
+      app.modelRuntimeFilter = "tela";
+      app.familyFilter = "all";
+      switchTab("models");
+      renderModels();
+    });
     $("selfhost-goto-llm")?.addEventListener("click", () => switchTab("serving"));
     $("comfy-goto-models")?.addEventListener("click", () => {
       app.modelRuntimeFilter = "comfyui";
@@ -3723,7 +3915,7 @@
       }).observe(frame || document.documentElement);
     };
     whenShown(() => {
-      for (const key of ["backend", "serve", "llm", "gemini", "hf", "projects", "jobs", "session"]) loadSection(key);
+      for (const key of ["backend", "serve", "tela", "llm", "gemini", "hf", "projects", "jobs", "session"]) loadSection(key);
       scheduleJobsPoll(2000);
     });
     document.addEventListener("visibilitychange", () => {

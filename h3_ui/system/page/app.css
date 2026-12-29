@@ -21,6 +21,9 @@
   --info-bg: #e8f3fc;
   --info-ink: #0c4a6e;
   --info-line: #b8d3eb;
+  --tela-bg: #f1ebfe;
+  --tela-ink: #5b21b6;
+  --tela-line: #cbb6fa;
   --warn: #fbf1dc;
   --warn-ink: #7a4f00;
   --warn-line: #d6b46b;
@@ -61,6 +64,9 @@
   --info-bg: #112536;
   --info-ink: #7dd3fc;
   --info-line: #1e425e;
+  --tela-bg: #23183a;
+  --tela-ink: #c4b5fd;
+  --tela-line: #4c2f85;
   --warn: #2a2011;
   --warn-ink: #fbbf24;
   --warn-line: #5e4318;
@@ -122,6 +128,7 @@ a:hover { text-decoration: underline; }
   color: var(--muted);
 }
 .eyebrow.ink { color: var(--ink); }
+.eyebrow.tela-ink { color: var(--tela-ink); }
 .sr-only {
   position: absolute;
   width: 1px;
@@ -604,6 +611,7 @@ a:hover { text-decoration: underline; }
   background: var(--surface);
 }
 .tier-card.tier-unified { border-top: 3px solid var(--accent); }
+.tier-card.tier-tela { border-top: 3px solid var(--tela-ink); }
 .tier-card.tier-comfy { border-top: 3px solid var(--info-ink); }
 .tier-card.tier-selfhost { border-top: 3px solid var(--warn-ink); }
 .tier-title { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
@@ -645,10 +653,21 @@ a:hover { text-decoration: underline; }
   border-color: var(--ok-line);
   color: var(--ok-ink);
 }
+.runtime-badge.runtime-tela {
+  background: var(--tela-bg);
+  border-color: var(--tela-line);
+  color: var(--tela-ink);
+}
 .runtime-badge.runtime-comfyui {
   background: var(--info-bg);
   border-color: var(--info-line);
   color: var(--info-ink);
+}
+.runtime-badges-cell {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 .runtime-badge.runtime-selfhost {
   background: var(--warn);
@@ -706,6 +725,32 @@ a:hover { text-decoration: underline; }
   font-size: 12px;
 }
 .serve-runner-item strong { font-size: 12.5px; }
+
+/* Tela Capabilities Reference */
+.tela-caps-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 10px;
+}
+.tela-caps-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--sub-bg);
+}
+.tela-caps-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.tela-caps-list li { line-height: 1.4; }
 
 /* Runtime Capabilities Grid */
 .caps-grid {

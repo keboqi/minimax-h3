@@ -30,11 +30,13 @@ from h3_ui.system.page import (
     RUNTIME_CLOUD,
     RUNTIME_COMFYUI,
     RUNTIME_SELFHOST,
+    RUNTIME_TELA,
     RUNTIME_UNIFIED,
     SystemPageServices,
     SystemPageState,
     install_system_page,
     model_runtime,
+    model_supports_tela,
     parse_backend_status,
 )
 
@@ -222,6 +224,8 @@ class SystemPageTests(unittest.TestCase):
             self.refused(self.client.get(f"{API}/backend"), "GPU check failed")
             for route, key in (
                 ("session", "runs"),
+                ("serve", "serve"),
+                ("tela", "tela"),
                 ("drama3", "drama3"),
                 ("zonos3", "zonos3_small"),
                 ("gemini-key", "gemini_key"),
@@ -1412,22 +1416,44 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(model_runtime("dubbing_audio_separator", "Dubbing"), RUNTIME_SELFHOST)
         self.assertEqual(model_runtime("vidu_s3_avatar_mini", "Vidu S3"), RUNTIME_SELFHOST)
 
+        self.assertTrue(model_supports_tela("h3_image_dit"))
+        self.assertTrue(model_supports_tela("remake_swap_lora"))
+        self.assertTrue(model_supports_tela("ideogram46_dit_int8"))
+        self.assertTrue(model_supports_tela("relayvsr_model"))
+        self.assertTrue(model_supports_tela("seedvr2_7b_int8"))
+        self.assertFalse(model_supports_tela("ltx25_distilled_int8"))
+        self.assertFalse(model_supports_tela("drama3_asr"))
+        self.assertFalse(model_supports_tela("soundstage_sam31"))
+        self.assertFalse(model_supports_tela("basalt_qwen4_35b_official"))
+
         models = self.boot["models"]
         self.assertEqual(models["runtime_counts"]["all"], 3)
         self.assertEqual(models["runtime_counts"][RUNTIME_UNIFIED], 1)
+        self.assertEqual(models["runtime_counts"][RUNTIME_TELA], 1)
         self.assertEqual(models["runtime_counts"][RUNTIME_COMFYUI], 2)
         self.assertEqual(models["runtime_counts"][RUNTIME_SELFHOST], 0)
         by_key = {item["key"]: item for item in models["items"]}
         self.assertEqual(by_key["drama3_asr"]["runtime"], RUNTIME_UNIFIED)
+        self.assertFalse(by_key["drama3_asr"]["tela_supported"])
         self.assertEqual(by_key["h3_image_dit"]["runtime"], RUNTIME_COMFYUI)
+        self.assertTrue(by_key["h3_image_dit"]["tela_supported"])
+        self.assertFalse(by_key["ltx25_distilled_int8"]["tela_supported"])
 
         engines = {eng["id"]: eng for eng in self.boot["engines"]}
         self.assertEqual(engines["drama3"]["runtime"], RUNTIME_UNIFIED)
+        self.assertFalse(engines["drama3"]["tela_supported"])
         self.assertEqual(engines["podcast"]["runtime"], RUNTIME_UNIFIED)
         self.assertEqual(engines["dub"]["runtime"], RUNTIME_UNIFIED)
         self.assertEqual(engines["h3"]["runtime"], RUNTIME_COMFYUI)
+        self.assertTrue(engines["h3"]["tela_supported"])
+        self.assertTrue(engines["storyboard"]["tela_supported"])
+        self.assertTrue(engines["remake"]["tela_supported"])
+        self.assertTrue(engines["ideogram46"]["tela_supported"])
+        self.assertFalse(engines["ltx"]["tela_supported"])
         self.assertEqual(engines["avatar"]["runtime"], RUNTIME_SELFHOST)
+        self.assertFalse(engines["avatar"]["tela_supported"])
         self.assertEqual(engines["gpt_image"]["runtime"], RUNTIME_CLOUD)
+        self.assertFalse(engines["gpt_image"]["tela_supported"])
 
     def test_unified_serve_status_and_lifecycle_actions(self):
         # Default standby when no daemon is running
@@ -1531,6 +1557,102 @@ class SystemPageTests(unittest.TestCase):
 
         stopped = self.ok(client.post(f"{API}/serve/stop"))["serve"]
         self.assertEqual(stopped["state"], "standby")
+        self.assertFalse(stopped["can_control"])
+
+    def test_tela_status_mode_switching_and_lifecycle_actions(self):
+        from h3_app.tela_sidecar import reset_h3_backend_mode_for_tests
+
+        self.addCleanup(reset_h3_backend_mode_for_tests)
+        reset_h3_backend_mode_for_tests()
+
+        # Boot payload includes tela status and capabilities
+        self.assertIn("tela", self.boot)
+        self.assertEqual(self.boot["tela"]["engine"], "tela")
+        self.assertIn("supported", self.boot["tela"]["capabilities"])
+        self.assertIn("comfyui_only", self.boot["tela"]["capabilities"])
+
+        # CPU Workshop disables Tela
+        with patch.dict(os.environ, {"H3_CPU_ONLY": "1"}):
+            disabled = self.ok(self.client.get(f"{API}/tela"))["tela"]
+            self.assertEqual(disabled["state"], "disabled")
+            self.assertFalse(disabled["can_control"])
+
+        # Mode switching persists and updates status
+        comfy_res = self.ok(self.client.post(f"{API}/tela/mode", json={"mode": "comfyui"}))
+        self.assertEqual(comfy_res["tela"]["mode"], "comfyui")
+        self.assertEqual(comfy_res["tela"]["state"], "bypassed")
+
+        tela_res = self.ok(self.client.post(f"{API}/tela/mode", json={"mode": "tela"}))
+        self.assertEqual(tela_res["tela"]["mode"], "tela")
+
+        auto_res = self.ok(self.client.post(f"{API}/tela/mode", json={"mode": "auto"}))
+        self.assertEqual(auto_res["tela"]["mode"], "auto")
+
+        self.refused(self.client.post(f"{API}/tela/mode", json={"mode": "bogus"}), "Backend must be one of")
+
+        # Live managed Tela sidecar with VRAM loaded -> free VRAM -> stop
+        class FakeTelaServer:
+            def __init__(self):
+                self.port = 8192
+                self.base_url = "http://127.0.0.1:8192"
+                self.is_running = True
+                self.vram_loaded = True
+                self.jobs_in_progress = 0
+
+            def running(self):
+                return self.is_running
+
+            def health(self, *, timeout=1.0):
+                if not self.is_running:
+                    return None
+                return {
+                    "ready": True,
+                    "vram_loaded": self.vram_loaded,
+                    "jobs_in_progress": self.jobs_in_progress,
+                }
+
+            def free_vram(self):
+                if not self.is_running or not self.vram_loaded:
+                    return False
+                self.vram_loaded = False
+                return True
+
+            def stop(self):
+                was = self.is_running
+                self.is_running = False
+                self.vram_loaded = False
+                return was
+
+        fake_tela = FakeTelaServer()
+        services = SystemPageServices(
+            backend_status=lambda: self.backend_text,
+            unload_all_models=self.unloaded,
+            store=self.store,
+            runtime_config=lambda: self.runtime,
+            index=lambda: self.index,
+            model_specs=self.specs,
+            models_root=lambda: self.models_root,
+            tela_server=lambda: fake_tela,
+        )
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_system_page(app, pages=SystemPageState(services))
+        client = TestClient(app)
+
+        live = self.ok(client.get(f"{API}/tela"))["tela"]
+        self.assertEqual(live["state"], "running")
+        self.assertTrue(live["vram_loaded"])
+        self.assertTrue(live["can_control"])
+        self.assertTrue(live["can_free_vram"])
+
+        freed = self.ok(client.post(f"{API}/tela/free"))["tela"]
+        self.assertEqual(freed["state"], "idle")
+        self.assertFalse(freed["vram_loaded"])
+        self.assertTrue(freed["can_control"])
+        self.assertFalse(freed["can_free_vram"])
+
+        stopped = self.ok(client.post(f"{API}/tela/stop"))["tela"]
+        self.assertFalse(stopped["running"])
         self.assertFalse(stopped["can_control"])
 
 

@@ -110,8 +110,8 @@ def check_system_page(browser):
             "projects/tailscale": {"peers": [{"id": "test-peer", "name": "Test Workshop"}]},
             "jobs": {"jobs": [], "counts": {"queued": 0, "active": 0, "completed": 0, "needs_attention": 0, "cancelled": 0, "total": 0}},
             "engines": {"engines": [
-                {"id": "drama3", "label": "Soundstage (Drama 3)", "tasks": ["Soundstage"], "tasks_display": "Soundstage", "group": "production", "runtime": "h3_serve", "runtime_label": "Unified h3-serve", "description": "Speech"},
-                {"id": "h3", "label": "MiniMax H3", "tasks": ["Video", "Image"], "tasks_display": "Video · Image", "group": "video", "runtime": "comfyui", "runtime_label": "ComfyUI", "description": "Video"},
+                {"id": "drama3", "label": "Soundstage (Drama 3)", "tasks": ["Soundstage"], "tasks_display": "Soundstage", "group": "production", "runtime": "h3_serve", "runtime_label": "Unified h3-serve", "tela_supported": False, "description": "Speech"},
+                {"id": "h3", "label": "MiniMax H3", "tasks": ["Video", "Image"], "tasks_display": "Video · Image", "group": "video", "runtime": "comfyui", "runtime_label": "ComfyUI", "tela_supported": True, "description": "Video"},
             ]},
             "serve": {"serve": {
                 "engine": "h3-serve",
@@ -126,6 +126,37 @@ def check_system_page(browser):
                 "runner_count": 23,
                 "runners": [{"kind": "drama3", "label": "Drama 3", "group": "Speech & Audio", "detail": "NVFP4 / FP8 TTS"}],
                 "can_control": False,
+            }},
+            "tela": {"tela": {
+                "engine": "tela",
+                "version": "v0.6.1",
+                "mode": "auto",
+                "mode_label": "Auto",
+                "modes": [
+                    {"id": "auto", "label": "Auto", "badge": "Recommended", "description": "Auto-route to Tela on sm_120."},
+                    {"id": "tela", "label": "Tela", "badge": "Native sm_120", "description": "Prefer Tela sidecar."},
+                    {"id": "comfyui", "label": "ComfyUI", "badge": "Workflows only", "description": "Use ComfyUI only."},
+                ],
+                "state": "standby",
+                "state_label": "Standby (starts on demand)",
+                "port": 8192,
+                "base_url": "http://127.0.0.1:8192",
+                "cpu_only": False,
+                "hardware_available": True,
+                "hardware_reason": "Bundled Tela sm_120 runtime ready on RTX PRO 6000",
+                "routing_enabled": True,
+                "routing_reason": "Bundled Tela sm_120 runtime ready on RTX PRO 6000",
+                "binary_installed": False,
+                "bundled_available": True,
+                "running": False,
+                "vram_loaded": False,
+                "jobs_in_progress": 0,
+                "can_control": False,
+                "can_free_vram": False,
+                "capabilities": {
+                    "supported": ["Conditioning modes: T2VA, FL2VA, Ref2VA"],
+                    "comfyui_only": ["Ideogram 4.6 Magic Prompt"],
+                },
             }},
             "llm": {"llm": {}},
             "gemini-key": {"gemini_key": {}},
@@ -148,6 +179,7 @@ def check_system_page(browser):
     expect(page.locator("#tile-vram-val")).to_have_text("25.0 / 80.0 GiB used")
     expect(page.locator("#tile-vram-sub")).to_have_text("55.0 GiB free")
     expect(page.locator("#serve-overview-pill")).to_have_text("Standby (starts on demand)")
+    expect(page.locator("#tela-overview-pill")).to_have_text("Standby (starts on demand)")
     expect(page.locator("#comfy-overview-pill")).to_have_text("Connected")
 
     page.get_by_role("tab", name="Maintenance").click()

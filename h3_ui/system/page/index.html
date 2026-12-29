@@ -145,6 +145,13 @@
         </dd>
       </div>
       <div class="rail-foot-row">
+        <dt>Tela</dt>
+        <dd class="rail-foot-val">
+          <span id="tile-tela-val">—</span>
+          <span class="rail-foot-sub mono" id="tile-tela-sub"></span>
+        </dd>
+      </div>
+      <div class="rail-foot-row">
         <dt>h3-serve</dt>
         <dd class="rail-foot-val">
           <span id="tile-serve-val">—</span>
@@ -175,12 +182,12 @@
         <div class="stack-4">
           <span class="eyebrow">Infrastructure</span>
           <h1>Runtime &amp; GPU</h1>
-          <p class="muted small">Monitor the three runtime tiers — Unified h3-serve, ComfyUI workflows, and Self-hosted services — and manage shared GPU VRAM.</p>
+          <p class="muted small">Monitor the four runtime tiers — Unified h3-serve, Tela hybrid sidecar, ComfyUI workflows, and Self-hosted services — and manage shared GPU VRAM.</p>
         </div>
         <button type="button" class="btn compact" id="unload-btn" disabled>Unload all models / free VRAM</button>
       </div>
 
-      <!-- 3-Tier Runtime Overview -->
+      <!-- 4-Tier Runtime Overview -->
       <div class="runtime-tiers-grid" aria-label="Runtime architecture overview">
         <article class="tier-card tier-unified">
           <div class="row between">
@@ -200,6 +207,23 @@
           </div>
         </article>
 
+        <article class="tier-card tier-tela">
+          <div class="row between">
+            <div class="stack-0">
+              <span class="eyebrow tela-ink">Hybrid CUDA Sidecar</span>
+              <h2 class="tier-title">Tela</h2>
+            </div>
+            <span class="pill muted-pill" id="tela-overview-pill">Checking…</span>
+          </div>
+          <p class="small muted">Native sm_120 sidecar accelerating MiniMax H3, Storyboard, Viggle Remake, Ideogram 4.6, H3-Image, RelayVSR &amp; SeedVR2 with exclusive ComfyUI VRAM handoff.</p>
+          <div class="tier-meta mono small" id="tela-overview-meta">port 8192 · Auto</div>
+          <div class="row tight tier-actions">
+            <button type="button" class="btn compact" id="tela-free-btn" disabled>Free VRAM</button>
+            <button type="button" class="btn compact danger" id="tela-stop-btn" disabled>Stop</button>
+            <button type="button" class="btn compact ghost" id="tela-goto-models">Models →</button>
+          </div>
+        </article>
+
         <article class="tier-card tier-comfy">
           <div class="row between">
             <div class="stack-0">
@@ -208,7 +232,7 @@
             </div>
             <span class="pill muted-pill" id="comfy-overview-pill">Checking…</span>
           </div>
-          <p class="small muted">Node-graph GPU backend powering MiniMax H3, LTX 2.5, Qwen Image, FLUX 3, Music 3, YuE2, ACE Music, and VSR upscalers.</p>
+          <p class="small muted">Node-graph GPU backend powering LTX 2.5, Qwen Image, FLUX 3, Music 3, YuE2, ACE Music, and full ComfyUI fallback for MiniMax H3, Remake &amp; VSR.</p>
           <div class="tier-meta mono small" id="comfy-overview-meta">—</div>
           <div class="row tight tier-actions">
             <a class="btn compact" id="comfy-overview-link" href="/comfyui/" target="_top" rel="noopener">Open ComfyUI ↗</a>
@@ -256,6 +280,41 @@
             <div class="serve-runners-grid" id="serve-runners-grid"></div>
           </div>
         </details>
+      </section>
+
+      <!-- Tela Hybrid Sidecar -->
+      <section class="panel" id="tela-runtime-panel" aria-label="Tela hybrid sidecar">
+        <div class="panel-head">
+          <div class="stack-4">
+            <div class="row tight">
+              <h2>Tela Hybrid Sidecar</h2>
+              <span class="pill muted-pill" id="tela-panel-pill">Checking…</span>
+              <span class="small muted mono" id="tela-panel-endpoint"></span>
+            </div>
+            <p class="muted small">Shared execution preference for MiniMax H3, Storyboard, Viggle Remake, Ideogram 4.6, H3-Image, RelayVSR &amp; SeedVR2. Reads checkpoints from <code>ComfyUI/models</code> with automatic exclusive VRAM handoff.</p>
+          </div>
+          <button type="button" class="btn compact" id="tela-refresh">Refresh Tela</button>
+        </div>
+
+        <div id="tela-load" role="status"></div>
+        <div id="tela-content" class="stack-12" hidden>
+          <div id="tela-status-banner"></div>
+
+          <div class="stack-8">
+            <div class="row between">
+              <h3 class="section-subhead">Routing mode</h3>
+              <span class="small muted">Shared across MiniMax H3, Storyboard, Soundstage, Remake &amp; Media upscalers</span>
+            </div>
+            <div class="card-radio-grid" role="radiogroup" aria-label="Tela routing mode" id="tela-modes"></div>
+          </div>
+
+          <details class="disclosure" id="tela-caps-details">
+            <summary>Tela supported capabilities &amp; ComfyUI auto-fallback rules</summary>
+            <div class="disclosure-body">
+              <div class="tela-caps-grid" id="tela-caps-grid"></div>
+            </div>
+          </details>
+        </div>
       </section>
 
       <!-- ComfyUI Backend & GPU Telemetry -->
@@ -1275,7 +1334,7 @@
         <div class="panel-head">
           <div>
             <h2 id="engines-heading">Engine capabilities</h2>
-            <p class="muted small">Browse registered engines by runtime tier (Unified h3-serve, ComfyUI, Self-hosted, or Cloud API) and creative task.</p>
+            <p class="muted small">Browse registered engines by runtime tier (Unified h3-serve, Tela-accelerated, ComfyUI, Self-hosted, or Cloud API) and creative task.</p>
           </div>
           <div class="row tight">
             <div class="seg wrap" role="group" aria-label="Filter engines by runtime" id="engine-runtime-filters"></div>
