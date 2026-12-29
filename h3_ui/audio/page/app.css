@@ -282,8 +282,17 @@ html[data-framed="true"] .studio-shell { min-height: 0; }
 }
 .composer-title { display: flex; flex-direction: column; min-width: 0; }
 .card .composer-title h2 { font-size: 20px; letter-spacing: -0.01em; line-height: 1.2; }
-.model-seg { max-width: 100%; }
-.model-seg button { min-height: 34px; }
+.model-seg {
+  flex-wrap: nowrap;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.model-seg button {
+  min-height: 34px;
+  padding: 0 14px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
 .composer-body { display: flex; flex-direction: column; gap: 18px; padding: 18px 20px; }
 .composer-section { display: flex; flex-direction: column; gap: 9px; }
 .composer-section.grid-two { display: grid; }
