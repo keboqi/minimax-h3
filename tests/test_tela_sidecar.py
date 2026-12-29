@@ -303,7 +303,7 @@ def test_eligibility_matrix_routes_rtx_pro_6000_h3_and_falls_back_for_unsupporte
     )[0] is True
     assert tela_sidecar.can_route_to_tela(
         _default_h3_request(latent_upscale=True), runtime, remake=remake, env=base_env
-    )[0] is False
+    )[0] is True
     remake_held = RemakeGraph(
         mode=SWAP,
         source_video="src.mp4",
@@ -315,8 +315,8 @@ def test_eligibility_matrix_routes_rtx_pro_6000_h3_and_falls_back_for_unsupporte
     )
     assert tela_sidecar.can_route_to_tela(
         _default_h3_request(latent_upscale=False), runtime, remake=remake_held, env=base_env
-    )[0] is False
-    remake_long = RemakeGraph(
+    )[0] is True
+    remake_long_pinned = RemakeGraph(
         mode=EDIT,
         source_video="src.mp4",
         frames=400,
@@ -326,8 +326,20 @@ def test_eligibility_matrix_routes_rtx_pro_6000_h3_and_falls_back_for_unsupporte
         output_prefix="remake/out",
     )
     assert tela_sidecar.can_route_to_tela(
-        _default_h3_request(latent_upscale=False), runtime, remake=remake_long, env=base_env
+        _default_h3_request(latent_upscale=False), runtime, remake=remake_long_pinned, env=base_env
     )[0] is False
+    remake_long_unpinned = RemakeGraph(
+        mode=EDIT,
+        source_video="src.mp4",
+        frames=400,
+        pictures=("p1.png",),
+        pins=(),
+        held_frames=None,
+        output_prefix="remake/out",
+    )
+    assert tela_sidecar.can_route_to_tela(
+        _default_h3_request(latent_upscale=False), runtime, remake=remake_long_unpinned, env=base_env
+    )[0] is True
 
 
 def test_balanced_preset_uses_turbo_fusion_8step_and_builds_2stage_int8_plan(
@@ -1336,4 +1348,102 @@ def test_ideogram46_h3_image_upscalers_and_remake_tela_routing_and_commands(
     assert "(Tela)" in h3img_updates[-1].status
     assert Path(h3img_updates[-1].output[0]).is_file()
     assert len(captured) == 2
+
+    # 6. Remake 2-stage :denoise latent upscale + held_frames (--extend) + unpinned >345f windows
+    (runtime.input_dir / "held.mp4").write_bytes(b"mp4")
+    remake_prepared = SimpleNamespace(
+        selected_model="minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        selected_text_encoder="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        models=MODELS,
+        resolved_width=1920,
+        resolved_height=1088,
+        latent_source_width=960,
+        latent_source_height=544,
+        latent_upscale_model_name="minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+        actual_seed=456,
+        context_windows={"context_length": 226, "context_overlap": 22},
+        plan=SimpleNamespace(effective=SimpleNamespace(sampling=SimpleNamespace(attention_mode="SLA"))),
+    )
+    rm_up = RemakeGraph(
+        mode=EDIT, source_video="src.mp4", pictures=("p1.png",),
+        pins=(), frames=400, held_frames="held.mp4", output_prefix="remake/w02",
+    )
+    rm_up_plan = tela_sidecar.build_tela_render_plan(
+        _default_h3_request(latent_upscale=True, latent_upscale_refine_steps=2),
+        remake_prepared,
+        runtime,
+        dit_quant="int8",
+        text_quant="nvfp4a8",
+        video_vae_name=MODELS.video_vae_int8,
+        video_vae_decode_name=None,
+        vae_dec_quant="int8",
+        remake=rm_up,
+    )
+    assert (rm_up_plan.stage1_width, rm_up_plan.stage1_height) == (960, 544)
+    assert (rm_up_plan.output_width, rm_up_plan.output_height) == (1920, 1088)
+    assert "keyframe-until=0" in rm_up_plan.options
+    assert "window-frames=226" in rm_up_plan.options
+    assert "window-overlap=22" in rm_up_plan.options
+    assert any(opt.startswith("extend=") and opt.endswith(":head:no-audio:soft") for opt in rm_up_plan.options)
+    assert (
+        "latent-upscaler=minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+        ":x2:denoise=0.857143:steps=2:sampler=euler"
+    ) in rm_up_plan.options
+
+    # 7. 60s single clip (1,433 frames) + Storyboard continuation + CodecOPSD guard on windowed Ref2VA video
+    long_req = _default_h3_request(duration=60, mode="Reference media", latent_upscale=False)
+    assert tela_sidecar.can_route_to_tela(long_req, runtime)[0] is True
+    long_prepared = SimpleNamespace(
+        selected_model="minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        selected_text_encoder="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        selected_turbo=catalog.LIGHTX2V_FUSION_8STEP_FULL,
+        turbo_lora_name="minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors",
+        turbo_strength=1.0,
+        singularity_r32=False,
+        silent_acting_lora_name=None,
+        silent_acting_strength=0.0,
+        effective_codecopsd=True,
+        effective_steps=8,
+        latent_upscale_model_name=None,
+        latent_source_width=960,
+        latent_source_height=544,
+        resolved_width=960,
+        resolved_height=544,
+        generation_frames=1433,
+        actual_seed=999,
+        refs_i=(str(ref_img),),
+        refs_v=(str(src_mp4),),
+        refs_a=(),
+        models=MODELS,
+        context_windows={"context_length": 362, "context_overlap": 22},
+        plan=SimpleNamespace(
+            effective=SimpleNamespace(
+                generation_mode="Turbo",
+                sampling=SimpleNamespace(attention_mode="SLA"),
+            )
+        ),
+    )
+    sb_graph = StoryboardGraph(
+        output_prefix="storyboard/s2",
+        continuation_video="src.mp4",
+        continuation_frames=39,
+        tela_continuation_video=str(src_mp4),
+    )
+    long_plan = tela_sidecar.build_tela_render_plan(
+        long_req,
+        long_prepared,
+        runtime,
+        dit_quant="int8",
+        text_quant="nvfp4a8",
+        video_vae_name=MODELS.video_vae_int8,
+        video_vae_decode_name=None,
+        vae_dec_quant="int8",
+        storyboard=sb_graph,
+    )
+    assert long_plan.frames == 1433
+    assert "window-frames=362" in long_plan.options
+    assert "window-overlap=22" in long_plan.options
+    assert any(opt.startswith("extend=") and opt.endswith(":39:tail:soft") for opt in long_plan.options)
+    assert not any("ref-tokens=codec" in opt for opt in long_plan.options)
+    assert not any("codecopsd" in lora for lora in long_plan.loras)
 

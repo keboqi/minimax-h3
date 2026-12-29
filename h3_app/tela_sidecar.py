@@ -110,16 +110,16 @@ _BACKEND_LOCK = threading.Lock()
 TELA_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "supported": (
         "Conditioning modes: Text to video (T2VA), First / last frame (FL2VA), Reference media (Ref2VA: up to 9 images, 3 videos, 3 audios)",
-        "Storyboard: Opening, Fresh cut (Start fresh), AND 'Continues scene N' (22/39/56-frame overlap continuation via native Tela --extend; ~2.5×–2.8× faster on RTX PRO 6000)",
-        "Viggle Remake: Swap & Edit single-window runs (native Tela --remake, --pins, --keyframe-until)",
+        "Long clips & Storyboard: Up to 60 s single clips (1,433 frames via sliding context windows), plus Storyboard Opening, Fresh cut, and 'Continues scene N' (22/39/56-frame overlap via native Tela --extend)",
+        "Viggle Remake: Swap & Edit with 2-stage 2× latent upscale (:denoise refine), held-frame window continuations (--extend), and unpinned >14.4 s context windows",
         "Image engines: Ideogram 4.6 Dev (INT8/BF16, Snapback, 2/3-step Turbo LoRAs when Magic Prompt is off) and MiniMax-H3-Image (when prompt expansion is off)",
         "Upscalers: RelayVSR (2× / 4×) and SeedVR2 (3B / 7B INT8 & FP16) for video and image upscaling",
         "Base models: Quality & Speed (run via Official INT8 ConvRot), Singularity v1.3 / V2 / V3 / V3 R32 LoRA (INT8), Original (BF16)",
         "Sampling: LightX2V / Turbo Fusion (4/8-step, default for Balanced), Pika H3 Flex (6-step LCM), DMAD (4/8-step), PDMD (4-step), Normal 25-step (with LiteCa step caching)",
-        "Features: 2-stage 2× Native Latent Upscale (BF16/FP16), automatic legacy VAE mapping (CrispVAE/TRT/LynnReal/LightVAE → native INT8 Video VAE), CodecOPSD, Silent Acting LoRA, >15 s sliding windows, and ComfyUI post-upscale / Face refine handoff",
+        "Features: 2-stage 2× Native Latent Upscale (BF16/FP16), automatic legacy VAE mapping (CrispVAE/TRT/LynnReal/LightVAE → native INT8 Video VAE), CodecOPSD, Silent Acting LoRA, and ComfyUI post-upscale / Face refine handoff",
     ),
     "comfyui_only": (
-        "Viggle Remake multi-window held-frame continuations (>345 frames or held overlap frames)",
+        "Viggle Remake pinned >345-frame (>14.4 s) context-windowed runs (Tela rejects --window-frames with --keyframe-until > 0)",
         "Ideogram 4.6 Magic Prompt, MiniMax-H3-Image prompt expansion, and SeedVR2 MXFP8 / NVFP4 quantizations",
         "10Eros v1.0 baked hybrid Turbo checkpoints and Larry v4-600 EMA custom sampler",
         "Qwen3.5 9B projection text encoder and FL2VA optional voice-reference audio slots",
@@ -859,14 +859,11 @@ def _tela_compatible(request, runtime, requested_values, storyboard, remake) -> 
     if remake is not None:
         from h3_app.remake.model import SINGLE_WINDOW_MAX_FRAMES
 
-        if getattr(remake, "held_frames", None):
-            return False, "Viggle Remake held-frame continuation uses ComfyUI"
-        if int(getattr(remake, "frames", 0) or 0) > SINGLE_WINDOW_MAX_FRAMES:
-            return False, "Viggle Remake multi-window (>345 frames) uses ComfyUI"
         if not getattr(remake, "pictures", ()):
             return False, "Viggle Remake requires at least one reference picture"
-        if bool(request.finishing.latent_upscale):
-            return False, "Viggle Remake 2-stage latent upscale uses ComfyUI"
+        has_active_pins = any(pin is not None for pin in getattr(remake, "pins", ()))
+        if int(getattr(remake, "frames", 0) or 0) > SINGLE_WINDOW_MAX_FRAMES and has_active_pins:
+            return False, "Viggle Remake pinned multi-window (>345 frames) uses ComfyUI"
     if _storyboard_has_continuation(storyboard):
         extend_info = resolve_storyboard_extend_video(storyboard, runtime)
         if extend_info is None:
@@ -1563,20 +1560,48 @@ def build_tela_render_plan(
 ) -> TelaRenderPlan:
     """Construct the deterministic `TelaRenderPlan` for `tela serve` and `tela render` fallback."""
     if remake is not None:
-        from h3_app.remake.model import KEYFRAME_UNTIL, STEPS as REMAKE_STEPS
+        from h3_app.remake.model import KEYFRAME_UNTIL, STEPS as REMAKE_STEPS, refine_tail_steps
 
         remake_lora = MODEL_SPECS[remake.lora_key].local_name
         loras_remake = (f"{remake_lora}:1:fold",)
-        knots_csv = ",".join(part.strip() for part in str(remake.sigmas).split(",") if part.strip())
+        sigma_vals = [float(part.strip()) for part in str(remake.sigmas).split(",") if part.strip()]
+        knots_csv = ",".join(f"{val:g}" for val in sigma_vals)
+        has_active_pins = any(pin is not None for pin in getattr(remake, "pins", ()))
+        keyframe_until = KEYFRAME_UNTIL if has_active_pins else 0.0
         options_remake: list[str] = [
             "remake=on",
-            f"keyframe-until={KEYFRAME_UNTIL:g}",
+            f"keyframe-until={keyframe_until:g}",
             "audio=forced",
             f"knots={knots_csv}",
         ]
         if getattr(remake, "pins", ()):
             pins_csv = ",".join("none" if pin is None else str(int(pin)) for pin in remake.pins)
             options_remake.append(f"pins={pins_csv}")
+
+        has_upscale = bool(request.finishing.latent_upscale and getattr(prepared, "latent_upscale_model_name", None))
+        stage1_w = int(getattr(prepared, "latent_source_width", prepared.resolved_width) if has_upscale else prepared.resolved_width)
+        stage1_h = int(getattr(prepared, "latent_source_height", prepared.resolved_height) if has_upscale else prepared.resolved_height)
+        if has_upscale:
+            refine_steps = refine_tail_steps(
+                remake.sigmas,
+                int(request.finishing.latent_upscale_refine_steps),
+            )
+            idx = max(0, min(len(sigma_vals) - 2, len(sigma_vals) - 1 - int(refine_steps)))
+            denoise = round(float(sigma_vals[idx]), 6)
+            options_remake.append(
+                f"latent-upscaler={prepared.latent_upscale_model_name}:x2"
+                f":denoise={denoise:g}:steps={refine_steps}:sampler=euler"
+            )
+
+        if getattr(remake, "held_frames", None):
+            held_path = _resolve_input_media_path(remake.held_frames, runtime)
+            options_remake.append(f"extend={held_path}:head:no-audio:soft")
+
+        cw = getattr(prepared, "context_windows", None)
+        if cw:
+            options_remake.append(f"window-frames={int(cw['context_length'])}")
+            options_remake.append(f"window-overlap={int(cw['context_overlap'])}")
+
         attn_label = str(prepared.plan.effective.sampling.attention_mode).strip().lower()
         spark_on = attn_label not in {"kitchen", "pytorch", "dense"}
         options_remake.append("spark=on" if spark_on else "spark=off")
@@ -1605,8 +1630,8 @@ def build_tela_render_plan(
             server_key=server_key,
             model_filename=prepared.selected_model,
             prompt=request.media.prompt,
-            stage1_width=int(prepared.resolved_width),
-            stage1_height=int(prepared.resolved_height),
+            stage1_width=stage1_w,
+            stage1_height=stage1_h,
             output_width=int(prepared.resolved_width),
             output_height=int(prepared.resolved_height),
             frames=int(remake.frames),
@@ -1652,7 +1677,12 @@ def build_tela_render_plan(
         loras.append(f"{r32_name}:1.0:fold")
     if prepared.silent_acting_lora_name:
         loras.append(f"{prepared.silent_acting_lora_name}:{float(prepared.silent_acting_strength):g}")
-    if prepared.effective_codecopsd:
+    # Tela rejects `--ref-tokens codec` on windowed runs that include a guide video.
+    allow_codecopsd = bool(
+        prepared.effective_codecopsd
+        and not (prepared.context_windows and prepared.refs_v)
+    )
+    if allow_codecopsd:
         codec_name = MODEL_SPECS["codecopsd_ref2va_lora"].local_name
         loras.append(f"{codec_name}:1.0:ref")
 
@@ -1699,7 +1729,7 @@ def build_tela_render_plan(
     elif mode == "Reference media":
         for item in (*prepared.refs_i, *prepared.refs_v, *prepared.refs_a):
             refs.append(str(Path(item).resolve()))
-        if prepared.effective_codecopsd:
+        if allow_codecopsd:
             if str(request.sampling.codecopsd_pruning).strip().lower() == "priority":
                 options.append(f"ref-tokens=codec:{int(request.sampling.codecopsd_drop_rate)}")
             else:
