@@ -967,7 +967,7 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
     }
 
 
-gpu_runtime.register_vram_releaser(lambda: evict_haru_server())
+gpu_runtime.register_vram_releaser(lambda: evict_haru_server(), name="haru")
 atexit.register(stop_haru_server)
 
 

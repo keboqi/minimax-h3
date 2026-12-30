@@ -126,3 +126,4 @@ class BootstrapServices:
     storyboard_handlers: Any = None
     drama3_settings_state: Callable | None = None
     update_drama3_settings: Callable | None = None
+    backend_snapshot: Callable | None = None

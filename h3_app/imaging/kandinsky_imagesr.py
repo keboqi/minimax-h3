@@ -352,7 +352,7 @@ def upscale_images(
 ) -> dict[str, Path]:
     """Upscale one or more `(slot_key, source_path)` images via unified `h3-serve` (`POST /v1/vision/upscale`)."""
     global _LAST_RUNTIME
-    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
+    from h3_app.gpu_runtime import persist_caches
     from h3_app.jobs import JOBS
     from h3_app.serve.client import shared_h3_serve
 
@@ -385,7 +385,6 @@ def upscale_images(
     mgr = shared_h3_serve(runtime)
     if not mgr.settings.endpoint_url:
         _prepare_local_runtime(runtime, precision=resolved_prec, hf_token=hf_token, report=report)
-        register_local_gpu_worker(FAMILY, stop)
         JOBS.add_gpu_claim_hook(release_for_job)
 
     base_model_id = (

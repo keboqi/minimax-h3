@@ -612,5 +612,5 @@ def stop_s2pro_server() -> None:
             _S2PRO_SERVER.stop()
 
 
-gpu_runtime.register_vram_releaser(lambda: release_s2pro_for_job("external_vram_reclaim"))
+gpu_runtime.register_vram_releaser(lambda: release_s2pro_for_job("external_vram_reclaim"), name="s2pro")
 atexit.register(stop_s2pro_server)

@@ -642,7 +642,7 @@ def transcribe(
 ) -> dict[str, Any]:
     """Transcribe ``audio`` with Cohere Transcribe 2.0 (+ OmniVAD and 10 ms native word timestamps via `h3-serve`)."""
     global _LAST_RUNTIME
-    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
+    from h3_app.gpu_runtime import persist_caches
     from h3_app.jobs import JOBS
     from h3_app.serve.client import shared_h3_serve
 
@@ -680,7 +680,6 @@ def transcribe(
     mgr = shared_h3_serve(runtime)
     if not mgr.settings.endpoint_url:
         root = ensure_weights(runtime, hf_token=hf_token, report=report)
-        register_local_gpu_worker(FAMILY, stop)
         JOBS.add_gpu_claim_hook(release_for_job)
     else:
         root = Path(MODEL_REPO)

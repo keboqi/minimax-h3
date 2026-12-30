@@ -548,7 +548,13 @@
       const basaltBit = l.provider === "basalt"
         ? `Basalt :${l.basalt_port || 8095} (${st})`
         : `LLM: ${l.provider_label || "Gemini"}`;
-      shMeta.textContent = `${basaltBit} · Vidu S3 · Lip-Sync`;
+      const labels = {vidu_s3: "Vidu S3", lip_sync: "Lip-Sync", dub_tools: "Dubbing"};
+      const workers = Object.entries(b.workers || {});
+      const active = workers.filter(([, state]) => ["running", "busy"].includes(state));
+      if (active.length) setPill(shPill, "", `${active.length} local worker${active.length === 1 ? "" : "s"}`);
+      const details = workers.map(([key, state]) => `${labels[key] || key}: ${state}`);
+      if (l.provider !== "basalt" && st !== "stopped") details.unshift(`Basalt: ${st}`);
+      shMeta.textContent = [basaltBit, ...details].join(" · ");
     }
   };
 
@@ -572,7 +578,7 @@
     if (metaEl) {
       const bits = [
         endpoint,
-        loaded.length ? `${s.ready_count || 0} ready · ${s.sleeping_count || 0} sleeping` : `${s.runner_count || 23} runners`,
+        loaded.length ? `${s.ready_count || 0} ready · ${s.sleeping_count || 0} sleeping` : `${s.runner_count ?? s.runners?.length ?? 0} runners`,
       ];
       if (s.free_vram_mib != null && s.total_vram_mib != null) {
         bits.push(`${(s.free_vram_mib / 1024).toFixed(1)} / ${(s.total_vram_mib / 1024).toFixed(1)} GiB free`);
@@ -601,7 +607,7 @@
     const stopBtn = $("serve-stop-btn");
     if (sleepBtn) sleepBtn.disabled = !canCtrl || !hasReady;
     if (unloadBtn) unloadBtn.disabled = !canCtrl || !hasLoaded;
-    if (stopBtn) stopBtn.disabled = !canCtrl;
+    if (stopBtn) stopBtn.disabled = !canCtrl || !s.actions?.includes("stop");
 
     // Loaded models list
     const listEl = $("serve-loaded-list");
@@ -620,15 +626,16 @@
             h("div", {class: "row tight"},
               isReady
                 ? h("button", {type: "button", class: "btn compact", disabled: !canCtrl, onclick: serveAction("/serve/sleep", {model: m.id}, `Sleeping ${m.id}…`)}, "Sleep")
-                : h("button", {type: "button", class: "btn compact", disabled: app.serveBusy || (!s.can_control && !s.is_remote), onclick: serveAction("/serve/wake", {model: m.id}, `Waking ${m.id}…`)}, "Wake"),
+                : h("button", {type: "button", class: "btn compact", disabled: app.serveBusy || !s.can_control, onclick: serveAction("/serve/wake", {model: m.id}, `Waking ${m.id}…`)}, "Wake"),
               h("button", {type: "button", class: "btn compact danger", disabled: !canCtrl, onclick: serveAction("/serve/unload", {model: m.id}, `Unloading ${m.id}…`)}, "Unload")));
         }));
       } else {
         const emptyText = state === "disabled"
           ? "Unified h3-serve is disabled in CPU Workshop mode."
           : (state === "unreachable"
-            ? `Configured remote h3-serve endpoint (${s.base_url}) is currently unreachable.`
-            : "h3-serve is in standby — it starts automatically on the first Speech, ASR, Podcast, Translation, Vision, or Geometry request.");
+            ? `Configured h3-serve endpoint (${s.base_url}) is currently unreachable.`
+            : (["running", "remote"].includes(state) ? "Connected. No models are loaded."
+              : "h3-serve starts automatically on the first request."));
         listEl.replaceChildren(h("div", {class: "callout soft small"}, emptyText));
       }
     }

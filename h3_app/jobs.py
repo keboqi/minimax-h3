@@ -232,6 +232,16 @@ class JobCoordinator:
         # lets out-of-process engines (Drama 3 servers) hand their VRAM back.
         self.gpu_claim_hooks = []
 
+    @contextmanager
+    def try_backend_action(self):
+        """Targeted interactive control never queues behind work or evicts peers."""
+        acquired = self.gpu.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self.gpu.release()
+
     def add_gpu_claim_hook(self, hook):
         if hook not in self.gpu_claim_hooks:
             self.gpu_claim_hooks.append(hook)

@@ -15,41 +15,55 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
-import site
 import socket
 import subprocess
-import sys
-import tarfile
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Generator, Mapping
-from urllib.request import Request as UrlRequest, urlopen
 import uuid
-import zipfile
 
 import requests
 
+from h3_app.tela_install import (
+    _python_nvidia_lib_dirs as _python_nvidia_lib_dirs,
+    apply_tela_serve_ref_grant_patch as apply_tela_serve_ref_grant_patch,
+    bundled_tela_archive_is_available as bundled_tela_archive_is_available,
+    bundled_tela_archive_path as bundled_tela_archive_path,
+    default_tela_dir as default_tela_dir,
+    prepare_tela_runtime as prepare_tela_runtime,
+    tela_binary_exists as tela_binary_exists,
+    tela_binary_path as tela_binary_path,
+    tela_install_is_ready as tela_install_is_ready,
+)
+from h3_app.tela_routing import (
+    H3_BACKEND_AUTO as H3_BACKEND_AUTO,
+    H3_BACKEND_COMFYUI as H3_BACKEND_COMFYUI,
+    H3_BACKEND_TELA as H3_BACKEND_TELA,
+    _PIKA_KNOTS as _PIKA_KNOTS,
+    _tela_compatible as _tela_compatible,
+    compute_stage2_denoise as compute_stage2_denoise,
+    describe_tela_adaptations as describe_tela_adaptations,
+    resolve_effective_execution as resolve_effective_execution,
+    resolve_storyboard_extend_video as resolve_storyboard_extend_video,
+    resolve_tela_checkpoint_key as resolve_tela_checkpoint_key,
+    resolve_tela_latent_upscaler_choice as resolve_tela_latent_upscaler_choice,
+    resolve_tela_text_quant as resolve_tela_text_quant,
+    resolve_tela_video_vae_keys as resolve_tela_video_vae_keys,
+)
 from h3_app import gpu_runtime
 from h3_app.catalog import (
-    BUILTIN_TURBO,
     DMAD_4STEP_LORA,
     DMAD_8STEP_LORA,
-    H3_REGENERATE_MODELS,
-    LARRY_TURBO,
     PIKA_FLEX,
-    PIKA_FLEX_SIGMAS,
     RELAYVSR_OPTIONS,
-    SAME_REFINEMENT_LORA,
     SEEDVR2_UPSCALE,
-    TURBO_SETTINGS,
 )
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
@@ -57,35 +71,17 @@ from h3_app.generation.results import GenerationUpdate
 from h3_app.jobs import CURRENT_JOB, JOBS, JobCancelled, check_cancelled
 from h3_app.media_tools import has_encoder, libx264_preset
 from h3_app.policy import (
-    active_fl2va_voice_references,
-    frame_length,
     normalize_result_format,
-    normalize_turbo_variant,
-    resolve_h3_latent_upscale_method,
     turbo_sigma_shifts,
 )
 from h3_app.status import StageTimings, progress_status
-from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, comfy_enabled, gpu_profile, is_cpu_only
 from h3_models import (
     MODEL_SPECS,
-    PROFILE_LABELS,
-    PROFILE_MODEL_KEYS,
-    QWEN35_H3_ENCODERS,
-    QWEN35_H3_FILENAMES,
     SEEDVR2_MODEL_CHOICES,
-    is_baked_turbo_profile,
 )
 from h3_requirements import (
-    TELA_BUNDLED_ARCHIVE_RELPATH,
-    TELA_BUNDLED_ARCHIVE_SHA256,
-    TELA_READY_MARKER,
-    TELA_REF,
-    TELA_REPO,
-    TELA_VERSION,
-    tela_fingerprint,
-    tela_platform_key,
-    tela_release_url,
+    TELA_VERSION as TELA_VERSION,
 )
 
 DEFAULT_TELA_PORT = int(os.getenv("H3_TELA_PORT", "8192") or "8192")
@@ -94,9 +90,6 @@ TELA_POLL_INTERVAL_S = float(os.getenv("H3_TELA_POLL_SECONDS", "0.25") or "0.25"
 LEDGER_GATE_BUG_SUBSTRING = "cannot upgrade shared ledger gate"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-H3_BACKEND_AUTO = "auto"
-H3_BACKEND_TELA = "tela"
-H3_BACKEND_COMFYUI = "comfyui"
 H3_BACKEND_CHOICES: tuple[tuple[str, str], ...] = (
     ("Auto", H3_BACKEND_AUTO),
     ("Tela", H3_BACKEND_TELA),
@@ -138,453 +131,17 @@ TELA_SEEDVR2_QUANT_MAP: dict[str, str] = {
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off", "none", "disabled"})
-_PIKA_KNOTS: tuple[float, ...] = tuple(float(v.strip()) for v in PIKA_FLEX_SIGMAS.split(","))
 
-_COMFY_VRAM_RELEASER: Callable[[], None] | None = None
+
+_COMFY_VRAM_RELEASER: Callable[[float], None] | None = None
 _RELEASER_LOCK = threading.Lock()
 
 
-def configure_comfy_vram_releaser(releaser: Callable[[], None] | None) -> None:
+def configure_comfy_vram_releaser(releaser: Callable[[float], None] | None) -> None:
     """Register the host application's synchronous ComfyUI VRAM releaser (`free_comfy_vram`)."""
     global _COMFY_VRAM_RELEASER
     with _RELEASER_LOCK:
         _COMFY_VRAM_RELEASER = releaser
-
-
-def default_tela_dir(script_dir: Path | None = None) -> Path:
-    configured = os.getenv("H3_TELA_DIR", "").strip()
-    if configured:
-        return Path(configured).expanduser().resolve()
-    root = (script_dir or Path(__file__).resolve().parents[1]).resolve()
-    return root / "h3" / "tela"
-
-
-def tela_binary_path(tela_dir: Path | None = None, *, script_dir: Path | None = None, binary_override: str = "") -> Path:
-    override = str(binary_override or os.getenv("H3_TELA_BIN", "")).strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    base = Path(tela_dir) if tela_dir is not None else default_tela_dir(script_dir)
-    name = "tela.exe" if os.name == "nt" else "tela"
-    return base / "bin" / name
-
-
-def tela_binary_exists(runtime: RuntimeConfig, *, binary_override: str = "") -> bool:
-    override = str(binary_override or os.getenv("H3_TELA_BIN", "")).strip()
-    if override:
-        return Path(override).expanduser().is_file()
-    configured_dir = os.getenv("H3_TELA_DIR", "").strip()
-    script_dir = getattr(runtime, "script_dir", None)
-    if not configured_dir and script_dir is None:
-        return False
-    binary = tela_binary_path(default_tela_dir(script_dir), binary_override=binary_override)
-    return binary.is_file()
-
-
-def bundled_tela_archive_path(script_dir: Path | None = None) -> Path:
-    override = os.getenv("H3_TELA_BUNDLED_ARCHIVE", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    root = (script_dir or Path(__file__).resolve().parents[1]).resolve()
-    return root / TELA_BUNDLED_ARCHIVE_RELPATH
-
-
-def bundled_tela_archive_is_available(
-    runtime: RuntimeConfig,
-    *,
-    system_name: str | None = None,
-    machine: str | None = None,
-) -> bool:
-    try:
-        if tela_platform_key(system_name, machine) != "linux-x86_64":
-            return False
-    except RuntimeError:
-        return False
-    override = os.getenv("H3_TELA_BUNDLED_ARCHIVE", "").strip()
-    if override:
-        return Path(override).expanduser().is_file()
-    script_dir = getattr(runtime, "script_dir", None)
-    if script_dir is None:
-        return False
-    return bundled_tela_archive_path(script_dir).is_file()
-
-
-def _python_nvidia_lib_dirs() -> list[Path]:
-    """Locate CUDA 13 shared-library directories inside the active Python environment (`nvidia/cu13/lib`, etc.)."""
-    if os.name != "posix":
-        return []
-    candidates: list[Path] = []
-    seen: set[Path] = set()
-    roots: list[Path] = []
-    for getter in (site.getsitepackages, lambda: [site.getusersitepackages()]):
-        try:
-            for entry in getter():
-                if entry:
-                    roots.append(Path(entry) / "nvidia")
-        except Exception:
-            pass
-    roots.append(
-        Path(sys.prefix)
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-        / "nvidia"
-    )
-    for entry in sys.path:
-        if entry:
-            roots.append(Path(entry) / "nvidia")
-    for nv_root in roots:
-        if not nv_root.is_dir():
-            continue
-        for lib_dir in sorted(nv_root.rglob("lib")):
-            if not lib_dir.is_dir():
-                continue
-            resolved = lib_dir.resolve()
-            if resolved not in seen and any(lib_dir.glob("lib*.so*")):
-                seen.add(resolved)
-                candidates.append(resolved)
-    for sys_cuda in (Path("/usr/local/cuda-13.0/lib64"), Path("/usr/local/cuda/lib64")):
-        if sys_cuda.is_dir() and any(sys_cuda.glob("libcudart.so.13*")):
-            resolved = sys_cuda.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                candidates.append(resolved)
-    return candidates
-
-
-def _link_cuda13_runtime_libs(tela_dir: Path) -> None:
-    """Symlink `libcudart.so.13` and `libcublasLt.so.13` into `<tela_dir>/lib` for `$ORIGIN/../lib` RPATH lookup."""
-    if os.name != "posix":
-        return
-    lib_dir = Path(tela_dir) / "lib"
-    if not lib_dir.is_dir():
-        return
-    wanted_prefixes = ("libcudart.so.13", "libcublasLt.so.13", "libcublas.so.13", "libnvJitLink.so.13")
-    # Clean up any stale broken symlinks from relocated virtualenvs before re-linking.
-    for existing in list(lib_dir.iterdir()):
-        if existing.is_symlink() and not existing.exists():
-            existing.unlink(missing_ok=True)
-    for src_dir in _python_nvidia_lib_dirs():
-        for candidate in sorted(src_dir.iterdir()):
-            if not candidate.name.startswith(wanted_prefixes):
-                continue
-            dest = lib_dir / candidate.name
-            if dest.exists() or dest.is_symlink():
-                continue
-            try:
-                dest.symlink_to(candidate.resolve())
-            except OSError:
-                pass
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def tela_install_is_ready(tela_dir: Path, *, binary_override: str = "") -> bool:
-    override = str(binary_override or os.getenv("H3_TELA_BIN", "")).strip()
-    if override:
-        return Path(override).expanduser().is_file()
-    binary = tela_binary_path(tela_dir)
-    if not binary.is_file():
-        return False
-    marker = Path(tela_dir) / TELA_READY_MARKER
-    if not marker.is_file():
-        # Accept an externally built/installed binary under <tela_dir>/bin/tela.
-        _link_cuda13_runtime_libs(tela_dir)
-        return True
-    try:
-        recorded = marker.read_text(encoding="utf-8").strip()
-        expected_sha = os.getenv("H3_TELA_BUNDLED_SHA256", TELA_BUNDLED_ARCHIVE_SHA256).strip().lower()
-        valid = {
-            tela_fingerprint("linux-x86_64", mode="bundled", archive_sha256=expected_sha),
-            tela_fingerprint(mode="source"),
-            tela_fingerprint(mode="prebuilt"),
-        }
-        if recorded in valid:
-            _link_cuda13_runtime_libs(tela_dir)
-            return True
-        return False
-    except (OSError, RuntimeError):
-        return binary.is_file()
-
-
-def apply_tela_serve_ref_grant_patch(source_root: Path) -> bool:
-    """Patch legacy `serve/http.cpp` if upstream lacks `DecodedRefs::reserve_and_back` (pre-v0.6.2)."""
-    serve_cuda_cpp = Path(source_root) / "native" / "apps" / "tela" / "serve_cuda.cpp"
-    if serve_cuda_cpp.is_file() and "reserve_and_back(" in serve_cuda_cpp.read_text(encoding="utf-8"):
-        return False
-    http_cpp = Path(source_root) / "native" / "apps" / "tela" / "serve" / "http.cpp"
-    text = http_cpp.read_text(encoding="utf-8")
-    patched_marker = "LoadedRefs loaded = load_render_refs(eager_refs, job.frames, ref_fps);"
-    if patched_marker in text:
-        return False
-    target = (
-        "  if (est_ref_bytes > 0) {\n"
-        "    try {\n"
-        "      ref_grant = cuda::reserve_host_ram(est_ref_bytes);\n"
-        "    } catch (const admission::Exhausted& ex) {\n"
-        '      throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");\n'
-        "    }\n"
-        "    ref_grant.back([&] { media = load_render_refs(eager_refs, job.frames, ref_fps); });\n"
-        "  }"
-    )
-    replacement = (
-        "  if (est_ref_bytes > 0) {\n"
-        "    admission::Ledger::Grant pending;\n"
-        "    try {\n"
-        "      pending = cuda::reserve_host_ram(est_ref_bytes);\n"
-        "    } catch (const admission::Exhausted& ex) {\n"
-        '      throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");\n'
-        "    }\n"
-        "    LoadedRefs loaded = load_render_refs(eager_refs, job.frames, ref_fps);\n"
-        "    pending.back([&] { media = std::move(loaded); });\n"
-        "    ref_grant = std::move(pending);\n"
-        "  }"
-    )
-    if target not in text:
-        raise RuntimeError(f"Expected ref_grant.back block not found in {http_cpp}")
-    http_cpp.write_text(text.replace(target, replacement, 1), encoding="utf-8")
-    return True
-
-
-def _cmake_supports_tela() -> tuple[str, str] | None:
-    """Return `(cmake_path, nvcc_path)` when local toolchain can build Tela `sm_120` from source."""
-    cmake = shutil.which("cmake")
-    if not cmake:
-        return None
-    nvcc = shutil.which("nvcc")
-    if not nvcc and Path("/usr/local/cuda/bin/nvcc").is_file():
-        nvcc = "/usr/local/cuda/bin/nvcc"
-    if not nvcc:
-        return None
-    try:
-        out = subprocess.check_output([cmake, "--version"], text=True, timeout=10)
-        first = out.splitlines()[0]
-        match = re.search(r"(\d+)\.(\d+)", first)
-        if not match:
-            return None
-        major, minor = int(match.group(1)), int(match.group(2))
-        if (major, minor) < (3, 28):
-            return None
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return None
-    return cmake, nvcc
-
-
-def _extract_release_archive(archive_path: Path, dest_dir: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="h3-tela-extract-") as tmp_str:
-        tmp = Path(tmp_str)
-        if archive_path.suffix.lower() == ".zip":
-            with zipfile.ZipFile(archive_path) as zf:
-                zf.extractall(tmp)
-        else:
-            with tarfile.open(archive_path, "r:*") as tf:
-                try:
-                    tf.extractall(tmp, filter="data")
-                except TypeError:
-                    tf.extractall(tmp)
-        entries = [entry for entry in tmp.iterdir() if entry.name != "__MACOSX"]
-        source_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        for item in source_root.iterdir():
-            target = dest_dir / item.name
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
-            elif target.exists() or target.is_symlink():
-                target.unlink()
-            shutil.move(str(item), str(target))
-
-
-def prepare_tela_runtime(
-    runtime: RuntimeConfig,
-    *,
-    binary_override: str = "",
-    log: Callable[[str], None] = lambda msg: print(f"[tela] {msg}", flush=True),
-    force: bool = False,
-) -> Path:
-    """Ensure the Tela binary is installed under `<script_dir>/h3/tela/bin/tela` (or `$H3_TELA_DIR`).
-
-    Priority in default `auto` mode:
-      1. Bundled repository `.tar.gz` (`vendor/tela/tela-v0.6.1-patched-sm120-linux-x86_64.tar.gz`)
-         verified by SHA-256 — instant (<0.5 s), zero compilation, zero external network download,
-         portable across Colab (Ubuntu 22.04), Modal (Ubuntu 24.04), and standalone RTX PRO 6000.
-      2. Local C++/CUDA `sm_120` source build from pinned `TELA_REF` with the `http.cpp` RAII fix.
-      3. Pinned upstream GitHub release archive fallback.
-    """
-    override = str(binary_override or os.getenv("H3_TELA_BIN", "")).strip()
-    if override:
-        candidate = Path(override).expanduser().resolve()
-        if not candidate.is_file():
-            raise H3Error(f"Configured Tela binary not found: {candidate}")
-        return candidate
-
-    tela_dir = default_tela_dir(runtime.script_dir)
-    if not force and tela_install_is_ready(tela_dir):
-        return tela_binary_path(tela_dir)
-
-    tela_dir.parent.mkdir(parents=True, exist_ok=True)
-    with worker_env.setup_lock(tela_dir.parent / f".{tela_dir.name}.lock"):
-        if not force and tela_install_is_ready(tela_dir):
-            return tela_binary_path(tela_dir)
-
-        install_mode = os.getenv("H3_TELA_INSTALL_MODE", "auto").strip().lower()
-        marker = tela_dir / TELA_READY_MARKER
-        marker.unlink(missing_ok=True)
-
-        if install_mode in {"auto", "bundled"}:
-            if bundled_tela_archive_is_available(runtime):
-                archive = bundled_tela_archive_path(getattr(runtime, "script_dir", None))
-                expected_sha = os.getenv("H3_TELA_BUNDLED_SHA256", TELA_BUNDLED_ARCHIVE_SHA256).strip().lower()
-                actual_sha = _sha256_file(archive)
-                if expected_sha and expected_sha != "skip" and actual_sha != expected_sha:
-                    raise H3Error(
-                        f"Bundled Tela archive SHA-256 mismatch for {archive}: "
-                        f"expected {expected_sha}, got {actual_sha}"
-                    )
-                log(f"Extracting bundled patched sm_120 Tela runtime from {archive.name}…")
-                try:
-                    _extract_release_archive(archive, tela_dir)
-                except Exception as exc:
-                    raise H3Error(f"Failed to extract bundled Tela archive {archive}: {exc}") from exc
-                binary = tela_binary_path(tela_dir)
-                if not binary.is_file():
-                    raise H3Error(f"Bundled Tela archive extracted without expected binary at {binary}.")
-                if os.name == "posix":
-                    binary.chmod(binary.stat().st_mode | 0o755)
-                _link_cuda13_runtime_libs(tela_dir)
-                marker.write_text(
-                    tela_fingerprint("linux-x86_64", TELA_VERSION, mode="bundled", archive_sha256=actual_sha),
-                    encoding="utf-8",
-                )
-                log(f"Bundled Tela {TELA_VERSION} (sm_120) ready at {binary}.")
-                return binary
-            if install_mode == "bundled":
-                raise H3Error(
-                    f"H3_TELA_INSTALL_MODE=bundled requested, but bundled archive is unavailable at "
-                    f"{bundled_tela_archive_path(getattr(runtime, 'script_dir', None))}"
-                )
-
-        toolchain = None if install_mode == "prebuilt" else _cmake_supports_tela()
-
-        if toolchain is not None:
-            cmake_bin, nvcc_bin = toolchain
-            try:
-                with tempfile.TemporaryDirectory(prefix="h3-tela-src-") as tmp_str:
-                    tmp_root = Path(tmp_str)
-                    src_dir = tmp_root / "src"
-                    build_dir = tmp_root / "build"
-                    log(f"Building patched Tela ({TELA_REF[:12]}) for sm_120…")
-                    env = dict(os.environ)
-                    env["GIT_TERMINAL_PROMPT"] = "0"
-                    cuda_bin = str(Path(nvcc_bin).parent)
-                    env["PATH"] = f"{cuda_bin}{os.pathsep}{env.get('PATH', '')}"
-                    subprocess.run(["git", "init", "-q", str(src_dir)], check=True, env=env, timeout=30)
-                    subprocess.run(["git", "-C", str(src_dir), "remote", "add", "origin", TELA_REPO], check=True, env=env, timeout=30)
-                    subprocess.run(
-                        ["git", "-C", str(src_dir), "fetch", "--depth", "1", "origin", TELA_REF],
-                        check=True,
-                        env=env,
-                        timeout=300,
-                    )
-                    subprocess.run(
-                        ["git", "-C", str(src_dir), "checkout", "--detach", "FETCH_HEAD"],
-                        check=True,
-                        env=env,
-                        timeout=60,
-                    )
-                    apply_tela_serve_ref_grant_patch(src_dir)
-                    cg_args: list[str] = []
-                    cg_script = src_dir / "scripts" / "build_codec_gazer.sh"
-                    if os.name == "posix" and cg_script.is_file() and shutil.which("patch") and shutil.which("make"):
-                        cg_prefix = tmp_root / "codec_gazer"
-                        log("Building patched FFmpeg 5.1 codec_gazer for Tela CodecOPSD…")
-                        subprocess.run(
-                            ["bash", str(cg_script), str(cg_prefix)],
-                            check=True,
-                            env=env,
-                            timeout=600,
-                        )
-                        cg_args.append(f"-DTELA_CODEC_GAZER_ROOT={cg_prefix}")
-                    cmake_args = [
-                        cmake_bin,
-                        "-S",
-                        str(src_dir / "native"),
-                        "-B",
-                        str(build_dir),
-                        "-DCMAKE_BUILD_TYPE=Release",
-                        f"-DCMAKE_CUDA_COMPILER={nvcc_bin}",
-                        "-DCMAKE_CUDA_ARCHITECTURES=120",
-                        "-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib",
-                        "-DTELA_TESTS=OFF",
-                        "-DTELA_ROOFLINE_BENCH=OFF",
-                        *cg_args,
-                    ]
-                    if shutil.which("ninja"):
-                        cmake_args.extend(["-G", "Ninja"])
-                    subprocess.run(cmake_args, check=True, env=env, timeout=300)
-                    jobs = str(max(1, os.cpu_count() or 4))
-                    subprocess.run(
-                        [cmake_bin, "--build", str(build_dir), "--parallel", jobs],
-                        check=True,
-                        env=env,
-                        timeout=1800,
-                    )
-                    tela_dir.mkdir(parents=True, exist_ok=True)
-                    subprocess.run(
-                        [cmake_bin, "--install", str(build_dir), "--prefix", str(tela_dir)],
-                        check=True,
-                        env=env,
-                        timeout=120,
-                    )
-                binary = tela_binary_path(tela_dir)
-                if not binary.is_file():
-                    raise RuntimeError(f"Tela source build finished without binary at {binary}")
-                _link_cuda13_runtime_libs(tela_dir)
-                marker.write_text(tela_fingerprint(mode="source"), encoding="utf-8")
-                log(f"Patched Tela ready at {binary}.")
-                return binary
-            except Exception as exc:
-                if install_mode == "source":
-                    raise H3Error(f"Failed to build Tela from source: {exc}") from exc
-                log(f"Tela source build failed ({exc}); falling back to pinned {TELA_VERSION} release archive…")
-
-        platform_key = tela_platform_key()
-        url = tela_release_url(platform_key, TELA_VERSION)
-        suffix = ".zip" if url.endswith(".zip") else ".tar.gz"
-        log(f"Downloading Tela {TELA_VERSION} ({platform_key}) from {url}…")
-        with tempfile.NamedTemporaryFile(prefix="h3-tela-", suffix=suffix, delete=False) as tmp_file:
-            archive_path = Path(tmp_file.name)
-        try:
-            req = UrlRequest(url, headers={"User-Agent": "minimax-h3"})
-            with urlopen(req, timeout=300) as resp, archive_path.open("wb") as out:
-                shutil.copyfileobj(resp, out)
-            _extract_release_archive(archive_path, tela_dir)
-        except Exception as exc:
-            raise H3Error(
-                f"Could not download/extract Tela {TELA_VERSION} ({platform_key}): {exc}"
-            ) from exc
-        finally:
-            archive_path.unlink(missing_ok=True)
-
-        binary = tela_binary_path(tela_dir)
-        if not binary.is_file():
-            # Some release tarballs place `tela` at top-level rather than `bin/tela`.
-            top_binary = tela_dir / binary.name
-            if top_binary.is_file():
-                binary.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(top_binary), str(binary))
-        if not binary.is_file():
-            raise H3Error(f"Tela archive extracted without expected binary at {binary}.")
-        if os.name == "posix":
-            binary.chmod(binary.stat().st_mode | 0o755)
-        _link_cuda13_runtime_libs(tela_dir)
-        marker.write_text(tela_fingerprint(platform_key, TELA_VERSION, mode="prebuilt"), encoding="utf-8")
-        log(f"Tela {TELA_VERSION} ready at {binary}.")
-        return binary
 
 
 def _backend_settings_path(runtime: RuntimeConfig | None = None) -> Path | None:
@@ -749,47 +306,6 @@ def backend_routing_context(runtime: RuntimeConfig, *, env: Mapping[str, str] | 
     return BackendRoutingContext(mode, hardware, _routing_enabled(mode, hardware, env))
 
 
-def _storyboard_has_continuation(storyboard: Any) -> bool:
-    return storyboard is not None and any(
-        getattr(storyboard, attr, None)
-        for attr in (
-            "continuation_source",
-            "continuation_stage_source",
-            "continuation_video",
-            "tela_continuation_video",
-        )
-    )
-
-
-def resolve_storyboard_extend_video(
-    storyboard: Any,
-    runtime: RuntimeConfig,
-) -> tuple[Path, int] | None:
-    """Return `(resolved_video_path, overlap_frames)` when `storyboard` continues a previous clip."""
-    if not _storyboard_has_continuation(storyboard):
-        return None
-    overlap = max(1, int(getattr(storyboard, "continuation_frames", 39) or 39))
-    raw_tela = getattr(storyboard, "tela_continuation_video", None)
-    raw_staged = getattr(storyboard, "continuation_video", None)
-    raw = str(raw_tela or raw_staged or "").strip()
-    if not raw:
-        return None
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        return candidate, overlap
-    input_dir = getattr(runtime, "input_dir", None)
-    if input_dir is not None:
-        in_cand = Path(input_dir) / candidate
-        if in_cand.is_file() or not raw_tela:
-            return in_cand.resolve(), overlap
-    output_dir = getattr(runtime, "output_dir", None) or getattr(runtime, "outputs_dir", None)
-    if output_dir is not None:
-        out_cand = Path(output_dir) / candidate
-        if out_cand.is_file():
-            return out_cand.resolve(), overlap
-    return candidate.resolve(), overlap
-
-
 def can_route_to_tela(
     request: Any,
     runtime: RuntimeConfig,
@@ -858,248 +374,6 @@ def can_route_upscaler_to_tela(
     return False, f"{option} uses ComfyUI"
 
 
-def _tela_compatible(request, runtime, requested_values, storyboard, remake) -> tuple[bool, str]:
-    if remake is not None:
-        from h3_app.remake.model import SINGLE_WINDOW_MAX_FRAMES
-
-        if not getattr(remake, "pictures", ()):
-            return False, "Viggle Remake requires at least one reference picture"
-        has_active_pins = any(pin is not None for pin in getattr(remake, "pins", ()))
-        if int(getattr(remake, "frames", 0) or 0) > SINGLE_WINDOW_MAX_FRAMES and has_active_pins:
-            return False, "Viggle Remake pinned multi-window (>345 frames) uses ComfyUI"
-    if _storyboard_has_continuation(storyboard):
-        extend_info = resolve_storyboard_extend_video(storyboard, runtime)
-        if extend_info is None:
-            return False, "Latent-only scene continuation without source video uses ComfyUI"
-        _, overlap = extend_info
-        target_frames = frame_length(request.output.duration)
-        if overlap >= target_frames:
-            return False, f"Overlap ({overlap} frames) must be shorter than scene length ({target_frames} frames)"
-
-    fmt = normalize_result_format(request.output.result_format)
-    if fmt not in {"Video", "Audio"}:
-        return False, f"Result format {fmt} uses ComfyUI"
-
-    if bool(request.finishing.temporal_latent_upscale):
-        return False, "Temporal 4x latent upscaler uses ComfyUI"
-
-    upscale_method = resolve_h3_latent_upscale_method(request.finishing.latent_upscale_method)
-    if upscale_method in H3_REGENERATE_MODELS:
-        return False, "H3 Regenerate 2K refiner uses ComfyUI"
-
-    if is_baked_turbo_profile(request.sampling.model_profile):
-        return False, f"{request.sampling.model_profile} uses hybrid weights in ComfyUI"
-
-    if (
-        str(request.sampling.text_encoder) in QWEN35_H3_ENCODERS
-        or str(request.sampling.text_encoder) in QWEN35_H3_FILENAMES
-    ):
-        return False, "Qwen3.5 9B projection encoder uses ComfyUI"
-
-    voice_refs = active_fl2va_voice_references(
-        request.media.mode,
-        request.media.fl2va_audio_1,
-        request.media.fl2va_audio_2,
-        request.media.fl2va_audio_3,
-    )
-    if voice_refs:
-        return False, "FL2VA hybrid voice reference injection uses ComfyUI"
-
-    gen_mode = str(request.sampling.generation_mode).strip().lower()
-    turbo_variant = normalize_turbo_variant(request.sampling.turbo_variant)
-    if gen_mode == "turbo" and turbo_variant == LARRY_TURBO:
-        return False, "Larry v4-600 EMA custom sampler uses ComfyUI"
-
-    raw_refine = str(request.finishing.latent_upscale_refine_lora or SAME_REFINEMENT_LORA).strip()
-    norm_refine = (
-        SAME_REFINEMENT_LORA
-        if raw_refine in {"", SAME_REFINEMENT_LORA}
-        else normalize_turbo_variant(raw_refine)
-    )
-    allowed_refine = {SAME_REFINEMENT_LORA, turbo_variant}
-    if bool(request.finishing.latent_upscale) and norm_refine not in allowed_refine:
-        return False, f"Cross-adapter Stage-2 refinement LoRA ({raw_refine}) uses ComfyUI"
-
-    return True, "Eligible for Tela sidecar"
-
-
-def describe_tela_adaptations(
-    request: Any,
-    *,
-    requested_values: Mapping[str, Any] | None = None,
-    storyboard: Any = None,
-) -> list[str]:
-    """Human-readable list of automatic Tela parameter adaptations for `request`."""
-    notes: list[str] = []
-    if _storyboard_has_continuation(storyboard):
-        overlap = max(1, int(getattr(storyboard, "continuation_frames", 39) or 39))
-        notes.append(f"Continues previous scene via Tela --extend ({overlap}f overlap)")
-    profile_label = str(request.sampling.model_profile).strip()
-    if profile_label in {"Quality", "Speed"}:
-        notes.append(f"{profile_label} base → Official INT8 ConvRot DiT")
-    if bool(request.output.use_trt_vae):
-        notes.append("TensorRT VAE → Official INT8 Video VAE")
-    elif bool(request.output.use_lynnreal_vae):
-        notes.append("LynnReal INT8 VAE → Official INT8 Video VAE")
-    elif str(request.output.lightvae_decoder).strip().lower() not in {"", "none"}:
-        notes.append("LightVAE decoder → Official INT8 Video VAE")
-    elif bool(request.output.use_crisp_vae):
-        notes.append("CrispVAE → Official INT8 Video VAE")
-    if bool(request.finishing.latent_upscale) and str(request.finishing.latent_upscaler_model).strip() == "Quality (FP32)":
-        notes.append("Latent upscaler → Balanced (BF16)")
-    return notes
-
-
-def _profile_key_from_label(profile_label: str) -> str:
-    raw = str(profile_label or "").strip().lower()
-    if raw in PROFILE_MODEL_KEYS:
-        return raw
-    for key, label in PROFILE_LABELS.items():
-        if label.strip().lower() == raw:
-            return key
-    return "quality"
-
-
-def _request_has_visual_refs(request: Any, requested_values: Mapping[str, Any] | None = None) -> bool:
-    media = getattr(request, "media", None)
-    if media is not None:
-        for index in range(1, 10):
-            if getattr(media, f"ref_image_{index}", None):
-                return True
-        for index in range(1, 4):
-            if getattr(media, f"ref_video_{index}", None):
-                return True
-    if requested_values:
-        for index in range(1, 10):
-            if requested_values.get(f"ref_image_{index}"):
-                return True
-        for index in range(1, 4):
-            if requested_values.get(f"ref_video_{index}"):
-                return True
-    return False
-
-
-def _turbo_lora_filename(variant: str, *, is_ref: bool) -> str | None:
-    spec = TURBO_SETTINGS.get(normalize_turbo_variant(variant))
-    if spec is None or spec.builtin:
-        return None
-    attr = spec.ref_lora_attr if is_ref else spec.lora_attr
-    if not attr:
-        return None
-    model_spec = MODEL_SPECS.get(attr)
-    if model_spec is None and attr == "larry_turbo_ref_lora":
-        model_spec = MODEL_SPECS.get("larry_turbo_lora")
-    return model_spec.local_name if model_spec is not None else None
-
-
-def resolve_effective_execution(
-    request: Any,
-    *,
-    active_backend: str,
-    blocked: bool = False,
-    requested_values: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Resolve the actual base checkpoint, LoRAs, sampler/steps, and field overrides for UI display."""
-    use_tela = active_backend == H3_BACKEND_TELA and not blocked
-    mode = str(getattr(request.media, "mode", "Text to video")).strip()
-    is_ref = mode == "Reference media"
-    fmt = normalize_result_format(getattr(request.output, "result_format", "Video"))
-    profile_label = str(request.sampling.model_profile).strip()
-    profile_key = _profile_key_from_label(profile_label)
-
-    if use_tela:
-        ckpt_key, dit_quant = resolve_tela_checkpoint_key(profile_key, mode)
-        model_overridden = profile_key in {"quality", "speed"}
-        model_label = (
-            f"Official INT8 ConvRot ({'Ref2VA' if is_ref else 'FL2VA'})"
-            if model_overridden
-            else PROFILE_LABELS.get(profile_key, profile_label)
-        )
-    else:
-        fl2va_key, ref2va_key = PROFILE_MODEL_KEYS.get(profile_key, PROFILE_MODEL_KEYS["quality"])
-        ckpt_key = ref2va_key if is_ref else fl2va_key
-        dit_quant = "bf16" if profile_key == "original" else "int8" if "int8" in ckpt_key else "nvfp4"
-        model_overridden = False
-        model_label = PROFILE_LABELS.get(profile_key, profile_label)
-
-    model_spec = MODEL_SPECS.get(ckpt_key)
-    model_file = model_spec.local_name if model_spec is not None else ckpt_key
-
-    gen_mode = str(request.sampling.generation_mode).strip()
-    is_turbo = gen_mode.lower() == "turbo" or is_baked_turbo_profile(profile_label)
-    effective_turbo = normalize_turbo_variant(request.sampling.turbo_variant)
-    turbo_overridden = False
-
-    loras: list[dict[str, Any]] = []
-    if is_turbo:
-        if is_baked_turbo_profile(profile_label) or effective_turbo == BUILTIN_TURBO:
-            pass
-        else:
-            lora_file = _turbo_lora_filename(effective_turbo, is_ref=is_ref)
-            if lora_file:
-                loras.append({
-                    "role": "Turbo",
-                    "label": effective_turbo,
-                    "file": lora_file,
-                    "overridden": turbo_overridden,
-                })
-    if profile_key == "singularity_r32" and is_ref:
-        loras.append({
-            "role": "Base LoRA",
-            "label": "Singularity V3 R32",
-            "file": MODEL_SPECS["singularity_v3_r32_lora"].local_name,
-            "overridden": False,
-        })
-    if is_ref and bool(getattr(request.sampling, "codecopsd", False)) and _request_has_visual_refs(request, requested_values):
-        loras.append({
-            "role": "Ref pruning",
-            "label": "CodecOPSD Ref2VA",
-            "file": MODEL_SPECS["codecopsd_ref2va_v1_lora"].local_name,
-            "overridden": False,
-        })
-    silent_strength = float(getattr(request.sampling, "silent_acting_strength", 0.0) or 0.0)
-    if bool(getattr(request.sampling, "silent_acting", False)) and silent_strength != 0.0 and fmt != "Image":
-        loras.append({
-            "role": "Facial motion",
-            "label": f"Silent Acting ({silent_strength:g})",
-            "file": MODEL_SPECS["silent_acting_lora"].local_name,
-            "overridden": False,
-        })
-
-    effective_steps = int(request.sampling.steps)
-    effective_sampler = "LCM" if (is_turbo and effective_turbo == PIKA_FLEX) else "Euler"
-    effective_scheduler = str(request.sampling.scheduler)
-
-    field_overrides: dict[str, str] = {}
-    if use_tela:
-        if model_overridden:
-            field_overrides["model_profile"] = f"Tela uses Official INT8 ConvRot ({model_file})"
-        if (
-            bool(request.output.use_trt_vae)
-            or bool(request.output.use_lynnreal_vae)
-            or str(request.output.lightvae_decoder).strip().lower() not in {"", "none"}
-            or bool(request.output.use_crisp_vae)
-        ):
-            field_overrides["video_decoder"] = "Tela uses Official INT8 Video VAE"
-        if bool(request.finishing.latent_upscale) and str(request.finishing.latent_upscaler_model).strip() == "Quality (FP32)":
-            field_overrides["latent_upscaler_model"] = "Tela uses Balanced (BF16)"
-
-    return {
-        "backend": H3_BACKEND_TELA if use_tela else H3_BACKEND_COMFYUI,
-        "model_label": model_label,
-        "model_file": model_file,
-        "model_quant": dit_quant,
-        "model_overridden": model_overridden,
-        "loras": loras,
-        "turbo_variant": effective_turbo if is_turbo else None,
-        "turbo_overridden": turbo_overridden,
-        "steps": effective_steps,
-        "sampler": effective_sampler,
-        "scheduler": effective_scheduler,
-        "field_overrides": field_overrides,
-    }
-
-
 def describe_h3_backend_routing(
     request: Any,
     runtime: RuntimeConfig,
@@ -1152,70 +426,6 @@ def describe_h3_backend_routing(
         "effective": effective,
         "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
     }
-
-
-def resolve_tela_checkpoint_key(profile_key: str, mode: str) -> tuple[str, str]:
-    """Map an H3 `profile_key` and task `mode` to `(model_spec_key, dit_quant)` for Tela."""
-    is_ref = str(mode).strip() == "Reference media"
-    key = str(profile_key).strip().lower()
-    if key == "original":
-        return ("original_ref2va" if is_ref else "original_fl2va"), "bf16"
-    if key == "singularity":
-        return ("singularity_ref2va" if is_ref else "singularity_fl2va"), "int8"
-    if key == "singularity_v2":
-        return ("singularity_v2_ref2va" if is_ref else "singularity_v2_fl2va"), "int8"
-    if key == "singularity_v3":
-        return ("singularity_v3_ref2va" if is_ref else "singularity_v3_fl2va"), "int8"
-    if key == "singularity_r32":
-        return "singularity_r32_base", "int8"
-    # Both `quality` (Balanced) and `speed` (Fast) use Comfy-Org INT8 ConvRot on Tela
-    # because lilcheaty's comfy-kitchen NVFP4 U8 packing is incompatible with Tela.
-    return ("singularity_r32_base" if is_ref else "official_fl2va_int8"), "int8"
-
-
-def resolve_tela_text_quant(text_encoder_choice: str) -> str:
-    label = str(text_encoder_choice).strip()
-    if label == "BF16":
-        return "bf16"
-    if label == "INT8 ConvRot":
-        return "int8"
-    return "nvfp4a8"
-
-
-def resolve_tela_video_vae_keys(output_settings: Any) -> tuple[str, str | None, str]:
-    """Return `(video_vae_spec_key, video_vae_decode_spec_key, vae_dec_quant)` for Tela."""
-    if bool(getattr(output_settings, "use_sol_vae", False)):
-        # Sol INT8 is decoder-only; pair with official INT8 video VAE for frame/video encoding.
-        return "video_vae_int8", "video_vae_sol_int8", "int8"
-    lightvae = str(getattr(output_settings, "lightvae_decoder", "none") or "none").strip().lower()
-    if (
-        bool(getattr(output_settings, "use_crisp_vae", False))
-        or bool(getattr(output_settings, "use_int8_vae", False))
-        or bool(getattr(output_settings, "use_trt_vae", False))
-        or bool(getattr(output_settings, "use_lynnreal_vae", False))
-        or lightvae not in {"", "none"}
-    ):
-        return "video_vae_int8", None, "int8"
-    return "video_vae", None, "fp16"
-
-
-def resolve_tela_latent_upscaler_choice(model_choice: str) -> str:
-    """Tela requires `.safetensors` latent upscaler weights; map `.pth` FP32 to Balanced BF16."""
-    if str(model_choice).strip() == "Fast (FP16)":
-        return "Fast (FP16)"
-    return "Balanced (BF16)"
-
-
-def compute_stage2_denoise(*, use_pika: bool, steps: int, refine_steps: int, video_shift: float = 12.0) -> float:
-    """Compute Stage-2 starting sigma (`:denoise=<d>`) matching ComfyUI `SplitSigmas`."""
-    if use_pika:
-        idx = max(0, min(len(_PIKA_KNOTS) - 2, len(_PIKA_KNOTS) - 1 - int(refine_steps)))
-        return round(float(_PIKA_KNOTS[idx]), 6)
-    total = max(2, int(steps))
-    rem = max(1, min(total - 1, int(refine_steps)))
-    t = float(rem) / float(total)
-    shifted = (video_shift * t) / (1.0 + (video_shift - 1.0) * t)
-    return round(max(0.05, min(0.99, shifted)), 6)
 
 
 @dataclass(frozen=True)
@@ -1809,62 +1019,29 @@ def release_comfy_vram_for_tela(
     timeout: float = 60.0,
 ) -> None:
     """Enforce exclusive VRAM handoff before Tela loads weights onto GPU 0 (no co-residency)."""
+    from h3_app.llm.basalt import sleep_basalt_server
+
     if unload_prompt_rewriter is not None:
-        try:
-            unload_prompt_rewriter()
-        except Exception:
-            pass
-    gpu_runtime.release_local_gpu_workers(keep="tela")
-
-    try:
-        from h3_app.llm.basalt import sleep_basalt_server
-
-        sleep_basalt_server()
-    except Exception:
-        pass
+        unload_prompt_rewriter()
+    gpu_runtime.release_local_gpu_workers(keep="tela", strict=True)
+    sleep_basalt_server()
 
     if not comfy_enabled():
         return
 
-    # Probe ComfyUI quickly first: if ComfyUI is not running at all, it holds 0 VRAM.
-    try:
-        probe = requests.get(f"{runtime.comfy_url}/system_stats", timeout=2.0)
-        if not probe.ok:
-            return
-        devices = probe.json().get("devices") or []
-        gpu_devices = [d for d in devices if d.get("type") != "cpu"]
-        if gpu_devices and all(int(d.get("torch_vram_total", 0)) <= 64 * 2**20 for d in gpu_devices):
-            return
-    except (requests.RequestException, ValueError, TypeError, KeyError):
-        return
+    from .comfy import ComfyClient, verified_release
 
+    client = ComfyClient(runtime.comfy_url, runtime.request_timeout)
     with _RELEASER_LOCK:
         releaser = _COMFY_VRAM_RELEASER
-    if releaser is not None:
-        releaser()
-        return
 
-    # Standalone fallback when running outside `h3_ui.application`: call ComfyUI `/free` directly.
-    requests.post(
-        f"{runtime.comfy_url}/free",
-        json={"unload_models": True, "free_memory": True},
-        timeout=min(10.0, runtime.request_timeout),
-    )
-    deadline = time.monotonic() + timeout
-    cleared = 0
-    while time.monotonic() < deadline:
-        check_cancelled()
-        try:
-            stats = requests.get(f"{runtime.comfy_url}/system_stats", timeout=3.0).json()
-            gpu_devices = [d for d in (stats.get("devices") or []) if d.get("type") != "cpu"]
-            reserved = [int(d["torch_vram_total"]) for d in gpu_devices]
-            cleared = cleared + 1 if all(val <= 256 * 2**20 for val in reserved) else 0
-            if cleared >= 2:
-                return
-        except (requests.RequestException, ValueError, TypeError, KeyError):
-            cleared = 0
-        time.sleep(0.5)
-    raise H3Error(f"ComfyUI VRAM release did not complete within {timeout:g}s before starting Tela.")
+    def unload(*, timeout):
+        client.post("/api/free", json={"unload_models": True, "free_memory": True}, timeout=timeout)
+
+    if releaser is not None:
+        releaser(timeout)
+    else:
+        verified_release(client.get, unload, check_cancelled, timeout=timeout, fast_path=True)
 
 
 class contextlib_null:
@@ -2042,22 +1219,39 @@ class ManagedTelaServer:
                 + (f"\n{tail}" if tail else "")
             )
 
-    def free_vram(self) -> bool:
-        """Unload all Tela GPU weights via `POST /free`, falling back to `stop()` if busy/unreachable."""
+    def idle_action(self, action: str) -> str:
         with self._lock:
             if not self.running():
-                return False
+                return "idle"
             info = self.health(timeout=1.0)
-            if info is not None and not info.get("vram_loaded", True) and not info.get("jobs_in_progress", 0):
-                return False
+            if not info or info.get("jobs_in_progress") is None:
+                return "unavailable"
+            if info["jobs_in_progress"] or info.get("jobs_queued"):
+                return "busy"
+            if action == "stop":
+                proc = self.process
+                if not self.stop():
+                    return "idle"
+                return "ok" if proc.poll() is not None else "unavailable"
+            if action != "free":
+                raise ValueError(action)
+            if info.get("vram_loaded") is False:
+                return "idle"
             try:
-                resp = self._session.post(f"{self.base_url}/free", json={}, timeout=30.0)
-                if resp.ok:
-                    return True
+                response = self._session.post(f"{self.base_url}/free", json={}, timeout=30.0)
+                if response.status_code == 409:
+                    return "busy"
+                if response.ok:
+                    return "ok"
             except requests.RequestException:
                 pass
-            self.stop()
-            return True
+            return "unavailable"
+
+    def free_vram(self) -> bool:
+        result = self.idle_action("free")
+        if result in {"busy", "unavailable"}:
+            raise H3Error(f"Tela VRAM release {result}. Retry when the sidecar is idle.")
+        return result == "ok"
 
     def stop(self) -> bool:
         """Terminate the managed `tela serve` process and release all VRAM and host RAM."""
@@ -2468,7 +1662,9 @@ _TELA_LOCK = threading.Lock()
 def _on_gpu_claim(family: str) -> None:
     """Release Tela VRAM whenever a non-H3 GPU job or explicit unload claims the GPU."""
     if family == "unload":
-        stop_tela_server()
+        server = active_tela_server()
+        if server and server.idle_action("stop") in {"busy", "unavailable"}:
+            raise H3Error("Cannot unload Tela while busy or unreachable.")
     elif family not in {"h3", "storyboard"}:
         free_tela_vram()
 
@@ -2476,7 +1672,7 @@ def _on_gpu_claim(family: str) -> None:
 def shared_tela_server(runtime: RuntimeConfig) -> ManagedTelaServer:
     """Return the process-wide `ManagedTelaServer` instance and register GPU handoff hooks."""
     global _TELA_SERVER
-    gpu_runtime.register_vram_releaser(free_tela_vram)
+    gpu_runtime.register_vram_releaser(free_tela_vram, name="tela")
     JOBS.add_gpu_claim_hook(_on_gpu_claim)
     port = int(os.getenv("H3_TELA_PORT", str(DEFAULT_TELA_PORT)) or str(DEFAULT_TELA_PORT))
     with _TELA_LOCK:
@@ -2486,6 +1682,11 @@ def shared_tela_server(runtime: RuntimeConfig) -> ManagedTelaServer:
             _TELA_SERVER = ManagedTelaServer(runtime, port=port)
         else:
             _TELA_SERVER.runtime = runtime
+        return _TELA_SERVER
+
+
+def active_tela_server() -> ManagedTelaServer | None:
+    with _TELA_LOCK:
         return _TELA_SERVER
 
 

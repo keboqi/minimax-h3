@@ -218,7 +218,7 @@ def _run_worker_request(
             report(message)
 
     JOBS.add_gpu_claim_hook(release_for_job)
-    gpu_runtime.register_vram_releaser(stop)
+    gpu_runtime.register_local_gpu_worker("vidu_s3", stop, probe=_SLOT.state)
     with _SLOT.lock:
         logs = log_dir(runtime)
         setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
@@ -238,7 +238,7 @@ def _run_worker_request(
             )
         # Always reclaim ComfyUI / Drama 3 / Haru VRAM before running a staged Vidu S3 job.
         headroom = headroom_mib if headroom_mib is not None else policy.load_headroom_mib(task, variant)
-        gpu_runtime.make_vram_room(headroom, free_gpu)
+        gpu_runtime.reclaim_vram(headroom, free_gpu, keep_worker="vidu_s3").require_capacity()
         if worker is None:
             assert python is not None
             worker_progress(f"Starting {LABEL} single-GPU worker…")

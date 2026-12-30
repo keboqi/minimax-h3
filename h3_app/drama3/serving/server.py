@@ -603,4 +603,4 @@ def stop_all() -> None:
     native_server.stop_native()
 
 
-gpu_runtime.register_vram_releaser(lambda: release_all())
+gpu_runtime.register_vram_releaser(lambda: release_all(), name="drama3")

@@ -85,6 +85,8 @@ def test_basalt_model_catalog_and_requirements() -> None:
     assert len(h3_requirements.basalt_fingerprint("linux-x64")) == 64
     cmds = h3_requirements.basalt_venv_install_commands("/opt/h3/basalt")
     assert cmds[0][:2] == ["uv", "venv"]
+    assert "--allow-existing" in cmds[0]
+    assert "pillow==13.0.0" in cmds[1]
     assert cmds[1][1:3] == ["pip", "install"]
     assert cmds[2][1] == "-c"
 
@@ -214,7 +216,7 @@ def test_managed_basalt_sleep_wake_and_complete_with_503_retry(
 
     # Wake reclaims GPU room and posts /wake.
     freed = []
-    monkeypatch.setattr(basalt_runtime.gpu_runtime, "make_vram_room", lambda *a, **kw: freed.append(a[0]))
+    monkeypatch.setattr(basalt_runtime.gpu_runtime, "reclaim_vram", lambda *a, **kw: freed.append(a[0]) or MagicMock())
     session.post.return_value = _fake_response(200, {"status": "awake"})
     assert server.wake(free_gpu=lambda: None) is True
     assert server.externally_sleeping is False
@@ -570,11 +572,12 @@ def test_runtime_and_gpu_defaults_are_late_bound(tmp_path, monkeypatch):
     assert llm_client._resolve_runtime() is second
     assert llm_client._resolve_runtime(first) is first
 
-    def make_room(size, release, *, evict_servers):
-        assert size == basalt_runtime.BASALT_HEADROOM_MIB and evict_servers
+    def make_room(size, release, *, keep_worker):
+        assert size == basalt_runtime.BASALT_HEADROOM_MIB and keep_worker == "basalt"
         release()
+        return MagicMock()
 
-    monkeypatch.setattr(basalt_runtime.gpu_runtime, "make_vram_room", make_room)
+    monkeypatch.setattr(basalt_runtime.gpu_runtime, "reclaim_vram", make_room)
     local = basalt_runtime.ManagedBasaltServer(first, basalt_runtime.BasaltServerConfig())
     local._free_gpu_for_basalt()
     local._free_gpu_for_basalt(lambda: releases.append("explicit"))

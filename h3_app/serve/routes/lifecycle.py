@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import secrets
 import threading
 from typing import Any
 
@@ -37,6 +39,17 @@ async def _extract_target_model(request: Request) -> str:
 def register_lifecycle_routes(app: FastAPI, ctx: GatewayContext) -> None:
     supervisor = ctx.supervisor
     registration_lock = threading.Lock()
+
+    # Only the spawning manager may fence admission. Standalone daemons have no control token.
+    control_token = os.environ.get("H3_SERVE_CONTROL_TOKEN", "")
+
+    @app.post("/internal/drain", include_in_schema=False)
+    async def drain(request: Request) -> Response:
+        token = request.headers.get("x-h3-control", "")
+        if not control_token or not secrets.compare_digest(token.encode(), control_token.encode()):
+            return Response(status_code=403)
+        idle = await asyncio.to_thread(supervisor.drain_if_idle)
+        return Response(status_code=204 if idle else 409)
 
     @app.get("/health")
     async def health(model: str | None = None) -> Response:

@@ -296,6 +296,14 @@ class WorkerHelperTests(unittest.TestCase):
         self.assertEqual(run.call_count, 3)
         self.assertTrue(all(call.kwargs["env"] == {"CC": "gcc", "CXX": "g++"} for call in run.call_args_list))
 
+    def test_dub_tools_validate_numba_before_publishing_ready(self):
+        from h3_requirements import dub_tools_install_commands
+
+        _, install, smoke = dub_tools_install_commands("/opt/dub-tools")
+        self.assertIn("numpy==2.3.5", install)
+        self.assertIn("numba>=0.63.1", install)
+        self.assertIn("numba", smoke[-1])
+
     def test_modal_builds_the_dub_tools_with_gcc(self):
         source = (Path(__file__).resolve().parents[1] / "modal_h3.py").read_text(encoding="utf-8")
         self.assertIn('f"CC=gcc CXX=g++ {shlex.join(command)}" for command in dub_tools_install_commands', source)
@@ -1985,11 +1993,12 @@ class WorkerRoomTests(unittest.TestCase):
         worker, free_gpu = self.Worker(set()), unittest.mock.Mock()
         with self.memory(3000, 3000, 3000, 3000, 3000, 3000), \
              patch("h3_app.drama3.serving.server.release_all") as release, \
-             patch.object(tools.audio_tools, "stop") as stop_voice_design, \
+             patch("h3_app.gpu_runtime._LOCAL_WORKERS", {}), \
              patch("h3_app.audio.serving.zonos3_client.release_zonos3_for_job") as release_zonos3:
-            tools._make_room("transcribe", worker, free_gpu)
+            from h3_app.errors import H3Error
+            with self.assertRaisesRegex(H3Error, "after reclaim"):
+                tools._make_room("transcribe", worker, free_gpu)
         free_gpu.assert_called_once()
-        stop_voice_design.assert_called_once()
         release.assert_called_once()
         release_zonos3.assert_called_once()
 

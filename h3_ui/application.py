@@ -685,12 +685,12 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
     return media_tools.probe_video_metadata(source)
 
 
-def unload_comfy_models() -> None:
+def unload_comfy_models(**kwargs) -> None:
     """Explicitly clear model residency only when the user opts into it."""
-    api_post("/free", json={"unload_models": True, "free_memory": True})
+    api_post("/api/free", json={"unload_models": True, "free_memory": True}, **kwargs)
 
 
-def free_comfy_vram(timeout: float = 60.0) -> None:
+def free_comfy_vram(timeout: float = 60.0, *, fast_path: bool = False) -> None:
     """Unload ComfyUI models before another process takes the GPU, and wait for it.
 
     /free only queues flags. Unchanged global free VRAM is not acknowledgement:
@@ -701,40 +701,17 @@ def free_comfy_vram(timeout: float = 60.0) -> None:
         return
     _require_gpu()
     unload_prompt_rewriter()
-    wait_for_comfy()
-    unload_comfy_models()
+    from h3_app.comfy import verified_release
+    from h3_app.jobs import check_cancelled
 
-    deadline, cleared = time.monotonic() + timeout, 0
-    detail = "GPU allocation statistics unavailable"
-    while time.monotonic() < deadline:
-        job = CURRENT_JOB.get()
-        if job is not None:
-            job.check()
-        try:
-            devices = api_get("/system_stats", timeout=min(5.0, max(0.1, deadline - time.monotonic()))).json().get("devices")
-            if not devices:
-                raise ValueError("no device statistics returned")
-            gpu_devices = [device for device in devices if device.get("type") != "cpu"]
-            reserved = [int(device["torch_vram_total"]) for device in gpu_devices]
-            if any(value < 0 for value in reserved):
-                raise ValueError("invalid GPU allocation statistics")
-            detail = f"{sum(reserved) / 2**30:.2f} GiB still reserved by ComfyUI's Torch allocator"
-            cleared = cleared + 1 if all(value <= 256 * 2**20 for value in reserved) else 0
-        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
-            cleared = 0
-            detail = f"GPU allocation statistics unavailable: {exc}"
-        if cleared >= 2:
-            return
-        time.sleep(1.0)
-    raise H3Error(f"ComfyUI VRAM release did not complete within {timeout:g}s: {detail}. "
-                  "SGLang startup was not allowed to continue.")
+    verified_release(api_get, unload_comfy_models, check_cancelled, timeout=timeout, fast_path=fast_path)
 
 
 llm_runtime.services = llm_runtime.RuntimeServices(
     runtime=lambda: _runtime_config(),
     free_gpu=lambda: free_comfy_vram(),
 )
-tela_sidecar.configure_comfy_vram_releaser(lambda: free_comfy_vram())
+tela_sidecar.configure_comfy_vram_releaser(lambda timeout: free_comfy_vram(timeout, fast_path=True))
 
 
 @gpu_maintenance("unload")
@@ -744,42 +721,19 @@ def unload_all_models() -> tuple[str, str]:
         if has_local_gpu():
             from h3_app.gpu_runtime import release_local_gpu_workers
 
-            release_local_gpu_workers()
-            tela_sidecar.stop_tela_server()
+            release_local_gpu_workers(strict=True)
             label = "Local Studio" if is_local_studio() else "Local Workshop"
             return (f"{label} GPU workers unloaded and VRAM released.", backend_status())
         return (unavailable_backend_message(), backend_status())
-    local_was_loaded = unload_prompt_rewriter()
-    basalt_stopped = False
+    # The unload lease already ran registered backend hooks once.
     try:
-        from h3_app.llm.basalt import basalt_runtime_status, stop_basalt_server
-
-        if basalt_runtime_status().get("state") in {"awake", "asleep", "starting"}:
-            stop_basalt_server()
-            basalt_stopped = True
-    except Exception:
-        pass
-    tela_stopped = False
-    try:
-        tela_stopped = bool(tela_sidecar.stop_tela_server())
-    except Exception:
-        pass
-    notes = []
-    if local_was_loaded:
-        notes.append("Local 8B prompt writer unloaded.")
-    if basalt_stopped:
-        notes.append("Local Basalt LLM stopped.")
-    if tela_stopped:
-        notes.append("Tela H3 sidecar unloaded.")
-    extra = (" " + " ".join(notes)) if notes else ""
-    try:
-        unload_comfy_models()
+        free_comfy_vram()
         return (
-            f"All models unloaded and cached VRAM released.{extra}",
+            "Managed models unloaded and ComfyUI memory release verified.",
             backend_status(),
         )
     except Exception as exc:
-        return (f"ComfyUI VRAM release failed: {exc}.{extra}", backend_status())
+        return (f"ComfyUI VRAM release failed: {exc}.", backend_status())
 
 
 GALLERY_PAGE_SIZE = 48
@@ -792,6 +746,53 @@ def _catalog_inventory(mode, limit):
 
 
 def backend_status() -> str:
+    return backend_snapshot()["raw"]
+
+
+def backend_snapshot() -> dict[str, Any]:
+    """Capture the device once and expose structured data alongside the legacy summary."""
+
+    def snapshot(mode, label, raw, *, gpu=None, free=None, total=None, capabilities=None, profiles=None):
+        connected = mode == "studio"
+        can_unload = connected or bool(gpu)
+        vram = None
+        if isinstance(total, (int, float)) and total > 0:
+            total = round(total, 1)
+            free = round(free, 1) if free is not None else None
+            used = max(0, round(total - free, 1)) if free is not None else None
+            vram = dict(
+                free_gib=free,
+                total_gib=total,
+                used_gib=used,
+                used_pct=round(used / total * 100, 1) if total and used is not None else None,
+            )
+        return dict(
+            mode=mode,
+            status_label=label,
+            headline=f"Connected · {gpu}" if connected else raw.split(" — ")[0],
+            message=raw.splitlines()[0],
+            raw=raw,
+            gpu=gpu,
+            vram=vram,
+            can_open_comfyui=connected or mode == "attention",
+            can_unload_vram=can_unload,
+            ownership="attached" if connected else "none",
+            activity=None,
+            actions=["unload"] if can_unload else [],
+            last_error=raw if mode == "attention" else None,
+            profiles=profiles or [],
+            capabilities=[
+                dict(label=name, value=value)
+                for name, value in (
+                    capabilities
+                    or {
+                        "ComfyUI": "Not attached",
+                        "Memory profile": "Local GPU workers" if gpu else "CPU only",
+                    }
+                ).items()
+            ],
+        )
+
     if is_local_studio() and not comfy_enabled():
         if has_local_gpu():
             from h3_app.gpu_runtime import gpu_memory
@@ -806,25 +807,37 @@ def backend_status() -> str:
                 vram_text = ""
             gpu_label = str(info["gpu_name"] or "Local CUDA GPU")
             enabled_names = ", ".join(info["capabilities"]) or "cloud APIs"
-            return (
+            return snapshot(
+                "local_studio",
+                "Local Studio",
                 f"Local Studio · {gpu_label}{vram_text} — Local GPU workers enabled ({enabled_names}); "
-                "ComfyUI is not attached (start with --comfy or H3_COMFY_ENABLED=1 to enable ComfyUI engines)."
+                "ComfyUI is not attached (start with --comfy or H3_COMFY_ENABLED=1 to enable ComfyUI engines).",
+                gpu=gpu_label,
+                free=mem[0] / 1024 if mem else None,
+                total=mem[1] / 1024 if mem else (info["vram_mib"] or 0) / 1024,
             )
-        return (
+        return snapshot(
+            "local_studio",
+            "Local Studio",
             "Local Studio · No local CUDA GPU detected (ComfyUI is not attached). "
-            "Cloud APIs, prompt writers, Media library and project editing remain available."
+            "Cloud APIs, prompt writers, Media library and project editing remain available.",
         )
     if is_cpu_only():
         if has_local_gpu():
             info = local_gpu_summary()
             gpu_label = f"{info['gpu_name']} ({info['vram_mib']} MiB)" if info["gpu_name"] else "Local CUDA GPU"
-            return (
+            return snapshot(
+                "workshop",
+                "Workshop · Local GPU",
                 f"Workshop + Local GPU · {gpu_label} — VoiceDesign, Stable Audio, Dub/ASR tools and "
-                "Kandinsky ImageSR Flash are enabled locally (ComfyUI and heavy Studio models remain disabled)."
+                "Kandinsky ImageSR Flash are enabled locally (ComfyUI and heavy Studio models remain disabled).",
+                gpu=gpu_label,
             )
-        return (
+        return snapshot(
+            "workshop",
+            "CPU Workshop",
             "CPU Workshop · No GPU backend attached (ComfyUI, SGLang-Omni and GPU workers are disabled). "
-            "All UI pages, Media library, Models manager (on Modal), prompt writers, project editing and GPT Image API remain available."
+            "All UI pages, Media library, Models manager (on Modal), prompt writers, project editing and GPT Image API remain available.",
         )
     try:
         stats = api_get("/system_stats").json()
@@ -835,67 +848,91 @@ def backend_status() -> str:
         vram_total = device.get("vram_total")
         vram_free = device.get("vram_free")
         if isinstance(vram_total, (int, float)) and isinstance(vram_free, (int, float)):
-            vram_text = (
-                f" · {vram_free / 2**30:.1f}/{vram_total / 2**30:.1f} GiB VRAM free"
-            )
+            vram_text = f" · {vram_free / 2**30:.1f}/{vram_total / 2**30:.1f} GiB VRAM free"
         elif isinstance(vram_total, (int, float)):
             vram_text = f" · {vram_total / 2**30:.1f} GiB VRAM"
         else:
             vram_text = ""
         models = MODELS.load_model_config()
         easycache_status = "available" if "EasyCache" in live_nodes else "unavailable"
-        fbcache_status = (
-            "available" if "H3FirstBlockCache" in live_nodes else "unavailable"
-        )
-        accelerator_status = (
-            "available" if "MiniMaxH3Accelerator" in live_nodes else "unavailable"
-        )
-        spectrum_status = (
-            "available" if "SpectrumApplyMiniMaxH3" in live_nodes else "unavailable"
-        )
+        fbcache_status = "available" if "H3FirstBlockCache" in live_nodes else "unavailable"
+        accelerator_status = "available" if "MiniMaxH3Accelerator" in live_nodes else "unavailable"
+        spectrum_status = "available" if "SpectrumApplyMiniMaxH3" in live_nodes else "unavailable"
+        profiles = []
+
+        def add_profile(name, detail):
+            profiles.append({"name": name, "detail": detail.lstrip("·| ").replace("`", "")})
+            profile_lines.append(f"**{name}** {detail}")
+
         profile_lines = [
             f"**H3 Accelerator**: {accelerator_status}",
             f"**Spectrum accelerator**: {spectrum_status}",
         ]
         for profile in models.profiles.values():
-            profile_lines.append(
-                f"**{profile.label}** · FL2VA `{profile.fl2va}` · Ref2VA `{profile.ref2va}`"
-            )
+            add_profile(f"{profile.label}", f"· FL2VA `{profile.fl2va}` · Ref2VA `{profile.ref2va}`")
         for label, filename in (
             ("PDMD / 4-step", models.pdmd_4step_lora),
             ("DMAD / 4-step · shifts 12/2", models.dmad_4step_lora),
             ("DMAD / 8-step · shifts 12/2", models.dmad_8step_lora),
         ):
             if filename:
-                profile_lines.append(
-                    f"**{label} (experimental)** | LoRA `{filename}` | FL2VA / Ref2VA | Euler/simple | strength 1.0 | downloads on first use"
+                add_profile(
+                    f"{label} (experimental)",
+                    f"| LoRA `{filename}` | FL2VA / Ref2VA | Euler/simple | strength 1.0 | downloads on first use",
                 )
         if models.larry_turbo_lora:
-            profile_lines.append(
-                f"**Larry Turbo v4-600 EMA** | LoRA `{models.larry_turbo_lora}` | 6-step default | strength 1.0 | custom loader/sampler"
+            add_profile(
+                "Larry Turbo v4-600 EMA",
+                f"| LoRA `{models.larry_turbo_lora}` | 6-step default | strength 1.0 | custom loader/sampler",
             )
         if models.turbo_lora:
-            profile_lines.append(
-                f"**LightX2V Turbo / 4-step 768p** · FL2VA v1.3 `{models.turbo_lora}` · Ref2VA v1.0 `{models.turbo_ref_lora}` · strength 1.0"
+            add_profile(
+                "LightX2V Turbo / 4-step 768p",
+                f"· FL2VA v1.3 `{models.turbo_lora}` · Ref2VA v1.0 `{models.turbo_ref_lora}` · strength 1.0",
             )
         if models.turbo_8step_lora:
-            profile_lines.append(
-                f"**LightX2V Turbo v1.2 / 8-step 768p** · FL2VA `{models.turbo_8step_lora}` · Ref2VA `{models.turbo_8step_ref_lora}` · 8-step default · strength 1.0 · FL2VA and Ref2VA"
+            add_profile(
+                "LightX2V Turbo v1.2 / 8-step 768p",
+                f"· FL2VA `{models.turbo_8step_lora}` · Ref2VA `{models.turbo_8step_ref_lora}` · 8-step default · strength 1.0 · FL2VA and Ref2VA",
             )
         for label, filename, step_count in (
             ("LightX2V Turbo Fusion v1.0 / 4-step Full", models.turbo_fusion_4step_full_lora, 4),
             ("LightX2V Turbo Fusion v1.0 / 8-step Full", models.turbo_fusion_8step_full_lora, 8),
         ):
             if filename:
-                profile_lines.append(
-                    f"**{label}** | LoRA `{filename}` | T2VA / I2VA / Ref2VA | Euler / shifts 12/3 | {step_count}-step default | strength 1.0 | downloads on first use"
+                add_profile(
+                    f"{label}",
+                    f"| LoRA `{filename}` | T2VA / I2VA / Ref2VA | Euler / shifts 12/3 | {step_count}-step default | strength 1.0 | downloads on first use",
                 )
-        return (
+        raw = (
             f"Connected · {gpu}{vram_text} · sparse: {SERVER_ATTENTION_BACKEND} · dense: {SERVER_DENSE_ATTENTION_BACKEND} · memory: {SERVER_MEMORY_PROFILE} · FirstBlockCache: {fbcache_status} · EasyCache: {easycache_status}  \n"
             + "  \n".join(profile_lines)
         )
+        return snapshot(
+            "studio",
+            "Ready",
+            raw,
+            gpu=gpu,
+            profiles=profiles,
+            total=vram_total / 2**30 if isinstance(vram_total, (float, int)) else None,
+            free=vram_free / 2**30 if isinstance(vram_free, (float, int)) else None,
+            capabilities={
+                "Sparse attention": SERVER_ATTENTION_BACKEND,
+                "Dense attention": SERVER_DENSE_ATTENTION_BACKEND,
+                "Memory profile": SERVER_MEMORY_PROFILE,
+                "FirstBlockCache": fbcache_status.capitalize(),
+                "EasyCache": easycache_status.capitalize(),
+                "H3 Accelerator": accelerator_status.capitalize(),
+                "Spectrum accelerator": spectrum_status.capitalize(),
+            },
+        )
     except Exception as exc:
-        return f"Backend unavailable: {exc}"
+        return snapshot(
+            "attention",
+            "Backend needs attention",
+            f"Backend unavailable: {type(exc).__name__}",
+            capabilities={"ComfyUI": "Unavailable"},
+        )
 
 
 def _generation_services() -> generation_services.GenerationServices:
@@ -1296,6 +1333,7 @@ def build_ui(
             api_post=api_post,
             auto_resolution_from_start_frame=auto_resolution_from_start_frame,
             backend_status=backend_status,
+            backend_snapshot=backend_snapshot,
             compact_backend_status=compact_backend_status,
             compact_settings_summary=H3.compact_settings_summary,
             compile_trt_video_vae=MODELS.compile_trt_video_vae,

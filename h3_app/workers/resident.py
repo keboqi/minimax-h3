@@ -99,6 +99,14 @@ class WorkerSlot:
         self.lock = threading.RLock()
         atexit.register(self.stop)
 
+    def state(self) -> str:
+        if not self.lock.acquire(blocking=False):
+            return "busy"
+        try:
+            return "running" if self.running() else "stopped"
+        finally:
+            self.lock.release()
+
     def running(self) -> ResidentWorker | None:
         return self.worker if self.worker is not None and self.worker.running() else None
 

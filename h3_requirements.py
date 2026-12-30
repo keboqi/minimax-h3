@@ -516,6 +516,9 @@ DUB_TOOLS_PYTHON = "3.12"
 DUB_TOOLS_REQUIREMENTS = (
     "omnivad==0.2.13",
     "audio-separator==0.48.0",
+    # Numba 0.63.0b1 accepts NumPy 2.6 but imports the removed np.row_stack.
+    "numpy==2.3.5",
+    "numba>=0.63.1",
     # audio-separator imports audioread but no longer gets it: librosa 0.11 made it optional.
     "audioread==3.1.0",
     "onnxruntime>=1.17",
@@ -527,7 +530,7 @@ DUB_TOOLS_REQUIREMENTS = (
     "soundfile",
 )
 DUB_TOOLS_SMOKE = (
-    "import torch, soundfile, librosa, hf_xet; "
+    "import torch, soundfile, librosa, hf_xet, numba; "
     "from omnivad import OmniVAD; "
     "from audio_separator.separator import Separator; "
     "from audio_separator.separator.architectures import mdx_separator, mdxc_separator; "
@@ -666,7 +669,7 @@ BASALT_REQUIREMENTS = (
     "regex==2026.9.10",
     "pyyaml==6.0.3",
     "tqdm==4.70.1",
-    "pillow==12.3.0",
+    "pillow==13.0.0",
     "pypdf==7.0.1",
     "psutil==7.2.2",
 )
@@ -724,7 +727,7 @@ def basalt_venv_install_commands(
     python = str(venv / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv_cmd = [uv] if isinstance(uv, str) else list(uv)
     return [
-        [*uv_cmd, "venv", "--python", BASALT_PYTHON, "--seed", str(venv)],
+        [*uv_cmd, "venv", "--python", BASALT_PYTHON, "--seed", "--allow-existing", str(venv)],
         [*uv_cmd, "pip", "install", "--python", python, *BASALT_REQUIREMENTS],
         [python, "-c", BASALT_SMOKE],
     ]

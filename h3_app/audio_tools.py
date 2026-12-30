@@ -257,13 +257,11 @@ def _ensure_weights_in_host(model: str, runtime, *, hf_token: str | None = None)
 
 def _record_loaded(model: str, runtime) -> None:
     global _LAST_RUNTIME
-    from h3_app.gpu_runtime import register_local_gpu_worker
     from h3_app.jobs import JOBS
 
     with _LOCK:
         _LOADED_MODELS.add(model)
         _LAST_RUNTIME = runtime
-    register_local_gpu_worker("audio_tools", stop)
     JOBS.add_gpu_claim_hook(release_for_job)
 
 

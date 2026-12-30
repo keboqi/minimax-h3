@@ -8,6 +8,7 @@ from functools import partial
 from itertools import count
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable, Iterator, Protocol
 
 import torch
@@ -257,6 +258,7 @@ class ModelSupervisor:
         self.prefill_reserve_mib = max(0.0, float(prefill_reserve_mib))
         self._budget_lock = threading.Lock()
         self._pending_mib = 0.0
+        self._drain_until = 0.0
         self._lock = threading.RLock()
         self._factories: dict[str, tuple[float, Callable[[], ManagedModelRunner]]] = {}
         self._loaded: dict[str, _LoadedModel] = {}
@@ -457,7 +459,20 @@ class ModelSupervisor:
                 model._weights_mib = None
         model.last_used = next(self._access_order)
 
+    def drain_if_idle(self) -> bool:
+        """Fence new runner leases until the parent exits or its stop attempt expires."""
+        with self._lock:
+            if self._pending_mib or any(model.busy for model in self._loaded.values()):
+                return False
+            self._drain_until = time.monotonic() + 30.0
+            return True
+
+    def _check_draining(self) -> None:
+        if time.monotonic() < self._drain_until:
+            raise ModelBusyError("h3-serve is shutting down.")
+
     def _acquire_locked(self, model_id: str) -> _LoadedModel:
+        self._check_draining()
         model = self._loaded.get(model_id)
         if model is not None:
             self._wake(model_id, model)
@@ -500,6 +515,7 @@ class ModelSupervisor:
 
     def wake_model(self, model_id: str) -> bool:
         with self._lock:
+            self._check_draining()
             model = self._loaded.get(model_id)
             if model is None:
                 return False

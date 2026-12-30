@@ -8,6 +8,8 @@ The Gradio view stays built but unseen for published API and contract tests.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -25,6 +27,7 @@ import httpx
 
 import h3_models
 from h3_app.capabilities import ENGINES
+from h3_app.backend_actions import backend_action, endpoint_label
 from h3_app.jobs import JOBS, JobCancelled
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES,
@@ -740,6 +743,7 @@ class SystemPageServices:
     model_presets: Mapping[str, Sequence[str]] | None = None
     serve_manager: Callable[[], Any] | None = None
     tela_server: Callable[[], Any] | None = None
+    backend_snapshot: Callable | None = None
 
 
 @dataclass
@@ -796,6 +800,7 @@ class SystemPageState:
         return cls(
             SystemPageServices(
                 backend_status=services.backend_status,
+                backend_snapshot=getattr(services, "backend_snapshot", None),
                 unload_all_models=services.unload_all_models,
                 store=store,
                 runtime_config=runtime_fn,
@@ -822,7 +827,13 @@ class SystemPageState:
         self._remote_targets: dict[str, dict[str, _RemoteTarget]] = {}
 
     def backend(self) -> dict[str, Any]:
-        return parse_backend_status(self.services.backend_status())
+        from h3_app.gpu_runtime import worker_states
+
+        snapshot = self.services.backend_snapshot
+        data = dict(snapshot()) if snapshot else parse_backend_status(self.services.backend_status())
+        if data["gpu"]:
+            data["gpu"] = _clean_gpu_name(data["gpu"])
+        return {**data, "workers": worker_states()}
 
     def _resolve_serve_manager(self):
         if self.services.serve_manager is not None:
@@ -834,13 +845,9 @@ class SystemPageState:
     def _resolve_tela_server(self):
         if self.services.tela_server is not None:
             return self.services.tela_server()
-        from h3_app import tela_sidecar
+        from h3_app.tela_sidecar import active_tela_server
 
-        lock = getattr(tela_sidecar, "_TELA_LOCK", None)
-        if lock is not None:
-            with lock:
-                return getattr(tela_sidecar, "_TELA_SERVER", None)
-        return getattr(tela_sidecar, "_TELA_SERVER", None)
+        return active_tela_server()
 
     def tela_status(self) -> dict[str, Any]:
         """Inspect live Tela hybrid sidecar state and H3 backend mode without auto-starting it."""
@@ -882,9 +889,10 @@ class SystemPageState:
         base_url = f"http://127.0.0.1:{port}"
 
         srv = self._resolve_tela_server()
+        health = None
         is_running = False
         vram_loaded = False
-        jobs_in_progress = 0
+        jobs_in_progress = jobs_queued = 0
         if srv is not None:
             port = int(getattr(srv, "port", port) or port)
             base_url = str(getattr(srv, "base_url", base_url) or base_url)
@@ -894,14 +902,17 @@ class SystemPageState:
                 if isinstance(health, dict):
                     vram_loaded = bool(health.get("vram_loaded", False))
                     jobs_in_progress = int(health.get("jobs_in_progress", 0) or 0)
+                    jobs_queued = int(health.get("jobs_queued", 0) or 0)
 
         if cpu_only:
             state = "disabled"
             state_label = "Disabled (CPU Workshop)"
+        elif is_running and (not health or "jobs_in_progress" not in health):
+            state, state_label = "unreachable", "Health unavailable"
         elif is_running:
-            if jobs_in_progress > 0:
+            if jobs_in_progress or jobs_queued:
                 state = "running"
-                state_label = f"Running ({jobs_in_progress} active)"
+                state_label = f"Running ({jobs_in_progress} active, {jobs_queued} queued)"
             elif vram_loaded:
                 state = "running"
                 state_label = "Running (VRAM loaded)"
@@ -918,6 +929,7 @@ class SystemPageState:
             state = "standby"
             state_label = "Standby (starts on demand)"
 
+        controllable = state in {"running", "idle"} and not (jobs_in_progress or jobs_queued)
         modes = [
             {
                 "id": val,
@@ -948,8 +960,13 @@ class SystemPageState:
             "running": is_running,
             "vram_loaded": vram_loaded,
             "jobs_in_progress": jobs_in_progress,
-            "can_control": is_running and not cpu_only,
-            "can_free_vram": is_running and not cpu_only and (vram_loaded or jobs_in_progress > 0),
+            "jobs_queued": jobs_queued,
+            "ownership": "managed" if is_running else "none",
+            "activity": jobs_in_progress if health else None,
+            "last_error": state_label if state == "unreachable" else None,
+            "actions": (["free", "stop"] if vram_loaded else ["stop"]) if controllable else [],
+            "can_control": controllable,
+            "can_free_vram": controllable and vram_loaded,
             "capabilities": {k: list(v) for k, v in TELA_CAPABILITIES.items()},
         }
 
@@ -969,33 +986,8 @@ class SystemPageState:
 
     def tela_action(self, action: str) -> dict[str, Any]:
         """Run a lifecycle action (`free`, `stop`) on the managed Tela sidecar."""
-        from h3_app.tela_sidecar import free_tela_vram, stop_tela_server
-
-        srv = self._resolve_tela_server()
-        if action == "free":
-            if srv is None or not srv.running():
-                return {"tela": self.tela_status(), "message": "Tela sidecar is not currently running."}
-            freed = bool(srv.free_vram())
-            msg = (
-                "Released Tela GPU VRAM."
-                if freed
-                else "Tela sidecar VRAM was already free."
-            )
-            return {"tela": self.tela_status(), "message": msg}
-
-        if action == "stop":
-            if srv is not None:
-                stopped = bool(srv.stop())
-            else:
-                stopped = bool(stop_tela_server())
-            msg = (
-                "Tela sidecar stopped and VRAM/RAM released."
-                if stopped
-                else "Tela sidecar is not currently running."
-            )
-            return {"tela": self.tela_status(), "message": msg}
-
-        raise H3Error(f"Unsupported Tela action: {action!r}")
+        result = backend_action("Tela", self._resolve_tela_server, action)
+        return {**result, "tela": self.tela_status()}
 
     def serve_status(self) -> dict[str, Any]:
         """Inspect live unified `h3-serve` daemon state without auto-starting it."""
@@ -1017,12 +1009,17 @@ class SystemPageState:
             port = int(getattr(mgr.settings, "port", port) or port)
             is_remote = bool(getattr(mgr.settings, "endpoint_url", ""))
 
+        managed = bool(mgr and not is_remote and mgr.running())
         runners = [dict(item) for item in _SERVE_RUNNER_CATALOG]
         base_payload: dict[str, Any] = {
             "engine": "h3-serve",
+            "ownership": "remote" if is_remote else "managed" if managed else "none",
+            "actions": [],
+            "activity": None,
+            "last_error": None,
             "state": "standby",
             "state_label": "Standby (starts on demand)",
-            "base_url": base_url,
+            "base_url": endpoint_label(base_url),
             "port": port,
             "is_remote": is_remote,
             "cpu_only": cpu_only,
@@ -1042,7 +1039,7 @@ class SystemPageState:
             return base_payload
 
         health: dict[str, Any] | None = None
-        if mgr is not None and (is_remote or mgr.running()):
+        if mgr is not None:
             health = mgr.health_info(timeout=1.0)
         elif is_remote:
             try:
@@ -1056,9 +1053,10 @@ class SystemPageState:
                 health = None
 
         if health is None:
-            if is_remote:
+            if is_remote or managed:
                 base_payload["state"] = "unreachable"
-                base_payload["state_label"] = "Remote unreachable"
+                base_payload["state_label"] = "Remote unreachable" if is_remote else "Health unavailable"
+                base_payload["last_error"] = base_payload["state_label"]
             return base_payload
 
         raw_models = health.get("models") if isinstance(health.get("models"), dict) else {}
@@ -1103,6 +1101,9 @@ class SystemPageState:
             state = "running"
             state_label = "Running (idle)"
 
+        activity = sum(item["active_requests"] for item in loaded_models)
+        if not managed and not is_remote:
+            state_label += " (externally managed)"
         base_payload.update(
             {
                 "state": state,
@@ -1113,58 +1114,18 @@ class SystemPageState:
                 "loaded_models": loaded_models,
                 "ready_count": ready_count,
                 "sleeping_count": sleeping_count,
-                "can_control": not is_remote and mgr is not None and mgr.running(),
+                "can_control": managed,
+                "ownership": "remote" if is_remote else "managed" if managed else "external",
+                "activity": activity,
+                "actions": (["sleep", "wake", "unload"] + ([] if activity else ["stop"])) if managed else [],
             }
         )
         return base_payload
 
     def serve_action(self, action: str, model: str | None = None) -> dict[str, Any]:
         """Run a lifecycle action (`sleep`, `wake`, `unload`, `stop`) on the managed `h3-serve` daemon."""
-        mgr = self._resolve_serve_manager()
-        target = str(model or "").strip() or None
-        if mgr is None or (not mgr.running() and not getattr(getattr(mgr, "settings", None), "endpoint_url", "")):
-            return {"serve": self.serve_status(), "message": "h3-serve is not currently running."}
-
-        if action == "stop":
-            if getattr(getattr(mgr, "settings", None), "endpoint_url", ""):
-                raise H3Error("Cannot stop a remote h3-serve endpoint.")
-            mgr.stop()
-            return {"serve": self.serve_status(), "message": "Unified h3-serve daemon stopped and VRAM/RAM released."}
-
-        if action == "sleep":
-            ok = mgr.sleep_model(target) if target else mgr.sleep_all()
-            msg = (
-                f"Put {target} to sleep in pinned RAM."
-                if (ok and target)
-                else (
-                    "Put all idle h3-serve models to sleep in pinned RAM."
-                    if ok
-                    else "Could not sleep h3-serve (models may be busy or daemon is remote)."
-                )
-            )
-            return {"serve": self.serve_status(), "message": msg}
-
-        if action == "wake":
-            if not target:
-                raise H3Error("Specify a model id to wake.")
-            ok = mgr.wake_model(target)
-            msg = f"Woke {target} into VRAM." if ok else f"Could not wake {target}."
-            return {"serve": self.serve_status(), "message": msg}
-
-        if action == "unload":
-            ok = mgr.unload_model(target) if target else mgr.release_vram(need_free_mib=0.0, unload=True)
-            msg = (
-                f"Unloaded {target} from h3-serve."
-                if (ok and target)
-                else (
-                    "Unloaded all idle models from h3-serve."
-                    if ok
-                    else "Could not unload h3-serve models (models may be busy or daemon is remote)."
-                )
-            )
-            return {"serve": self.serve_status(), "message": msg}
-
-        raise H3Error(f"Unsupported h3-serve action: {action!r}")
+        result = backend_action("h3-serve", self._resolve_serve_manager, action, str(model or "").strip() or None)
+        return {**result, "serve": self.serve_status()}
 
     def drama3(self) -> dict[str, Any]:
         cfg = load_drama3_settings(self.services.store)
@@ -1212,6 +1173,8 @@ class SystemPageState:
         cfg = llm_config.load_llm_settings(self.services.store)
         runtime = self.services.runtime_config()
         basalt_status = llm_basalt.basalt_runtime_status(runtime, cfg)
+        if basalt_status.get("base_url"):
+            basalt_status["base_url"] = endpoint_label(basalt_status["base_url"])
         return llm_config.system_llm_payload(cfg, owner=owner, basalt_runtime=basalt_status)
 
     def update_llm(self, body: dict[str, Any], owner: str | None = None) -> dict[str, Any]:
@@ -2074,7 +2037,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             cleaned = plain(message)
             run.status = cleaned
             run.message = cleaned
-            run.backend = parse_backend_status(detail)
+            run.backend = pages.backend() if pages.services.backend_snapshot else parse_backend_status(detail)
             run.revision += 1
 
         return start(SystemRun(owner, UNLOAD, UNLOAD, status="Unloading models and freeing VRAM…"), work)
@@ -2157,11 +2120,19 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         with gemini.owner_context(owner):
             return pages.update_llm(body, owner)
 
+    @contextmanager
+    def basalt_control(owner):
+        with JOBS.try_backend_action() as acquired:
+            if not acquired:
+                raise H3Error("GPU busy. Retry after the current job completes.")
+            with gemini.owner_context(owner):
+                yield
+
     @app.post(f"{API}/llm/basalt/wake", include_in_schema=False)
     @guarded
     def wake_basalt(request: Request):
         owner = _owner(request)
-        with gemini.owner_context(owner):
+        with basalt_control(owner):
             runtime = pages.services.runtime_config()
             if runtime is None:
                 raise H3Error("Runtime configuration is unavailable.")
@@ -2173,8 +2144,8 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     @guarded
     def sleep_basalt(request: Request):
         owner = _owner(request)
-        with gemini.owner_context(owner):
-            slept = llm_basalt.sleep_basalt_server()
+        with basalt_control(owner):
+            slept = llm_basalt.sleep_basalt_server(local_only=False)
             return {
                 "llm": pages.llm(owner),
                 "message": "Basalt put to sleep and VRAM released." if slept else "Basalt is not currently running.",
@@ -2184,7 +2155,9 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     @guarded
     def stop_basalt(request: Request):
         owner = _owner(request)
-        with gemini.owner_context(owner):
+        with basalt_control(owner):
+            if llm_basalt.BasaltServerConfig.from_settings(llm_config.load_llm_settings(pages.services.store)).is_remote:
+                raise H3Error("Cannot stop an externally managed Basalt endpoint.")
             llm_basalt.stop_basalt_server()
             return {"llm": pages.llm(owner), "message": "Basalt stopped and VRAM/RAM released."}
 

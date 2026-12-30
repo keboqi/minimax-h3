@@ -315,7 +315,7 @@ def run(
 ) -> dict[str, Any]:
     """Convert one raster image into an editable SVG via unified `h3-serve` (`POST /v1/vision/svg`)."""
     global _LAST_RUNTIME
-    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
+    from h3_app.gpu_runtime import persist_caches
     from h3_app.jobs import JOBS
     from h3_app.serve.client import shared_h3_serve
 
@@ -331,7 +331,6 @@ def run(
     mgr = shared_h3_serve(runtime)
     if not mgr.settings.endpoint_url:
         root = ensure_weights(runtime, hf_token=hf_token, report=report)
-        register_local_gpu_worker(FAMILY, stop)
         JOBS.add_gpu_claim_hook(release_for_job)
     else:
         root = Path(UNLIMITED_SVG_ID)

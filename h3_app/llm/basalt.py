@@ -444,7 +444,9 @@ class ManagedBasaltServer:
             from .runtime import services
 
             free_gpu = services.free_gpu
-        gpu_runtime.make_vram_room(basalt_headroom_mib(self.config.model_key), free_gpu, evict_servers=True)
+        gpu_runtime.reclaim_vram(
+            basalt_headroom_mib(self.config.model_key), free_gpu, keep_worker="basalt"
+        ).require_capacity()
 
     def _start_locked(self, *, free_gpu: Callable[[], object] | None = None, report: Callable[[str], None] = lambda _m: None) -> None:
         if is_cpu_only():
@@ -541,9 +543,21 @@ class ManagedBasaltServer:
             self._start_locked(free_gpu=free_gpu, report=report)
             return self.config.base_url
 
+    def is_busy(self) -> bool:
+        with self._active_lock:
+            return self._active_requests > 0
+
+    def stop_idle(self) -> None:
+        with self._lock:
+            if self.is_busy():
+                raise H3Error("Basalt is serving a request. Retry after it completes.")
+            self.stop()
+
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
         """Release Basalt VRAM via native `POST /sleep` on Linux (keeping RAM state), else stop cleanly."""
         with self._lock:
+            if self.is_busy():
+                raise H3Error("Basalt is serving a request. Retry after it completes.")
             if self.config.is_remote:
                 if self.config.sleep_mode != "auto":
                     return False
@@ -658,7 +672,6 @@ class ManagedBasaltServer:
         report: Callable[[str], None] = lambda _m: None,
     ) -> str:
         """Send an OpenAI-compatible chat completion to Basalt, auto-waking on demand."""
-        base_url = self.ensure_ready(free_gpu=free_gpu, report=report)
         content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
         for label, path in media:
             mime = media_type(path)
@@ -688,8 +701,10 @@ class ManagedBasaltServer:
         else:
             body["reasoning_effort"] = self.config.reasoning
 
-        with self._active_lock:
-            self._active_requests += 1
+        with self._lock:
+            base_url = self.ensure_ready(free_gpu=free_gpu, report=report)
+            with self._active_lock:
+                self._active_requests += 1
         try:
             url = f"{base_url}/v1/chat/completions"
             resp = self._session.post(url, json=body, timeout=timeout)
@@ -738,7 +753,7 @@ def shared_basalt_server(
     with _BASALT_LOCK:
         if _BASALT_SERVER is None or _BASALT_SERVER.config.runtime_key() != cfg.runtime_key():
             if _BASALT_SERVER is not None:
-                _BASALT_SERVER.stop()
+                _BASALT_SERVER.stop_idle()
             _BASALT_SERVER = ManagedBasaltServer(runtime, cfg)
         else:
             _BASALT_SERVER.config = cfg
@@ -752,11 +767,11 @@ def _release_for_job(family: str) -> None:
         sleep_basalt_server()
 
 
-def sleep_basalt_server(*, report: Callable[[str], None] = lambda _m: None) -> bool:
+def sleep_basalt_server(*, local_only: bool = True, report: Callable[[str], None] = lambda _m: None) -> bool:
     """Put the managed Basalt server to sleep (releasing VRAM) when another GPU job needs VRAM."""
     with _BASALT_LOCK:
         srv = _BASALT_SERVER
-    if srv is None:
+    if srv is None or (local_only and srv.config.is_remote):
         return False
     return srv.sleep(report=report)
 
@@ -777,8 +792,8 @@ def stop_basalt_server() -> None:
     """Stop the managed Basalt server and discard sleeping RAM state."""
     with _BASALT_LOCK:
         srv = _BASALT_SERVER
-    if srv is not None:
-        srv.stop()
+    if srv is not None and not srv.config.is_remote:
+        srv.stop_idle()
 
 
 def basalt_runtime_status(
@@ -825,6 +840,8 @@ def basalt_runtime_status(
     model_present = basalt_model_ready(cfg.model_key, runtime) if runtime is not None else False
     return {
         "state": state,
+        "ownership": "remote" if cfg.is_remote else "managed" if srv and srv.running() else "none",
+        "activity": None if cfg.is_remote else bool(srv and srv.is_busy()),
         "base_url": cfg.base_url,
         "is_remote": cfg.is_remote,
         "model_key": cfg.model_key,
@@ -841,5 +858,5 @@ def basalt_runtime_status(
     }
 
 
-gpu_runtime.register_vram_releaser(lambda: sleep_basalt_server())
+gpu_runtime.register_vram_releaser(lambda: sleep_basalt_server(), name="basalt")
 atexit.register(stop_basalt_server)

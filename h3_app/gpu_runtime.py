@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+from dataclasses import dataclass
 import os
 import subprocess
 import threading
 from typing import Callable
+
+from .errors import H3Error
+from .jobs import JobCancelled
 
 
 _COMMIT_LOCK = threading.Lock()
@@ -59,19 +64,38 @@ def persist_caches() -> None:
     threading.Thread(target=commit, name="h3-cache-commit", daemon=True).start()
 
 
-def gpu_memory() -> tuple[float, float, str] | None:
-    """(free MiB, total MiB, holder summary) for GPU 0 from nvidia-smi, or None."""
+def gpu_memory(device: int | str | None = None) -> tuple[float, float, str] | None:
+    """Resolve the first visible GPU unless a child overrides CUDA_VISIBLE_DEVICES."""
+    device = _device(device)
+    if device is None:
+        return None
     try:
-        query = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits", "-i", "0"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        ).stdout.strip().splitlines()[0]
+        query = (
+            subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.free,memory.total",
+                    "--format=csv,noheader,nounits",
+                    "-i",
+                    device,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            .stdout.strip()
+            .splitlines()[0]
+        )
         free, total = (float(part) for part in query.split(","))
         apps = subprocess.run(
-            ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "-i",
+                device,
+                "--format=csv,noheader",
+            ],
             capture_output=True,
             text=True,
             timeout=15,
@@ -81,66 +105,148 @@ def gpu_memory() -> tuple[float, float, str] | None:
         return None
 
 
-_VRAM_RELEASERS: list[Callable[[], None]] = []
-_LOCAL_WORKERS: dict[str, Callable[[], object]] = {}
+def _device(device: int | str | None) -> str | None:
+    value = str(device) if device is not None else os.getenv("CUDA_VISIBLE_DEVICES", "0").split(",")[0].strip()
+    return value if value.isdecimal() or value.startswith("GPU-") else None
+
+
+_VRAM_RELEASERS = {}
+_LOCAL_WORKERS = {}
+_WORKER_PROBES = {}
 _RELEASERS_LOCK = threading.Lock()
+_RECLAIM = threading.local()
+_LOG = logging.getLogger(__name__)
 
 
-def register_vram_releaser(releaser: Callable[[], None]) -> None:
-    """Register an idle GPU server releaser (idempotent by identity)."""
+def register_vram_releaser(releaser: Callable, *, name: str = "") -> None:
     with _RELEASERS_LOCK:
-        if releaser not in _VRAM_RELEASERS:
-            _VRAM_RELEASERS.append(releaser)
+        _VRAM_RELEASERS[name or releaser] = releaser
 
 
-def register_local_gpu_worker(name: str, stopper: Callable[[], object]) -> None:
-    """Register a resident lightweight GPU worker so peer workers can evict it when VRAM is tight."""
+def register_local_gpu_worker(name: str, stopper: Callable, *, probe=None) -> None:
     with _RELEASERS_LOCK:
-        _LOCAL_WORKERS[str(name)] = stopper
+        _LOCAL_WORKERS[name] = stopper
+        if probe is not None:
+            _WORKER_PROBES[name] = probe
 
 
-def release_local_gpu_workers(*, keep: str = "") -> bool:
-    """Stop registered resident local-GPU workers except ``keep`` to reclaim VRAM on 12 GB cards."""
+def worker_states() -> dict[str, str]:
     with _RELEASERS_LOCK:
-        items = [(name, fn) for name, fn in _LOCAL_WORKERS.items() if name != keep]
-    if not items:
-        return False
-    for _name, stopper in items:
+        probes = dict(_WORKER_PROBES)
+    states = dict.fromkeys(("dub_tools", "lip_sync", "vidu_s3"), "unobserved")
+    for name, probe in probes.items():
         try:
-            stopper()
+            states[name] = probe()
         except Exception:
-            pass
-    return True
+            states[name] = "unavailable"
+    return states
+
+
+def _callbacks(registry, keep):
+    with _RELEASERS_LOCK:
+        return [
+            (str(key) if isinstance(key, str) else callback.__module__, callback)
+            for key, callback in registry.items()
+            if key != keep
+        ]
+
+
+def _release(items, actions, errors, *, strict=False):
+    active = getattr(_RECLAIM, "active", set())
+    _RECLAIM.active = active
+    for name, callback in items:
+        if callback in active:
+            continue
+        active.add(callback)
+        actions.append(name)
+        try:
+            callback()
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            if strict:
+                raise
+            errors.append(f"{name}: {type(exc).__name__}")
+            _LOG.warning("GPU release failed for %s (%s)", name, type(exc).__name__)
+        finally:
+            active.remove(callback)
+
+
+def release_local_gpu_workers(*, keep: str = "", strict: bool = False) -> bool:
+    actions, errors = [], []
+    _release(_callbacks(_LOCAL_WORKERS, keep), actions, errors)
+    if errors and strict:
+        raise H3Error("Could not release GPU workers: " + ", ".join(errors))
+    return bool(actions) and not errors
 
 
 def release_idle_servers() -> None:
-    """Release VRAM held by registered persistent GPU servers (e.g., SGLang-Omni)."""
-    with _RELEASERS_LOCK:
-        releasers = list(_VRAM_RELEASERS)
-    for releaser in releasers:
-        releaser()
+    _release(_callbacks(_VRAM_RELEASERS, ""), [], [])
 
 
-def make_vram_room(
+@dataclass(frozen=True)
+class ReclaimResult:
+    device: str | None
+    requested_mib: float
+    free_mib: float | None
+    actions: tuple[str, ...]
+    errors: tuple[str, ...]
+
+    @property
+    def state(self) -> str:
+        if self.free_mib is None:
+            return "unknown"
+        return "sufficient" if self.free_mib >= self.requested_mib else "insufficient"
+
+    def require_capacity(self) -> None:
+        if self.state == "insufficient":
+            raise H3Error(
+                f"GPU {self.device} has {self.free_mib:g} MiB free after reclaim, "
+                f"{self.requested_mib:g} MiB required. " + ", ".join(self.errors)
+            )
+        if self.state == "unknown":
+            _LOG.warning("GPU %s free memory unknown, proceeding with an estimate", self.device)
+
+
+def reclaim_vram(
     headroom_mib: float,
     free_gpu: Callable[[], object] | None,
     *,
-    evict_servers: bool = True,
     keep_worker: str = "",
-) -> bool:
-    """Ensure at least ``headroom_mib`` free VRAM, freeing peer local workers, ComfyUI, then idle servers."""
-    memory = gpu_memory()
-    if memory is None or memory[0] >= headroom_mib:
-        return True
-    if release_local_gpu_workers(keep=keep_worker):
-        memory = gpu_memory()
-        if memory is not None and memory[0] >= headroom_mib:
-            return True
-    if free_gpu is not None:
-        free_gpu()
-    memory = gpu_memory()
-    if memory is not None and memory[0] < headroom_mib:
-        if not evict_servers:
-            return False
-        release_idle_servers()
-    return True
+    device: int | str | None = None,
+    first: Callable[[], object] | None = None,
+    evict_servers: bool = True,
+    last: Callable[[], object] | None = None,
+) -> ReclaimResult:
+    """Measure after every stage. A callback returning does not prove capacity."""
+    actions, errors = [], []
+    stages = [
+        [(keep_worker + "/idle", first)] if first else [],
+        _callbacks(_LOCAL_WORKERS, keep_worker),
+        [("comfyui", free_gpu)] if free_gpu else [],
+        _callbacks(_VRAM_RELEASERS, keep_worker) if evict_servers else [],
+        [("fallback", last)] if last else [],
+    ]
+
+    def measure():
+        return gpu_memory() if device is None else gpu_memory(device)
+
+    memory = measure()
+    for index, stage in enumerate(stages):
+        if memory is None or memory[0] >= headroom_mib:
+            break
+        if stage:
+            # A failed in-worker unload invalidates its state. Let WorkerSlot reap it.
+            _release(stage, actions, errors, strict=index == 0)
+            memory = measure()
+    return ReclaimResult(
+        _device(device), headroom_mib, memory[0] if memory else None, tuple(actions), tuple(errors)
+    )
+
+
+def make_vram_room(headroom_mib, free_gpu, **options) -> bool:
+    """Compatibility API for callers that only need a yes/no decision."""
+    result = reclaim_vram(headroom_mib, free_gpu, **options)
+    if result.state == "unknown":
+        result.require_capacity()
+    return result.state != "insufficient"

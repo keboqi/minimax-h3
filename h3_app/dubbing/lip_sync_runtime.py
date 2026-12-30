@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import time
 
-from h3_app import audio_tools
 from h3_app.dubbing import lip_sync_worker as layout
 from h3_app.errors import H3Error
 from h3_app.workers import env as worker_env
@@ -90,30 +89,19 @@ def release_for_job(family: str) -> None:
 
 def _make_room(op: str, worker, free_gpu) -> None:
     """Free other loaded lip-sync models, then other GPU engines if VRAM is short."""
-    from h3_app.gpu_runtime import gpu_memory, release_idle_servers
-    from h3_app.dubbing import moss, tools as dubbing_tools
+    from h3_app.gpu_runtime import reclaim_vram
+    from h3_app.dubbing import moss
 
     needed, prefix = LOAD_HEADROOM_MIB.get(op, 0), OP_MODELS.get(op, "")
     if not needed or any(name.startswith(prefix) for name in worker.loaded):
         return
 
-    def short() -> bool:
-        memory = gpu_memory()
-        return memory is not None and memory[0] < needed
+    def release_models():
+        for name in sorted(worker.loaded):
+            worker.request({"op": "unload", "model": name}, 300)
 
-    if not short():
-        return
-    for name in sorted(worker.loaded):
-        worker.request({"op": "unload", "model": name}, 300)
-    if not short():
-        return
-    free_gpu()
-    dubbing_tools.stop()
-    audio_tools.stop()
-    if short():
-        release_idle_servers()
-    if short():
-        moss.release_all()
+    reclaim_vram(needed, free_gpu, keep_worker="lip_sync", first=release_models,
+                 last=moss.release_all).require_capacity()
 
 
 def run(
@@ -128,9 +116,10 @@ def run(
     """Send one lip-sync render request to the resident worker."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
-    from h3_app.gpu_runtime import persist_caches
+    from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
     from h3_app.jobs import JOBS
 
+    register_local_gpu_worker("lip_sync", stop, probe=_SLOT.state)
     JOBS.add_gpu_claim_hook(release_for_job)
     with _SLOT.lock:
         logs = log_dir(runtime)

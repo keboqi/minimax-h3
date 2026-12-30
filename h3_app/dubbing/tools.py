@@ -23,7 +23,6 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from h3_app import audio_tools
 from h3_app.dubbing import tools_worker as layout
 from h3_app.errors import H3Error
 from h3_app.serve.audio_io import (
@@ -149,38 +148,23 @@ def _op_model_requirements(op: str, payload: dict | None = None) -> tuple[int, s
 
 def _make_room(op: str, worker, free_gpu, payload: dict | None = None) -> None:
     """Room for ``op``'s models: the worker's idle models go first, then ComfyUI, VoiceDesign and Drama 3."""
-    from h3_app.gpu_runtime import gpu_memory, release_idle_servers, release_local_gpu_workers
+    from h3_app.gpu_runtime import reclaim_vram
 
     needed, prefix = _op_model_requirements(op, payload)
     if not needed or (prefix and any(name.startswith(prefix) for name in worker.loaded)):
         return
 
-    def short() -> bool:
-        memory = gpu_memory()
-        return memory is not None and memory[0] < needed
+    def release_models():
+        for name in sorted(worker.loaded):
+            worker.request({"op": "unload", "model": name}, 300)
 
-    if not short():
-        return
-    for name in sorted(worker.loaded):
-        worker.request({"op": "unload", "model": name}, 300)
-    if not short():
-        return
-    release_local_gpu_workers(keep="dub_tools")
-    if not short():
-        return
-    if free_gpu is not None:
-        free_gpu()
-    audio_tools.stop()
-    from . import cohere_transcribe, diarization
-
-    cohere_transcribe.stop()
-    diarization.stop()
-    if short():
-        release_idle_servers()
-    if short():
+    def release_zonos():
         from h3_app.audio.serving.zonos3_client import release_zonos3_for_job
 
         release_zonos3_for_job("align_make_room")
+
+    reclaim_vram(needed, free_gpu, keep_worker="dub_tools", first=release_models,
+                 last=release_zonos).require_capacity()
 
 
 def _resolve_or_download_hf_weights(
@@ -289,13 +273,11 @@ def _resolve_or_download_voice_isolator_weights(runtime, *, hf_token: str | None
 
 def _record_h3_serve_model(runtime, model_id: str) -> None:
     global _H3_SERVE_LOADED_RUNTIME
-    from h3_app.gpu_runtime import register_local_gpu_worker
     from h3_app.jobs import JOBS
 
     with _H3_SERVE_LOCK:
         _H3_SERVE_LOADED_RUNTIME = runtime
         _H3_SERVE_LOADED_MODELS.add(model_id)
-    register_local_gpu_worker("dub_tools", stop)
     JOBS.add_gpu_claim_hook(release_for_job)
 
 
@@ -959,7 +941,7 @@ def _run_worker_op(
     from h3_app.gpu_runtime import persist_caches, register_local_gpu_worker
     from h3_app.jobs import JOBS
 
-    register_local_gpu_worker("dub_tools", stop)
+    register_local_gpu_worker("dub_tools", _SLOT.stop, probe=_SLOT.state)
     report = report or (lambda _message: None)
     JOBS.add_gpu_claim_hook(release_for_job)
     with _SLOT.lock:

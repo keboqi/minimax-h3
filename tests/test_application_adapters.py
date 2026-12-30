@@ -487,19 +487,24 @@ class ApplicationAdaptersTests(unittest.TestCase):
         vars(app)["backend_status"] = lambda: "refreshed backend"
         try:
             app.unload_comfy_models()
-            unload_message, unload_status = app.unload_all_models()
+            response = unittest.mock.Mock()
+            response.json.return_value = {"devices": [{"type": "cuda", "torch_vram_total": 0}]}
+            with unittest.mock.patch.object(app, "api_get", return_value=response) as get, \
+                    unittest.mock.patch.object(app.time, "sleep"):
+                unload_message, unload_status = app.unload_all_models()
+            self.assertEqual(get.call_count, 2)
         finally:
             vars(app)["api_post"] = original_api_post
             vars(app)["backend_status"] = original_backend_status
         self.assertEqual(
             captured_free_call,
             {
-                "path": "/free",
-                "kwargs": {"json": {"unload_models": True, "free_memory": True}},
+                "path": "/api/free",
+                "kwargs": {"json": {"unload_models": True, "free_memory": True}, "timeout": 10.0},
             },
         )
         self.assertEqual(
-            unload_message, "All models unloaded and cached VRAM released."
+            unload_message, "Managed models unloaded and ComfyUI memory release verified."
         )
         self.assertEqual(unload_status, "refreshed backend")
         captured_api_call: dict[str, app.Any] = {}

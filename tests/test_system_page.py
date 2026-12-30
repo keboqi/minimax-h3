@@ -1518,9 +1518,10 @@ class SystemPageTests(unittest.TestCase):
                     self.models.clear()
                 return True
 
-            def stop(self):
+            def stop_idle(self):
                 self.is_running = False
                 self.models.clear()
+                return "ok"
 
         fake_mgr = FakeServeManager()
         services = SystemPageServices(
@@ -1611,6 +1612,12 @@ class SystemPageTests(unittest.TestCase):
                     "vram_loaded": self.vram_loaded,
                     "jobs_in_progress": self.jobs_in_progress,
                 }
+
+            def idle_action(self, action):
+                if self.jobs_in_progress:
+                    return "busy"
+                changed = self.free_vram() if action == "free" else self.stop()
+                return "ok" if changed else "idle"
 
             def free_vram(self):
                 if not self.is_running or not self.vram_loaded:

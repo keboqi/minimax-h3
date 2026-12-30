@@ -392,13 +392,11 @@ def release_for_job(family: str) -> None:
 
 def _record_loaded(runtime, model_id: str) -> None:
     global _LAST_RUNTIME
-    from h3_app.gpu_runtime import register_local_gpu_worker
     from h3_app.jobs import JOBS
 
     with _STATE_LOCK:
         _LAST_RUNTIME = runtime
         _LOADED_MODELS.add(model_id)
-    register_local_gpu_worker("diarization", stop)
     JOBS.add_gpu_claim_hook(release_for_job)
 
 

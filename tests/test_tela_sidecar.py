@@ -639,7 +639,7 @@ def test_exclusive_vram_handoff_no_coresidency(
 
     # 1. Before Tela runs, if ComfyUI holds Torch VRAM, the registered ComfyUI releaser is called.
     events: list[str] = []
-    monkeypatch.setattr(tela_sidecar, "_COMFY_VRAM_RELEASER", lambda: events.append("free_comfy"))
+    monkeypatch.setattr(tela_sidecar, "_COMFY_VRAM_RELEASER", lambda timeout: events.append("free_comfy"))
     monkeypatch.setattr(tela_sidecar, "comfy_enabled", lambda: True)
     monkeypatch.setattr(
         tela_sidecar.requests,
@@ -721,6 +721,8 @@ def test_bundled_repo_archive_integrity_extraction_and_auto_routing(
     monkeypatch.delenv("H3_TELA_BIN", raising=False)
     monkeypatch.delenv("H3_TELA_DIR", raising=False)
     monkeypatch.setenv("H3_TELA_BUNDLED_ARCHIVE", str(mini_archive))
+    from h3_app import tela_install
+    monkeypatch.setattr(tela_install, "bundled_tela_archive_is_available", lambda *_a, **_kw: True)
     monkeypatch.setattr(tela_sidecar, "bundled_tela_archive_is_available", lambda *_a, **_kw: True)
     monkeypatch.setattr(
         tela_sidecar.subprocess,
@@ -728,7 +730,7 @@ def test_bundled_repo_archive_integrity_extraction_and_auto_routing(
         MagicMock(side_effect=AssertionError("git/cmake must not run when bundled archive is used")),
     )
     monkeypatch.setattr(
-        tela_sidecar,
+        tela_install,
         "urlopen",
         MagicMock(side_effect=AssertionError("urlopen must not run when bundled archive is used")),
     )

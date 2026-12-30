@@ -365,7 +365,6 @@ def transcribe(
 ) -> dict:
     """``{"segments", "words", "activity"}`` for ``audio`` (16 kHz mono) via unified `h3-serve`."""
     global _LAST_RUNTIME
-    from h3_app.gpu_runtime import register_local_gpu_worker
     from h3_app.jobs import JOBS
     from h3_app.serve.client import shared_h3_serve
 
@@ -380,7 +379,6 @@ def transcribe(
     if not mgr.settings.endpoint_url:
         report("Downloading Nemotron 3.5 Transcribe (first use only)")
         model_dir = ensure_model(settings, token=hf_token)
-        register_local_gpu_worker(FAMILY, stop_all)
         JOBS.add_gpu_claim_hook(release_for_job)
         _make_room(settings)
     else:

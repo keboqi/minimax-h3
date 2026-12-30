@@ -128,6 +128,24 @@ class _DummyRunner:
 
 
 class ModelSupervisorTests(unittest.TestCase):
+    def test_shutdown_drain_is_owner_only_and_atomic_with_leases(self):
+        import os
+        from unittest.mock import patch
+        from h3_app.serve.memory import ModelBusyError
+
+        sup = ModelSupervisor(device="cpu")
+        sup.register_runner("audio", _DummyRunner("audio"))
+        with patch.dict(os.environ, H3_SERVE_CONTROL_TOKEN="test-only"):
+            app = build_h3_serve_app(sup)
+        with TestClient(app) as client:
+            headers = {"X-H3-Control": "test-only"}
+            self.assertEqual(client.post("/internal/drain").status_code, 403)
+            with sup.lease("audio"):
+                self.assertEqual(client.post("/internal/drain", headers=headers).status_code, 409)
+            self.assertEqual(client.post("/internal/drain", headers=headers).status_code, 204)
+            with self.assertRaises(ModelBusyError):
+                sup.acquire_lease("audio")
+
     def test_acquire_during_reconfiguration_uses_new_factory(self) -> None:
         sup = ModelSupervisor(device="cpu")
         old = _DummyRunner("old")

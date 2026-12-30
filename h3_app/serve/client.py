@@ -1,7 +1,7 @@
 """Managed single-process `h3-serve` daemon & HTTP/WebSocket client (`h3_app.serve.client`).
 
 Coordinates one local `h3-serve` daemon (`127.0.0.1:8090` default, or remote `H3_SERVE_URL`)
-across all 22 registered audio, speech, vision, translation, and duplex model runners so switching
+across registered audio, speech, vision, translation, and duplex model runners so switching
 models reuses a single CUDA context with `<0.5s` pinned-RAM `/sleep` & `/wake_up`.
 """
 
@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -270,6 +271,7 @@ class H3ServeManager:
         self._session: requests.Session | None = None
         self._active_lock = threading.Lock()
         self._active_requests = 0
+        self._control_token = secrets.token_hex(32)
 
     @property
     def base_url(self) -> str:
@@ -339,6 +341,7 @@ class H3ServeManager:
             PYTHONNOUSERSITE="1",
             PYTHONUNBUFFERED="1",
             HF_HUB_OFFLINE="1",
+            H3_SERVE_CONTROL_TOKEN=self._control_token,
             H3_SERVE_CACHE=str(shared_cache),
             H3_SERVE_COMPILE_CACHE=str(compile_cache),
             TRITON_CACHE_DIR=str(compile_cache / "triton"),
@@ -520,18 +523,20 @@ class H3ServeManager:
                 return
 
             # Ensure ComfyUI / external local workers leave enough VRAM before loading/waking
-            if not (info is not None and info.get("state") == "ready" and not options):
-                mem = gpu_runtime.gpu_memory()
-                if mem is not None and mem[0] < estimated_footprint_mib:
-                    # Ask h3-serve itself to sleep idle peer models first (<0.5s) if already running
-                    if info is not None or self.healthy(timeout=0.5):
-                        self.release_vram(need_free_mib=estimated_footprint_mib, exclude=[model_id])
-                        mem = gpu_runtime.gpu_memory()
-                    if mem is not None and mem[0] < estimated_footprint_mib:
-                        gpu_runtime.release_local_gpu_workers()
-                        if free_gpu is not None:
-                            progress(f"Reclaiming ComfyUI VRAM for {model_id}")
-                            free_gpu()
+            if estimated_footprint_mib > 0 and not (info and info.get("state") == "ready"):
+                # Reconfiguration replaces existing weights under the supervisor lock.
+                def release_peers():
+                    self.release_vram(need_free_mib=estimated_footprint_mib, exclude=[model_id])
+
+                def release_comfy():
+                    progress(f"Reclaiming ComfyUI VRAM for {model_id}")
+                    free_gpu()
+
+                gpu_runtime.reclaim_vram(
+                    estimated_footprint_mib, release_comfy if free_gpu else None,
+                    first=release_peers, keep_worker="h3-serve", device=self.settings.cuda_device,
+                    evict_servers=False,
+                ).require_capacity()
 
             if not self.running() and not self.healthy(timeout=0.5):
                 # Cold boot: pass full spec + options directly to CLI so `ColdPrefetcher` overlaps `import torch`!
@@ -675,24 +680,55 @@ class H3ServeManager:
         except requests.RequestException:
             return False
 
-    def release_vram(
+    def stop_idle(self) -> str:
+        with self._lock, self._active_lock:
+            if self.settings.endpoint_url or not self.running():
+                return "unowned"
+            if self._active_requests:
+                return "busy"
+            try:
+                response = self.http().post(
+                    f"{self.base_url}/internal/drain", headers={"X-H3-Control": self._control_token},
+                    timeout=2.0, allow_redirects=False,
+                )
+            except requests.RequestException:
+                return "unavailable"
+            if response.status_code == 409:
+                return "busy"
+            if response.status_code != 204:
+                return "unavailable"
+            proc = self.process
+            self.stop()
+            return "ok" if proc.poll() is not None else "unavailable"
+
+    def release_vram(self, need_free_mib: float = 0.0, *, exclude: list[str] | None = None,
+                     unload: bool = False) -> bool:
+        return self.release_details(need_free_mib, exclude=exclude, unload=unload) is not None
+
+    def release_details(
         self,
         need_free_mib: float = 0.0,
         *,
         exclude: list[str] | None = None,
         unload: bool = False,
-    ) -> bool:
+    ) -> dict[str, Any] | None:
         if self.settings.endpoint_url or not self.running() or not self.healthy(timeout=1.0):
-            return False
+            return None
         try:
             resp = self.http().post(
                 f"{self.base_url}/release",
                 json={"need_free_mib": float(need_free_mib), "exclude": exclude or [], "unload": bool(unload)},
                 timeout=30.0,
             )
-            return resp.ok
-        except requests.RequestException:
-            return False
+            data = resp.json() if resp.ok else None
+            if not isinstance(data, dict):
+                return None
+            if unload and (data.get("status") not in {"unloaded", "partial_busy"}
+                           or not isinstance(data.get("unloaded"), list) or not isinstance(data.get("busy"), list)):
+                return None
+            return data
+        except (requests.RequestException, ValueError):
+            return None
 
     def stop(self) -> None:
         with self._lock:
@@ -770,13 +806,10 @@ def release_h3_serve_for_job(family: str) -> None:
     if mgr is None:
         return
     if family == "unload":
-        mgr.stop()
+        if mgr.stop_idle() in {"busy", "unavailable"}:
+            raise H3Error("Cannot unload h3-serve while busy or unreachable.")
     elif family not in H3_SERVE_FAMILIES:
-        # Sleep only idle runners into pinned host RAM (<0.5s wake) without interrupting any active request!
-        with mgr._active_lock:
-            if mgr._active_requests > 0:
-                mgr.release_vram(need_free_mib=0.0, unload=False)
-                return
+        # The daemon skips busy runners, including streams from other clients.
         mgr.release_vram(need_free_mib=0.0, unload=False)
 
 
@@ -786,7 +819,7 @@ def stop_h3_serve() -> None:
             _MANAGER.stop()
 
 
-gpu_runtime.register_vram_releaser(lambda: release_h3_serve_for_job("external_vram_reclaim"))
+gpu_runtime.register_vram_releaser(lambda: release_h3_serve_for_job("external_vram_reclaim"), name="h3-serve")
 atexit.register(stop_h3_serve)
 
 
