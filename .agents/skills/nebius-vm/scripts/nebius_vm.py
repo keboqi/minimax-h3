@@ -189,7 +189,9 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
         "ssh", "-i", priv_key,
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=10",
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
         f"{ssh_user}@{pub_ip}",
     ]
 

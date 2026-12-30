@@ -14,6 +14,7 @@ description: >-
 
 - **Respect scope strictly**: Reuse the user's endpoint, workspace, and project. A local draft or refinement ends with a verified local save; skip remote pull/push unless requested. **Project only** means authoring editable scripts, direction, shot plans, and offline bundles — leave generation, downloads, paid calls, remix, rendering, export, and transfer to authorized steps.
 - **Report truth, not assumptions**: Distinguish draft vs. generated vs. verified, estimated vs. measured duration, and planned vs. ready assets. An enabled button, valid bundle, or HTTP 200 alone never proves playback or job success.
+- **Actively monitor long-running commands (never blindly wait)**: For any long-running sync, transfer, generation, export, or remote GPU step, do NOT rely on long timeouts or sit silently waiting. Always set a short `NotificationTimeoutSeconds` (`30–60` s) heartbeat, inspect live task logs / Studio job status / progress on every check-in to confirm real forward progress, and immediately diagnose/intervene if output stalls (without blindly resubmitting an in-flight remote job).
 - **Load only the reference you need**:
 
 | Task | Read first |

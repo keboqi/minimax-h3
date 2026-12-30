@@ -132,10 +132,14 @@ Run from the workspace root:
   transition before treating a VM as failed.
 - **Verification after `create`:** Confirm SSH + GPU + disk with:
   ```powershell
-  ssh -i "<private_ssh_key>" -o StrictHostKeyChecking=accept-new -o BatchMode=yes <user>@<public_ip> "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && df -h /"
+  ssh -n -i "<private_ssh_key>" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 <user>@<public_ip> "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && df -h /"
   ```
+- **Hard anti-hang & active monitoring SSH rules (NEVER leave a paid GPU VM blindly waiting):**
+  1. **Always bound SSH connections:** Pass `-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3` on every `ssh`/`scp` call, and add `-n` whenever not piping stdin.
+  2. **Actively monitor long commands (short check-in heartbeats, never blind waits):** Do NOT wait blindly on huge timeouts — set a short `NotificationTimeoutSeconds` (`30–60` s) on every command talking to a live Nebius VM. When notified that a long job (bootstrap, model download, GPU render) is still running, immediately inspect its live log / `nvidia-smi` / network/disk progress (e.g. `manage_task` `status` or remote log tail) to confirm real forward progress, and kill/fix immediately if output has stalled.
+  3. **Never pass nested quotes through PowerShell to `ssh` and always strip `\r` remotely:** Windows PowerShell strips inner double quotes in remote `ssh` strings and appends CRLF when piping to native commands. Always pipe multi-command or quoted remote scripts via stdin and strip `\r` on the remote end (`@' ... '@ | ssh ... "tr -d '\r' | bash -s"` or `"tr -d '\r' | /home/ubuntu/minimax-h3/h3/.venv/bin/python3 -u -"`).
 - **Running long-lived remote jobs (e.g. `run_h3.sh`):** Launch inside a
   detached `tmux` session (`tmux new-session -d -s h3 '... 2>&1 | tee run_h3.log'`)
-  and pipe multi-line watcher scripts via a PowerShell here-string
-  (`@' ... '@ | ssh ... "python3 -u -"`) to avoid Windows/OpenSSH quote-escaping
-  issues.
+  and pipe multi-line watcher scripts via a PowerShell here-string with `\r`
+  stripped (`@' ... '@ -replace "`r","" | ssh ... "python3 -u -"`) and an explicit
+  wall-clock deadline inside the watcher script.

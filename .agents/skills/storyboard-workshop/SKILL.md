@@ -19,6 +19,8 @@ description: >-
 Use this skill to take a Prism Storyboard multi-scene H3 film through the full **Plan & Prepare Media → Validate & Push to Workshop → GPU Studio Render → Local Pull & Refine → Verify → Push Back** loop using the repo's built-in delta project transfer API, local conditioning generators, Gemini multimodal QA, and local CPU Workshop.
 
 > Detailed mode selection, `flow` vs `cut` continuation semantics, `<Picture N>` cast/media indexing, and exact MiniMax H3 prompt contracts live in [authoring-and-prompt-rules.md](./references/authoring-and-prompt-rules.md). Conditioning asset craft, parallel GPT Image 2.5 / Nano Banana 3 generation, remote/local GPU voice design, partial-take sync, and post-generation QA rules live in [conditioning-and-refinement-rules.md](./references/conditioning-and-refinement-rules.md). Read both before authoring scenes or revising a pulled storyboard.
+>
+> **Active monitoring (never blindly wait):** For any long-running media generation (`gen-images`, `gen-voices`), remote `pull`/`push`, GPU render, Gemini `review`, or FFmpeg `render`, do NOT sit blindly behind long timeouts. Set a short `NotificationTimeoutSeconds` (`30–60` s) heartbeat, inspect live task output / job status / disk progress on every check-in to verify real forward motion, and intervene immediately if a command stalls (without blindly resubmitting an in-flight remote job).
 
 ---
 

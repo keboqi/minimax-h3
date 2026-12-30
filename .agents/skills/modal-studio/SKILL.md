@@ -103,3 +103,14 @@ Run from the workspace root:
    of waiting for `SCALEDOWN_WINDOW`. Confirm `remaining: []`. Never stop
    `minimax-h3-workshop` unless explicitly asked. Do creative QA locally after
    the GPU container is stopped.
+
+## Active Monitoring (Never Blindly Wait)
+
+- Paid Modal GPU containers bill continuously while alive. Never launch an
+  unmonitored command or rely on a long timeout to catch a hang.
+- Set a short `NotificationTimeoutSeconds` (`30–60` s) heartbeat on every
+  `wake`, `push`, `generate`, and `pull` command. On each check-in, inspect
+  live task logs, `modal_studio.py status`, and remote Studio run progress to
+  verify real forward motion, and intervene immediately if a command stalls
+  (recovering any completed remote work before retrying, never blindly
+  resubmitting an active run).
