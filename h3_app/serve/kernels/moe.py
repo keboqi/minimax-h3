@@ -406,6 +406,44 @@ def fp8_moe_forward(
     return out.to(x.dtype)
 
 
+def nvfp4_linear_forward(
+    x: torch.Tensor,
+    packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+) -> torch.Tensor:
+    """W4A16 NVFP4 linear projection (`x [..., K] @ dequant(packed [N, K//2]).T`).
+
+    Uses a zero-allocation Triton decode kernel for small decode batches (`rows <= 16`)
+    avoiding full-matrix dequantization overhead and remaining 100% CUDA-graph safe.
+    """
+    orig_shape = x.shape
+    cols = int(orig_shape[-1])
+    rows = x.numel() // cols if cols > 0 else 0
+    out_features = int(packed.shape[0])
+    if rows == 0:
+        return torch.empty((*orig_shape[:-1], out_features), dtype=x.dtype, device=x.device)
+
+    x_2d = x.reshape(rows, cols)
+    if (
+        can_use_triton(x_2d)
+        and rows <= 16
+        and cols % 128 == 0
+        and out_features % 8 == 0
+        and packed.is_contiguous()
+        and block_scale.is_contiguous()
+    ):
+        x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+        y = torch.empty((rows, out_features), dtype=x.dtype, device=x.device)
+        _nvfp4_linear_decode_kernel[(out_features // 8, rows)](
+            x_c, packed, block_scale, global_scale, y, out_features, cols, 8
+        )
+        return y.reshape(*orig_shape[:-1], out_features)
+
+    w = dequantize_nvfp4_reference(packed, block_scale, global_scale, out_dtype=x.dtype)
+    return F.linear(x_2d, w).reshape(*orig_shape[:-1], out_features)
+
+
 def bf16_moe_forward(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -416,6 +454,8 @@ def bf16_moe_forward(
     interleaved: bool = False,
     gate_first: bool = True,
     round_act_dtype: torch.dtype | None = None,
+    act_buf: torch.Tensor | None = None,
+    yr_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute routed BF16/FP32 MoE (`w13 [E, 2*I, K]`, `w2 [E, K, I]`).
 
@@ -426,6 +466,49 @@ def bf16_moe_forward(
     rows, hidden = x.shape
     if rows == 0:
         return torch.empty_like(x)
+    top_k = int(topk_ids.shape[1])
+    inter = int(w13.shape[1]) // 2
+    pairs = rows * top_k
+    if (
+        can_use_triton(x)
+        and (rows <= 32 or act_buf is not None)
+        and hidden % 64 == 0
+        and inter % 64 == 0
+        and w13.is_contiguous()
+        and w2.is_contiguous()
+        and (round_act_dtype is None or round_act_dtype == torch.bfloat16)
+    ):
+        x_c = x if x.is_contiguous() else x.contiguous()
+        flat_ids = topk_ids.reshape(-1)
+        act = act_buf[:pairs] if act_buf is not None else torch.empty((pairs, inter), dtype=torch.float32, device=x.device)
+        yr = yr_buf[:pairs] if yr_buf is not None else torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
+        _bf16_moe_up_decode_kernel[(inter // 8, pairs)](
+            x_c,
+            flat_ids,
+            w13,
+            act,
+            top_k,
+            inter,
+            hidden,
+            interleaved,
+            gate_first,
+            round_act_dtype == torch.bfloat16,
+            8,
+            64,
+        )
+        _bf16_moe_down_decode_kernel[(hidden // 8, pairs)](
+            act,
+            flat_ids,
+            w2,
+            yr,
+            hidden,
+            inter,
+            8,
+            64,
+        )
+        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
+        return weighted.sum(dim=1).to(x.dtype)
+
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
     use_bf16_mm = x.is_cuda and w13.dtype == torch.bfloat16
     x_mm = x.to(torch.bfloat16) if use_bf16_mm else x.float()
@@ -718,3 +801,94 @@ if HAS_TRITON:
             val = tl.maximum(val, 0.0)
             val = val * val
         tl.store(Y + route_idx[:, None] * N + offs_n[None, :], val.to(Y.dtype.element_ty), mask=m_mask[:, None])
+
+    @triton.jit
+    def _nvfp4_linear_decode_kernel(
+        X,
+        Packed,
+        Blocks,
+        GlobalScale,
+        Y,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        m = tl.program_id(1)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        acc = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, 128):
+            col = start + tl.arange(0, 128)
+            byte = tl.load(Packed + row[:, None] * (K // 2) + (col[None, :] // 2))
+            code = (byte.to(tl.int32) >> ((col[None, :] % 2) * 4)) & 15
+            mag = ((0xC8643210 >> ((code & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
+            scale = tl.load(Blocks + row[:, None] * (K // 16) + (col[None, :] // 16)).to(tl.float32)
+            xv = tl.load(X + m * K + col).to(tl.float32)
+            w = tl.where(code < 8, mag, -mag) * scale
+            acc += tl.sum(w * xv[None, :], axis=1)
+        g = tl.load(GlobalScale).to(tl.float32) * 0.5
+        tl.store(Y + m * N + row, (acc * g).to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _bf16_moe_up_decode_kernel(
+        X,
+        IDs,
+        Weight,
+        Y,
+        TOP: tl.constexpr,
+        INTER: tl.constexpr,
+        K: tl.constexpr,
+        INTERLEAVED: tl.constexpr,
+        GATE_FIRST: tl.constexpr,
+        ROUND_BF16: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pair = tl.program_id(1)
+        expert = tl.load(IDs + pair).to(tl.int64)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        x_row = pair // TOP
+        if INTERLEAVED:
+            mat_a = expert * (2 * INTER) + 2 * row
+            mat_b = expert * (2 * INTER) + 2 * row + 1
+        else:
+            mat_a = expert * (2 * INTER) + row
+            mat_b = expert * (2 * INTER) + INTER + row
+        acc_a = tl.full((ROWS,), 0.0, tl.float32)
+        acc_b = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, BLOCK_K):
+            col = start + tl.arange(0, BLOCK_K)
+            xv = tl.load(X + x_row * K + col).to(tl.float32)
+            wa = tl.load(Weight + mat_a[:, None] * K + col[None, :]).to(tl.float32)
+            wb = tl.load(Weight + mat_b[:, None] * K + col[None, :]).to(tl.float32)
+            acc_a += tl.sum(wa * xv[None, :], axis=1)
+            acc_b += tl.sum(wb * xv[None, :], axis=1)
+        if GATE_FIRST:
+            act = (acc_a * tl.sigmoid(acc_a)) * acc_b
+        else:
+            act = (acc_b * tl.sigmoid(acc_b)) * acc_a
+        if ROUND_BF16:
+            act = act.to(tl.bfloat16).to(tl.float32)
+        tl.store(Y + pair * INTER + row, act.to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _bf16_moe_down_decode_kernel(
+        X,
+        IDs,
+        Weight,
+        Y,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pair = tl.program_id(1)
+        expert = tl.load(IDs + pair).to(tl.int64)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        mat_row = expert * N + row
+        acc = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, BLOCK_K):
+            col = start + tl.arange(0, BLOCK_K)
+            xv = tl.load(X + pair * K + col).to(tl.float32)
+            wv = tl.load(Weight + mat_row[:, None] * K + col[None, :]).to(tl.float32)
+            acc += tl.sum(wv * xv[None, :], axis=1)
+        tl.store(Y + pair * N + row, acc.to(Y.dtype.element_ty))

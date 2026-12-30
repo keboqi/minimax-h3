@@ -545,6 +545,87 @@ class H3ServeStage4Tests(unittest.TestCase):
             finally:
                 supervisor.stop_all()
 
+    def test_vibevoice_codec_slot_pool_parity_and_scheduler_target_batch(self):
+        """Verify batched `VibeVoiceCodecSlotPool` matches independent `VibeVoiceCodecState` (< 1e-6),
+        and `DuplexFrameScheduler` dispatches immediately once `target_batch_fn()` sessions arrive."""
+        import time
+        from h3_app.serve.sched.duplex import DuplexFrameScheduler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = _build_synthetic_haru_checkpoint(Path(tmp) / "haru_pool", is_moe=False)
+            runner = HaruDuplexRunner.load(
+                ckpt,
+                device="cpu",
+                dtype=torch.float32,
+                max_sessions=4,
+                encode_text_fn=_fake_haru_encode,
+                decode_tokens_fn=_fake_haru_decode,
+            )
+            try:
+                codec = runner.codec
+                fs = codec.frame_samples
+                g = torch.Generator().manual_seed(777)
+                pcm_s0 = torch.randn((4, fs), generator=g, dtype=torch.float32) * 0.3
+                pcm_s1 = torch.randn((4, fs), generator=g, dtype=torch.float32) * 0.3
+
+                st0 = codec.new_state()
+                st1 = codec.new_state()
+                pool = codec.new_slot_pool(max_slots=3)
+                slots_with_scratch = torch.tensor([0, 1, pool.scratch_slot], dtype=torch.long)
+
+                for step in range(4):
+                    ref_e0 = codec.encode(pcm_s0[step : step + 1], state=st0)
+                    ref_e1 = codec.encode(pcm_s1[step : step + 1], state=st1)
+                    batched_in = torch.stack([pcm_s0[step], pcm_s1[step], torch.zeros(fs)], dim=0)
+                    got_e = codec.encode_frame_slots(batched_in, slots_with_scratch, pool)
+                    self.assertLess(float((got_e[0:1] - ref_e0).abs().max().item()), 1e-6)
+                    self.assertLess(float((got_e[1:2] - ref_e1).abs().max().item()), 1e-6)
+
+                    ref_d0 = codec.decode(ref_e0, state=st0)
+                    ref_d1 = codec.decode(ref_e1, state=st1)
+                    got_d = codec.decode_frame_slots(got_e, slots_with_scratch, pool)
+                    self.assertLess(float((got_d[0:1] - ref_d0).abs().max().item()), 1e-6)
+                    self.assertLess(float((got_d[1:2] - ref_d1).abs().max().item()), 1e-6)
+
+                # Verify batched top-k + top-p sampling parity (`top_p = 0.92`, production Haru setting)
+                s0 = runner.open_session({"temperature": 0.78, "extra_body": {"top_k": 20, "top_p": 0.92, "seed": 11}})
+                s1 = runner.open_session({"temperature": 0.78, "extra_body": {"top_k": 20, "top_p": 0.92, "seed": 22}})
+                try:
+                    logits_pair = torch.randn((2, 96), generator=g, dtype=torch.float32)
+                    u_pair = [0.35, 0.72]
+                    batched_toks = runner._sample_tokens_batch([s0, s1], logits_pair.clone(), u_pair)
+                    single_0 = runner._sample_tokens_batch([s0], logits_pair[0:1].clone(), [u_pair[0]])[0]
+                    single_1 = runner._sample_tokens_batch([s1], logits_pair[1:2].clone(), [u_pair[1]])[0]
+                    self.assertEqual(batched_toks, [single_0, single_1])
+                finally:
+                    runner.close_session(s0)
+                    runner.close_session(s1)
+            finally:
+                runner.stop()
+
+        # Verify `target_batch_fn` skips the 250 ms coalesce window as soon as all 2 sessions submit!
+        batch_sizes: list[int] = []
+        sched = DuplexFrameScheduler[int, int](
+            name="test-target",
+            step_batch_fn=lambda items: (batch_sizes.append(len(items)) or [x * 2 for x in items]),
+            prefill_chunk_fn=lambda x: x,
+            coalesce_window_s=0.25,
+            max_batch_size=8,
+            target_batch_fn=lambda: 2,
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                t0 = time.perf_counter()
+                f0 = pool.submit(sched.submit_decode, "a", 3)
+                f1 = pool.submit(sched.submit_decode, "b", 5)
+                res = (f0.result(), f1.result())
+                dt = time.perf_counter() - t0
+            self.assertEqual(res, (6, 10))
+            self.assertLess(dt, 0.12)
+            self.assertIn(2, batch_sizes)
+        finally:
+            sched.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

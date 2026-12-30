@@ -383,6 +383,75 @@ class AmphionTalkerBridge:
             if arr.size > 0:
                 yield arr
 
+    def synthesize_pcm_48k_oneshot(
+        self,
+        text: str,
+        voice_cond: Optional[VoiceConditioning] = None,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> np.ndarray:
+        """Synthesize full `text` into 48 kHz mono float32 in one DAC pass (zero streaming overlap waste).
+
+        Intended for offline podcast rendering where low TTFA is unnecessary; avoids the ~2.5x redundant
+        overlap-window DAC vocoding and repeated `_codec_lock` acquisitions of chunked streaming synthesis.
+        """
+        clean = str(text or "").strip()
+        if not clean:
+            return np.zeros(0, dtype=np.float32)
+
+        if self._supervisor is not None:
+            lease = self._acquire_s2pro_lease()
+            if lease is not None:
+                try:
+                    runner = lease.runner
+                    refs = (
+                        [(voice_cond.ref_wav_bytes, "")]
+                        if (voice_cond is not None and voice_cond.ref_wav_bytes)
+                        else None
+                    )
+                    max_tok = min(1024, max(128, len(clean) * 8))
+                    if hasattr(runner, "synthesize_wav"):
+                        raw_bytes = runner.synthesize_wav(
+                            text=clean,
+                            references=refs,
+                            max_new_tokens=max_tok,
+                            response_format="pcm",
+                            cancel_event=cancel_event,
+                        )
+                        if not raw_bytes:
+                            return np.zeros(0, dtype=np.float32)
+                        default_sr = int(getattr(runner, "sample_rate", DEFAULT_DAC_SAMPLE_RATE))
+                        if len(raw_bytes) >= 4 and raw_bytes[:4] == b"RIFF":
+                            arr, sr = decode_riff_wav_bytes(raw_bytes, default_sr=default_sr)
+                        else:
+                            even = len(raw_bytes) - (len(raw_bytes) % 2)
+                            arr = (
+                                np.frombuffer(raw_bytes[:even], dtype="<i2").astype(np.float32) / 32768.0
+                                if even > 0
+                                else np.zeros(0, dtype=np.float32)
+                            )
+                            sr = default_sr
+                    elif hasattr(runner, "synthesize_pcm"):
+                        wav_np, sr = runner.synthesize_pcm(
+                            text=clean,
+                            references=refs or [],
+                            cancel_event=cancel_event,
+                        )
+                        arr = np.asarray(wav_np, dtype=np.float32).reshape(-1)
+                    else:
+                        return self.synthesize_pcm_48k(clean, voice_cond=voice_cond, cancel_event=cancel_event)
+                    if int(sr) != TALKER_OUTPUT_SR and arr.size > 0:
+                        arr = resample_1d(arr, int(sr), TALKER_OUTPUT_SR)
+                    return arr
+                except Exception as exc:
+                    print(f"[amphion-talker] Co-resident S2-Pro oneshot synthesis failed: {exc}", flush=True)
+                finally:
+                    lease.release()
+
+        if self._dots is not None:
+            return self._dots.synthesize_pcm_48k(clean, voice_cond=voice_cond, cancel_event=cancel_event)
+        return np.zeros(0, dtype=np.float32)
+
     def synthesize_pcm_48k(
         self,
         text: str,

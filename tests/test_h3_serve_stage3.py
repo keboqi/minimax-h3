@@ -1094,6 +1094,116 @@ class H3ServeStage3Tests(unittest.TestCase):
             finally:
                 supervisor.stop_all()
 
+    def test_fish_realtime_audio_cache_prefix_cache_and_kernel_parity(self):
+        """Verify FishRealtimeRunner audio embedding LRU cache, multi-turn KV+GDN PrefixCache parity,
+        and `nvfp4_linear_forward` / `bf16_moe_forward` numerical accuracy."""
+        from h3_app.serve.kernels.moe import (
+            bf16_moe_forward,
+            dequantize_nvfp4_reference,
+            nvfp4_linear_forward,
+        )
+
+        # 1) `nvfp4_linear_forward` matches reference dequantized `F.linear`
+        g = torch.Generator().manual_seed(314)
+        w_ref = torch.randn((1, 16, 32), generator=g, dtype=torch.float32) * 0.2
+        pk, sc, gs = _pack_nvfp4_tensor(w_ref)
+        x_in = torch.randn((3, 32), generator=g, dtype=torch.float32)
+        y_lin = nvfp4_linear_forward(x_in, pk[0], sc[0], gs[0])
+        y_ref = F.linear(x_in, dequantize_nvfp4_reference(pk[0], sc[0], gs[0], out_dtype=torch.float32))
+        self.assertLess(float((y_lin - y_ref).abs().max().item()), 1e-5)
+
+        # 2) `bf16_moe_forward` accepts pre-allocated `act_buf`/`yr_buf` for both layouts
+        w13 = torch.randn((4, 32, 16), generator=g, dtype=torch.float32) * 0.1
+        w2 = torch.randn((4, 16, 16), generator=g, dtype=torch.float32) * 0.1
+        xm = torch.randn((2, 16), generator=g, dtype=torch.float32)
+        tids = torch.tensor([[0, 2], [1, 3]], dtype=torch.int32)
+        tw = torch.tensor([[0.6, 0.4], [0.7, 0.3]], dtype=torch.float32)
+        act_b = torch.empty((4, 16), dtype=torch.float32)
+        yr_b = torch.empty((4, 16), dtype=torch.float32)
+        for inter_flag, gf in ((False, True), (True, False)):
+            out_a = bf16_moe_forward(xm, tids, tw, w13, w2, interleaved=inter_flag, gate_first=gf)
+            out_b = bf16_moe_forward(
+                xm, tids, tw, w13, w2, interleaved=inter_flag, gate_first=gf, act_buf=act_b, yr_buf=yr_b
+            )
+            self.assertLess(float((out_a - out_b).abs().max().item()), 1e-6)
+
+        # 3) Multi-turn audio embedding cache + KV+GDN PrefixCache bit-exact output parity
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fish_dir = _build_synthetic_fish_checkpoint(root / "fish_cache", is_atd=False)
+            runner_cached = FishRealtimeRunner.load(
+                fish_dir,
+                device="cpu",
+                dtype=torch.float32,
+                max_streams=4,
+                max_seq_len=512,
+                encode_text_fn=_fake_fish_encode,
+                decode_tokens_fn=_fake_fish_decode,
+            )
+            runner_cold = FishRealtimeRunner.load(
+                fish_dir,
+                device="cpu",
+                dtype=torch.float32,
+                max_streams=4,
+                max_seq_len=512,
+                encode_text_fn=_fake_fish_encode,
+                decode_tokens_fn=_fake_fish_decode,
+            )
+            try:
+                wav1_b64 = base64.b64encode(
+                    encode_pcm16_wav(np.sin(np.linspace(0, 6.0, 1600, dtype=np.float32)) * 0.25, 16000)
+                ).decode("ascii")
+                wav2_b64 = base64.b64encode(
+                    encode_pcm16_wav(np.cos(np.linspace(0, 8.0, 1600, dtype=np.float32)) * 0.25, 16000)
+                ).decode("ascii")
+
+                m_t1 = [
+                    {"role": "system", "content": "Podcast host A."},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_audio", "input_audio": {"data": wav1_b64, "format": "wav"}},
+                            {"type": "text", "text": "Opening beat"},
+                        ],
+                    },
+                ]
+                res1_cached = runner_cached.chat_completions_http(
+                    body={"messages": m_t1, "max_tokens": 5, "temperature": 0.0}
+                )
+                reply1 = res1_cached["choices"][0]["message"]["content"]
+                self.assertEqual(runner_cached.stats()["audio_cache_misses"], 1)
+                self.assertEqual(runner_cached.stats()["prefix_cache_entries"], 1)
+
+                # Turn 2 resends historical `wav1` + adds `reply1` + new `wav2`: hits BOTH audio & prefix caches!
+                m_t2 = [
+                    *m_t1,
+                    {"role": "assistant", "content": reply1},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_audio", "input_audio": {"data": wav2_b64, "format": "wav"}},
+                            {"type": "text", "text": "Follow-up beat"},
+                        ],
+                    },
+                ]
+                res2_cached = runner_cached.chat_completions_http(
+                    body={"messages": m_t2, "max_tokens": 5, "temperature": 0.0}
+                )
+                res2_cold = runner_cold.chat_completions_http(
+                    body={"messages": m_t2, "max_tokens": 5, "temperature": 0.0}
+                )
+                st = runner_cached.stats()
+                self.assertEqual(st["audio_cache_hits"], 1)
+                self.assertEqual(st["audio_cache_misses"], 2)
+                self.assertEqual(st["prefix_cache_hits"], 1)
+                self.assertEqual(
+                    res2_cached["choices"][0]["message"]["content"],
+                    res2_cold["choices"][0]["message"]["content"],
+                )
+            finally:
+                runner_cached.stop()
+                runner_cold.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

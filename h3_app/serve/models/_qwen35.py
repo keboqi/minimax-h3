@@ -34,6 +34,29 @@ class Qwen35Backbone:
         positions = torch.arange(start_pos, end, dtype=torch.int32, device=self.device)
         return self._forward_layers(x_in, slot, positions, start_pos=start_pos)
 
+    def prepare_decode_slots(self, slots: list[int], positions: list[int]) -> None:
+        """Reserve paged KV blocks and extend RoPE cache on host without GPU->CPU syncs."""
+        end = 0
+        for slot, pos in zip(slots, positions, strict=True):
+            length = int(pos) + 1
+            if length > 0:
+                self.kv_pool.require_slot_tokens(int(slot), length)
+                if length > end:
+                    end = length
+        if end > self.rope_cos.shape[0]:
+            self.rebuild_rope(end + 256)
+
+    def decode_step_prepared(
+        self,
+        x_in: torch.Tensor,
+        *,
+        slot_ids: torch.Tensor,
+        positions: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Sync-free, CUDA-graph-safe batched decode step after `prepare_decode_slots`."""
+        return self._forward_layers(x_in, slot_ids, positions, seq_lens=seq_lens)
+
     def decode_step_batch(
         self, x_in: torch.Tensor, *, slot_ids: torch.Tensor, positions: torch.Tensor,
     ) -> torch.Tensor:
@@ -50,22 +73,41 @@ class Qwen35Backbone:
         self, x: torch.Tensor, slots: int | torch.Tensor, positions: torch.Tensor, *,
         start_pos: int = 0, seq_lens: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        gdn = gdn_prefill_slot if seq_lens is None else gdn_decode_step
+        is_decode = seq_lens is not None
         x = x.to(device=self.device, dtype=self.dtype)
         pool = self.recurrent_pool
+        mixed_buf = getattr(self, "_gdn_mixed_buf", None) if is_decode else None
+        raw_out_buf = getattr(self, "_gdn_raw_out_buf", None) if is_decode else None
         for lw in self.layers:
             u = gemma_rms_norm(x, lw.in_norm_w, eps=self.rms_norm_eps)
             if lw.is_full_attn:
                 delta = self._attention(lw, u, slots, positions, start_pos, seq_lens)
             else:
-                out = gdn(
-                    F.linear(u, lw.in_qkv_w), F.linear(u, lw.in_z_w),
-                    F.linear(u, lw.in_b_w), F.linear(u, lw.in_a_w),
-                    pool.conv[lw.gdn_ord], pool.recurrent[lw.gdn_ord], slots,
-                    lw.conv1d_w, lw.g_decay, lw.dt_bias, lw.gdn_norm_w,
-                    num_key_heads=self.lin_key_heads, num_value_heads=self.lin_val_heads,
-                    head_dim=self.lin_head_dim, eps=self.rms_norm_eps, qk_eps=self.gdn_qk_eps,
-                )
+                fused_w = getattr(lw, "in_proj_all_w", None)
+                if fused_w is not None:
+                    qkv, z, b_in, a_in = F.linear(u, fused_w).split(lw.gdn_proj_dims, dim=-1)
+                else:
+                    qkv = F.linear(u, lw.in_qkv_w)
+                    z = F.linear(u, lw.in_z_w)
+                    b_in = F.linear(u, lw.in_b_w)
+                    a_in = F.linear(u, lw.in_a_w)
+                if is_decode:
+                    out = gdn_decode_step(
+                        qkv, z, b_in, a_in,
+                        pool.conv[lw.gdn_ord], pool.recurrent[lw.gdn_ord], slots,
+                        lw.conv1d_w, lw.g_decay, lw.dt_bias, lw.gdn_norm_w,
+                        num_key_heads=self.lin_key_heads, num_value_heads=self.lin_val_heads,
+                        head_dim=self.lin_head_dim, eps=self.rms_norm_eps, qk_eps=self.gdn_qk_eps,
+                        mixed_buf=mixed_buf, raw_out_buf=raw_out_buf,
+                    )
+                else:
+                    out = gdn_prefill_slot(
+                        qkv, z, b_in, a_in,
+                        pool.conv[lw.gdn_ord], pool.recurrent[lw.gdn_ord], slots,
+                        lw.conv1d_w, lw.g_decay, lw.dt_bias, lw.gdn_norm_w,
+                        num_key_heads=self.lin_key_heads, num_value_heads=self.lin_val_heads,
+                        head_dim=self.lin_head_dim, eps=self.rms_norm_eps, qk_eps=self.gdn_qk_eps,
+                    )
                 delta = F.linear(out, lw.gdn_out_w)
             x = (x.float() + delta.float()).to(self.dtype)
             u = gemma_rms_norm(x, lw.post_norm_w, eps=self.rms_norm_eps)

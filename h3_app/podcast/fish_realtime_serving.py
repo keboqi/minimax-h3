@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass
 import hashlib
 import io
@@ -915,7 +915,7 @@ class FishRealtimeDuplexPair:
                         with self._lock:
                             if self._next_future is not fut:
                                 break
-                        time.sleep(0.02)
+                        wait_futures([fut], timeout=0.05)
                     with self._lock:
                         if self._next_future is not fut:
                             continue
@@ -1134,6 +1134,7 @@ class ManagedFishRealtimeServer:
             target_mid = self._active_model_id()
             is_nvfp4 = "nvfp4" in target_mid.lower() or "fp4" in str(thinker_dir).lower()
             est_mib = (26.5 if is_nvfp4 else 69.5) * 1024.0
+            max_streams = max(4, int(os.getenv("H3_PODCAST_FISH_MAX_STREAMS", "8") or "8"))
             report(f"Loading Fish Realtime1-Mini Thinker ({target_mid}) into unified h3-serve…")
             mgr.ensure_model_ready(
                 model_id=target_mid,
@@ -1143,6 +1144,7 @@ class ManagedFishRealtimeServer:
                 options={
                     "atd_model_path": str(atd_dir),
                     "max_seq_len": int(ctx_tokens),
+                    "max_streams": max_streams,
                     "s2pro_model_id": s2pro_serving.S2_PRO_HF_REPO,
                 },
                 free_gpu=(free_gpu if evict_others else None),

@@ -606,3 +606,206 @@ def test_nemotron_encoder_17bin_subsampling_and_rnnt_live_asr(tmp_path: Path) ->
             await asyncio.wait_for(task, 3.0)
 
     asyncio.run(run_mic())
+
+
+def test_amphion_incremental_kv_gdn_prefix_reuse_parity(tmp_path: Path) -> None:
+    """Verify persistent-slot incremental KV+GDN prefix reuse matches cold full re-prefill (< 1e-4)."""
+    ckpt = _build_synthetic_amphion_dir(tmp_path / "amphion_inc")
+    runner = AmphionLiveRunner.load(ckpt, device="cpu", dtype=torch.float32, max_sessions=4)
+    try:
+        # 1) Direct `_prefill(..., start_pos > 0)` vs one-shot `_prefill(..., start_pos=0)`
+        ids = [2, 3, 4, 5, 2, 4, 3, 5]
+        embeds = torch.nn.functional.embedding(torch.tensor(ids, dtype=torch.long), runner.embed_tokens_w)
+
+        runner._reset_slot(0)
+        logits_full = runner._prefill(embeds, slot=0, start_pos=0)
+
+        runner._reset_slot(1)
+        _ = runner._prefill(embeds[:5], slot=1, start_pos=0)
+        logits_inc = runner._prefill(embeds[5:], slot=1, start_pos=5)
+        assert float((logits_full - logits_inc).abs().max().item()) < 1e-4
+
+        # 2) Multi-turn `generate_turn(..., session_slot=slot)` matches cold `session_slot=None` bit-for-bit
+        greedy = ThinkerSamplingConfig(
+            temperature=0.0,
+            repetition_penalty=1.0,
+            frequency_penalty=0.0,
+            no_repeat_ngram_size=0,
+        )
+        p1 = "Hello world"
+        r1_cached = runner.generate_turn(p1, max_new_tokens=4, sampling_cfg=greedy, session_slot=2)
+        r1_cold = runner.generate_turn(p1, max_new_tokens=4, sampling_cfg=greedy, session_slot=None)
+        assert r1_cached == r1_cold
+        assert 2 in runner._slot_token_ids and 2 in runner._slot_prompt_ckpt
+
+        # Turn 2 extends Turn 1 prompt (hits prompt checkpoint even when reply text differs slightly)
+        p2 = p1 + " podcast host"
+        r2_cached = runner.generate_turn(p2, max_new_tokens=4, sampling_cfg=greedy, session_slot=2)
+        r2_cold = runner.generate_turn(p2, max_new_tokens=4, sampling_cfg=greedy, session_slot=None)
+        assert r2_cached == r2_cold
+
+        # Turn 3 extends exact cached token sequence (hits live KV+GDN state with zero copy)
+        exact_prefix = runner.decode_fn(runner._slot_token_ids[2])
+        p3 = exact_prefix + " podcast"
+        r3_cached = runner.generate_turn(p3, max_new_tokens=4, sampling_cfg=greedy, session_slot=2)
+        r3_cold = runner.generate_turn(p3, max_new_tokens=4, sampling_cfg=greedy, session_slot=None)
+        assert r3_cached == r3_cold
+    finally:
+        runner.stop()
+
+
+def test_amphion_offline_h3_serve_zero_sleep_oneshot_and_reply_prepared() -> None:
+    """Verify offline h3-serve AmphionLive uses oneshot talker, emits `reply.prepared`, skips sleeps & PCM sends."""
+    import base64
+    import time
+    from unittest import mock
+    from h3_app.audio import pcm
+    from h3_app.podcast import amphion_serving, haru_serving
+
+    # 1) Server-side: `duplex_managed=True, offline=True` uses `synthesize_pcm_48k_oneshot` and emits `reply.prepared`.
+    talker_calls: list[str] = []
+    audio_gate = threading.Event()
+
+    class _OneshotTalker:
+        def prepare_voice(self, _pcm):
+            return None
+
+        def synthesize_stream_48k(self, *_a, **_kw):
+            talker_calls.append("stream")
+            yield np.full(7680, 0.2, dtype=np.float32)
+
+        def synthesize_pcm_48k_oneshot(self, *_a, **_kw):
+            talker_calls.append("oneshot")
+            audio_gate.wait(timeout=2.0)
+            return np.full(7680 * 2, 0.2, dtype=np.float32)
+
+    runner = SimpleNamespace(
+        talker=_OneshotTalker(),
+        sampling_cfg=ThinkerSamplingConfig(),
+        encode_fn=lambda _: [],
+        generate_turn=lambda *_a, **_kw: {"text": "Offline fast reply!", "tokens": 3},
+    )
+
+    seen_types: list[str] = []
+
+    async def run_ws():
+        inbound: asyncio.Queue[dict] = asyncio.Queue()
+        done = asyncio.Event()
+
+        async def send_text(data: str):
+            ev = json.loads(data)
+            seen_types.append(ev["type"])
+            if ev["type"] == "reply.prepared":
+                # Verify `reply.prepared` arrives BEFORE Talker finishes synthesizing audio!
+                audio_gate.set()
+            if ev["type"] == "stats":
+                done.set()
+
+        ws = SimpleNamespace(
+            accept=lambda: asyncio.sleep(0),
+            receive=inbound.get,
+            send_text=send_text,
+            send_bytes=lambda _b: asyncio.sleep(0),
+        )
+        task = asyncio.create_task(AmphionLiveRunner.handle_realtime_websocket(runner, ws))
+        try:
+            await inbound.put({
+                "text": json.dumps({"type": "session.start", "duplex_managed": True, "offline": True})
+            })
+            await inbound.put({
+                "text": json.dumps({"type": "input.text", "text": "Start", "respond": True})
+            })
+            await asyncio.wait_for(done.wait(), 3.0)
+        finally:
+            await inbound.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(task, 3.0)
+
+    asyncio.run(run_ws())
+    assert talker_calls == ["oneshot"]
+    assert "reply.prepared" in seen_types
+    assert seen_types.index("reply.prepared") < seen_types.index("reply.started")
+
+    # 2) Client-side: `AmphionDuplexPair` with `engine="h3_serve"` offline skips sleeps, skips binary PCM,
+    #    sends `offline=True`, and relays `reply.prepared` once without duplicating on `reply.started`.
+    class _FakeH3ServeWs:
+        def __init__(self, rx_items: list[str | bytes]):
+            self._rx = list(rx_items)
+            self.sent_json: list[dict] = []
+            self.sent_bin: list[bytes] = []
+            self._closed = False
+
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def gettimeout(self) -> float:
+            return 1.0
+
+        def send(self, payload, opcode=None) -> None:
+            del opcode
+            if isinstance(payload, (bytes, bytearray)):
+                self.sent_bin.append(bytes(payload))
+            else:
+                self.sent_json.append(json.loads(payload))
+
+        def send_binary(self, payload: bytes) -> None:
+            self.sent_bin.append(bytes(payload))
+
+        def recv(self):
+            if self._closed:
+                return ""
+            if self._rx:
+                return self._rx.pop(0)
+            time.sleep(0.01)
+            raise TimeoutError()
+
+        def close(self) -> None:
+            self._closed = True
+
+    t48 = np.linspace(0.0, 0.32, 15360, endpoint=False, dtype=np.float32)
+    patch_48k = np.rint(0.25 * np.sin(2.0 * np.pi * 240.0 * t48) * 32767.0).astype("<i2").tobytes()
+    ws_a = _FakeH3ServeWs([
+        json.dumps({"type": "session.ready", "engine": "h3_serve", "input_sample_rate": 16000, "output_sample_rate": 48000}),
+        json.dumps({"type": "reply.prepared", "text": "Hello from Host A!"}),
+        json.dumps({"type": "reply.started", "text": "Hello from Host A!"}),
+        json.dumps({"type": "reply.text", "delta": "Hello from Host A!"}),
+        patch_48k,
+        json.dumps({"type": "reply.done", "tokens": 4}),
+    ])
+    ws_b = _FakeH3ServeWs([
+        json.dumps({"type": "session.ready", "engine": "h3_serve", "input_sample_rate": 16000, "output_sample_rate": 48000}),
+    ])
+    opened = iter([ws_a, ws_b])
+    cfg = haru_serving.HaruServerConfig(backend="amphion_live", port=8765, model_path="AmphionLive/AmphionLive-1.0-9B")
+    ref_b64 = base64.b64encode(pcm.encode_wav(np.zeros(2400, dtype=np.float32), 24000)).decode("ascii")
+    card_a = {"name": "Alex", "partner_name": "Maya", "language": "en", "instructions": "Host A", "is_first_speaker": True}
+    card_b = {"name": "Maya", "partner_name": "Alex", "language": "en", "instructions": "Host B", "is_first_speaker": False}
+
+    with mock.patch("h3_app.podcast.amphion_serving.open_amphion_ws", side_effect=lambda *_a, **_kw: next(opened)):
+        t0 = time.monotonic()
+        pair, tick0 = amphion_serving.AmphionDuplexPair.open(
+            cfg,
+            card_a=card_a,
+            card_b=card_b,
+            ref_a_b64=ref_b64,
+            ref_b_b64=ref_b64,
+            guidance_scale=1.7,
+            speak_first_a=True,
+            pace_realtime=False,
+        )
+        with pair:
+            assert pair._offline_h3_serve is True
+            assert pair._adaptive_step_delay_s(active_pairs=1) == 0.0
+            assert pair._adaptive_step_delay_s(active_pairs=4) == 0.0
+            tick1 = pair.step(tick0.frame_b, tick0.frame_a)
+            tick2 = pair.step(tick1.frame_b, tick1.frame_a)
+        elapsed = time.monotonic() - t0
+
+    # Zero sleep -> completes well under 0.5s; zero binary PCM sent; `offline: True` sent; single prefetch relay!
+    assert elapsed < 1.0
+    assert ws_a.sent_bin == [] and ws_b.sent_bin == []
+    upd_a = next(m for m in ws_a.sent_json if m.get("type") == "session.update")
+    assert upd_a["duplex_managed"] is True and upd_a["offline"] is True
+    b_prefetches = [m for m in ws_b.sent_json if m.get("type") == "input.text" and m.get("prefetch") is True]
+    assert len(b_prefetches) == 1
+    assert "Hello from Host A!" in b_prefetches[0]["text"]
+    assert "Hello from Host A!" in (tick0.text_a + tick1.text_a + tick2.text_a)

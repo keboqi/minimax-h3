@@ -1128,6 +1128,7 @@ def ws_read_event(
     total_budget = float(orig_timeout) if isinstance(orig_timeout, (int, float)) and orig_timeout > 0 else 120.0
     deadline = time.monotonic() + total_budget
     can_set_timeout = hasattr(ws, "settimeout")
+    last_set_timeout: float | None = None
     try:
         for _ in range(128):
             raw = None
@@ -1137,10 +1138,13 @@ def ws_read_event(
                 if remaining <= 0:
                     raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
                 if can_set_timeout:
-                    try:
-                        ws.settimeout(min(poll_timeout_s, max(0.2, remaining)))
-                    except Exception:
-                        pass
+                    desired = min(poll_timeout_s, max(0.2, remaining))
+                    if last_set_timeout is None or abs(desired - last_set_timeout) > 0.05:
+                        try:
+                            ws.settimeout(desired)
+                            last_set_timeout = desired
+                        except Exception:
+                            pass
                 try:
                     raw = ws.recv()
                     break

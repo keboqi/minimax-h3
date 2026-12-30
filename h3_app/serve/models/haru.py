@@ -26,6 +26,7 @@ import base64
 import collections
 from dataclasses import dataclass
 import json
+import logging
 import math
 from pathlib import Path
 import threading
@@ -37,11 +38,13 @@ import torch
 import torch.nn.functional as F
 
 from ..audio_io import decode_audio_bytes_mono
-from ..codecs.vibevoice import HARU_SAMPLE_RATE, VibeVoiceCodec, VibeVoiceCodecState
+from ..codecs.vibevoice import HARU_SAMPLE_RATE, VibeVoiceCodec, VibeVoiceCodecSlotPool, VibeVoiceCodecState
+from ..cuda_graphs import DecodeGraphs, bucket_sizes
 from ..io import PinnedBulkLoader
 from ._qwen35 import Qwen35Backbone
 from ..kernels.moe import nvfp4_moe_forward
-from ..kernels.norm_rope import qwen3_rms_norm
+from ..kernels.norm_rope import fused_silu_mul, qwen3_rms_norm
+from ..kernels.paged_attn import PAGE_SIZE, supports_paged_decode_graph
 from ..memory import (
     EngineOverloadedError,
     HybridRecurrentPool,
@@ -60,6 +63,7 @@ HARU_DEFAULT_PAD_ID = 248076
 HARU_DEFAULT_EOP_ID = 248071
 HARU_DEFAULT_EOS_ID = 248044
 PREFILL_CHUNK_TOKENS = 64
+PREFILL_CHUNK_FAST = 512
 
 
 # ---------------------------------------------------------------------------
@@ -96,9 +100,10 @@ class _ScalarEmbedWeights:
 class _MeanFlowLayerWeights:
     norm_w: torch.Tensor  # 1-centered RMSNorm (`eps=1e-5`)
     ada_w: torch.Tensor   # [3*H, H], no bias
-    gate_w: torch.Tensor  # [3*H, H], no bias
-    up_w: torch.Tensor    # [3*H, H], no bias
     down_w: torch.Tensor  # [H, 3*H], no bias
+    gate_up_w: torch.Tensor | None = None  # fused [6*H, H]
+    gate_w: torch.Tensor | None = None     # [3*H, H], fallback if unfused
+    up_w: torch.Tensor | None = None       # [3*H, H], fallback if unfused
 
 
 class HaruMeanFlowHead:
@@ -179,7 +184,9 @@ class HaruMeanFlowHead:
             (self.omega_embed, "fc2_w"),
         ]
         for lw in self.layers:
-            refs.extend((lw, a) for a in ("norm_w", "ada_w", "gate_w", "up_w", "down_w"))
+            for a in ("norm_w", "ada_w", "gate_up_w", "gate_w", "up_w", "down_w"):
+                if getattr(lw, a) is not None:
+                    refs.append((lw, a))
         return refs
 
     @classmethod
@@ -207,13 +214,16 @@ class HaruMeanFlowHead:
         layers: list[_MeanFlowLayerWeights] = []
         for i in range(n_layers):
             lp = f"{prefix}layers.{i}"
+            gw = raw.pop(f"{lp}.ffn.gate_proj.weight")
+            uw = raw.pop(f"{lp}.ffn.up_proj.weight")
+            gate_up_w = torch.cat((gw, uw), dim=0).contiguous()
+            del gw, uw
             layers.append(
                 _MeanFlowLayerWeights(
                     norm_w=raw.pop(f"{lp}.norm.weight"),
                     ada_w=raw.pop(f"{lp}.ada.weight"),
-                    gate_w=raw.pop(f"{lp}.ffn.gate_proj.weight"),
-                    up_w=raw.pop(f"{lp}.ffn.up_proj.weight"),
                     down_w=raw.pop(f"{lp}.ffn.down_proj.weight"),
+                    gate_up_w=gate_up_w,
                 )
             )
 
@@ -259,7 +269,11 @@ class HaruMeanFlowHead:
             # 1-centered `lw.norm_w`, modulated by `(1 + scale) + shift`
             u = qwen3_rms_norm(x, lw.norm_w, eps=self.norm_eps)
             u = (u.float() * (1.0 + scale.float()) + shift.float()).to(self.dtype)
-            ffn = F.linear(F.silu(F.linear(u, lw.gate_w)) * F.linear(u, lw.up_w), lw.down_w)
+            if lw.gate_up_w is not None:
+                ffn = F.linear(fused_silu_mul(F.linear(u, lw.gate_up_w)), lw.down_w)
+            else:
+                assert lw.gate_w is not None and lw.up_w is not None
+                ffn = F.linear(F.silu(F.linear(u, lw.gate_w)) * F.linear(u, lw.up_w), lw.down_w)
             x = (x.float() + gate.float() * ffn.float()).to(self.dtype)
 
         shift_f, scale_f = F.linear(c, self.final_ada_w).chunk(2, dim=-1)
@@ -280,6 +294,8 @@ class _HaruBackboneLayerWeights:
     in_norm_w: torch.Tensor    # zero-centered `(1 + w)`
     post_norm_w: torch.Tensor  # zero-centered `(1 + w)`
     # Full-attention (`is_full_attn == True`)
+    qkv_w: torch.Tensor | None = None
+    qkv_dims: tuple[int, int, int] | None = None
     q_proj_w: torch.Tensor | None = None
     k_proj_w: torch.Tensor | None = None
     v_proj_w: torch.Tensor | None = None
@@ -287,6 +303,8 @@ class _HaruBackboneLayerWeights:
     q_norm_w: torch.Tensor | None = None  # zero-centered `(1 + w)`
     k_norm_w: torch.Tensor | None = None  # zero-centered `(1 + w)`
     # Linear-attention (`is_full_attn == False`)
+    in_proj_all_w: torch.Tensor | None = None
+    gdn_proj_dims: tuple[int, int, int, int] | None = None
     in_qkv_w: torch.Tensor | None = None
     in_z_w: torch.Tensor | None = None
     in_b_w: torch.Tensor | None = None
@@ -297,6 +315,7 @@ class _HaruBackboneLayerWeights:
     gdn_norm_w: torch.Tensor | None = None  # 1-centered `w`!
     gdn_out_w: torch.Tensor | None = None
     # Dense FFN (`Haru-4B`)
+    gate_up_w: torch.Tensor | None = None
     gate_proj_w: torch.Tensor | None = None
     up_proj_w: torch.Tensor | None = None
     down_proj_w: torch.Tensor | None = None
@@ -309,12 +328,15 @@ class _HaruBackboneLayerWeights:
     w2_packed: torch.Tensor | None = None    # U8 [E, H, I//2]
     w2_scale: torch.Tensor | None = None     # F8 [E, H, I//16]
     w2_global: torch.Tensor | None = None    # F32 [E]
+    sh_gate_up_w: torch.Tensor | None = None
     sh_gate_w: torch.Tensor | None = None
     sh_up_w: torch.Tensor | None = None
     sh_down_w: torch.Tensor | None = None
     sh_gate_scalar_w: torch.Tensor | None = None
 
     def project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.qkv_w is not None and self.qkv_dims is not None:
+            return F.linear(x, self.qkv_w).split(self.qkv_dims, dim=-1)
         return (
             F.linear(x, self.q_proj_w),
             F.linear(x, self.k_proj_w),
@@ -371,6 +393,24 @@ class _HaruDecodeTicket:
     session: _HaruSession
     user_pcm_frame: np.ndarray | None  # None on Frame 0 (`seq == 1`), float32 [frame_samples] on `seq >= 2`
     frame0_hidden: torch.Tensor | None = None  # [1, H] precomputed by prompt prefill on `seq == 1`
+
+
+@dataclass
+class _HaruDecodeWorkspace:
+    """Static device buffers for bucketed full-tick Haru CUDA-graph capture & replay."""
+
+    user_pcm: torch.Tensor          # [B_max, frame_samples] self.dtype
+    u_scale: torch.Tensor           # [B_max, 1] self.dtype
+    u_noise: torch.Tensor           # [B_max, latent_dim] self.dtype
+    last_tok: torch.Tensor          # [B_max] int64
+    last_model_latent: torch.Tensor # [B_max, latent_dim] float32
+    slot_ids: torch.Tensor          # [B_max] int32
+    slot_ids_long: torch.Tensor     # [B_max] int64
+    positions: torch.Tensor         # [B_max] int32
+    seq_lens: torch.Tensor          # [B_max] int32
+    mf_noise: torch.Tensor          # [B_max, latent_dim] self.dtype
+    guidance_scales: torch.Tensor   # [B_max] float32
+    eop_biases: torch.Tensor        # [B_max] float32
 
 
 @dataclass
@@ -432,6 +472,7 @@ class HaruDuplexRunner(Qwen35Backbone):
         eos_token_id: int,
         max_sessions: int,
         max_seq_len: int,
+        capture_graphs: bool = True,
     ) -> None:
         self.model_id = model_id
         self.model_dir = model_dir
@@ -475,8 +516,18 @@ class HaruDuplexRunner(Qwen35Backbone):
         self.eos_token_id = int(eos_token_id)
         self.max_sessions = max(2, int(max_sessions))
         self.max_seq_len = int(max_seq_len)
+        self._capture_graphs_enabled = bool(capture_graphs)
+
+        self.codec_pool: VibeVoiceCodecSlotPool = self.codec.new_slot_pool(self.max_sessions)
+        self._decode_graphs: DecodeGraphs = DecodeGraphs(self.kv_pool, self.recurrent_pool, self.codec_pool)
+        self._decode_ws: _HaruDecodeWorkspace | None = None
+        self._gdn_mixed_buf: torch.Tensor | None = None
+        self._gdn_raw_out_buf: torch.Tensor | None = None
+        self._moe_act_buf: torch.Tensor | None = None
+        self._moe_yr_buf: torch.Tensor | None = None
 
         self._init_attention(self.max_sessions)
+        self._alloc_decode_buffers()
 
         # Cached steady-state silence latent (`codec.encode(zeros(16 * frame_samples))[0, -1].float()`)
         with torch.inference_mode():
@@ -495,7 +546,127 @@ class HaruDuplexRunner(Qwen35Backbone):
             prefill_chunk_fn=self._exec_prefill_chunk,
             coalesce_window_s=0.0025,
             max_batch_size=self.max_sessions,
+            target_batch_fn=self._target_decode_batch,
         )
+        self._maybe_capture_decode_graphs()
+
+    def _target_decode_batch(self) -> int:
+        with self._sess_lock:
+            started = sum(1 for s in self._sessions.values() if s.started and not s.closed)
+        return max(1, min(self.max_sessions, started))
+
+    def rebuild_rope(self, min_len: int = 0) -> None:
+        super().rebuild_rope(min_len)
+        graphs = getattr(self, "_decode_graphs", None)
+        if graphs is not None:
+            graphs.clear()
+
+    def _alloc_decode_buffers(self) -> None:
+        b = self.max_sessions
+        dev = self.device
+        dt = self.dtype
+        with torch.inference_mode(False), torch.no_grad():
+            self._decode_ws = _HaruDecodeWorkspace(
+                user_pcm=torch.zeros((b, self.frame_samples), dtype=dt, device=dev),
+                u_scale=torch.zeros((b, 1), dtype=dt, device=dev),
+                u_noise=torch.zeros((b, self.latent_dim), dtype=dt, device=dev),
+                last_tok=torch.full((b,), self.pad_token_id, dtype=torch.long, device=dev),
+                last_model_latent=torch.zeros((b, self.latent_dim), dtype=torch.float32, device=dev),
+                slot_ids=torch.full((b,), self.kv_pool.scratch_slot, dtype=torch.int32, device=dev),
+                slot_ids_long=torch.full((b,), self.codec_pool.scratch_slot, dtype=torch.long, device=dev),
+                positions=torch.full((b,), -1, dtype=torch.int32, device=dev),
+                seq_lens=torch.zeros((b,), dtype=torch.int32, device=dev),
+                mf_noise=torch.zeros((b, self.latent_dim), dtype=dt, device=dev),
+                guidance_scales=torch.full((b,), 1.5, dtype=torch.float32, device=dev),
+                eop_biases=torch.zeros((b,), dtype=torch.float32, device=dev),
+            )
+            conv_dim = 2 * self.lin_key_heads * self.lin_head_dim + self.lin_val_heads * self.lin_head_dim
+            self._gdn_mixed_buf = torch.empty((b, conv_dim), dtype=dt, device=dev)
+            self._gdn_raw_out_buf = torch.empty(
+                (b, self.lin_val_heads, self.lin_head_dim), dtype=torch.float32, device=dev
+            )
+            if self.is_moe and self.layers and self.layers[0].w13_packed is not None:
+                moe_inter = int(self.layers[0].w13_packed.shape[1]) // 2
+                max_pairs = b * self.moe_topk
+                self._moe_act_buf = torch.empty((max_pairs, moe_inter), dtype=torch.float32, device=dev)
+                self._moe_yr_buf = torch.empty((max_pairs, self.hidden_size), dtype=torch.float32, device=dev)
+            else:
+                self._moe_act_buf = None
+                self._moe_yr_buf = None
+
+    def _can_capture_graphs(self) -> bool:
+        return bool(
+            self._capture_graphs_enabled
+            and self._decode_ws is not None
+            and self.kv_pool.scratch_slot == self.max_sessions
+            and supports_paged_decode_graph(self.device, self.head_dim, self.num_heads, self.num_kv_heads)
+        )
+
+    @torch.inference_mode()
+    def _run_live_decode_graph_body(self, size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Full 7-stage batched GPU tick (`CodecEnc -> Embed -> Backbone -> LMHead -> MeanFlow -> CodecDec -> PCM16`)."""
+        ws = self._decode_ws
+        assert ws is not None
+        slots_l = ws.slot_ids_long[:size]
+        u_mean = self.codec.encode_frame_slots(ws.user_pcm[:size], slots_l, self.codec_pool)  # [B, 1, D]
+        u_lat = (
+            u_mean[:, 0, :] + ws.u_scale[:size] * self.codec.sample_noise_mult * ws.u_noise[:size]
+        ).float()
+        x_in = self.embed_streams(ws.last_tok[:size], ws.last_model_latent[:size], u_lat)
+        hid = self.decode_step_prepared(
+            x_in,
+            slot_ids=ws.slot_ids[:size],
+            positions=ws.positions[:size],
+            seq_lens=ws.seq_lens[:size],
+        )
+        logits = F.linear(hid.to(self.dtype), self.lm_head_w).float()
+        stream_vals = hid.float() @ self.stream_weight.T  # [B, 2]
+        logits[:, self.pad_token_id] = stream_vals[:, 0]
+        logits[:, self.eop_token_id] = stream_vals[:, 1] + ws.eop_biases[:size]
+        z_norm = self.head.sample(hid, ws.mf_noise[:size], ws.guidance_scales[:size])
+        raw_model_latent = self.unscale_latents(z_norm)
+        audio_out = self.codec.decode_frame_slots(raw_model_latent.unsqueeze(1), slots_l, self.codec_pool)
+        pcm16 = self.codec.to_pcm16(audio_out)
+        return logits, raw_model_latent, pcm16
+
+    @torch.inference_mode()
+    def _maybe_capture_decode_graphs(self) -> None:
+        if not self._can_capture_graphs():
+            return
+        ws = self._decode_ws
+        assert ws is not None
+        scratch_kv = self.kv_pool.scratch_slot
+        scratch_rec = self.recurrent_pool.scratch_slot
+        scratch_cod = self.codec_pool.scratch_slot
+        if not self.kv_pool.ensure_slot_tokens(scratch_kv, PAGE_SIZE):
+            return
+        try:
+            ws.user_pcm.zero_()
+            ws.u_scale.zero_()
+            ws.u_noise.zero_()
+            ws.last_tok.fill_(self.pad_token_id)
+            ws.last_model_latent.zero_()
+            ws.slot_ids.fill_(scratch_kv)
+            ws.slot_ids_long.fill_(scratch_cod)
+            ws.positions.fill_(-1)
+            ws.seq_lens.zero_()
+            ws.mf_noise.zero_()
+            ws.guidance_scales.fill_(1.5)
+            ws.eop_biases.zero_()
+            self.recurrent_pool.reset_slot(scratch_rec)
+            self.codec_pool.reset_slot(scratch_cod)
+
+            def _build(size: int) -> dict[str, Callable[[], Any]]:
+                return {"decode": lambda s=size: self._run_live_decode_graph_body(s)}
+
+            self._decode_graphs.capture(bucket_sizes(self.max_sessions, 16), _build)
+        except Exception:
+            logging.getLogger(__name__).warning("Haru CUDA decode graph capture failed; using eager decode", exc_info=True)
+            self._decode_graphs.clear()
+        finally:
+            self.kv_pool.free_slot(scratch_kv)
+            self.recurrent_pool.reset_slot(scratch_rec)
+            self.codec_pool.reset_slot(scratch_cod)
 
     # ------------------------------------------------------------------
     # `ManagedModelRunner` Protocol & `<0.5s` Pinned-RAM Sleep/Wake
@@ -568,12 +739,14 @@ class HaruDuplexRunner(Qwen35Backbone):
             for attr in (
                 "in_norm_w",
                 "post_norm_w",
+                "qkv_w",
                 "q_proj_w",
                 "k_proj_w",
                 "v_proj_w",
                 "o_proj_w",
                 "q_norm_w",
                 "k_norm_w",
+                "in_proj_all_w",
                 "in_qkv_w",
                 "in_z_w",
                 "in_b_w",
@@ -583,6 +756,7 @@ class HaruDuplexRunner(Qwen35Backbone):
                 "dt_bias",
                 "gdn_norm_w",
                 "gdn_out_w",
+                "gate_up_w",
                 "gate_proj_w",
                 "up_proj_w",
                 "down_proj_w",
@@ -594,6 +768,7 @@ class HaruDuplexRunner(Qwen35Backbone):
                 "w2_packed",
                 "w2_scale",
                 "w2_global",
+                "sh_gate_up_w",
                 "sh_gate_w",
                 "sh_up_w",
                 "sh_down_w",
@@ -609,8 +784,15 @@ class HaruDuplexRunner(Qwen35Backbone):
                 return
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep HaruDuplexRunner while duplex sessions are active.")
+            self._decode_graphs.clear()
+            self._decode_ws = None
+            self._gdn_mixed_buf = None
+            self._gdn_raw_out_buf = None
+            self._moe_act_buf = None
+            self._moe_yr_buf = None
             self.kv_pool.drop_all()
             self.recurrent_pool.drop_all()
+            self.codec_pool.drop_all()
             offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
@@ -624,8 +806,11 @@ class HaruDuplexRunner(Qwen35Backbone):
             self.head.rebuild_constants()
             self.kv_pool.restore_initial(self.device)
             self.recurrent_pool.restore_initial(self.device)
+            self.codec_pool.restore_initial(self.device)
             self.rebuild_rope()
+            self._alloc_decode_buffers()
             self._sleeping = False
+            self._maybe_capture_decode_graphs()
 
     # ------------------------------------------------------------------
     # Checkpoint Loading (`Haru-4B` Dense & `Haru-122B-NVFP4` MoE)
@@ -647,7 +832,6 @@ class HaruDuplexRunner(Qwen35Backbone):
         encode_text_fn: Callable[[str], list[int]] | None = None,
         decode_tokens_fn: Callable[[list[int]], str] | None = None,
     ) -> "HaruDuplexRunner":
-        del capture_graphs
         folder = Path(model_dir).resolve()
         dev = torch.device(device)
         target_dtype = dtype or (torch.bfloat16 if dev.type == "cuda" else torch.float32)
@@ -767,18 +951,24 @@ class HaruDuplexRunner(Qwen35Backbone):
                 post_norm_w=raw.pop(f"{lp}.post_attention_layernorm.weight"),
             )
             if is_full:
-                lw.q_proj_w = raw.pop(f"{lp}.self_attn.q_proj.weight")
-                lw.k_proj_w = raw.pop(f"{lp}.self_attn.k_proj.weight")
-                lw.v_proj_w = raw.pop(f"{lp}.self_attn.v_proj.weight")
+                wq = raw.pop(f"{lp}.self_attn.q_proj.weight")
+                wk = raw.pop(f"{lp}.self_attn.k_proj.weight")
+                wv = raw.pop(f"{lp}.self_attn.v_proj.weight")
+                lw.qkv_w = torch.cat((wq, wk, wv), dim=0).contiguous()
+                lw.qkv_dims = (int(wq.shape[0]), int(wk.shape[0]), int(wv.shape[0]))
+                del wq, wk, wv
                 lw.o_proj_w = raw.pop(f"{lp}.self_attn.o_proj.weight")
                 lw.q_norm_w = raw.pop(f"{lp}.self_attn.q_norm.weight")
                 lw.k_norm_w = raw.pop(f"{lp}.self_attn.k_norm.weight")
                 attn_ord += 1
             else:
-                lw.in_qkv_w = raw.pop(f"{lp}.linear_attn.in_proj_qkv.weight")
-                lw.in_z_w = raw.pop(f"{lp}.linear_attn.in_proj_z.weight")
-                lw.in_b_w = raw.pop(f"{lp}.linear_attn.in_proj_b.weight")
-                lw.in_a_w = raw.pop(f"{lp}.linear_attn.in_proj_a.weight")
+                wqkv = raw.pop(f"{lp}.linear_attn.in_proj_qkv.weight")
+                wz = raw.pop(f"{lp}.linear_attn.in_proj_z.weight")
+                wb = raw.pop(f"{lp}.linear_attn.in_proj_b.weight")
+                wa = raw.pop(f"{lp}.linear_attn.in_proj_a.weight")
+                lw.in_proj_all_w = torch.cat((wqkv, wz, wb, wa), dim=0).contiguous()
+                lw.gdn_proj_dims = (int(wqkv.shape[0]), int(wz.shape[0]), int(wb.shape[0]), int(wa.shape[0]))
+                del wqkv, wz, wb, wa
                 lw.conv1d_w = raw.pop(f"{lp}.linear_attn.conv1d.weight").squeeze(1).contiguous()
                 a_log = raw.pop(f"{lp}.linear_attn.A_log")
                 lw.g_decay = (-torch.exp(a_log.float())).contiguous()
@@ -788,14 +978,18 @@ class HaruDuplexRunner(Qwen35Backbone):
                 gdn_ord += 1
 
             if not is_moe:
-                lw.gate_proj_w = raw.pop(f"{lp}.mlp.gate_proj.weight")
-                lw.up_proj_w = raw.pop(f"{lp}.mlp.up_proj.weight")
+                wg = raw.pop(f"{lp}.mlp.gate_proj.weight")
+                wu = raw.pop(f"{lp}.mlp.up_proj.weight")
+                lw.gate_up_w = torch.cat((wg, wu), dim=0).contiguous()
+                del wg, wu
                 lw.down_proj_w = raw.pop(f"{lp}.mlp.down_proj.weight")
             else:
-                lw.router_w = raw.pop(f"{lp}.mlp.gate.weight")
+                lw.router_w = raw.pop(f"{lp}.mlp.gate.weight").float().contiguous()
                 lw.expert_bias = raw.pop(f"{lp}.mlp.expert_bias").float().contiguous()
-                lw.sh_gate_w = raw.pop(f"{lp}.mlp.shared_expert.gate_proj.weight")
-                lw.sh_up_w = raw.pop(f"{lp}.mlp.shared_expert.up_proj.weight")
+                wsg = raw.pop(f"{lp}.mlp.shared_expert.gate_proj.weight")
+                wsu = raw.pop(f"{lp}.mlp.shared_expert.up_proj.weight")
+                lw.sh_gate_up_w = torch.cat((wsg, wsu), dim=0).contiguous()
+                del wsg, wsu
                 lw.sh_down_w = raw.pop(f"{lp}.mlp.shared_expert.down_proj.weight")
                 lw.sh_gate_scalar_w = raw.pop(f"{lp}.mlp.shared_expert_gate.weight")
 
@@ -834,6 +1028,7 @@ class HaruDuplexRunner(Qwen35Backbone):
             initial_pages=max(16, int(initial_kv_pages)),
             dtype=target_dtype,
             device=dev,
+            reserve_scratch_slot=True,
         )
         rec_pool = HybridRecurrentPool(
             num_layers=max(1, gdn_ord),
@@ -887,6 +1082,7 @@ class HaruDuplexRunner(Qwen35Backbone):
             eos_token_id=eos_id,
             max_sessions=eff_sessions,
             max_seq_len=int(max_seq_len),
+            capture_graphs=capture_graphs,
         )
 
     # ------------------------------------------------------------------
@@ -921,21 +1117,25 @@ class HaruDuplexRunner(Qwen35Backbone):
 
     def _ffn(self, lw: _HaruBackboneLayerWeights, m_in: torch.Tensor) -> torch.Tensor:
         if not lw.is_moe:
-            assert lw.gate_proj_w is not None and lw.up_proj_w is not None and lw.down_proj_w is not None
+            assert lw.down_proj_w is not None
+            if lw.gate_up_w is not None:
+                return F.linear(fused_silu_mul(F.linear(m_in, lw.gate_up_w)), lw.down_proj_w)
+            assert lw.gate_proj_w is not None and lw.up_proj_w is not None
             return F.linear(F.silu(F.linear(m_in, lw.gate_proj_w)) * F.linear(m_in, lw.up_proj_w), lw.down_proj_w)
 
         assert lw.router_w is not None and lw.expert_bias is not None
         assert lw.w13_packed is not None and lw.w13_scale is not None and lw.w13_global is not None
         assert lw.w2_packed is not None and lw.w2_scale is not None and lw.w2_global is not None
-        assert lw.sh_gate_w is not None and lw.sh_up_w is not None and lw.sh_down_w is not None
-        assert lw.sh_gate_scalar_w is not None
+        assert lw.sh_down_w is not None and lw.sh_gate_scalar_w is not None
 
         # Haru ADDS `expert_bias` BEFORE top-k selection, then applies softmax to UNBIASED `router_logits`!
-        router_logits = F.linear(m_in.float(), lw.router_w.float())
+        router_w_f = lw.router_w if lw.router_w.dtype == torch.float32 else lw.router_w.float()
+        router_logits = F.linear(m_in.float(), router_w_f)
         k_eff = min(self.moe_topk, int(router_logits.shape[-1]))
-        top_ids_i64 = torch.topk(router_logits + lw.expert_bias.float().unsqueeze(0), k=k_eff, dim=-1).indices
+        top_ids_i64 = torch.topk(router_logits + lw.expert_bias.unsqueeze(0), k=k_eff, dim=-1).indices
         top_weights = torch.softmax(router_logits.gather(-1, top_ids_i64), dim=-1).to(m_in.dtype)
 
+        use_ws = self._moe_act_buf is not None and int(m_in.shape[0]) <= self.max_sessions
         routed = nvfp4_moe_forward(
             m_in,
             top_ids_i64.to(torch.int32),
@@ -947,8 +1147,14 @@ class HaruDuplexRunner(Qwen35Backbone):
             lw.w2_scale,
             lw.w2_global,
             gate_first=True,
+            act_buf=(self._moe_act_buf if use_ws else None),
+            yr_buf=(self._moe_yr_buf if use_ws else None),
         )
-        shared = F.linear(F.silu(F.linear(m_in, lw.sh_gate_w)) * F.linear(m_in, lw.sh_up_w), lw.sh_down_w)
+        if lw.sh_gate_up_w is not None:
+            shared = F.linear(fused_silu_mul(F.linear(m_in, lw.sh_gate_up_w)), lw.sh_down_w)
+        else:
+            assert lw.sh_gate_w is not None and lw.sh_up_w is not None
+            shared = F.linear(F.silu(F.linear(m_in, lw.sh_gate_w)) * F.linear(m_in, lw.sh_up_w), lw.sh_down_w)
         shared_gate = torch.sigmoid(F.linear(m_in, lw.sh_gate_scalar_w).float())
         return (routed.float() + shared_gate * shared.float()).to(m_in.dtype)
 
@@ -1032,29 +1238,63 @@ class HaruDuplexRunner(Qwen35Backbone):
     # Emit Step, Batched 7.5 Hz Scheduler Callbacks, & Session Lifecycle
     # ------------------------------------------------------------------
 
-    def _emit_from_hidden(self, sess: _HaruSession, hidden_1_h: torch.Tensor) -> HaruFrameEmission:
-        """Execute DRY penalty, float32 `PAD`/`EOP` recompute + `eop_bias`, sampling, MeanFlowHead, & Codec decode."""
-        logits = F.linear(hidden_1_h.float(), self.lm_head_w.float())[0]  # [V] float32
+    def _sample_tokens_batch(
+        self,
+        sessions: list[_HaruSession],
+        logits_b: torch.Tensor,
+        u_rands: list[float],
+    ) -> list[int]:
+        """Apply per-session DRY + force_text + top-k/top-p sampling with a single GPU->CPU sync."""
+        bsz = len(sessions)
+        vocab_n = int(logits_b.shape[-1])
+        for i, sess in enumerate(sessions):
+            row = logits_b[i]
+            if sess.dry_enabled:
+                sess.dry_state.apply_inplace(row)
+            if sess.force_text > 0:
+                row[self.eos_token_id] = float("-inf")
+                row[self.eop_token_id] = float("-inf")
+                row[self.pad_token_id] = float("-inf")
+                sess.force_text -= 1
 
-        if sess.dry_enabled:
-            sess.dry_state.apply_inplace(logits)
+        # Batched fast path when all rows share the same top-k with temperature > 0 (including production top_p=0.92).
+        if (
+            bsz > 1
+            and all(s.temperature > 0.0 for s in sessions)
+            and len({s.top_k for s in sessions}) == 1
+            and 0 < sessions[0].top_k < vocab_n
+        ):
+            temps = torch.tensor(
+                [max(float(s.temperature), 1e-6) for s in sessions], dtype=torch.float32, device=self.device
+            ).unsqueeze(-1)
+            top_vals, top_idxs = torch.topk(logits_b / temps, k=sessions[0].top_k, dim=-1)
+            probs = torch.softmax(top_vals, dim=-1)
+            if any(0.0 < s.top_p < 1.0 for s in sessions):
+                top_ps = torch.tensor(
+                    [float(s.top_p) if (0.0 < s.top_p < 1.0) else 2.0 for s in sessions],
+                    dtype=torch.float32,
+                    device=self.device,
+                ).unsqueeze(-1)
+                csum = torch.cumsum(probs, dim=-1)
+                keep = (csum - probs) < top_ps
+                keep[:, 0] = True
+                probs = torch.where(keep, probs, torch.zeros_like(probs))
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            cdf = torch.cumsum(probs, dim=-1)
+            u_t = torch.tensor(u_rands, dtype=torch.float32, device=self.device).unsqueeze(-1)
+            hit = (cdf >= u_t) & (probs > 0.0)
+            zeros = torch.zeros((bsz,), dtype=torch.long, device=self.device)
+            picks = torch.where(hit.any(dim=-1), torch.argmax(hit.to(torch.int32), dim=-1).to(torch.long), zeros)
+            return [int(t) for t in top_idxs.gather(1, picks.unsqueeze(-1)).squeeze(-1).tolist()]
 
-        # Float32 `stream_weight` recomputation on `[PAD, EOP]`
-        stream_vals = (hidden_1_h.float() @ self.stream_weight.T)[0]  # [2]
-        logits[self.pad_token_id] = stream_vals[0]
-        logits[self.eop_token_id] = stream_vals[1] + float(sess.eop_bias)
-
-        if sess.force_text > 0:
-            logits[self.eos_token_id] = float("-inf")
-            logits[self.eop_token_id] = float("-inf")
-            logits[self.pad_token_id] = float("-inf")
-            sess.force_text -= 1
-
-        if sess.temperature <= 0.0:
-            tok_id = int(torch.argmax(logits).item())
-        else:
-            scaled = logits / max(float(sess.temperature), 1e-6)
-            vocab_n = int(scaled.shape[0])
+        picked_gpu = torch.empty((bsz,), dtype=torch.long, device=self.device)
+        zero_i = torch.zeros((), dtype=torch.long, device=self.device)
+        for i, sess in enumerate(sessions):
+            row = logits_b[i]
+            if sess.temperature <= 0.0:
+                picked_gpu[i] = torch.argmax(row)
+                continue
+            scaled = row / max(float(sess.temperature), 1e-6)
             if sess.top_k > 0 and sess.top_k < vocab_n:
                 top_vals, top_idxs = torch.topk(scaled, k=sess.top_k, dim=-1)
             else:
@@ -1066,30 +1306,67 @@ class HaruDuplexRunner(Qwen35Backbone):
                 keep[0] = True
                 probs = torch.where(keep, probs, torch.zeros_like(probs))
                 probs = probs / probs.sum().clamp_min(1e-12)
-            u = float(torch.rand((1,), generator=sess.rng, dtype=torch.float32).item())
             cdf = torch.cumsum(probs, dim=-1)
-            hit = (cdf >= u) & (probs > 0.0)
-            pick = int(torch.argmax(hit.to(torch.int32)).item()) if bool(hit.any()) else 0
-            tok_id = int(top_idxs[pick].item())
+            hit = (cdf >= u_rands[i]) & (probs > 0.0)
+            pick = torch.where(hit.any(), torch.argmax(hit.to(torch.int32)).to(torch.long), zero_i)
+            picked_gpu[i] = top_idxs.index_select(0, pick.unsqueeze(0)).squeeze(0)
+        return [int(t) for t in picked_gpu.tolist()]
 
-        if sess.dry_enabled:
-            sess.dry_state.record(tok_id)
+    def _emit_batch_from_hidden(
+        self,
+        sessions: list[_HaruSession],
+        hid_batch: torch.Tensor,
+    ) -> list[HaruFrameEmission]:
+        """Batched Frame-0 emit (`lm_head` + FP32 `stream_weight` + `MeanFlowHead` + slot-pooled `VibeVoiceCodec`)."""
+        bsz = len(sessions)
+        u_rands: list[float] = []
+        mf_noises_cpu: list[torch.Tensor] = []
+        g_scales: list[float] = []
+        eop_biases: list[float] = []
+        slots: list[int] = []
+        for sess in sessions:
+            u_r = float(torch.rand((1,), generator=sess.rng, dtype=torch.float32).item()) if sess.temperature > 0.0 else 0.0
+            u_rands.append(u_r)
+            mf_noises_cpu.append(torch.randn((self.latent_dim,), generator=sess.rng, dtype=torch.float32))
+            g_scales.append(float(sess.guidance_scale))
+            eop_biases.append(float(sess.eop_bias))
+            slots.append(int(sess.slot))
 
-        # Single-pass 1-step `MeanFlowHead` + `VibeVoiceCodec` streaming decode
-        mf_noise = torch.randn((1, self.latent_dim), generator=sess.rng, dtype=torch.float32).to(
-            device=self.device, dtype=self.dtype
-        )
-        g_scale = torch.tensor([sess.guidance_scale], dtype=torch.float32, device=self.device)
-        z_norm = self.head.sample(hidden_1_h, mf_noise, g_scale)  # [1, 64] float32
-        raw_model_latent = self.unscale_latents(z_norm)  # [1, 64] float32
+        logits_b = F.linear(hid_batch.to(self.dtype), self.lm_head_w).float()
+        stream_vals = hid_batch.float() @ self.stream_weight.T  # [B, 2]
+        logits_b[:, self.pad_token_id] = stream_vals[:, 0]
+        eop_t = torch.tensor(eop_biases, dtype=torch.float32, device=self.device)
+        logits_b[:, self.eop_token_id] = stream_vals[:, 1] + eop_t
 
-        audio_out = self.codec.decode(raw_model_latent.unsqueeze(1), state=sess.codec_state)  # [1, frame_samples]
-        pcm16 = self.codec.to_pcm16(audio_out[0]).detach().cpu().numpy().astype("<i2").tobytes()
-        tx_delta = sess.detokenizer.push(tok_id)
+        mf_noise = torch.stack(mf_noises_cpu, dim=0).to(device=self.device, dtype=self.dtype)
+        g_scale = torch.tensor(g_scales, dtype=torch.float32, device=self.device)
+        z_norm = self.head.sample(hid_batch, mf_noise, g_scale)
+        raw_latents = self.unscale_latents(z_norm)
+        slots_l = torch.tensor(slots, dtype=torch.long, device=self.device)
+        audio_out = self.codec.decode_frame_slots(raw_latents.unsqueeze(1), slots_l, self.codec_pool)
+        pcm16_np = self.codec.to_pcm16(audio_out).detach().cpu().numpy()
 
-        sess.last_token = tok_id
-        sess.last_model_latent = raw_model_latent.detach()
-        return HaruFrameEmission(token_id=tok_id, pcm16_bytes=pcm16, transcript_delta=tx_delta)
+        tok_ids = self._sample_tokens_batch(sessions, logits_b, u_rands)
+        emissions: list[HaruFrameEmission] = []
+        for i, sess in enumerate(sessions):
+            tok_id = tok_ids[i]
+            if sess.dry_enabled:
+                sess.dry_state.record(tok_id)
+            tx_delta = sess.detokenizer.push(tok_id)
+            sess.last_token = tok_id
+            sess.last_model_latent = raw_latents[i : i + 1].detach().clone()
+            emissions.append(
+                HaruFrameEmission(
+                    token_id=tok_id,
+                    pcm16_bytes=pcm16_np[i].astype("<i2", copy=False).tobytes(),
+                    transcript_delta=tx_delta,
+                )
+            )
+        return emissions
+
+    def _emit_from_hidden(self, sess: _HaruSession, hidden_1_h: torch.Tensor) -> HaruFrameEmission:
+        """Single-session emit wrapper delegating to batched `_emit_batch_from_hidden`."""
+        return self._emit_batch_from_hidden([sess], hidden_1_h)[0]
 
     def _exec_prefill_chunk(self, ticket: _HaruPrefillTicket) -> torch.Tensor:
         with self._gpu_lock:
@@ -1105,38 +1382,125 @@ class HaruDuplexRunner(Qwen35Backbone):
 
             # Separate Frame-0 tickets (already prefilled) from Live `seq >= 2` tickets (batched `B`-stream step!)
             emissions: list[HaruFrameEmission | None] = [None] * len(tickets)
+            f0_indices: list[int] = []
             live_indices: list[int] = []
-            live_embeds: list[torch.Tensor] = []
-            live_slots: list[int] = []
-            live_positions: list[int] = []
 
             for idx, tk in enumerate(tickets):
-                sess = tk.session
                 if tk.frame0_hidden is not None:
-                    emissions[idx] = self._emit_from_hidden(sess, tk.frame0_hidden)
-                    continue
+                    f0_indices.append(idx)
+                else:
+                    live_indices.append(idx)
 
-                assert tk.user_pcm_frame is not None and sess.last_model_latent is not None
-                u_pcm = torch.from_numpy(tk.user_pcm_frame).to(device=self.device, dtype=self.dtype)
-                u_mean = self.codec.encode(u_pcm.unsqueeze(0), state=sess.codec_state)  # [1, 1, 64]
-                u_lat = self.codec.sample(u_mean, generator=sess.rng)[0]  # [1, 64] float32
-                tok_t = torch.tensor([sess.last_token], dtype=torch.long, device=self.device)
-                emb_1 = self.embed_streams(tok_t, sess.last_model_latent, u_lat)  # [1, H]
-
-                live_indices.append(idx)
-                live_embeds.append(emb_1)
-                live_slots.append(sess.slot)
-                live_positions.append(sess.seq_pos)
-                sess.seq_pos += 1
+            if f0_indices:
+                f0_sessions = [tickets[i].session for i in f0_indices]
+                f0_hid = torch.cat([tickets[i].frame0_hidden for i in f0_indices], dim=0)  # type: ignore[misc]
+                f0_ems = self._emit_batch_from_hidden(f0_sessions, f0_hid)
+                for orig_idx, em in zip(f0_indices, f0_ems, strict=True):
+                    emissions[orig_idx] = em
 
             if live_indices:
-                x_batch = torch.cat(live_embeds, dim=0)  # [B_live, H]
-                slot_t = torch.tensor(live_slots, dtype=torch.int32, device=self.device)
-                pos_t = torch.tensor(live_positions, dtype=torch.int32, device=self.device)
-                hid_batch = self.decode_step_batch(x_batch, slot_ids=slot_t, positions=pos_t)
-                for b_i, orig_idx in enumerate(live_indices):
-                    emissions[orig_idx] = self._emit_from_hidden(
-                        tickets[orig_idx].session, hid_batch[b_i : b_i + 1]
+                n_live = len(live_indices)
+                live_sessions: list[_HaruSession] = []
+                live_slots: list[int] = []
+                live_positions: list[int] = []
+                live_pcms: list[np.ndarray] = []
+                u_scales_cpu: list[torch.Tensor] = []
+                u_noises_cpu: list[torch.Tensor] = []
+                u_rands: list[float] = []
+                mf_noises_cpu: list[torch.Tensor] = []
+                last_toks: list[int] = []
+                last_m_lats: list[torch.Tensor] = []
+                g_scales: list[float] = []
+                eop_biases: list[float] = []
+
+                for orig_idx in live_indices:
+                    tk = tickets[orig_idx]
+                    sess = tk.session
+                    assert tk.user_pcm_frame is not None and sess.last_model_latent is not None
+                    # Preserve exact per-session CPU RNG draw order:
+                    # 1) codec.sample(u_mean): scale randn(1), noise randn(D)
+                    # 2) token sample (if temp > 0): uniform rand(1)
+                    # 3) MeanFlowHead: noise randn(D)
+                    u_scales_cpu.append(torch.randn((1,), generator=sess.rng, dtype=torch.float32))
+                    u_noises_cpu.append(torch.randn((self.latent_dim,), generator=sess.rng, dtype=torch.float32))
+                    u_r = (
+                        float(torch.rand((1,), generator=sess.rng, dtype=torch.float32).item())
+                        if sess.temperature > 0.0
+                        else 0.0
+                    )
+                    u_rands.append(u_r)
+                    mf_noises_cpu.append(torch.randn((self.latent_dim,), generator=sess.rng, dtype=torch.float32))
+
+                    live_sessions.append(sess)
+                    live_slots.append(int(sess.slot))
+                    live_positions.append(int(sess.seq_pos))
+                    sess.seq_pos += 1
+                    live_pcms.append(tk.user_pcm_frame)
+                    last_toks.append(int(sess.last_token))
+                    last_m_lats.append(sess.last_model_latent)
+                    g_scales.append(float(sess.guidance_scale))
+                    eop_biases.append(float(sess.eop_bias))
+
+                # Reserve KV blocks & RoPE before graph selection so storage growth triggers recapture cleanly.
+                self.prepare_decode_slots(live_slots, live_positions)
+                if self._can_capture_graphs() and (not self._decode_graphs.captured or self._decode_graphs.stale):
+                    self._maybe_capture_decode_graphs()
+
+                ws = self._decode_ws
+                assert ws is not None
+                bucket = self._decode_graphs.select(n_live)
+                eff_b = bucket if bucket is not None else n_live
+
+                ws.user_pcm[:n_live].copy_(
+                    torch.from_numpy(np.stack(live_pcms, axis=0)).to(device=self.device, dtype=self.dtype)
+                )
+                ws.u_scale[:n_live].copy_(torch.stack(u_scales_cpu, dim=0).to(device=self.device, dtype=self.dtype))
+                ws.u_noise[:n_live].copy_(torch.stack(u_noises_cpu, dim=0).to(device=self.device, dtype=self.dtype))
+                ws.last_tok[:n_live].copy_(torch.tensor(last_toks, dtype=torch.long, device=self.device))
+                ws.last_model_latent[:n_live].copy_(torch.cat(last_m_lats, dim=0).to(device=self.device, dtype=torch.float32))
+                ws.slot_ids[:n_live].copy_(torch.tensor(live_slots, dtype=torch.int32, device=self.device))
+                ws.slot_ids_long[:n_live].copy_(torch.tensor(live_slots, dtype=torch.long, device=self.device))
+                ws.positions[:n_live].copy_(torch.tensor(live_positions, dtype=torch.int32, device=self.device))
+                ws.seq_lens[:n_live].copy_(
+                    torch.tensor([p + 1 for p in live_positions], dtype=torch.int32, device=self.device)
+                )
+                ws.mf_noise[:n_live].copy_(torch.stack(mf_noises_cpu, dim=0).to(device=self.device, dtype=self.dtype))
+                ws.guidance_scales[:n_live].copy_(torch.tensor(g_scales, dtype=torch.float32, device=self.device))
+                ws.eop_biases[:n_live].copy_(torch.tensor(eop_biases, dtype=torch.float32, device=self.device))
+
+                if eff_b > n_live:
+                    pad_sl = slice(n_live, eff_b)
+                    ws.slot_ids[pad_sl].fill_(self.kv_pool.scratch_slot)
+                    ws.slot_ids_long[pad_sl].fill_(self.codec_pool.scratch_slot)
+                    ws.positions[pad_sl].fill_(-1)
+                    ws.seq_lens[pad_sl].zero_()
+                    ws.last_tok[pad_sl].fill_(self.pad_token_id)
+                    ws.guidance_scales[pad_sl].fill_(1.5)
+                    ws.eop_biases[pad_sl].zero_()
+
+                if bucket is not None:
+                    logits_all, raw_lat_all, pcm16_all = self._decode_graphs.replay(bucket)
+                    logits_b = logits_all[:n_live]
+                    raw_lat_b = raw_lat_all[:n_live]
+                    pcm16_b = pcm16_all[:n_live]
+                else:
+                    logits_b, raw_lat_b, pcm16_b = self._run_live_decode_graph_body(n_live)
+
+                tok_ids = self._sample_tokens_batch(live_sessions, logits_b, u_rands)
+                pcm16_np = pcm16_b.detach().cpu().numpy()
+
+                for i, orig_idx in enumerate(live_indices):
+                    sess = live_sessions[i]
+                    tok_id = tok_ids[i]
+                    if sess.dry_enabled:
+                        sess.dry_state.record(tok_id)
+                    tx_delta = sess.detokenizer.push(tok_id)
+                    sess.last_token = tok_id
+                    sess.last_model_latent = raw_lat_b[i : i + 1].detach().clone()
+                    emissions[orig_idx] = HaruFrameEmission(
+                        token_id=tok_id,
+                        pcm16_bytes=pcm16_np[i].astype("<i2", copy=False).tobytes(),
+                        transcript_delta=tx_delta,
                     )
 
             return [em for em in emissions if em is not None]
@@ -1184,6 +1548,7 @@ class HaruDuplexRunner(Qwen35Backbone):
                 raise EngineOverloadedError("Haru PagedKVPool capacity exhausted")
             self.kv_pool.free_slot(slot)
             self.recurrent_pool.reset_slot(slot)
+            self.codec_pool.reset_slot(slot)
 
         sess = _HaruSession(
             session_id=sid,
@@ -1240,9 +1605,16 @@ class HaruDuplexRunner(Qwen35Backbone):
                 prompt_embeds = self.build_session_prompt_embeddings(sess)
 
             total_p = int(prompt_embeds.shape[0])
+            with self._sess_lock:
+                other_started = sum(1 for s in self._sessions.values() if s is not sess and s.started and not s.closed)
+            chunk_sz = (
+                PREFILL_CHUNK_FAST
+                if (other_started == 0 and self.scheduler.queued_decode_count() == 0)
+                else PREFILL_CHUNK_TOKENS
+            )
             last_h: torch.Tensor | None = None
-            for c0 in range(0, total_p, PREFILL_CHUNK_TOKENS):
-                chunk = prompt_embeds[c0 : min(total_p, c0 + PREFILL_CHUNK_TOKENS)]
+            for c0 in range(0, total_p, chunk_sz):
+                chunk = prompt_embeds[c0 : min(total_p, c0 + chunk_sz)]
                 last_h = self.scheduler.submit_prefill_chunk(
                     sess.session_id,
                     _HaruPrefillTicket(session=sess, embeds_chunk=chunk, start_pos=c0),

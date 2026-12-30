@@ -25,7 +25,9 @@ from __future__ import annotations
 import base64
 import collections
 from dataclasses import dataclass, field
+import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -39,12 +41,19 @@ import torch
 import torch.nn.functional as F
 
 from ..audio_io import decode_audio_bytes_mono
+from ..cache_pools import RecurrentPrefixSnapshot
+from ..cuda_graphs import DecodeGraphs, bucket_sizes
 from ..io import PinnedBulkLoader
+from ..prefix_cache import PrefixCache
 from ._qwen35 import Qwen35Backbone
-from ..kernels.moe import bf16_moe_forward, dequantize_nvfp4_reference, nvfp4_moe_forward, route_topk_renorm
-from ..kernels.paged_attn import (
-    PAGE_SIZE,
+from ..kernels.moe import (
+    bf16_moe_forward,
+    nvfp4_linear_forward,
+    nvfp4_moe_forward,
+    route_topk_renorm,
 )
+from ..kernels.norm_rope import fused_silu_mul
+from ..kernels.paged_attn import PAGE_SIZE, supports_paged_decode_graph
 from ._chat_stream import ChatTokenStream
 from ..sched import DeferAdmission, SlotScheduler, finish_request
 from ..memory import (
@@ -711,8 +720,7 @@ class _NVFP4Linear:
     global_scale: torch.Tensor # scalar float32 multiplier (1 / weight_global_scale for compressed-tensors)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = dequantize_nvfp4_reference(self.packed, self.scale, self.global_scale, out_dtype=x.dtype)
-        return F.linear(x, w)
+        return nvfp4_linear_forward(x, self.packed, self.scale, self.global_scale)
 
     def tensor_refs(self) -> list[tuple[Any, str]]:
         return [(self, "packed"), (self, "scale"), (self, "global_scale")]
@@ -760,6 +768,8 @@ class _FishQwen35LayerWeights:
     in_norm_w: torch.Tensor
     post_norm_w: torch.Tensor
     # Full-attention (`is_full_attn == True`)
+    qkv_w: torch.Tensor | None = None
+    qkv_dims: tuple[int, int, int] | None = None
     q_proj_w: torch.Tensor | None = None
     k_proj_w: torch.Tensor | None = None
     v_proj_w: torch.Tensor | None = None
@@ -771,6 +781,8 @@ class _FishQwen35LayerWeights:
     q_norm_w: torch.Tensor | None = None
     k_norm_w: torch.Tensor | None = None
     # Linear-attention (`is_full_attn == False`)
+    in_proj_all_w: torch.Tensor | None = None
+    gdn_proj_dims: tuple[int, int, int, int] | None = None
     in_qkv_w: torch.Tensor | None = None
     in_z_w: torch.Tensor | None = None
     in_b_w: torch.Tensor | None = None
@@ -781,6 +793,7 @@ class _FishQwen35LayerWeights:
     gdn_norm_w: torch.Tensor | None = None
     gdn_out_w: torch.Tensor | None = None
     # Dense FFN (`is_moe == False`, ATD)
+    gate_up_w: torch.Tensor | None = None
     gate_proj_w: torch.Tensor | None = None
     up_proj_w: torch.Tensor | None = None
     down_proj_w: torch.Tensor | None = None
@@ -795,6 +808,7 @@ class _FishQwen35LayerWeights:
     experts_w2_packed: torch.Tensor | None = None
     experts_w2_scale: torch.Tensor | None = None
     experts_w2_global: torch.Tensor | None = None
+    sh_gate_up_w: torch.Tensor | None = None
     sh_gate_w: torch.Tensor | None = None
     sh_up_w: torch.Tensor | None = None
     sh_down_w: torch.Tensor | None = None
@@ -804,6 +818,8 @@ class _FishQwen35LayerWeights:
     sh_gate_scalar_w: torch.Tensor | None = None
 
     def project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.qkv_w is not None and self.qkv_dims is not None:
+            return F.linear(x, self.qkv_w).split(self.qkv_dims, dim=-1)
         return (
             _lin_or_nvfp4(x, self.q_proj_w, self.q_proj_nvfp4),
             _lin_or_nvfp4(x, self.k_proj_w, self.k_proj_nvfp4),
@@ -867,7 +883,44 @@ class _FishQwen35Backbone(Qwen35Backbone):
         self.max_streams = int(max_streams)
         self.max_seq_len = int(max_seq_len)
 
+        self._gdn_mixed_buf: torch.Tensor | None = None
+        self._gdn_raw_out_buf: torch.Tensor | None = None
+        self._moe_act_buf: torch.Tensor | None = None
+        self._moe_yr_buf: torch.Tensor | None = None
         self._init_attention(self.max_streams)
+        self.alloc_decode_buffers()
+
+    def alloc_decode_buffers(self) -> None:
+        b = self.max_streams
+        dev = self.device
+        dt = self.dtype
+        conv_dim = 2 * self.lin_key_heads * self.lin_head_dim + self.lin_val_heads * self.lin_head_dim
+        with torch.inference_mode(False), torch.no_grad():
+            self._gdn_mixed_buf = torch.empty((b, conv_dim), dtype=dt, device=dev)
+            self._gdn_raw_out_buf = torch.empty(
+                (b, self.lin_val_heads, self.lin_head_dim), dtype=torch.float32, device=dev
+            )
+            moe_inter = 0
+            for lw in self.layers:
+                if lw.experts_w13_packed is not None:
+                    moe_inter = int(lw.experts_w13_packed.shape[1]) // 2
+                    break
+                if lw.experts_gate_up is not None:
+                    moe_inter = int(lw.experts_gate_up.shape[1]) // 2
+                    break
+            if moe_inter > 0:
+                max_pairs = b * self.moe_topk
+                self._moe_act_buf = torch.empty((max_pairs, moe_inter), dtype=torch.float32, device=dev)
+                self._moe_yr_buf = torch.empty((max_pairs, self.hidden_size), dtype=torch.float32, device=dev)
+            else:
+                self._moe_act_buf = None
+                self._moe_yr_buf = None
+
+    def clear_decode_buffers(self) -> None:
+        self._gdn_mixed_buf = None
+        self._gdn_raw_out_buf = None
+        self._moe_act_buf = None
+        self._moe_yr_buf = None
 
     def weight_refs(self) -> list[tuple[Any, str]]:
         tied = self.lm_head_w.data_ptr() == self.embed_w.data_ptr()
@@ -885,12 +938,14 @@ class _FishQwen35Backbone(Qwen35Backbone):
             for attr in (
                 "in_norm_w",
                 "post_norm_w",
+                "qkv_w",
                 "q_proj_w",
                 "k_proj_w",
                 "v_proj_w",
                 "o_proj_w",
                 "q_norm_w",
                 "k_norm_w",
+                "in_proj_all_w",
                 "in_qkv_w",
                 "in_z_w",
                 "in_b_w",
@@ -900,6 +955,7 @@ class _FishQwen35Backbone(Qwen35Backbone):
                 "dt_bias",
                 "gdn_norm_w",
                 "gdn_out_w",
+                "gate_up_w",
                 "gate_proj_w",
                 "up_proj_w",
                 "down_proj_w",
@@ -912,6 +968,7 @@ class _FishQwen35Backbone(Qwen35Backbone):
                 "experts_w2_packed",
                 "experts_w2_scale",
                 "experts_w2_global",
+                "sh_gate_up_w",
                 "sh_gate_w",
                 "sh_up_w",
                 "sh_down_w",
@@ -998,18 +1055,27 @@ class _FishQwen35Backbone(Qwen35Backbone):
                 post_norm_w=raw.pop(f"{lp}.post_attention_layernorm.weight"),
             )
             if is_full:
-                lw.q_proj_w, lw.q_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.q_proj")
-                lw.k_proj_w, lw.k_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.k_proj")
-                lw.v_proj_w, lw.v_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.v_proj")
+                wq, lw.q_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.q_proj")
+                wk, lw.k_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.k_proj")
+                wv, lw.v_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.v_proj")
+                if wq is not None and wk is not None and wv is not None:
+                    lw.qkv_w = torch.cat((wq, wk, wv), dim=0).contiguous()
+                    lw.qkv_dims = (int(wq.shape[0]), int(wk.shape[0]), int(wv.shape[0]))
+                    del wq, wk, wv
+                else:
+                    lw.q_proj_w, lw.k_proj_w, lw.v_proj_w = wq, wk, wv
                 lw.o_proj_w, lw.o_proj_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.self_attn.o_proj")
                 lw.q_norm_w = raw.pop(f"{lp}.self_attn.q_norm.weight")
                 lw.k_norm_w = raw.pop(f"{lp}.self_attn.k_norm.weight")
                 attn_ord += 1
             else:
-                lw.in_qkv_w = raw.pop(f"{lp}.linear_attn.in_proj_qkv.weight")
-                lw.in_z_w = raw.pop(f"{lp}.linear_attn.in_proj_z.weight")
-                lw.in_b_w = raw.pop(f"{lp}.linear_attn.in_proj_b.weight")
-                lw.in_a_w = raw.pop(f"{lp}.linear_attn.in_proj_a.weight")
+                wqkv = raw.pop(f"{lp}.linear_attn.in_proj_qkv.weight")
+                wz = raw.pop(f"{lp}.linear_attn.in_proj_z.weight")
+                wb = raw.pop(f"{lp}.linear_attn.in_proj_b.weight")
+                wa = raw.pop(f"{lp}.linear_attn.in_proj_a.weight")
+                lw.in_proj_all_w = torch.cat((wqkv, wz, wb, wa), dim=0).contiguous()
+                lw.gdn_proj_dims = (int(wqkv.shape[0]), int(wz.shape[0]), int(wb.shape[0]), int(wa.shape[0]))
+                del wqkv, wz, wb, wa
                 lw.conv1d_w = raw.pop(f"{lp}.linear_attn.conv1d.weight").squeeze(1).contiguous()
                 a_log = raw.pop(f"{lp}.linear_attn.A_log")
                 lw.g_decay = (-torch.exp(a_log.float())).contiguous()
@@ -1059,13 +1125,20 @@ class _FishQwen35Backbone(Qwen35Backbone):
                 else:
                     lw.experts_gate_up = raw.pop(f"{lp}.mlp.experts.gate_up_proj")
                     lw.experts_down = raw.pop(f"{lp}.mlp.experts.down_proj")
-                lw.sh_gate_w, lw.sh_gate_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.gate_proj")
-                lw.sh_up_w, lw.sh_up_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.up_proj")
+                wsg, lw.sh_gate_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.gate_proj")
+                wsu, lw.sh_up_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.up_proj")
+                if wsg is not None and wsu is not None:
+                    lw.sh_gate_up_w = torch.cat((wsg, wsu), dim=0).contiguous()
+                    del wsg, wsu
+                else:
+                    lw.sh_gate_w, lw.sh_up_w = wsg, wsu
                 lw.sh_down_w, lw.sh_down_nvfp4 = _take_dense_or_nvfp4(raw, f"{lp}.mlp.shared_expert.down_proj")
                 lw.sh_gate_scalar_w = raw.pop(f"{lp}.mlp.shared_expert_gate.weight")
             else:
-                lw.gate_proj_w = raw.pop(f"{lp}.mlp.gate_proj.weight")
-                lw.up_proj_w = raw.pop(f"{lp}.mlp.up_proj.weight")
+                wg = raw.pop(f"{lp}.mlp.gate_proj.weight")
+                wu = raw.pop(f"{lp}.mlp.up_proj.weight")
+                lw.gate_up_w = torch.cat((wg, wu), dim=0).contiguous()
+                del wg, wu
                 lw.down_proj_w = raw.pop(f"{lp}.mlp.down_proj.weight")
             layers.append(lw)
 
@@ -1079,6 +1152,7 @@ class _FishQwen35Backbone(Qwen35Backbone):
             initial_pages=max(16, int(initial_kv_pages)),
             dtype=dtype,
             device=device,
+            reserve_scratch_slot=True,
         )
         rec_pool = HybridRecurrentPool(
             num_layers=max(1, gdn_ord),
@@ -1117,12 +1191,16 @@ class _FishQwen35Backbone(Qwen35Backbone):
 
     def _ffn(self, lw: _FishQwen35LayerWeights, u: torch.Tensor) -> torch.Tensor:
         if not lw.is_moe:
-            assert lw.gate_proj_w is not None and lw.up_proj_w is not None and lw.down_proj_w is not None
+            assert lw.down_proj_w is not None
+            if lw.gate_up_w is not None:
+                return F.linear(fused_silu_mul(F.linear(u, lw.gate_up_w)), lw.down_proj_w)
+            assert lw.gate_proj_w is not None and lw.up_proj_w is not None
             return F.linear(F.silu(F.linear(u, lw.gate_proj_w)) * F.linear(u, lw.up_proj_w), lw.down_proj_w)
 
         assert lw.router_w is not None and lw.sh_gate_scalar_w is not None
         k_eff = min(self.moe_topk, int(lw.router_w.shape[0]))
         topk_ids, topk_weights = route_topk_renorm(F.linear(u, lw.router_w), k_eff)
+        use_ws = self._moe_act_buf is not None and int(u.shape[0]) <= self.max_streams
         if lw.experts_w13_packed is not None:
             assert (
                 lw.experts_w13_scale is not None
@@ -1142,6 +1220,8 @@ class _FishQwen35Backbone(Qwen35Backbone):
                 lw.experts_w2_scale,
                 lw.experts_w2_global,
                 gate_first=True,
+                act_buf=(self._moe_act_buf if use_ws else None),
+                yr_buf=(self._moe_yr_buf if use_ws else None),
             )
         else:
             assert lw.experts_gate_up is not None and lw.experts_down is not None
@@ -1153,9 +1233,14 @@ class _FishQwen35Backbone(Qwen35Backbone):
                 lw.experts_down,
                 interleaved=False,
                 gate_first=True,
+                act_buf=(self._moe_act_buf if use_ws else None),
+                yr_buf=(self._moe_yr_buf if use_ws else None),
             )
         sh_gate = torch.sigmoid(F.linear(u, lw.sh_gate_scalar_w).float()).to(u.dtype)
-        sh_h = F.silu(_lin_or_nvfp4(u, lw.sh_gate_w, lw.sh_gate_nvfp4)) * _lin_or_nvfp4(u, lw.sh_up_w, lw.sh_up_nvfp4)
+        if lw.sh_gate_up_w is not None:
+            sh_h = fused_silu_mul(F.linear(u, lw.sh_gate_up_w))
+        else:
+            sh_h = F.silu(_lin_or_nvfp4(u, lw.sh_gate_w, lw.sh_gate_nvfp4)) * _lin_or_nvfp4(u, lw.sh_up_w, lw.sh_up_nvfp4)
         shared = sh_gate * _lin_or_nvfp4(sh_h, lw.sh_down_w, lw.sh_down_nvfp4)
         return (routed.float() + shared.float()).to(u.dtype)
 
@@ -1510,6 +1595,16 @@ def extract_speakable_thinker_reply(generated: str) -> str:
 
 
 @dataclass
+class _FishDecodeWorkspace:
+    """Static device buffers for bucketed Fish Thinker CUDA-graph decode."""
+
+    tok_ids: torch.Tensor   # [B_max] int64
+    slot_ids: torch.Tensor  # [B_max] int32
+    positions: torch.Tensor # [B_max] int32
+    seq_lens: torch.Tensor  # [B_max] int32
+
+
+@dataclass
 class _FishThinkerRequest:
     req_id: str
     prompt_embeds: torch.Tensor  # device dtype [T, hidden]
@@ -1521,6 +1616,7 @@ class _FishThinkerRequest:
     seed: int | None = None
     cancel_event: threading.Event | None = None
     stream: ChatTokenStream | None = None
+    prefix_candidates: list[tuple[int, str]] = field(default_factory=list)
 
     slot: int = -1
     block_table: list[int] = field(default_factory=list)
@@ -1556,6 +1652,7 @@ class FishRealtimeRunner:
         atd_session_ttl_s: float = 300.0,
         supervisor: ModelSupervisor | None = None,
         s2pro_model_id: str = "fishaudio/s2-pro",
+        capture_graphs: bool = True,
     ) -> None:
         self.model_id = model_id
         self.model_dir = model_dir
@@ -1587,12 +1684,90 @@ class FishRealtimeRunner:
             else collections.deque()
         )
         self._gpu_lock = threading.RLock()
+        self._capture_graphs_enabled = bool(capture_graphs)
+        self._audio_emb_cache: collections.OrderedDict[str, tuple[str, torch.Tensor]] = collections.OrderedDict()
+        self._audio_emb_cache_cap = 64
+        self._audio_cache_hits = 0
+        self._audio_cache_misses = 0
+        self._prefix_cache: PrefixCache[tuple[RecurrentPrefixSnapshot | None]] = PrefixCache(16, self.backbone.kv_pool)
+        self._prefix_cache_hits = 0
+        self._prefix_cache_misses = 0
+        self._decode_graphs: DecodeGraphs = DecodeGraphs(self.backbone.kv_pool, self.backbone.recurrent_pool)
+        self._decode_ws: _FishDecodeWorkspace | None = None
+        self._rope_len_at_capture = int(self.backbone.rope_cos.shape[0])
+        self._alloc_decode_ws()
         self._scheduler = SlotScheduler[_FishThinkerRequest, _FishThinkerRequest](
             name="h3-fish_realtime", slots=self.backbone.max_streams, max_pending=64,
             runner_lock=self._gpu_lock, admit=self._admit, step=self._step_active_batch,
             release=self.backbone.kv_pool.free_slot, finish=self._complete,
         )
         self._sleeping = False
+        self._maybe_capture_decode_graphs()
+
+    def _alloc_decode_ws(self) -> None:
+        b = self.backbone.max_streams
+        dev = self.device
+        with torch.inference_mode(False), torch.no_grad():
+            self._decode_ws = _FishDecodeWorkspace(
+                tok_ids=torch.zeros((b,), dtype=torch.long, device=dev),
+                slot_ids=torch.full((b,), self.backbone.kv_pool.scratch_slot, dtype=torch.int32, device=dev),
+                positions=torch.full((b,), -1, dtype=torch.int32, device=dev),
+                seq_lens=torch.zeros((b,), dtype=torch.int32, device=dev),
+            )
+
+    def _can_capture_graphs(self) -> bool:
+        bb = self.backbone
+        return bool(
+            self._capture_graphs_enabled
+            and self._decode_ws is not None
+            and bb.kv_pool.scratch_slot == bb.max_streams
+            and supports_paged_decode_graph(self.device, bb.head_dim, bb.num_heads, bb.num_kv_heads)
+        )
+
+    @torch.inference_mode()
+    def _run_thinker_decode_graph_body(self, size: int) -> torch.Tensor:
+        ws = self._decode_ws
+        assert ws is not None
+        x_in = F.embedding(ws.tok_ids[:size], self.backbone.embed_w)
+        hid = self.backbone.decode_step_prepared(
+            x_in,
+            slot_ids=ws.slot_ids[:size],
+            positions=ws.positions[:size],
+            seq_lens=ws.seq_lens[:size],
+        )
+        return F.linear(hid, self.backbone.lm_head_w)
+
+    @torch.inference_mode()
+    def _maybe_capture_decode_graphs(self) -> None:
+        if not self._can_capture_graphs():
+            return
+        ws = self._decode_ws
+        assert ws is not None
+        bb = self.backbone
+        scratch_kv = bb.kv_pool.scratch_slot
+        scratch_rec = bb.recurrent_pool.scratch_slot
+        if not bb.kv_pool.ensure_slot_tokens(scratch_kv, PAGE_SIZE):
+            return
+        try:
+            ws.tok_ids.zero_()
+            ws.slot_ids.fill_(scratch_kv)
+            ws.positions.fill_(-1)
+            ws.seq_lens.zero_()
+            bb.recurrent_pool.reset_slot(scratch_rec)
+
+            def _build(size: int) -> dict[str, Callable[[], Any]]:
+                return {"decode": lambda s=size: self._run_thinker_decode_graph_body(s)}
+
+            self._decode_graphs.capture(bucket_sizes(bb.max_streams, 16), _build)
+            self._rope_len_at_capture = int(bb.rope_cos.shape[0])
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Fish Thinker CUDA decode graph capture failed; using eager decode", exc_info=True
+            )
+            self._decode_graphs.clear()
+        finally:
+            bb.kv_pool.free_slot(scratch_kv)
+            bb.recurrent_pool.reset_slot(scratch_rec)
 
     # ------------------------------------------------------------------
     # `ManagedModelRunner` Protocol & `<0.5s` Pinned-RAM Sleep/Wake
@@ -1621,6 +1796,11 @@ class FishRealtimeRunner:
             "atd_sessions": len(self._atd_sessions),
             "kv_allocated_pages": self.backbone.kv_pool.num_pages - len(self.backbone.kv_pool.free_pages),
             "kv_total_pages": self.backbone.kv_pool.num_pages,
+            "audio_cache_hits": self._audio_cache_hits,
+            "audio_cache_misses": self._audio_cache_misses,
+            "prefix_cache_entries": len(self._prefix_cache),
+            "prefix_cache_hits": self._prefix_cache_hits,
+            "prefix_cache_misses": self._prefix_cache_misses,
         }
 
     def start_worker(self) -> None:
@@ -1661,6 +1841,10 @@ class FishRealtimeRunner:
 
     def stop(self) -> None:
         self._scheduler.stop()
+        with self._gpu_lock:
+            self._decode_graphs.clear()
+            self._prefix_cache.clear()
+            self._audio_emb_cache.clear()
         self._reset_all_atd_sessions()
 
     def weight_refs(self) -> list[tuple[Any, str]]:
@@ -1679,10 +1863,15 @@ class FishRealtimeRunner:
                 return
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep FishRealtimeRunner while requests are active.")
+            self._decode_graphs.clear()
+            self._decode_ws = None
+            self.backbone.clear_decode_buffers()
+            self._prefix_cache.clear()
             self._reset_all_atd_sessions()
             self.backbone.kv_pool.drop_all()
             self.backbone.recurrent_pool.drop_all()
             if self.atd_detector is not None:
+                self.atd_detector.backbone.clear_decode_buffers()
                 self.atd_detector.backbone.kv_pool.drop_all()
                 self.atd_detector.backbone.recurrent_pool.drop_all()
             offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
@@ -1696,13 +1885,17 @@ class FishRealtimeRunner:
             self.backbone.kv_pool.restore_initial(self.device)
             self.backbone.recurrent_pool.restore_initial(self.device)
             self.backbone.rebuild_rope()
+            self.backbone.alloc_decode_buffers()
             self.audio_encoder.rebuild_rope()
             if self.atd_detector is not None:
                 self.atd_detector.backbone.kv_pool.restore_initial(self.device)
                 self.atd_detector.backbone.recurrent_pool.restore_initial(self.device)
                 self.atd_detector.backbone.rebuild_rope()
+                self.atd_detector.backbone.alloc_decode_buffers()
                 self.atd_detector.audio_encoder.rebuild_rope()
+            self._alloc_decode_ws()
             self._sleeping = False
+            self._maybe_capture_decode_graphs()
 
     # ------------------------------------------------------------------
     # Checkpoint Loading
@@ -1731,7 +1924,6 @@ class FishRealtimeRunner:
         encode_text_fn: Callable[[str], list[int]] | None = None,
         decode_tokens_fn: Callable[[list[int]], str] | None = None,
     ) -> "FishRealtimeRunner":
-        del capture_graphs
         folder = Path(model_dir).resolve()
         dev = torch.device(device)
         target_dtype = dtype or (torch.bfloat16 if dev.type == "cuda" else torch.float32)
@@ -1834,6 +2026,7 @@ class FishRealtimeRunner:
             atd_session_ttl_s=atd_session_ttl_s,
             supervisor=supervisor,
             s2pro_model_id=s2pro_model_id,
+            capture_graphs=capture_graphs,
         )
         if start_worker:
             runner.start_worker()
@@ -1858,6 +2051,14 @@ class FishRealtimeRunner:
 
     def encode_utterance_audio(self, audio_bytes: bytes) -> tuple[str, torch.Tensor]:
         """Decode audio to 16 kHz float32, right-pad to `pad_multiple=640`, run encoder, and wrap 13-token blocks."""
+        digest = hashlib.sha256(audio_bytes).hexdigest()
+        cached = self._audio_emb_cache.get(digest)
+        if cached is not None:
+            self._audio_emb_cache.move_to_end(digest)
+            self._audio_cache_hits += 1
+            return cached[0], cached[1].to(device=self.device, dtype=self.dtype)
+
+        self._audio_cache_misses += 1
         wav_16k = decode_audio_bytes_mono(audio_bytes, self.mel_frontend.sample_rate)
         pcm = torch.from_numpy(wav_16k).to(device=self.device, dtype=torch.float32)
         if self.pad_multiple > 1:
@@ -1872,15 +2073,18 @@ class FishRealtimeRunner:
             for blk in blocks
             if int(blk.shape[0]) > 0
         )
+        self._audio_emb_cache[digest] = (placeholder, emb.detach().to(device="cpu").contiguous())
+        while len(self._audio_emb_cache) > self._audio_emb_cache_cap:
+            self._audio_emb_cache.popitem(last=False)
         return placeholder, emb
 
-    def build_prompt_embeddings(
+    def _build_prompt_with_prefix_info(
         self,
         messages: list[dict[str, Any]],
         *,
         enable_thinking: bool | None = None,
-    ) -> tuple[torch.Tensor, int]:
-        """Render exact Thinker ChatML prompt and scatter audio embeddings at `audio_pad_token_id` (`248076`)."""
+    ) -> tuple[torch.Tensor, int, list[tuple[int, str]]]:
+        """Render exact Thinker ChatML prompt, scatter audio embeddings, and compute message-boundary prefix keys."""
         use_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
 
         last_user_idx = -1
@@ -1889,6 +2093,7 @@ class FishRealtimeRunner:
                 last_user_idx = idx
 
         rendered_parts: list[str] = []
+        msg_audio_digests: list[tuple[str, ...]] = []
         audio_embs: list[torch.Tensor] = []
 
         for idx, msg in enumerate(messages):
@@ -1897,6 +2102,7 @@ class FishRealtimeRunner:
             if role == "system":
                 sys_txt = str(content or "").strip()
                 rendered_parts.append(f"<|im_start|>system\n{sys_txt}<|im_end|>\n")
+                msg_audio_digests.append(())
                 continue
 
             if role == "assistant":
@@ -1908,9 +2114,11 @@ class FishRealtimeRunner:
                 if idx <= last_user_idx:
                     asst_txt = _THINK_BLOCK_RE.sub("", asst_txt)
                 rendered_parts.append(f"<|im_start|>assistant\n{asst_txt.strip()}<|im_end|>\n")
+                msg_audio_digests.append(())
                 continue
 
             # User turn (may contain `input_audio`, `audio_url`, and `text` parts)
+            turn_digests: list[str] = []
             if isinstance(content, str):
                 user_str = content.strip()
             elif isinstance(content, list):
@@ -1921,6 +2129,7 @@ class FishRealtimeRunner:
                     ptype = str(part.get("type") or "").lower()
                     if ptype in {"input_audio", "audio_url", "audio"}:
                         raw_audio = self._extract_audio_bytes(part)
+                        turn_digests.append(hashlib.sha256(raw_audio).hexdigest())
                         span_str, utt_emb = self.encode_utterance_audio(raw_audio)
                         if int(utt_emb.shape[0]) > 0:
                             pieces.append(span_str)
@@ -1933,14 +2142,30 @@ class FishRealtimeRunner:
             else:
                 user_str = ""
             rendered_parts.append(f"<|im_start|>user\n{user_str}<|im_end|>\n")
+            msg_audio_digests.append(tuple(turn_digests))
 
-        if use_think:
-            rendered_parts.append("<|im_start|>assistant\n<think>\n")
-        else:
-            rendered_parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-
-        full_prompt = "".join(rendered_parts)
+        suffix_str = "<|im_start|>assistant\n<think>\n" if use_think else "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        all_parts = [*rendered_parts, suffix_str]
+        full_prompt = "".join(all_parts)
         input_ids = self._encode_text(full_prompt)
+
+        # Compute exact message-boundary prefix keys only when per-message tokenization matches full tokenization.
+        prefix_candidates: list[tuple[int, str]] = []
+        part_ids_list = [self._encode_text(p) for p in all_parts]
+        flat_part_ids = [tid for seg in part_ids_list for tid in seg]
+        if flat_part_ids == input_ids:
+            h_acc = hashlib.sha256()
+            pos_acc = 0
+            plen = len(input_ids)
+            for seg_ids, digs in zip(part_ids_list[:-1], msg_audio_digests, strict=True):
+                pos_acc += len(seg_ids)
+                h_acc.update(f"|{len(seg_ids)}:".encode("ascii"))
+                h_acc.update(",".join(str(t) for t in seg_ids).encode("ascii"))
+                if digs:
+                    h_acc.update(("|a:" + ",".join(digs)).encode("ascii"))
+                if 0 < pos_acc < plen:
+                    prefix_candidates.append((pos_acc, h_acc.hexdigest()))
+
         ids_t = torch.tensor(input_ids, dtype=torch.long, device=self.device)
         x = F.embedding(ids_t, self.backbone.embed_w).clone()
 
@@ -1954,34 +2179,72 @@ class FishRealtimeRunner:
                 )
             x[pad_mask] = cat_audio
 
-        return x, len(input_ids)
+        return x, len(input_ids), prefix_candidates
+
+    def build_prompt_embeddings(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        enable_thinking: bool | None = None,
+    ) -> tuple[torch.Tensor, int]:
+        """Render exact Thinker ChatML prompt and scatter audio embeddings at `audio_pad_token_id` (`248076`)."""
+        x, plen, _ = self._build_prompt_with_prefix_info(messages, enable_thinking=enable_thinking)
+        return x, plen
 
     # ------------------------------------------------------------------
     # Continuous Batching Worker Loop
     # ------------------------------------------------------------------
 
+    def _capture_recurrent_cpu(self, slot: int) -> RecurrentPrefixSnapshot | None:
+        snap = self.backbone.recurrent_pool.capture_slot(slot)
+        if snap is None:
+            return None
+        return RecurrentPrefixSnapshot(
+            conv=snap.conv.detach().to(device="cpu").contiguous(),
+            recurrent=snap.recurrent.detach().to(device="cpu").contiguous(),
+        )
+
+    def _restore_recurrent_cpu(self, slot: int, snap: RecurrentPrefixSnapshot | None) -> None:
+        if snap is None:
+            self.backbone.recurrent_pool.reset_slot(slot)
+            return
+        rp = self.backbone.recurrent_pool
+        if rp.num_layers > 0 and rp.conv is not None and rp.recurrent is not None:
+            rp.conv[:, slot].copy_(snap.conv, non_blocking=True)
+            rp.recurrent[:, slot].copy_(snap.recurrent, non_blocking=True)
+
+    def _sample_tokens_batch(self, logits_b: torch.Tensor, reqs: list[_FishThinkerRequest]) -> list[int]:
+        """Sample one next token per request with a single batched GPU->CPU sync."""
+        bsz = len(reqs)
+        picked_gpu = torch.empty((bsz,), dtype=torch.long, device=self.device)
+        zero_i = torch.zeros((), dtype=torch.long, device=self.device)
+        for i, req in enumerate(reqs):
+            row = logits_b[i]
+            if req.temperature <= 0.0:
+                picked_gpu[i] = torch.argmax(row)
+                continue
+            assert req.rng is not None
+            u = float(torch.rand((1,), generator=req.rng, dtype=torch.float32).item())
+            scaled = row.float() / max(req.temperature, 1e-6)
+            if req.top_k > 0 and req.top_k < int(scaled.shape[-1]):
+                vals, idxs = torch.topk(scaled, k=req.top_k, dim=-1)
+            else:
+                vals, idxs = torch.sort(scaled, dim=-1, descending=True)
+            probs = torch.softmax(vals, dim=-1)
+            if req.top_p < 1.0:
+                csum = torch.cumsum(probs, dim=-1)
+                keep = (csum - probs) <= req.top_p
+                keep[0] = True
+                probs = torch.where(keep, probs, torch.zeros_like(probs))
+                probs = probs / probs.sum().clamp_min(1e-12)
+            cdf = torch.cumsum(probs, dim=-1)
+            hit = (cdf >= u) & (probs > 0)
+            pick = torch.where(hit.any(), torch.argmax(hit.to(torch.int32)).to(torch.long), zero_i)
+            picked_gpu[i] = idxs.index_select(0, pick.unsqueeze(0)).squeeze(0)
+        return [int(t) for t in picked_gpu.tolist()]
+
     def _sample_next_token(self, logits_1_v: torch.Tensor, req: _FishThinkerRequest) -> int:
-        if req.temperature <= 0.0:
-            return int(torch.argmax(logits_1_v[0]).item())
-        assert req.rng is not None
-        u = float(torch.rand((1,), generator=req.rng, dtype=torch.float32).item())
-        # Use deterministic CPU RNG uniform via `sample_top_k_top_p_gpu` or sorted top-k/top-p
-        scaled = (logits_1_v[0].float() / max(req.temperature, 1e-6)).unsqueeze(0)
-        if req.top_k > 0 and req.top_k < int(scaled.shape[-1]):
-            vals, idxs = torch.topk(scaled, k=req.top_k, dim=-1)
-        else:
-            vals, idxs = torch.sort(scaled, dim=-1, descending=True)
-        probs = torch.softmax(vals, dim=-1)
-        if req.top_p < 1.0:
-            csum = torch.cumsum(probs, dim=-1)
-            keep = (csum - probs) <= req.top_p
-            keep[:, 0] = True
-            probs = torch.where(keep, probs, torch.zeros_like(probs))
-            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        cdf = torch.cumsum(probs, dim=-1)
-        hit = (cdf >= u) & (probs > 0)
-        pick_col = int(torch.argmax(hit.to(torch.int32), dim=-1).item()) if bool(hit.any()) else 0
-        return int(idxs[0, pick_col].item())
+        return self._sample_tokens_batch(logits_1_v, [req])[0]
 
     @staticmethod
     def _complete(req: _FishThinkerRequest, error: BaseException | None) -> None:
@@ -2005,16 +2268,46 @@ class FishRealtimeRunner:
         req.slot = slots[0]
         seed = int(req.seed) if req.seed is not None else int(uuid.uuid4().int & 0x7FFFFFFF)
         req.rng = torch.Generator(device="cpu").manual_seed(seed)
-        self.backbone.recurrent_pool.reset_slot(req.slot)
-        if not self.backbone.kv_pool.ensure_slot_tokens(req.slot, plen):
-            raise DeferAdmission
-        hid = self.backbone.prefill_slot(req.slot, req.prompt_embeds, start_pos=0)
+
+        # Look up the longest cached message-boundary prefix (restoring both PagedKV CoW pages and GDN state).
+        start_pos = 0
+        if req.prefix_candidates:
+            for cand_len, cand_key in reversed(req.prefix_candidates):
+                if 0 < cand_len < plen:
+                    restored = self._prefix_cache.restore(cand_key, req.slot, cand_len, plen)
+                    if restored is not None:
+                        (snap,) = restored
+                        self._restore_recurrent_cpu(req.slot, snap)
+                        start_pos = cand_len
+                        self._prefix_cache_hits += 1
+                        break
+            if start_pos == 0:
+                self._prefix_cache_misses += 1
+
+        if start_pos == 0:
+            self.backbone.recurrent_pool.reset_slot(req.slot)
+            if not self.backbone.kv_pool.ensure_slot_tokens(req.slot, plen):
+                raise DeferAdmission
+
+        capture_target = req.prefix_candidates[-1] if req.prefix_candidates else None
+        if capture_target is not None and start_pos < capture_target[0] < plen:
+            cap_len, cap_key = capture_target
+            self.backbone.prefill_slot(req.slot, req.prompt_embeds[start_pos:cap_len], start_pos=start_pos)
+            try:
+                snap_cpu = self._capture_recurrent_cpu(req.slot)
+                self._prefix_cache.capture(cap_key, req.slot, (cap_len,), (snap_cpu,))
+            except Exception:
+                pass
+            hid = self.backbone.prefill_slot(req.slot, req.prompt_embeds[cap_len:], start_pos=cap_len)
+        else:
+            hid = self.backbone.prefill_slot(req.slot, req.prompt_embeds[start_pos:], start_pos=start_pos)
+
         req.seq_len = plen
         logits = F.linear(hid[-1:], self.backbone.lm_head_w)
-        return req if self._accept_token(req, logits) else None
-
-    def _accept_token(self, req: _FishThinkerRequest, logits: torch.Tensor) -> bool:
         tok = self._sample_next_token(logits, req)
+        return req if self._accept_sampled_token(req, tok) else None
+
+    def _accept_sampled_token(self, req: _FishThinkerRequest, tok: int) -> bool:
         if tok == req.eos_token_id:
             return False
         req.generated_ids.append(tok)
@@ -2023,8 +2316,11 @@ class FishRealtimeRunner:
         req.next_token_id = tok
         return len(req.generated_ids) < req.max_new_tokens and req.seq_len + 1 < self.backbone.max_seq_len
 
+    def _accept_token(self, req: _FishThinkerRequest, logits: torch.Tensor) -> bool:
+        return self._accept_sampled_token(req, self._sample_next_token(logits, req))
+
     def _step_active_batch(self, active: list[_FishThinkerRequest]) -> list[_FishThinkerRequest]:
-        live = []
+        live: list[_FishThinkerRequest] = []
         for req in active:
             if req.cancel_event is not None and req.cancel_event.is_set():
                 req.error = RuntimeError("Request cancelled")
@@ -2034,17 +2330,45 @@ class FishRealtimeRunner:
                 live.append(req)
         if not live:
             return []
-        tok_ids = torch.tensor([r.next_token_id for r in live], dtype=torch.long, device=self.device)
-        x_in = F.embedding(tok_ids, self.backbone.embed_w)
-        slot_t = torch.tensor([r.slot for r in live], dtype=torch.int32, device=self.device)
-        pos_t = torch.tensor([r.seq_len for r in live], dtype=torch.int32, device=self.device)
-        hid = self.backbone.decode_step_batch(x_in, slot_ids=slot_t, positions=pos_t)
-        logits = F.linear(hid, self.backbone.lm_head_w)
-        survivors = []
-        for idx, req in enumerate(live):
+
+        n_live = len(live)
+        live_slots = [int(r.slot) for r in live]
+        live_positions = [int(r.seq_len) for r in live]
+        self.backbone.prepare_decode_slots(live_slots, live_positions)
+        if int(self.backbone.rope_cos.shape[0]) != self._rope_len_at_capture:
+            self._decode_graphs.clear()
+        if self._can_capture_graphs() and (not self._decode_graphs.captured or self._decode_graphs.stale):
+            self._maybe_capture_decode_graphs()
+
+        ws = self._decode_ws
+        assert ws is not None
+        bucket = self._decode_graphs.select(n_live)
+        eff_b = bucket if bucket is not None else n_live
+
+        ws.tok_ids[:n_live].copy_(torch.tensor([r.next_token_id for r in live], dtype=torch.long, device=self.device))
+        ws.slot_ids[:n_live].copy_(torch.tensor(live_slots, dtype=torch.int32, device=self.device))
+        ws.positions[:n_live].copy_(torch.tensor(live_positions, dtype=torch.int32, device=self.device))
+        ws.seq_lens[:n_live].copy_(
+            torch.tensor([p + 1 for p in live_positions], dtype=torch.int32, device=self.device)
+        )
+        if eff_b > n_live:
+            pad_sl = slice(n_live, eff_b)
+            ws.tok_ids[pad_sl].zero_()
+            ws.slot_ids[pad_sl].fill_(self.backbone.kv_pool.scratch_slot)
+            ws.positions[pad_sl].fill_(-1)
+            ws.seq_lens[pad_sl].zero_()
+
+        if bucket is not None:
+            logits = self._decode_graphs.replay(bucket)[:n_live]
+        else:
+            logits = self._run_thinker_decode_graph_body(n_live)
+
+        sampled_toks = self._sample_tokens_batch(logits, live)
+        survivors: list[_FishThinkerRequest] = []
+        for req, tok in zip(live, sampled_toks, strict=True):
             req.seq_len += 1
             try:
-                if self._accept_token(req, logits[idx : idx + 1]):
+                if self._accept_sampled_token(req, tok):
                     survivors.append(req)
             except Exception as exc:
                 req.error = exc
@@ -2083,7 +2407,7 @@ class FishRealtimeRunner:
         with self._gpu_lock:
             if self._sleeping:
                 self.wake_up()
-            prompt_embeds, prompt_len = self.build_prompt_embeddings(
+            prompt_embeds, prompt_len, prefix_candidates = self._build_prompt_with_prefix_info(
                 messages,
                 enable_thinking=bool(enable_thinking) if enable_thinking is not None else None,
             )
@@ -2098,6 +2422,7 @@ class FishRealtimeRunner:
             eos_token_id=self.eos_token_id,
             seed=seed,
             cancel_event=cancel_event,
+            prefix_candidates=prefix_candidates,
         )
         self._run_thinker_request(req)
         text_out = self._decode_tokens(req.generated_ids)
@@ -2139,7 +2464,7 @@ class FishRealtimeRunner:
         with self._gpu_lock:
             if self._sleeping:
                 self.wake_up()
-            prompt_embeds, _ = self.build_prompt_embeddings(
+            prompt_embeds, _, prefix_candidates = self._build_prompt_with_prefix_info(
                 messages,
                 enable_thinking=bool(enable_thinking) if enable_thinking is not None else None,
             )
@@ -2156,6 +2481,7 @@ class FishRealtimeRunner:
             eos_token_id=self.eos_token_id,
             cancel_event=stream.cancel,
             stream=stream,
+            prefix_candidates=prefix_candidates,
         )
         self._scheduler.enqueue([req])
         yield from stream.chunks(self.model_id, req_id, self._decode_tokens)

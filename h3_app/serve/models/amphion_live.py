@@ -39,6 +39,7 @@ from h3_app.serve.kernels import (
     apply_partial_rope,
     build_rope_cache,
     fused_silu_mul,
+    gather_paged_kv,
     gdn_decode_step,
     gdn_prefill_slot,
     gemma_rms_norm,
@@ -433,6 +434,12 @@ class AmphionLiveRunner:
         self._decode_graph: Optional[torch.cuda.CUDAGraph] = None
         self._decode_graph_gen: int = -1
         self._free_slots: deque[int] = deque(range(self.max_sessions))
+        # Per-slot incremental KV+GDN prefix state for persistent WebSocket sessions:
+        # `_slot_token_ids[slot]` tracks exact token IDs encoded in the live KV+GDN state;
+        # `_slot_prompt_ckpt[slot]` keeps a CPU snapshot of GDN state at prompt end so even
+        # when an assistant reply is sanitized/trimmed, all prior turns skip re-prefill.
+        self._slot_token_ids: dict[int, list[int]] = {}
+        self._slot_prompt_ckpt: dict[int, tuple[list[int], list[torch.Tensor], list[torch.Tensor]]] = {}
 
     def _alloc_gdn_states(self, device: torch.device) -> None:
         n_slots = self.kv_pool.total_slots
@@ -549,6 +556,8 @@ class AmphionLiveRunner:
             if self.talker is not None:
                 self.talker.sleep()
             self.kv_pool.drop_all()
+            self._slot_token_ids.clear()
+            self._slot_prompt_ckpt.clear()
             self._gdn_conv_states.clear()
             self._gdn_rec_states.clear()
             self._gdn_mixed_buf = None
@@ -585,6 +594,8 @@ class AmphionLiveRunner:
             if self.talker is not None:
                 self.talker.stop()
             self.kv_pool.drop_all()
+            self._slot_token_ids.clear()
+            self._slot_prompt_ckpt.clear()
             self._gdn_conv_states.clear()
             self._gdn_rec_states.clear()
             self._gdn_mixed_buf = None
@@ -804,7 +815,28 @@ class AmphionLiveRunner:
             return gemma_rms_norm(x, weight, self.cfg.rms_norm_eps)
         return qwen3_rms_norm(x, weight, self.cfg.rms_norm_eps)
 
+    def _acquire_session_slot(self) -> Optional[int]:
+        with self._state_lock:
+            if self._free_slots:
+                return self._free_slots.popleft()
+            return None
+
+    def _release_session_slot(self, slot: Optional[int]) -> None:
+        if slot is None:
+            return
+        with self._lock:
+            if not self._sleeping:
+                self._reset_slot(slot)
+            else:
+                self._slot_token_ids.pop(slot, None)
+                self._slot_prompt_ckpt.pop(slot, None)
+        with self._state_lock:
+            if slot not in self._free_slots:
+                self._free_slots.append(slot)
+
     def _reset_slot(self, slot: int) -> None:
+        self._slot_token_ids.pop(slot, None)
+        self._slot_prompt_ckpt.pop(slot, None)
         if self.num_attn_layers > 0:
             self.kv_pool.free_slot(slot)
         for cs in self._gdn_conv_states:
@@ -813,15 +845,19 @@ class AmphionLiveRunner:
             rs[slot].zero_()
 
     @torch.inference_mode()
-    def _prefill(self, embeds: torch.Tensor, slot: int = 0) -> torch.Tensor:
-        seq_len, _ = embeds.shape
+    def _prefill(self, embeds: torch.Tensor, slot: int = 0, start_pos: int = 0) -> torch.Tensor:
+        new_len, _ = embeds.shape
+        total_len = int(start_pos) + int(new_len)
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
         if self.num_attn_layers > 0:
-            self.kv_pool.require_slot_tokens(slot, seq_len)
+            self.kv_pool.require_slot_tokens(slot, total_len)
             slot_pages = self.kv_pool.block_table[slot]
-        pos_ids = torch.arange(seq_len, device=self.device, dtype=torch.long)
+        pos_ids = torch.arange(start_pos, total_len, device=self.device, dtype=torch.long)
+        attn_mask: Optional[torch.Tensor] = None
+        if start_pos > 0 and new_len > 1 and self.num_attn_layers > 0:
+            attn_mask = torch.ones((new_len, total_len), dtype=torch.bool, device=self.device).tril(diagonal=start_pos)
 
         h = embeds
         for layer in self.layers:
@@ -851,12 +887,12 @@ class AmphionLiveRunner:
                 qkv_all = F.linear(normed, layer.qkv_w)
                 q_raw, k_raw, v_raw = qkv_all.split((layer.q_dim, layer.k_dim, layer.v_dim), dim=-1)
                 if self.cfg.attn_output_gate:
-                    q_gate = q_raw.view(seq_len, hq, hd * 2)
+                    q_gate = q_raw.view(new_len, hq, hd * 2)
                     q, gate = q_gate[..., :hd].contiguous(), q_gate[..., hd:]
                 else:
-                    q, gate = q_raw.view(seq_len, hq, hd).contiguous(), None
-                k = k_raw.view(seq_len, hk, hd).contiguous()
-                v = v_raw.view(seq_len, hk, hd).contiguous()
+                    q, gate = q_raw.view(new_len, hq, hd).contiguous(), None
+                k = k_raw.view(new_len, hk, hd).contiguous()
+                v = v_raw.view(new_len, hk, hd).contiguous()
                 if layer.q_norm_w is not None:
                     q = self._rmsnorm(q, layer.q_norm_w)
                 if layer.k_norm_w is not None:
@@ -869,20 +905,30 @@ class AmphionLiveRunner:
                     k,
                     v,
                     slot_pages,
-                    0,
+                    start_pos,
                 )
+                if start_pos > 0:
+                    k_ctx, v_ctx = gather_paged_kv(
+                        self.kv_pool.k_pool[layer.attn_idx],
+                        self.kv_pool.v_pool[layer.attn_idx],
+                        slot_pages,
+                        total_len,
+                    )
+                else:
+                    k_ctx, v_ctx = k, v
                 rep = hq // hk
-                k_rep = k.repeat_interleave(rep, dim=1) if rep > 1 else k
-                v_rep = v.repeat_interleave(rep, dim=1) if rep > 1 else v
+                k_rep = k_ctx.repeat_interleave(rep, dim=1) if rep > 1 else k_ctx
+                v_rep = v_ctx.repeat_interleave(rep, dim=1) if rep > 1 else v_ctx
                 attn = F.scaled_dot_product_attention(
                     q.transpose(0, 1).unsqueeze(0),
                     k_rep.transpose(0, 1).unsqueeze(0),
                     v_rep.transpose(0, 1).unsqueeze(0),
-                    is_causal=True,
-                ).squeeze(0).transpose(0, 1)  # [S, Hq, D]
+                    attn_mask=attn_mask,
+                    is_causal=(start_pos == 0 and new_len > 1),
+                ).squeeze(0).transpose(0, 1)  # [S_new, Hq, D]
                 if gate is not None:
                     attn = attn * torch.sigmoid(gate)
-                h = h + F.linear(attn.reshape(seq_len, hq * hd), layer.o_proj_w)
+                h = h + F.linear(attn.reshape(new_len, hq * hd), layer.o_proj_w)
 
             normed2 = self._rmsnorm(h, layer.post_norm_w)
             h = h + F.linear(fused_silu_mul(F.linear(normed2, layer.gate_up_w)), layer.down_w)
@@ -1106,6 +1152,7 @@ class AmphionLiveRunner:
         max_new_tokens: int = 128,
         sampling_cfg: Optional[ThinkerSamplingConfig] = None,
         cancel_event: Optional[threading.Event] = None,
+        session_slot: Optional[int] = None,
     ) -> dict[str, Any]:
         eff_cfg = sampling_cfg if sampling_cfg is not None else self.sampling_cfg
         with self._state_lock:
@@ -1115,18 +1162,49 @@ class AmphionLiveRunner:
                 if self._sleeping:
                     raise RuntimeError("AmphionLiveRunner is sleeping; wake_up() before inference")
                 ids = self.encode_fn(prompt) or [0]
-                embeds = F.embedding(torch.tensor(ids, dtype=torch.long, device=self.device), self.embed_tokens_w)
-                prompt_len = int(embeds.shape[0])
+                prompt_len = len(ids)
                 max_gen = min(max(1, int(max_new_tokens)), max(1, self.cfg.max_position_embeddings - prompt_len))
-                slot = 0
-                self._reset_slot(slot)
+                persistent = session_slot is not None and 0 <= int(session_slot) < self.max_sessions
+                slot = int(session_slot) if persistent else 0
+                start_pos = 0
+                if persistent:
+                    live_ids = self._slot_token_ids.get(slot)
+                    if live_ids and prompt_len > len(live_ids) and ids[: len(live_ids)] == live_ids:
+                        start_pos = len(live_ids)
+                    else:
+                        ckpt = self._slot_prompt_ckpt.get(slot)
+                        if ckpt is not None:
+                            ckpt_ids, ckpt_conv, ckpt_rec = ckpt
+                            if ckpt_ids and prompt_len > len(ckpt_ids) and ids[: len(ckpt_ids)] == ckpt_ids:
+                                for cs, src in zip(self._gdn_conv_states, ckpt_conv):
+                                    cs[slot].copy_(src, non_blocking=True)
+                                for rs, src in zip(self._gdn_rec_states, ckpt_rec):
+                                    rs[slot].copy_(src, non_blocking=True)
+                                start_pos = len(ckpt_ids)
+                            else:
+                                self._reset_slot(slot)
+                        else:
+                            self._reset_slot(slot)
+                else:
+                    self._reset_slot(slot)
+
+                new_ids = ids[start_pos:]
+                embeds = F.embedding(torch.tensor(new_ids, dtype=torch.long, device=self.device), self.embed_tokens_w)
                 out_ids: list[int] = []
                 eos_id = int(self.cfg.eos_token_id)
+                written_ids: list[int] = list(ids)
+                completed = False
                 try:
                     if self.num_attn_layers > 0:
                         self.kv_pool.require_slot_tokens(slot, prompt_len + max_gen)
                     self._ensure_decode_graph()
-                    logits = self._prefill(embeds, slot=slot)
+                    logits = self._prefill(embeds, slot=slot, start_pos=start_pos)
+                    if persistent:
+                        self._slot_prompt_ckpt[slot] = (
+                            list(ids),
+                            [cs[slot].detach().to(device="cpu").clone() for cs in self._gdn_conv_states],
+                            [rs[slot].detach().to(device="cpu").clone() for rs in self._gdn_rec_states],
+                        )
                     for step in range(max_gen):
                         if cancel_event is not None and cancel_event.is_set():
                             break
@@ -1136,8 +1214,13 @@ class AmphionLiveRunner:
                         out_ids.append(tok)
                         if step + 1 < max_gen:
                             logits = self._decode_step(tok, prompt_len + step, slot=slot)
+                            written_ids.append(tok)
+                    completed = True
                 finally:
-                    self._reset_slot(slot)
+                    if persistent and completed:
+                        self._slot_token_ids[slot] = written_ids
+                    else:
+                        self._reset_slot(slot)
             with self._state_lock:
                 self._total_turns += 1
             return {"text": self.decode_fn(out_ids).strip(), "tokens": len(out_ids)}
@@ -1164,6 +1247,9 @@ class AmphionLiveRunner:
 
         # Duplex turn-taking state from `session.start` `decode` overrides
         duplex_managed = False
+        offline_mode = False
+        acquire_slot = getattr(self, "_acquire_session_slot", None)
+        ws_slot = acquire_slot() if callable(acquire_slot) else None
         min_user_speech_frames = 4
         reply_gap_frames = 6  # 480 ms at the normal podcast handoff
         user_speech_frames = 0
@@ -1254,49 +1340,80 @@ class AmphionLiveRunner:
             try:
                 full_prompt = _build_chat_prompt(user_msg)
                 t_turn = time.monotonic()
+                gen_kwargs: dict[str, Any] = {
+                    "max_new_tokens": max_tok,
+                    "sampling_cfg": sess_cfg,
+                    "cancel_event": cancel_ev,
+                }
+                if ws_slot is not None:
+                    gen_kwargs["session_slot"] = ws_slot
                 res = await asyncio.to_thread(
                     self.generate_turn,
                     full_prompt,
-                    max_new_tokens=max_tok,
-                    sampling_cfg=sess_cfg,
-                    cancel_event=cancel_ev,
+                    **gen_kwargs,
                 )
                 if cancel_ev is not None and cancel_ev.is_set():
                     return
                 t_think = time.monotonic()
                 reply_text = _sanitize_reply_text(str(res.get("text") or ""))
+                # Pipeline optimization: for active (non-prefetch) duplex_managed turns, emit
+                # `reply.prepared` right after Thinker finishes so the partner host immediately
+                # begins Thinker+Talker prefetch while this host's Talker synthesizes audio.
+                if reply_text and duplex_managed and handoff is None:
+                    await _send_json({"type": "reply.prepared", "text": reply_text})
                 t_first_audio: float | None = None
                 total_audio_samples = 0
                 chunk_q: asyncio.Queue[bytes | None] | None = None
                 prod_thread: threading.Thread | None = None
                 if reply_text:
-                    # Stream 48 kHz PCM16 chunks in a single S2-Pro streaming call (zero repeated ref prefill!)
                     loop = asyncio.get_running_loop()
                     q_local: asyncio.Queue[bytes | None] = asyncio.Queue()
                     chunk_q = q_local
+                    oneshot_fn = getattr(self.talker, "synthesize_pcm_48k_oneshot", None)
+                    use_oneshot = bool(offline_mode and callable(oneshot_fn))
 
                     def _produce_audio() -> None:
                         try:
-                            pcm_tail = np.zeros(0, dtype=np.int16)
-                            for wav_48k in self.talker.synthesize_stream_48k(
-                                reply_text, voice_cond, cancel_event=cancel_ev
-                            ):
-                                if cancel_ev is not None and cancel_ev.is_set():
-                                    break
-                                if wav_48k is None or wav_48k.size == 0:
-                                    continue
-                                pcm16 = np.rint(np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
-                                buf = np.concatenate((pcm_tail, pcm16)) if pcm_tail.size else pcm16
-                                off = 0
-                                while off + PATCH_SAMPLES_48K <= buf.size:
-                                    loop.call_soon_threadsafe(
-                                        q_local.put_nowait,
-                                        buf[off : off + PATCH_SAMPLES_48K].tobytes(),
-                                    )
-                                    off += PATCH_SAMPLES_48K
-                                pcm_tail = buf[off:]
-                            if pcm_tail.size > 0 and (cancel_ev is None or not cancel_ev.is_set()):
-                                loop.call_soon_threadsafe(q_local.put_nowait, pcm_tail.tobytes())
+                            if use_oneshot:
+                                wav_48k = oneshot_fn(reply_text, voice_cond, cancel_event=cancel_ev)
+                                if cancel_ev is None or not cancel_ev.is_set():
+                                    if wav_48k is not None and wav_48k.size > 0:
+                                        pcm16 = np.rint(
+                                            np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0
+                                        ).astype("<i2")
+                                        # Larger offline binary frames cut WS framing & resampling edge overhead.
+                                        chunk_sz = PATCH_SAMPLES_48K * 16
+                                        for off in range(0, pcm16.size, chunk_sz):
+                                            if cancel_ev is not None and cancel_ev.is_set():
+                                                break
+                                            loop.call_soon_threadsafe(
+                                                q_local.put_nowait,
+                                                pcm16[off : off + chunk_sz].tobytes(),
+                                            )
+                            else:
+                                # Live streaming: emit 160 ms patches as soon as S2-Pro produces them.
+                                pcm_tail = np.zeros(0, dtype=np.int16)
+                                for wav_48k in self.talker.synthesize_stream_48k(
+                                    reply_text, voice_cond, cancel_event=cancel_ev
+                                ):
+                                    if cancel_ev is not None and cancel_ev.is_set():
+                                        break
+                                    if wav_48k is None or wav_48k.size == 0:
+                                        continue
+                                    pcm16 = np.rint(
+                                        np.clip(wav_48k, -1.0, 32767.0 / 32768.0) * 32768.0
+                                    ).astype("<i2")
+                                    buf = np.concatenate((pcm_tail, pcm16)) if pcm_tail.size else pcm16
+                                    off = 0
+                                    while off + PATCH_SAMPLES_48K <= buf.size:
+                                        loop.call_soon_threadsafe(
+                                            q_local.put_nowait,
+                                            buf[off : off + PATCH_SAMPLES_48K].tobytes(),
+                                        )
+                                        off += PATCH_SAMPLES_48K
+                                    pcm_tail = buf[off:]
+                                if pcm_tail.size > 0 and (cancel_ev is None or not cancel_ev.is_set()):
+                                    loop.call_soon_threadsafe(q_local.put_nowait, pcm_tail.tobytes())
                         finally:
                             loop.call_soon_threadsafe(q_local.put_nowait, None)
 
@@ -1311,6 +1428,10 @@ class AmphionLiveRunner:
                     t_release = await handoff
                 if cancel_ev is not None and cancel_ev.is_set():
                     return
+                # For prefetched turns, emit `reply.prepared` right after handoff commits the turn
+                # so the partner can already start preparing Turn N+2 before audio finishes streaming.
+                if reply_text and duplex_managed and handoff is not None:
+                    await _send_json({"type": "reply.prepared", "text": reply_text})
 
                 first_pcm: bytes | None = None
                 if chunk_q is not None:
@@ -1509,6 +1630,8 @@ class AmphionLiveRunner:
                         partner_name = str(ev.get("partner_name") or "").strip()
                     if "duplex_managed" in ev:
                         duplex_managed = bool(ev.get("duplex_managed"))
+                    if "offline" in ev:
+                        offline_mode = bool(ev.get("offline"))
                     dec = ev.get("decode") if isinstance(ev.get("decode"), dict) else {}
                     if "min_user_speech_frames" in dec:
                         min_user_speech_frames = max(1, int(dec["min_user_speech_frames"]))
@@ -1556,6 +1679,8 @@ class AmphionLiveRunner:
                         partner_name = str(sess.get("partner_name") or "").strip()
                     if "duplex_managed" in sess:
                         duplex_managed = bool(sess.get("duplex_managed"))
+                    if "offline" in sess:
+                        offline_mode = bool(sess.get("offline"))
                     if "temperature" in sess:
                         sess_cfg = ThinkerSamplingConfig(
                             temperature=float(sess.get("temperature", sess_cfg.temperature)),
@@ -1618,6 +1743,9 @@ class AmphionLiveRunner:
                     await reply_task
                 except BaseException:
                     pass
+            release_slot = getattr(self, "_release_session_slot", None)
+            if callable(release_slot):
+                release_slot(ws_slot)
 
 
 __all__ = [

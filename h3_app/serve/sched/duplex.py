@@ -109,10 +109,18 @@ class DryRepetitionState:
 
         if not longest:
             return
+        vocab_n = int(logits_1d.shape[0])
+        toks: list[int] = []
+        deltas: list[float] = []
         for tok, mlen in longest.items():
-            if 0 <= tok < int(logits_1d.shape[0]):
-                pen = min(self.max_penalty, self.multiplier * (self.base ** (mlen - self.allowed_length)))
-                logits_1d[tok] -= pen
+            if 0 <= tok < vocab_n:
+                toks.append(tok)
+                deltas.append(-min(self.max_penalty, self.multiplier * (self.base ** (mlen - self.allowed_length))))
+        if not toks:
+            return
+        idx = torch.tensor(toks, dtype=torch.long, device=logits_1d.device)
+        delta = torch.tensor(deltas, dtype=logits_1d.dtype, device=logits_1d.device)
+        logits_1d.index_add_(0, idx, delta)
 
     def record(self, token_id: int) -> None:
         tid = int(token_id)
@@ -176,6 +184,7 @@ class DuplexFrameScheduler(SchedulerWorker, Generic[TReq, TRes]):
         coalesce_window_s: float = 0.0025,
         max_batch_size: int = 16,
         max_pending: int = 128,
+        target_batch_fn: Callable[[], int] | None = None,
     ) -> None:
         super().__init__(name, prefix="h3-duplex-")
         self._step_batch_fn = step_batch_fn
@@ -183,6 +192,7 @@ class DuplexFrameScheduler(SchedulerWorker, Generic[TReq, TRes]):
         self.coalesce_window_s = max(0.0, float(coalesce_window_s))
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_pending = max(1, int(max_pending))
+        self._target_batch_fn = target_batch_fn
         self._decode_q: collections.deque[_DuplexTicket[TReq, TRes]] = collections.deque()
         self._prefill_q: collections.deque[_DuplexTicket[TReq, TRes]] = collections.deque()
         self._in_flight = 0
@@ -195,6 +205,10 @@ class DuplexFrameScheduler(SchedulerWorker, Generic[TReq, TRes]):
     def queued_count(self) -> int:
         with self._condition:
             return len(self._decode_q) + len(self._prefill_q)
+
+    def queued_decode_count(self) -> int:
+        with self._condition:
+            return len(self._decode_q)
 
     @property
     def active_count(self) -> int:
@@ -229,6 +243,16 @@ class DuplexFrameScheduler(SchedulerWorker, Generic[TReq, TRes]):
 
             deadline = self._decode_q[0].enqueued_at + self.coalesce_window_s
             while True:
+                # Dispatch immediately once every active started session has submitted its tick
+                # rather than burning the full `coalesce_window_s` waiting for non-existent sessions.
+                target = self.max_batch_size
+                if self._target_batch_fn is not None:
+                    try:
+                        t = int(self._target_batch_fn())
+                        if t > 0:
+                            target = min(self.max_batch_size, t)
+                    except Exception:
+                        pass
                 # Leave duplicates in place so later ticks cannot overtake them.
                 sessions: set[str] = set()
                 selected = []
@@ -239,7 +263,7 @@ class DuplexFrameScheduler(SchedulerWorker, Generic[TReq, TRes]):
                         if len(selected) == self.max_batch_size:
                             break
                 remaining = deadline - time.perf_counter()
-                if remaining <= 0 or len(selected) == self.max_batch_size:
+                if remaining <= 0 or len(selected) >= target:
                     break
                 self._condition.wait(remaining)
                 if self._stopped:
