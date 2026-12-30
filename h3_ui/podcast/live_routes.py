@@ -304,9 +304,13 @@ def install_live_routes(
                 "Fish Realtime1-Mini"
                 if cfg.backend == "fish_realtime1_mini"
                 else (
-                    "Gemini Live 1"
-                    if cfg.backend == "gemini_live"
-                    else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "Haru")
+                    "MiniCPM-o 5.5"
+                    if cfg.backend == "minicpm_o"
+                    else (
+                        "Gemini Live 1"
+                        if cfg.backend == "gemini_live"
+                        else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "Haru")
+                    )
                 )
             )
         )

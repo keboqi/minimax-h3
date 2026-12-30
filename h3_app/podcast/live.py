@@ -1484,7 +1484,11 @@ class LiveSimulatorRunner:
             engine_lbl = (
                 "AmphionLive"
                 if self.config.backend == "amphion_live"
-                else ("Fish Realtime1-Mini" if self.config.backend == "fish_realtime1_mini" else "Haru")
+                else (
+                    "Fish Realtime1-Mini"
+                    if self.config.backend == "fish_realtime1_mini"
+                    else ("MiniCPM-o 5.5" if self.config.backend == "minicpm_o" else "Haru")
+                )
             )
             self.on_event({"type": "status", "status": f"Connecting live dual {engine_lbl} sessions…"})
             last_a, last_b, txt_a, txt_b = self._open_pair(self.direction, is_pivot=False)
@@ -2404,6 +2408,13 @@ class LiveInteractiveHostRunner:
                 ref_transcript=self.ai_preset_transcript,
                 greet=bool(hdir.greet_on_start if not is_pivot else bool(nudge_text or direction.twist)),
                 vad_mode=self.vad_mode,
+            )
+        if self.config.backend == "minicpm_o":
+            return vh_live.MiniCPMSingleSession.open(
+                self.config,
+                direction=hdir,
+                ref_b64=ref_b64,
+                greet=bool(hdir.greet_on_start if not is_pivot else bool(nudge_text or direction.twist)),
             )
         if is_cloud_serving_backend(self.config.backend):
             return vh_live.GeminiLiveSingleSession.open(

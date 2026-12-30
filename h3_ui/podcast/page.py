@@ -24,7 +24,7 @@ from h3_app.virtual_hosts import store as podcast_avatars
 from h3_app.llm import decisions
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
-from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
+from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving, live as podcast_live, minicpm_serving, music as podcast_music, planner, post
 from h3_app.podcast import refine as podcast_refine
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
@@ -370,6 +370,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 {"id": "haru_llama", "label": "haru_llama (GGUF CPU-Split · ~18 GiB)", "default_port": 8097},
                 {"id": "amphion_live", "label": "AmphionLive-1.0 (h3-serve · Full-Duplex · 13–29 GiB)", "default_port": 8090},
                 {"id": "fish_realtime1_mini", "label": "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · h3-serve)", "default_port": 8090},
+                {"id": "minicpm_o", "label": "MiniCPM-o 5.5 NVFP4 (Omni Full-Duplex · Vision + Audio · ~30 GiB · h3-serve)", "default_port": 8090},
                 {"id": "gemini_live", "label": "Gemini Live 1 (Cloud API · No GPU · Timed Beats)", "default_port": 443, "cloud": True},
                 {"id": "gemini_live_duplex", "label": "Gemini Live Duplex 1 (Cloud API · Full-Duplex · Tier 1+ for 2 Hosts)", "default_port": 443, "cloud": True},
             ],
@@ -380,6 +381,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             ],
             "amphion_models": list(amphion_serving.AMPHION_MODEL_PRESETS),
             "fish_realtime_models": list(fish_realtime_serving.FISH_REALTIME_MODEL_PRESETS),
+            "minicpm_models": list(minicpm_serving.MINICPM_MODEL_PRESETS),
             "gemini_live_models": list(gemini_live_serving.GEMINI_LIVE_MODEL_PRESETS),
             "gemini_live_duplex_models": list(gemini_live_serving.GEMINI_LIVE_DUPLEX_MODEL_PRESETS),
             "gemini_live_voices": list(gemini_live_serving.GEMINI_LIVE_VOICES),
@@ -388,6 +390,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 gpu_count=max(1, len(fish_realtime_serving.detect_gpu_topology())),
             ),
             "fish_realtime_context_options": list(fish_realtime_serving.FISH_REALTIME_CONTEXT_OPTIONS),
+            "minicpm_max_context_tokens": minicpm_serving.minicpm_gpu_peak_context_tokens(gpu_total_gib),
+            "minicpm_context_options": list(minicpm_serving.MINICPM_CONTEXT_OPTIONS),
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],
             "max_parallel_scenes": podcast_schema.MAX_PARALLEL_SCENES,

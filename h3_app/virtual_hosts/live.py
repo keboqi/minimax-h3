@@ -33,7 +33,7 @@ from h3_app.audio.serving import s2pro as s2pro_serving
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.podcast.live_mic import LiveMicBuffer
-from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving
+from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving, minicpm_serving
 from h3_app.podcast.live import (
     LIVE_ANCHOR_SECONDS,
     LIVE_FRAME_PERIOD_S,
@@ -103,6 +103,19 @@ VIRTUAL_HOST_LIVE_BACKENDS: tuple[dict[str, Any], ...] = (
         "supports_live_pivot": True,
         "supports_text_chat": True,
         "supports_vision": False,
+        "is_cloud": False,
+        "requires_voice_preset": False,
+    },
+    {
+        "id": "minicpm_o",
+        "label": "MiniCPM-o 5.5 NVFP4 (Local GPU · See + Listen + Speak · Runtime Beats)",
+        "short": "MiniCPM-o 5.5",
+        "default_port": default_port_for_backend("minicpm_o"),
+        "default_model": default_model_for_backend("minicpm_o"),
+        "supports_runtime_beats": True,
+        "supports_live_pivot": True,
+        "supports_text_chat": True,
+        "supports_vision": True,
         "is_cloud": False,
         "requires_voice_preset": False,
     },
@@ -1190,6 +1203,151 @@ class GeminiLiveSingleSession:
         self._stream.close()
 
 
+class MiniCPMSingleSession:
+    """Single-host full-duplex WebSocket bridge to native `minicpm_o` (Audio + 1 FPS Vision + Runtime Beats)."""
+
+    supports_runtime_beats = True
+
+    def __init__(
+        self,
+        stream: minicpm_serving.MiniCPMSessionStream,
+        *,
+        direction: HostLiveDirection,
+        see_enabled: bool = False,
+    ) -> None:
+        self._stream: minicpm_serving.MiniCPMSessionStream | None = stream
+        self._direction = direction
+        self._see_enabled = bool(see_enabled)
+        self._in_16k = np.zeros(0, dtype=np.float32)
+        self._out_24k = np.zeros(0, dtype=np.float32)
+        self._text_q: deque[str] = deque()
+        self._unit_idx = 0
+        self._pending_urgent = False
+
+    @classmethod
+    def open(
+        cls,
+        config: haru_serving.HaruServerConfig,
+        *,
+        direction: HostLiveDirection,
+        ref_b64: str = "",
+        greet: bool = True,
+        see_enabled: bool = False,
+        timeout: float = 120.0,
+    ) -> tuple["MiniCPMSingleSession", HostTick]:
+        ws_urls = minicpm_serving.minicpm_ws_urls(config.endpoint_url, config.port, config.model_path)
+        instructions, lang = compile_single_host_instructions(direction, for_fish=False)
+        if see_enabled:
+            instructions = (
+                instructions
+                + "\nYou can also see live 1 FPS camera frames from the user. Notice visual cues naturally when relevant."
+            )
+        stream = minicpm_serving.MiniCPMSessionStream.open(
+            ws_urls,
+            instructions=instructions,
+            ref_audio_b64=ref_b64,
+            speak_threshold=0.28,
+            force_listen_count=0 if greet else 1,
+            temperature=VH_LIVE_TEMPERATURE,
+            label="vhost_minicpm_o",
+            timeout=timeout,
+        )
+        sess = cls(stream, direction=direction, see_enabled=see_enabled)
+        try:
+            if greet:
+                stream.queue_text(_greeting_cue_text(direction, lang))
+                sess._run_unit(np.zeros(minicpm_serving.MINICPM_FIRST_UNIT_SAMPLES_16K, dtype=np.float32), speak_threshold=0.05)
+            silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+            tick0 = sess.step(silence, tick_label="frame 0")
+            return sess, tick0
+        except Exception:
+            sess.close()
+            raise
+
+    def _run_unit(self, audio_16k: np.ndarray, *, speak_threshold: float | None = None) -> None:
+        assert self._stream is not None
+        wav, txt, _meta = self._stream.step_unit(audio_16k, speak_threshold=speak_threshold)
+        if wav.size > 0:
+            self._out_24k = np.concatenate([self._out_24k, wav]) if self._out_24k.size else wav.copy()
+        if txt:
+            self._text_q.append(txt)
+        self._unit_idx += 1
+
+    def step(self, user_frame_24k: np.ndarray, *, tick_label: str = "tick") -> HostTick:
+        del tick_label
+        if self._stream is None:
+            raise H3Error("MiniCPM-o virtual host WebSocket session is closed.")
+        from h3_app.serve.codecs.token2wav import resample_audio_np
+
+        u16 = resample_audio_np(np.asarray(user_frame_24k, dtype=np.float32), SAMPLE_RATE_NATIVE, minicpm_serving.MINICPM_INPUT_SR)
+        self._in_16k = np.concatenate([self._in_16k, u16]) if self._in_16k.size else u16
+
+        need = (
+            minicpm_serving.MINICPM_FIRST_UNIT_SAMPLES_16K
+            if self._unit_idx == 0
+            else minicpm_serving.MINICPM_UNIT_SAMPLES_16K
+        )
+        if self._in_16k.size >= need or (self._pending_urgent and self._out_24k.size < FRAME_SAMPLES):
+            chunk = self._in_16k[:need]
+            self._in_16k = self._in_16k[len(chunk):]
+            if chunk.size < need:
+                chunk = np.pad(chunk, (0, need - chunk.size))
+            urgent = self._pending_urgent
+            self._pending_urgent = False
+            self._run_unit(chunk, speak_threshold=(0.08 if urgent else None))
+
+        if self._out_24k.size >= FRAME_SAMPLES:
+            frame = self._out_24k[:FRAME_SAMPLES].copy()
+            self._out_24k = self._out_24k[FRAME_SAMPLES:]
+        else:
+            frame = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+            if self._out_24k.size > 0:
+                frame[: self._out_24k.size] = self._out_24k
+                self._out_24k = np.zeros(0, dtype=np.float32)
+        txt = self._text_q.popleft() if self._text_q else ""
+        voiced = rms(frame) > 0.004
+        return HostTick(frame=frame, text=txt, meta={"is_pad": not voiced, "speaking": voiced})
+
+    def send_video_frame(self, jpeg_b64: str, *, mime_type: str = "image/jpeg") -> None:
+        del mime_type
+        if self._stream is not None:
+            self._stream.queue_video_frame(jpeg_b64)
+
+    def inject_beat(self, text: str, *, immediate: bool = True) -> None:
+        if self._stream is None:
+            raise H3Error("MiniCPM-o virtual host session is closed.")
+        self._stream.queue_text(f"[Director beat — weave in naturally]: {text}")
+        if immediate:
+            self._pending_urgent = True
+
+    def send_user_text(self, text: str) -> bool:
+        if self._stream is None:
+            raise H3Error("MiniCPM-o virtual host session is closed.")
+        self._stream.queue_text(text)
+        self._pending_urgent = True
+        return True
+
+    def update_instructions_inline(self, direction: HostLiveDirection) -> bool:
+        if self._stream is None:
+            return False
+        self._direction = direction
+        instructions, _lang = compile_single_host_instructions(direction, for_fish=False)
+        self._stream.queue_text(f"[Live Persona & Context Update — embody immediately]:\n{instructions}")
+        return True
+
+    def signal_user_turn_end(self) -> None:
+        self._pending_urgent = True
+
+    def is_in_reply(self) -> bool:
+        return bool(self._stream is not None and (self._stream.in_reply or self._out_24k.size >= FRAME_SAMPLES))
+
+    def close(self) -> None:
+        st = self._stream
+        self._stream = None
+        if st is not None:
+            st.close()
+
+
 # ---------------------------------------------------------------------------
 # Virtual Host Live Interactive Runner (7.5 Hz loop + Runtime Beats + Pivots)
 # ---------------------------------------------------------------------------
@@ -1342,6 +1500,7 @@ class VirtualHostLiveRunner:
         HaruSingleSession
         | AmphionSingleSession
         | FishRealtimeSingleSession
+        | MiniCPMSingleSession
         | GeminiLiveSingleSession,
         HostTick,
     ]:
@@ -1361,6 +1520,14 @@ class VirtualHostLiveRunner:
                 ref_transcript=self.preset_transcript,
                 greet=(direction.greet_on_start if not is_pivot else False),
                 vad_mode=self.vad_mode,
+            )
+        if self.config.backend == "minicpm_o":
+            return MiniCPMSingleSession.open(
+                self.config,
+                direction=direction,
+                ref_b64=ref_b64,
+                greet=(direction.greet_on_start if not is_pivot else False),
+                see_enabled=self._vision_enabled,
             )
         if backend_is_cloud(self.config.backend):
             return GeminiLiveSingleSession.open(

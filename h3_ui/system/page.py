@@ -290,6 +290,7 @@ _SERVE_RUNNER_CATALOG: tuple[dict[str, str], ...] = (
     {"kind": "haru", "label": "Haru Duplex", "group": "Duplex & Podcast", "detail": "122B NVFP4 / 4B conversational podcast engine"},
     {"kind": "amphion_live", "label": "AmphionLive 1.0", "group": "Duplex & Podcast", "detail": "Full-duplex RNNT ASR + live talker"},
     {"kind": "fish_realtime", "label": "Fish Realtime1-Mini", "group": "Duplex & Podcast", "detail": "Real-time thinker + ATD podcast engine"},
+    {"kind": "minicpm_o", "label": "MiniCPM-o 5.5", "group": "Duplex & Podcast", "detail": "NVFP4 omni full-duplex vision + audio + zero-ONNX Token2wav"},
     # Vision, Geometry & Vector
     {"kind": "kandinsky_imagesr", "label": "Kandinsky ImageSR 2.0", "group": "Vision & Geometry", "detail": "4B & Flash super-resolution"},
     {"kind": "sam31", "label": "SAM 3.1", "group": "Vision & Geometry", "detail": "Multiplex segmentation & mask regions"},

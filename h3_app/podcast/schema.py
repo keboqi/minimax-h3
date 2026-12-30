@@ -62,17 +62,20 @@ SERVING_BACKENDS = (
     "haru_llama",
     "amphion_live",
     "fish_realtime1_mini",
+    "minicpm_o",
     "gemini_live",
     "gemini_live_duplex",
 )
-PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live", "fish_realtime1_mini", "gemini_live"})
-TIMED_BEAT_BACKENDS = frozenset({"amphion_live", "fish_realtime1_mini", "gemini_live"})
+PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live", "fish_realtime1_mini", "minicpm_o", "gemini_live"})
+TIMED_BEAT_BACKENDS = frozenset({"amphion_live", "fish_realtime1_mini", "minicpm_o", "gemini_live"})
 CLOUD_SERVING_BACKENDS = frozenset({"gemini_live", "gemini_live_duplex"})
-VISION_SERVING_BACKENDS = frozenset({"gemini_live", "gemini_live_duplex"})
+VISION_SERVING_BACKENDS = frozenset({"minicpm_o", "gemini_live", "gemini_live_duplex"})
 AMPHION_DEFAULT_PORT = 8765
 AMPHION_DEFAULT_MODEL = "AmphionLive/AmphionLive-1.0-9B"
 FISH_REALTIME_DEFAULT_PORT = 8093
 FISH_REALTIME_DEFAULT_MODEL = "fishaudio/realtime1-mini-thinker"
+MINICPM_DEFAULT_PORT = 8094
+MINICPM_DEFAULT_MODEL = "Xylolabs/MiniCPM-o-5_5-NVFP4"
 GEMINI_LIVE_DEFAULT_MODEL = "gemini-live-1"
 GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = "gemini-live-duplex-1"
 
@@ -87,11 +90,23 @@ def backend_supports_vision(backend: str | None) -> bool:
     return str(backend or "").strip() in VISION_SERVING_BACKENDS
 FISH_REALTIME_CONTEXT_RANGE: tuple[int, int] = (4096, 131072)
 FISH_REALTIME_DEFAULT_CONTEXT = 16384
+MINICPM_CONTEXT_RANGE: tuple[int, int] = (4096, 65536)
+MINICPM_DEFAULT_CONTEXT = 16384
 
 
 def normalize_fish_context_tokens(raw: Any, *, default: int = FISH_REALTIME_DEFAULT_CONTEXT) -> int:
     """Clamp a Fish Audio Realtime1-Mini Thinker context window to `[4096, 131072]`."""
     lo, hi = FISH_REALTIME_CONTEXT_RANGE
+    try:
+        val = int(raw) if raw is not None and str(raw).strip() else int(default)
+    except (TypeError, ValueError):
+        val = int(default)
+    return max(lo, min(hi, val))
+
+
+def normalize_minicpm_context_tokens(raw: Any, *, default: int = MINICPM_DEFAULT_CONTEXT) -> int:
+    """Clamp a MiniCPM-o 5.5 context window to `[4096, 65536]`."""
+    lo, hi = MINICPM_CONTEXT_RANGE
     try:
         val = int(raw) if raw is not None and str(raw).strip() else int(default)
     except (TypeError, ValueError):
@@ -348,12 +363,28 @@ _FISH_REALTIME_MODEL_ALIASES = {
     "prithivmlmods/realtime1-mini-thinker-nvfp4": "prithivMLmods/realtime1-mini-thinker-NVFP4",
 }
 
+_MINICPM_MODEL_ALIASES = {
+    "minicpm-o": MINICPM_DEFAULT_MODEL,
+    "minicpm-o-5.5": MINICPM_DEFAULT_MODEL,
+    "minicpm-o-5_5": MINICPM_DEFAULT_MODEL,
+    "minicpmo": MINICPM_DEFAULT_MODEL,
+    "nvfp4": MINICPM_DEFAULT_MODEL,
+    "xylolabs": MINICPM_DEFAULT_MODEL,
+    "xylolabs/minicpm-o-5_5-nvfp4": MINICPM_DEFAULT_MODEL,
+    "prithivmlmods/minicpm-o-5_5-nvfp4": "prithivMLmods/MiniCPM-o-5_5-NVFP4",
+    "tuevuong/minicpm-o-5.5-nvfp4": "tuevuong/MiniCPM-o-5.5-NVFP4",
+    "bf16": "openbmb/MiniCPM-o-5_5",
+    "openbmb/minicpm-o-5_5": "openbmb/MiniCPM-o-5_5",
+}
+
 
 def default_port_for_backend(backend: str) -> int:
     if backend == "amphion_live":
         return AMPHION_DEFAULT_PORT
     if backend == "fish_realtime1_mini":
         return FISH_REALTIME_DEFAULT_PORT
+    if backend == "minicpm_o":
+        return MINICPM_DEFAULT_PORT
     if backend in CLOUD_SERVING_BACKENDS:
         return 443
     if backend == "haru_llama":
@@ -367,6 +398,8 @@ def default_model_for_backend(backend: str) -> str:
         return _AMPHION_MODEL_ALIASES["4b"] if profile == "l4" else AMPHION_DEFAULT_MODEL
     if backend == "fish_realtime1_mini":
         return FISH_REALTIME_DEFAULT_MODEL
+    if backend == "minicpm_o":
+        return MINICPM_DEFAULT_MODEL
     if backend == "gemini_live":
         return GEMINI_LIVE_DEFAULT_MODEL
     if backend == "gemini_live_duplex":
@@ -397,6 +430,12 @@ def default_serving() -> dict[str, Any]:
         default_port = int(os.getenv("H3_PODCAST_FISH_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(FISH_REALTIME_DEFAULT_PORT))))
         endpoint_url = os.getenv("H3_PODCAST_FISH_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
         default_ctx = FISH_REALTIME_DEFAULT_CONTEXT
+    elif backend == "minicpm_o":
+        raw_model = os.getenv("H3_PODCAST_MINICPM_MODEL", os.getenv("H3_PODCAST_HARU_MODEL", default_model)).strip()
+        model_path = _MINICPM_MODEL_ALIASES.get(raw_model.lower(), raw_model) or default_model
+        default_port = int(os.getenv("H3_PODCAST_MINICPM_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(MINICPM_DEFAULT_PORT))))
+        endpoint_url = os.getenv("H3_PODCAST_MINICPM_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
+        default_ctx = MINICPM_DEFAULT_CONTEXT
     elif backend in CLOUD_SERVING_BACKENDS:
         model_path = default_model
         default_port = 443
@@ -412,6 +451,11 @@ def default_serving() -> dict[str, Any]:
     if backend == "fish_realtime1_mini":
         max_model_len = normalize_fish_context_tokens(
             os.getenv("H3_PODCAST_FISH_CONTEXT_LEN", "").strip() or raw_ctx,
+            default=default_ctx,
+        )
+    elif backend == "minicpm_o":
+        max_model_len = normalize_minicpm_context_tokens(
+            os.getenv("H3_PODCAST_MINICPM_CONTEXT_LEN", "").strip() or raw_ctx,
             default=default_ctx,
         )
     else:
@@ -1341,6 +1385,11 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         serving["max_model_len"] = normalize_fish_context_tokens(
             serving.get("max_model_len"),
             default=FISH_REALTIME_DEFAULT_CONTEXT,
+        )
+    elif serving["backend"] == "minicpm_o":
+        serving["max_model_len"] = normalize_minicpm_context_tokens(
+            serving.get("max_model_len"),
+            default=MINICPM_DEFAULT_CONTEXT,
         )
     else:
         serving["max_model_len"] = normalize_haru_context_tokens(

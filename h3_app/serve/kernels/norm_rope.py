@@ -244,13 +244,26 @@ def apply_mrope_3d(
     mrope_section: tuple[int, int, int],
     *,
     interleaved_mrope: bool = False,
+    rotary_dim: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply Qwen 3D multimodal RoPE (`positions_3d [3, N]` or `[N]`) to `q [N, Hq, D]` and `k [N, Hk, D]`."""
-    if positions_3d.ndim == 1:
-        return apply_neox_rope(q, k, cos_table, sin_table, positions_3d)
-    assert positions_3d.shape[0] == 3
+    """Apply Qwen 3D multimodal RoPE (`positions_3d [3, N]` or `[N]`) to `q [N, Hq, D]` and `k [N, Hk, D]`.
+
+    When ``rotary_dim`` is provided and ``rotary_dim < head_dim`` (e.g. MiniCPM-o 5.5
+    Qwen3.5-MoE partial Canvas M-RoPE with ``rotary_dim=64``, ``head_dim=256``,
+    ``mrope_section=(11, 11, 10)``, ``interleaved_mrope=True``), only the leading
+    ``rotary_dim`` channels are rotated while ``[..., rotary_dim:]`` pass through unchanged.
+    """
     n_tok, _hq, head_dim = q.shape
-    half = head_dim // 2
+    rot_dim = head_dim if rotary_dim is None else int(rotary_dim)
+    if positions_3d.ndim == 1:
+        if rot_dim == head_dim:
+            return apply_neox_rope(q, k, cos_table, sin_table, positions_3d)
+        return (
+            apply_partial_rope(q, cos_table, sin_table, positions_3d, rot_dim, interleaved=False),
+            apply_partial_rope(k, cos_table, sin_table, positions_3d, rot_dim, interleaved=False),
+        )
+    assert positions_3d.shape[0] == 3
+    half = rot_dim // 2
     safe = positions_3d.clamp(min=0, max=cos_table.shape[0] - 1).to(torch.long)  # [3, N]
     valid = (positions_3d[0] >= 0).unsqueeze(-1)  # [N, 1]
     c3 = cos_table.index_select(0, safe.reshape(-1)).view(3, n_tok, half).float()
@@ -274,9 +287,12 @@ def apply_mrope_3d(
     s = torch.where(valid, s, torch.zeros_like(s)).unsqueeze(1)
 
     def _rot(x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        x1, x2 = xf[..., :half], xf[..., half:]
-        return torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1).to(x.dtype)
+        rot = x[..., :rot_dim].float()
+        x1, x2 = rot[..., :half], rot[..., half:]
+        rotated = torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1).to(x.dtype)
+        if rot_dim < head_dim:
+            return torch.cat((rotated, x[..., rot_dim:]), dim=-1)
+        return rotated
 
     return _rot(q), _rot(k)
 

@@ -738,6 +738,16 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
             partial(_fish_realtime_ready, FISH_REALTIME_ATD_HF_REPO, FISH_REALTIME_ATD_HF_REVISION),
             partial(_fish_realtime_download, FISH_REALTIME_ATD_HF_REPO, FISH_REALTIME_ATD_HF_REVISION, 9.8),
         ),
+        "minicpm_o_nvfp4": SnapshotSpec(
+            "Podcast (MiniCPM-o 5.5)",
+            "Xylolabs/MiniCPM-o-5_5-NVFP4",
+            "MiniCPM-o 5.5 NVFP4 mixed precision + Token2wav (~25.5 GB)",
+            lambda root: root / "minicpm_o_serving" / "Xylolabs--MiniCPM-o-5_5-NVFP4",
+            lambda root: (root / "minicpm_o_serving" / "Xylolabs--MiniCPM-o-5_5-NVFP4" / ".h3-complete").is_file(),
+            lambda root: __import__(
+                "h3_app.podcast.minicpm_serving", fromlist=["ensure_minicpm_checkpoint_local"]
+            ).ensure_minicpm_checkpoint_local("Xylolabs/MiniCPM-o-5_5-NVFP4", root),
+        ),
         "vidu_s3_editing_mini": _vidu_s3_spec("editing", "mini", "Vidu S3-Editing Mini (INT8, default single-GPU)"),
         "vidu_s3_editing_pro": _vidu_s3_spec("editing", "pro", "Vidu S3-Editing Pro (W4A8 MoE, H200/B200/B300)"),
         "vidu_s3_avatar_mini": _vidu_s3_spec("avatar", "mini", "Vidu S3-Avatar Mini (INT8, default single-GPU)"),
@@ -1038,6 +1048,7 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         "Podcast AmphionLive 9B": ("amphionlive_9b", "amphionlive_talker", "amphionlive_encoder"),
         "Podcast AmphionLive 4B": ("amphionlive_4b", "amphionlive_talker", "amphionlive_encoder"),
         "Podcast Fish Realtime1-Mini + S2-Pro": ("fish_realtime_thinker", "fish_realtime_atd", "s2pro_sglang_checkpoint"),
+        "Podcast MiniCPM-o 5.5 NVFP4": ("minicpm_o_nvfp4",),
         "Vidu S3 Editing Mini (default)": ("vidu_s3_editing_mini",),
         "Vidu S3 Avatar Mini (default)": ("vidu_s3_avatar_mini",),
         "Vidu S3 Editing Pro (H200/B200/B300)": ("vidu_s3_editing_pro",),

@@ -75,6 +75,7 @@ H3_SERVE_FAMILIES = frozenset({
     "podcast_render",
     "podcast_haru",
     "fish_realtime",
+    "minicpm_o",
 })
 
 

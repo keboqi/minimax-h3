@@ -257,7 +257,11 @@ def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
 
     @app.websocket("/v1/realtime")
     async def realtime_websocket(ws: WebSocket) -> None:
-        await _run_realtime_ws(ws, allowed_kinds={"haru", "amphion_live"})
+        await _run_realtime_ws(ws, allowed_kinds={"haru", "amphion_live", "minicpm_o"})
+
+    @app.websocket("/ws/minicpmo")
+    async def minicpm_o_websocket(ws: WebSocket) -> None:
+        await _run_realtime_ws(ws, allowed_kinds={"minicpm_o"})
 
     @app.websocket("/ws/amphionlive")
     async def amphionlive_websocket(ws: WebSocket) -> None:

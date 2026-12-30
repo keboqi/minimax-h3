@@ -327,6 +327,27 @@
     { id: "prithivMLmods/realtime1-mini-thinker-NVFP4", label: "Fish Audio Realtime1-Mini NVFP4 (Thinker 35B-A3B NVFP4 + S2-Pro + ATD · ~38 GiB)" },
     { id: "fishaudio/realtime1-mini-thinker", label: "Fish Audio Realtime1-Mini BF16 (Thinker 35B-A3B BF16 + S2-Pro + ATD · ~90 GiB)" },
   ];
+  const DEFAULT_MINICPM_MODELS = [
+    { id: "Xylolabs/MiniCPM-o-5_5-NVFP4", label: "MiniCPM-o 5.5 NVFP4 · Xylolabs Mixed (1 GPU · ~30 GiB · Vision + Audio · Recommended)" },
+    { id: "prithivMLmods/MiniCPM-o-5_5-NVFP4", label: "MiniCPM-o 5.5 NVFP4 · prithivMLmods (1 GPU · ~30 GiB · Vision + Audio)" },
+    { id: "tuevuong/MiniCPM-o-5.5-NVFP4", label: "MiniCPM-o 5.5 NVFP4 · tuevuong (1 GPU · ~30 GiB · Vision + Audio)" },
+    { id: "openbmb/MiniCPM-o-5_5", label: "MiniCPM-o 5.5 BF16 · Official (96 GB+ GPU · ~76 GiB · Vision + Audio)" },
+  ];
+  const MINICPM_CONTEXT_OPTIONS = [
+    { tokens: 8192, label: "8K tokens (~3 min omni · compact)" },
+    { tokens: 16384, label: "16K tokens (~6 min omni · default)" },
+    { tokens: 32768, label: "32K tokens (~12 min omni · 48–96 GB GPU)" },
+    { tokens: 65536, label: "64K tokens (~24 min omni · H200 / B200 / B300)" },
+  ];
+  const minicpmGpuPeakContextTokens = () => {
+    const bootCap = Number(state.boot?.minicpm_max_context_tokens || 0);
+    if (bootCap >= 4096) return bootCap;
+    const totalGib = Number(state.vram?.total_gib || state.boot?.vram?.total_gib || 0);
+    if (!totalGib) return 32768;
+    if (totalGib >= 130) return 65536;
+    if (totalGib >= 44) return 32768;
+    return 16384;
+  };
   const FISH_REALTIME_CONTEXT_OPTIONS = [
     { tokens: 8192, label: "8K (~5 min audio · compact)" },
     { tokens: 16384, label: "16K (~10 min audio · default)" },
@@ -368,34 +389,40 @@
   };
   const isAmphionBackend = (backend = state.project?.serving?.backend) => backend === "amphion_live";
   const isFishRealtimeBackend = (backend = state.project?.serving?.backend) => backend === "fish_realtime1_mini";
+  const isMiniCpmBackend = (backend = state.project?.serving?.backend) => backend === "minicpm_o";
   const isGeminiLiveBackend = (backend = state.project?.serving?.backend) => backend === "gemini_live";
   const isGeminiLiveDuplexBackend = (backend = state.project?.serving?.backend) => backend === "gemini_live_duplex";
   const isCloudBackend = (backend = state.project?.serving?.backend) => (
     backend === "gemini_live" || backend === "gemini_live_duplex"
   );
   const isTimedBeatBackend = (backend = state.project?.serving?.backend) => (
-    backend === "amphion_live" || backend === "fish_realtime1_mini" || backend === "gemini_live"
+    backend === "amphion_live" || backend === "fish_realtime1_mini" || backend === "minicpm_o" || backend === "gemini_live"
   );
   const supportsParallelBackend = (backend = state.project?.serving?.backend) => (
-    backend === "haru_vllm" || backend === "amphion_live" || backend === "fish_realtime1_mini" || backend === "gemini_live"
+    backend === "haru_vllm" || backend === "amphion_live" || backend === "fish_realtime1_mini" || backend === "minicpm_o" || backend === "gemini_live"
   );
   const engineDisplayName = (backend = state.project?.serving?.backend) => (
     isAmphionBackend(backend)
       ? "AmphionLive"
       : (isFishRealtimeBackend(backend)
         ? "Fish Realtime1-Mini"
-        : (isGeminiLiveBackend(backend)
-          ? "Gemini Live 1"
-          : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "Haru")))
+        : (isMiniCpmBackend(backend)
+          ? "MiniCPM-o 5.5"
+          : (isGeminiLiveBackend(backend)
+            ? "Gemini Live 1"
+            : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "Haru"))))
   );
   const defaultContextForBackend = (backend = state.project?.serving?.backend) => (
-    isCloudBackend(backend) ? 131072 : (isAmphionBackend(backend) ? 16384 : (isFishRealtimeBackend(backend) ? 16384 : 32768))
+    isCloudBackend(backend)
+      ? 131072
+      : ((isAmphionBackend(backend) || isFishRealtimeBackend(backend) || isMiniCpmBackend(backend)) ? 16384 : 32768)
   );
   const defaultPortForBackend = (backend) => {
     const fromBoot = (state.boot?.serving_backends || []).find((b) => b.id === backend)?.default_port;
     if (fromBoot) return Number(fromBoot);
     if (backend === "amphion_live") return 8765;
     if (backend === "fish_realtime1_mini") return 8093;
+    if (backend === "minicpm_o") return 8094;
     if (isCloudBackend(backend)) return 443;
     if (backend === "haru_llama") return 8097;
     return 8098;
@@ -411,22 +438,26 @@
       ? [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)]
       : (isFishRealtimeBackend(backend)
         ? [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)]
-        : (isGeminiLiveBackend(backend)
-          ? [...(state.boot?.gemini_live_models || DEFAULT_GEMINI_LIVE_MODELS)]
-          : (isGeminiLiveDuplexBackend(backend)
-            ? [...(state.boot?.gemini_live_duplex_models || DEFAULT_GEMINI_LIVE_DUPLEX_MODELS)]
-            : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)])))
+        : (isMiniCpmBackend(backend)
+          ? [...(state.boot?.minicpm_models || DEFAULT_MINICPM_MODELS)]
+          : (isGeminiLiveBackend(backend)
+            ? [...(state.boot?.gemini_live_models || DEFAULT_GEMINI_LIVE_MODELS)]
+            : (isGeminiLiveDuplexBackend(backend)
+              ? [...(state.boot?.gemini_live_duplex_models || DEFAULT_GEMINI_LIVE_DUPLEX_MODELS)]
+              : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]))))
   );
   const defaultModelForBackend = (backend = state.project?.serving?.backend) => (
     modelsForBackend(backend)[0]?.id || (isAmphionBackend(backend)
       ? "AmphionLive/AmphionLive-1.0-9B"
       : (isFishRealtimeBackend(backend)
         ? "fishaudio/realtime1-mini-thinker"
-        : (isGeminiLiveBackend(backend)
-          ? "gemini-live-1"
-          : (isGeminiLiveDuplexBackend(backend)
-            ? "gemini-live-duplex-1"
-            : "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"))))
+        : (isMiniCpmBackend(backend)
+          ? "Xylolabs/MiniCPM-o-5_5-NVFP4"
+          : (isGeminiLiveBackend(backend)
+            ? "gemini-live-1"
+            : (isGeminiLiveDuplexBackend(backend)
+              ? "gemini-live-duplex-1"
+              : "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")))))
   );
   const isKnownModelForOtherBackend = (modelId, targetBackend) => {
     const clean = String(modelId || "").trim();
@@ -434,9 +465,10 @@
     const allOther = [
       ...(isAmphionBackend(targetBackend) ? [] : [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)]),
       ...(isFishRealtimeBackend(targetBackend) ? [] : [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)]),
+      ...(isMiniCpmBackend(targetBackend) ? [] : [...(state.boot?.minicpm_models || DEFAULT_MINICPM_MODELS)]),
       ...(isGeminiLiveBackend(targetBackend) ? [] : [...(state.boot?.gemini_live_models || DEFAULT_GEMINI_LIVE_MODELS)]),
       ...(isGeminiLiveDuplexBackend(targetBackend) ? [] : [...(state.boot?.gemini_live_duplex_models || DEFAULT_GEMINI_LIVE_DUPLEX_MODELS)]),
-      ...((!isAmphionBackend(targetBackend) && !isFishRealtimeBackend(targetBackend) && !isCloudBackend(targetBackend)) ? [] : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]),
+      ...((!isAmphionBackend(targetBackend) && !isFishRealtimeBackend(targetBackend) && !isMiniCpmBackend(targetBackend) && !isCloudBackend(targetBackend)) ? [] : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]),
     ];
     return allOther.some((m) => m.id === clean);
   };
@@ -446,6 +478,7 @@
     { id: "haru_llama", label: "haru_llama (GGUF CPU-Split · ~18 GiB)", default_port: 8097 },
     { id: "amphion_live", label: "AmphionLive-1.0 (h3-serve · Full-Duplex · 13–29 GiB)", default_port: 8090 },
     { id: "fish_realtime1_mini", label: "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · h3-serve)", default_port: 8090 },
+    { id: "minicpm_o", label: "MiniCPM-o 5.5 NVFP4 (Omni Full-Duplex · Vision + Audio · ~30 GiB · h3-serve)", default_port: 8090 },
     { id: "gemini_live", label: "Gemini Live 1 (Cloud API · No GPU · Timed Beats)", default_port: 443, cloud: true },
     { id: "gemini_live_duplex", label: "Gemini Live Duplex 1 (Cloud API · Full-Duplex · Tier 1+ for 2 Hosts)", default_port: 443, cloud: true },
   ];
@@ -460,6 +493,10 @@
     const fishList = [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)];
     if (fishList.some((m) => m.id === clean) || /realtime1-mini/i.test(clean)) {
       return "fish_realtime1_mini";
+    }
+    const minicpmList = [...(state.boot?.minicpm_models || DEFAULT_MINICPM_MODELS)];
+    if (minicpmList.some((m) => m.id === clean) || /minicpm-?o/i.test(clean)) {
+      return "minicpm_o";
     }
     if (/^gemini-live-duplex/i.test(clean)) {
       return "gemini_live_duplex";
@@ -477,7 +514,7 @@
     if (!state.project) return;
     const prev = state.project.serving || {};
     const curPort = Number(prev.port || 0);
-    const nextPort = (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093 || curPort === 443)
+    const nextPort = (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093 || curPort === 8094 || curPort === 443)
       ? defaultPortForBackend(nextBackend)
       : curPort;
     const resolvedModel = nextModel
@@ -493,6 +530,9 @@
     } else if (isFishRealtimeBackend(nextBackend)) {
       const fishCap = allowAllContextOptions() ? 131072 : fishGpuPeakContextTokens();
       nextCtx = Math.max(4096, Math.min(fishCap, curCtx <= fishCap ? curCtx : 16384));
+    } else if (isMiniCpmBackend(nextBackend)) {
+      const mcCap = allowAllContextOptions() ? 65536 : minicpmGpuPeakContextTokens();
+      nextCtx = Math.max(4096, Math.min(mcCap, curCtx <= mcCap ? curCtx : 16384));
     }
     state.project.serving = {
       ...prev,
@@ -524,9 +564,11 @@
       ? "AmphionLive"
       : (isFishRealtimeBackend(backend)
         ? "Fish Realtime1-Mini"
-        : (isGeminiLiveBackend(backend)
-          ? "Gemini Live 1"
-          : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "h3-serve")));
+        : (isMiniCpmBackend(backend)
+          ? "MiniCPM-o 5.5"
+          : (isGeminiLiveBackend(backend)
+            ? "Gemini Live 1"
+            : (isGeminiLiveDuplexBackend(backend) ? "Gemini Live Duplex 1" : "h3-serve"))));
     const sel = $("retry-takes");
     if (sel) sel.value = noRetry ? "1_no_retry" : String(n);
     const hint = $("retry-takes-hint");
@@ -577,6 +619,28 @@
       const peak = allowAll ? 131072 : fishGpuPeakContextTokens();
       const cur = Math.max(4096, Math.min(allowAll ? 131072 : peak, Number(rawTokens || 16384)));
       const opts = baseFish.map((o) => ({ ...o, supported: allowAll ? true : Boolean(o.tokens <= peak) }));
+      if (!opts.some((o) => Number(o.tokens) === cur)) {
+        opts.unshift({ tokens: cur, label: `${formatCtxK(cur)} tokens`, supported: true });
+      }
+      sel.replaceChildren?.(...opts.map((o) => {
+        const label = compact
+          ? `Ctx ${formatCtxK(o.tokens)}${o.supported ? "" : " (locked)"}`
+          : (o.supported ? o.label : `${o.label} [GPU limit]`);
+        return h("option", {
+          value: String(o.tokens),
+          selected: Number(o.tokens) === cur,
+          disabled: !o.supported,
+          text: label,
+        });
+      }));
+      sel.value = String(cur);
+      return;
+    }
+    if (isMiniCpmBackend(backend)) {
+      const baseMc = state.boot?.minicpm_context_options || MINICPM_CONTEXT_OPTIONS;
+      const peak = allowAll ? 65536 : minicpmGpuPeakContextTokens();
+      const cur = Math.max(4096, Math.min(allowAll ? 65536 : peak, Number(rawTokens || 16384)));
+      const opts = baseMc.map((o) => ({ ...o, supported: allowAll ? true : Boolean(o.tokens <= peak) }));
       if (!opts.some((o) => Number(o.tokens) === cur)) {
         opts.unshift({ tokens: cur, label: `${formatCtxK(cur)} tokens`, supported: true });
       }
@@ -698,6 +762,7 @@
   function syncServingPopoverForBackend(backend, { switchDefaults = false } = {}) {
     const amp = isAmphionBackend(backend);
     const fish = isFishRealtimeBackend(backend);
+    const mc = isMiniCpmBackend(backend);
     const gemLive = isGeminiLiveBackend(backend);
     const gemDuplex = isGeminiLiveDuplexBackend(backend);
     const titleEl = $("serving-engine-title");
@@ -706,9 +771,11 @@
         ? "AmphionLive-1.0 Serving Engine"
         : (fish
           ? "Fish Audio Realtime1-Mini Serving Engine"
-          : (gemLive
-            ? "Gemini Live 1 (Cloud API)"
-            : (gemDuplex ? "Gemini Live Duplex 1 (Cloud API)" : "Haru-122B Serving Engine")));
+          : (mc
+            ? "MiniCPM-o 5.5 Omni Serving Engine"
+            : (gemLive
+              ? "Gemini Live 1 (Cloud API)"
+              : (gemDuplex ? "Gemini Live Duplex 1 (Cloud API)" : "Haru-122B Serving Engine"))));
     }
     const rateEl = $("serving-engine-rate");
     if (rateEl) {
@@ -716,9 +783,11 @@
         ? "12.5 Hz full-duplex · Timed beats"
         : (fish
           ? "Audio Thinker + S2-Pro · Timed beats"
-          : (gemLive
-            ? "Cloud Live API · 24 kHz PCM · Timed beats · No GPU"
-            : (gemDuplex ? "Cloud Full-Duplex · 24 kHz PCM · Embedded beats · No GPU" : "7.5 Hz full-duplex · Embedded beats")));
+          : (mc
+            ? "1 Hz Omni Full-Duplex · Vision + Audio + Token2wav · Timed beats"
+            : (gemLive
+              ? "Cloud Live API · 24 kHz PCM · Timed beats · No GPU"
+              : (gemDuplex ? "Cloud Full-Duplex · 24 kHz PCM · Embedded beats · No GPU" : "7.5 Hz full-duplex · Embedded beats"))));
     }
     const urlLabel = $("serving-url-label");
     if (urlLabel) {
@@ -726,9 +795,11 @@
         ? "Endpoint URL (blank = local managed amphion_live)"
         : (fish
           ? "Thinker Endpoint URL (blank = local managed fish_realtime1_mini)"
-          : (gemLive || gemDuplex
-            ? "Custom WebSocket Endpoint (optional · blank = Google Gemini API)"
-            : "Endpoint URL (blank = local managed h3-serve)"));
+          : (mc
+            ? "Endpoint URL (blank = local managed minicpm_o on h3-serve)"
+            : (gemLive || gemDuplex
+              ? "Custom WebSocket Endpoint (optional · blank = Google Gemini API)"
+              : "Endpoint URL (blank = local managed h3-serve)")));
     }
     const urlInput = $("serving-url");
     if (urlInput) {
@@ -736,7 +807,9 @@
         ? "ws://127.0.0.1:8765"
         : (fish
           ? "http://127.0.0.1:8093"
-          : (gemLive || gemDuplex ? "Auto (Gemini Live API via API key)" : "http://127.0.0.1:8098"));
+          : (mc
+            ? "ws://127.0.0.1:8094"
+            : (gemLive || gemDuplex ? "Auto (Gemini Live API via API key)" : "http://127.0.0.1:8098")));
     }
     const modelInput = $("serving-model");
     if (modelInput) modelInput.placeholder = defaultModelForBackend(backend);
@@ -749,7 +822,7 @@
     if (switchDefaults) {
       const portEl = $("serving-port");
       const curPort = Number(portEl?.value || 0);
-      if (portEl && (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093 || curPort === 443)) {
+      if (portEl && (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093 || curPort === 8094 || curPort === 443)) {
         portEl.value = String(defaultPortForBackend(backend));
       }
       if (modelInput && isKnownModelForOtherBackend(modelInput.value, backend)) {
@@ -2211,12 +2284,14 @@
       const haruOpts = [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)];
       const ampOpts = [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)];
       const fishOpts = [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)];
+      const minicpmOpts = [...(state.boot?.minicpm_models || DEFAULT_MINICPM_MODELS)];
       const gemLiveOpts = [...(state.boot?.gemini_live_models || DEFAULT_GEMINI_LIVE_MODELS)];
       const gemDuplexOpts = [...(state.boot?.gemini_live_duplex_models || DEFAULT_GEMINI_LIVE_DUPLEX_MODELS)];
       const known = new Set([
         ...haruOpts.map((m) => m.id),
         ...ampOpts.map((m) => m.id),
         ...fishOpts.map((m) => m.id),
+        ...minicpmOpts.map((m) => m.id),
         ...gemLiveOpts.map((m) => m.id),
         ...gemDuplexOpts.map((m) => m.id),
       ]);
@@ -2237,6 +2312,11 @@
       groups.push(
         h("optgroup", { label: "Fish Audio Realtime1-Mini (h3-serve)" },
           ...fishOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
+        ),
+      );
+      groups.push(
+        h("optgroup", { label: "MiniCPM-o 5.5 (h3-serve · Omni Vision + Audio)" },
+          ...minicpmOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
         ),
       );
       groups.push(

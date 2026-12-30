@@ -16,6 +16,13 @@ from .geometry import DepthPro2Runner, MoGe3Runner
 from .haru import HaruDuplexRunner, HaruFrameEmission, HaruMeanFlowHead
 from .hymt2 import HyMT2Config, HyMT2ModelRunner
 from .kandinsky_imagesr import KandinskyImageSRRunner
+from .minicpm_o import (
+    DuplexTokenTable,
+    MiniCPMDuplexSession,
+    MiniCPMOmniRunner,
+    MiniCPMTTSDecoder,
+    MiniCPMWhisperAudioTower,
+)
 from .moss import MossEngineConfig, MossModelRunner
 from .nemotron_diar import NemotronDiarizationRunner
 from .nemotron_transcribe import NemotronTranscribeConfig, NemotronTranscribeRunner
@@ -38,6 +45,7 @@ __all__ = [
     "DepthPro2Runner",
     "Drama3EngineConfig",
     "Drama3ModelRunner",
+    "DuplexTokenTable",
     "FishAtdSession",
     "FishAtdTurnDetector",
     "FishCausalAudioEncoder",
@@ -49,6 +57,10 @@ __all__ = [
     "HyMT2Config",
     "HyMT2ModelRunner",
     "KandinskyImageSRRunner",
+    "MiniCPMDuplexSession",
+    "MiniCPMOmniRunner",
+    "MiniCPMTTSDecoder",
+    "MiniCPMWhisperAudioTower",
     "MoGe3Runner",
     "MossEngineConfig",
     "MossModelRunner",

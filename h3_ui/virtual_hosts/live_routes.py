@@ -15,7 +15,7 @@ from h3_app.audio import speakers as shared_speakers
 from h3_app.errors import H3Error
 from h3_app.llm.config import is_global_backend, load_llm_settings
 from h3_app.llm.gemini import owner_context
-from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving
+from h3_app.podcast import amphion_serving, fish_realtime_serving, gemini_live_serving, haru_serving, minicpm_serving
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
 from h3_app.virtual_hosts import live as vh_live
@@ -90,6 +90,7 @@ def _models_by_backend() -> dict[str, list[dict[str, str]]]:
         ],
         "amphion_live": list(amphion_serving.AMPHION_MODEL_PRESETS),
         "fish_realtime1_mini": list(fish_realtime_serving.FISH_REALTIME_MODEL_PRESETS),
+        "minicpm_o": list(minicpm_serving.MINICPM_MODEL_PRESETS),
         "gemini_live": list(gemini_live_serving.GEMINI_LIVE_MODEL_PRESETS),
         "gemini_live_duplex": list(gemini_live_serving.GEMINI_LIVE_DUPLEX_MODEL_PRESETS),
     }
@@ -173,6 +174,8 @@ def install_virtual_host_live_routes(
                 gpu_count=max(1, len(fish_realtime_serving.detect_gpu_topology())),
             ),
             "fish_realtime_context_options": list(fish_realtime_serving.FISH_REALTIME_CONTEXT_OPTIONS),
+            "minicpm_max_context_tokens": minicpm_serving.minicpm_gpu_peak_context_tokens(gpu_total_gib),
+            "minicpm_context_options": list(minicpm_serving.MINICPM_CONTEXT_OPTIONS),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],
             "speakers": podcast_speakers.list_shared_presets(rt),
             "gemini_live_voices": list(gemini_live_serving.GEMINI_LIVE_VOICES),

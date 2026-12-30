@@ -42,7 +42,7 @@ from h3_gpu import (
     normalize_haru_context_tokens,
 )
 
-from . import amphion_serving, fish_realtime_serving, gemini_live_serving
+from . import amphion_serving, fish_realtime_serving, gemini_live_serving, minicpm_serving
 from .schema import (
     AMPHION_DEFAULT_BEAT_MODE,
     CLOUD_SERVING_BACKENDS,
@@ -325,7 +325,7 @@ def _kv_cache_bytes_for_gpu(
     return None
 
 
-COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
+COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru", "minicpm_o"})
 
 
 @dataclass(frozen=True)
@@ -364,6 +364,12 @@ class HaruServerConfig:
                 gpu_count=max(1, len(fish_realtime_serving.detect_gpu_topology())),
                 remote=bool(endpoint_url),
             )
+        elif backend == "minicpm_o":
+            ctx_tokens = minicpm_serving.effective_minicpm_context_tokens(
+                raw_ctx if raw_ctx is not None else minicpm_serving.MINICPM_DEFAULT_CONTEXT,
+                gpu_total_gib=current_gpu_total_gib(),
+                remote=bool(endpoint_url),
+            )
         elif backend in CLOUD_SERVING_BACKENDS:
             ctx_tokens = 131072
         else:
@@ -388,6 +394,8 @@ class HaruServerConfig:
             return amphion_serving.amphion_http_base_url(self.endpoint_url, self.port)
         if self.backend == "fish_realtime1_mini":
             return fish_realtime_serving.fish_http_base_url(self.endpoint_url, self.port)
+        if self.backend == "minicpm_o":
+            return minicpm_serving.minicpm_http_base_url(self.endpoint_url, self.port)
         if self.backend in CLOUD_SERVING_BACKENDS:
             return self.endpoint_url.rstrip("/") or "https://generativelanguage.googleapis.com"
         if self.endpoint_url:
@@ -406,6 +414,8 @@ class HaruServerConfig:
             return amphion_serving.amphion_ws_urls(self.endpoint_url, self.port)
         if self.backend == "fish_realtime1_mini":
             return (f"{self.base_url}/v1/chat/completions",)
+        if self.backend == "minicpm_o":
+            return minicpm_serving.minicpm_ws_urls(self.endpoint_url, self.port, self.model_path)
         if self.backend == "gemini_live":
             return (self.endpoint_url.strip() or gemini_live_serving.GEMINI_BIDI_WS_URL,)
         if self.backend == "gemini_live_duplex":
@@ -718,14 +728,25 @@ def _server_satisfies_config(
     return False
 
 
-_HARU_SERVER: ManagedHaruServer | amphion_serving.ManagedAmphionServer | fish_realtime_serving.ManagedFishRealtimeServer | None = None
+_HARU_SERVER: (
+    ManagedHaruServer
+    | amphion_serving.ManagedAmphionServer
+    | fish_realtime_serving.ManagedFishRealtimeServer
+    | minicpm_serving.ManagedMiniCPMServer
+    | None
+) = None
 _HARU_LOCK = threading.Lock()
 
 
 def shared_haru_server(
     runtime: RuntimeConfig,
     config: HaruServerConfig,
-) -> ManagedHaruServer | amphion_serving.ManagedAmphionServer | fish_realtime_serving.ManagedFishRealtimeServer:
+) -> (
+    ManagedHaruServer
+    | amphion_serving.ManagedAmphionServer
+    | fish_realtime_serving.ManagedFishRealtimeServer
+    | minicpm_serving.ManagedMiniCPMServer
+):
     global _HARU_SERVER
     JOBS.add_gpu_claim_hook(_release_for_job)
     with _HARU_LOCK:
@@ -736,6 +757,8 @@ def shared_haru_server(
                 _HARU_SERVER = amphion_serving.ManagedAmphionServer(runtime, config)
             elif config.backend == "fish_realtime1_mini":
                 _HARU_SERVER = fish_realtime_serving.ManagedFishRealtimeServer(runtime, config)
+            elif config.backend == "minicpm_o":
+                _HARU_SERVER = minicpm_serving.ManagedMiniCPMServer(runtime, config)
             elif config.backend in CLOUD_SERVING_BACKENDS:
                 _HARU_SERVER = gemini_live_serving.ManagedGeminiLiveServer(runtime, config)
             else:
@@ -876,7 +899,7 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
     elif cfg.endpoint_url:
         if cfg.backend == "amphion_live":
             probe_paths = ("/healthz", "/status", "/health")
-        elif cfg.backend == "fish_realtime1_mini":
+        elif cfg.backend in {"fish_realtime1_mini", "minicpm_o"}:
             probe_paths = ("/v1/models", "/health")
         else:
             probe_paths = ("/health",)
@@ -923,6 +946,13 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
             gpu_total_gib=total_gib,
             remote=bool(cfg.endpoint_url),
         )
+    elif cfg.backend == "minicpm_o":
+        gpu_peak_ctx = minicpm_serving.minicpm_gpu_peak_context_tokens(total_gib)
+        eff_ctx = minicpm_serving.effective_minicpm_context_tokens(
+            cfg.max_model_len,
+            gpu_total_gib=total_gib,
+            remote=bool(cfg.endpoint_url),
+        )
     else:
         gpu_peak_ctx = haru_max_context_tokens(gpu_total_gib=total_gib)
         eff_ctx = effective_haru_max_model_len(
@@ -941,6 +971,8 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
         est_gib = amphion_serving.estimated_amphion_vram_gib(cfg.model_path, max_slots=active_ctx_for_est)
     elif cfg.backend == "fish_realtime1_mini":
         est_gib = fish_realtime_serving.estimated_fish_vram_gib(context_tokens=active_ctx_for_est)
+    elif cfg.backend == "minicpm_o":
+        est_gib = minicpm_serving.estimated_minicpm_vram_gib(cfg.model_path, context_tokens=active_ctx_for_est)
     elif cfg.backend == "haru_llama":
         est_gib = 18.0
     elif "4b" in cfg.model_path.lower():
@@ -1382,6 +1414,7 @@ def open_duplex_pair(
     HaruDuplexPair
     | amphion_serving.AmphionDuplexPair
     | fish_realtime_serving.FishRealtimeDuplexPair
+    | minicpm_serving.MiniCPMDuplexPair
     | gemini_live_serving.GeminiLiveDuplexPair,
     DuplexTick,
 ]:
@@ -1390,6 +1423,8 @@ def open_duplex_pair(
         return amphion_serving.AmphionDuplexPair.open(config, **kwargs)
     if config.backend == "fish_realtime1_mini":
         return fish_realtime_serving.FishRealtimeDuplexPair.open(config, **kwargs)
+    if config.backend == "minicpm_o":
+        return minicpm_serving.MiniCPMDuplexPair.open(config, **kwargs)
     if config.backend in CLOUD_SERVING_BACKENDS:
         return gemini_live_serving.GeminiLiveDuplexPair.open(config, **kwargs)
     return HaruDuplexPair.open(config, **kwargs)
@@ -1712,6 +1747,8 @@ def _run_crosswired_websocket_scene(
                     rate_lbl = "12.5 Hz AmphionLive"
                 elif config.backend == "fish_realtime1_mini":
                     rate_lbl = "Fish Realtime1-Mini"
+                elif config.backend == "minicpm_o":
+                    rate_lbl = "MiniCPM-o 5.5"
                 elif config.backend == "gemini_live":
                     rate_lbl = "Gemini Live 1"
                 elif config.backend == "gemini_live_duplex":
@@ -2390,9 +2427,13 @@ def render_dual_stem_scene(
                 "Fish Realtime1-Mini"
                 if cfg.backend == "fish_realtime1_mini"
                 else (
-                    "Gemini Live 1"
-                    if cfg.backend == "gemini_live"
-                    else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "vLLM-Omni")
+                    "MiniCPM-o 5.5"
+                    if cfg.backend == "minicpm_o"
+                    else (
+                        "Gemini Live 1"
+                        if cfg.backend == "gemini_live"
+                        else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "vLLM-Omni")
+                    )
                 )
             )
         )
@@ -2658,9 +2699,13 @@ def render_dual_stem_scenes_batch(
             "Fish Realtime1-Mini"
             if cfg.backend == "fish_realtime1_mini"
             else (
-                "Gemini Live 1"
-                if cfg.backend == "gemini_live"
-                else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "Haru")
+                "MiniCPM-o 5.5"
+                if cfg.backend == "minicpm_o"
+                else (
+                    "Gemini Live 1"
+                    if cfg.backend == "gemini_live"
+                    else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "Haru")
+                )
             )
         )
     )
@@ -2692,9 +2737,13 @@ def render_dual_stem_scenes_batch(
             "Fish Realtime1-Mini"
             if cfg.backend == "fish_realtime1_mini"
             else (
-                "Gemini Live 1"
-                if cfg.backend == "gemini_live"
-                else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "vLLM-Omni")
+                "MiniCPM-o 5.5"
+                if cfg.backend == "minicpm_o"
+                else (
+                    "Gemini Live 1"
+                    if cfg.backend == "gemini_live"
+                    else ("Gemini Live Duplex 1" if cfg.backend == "gemini_live_duplex" else "vLLM-Omni")
+                )
             )
         )
     )

@@ -612,6 +612,46 @@ def _load_haru(
     )
 
 
+def _has_minicpm_o_bundle(folder: Path) -> bool:
+    if not _has_config_and_safetensors(folder):
+        return False
+    return (
+        (folder / "assets" / "token2wav_causal_vocoder" / "flow.pt").is_file()
+        or (folder / "assets" / "token2wav" / "flow.pt").is_file()
+    )
+
+
+def _estimate_minicpm_o_mib(mdir: Path | None) -> float:
+    if mdir is not None:
+        cfg = _read_json_dict(mdir / "config.json")
+        if "nvfp4" in mdir.name.lower() or cfg.get("quantization_config") or (mdir / "hf_quant_config.json").is_file():
+            return 29.5 * 1024.0
+    return 76.0 * 1024.0
+
+
+def _load_minicpm_o(
+    supervisor: ModelSupervisor,
+    spec: ModelSpec,
+    _cache_dir: Path | None,
+    _capture_graphs: bool,
+    stamp: Callable[[str], None],
+) -> ManagedModelRunner:
+    from .models.minicpm_o import MiniCPMOmniRunner
+
+    opts = spec.options
+    stamp("Loading MiniCPM-o 5.5 weights & zero-ONNX Token2wav")
+    return MiniCPMOmniRunner.load(
+        spec.model_path,
+        model_id=spec.model_id,
+        device=supervisor.device,
+        max_sessions=int(opts.get("max_sessions", 4)),
+        max_seq_len=int(opts.get("max_seq_len", 16384)),
+        load_vision=bool(opts.get("load_vision", True)),
+        load_tts=bool(opts.get("load_tts", True)),
+        n_timesteps=int(opts.get("n_timesteps", 10)),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Declarative Model Kind Catalog (ordered by inference specificity)
 # ---------------------------------------------------------------------------
@@ -903,6 +943,34 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
         estimate_footprint_mib=lambda _dir: 4.8 * 1024.0,
         signature_options=lambda opts: {"max_streams": int(opts.get("max_streams", 16))},
         load_runner=_load_qwen_voice,
+    ),
+    ModelKindDescriptor(
+        kind="minicpm_o",
+        aliases=(
+            "Xylolabs/MiniCPM-o-5_5-NVFP4",
+            "prithivMLmods/MiniCPM-o-5_5-NVFP4",
+            "tuevuong/MiniCPM-o-5.5-NVFP4",
+            "openbmb/MiniCPM-o-5_5",
+            "minicpm-o-5.5",
+            "minicpm-o",
+            "minicpmo",
+        ),
+        check_complete=_has_minicpm_o_bundle,
+        matches=lambda mid, _mdir, cfg: (
+            "minicpm-o" in mid
+            or "minicpm_o" in mid
+            or "minicpmo" in mid
+            or str(cfg.get("model_type") or "").lower() == "minicpmo"
+        ),
+        estimate_footprint_mib=_estimate_minicpm_o_mib,
+        signature_options=lambda opts: {
+            "max_sessions": int(opts.get("max_sessions", 4)),
+            "max_seq_len": int(opts.get("max_seq_len", 16384)),
+            "load_vision": bool(opts.get("load_vision", True)),
+            "load_tts": bool(opts.get("load_tts", True)),
+            "n_timesteps": int(opts.get("n_timesteps", 10)),
+        },
+        load_runner=_load_minicpm_o,
     ),
     ModelKindDescriptor(
         kind="haru",

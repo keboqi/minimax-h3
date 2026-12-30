@@ -75,7 +75,7 @@ export function backendSupportsRuntimeBeats(backendId, backends = []) {
   if (hit && typeof hit.supports_runtime_beats === "boolean") {
     return hit.supports_runtime_beats;
   }
-  return backendId === "amphion_live" || backendId === "fish_realtime1_mini" || backendId === "gemini_live";
+  return backendId === "amphion_live" || backendId === "fish_realtime1_mini" || backendId === "minicpm_o" || backendId === "gemini_live";
 }
 
 export function backendSupportsVision(backendId, backends = []) {
@@ -83,7 +83,7 @@ export function backendSupportsVision(backendId, backends = []) {
   if (hit && typeof hit.supports_vision === "boolean") {
     return hit.supports_vision;
   }
-  return backendId === "gemini_live" || backendId === "gemini_live_duplex";
+  return backendId === "minicpm_o" || backendId === "gemini_live" || backendId === "gemini_live_duplex";
 }
 
 export function backendIsCloud(backendId, backends = []) {
@@ -521,6 +521,11 @@ export function initVirtualHostLive({
       let opts = [];
       if (state.backend === "fish_realtime1_mini") {
         opts = (state.config?.fish_realtime_context_options || []).map((o) => ({
+          value: String(o.tokens),
+          label: o.label,
+        }));
+      } else if (state.backend === "minicpm_o") {
+        opts = (state.config?.minicpm_context_options || []).map((o) => ({
           value: String(o.tokens),
           label: o.label,
         }));

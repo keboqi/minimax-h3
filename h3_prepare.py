@@ -237,6 +237,22 @@ def prepare_fish_realtime_checkpoint(runtime) -> None:
     ensure_s2pro_model(S2ProSettings.from_environment(runtime), token=token, log=log, ram=True)
 
 
+def prepare_minicpm_checkpoint(runtime) -> None:
+    from h3_app.podcast import minicpm_serving
+    from h3_app.podcast.schema import default_serving
+    from h3_models import resolve_hf_token
+
+    token = resolve_hf_token()
+    model_ref = default_serving()["model_path"]
+    log(f"MiniCPM-o 5.5 checkpoint ({model_ref}): checking")
+    minicpm_serving.ensure_minicpm_checkpoint_local(
+        model_ref,
+        runtime.comfy_dir / "models",
+        token=token,
+        log=log,
+    )
+
+
 def prepare_zonos3_checkpoint(runtime) -> None:
     from h3_app.audio.serving.zonos3_client import Zonos3Server, ensure_zonos3_native_weights_local
     from h3_models import resolve_hf_token
@@ -303,6 +319,8 @@ def plan(
             steps.append(("AmphionLive checkpoint", lambda: prepare_amphionlive_checkpoint(runtime)))
         elif serving["backend"] == "fish_realtime1_mini":
             steps.append(("Fish Realtime1-Mini + S2-Pro checkpoints", lambda: prepare_fish_realtime_checkpoint(runtime)))
+        elif serving["backend"] == "minicpm_o":
+            steps.append(("MiniCPM-o 5.5 checkpoint", lambda: prepare_minicpm_checkpoint(runtime)))
         else:
             steps.append(("Haru checkpoint", lambda: prepare_haru_checkpoint(runtime)))
     if "zonos3" in groups and others:
