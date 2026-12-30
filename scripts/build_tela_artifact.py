@@ -34,12 +34,12 @@ if str(REPO_ROOT) not in sys.path:
 if modal.is_local():
     from h3_requirements import TELA_PATCH_ID, TELA_REF, TELA_REPO, TELA_VERSION
 else:
-    TELA_VERSION = "v0.6.1"
+    TELA_VERSION = "v0.6.2"
     TELA_REPO = "https://github.com/sfumato-ai/tela.git"
-    TELA_REF = "29c3e3c409b9ad035fcbc46abf983beafbc3ade6"
-    TELA_PATCH_ID = "serve-ref-grant-raii-v1"
+    TELA_REF = "b714e2419016fe2b7475c354fcfda447cc5d67bd"
+    TELA_PATCH_ID = "upstream-v0.6.2"
 
-DEFAULT_OUTPUT_RELPATH = f"vendor/tela/tela-{TELA_VERSION}-patched-sm120-linux-x86_64.tar.gz"
+DEFAULT_OUTPUT_RELPATH = f"vendor/tela/tela-{TELA_VERSION}-sm120-linux-x86_64.tar.gz"
 
 app = modal.App("h3-tela-artifact-builder")
 
@@ -137,8 +137,14 @@ def build_tela_tarball(repo_url: str, git_ref: str, version: str, patch_id: str)
     run(["git", "-C", str(src), "fetch", "--depth", "1", "origin", git_ref])
     run(["git", "-C", str(src), "checkout", "--detach", "FETCH_HEAD"])
 
+    serve_cuda_cpp = src / "native" / "apps" / "tela" / "serve_cuda.cpp"
     http_cpp = src / "native" / "apps" / "tela" / "serve" / "http.cpp"
-    http_cpp.write_text(_apply_ref_grant_patch_text(http_cpp.read_text(encoding="utf-8")), encoding="utf-8")
+    if serve_cuda_cpp.is_file() and "reserve_and_back(" in serve_cuda_cpp.read_text(encoding="utf-8"):
+        print("[tela-builder] Upstream serve_cuda.cpp already includes DecodedRefs::reserve_and_back; skipping legacy patch.", flush=True)
+    elif http_cpp.is_file():
+        http_cpp.write_text(_apply_ref_grant_patch_text(http_cpp.read_text(encoding="utf-8")), encoding="utf-8")
+    else:
+        raise RuntimeError(f"Neither {serve_cuda_cpp} (with reserve_and_back) nor {http_cpp} found.")
 
     # 1. Build patched FFmpeg 5.1 codec_gazer (`--ref-tokens codec`).
     cg_script = src / "scripts" / "build_codec_gazer.sh"

@@ -113,11 +113,14 @@ class CodecOpsdDefaultsAndPolicyTests(unittest.TestCase):
 
         spec = h3_models.MODEL_SPECS["codecopsd_ref2va_lora"]
         self.assertEqual(spec.repo_id, "HikariDawn/CodecOPSD-H3-Ref2VA")
-        self.assertEqual(spec.local_name, "codecopsd_minimax_h3_ref2va.safetensors")
+        self.assertEqual(spec.local_name, "codecopsd_minimax_h3_ref2va_v1.5.safetensors")
         self.assertIsNotNone(spec.revision)
         self.assertIsNotNone(spec.expected_sha256)
         self.assertIn("codecopsd_ref2va_lora", h3_models.LAZY_OPTIONAL_MODEL_KEYS)
         self.assertNotIn("codecopsd_ref2va_lora", h3_models.PRELOAD_MODEL_KEYS)
+        v1_spec = h3_models.MODEL_SPECS["codecopsd_ref2va_v1_lora"]
+        self.assertEqual(v1_spec.local_name, "codecopsd_minimax_h3_ref2va.safetensors")
+        self.assertIn("codecopsd_ref2va_v1_lora", h3_models.LAZY_OPTIONAL_MODEL_KEYS)
         self.assertEqual(h3_sources.CODECOPSD_REPO, "https://github.com/Kiteretsu77/CodecOPSD.git")
         self.assertTrue(h3_sources.CODECOPSD_REF)
         self.assertIn("imageio-ffmpeg==0.7.0", h3_requirements.INSTALL_CONSTRAINTS)

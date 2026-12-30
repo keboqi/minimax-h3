@@ -672,14 +672,23 @@ def generate(
         if use_tela:
             engine = tela_plan.server_key
             execution_snapshot.update(backend="tela", backend_mode=backend_mode)
-            execution_snapshot["settings"].update(
-                backend="tela",
-                backend_mode=backend_mode,
-                turbo_variant=prepared.selected_turbo,
-                latent_upscaler_model=prepared.latent_upscale_model_name,
-                video_vae_filename=engine.video_vae_decode or engine.video_vae,
-                attention_mode="Tela Spark FP4" if tela_plan.spark_on else "Tela Dense FP4",
-            )
+            tela_settings_updates: dict[str, Any] = {
+                "backend": "tela",
+                "backend_mode": backend_mode,
+                "turbo_variant": prepared.selected_turbo,
+                "latent_upscaler_model": prepared.latent_upscale_model_name,
+                "video_vae_filename": engine.video_vae_decode or engine.video_vae,
+                "attention_mode": "Tela Spark FP4" if tela_plan.spark_on else "Tela Dense FP4",
+            }
+            if prepared.effective_codecopsd:
+                v1_spec = MODEL_SPECS["codecopsd_ref2va_v1_lora"]
+                tela_settings_updates.update(
+                    codecopsd_lora=v1_spec.local_name,
+                    codecopsd_repo_id=v1_spec.repo_id,
+                    codecopsd_revision=v1_spec.revision,
+                    codecopsd_sha256=v1_spec.expected_sha256,
+                )
+            execution_snapshot["settings"].update(tela_settings_updates)
         else:
             _add_comfy_settings(execution_snapshot, request, prepared, runtime)
 

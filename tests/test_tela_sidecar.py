@@ -87,13 +87,13 @@ def test_official_fl2va_int8_catalog_and_tela_pins(tmp_path: Path) -> None:
     assert "official_fl2va_int8" in h3_models.LAZY_OPTIONAL_MODEL_KEYS
     assert "official_fl2va_int8" not in h3_models.PRELOAD_MODEL_KEYS
 
-    assert h3_requirements.TELA_VERSION == "v0.6.1"
-    assert h3_requirements.TELA_REF == "29c3e3c409b9ad035fcbc46abf983beafbc3ade6"
+    assert h3_requirements.TELA_VERSION == "v0.6.2"
+    assert h3_requirements.TELA_REF == "b714e2419016fe2b7475c354fcfda447cc5d67bd"
     assert h3_requirements.tela_release_url("linux-x86_64").endswith(
-        "releases/download/v0.6.1/tela-linux-x86_64.tar.gz"
+        "releases/download/v0.6.2/tela-linux-x86_64-cu134.tar.gz"
     )
     assert h3_requirements.tela_release_url("windows-x86_64").endswith(
-        "releases/download/v0.6.1/tela-windows-x86_64.zip"
+        "releases/download/v0.6.2/tela-windows-x86_64-cu134.zip"
     )
     assert len(h3_requirements.tela_fingerprint("linux-x86_64", mode="source")) == 64
 

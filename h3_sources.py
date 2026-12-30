@@ -23,11 +23,11 @@ SOL_REF = "930a4d6e432ff8b8ed5e30ff2f72519b92d69bdf"
 # The original Saganaki22 repository became unavailable. This public fork retains
 # the exact reviewed v0.6.2 commit, so the node code and graph contract stay fixed.
 SOL_REPO = "https://github.com/wildparky/ComfyUI-sol-attn.git"
-CRISPVAE_REF = "736134816dd42300172381d45b6526e58d0bdef1"
+CRISPVAE_REF = "d5081eaeb163af01731e9fee29011d79420e901a"  # v0.3.0: native comfy_kitchen INT8 ConvRot-256 + CoreModelPatcher
 CRISPVAE_REPO = "https://github.com/dheeai/ComfyUI-H3-CrispVAE.git"
 FACE_REFINE_REF = "9b4a7c13493272b2341d57d28739686a11f891e8"  # v1.1.3
 FACE_REFINE_REPO = "https://github.com/Carasibana/ComfyUI-H3-FaceRefine.git"
-SPECTRUM_REF = "7df883bb2361b7884ad789e97effd1dc37c8963a"  # v0.2.30: native PDD grids/layout compatibility
+SPECTRUM_REF = "578143d2021bc9b344a4f858d2a2121c824721b6"  # v0.2.31: INT8 no-dequant, history-device forecast, ER-SDE fix
 SPECTRUM_REPO = "https://github.com/xmarre/ComfyUI-Spectrum-MiniMax-H3.git"
 H3_ACCELERATOR_REF = "9ced63c0434fd7acb5f5c2f359185148824c9907"  # Residual Forecast + mixed-precision Ref-KV cache
 H3_ACCELERATOR_REPO = "https://github.com/skolastick/ComfyUI-MiniMaxH3-Accelerator.git"
@@ -46,5 +46,5 @@ UTILS3D_MOGE_REPO = "https://github.com/EasternJournalist/utils3d-moge.git"
 FLEX_GEMM_REF = "b2fadb29d41846c7981ade6801ffc689fae119cf"
 FLEX_GEMM_REPO = "https://github.com/JeffreyXiang/FlexGEMM.git"
 # CodecOPSD (research/non-commercial code license): standalone ComfyUI pack lives under comfyui/.
-CODECOPSD_REF = "c714689fb1eebf7ebde8302409fc18796b65e312"  # fix: keep ComfyUI layout cache
+CODECOPSD_REF = "2def493ed155260ed3340e5be4b9b963b2ea5efc"  # feat: v1.5 weight updates (all-rows LoRA + auto scope)
 CODECOPSD_REPO = "https://github.com/Kiteretsu77/CodecOPSD.git"

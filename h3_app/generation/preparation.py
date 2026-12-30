@@ -1002,7 +1002,8 @@ def prepare_h3(
             services.models.ensure_h3_veda_predictor(request.media.mode)
 
     if use_codecopsd:
-        codecopsd_spec = MODEL_SPECS["codecopsd_ref2va_lora"]
+        codecopsd_key = "codecopsd_ref2va_v1_lora" if use_tela_backend else "codecopsd_ref2va_lora"
+        codecopsd_spec = MODEL_SPECS[codecopsd_key]
         codecopsd_path = runtime.comfy_dir / "models" / codecopsd_spec.folder / codecopsd_spec.local_name
         if not services.models.model_file_is_ready(codecopsd_path):
             progress(0, desc="Downloading CodecOPSD Ref2VA LoRA")
@@ -1011,13 +1012,13 @@ def prepare_h3(
                 progress_status(
                     "Downloading CodecOPSD Ref2VA LoRA on first use",
                     started=started,
-                    detail="Rank-128 reference-row pruning adapter (~2.6 GB).",
+                    detail="Rank-128 token pruning adapter (~2.6 GB).",
                 ),
             )
-        if services.models.ensure_h3_codecopsd is not None:
+        if not use_tela_backend and services.models.ensure_h3_codecopsd is not None:
             services.models.ensure_h3_codecopsd()
         else:
-            services.models.ensure_model_keys(("codecopsd_ref2va_lora",))
+            services.models.ensure_model_keys((codecopsd_key,))
 
     silent_acting_lora_name: str | None = None
     if use_silent_acting:

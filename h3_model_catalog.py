@@ -57,7 +57,7 @@ IDEOGRAM46_REVISION = "d93b2476272e07ca999f8931ed950b7d8691c2ac"
 IDEOGRAM46_DMD2_REPO = "siraxe/FUSION_ideogram_4.6"
 IDEOGRAM46_DMD2_REVISION = "5d7278e833eb93a53bf3540aa25598399ad7cfa7"
 CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
-CODECOPSD_REF2VA_REVISION = "bbed8513c65d06008f07d4e6be7140eab86c6d41"
+CODECOPSD_REF2VA_REVISION = "c2b05dab44d17fa61c2d47e20b8b4490aec1a329"
 SILENT_ACTING_REPO = "garyswansrs/index_tts_2_vllm"
 SILENT_ACTING_REVISION = "246184f126c55c65d86a29fec0e17dcb8a32fbed"
 SENSENOVA_REALITA_REPO = "Comfy-Org/SenseNova-Realita"
@@ -631,8 +631,16 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "codecopsd_ref2va_lora": ModelSpec(
         CODECOPSD_REF2VA_REPO,
         "loras",
+        "codecopsd_minimax_h3_ref2va_v1.5.safetensors",
+        "CodecOPSD Ref2VA V1.5 · all-rows token pruning LoRA (rank 128)",
+        expected_sha256="37e9d10738adbb8706de10dffdc57af7324b413e34a58794c2ddf6036de7ea21",
+        revision=CODECOPSD_REF2VA_REVISION,
+    ),
+    "codecopsd_ref2va_v1_lora": ModelSpec(
+        CODECOPSD_REF2VA_REPO,
+        "loras",
         "codecopsd_minimax_h3_ref2va.safetensors",
-        "CodecOPSD Ref2VA · reference-row token pruning LoRA (rank 128)",
+        "CodecOPSD Ref2VA V1.0 · reference-row token pruning LoRA (Tela :ref)",
         expected_sha256="6836d3496613f806e2c3bd69b81e267c9f8741a0bb9ef24ad1ea3692ed1b79c8",
         revision=CODECOPSD_REF2VA_REVISION,
     ),
@@ -1825,6 +1833,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "veda_r2va",
     "semantic_bridge_v1",
     "codecopsd_ref2va_lora",
+    "codecopsd_ref2va_v1_lora",
     "silent_acting_lora",
     "singularity_v3_r32_lora",
     "official_fl2va_int8",

@@ -44,7 +44,7 @@ PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
-H3_AUDIO_T8_REF = "6e71cd62cdf9f83c4617049ad8140d123de0314b"  # v1.113.0
+H3_AUDIO_T8_REF = "59a6082e72bdf1bebf2a5a8b2d6fb5a44e90462a"  # v1.119.0
 
 # ComfyUI v0.50.0: retains native Kandinsky ImageSR 2.0 support (#18511),
 # comfy-kitchen 0.2.45, and comfyui-frontend-package 1.62.3; requires rebased Realita patch v3
@@ -66,7 +66,7 @@ NEMOTRON_IMAGE_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Nemotron-Image
 NEMOTRON_IMAGE_REF = "8f0d8e2d26814d815adbc1d93a3935e5faf417c7"
 # Kandinsky 6.0 Video SR standalone ComfyUI custom nodes (under comfyui/ subdirectory).
 KANDINSKY_VSR_REPO = "https://github.com/kandinskylab/kandinsky-video-sr.git"
-KANDINSKY_VSR_REF = "45594943c2929538392ca3bf6272621b6dc7740c"
+KANDINSKY_VSR_REF = "7bbb6024f9a06b34d40103fc11df562a96e2c03f"  # 0.2.0: Split KVAE + GGUF + tiling/NABLA fixes
 # Baidu Unlimited-SVG (DeepSeek-OCR / MoE) runs directly inside unified zero-transformers `h3-serve`.
 UNLIMITED_SVG_HF_REPO = "baidu/Unlimited-SVG"
 UNLIMITED_SVG_HF_REVISION = "b75458ab68df9088cbb3ad64db7ea59ac6d062d6"
@@ -650,7 +650,7 @@ def vidu_s3_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> li
 
 # AmphionLive-1.0 full-duplex speech server (optional Podcast Studio backend engine).
 # Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
-BASALT_VERSION = "v0.11.0"
+BASALT_VERSION = "v0.12.0"
 BASALT_REPO = "jesdga95/basalt"
 BASALT_READY_MARKER = "h3-basalt-ready.txt"
 BASALT_PYTHON = "3.12"
@@ -731,13 +731,13 @@ def basalt_venv_install_commands(
 
 
 # Sfumato Tela native C++/CUDA sidecar engine for MiniMax H3 on RTX PRO 6000 (sm_120).
-TELA_VERSION = "v0.6.1"
+TELA_VERSION = "v0.6.2"
 TELA_REPO = "https://github.com/sfumato-ai/tela.git"
-TELA_REF = "29c3e3c409b9ad035fcbc46abf983beafbc3ade6"
-TELA_PATCH_ID = "serve-ref-grant-raii-v1"
+TELA_REF = "b714e2419016fe2b7475c354fcfda447cc5d67bd"
+TELA_PATCH_ID = "upstream-v0.6.2"
 TELA_READY_MARKER = "h3-tela-ready.txt"
-TELA_BUNDLED_ARCHIVE_RELPATH = f"vendor/tela/tela-{TELA_VERSION}-patched-sm120-linux-x86_64.tar.gz"
-TELA_BUNDLED_ARCHIVE_SHA256 = "cef482deed93b0c224ba49d9345aa4b46fc2431eaaff5fdd35a04f35e8684e66"
+TELA_BUNDLED_ARCHIVE_RELPATH = f"vendor/tela/tela-{TELA_VERSION}-sm120-linux-x86_64.tar.gz"
+TELA_BUNDLED_ARCHIVE_SHA256 = "13c5e6c8c55d5aaad2f9ebe53e9923e72535b6598b2e204bc849375298a2d56e"
 
 
 def tela_platform_key(system_name: str | None = None, machine: str | None = None) -> str:
@@ -754,10 +754,10 @@ def tela_platform_key(system_name: str | None = None, machine: str | None = None
 
 
 def tela_release_url(platform_key: str | None = None, version: str = TELA_VERSION) -> str:
-    """GitHub release archive URL for the pinned Tela binary pack."""
+    """GitHub release archive URL for the pinned Tela binary pack (CUDA 13.4 build)."""
     key = platform_key or tela_platform_key()
     ext = "zip" if key.startswith("windows") else "tar.gz"
-    return f"https://github.com/sfumato-ai/tela/releases/download/{version}/tela-{key}.{ext}"
+    return f"https://github.com/sfumato-ai/tela/releases/download/{version}/tela-{key}-cu134.{ext}"
 
 
 def tela_fingerprint(

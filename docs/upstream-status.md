@@ -1,5 +1,71 @@
 # Upstream status
 
+## Component, Tela, and CodecOPSD V1.5 upgrades — 2026-12-30
+
+Checked 34 pinned Git sources, 29 PyPI packages, and 109 Hugging Face
+repositories (metadata in `.cache/upstream-audit-2026-12-30/`). ComfyUI
+`v0.50.0` (`comfy-kitchen==0.2.45`) remains the latest tagged release.
+
+### Implemented upgrades & adaptations
+
+- **CrispVAE (`ComfyUI-H3-CrispVAE`)** now pins **`v0.3.0`**
+  (`d5081eaeb163af01731e9fee29011d79420e901a`): native `comfy_kitchen` INT8
+  ConvRot-256 + `CoreModelPatcher` memory management for
+  `minimax_h3_crispvae_enc_int8_convrot.safetensors`.
+- **Spectrum MiniMax H3 (`ComfyUI-Spectrum-MiniMax-H3`)** now pins
+  **`v0.2.31`** (`578143d2021bc9b344a4f858d2a2121c824721b6`): samples INT8 base
+  weights without dequantizing them, assembles forecasts on the history device,
+  releases actual-forward capture references on return/interrupt, and restores
+  native ER-SDE acceleration on ComfyUI `v0.50.0`.
+- **CodecOPSD (`Kiteretsu77/CodecOPSD`) + V1.5 weights** now pin `2def493ed1`
+  and `HikariDawn/CodecOPSD-H3-Ref2VA` @ `c2b05dab44`. ComfyUI uses
+  **`codecopsd_minimax_h3_ref2va_v1.5.safetensors`** (2.66 GB, SHA-256 pinned,
+  all-rows LoRA auto-detected via `lora_scope="auto"`). Tela's `:ref` path
+  keeps **`codecopsd_minimax_h3_ref2va.safetensors`** (`codecopsd_ref2va_v1_lora`,
+  reference-rows LoRA) so Tela's ref-row-only adapter contract stays matched.
+- **Basalt** now pins **`v0.12.0`** (`BASALT_VERSION`; ships all three
+  configured release archives, ~7% faster Qwen4 decode, side-by-side LoRA /
+  control-vector serving, and Hy4.1-flash support).
+- **T8 Audio (`comfyui-minimax-h3-audio-T8`)** now pins **`v1.119.0`**
+  (`59a6082e72bdf1bebf2a5a8b2d6fb5a44e90462a`): retains the
+  `MiniMaxH3AudioConditioningT8` contract and bundles `MiniMaxH3SageLongGuardT8`.
+- **Kandinsky Video SR (`kandinskylab/kandinsky-video-sr`)** now pins
+  **`0.2.0`** (`7bbb6024f9a06b34d40103fc11df562a96e2c03f`): adds Split KVAE
+  (`vae_backend`/`low_vram_conv`), GGUF loader (`Kandinsky6SRGGUFLoader`), and
+  Split KVAE tiling / NABLA isolation fixes (`#14`).
+- **Tela (`sfumato-ai/tela`)** now pins **`v0.6.2`**
+  (`b714e2419016fe2b7475c354fcfda447cc5d67bd`, `TELA_PATCH_ID="upstream-v0.6.2"`):
+  upstreamed the RAII ref-grant fix (`DecodedRefs::reserve_and_back`, `#595`),
+  unified step-cache window planner, live-VRAM auto VAE decode budget,
+  decode-time downscale/VFR, and `cu134` release fallback URLs. Rebuilt and
+  verified the portable `sm_120` bundle
+  `vendor/tela/tela-v0.6.2-sm120-linux-x86_64.tar.gz` (Ubuntu 22.04 / glibc 2.35
+  clean-container verified, SHA-256 `13c5e6c8...a2d56e`) and removed the
+  retired `v0.6.1` archive.
+
+### Verification (local + temporary Nebius RTX PRO 6000 VM)
+
+- **Local unit tests:** 25/25 passed across `test_tela_sidecar.py`,
+  `test_llm_basalt.py`, and `test_modal_sources.py`, plus
+  `h3_requirements.selftest()`.
+- **RTX PRO 6000 GPU validation** (`computeinstance-e05yx865bpk4b891ca`,
+  deleted after verification):
+  - `setup_h3.py` provisioned all upgraded nodes cleanly; ComfyUI loaded all
+    2,553 nodes including `MiniMaxH3CrispVAELoader`, `SpectrumApplyMiniMaxH3`,
+    `CodecOPSDLoRA` (`lora_scope`), `MiniMaxH3AudioConditioningT8`,
+    `MiniMaxH3SageLongGuardT8`, `Kandinsky6SRVAELoader` (`vae_backend`,
+    `low_vram_conv`), and `Kandinsky6SRGGUFLoader`.
+  - **Basalt `v0.12.0`** downloaded, extracted, and launched cleanly.
+  - **Tela `v0.6.2` (`sm_120`)** rendered 512×512 49f T2VA (8-step TurboFusion)
+    in **7.7s** (821 KB MP4) and Ref2VA + CodecOPSD V1.0 `:ref` in **11.4s**
+    (231 KB MP4).
+  - **ComfyUI Spectrum `v0.2.31` + CrispVAE `v0.3.0`** (12-step INT8
+    non-dequant + native INT8 ConvRot-256 decode) succeeded in **20.0s**.
+  - **ComfyUI CodecOPSD V1.5 + CrispVAE `v0.3.0`** (8-step Ref2VA,
+    `codecopsd_minimax_h3_ref2va_v1.5.safetensors`, auto-resolved
+    `lora_scope="all"`, 65.1% token drop) succeeded in **48.3s** (0.605s/step
+    after init).
+
 ## Framework, component and LoRA upgrades — 2026-12-24
 
 Local setup and Modal share the following pins.

@@ -313,7 +313,10 @@ def tela_install_is_ready(tela_dir: Path, *, binary_override: str = "") -> bool:
 
 
 def apply_tela_serve_ref_grant_patch(source_root: Path) -> bool:
-    """Patch `native/apps/tela/serve/http.cpp` so `load_render_refs` runs outside `Grant::back`'s shared GateGuard."""
+    """Patch legacy `serve/http.cpp` if upstream lacks `DecodedRefs::reserve_and_back` (pre-v0.6.2)."""
+    serve_cuda_cpp = Path(source_root) / "native" / "apps" / "tela" / "serve_cuda.cpp"
+    if serve_cuda_cpp.is_file() and "reserve_and_back(" in serve_cuda_cpp.read_text(encoding="utf-8"):
+        return False
     http_cpp = Path(source_root) / "native" / "apps" / "tela" / "serve" / "http.cpp"
     text = http_cpp.read_text(encoding="utf-8")
     patched_marker = "LoadedRefs loaded = load_render_refs(eager_refs, job.frames, ref_fps);"
@@ -1051,7 +1054,7 @@ def resolve_effective_execution(
         loras.append({
             "role": "Ref pruning",
             "label": "CodecOPSD Ref2VA",
-            "file": MODEL_SPECS["codecopsd_ref2va_lora"].local_name,
+            "file": MODEL_SPECS["codecopsd_ref2va_v1_lora"].local_name,
             "overridden": False,
         })
     silent_strength = float(getattr(request.sampling, "silent_acting_strength", 0.0) or 0.0)
@@ -1683,7 +1686,7 @@ def build_tela_render_plan(
         and not (prepared.context_windows and prepared.refs_v)
     )
     if allow_codecopsd:
-        codec_name = MODEL_SPECS["codecopsd_ref2va_lora"].local_name
+        codec_name = MODEL_SPECS["codecopsd_ref2va_v1_lora"].local_name
         loras.append(f"{codec_name}:1.0:ref")
 
     result_format = normalize_result_format(request.output.result_format)
