@@ -79,6 +79,9 @@
     },
     inspectorOpen: {catalog: true, stage: true, table: true},
     stageZoom: "fit",
+    stageBgByKind: {image: "dark", layered: "grid", svg: "light"},
+    stageRate: 1,
+    stageLoop: false,
     counts: {Video: 0, Image: 0, Audio: 0}, view: "browse", compareZoom: "fit", diffOnly: false,
     items: [], selected: null, item: null, tab: "details", stage: "audio", batch: null,
     pair: {kind: null, a: null, b: null}, pairMessage: null,
@@ -169,6 +172,190 @@
     }
   };
 
+  const formatClock = (seconds) => {
+    const s = Number(seconds);
+    if (!Number.isFinite(s) || s < 0) return "0:00";
+    const whole = Math.floor(s);
+    const hrs = Math.floor(whole / 3600);
+    const mins = Math.floor((whole % 3600) / 60);
+    const secs = whole % 60;
+    return hrs > 0
+      ? `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`
+      : `${mins}:${String(secs).padStart(2, "0")}`;
+  };
+
+  let stagePan = {x: 0, y: 0};
+  const applyStagePan = () => {
+    const mount = $("stage-hero-mount");
+    if (!mount) return;
+    mount.style.setProperty("--pan-x", `${Math.round(stagePan.x)}px`);
+    mount.style.setProperty("--pan-y", `${Math.round(stagePan.y)}px`);
+  };
+  const resetStagePan = () => {
+    stagePan = {x: 0, y: 0};
+    applyStagePan();
+  };
+
+  const resolveStageMediaKind = () => {
+    const item = app.item;
+    if (!item) {
+      const listed = app.items.find((it) => it.path === app.selected);
+      if (!listed) return "empty";
+      const m = listed.mode || app.mode;
+      if (m === "Video") return "video";
+      if (m === "Audio") return "audio";
+      if (listed.svg) return "svg";
+      if (listed.layered) return "layered";
+      return "image";
+    }
+    const views = item.views || {};
+    if (views.dub) return "dub";
+    if (views.soundstage || views.stage) return "soundstage";
+    if (item.mode === "Video") return "video";
+    if (item.mode === "Audio") return "audio";
+    if (item.svg) return "svg";
+    if (item.layered) return "layered";
+    return "image";
+  };
+
+  const STAGE_KIND_LABELS = {
+    image: "Image",
+    layered: "Layered",
+    svg: "Vector SVG",
+    video: "Video",
+    audio: "Audio",
+    dub: "Dubbing",
+    soundstage: "Soundstage",
+  };
+
+  const syncStagePlaybackProps = () => {
+    const media = $("preview")?.querySelector("video, audio");
+    if (!media) return;
+    try { media.playbackRate = app.stageRate || 1; } catch { /* Unsupported rate. */ }
+    media.loop = Boolean(app.stageLoop);
+  };
+
+  const applyStageMediaAdaptation = () => {
+    const mount = $("stage-hero-mount");
+    if (!mount) return;
+    const kind = resolveStageMediaKind();
+    const isImageLike = kind === "image" || kind === "layered" || kind === "svg";
+    const isTimeMedia = kind === "video" || kind === "audio";
+    const item = app.item;
+    const views = item?.views || {};
+    const showStageVideo = Boolean(views.stage) && (!views.switch || app.stage === "video");
+
+    mount.dataset.mediaKind = kind;
+    mount.dataset.stageMode = kind === "soundstage" ? (showStageVideo ? "video" : "audio") : "";
+    mount.dataset.zoom = isImageLike ? app.stageZoom : "fit";
+    const bg = isImageLike ? (app.stageBgByKind[kind] || "dark") : "";
+    mount.dataset.stageBg = bg;
+
+    const badge = $("stage-kind-badge");
+    if (badge) {
+      badge.hidden = kind === "empty";
+      badge.dataset.kind = kind;
+      badge.textContent = STAGE_KIND_LABELS[kind] || "";
+    }
+    if ($("stage-zoom-group")) $("stage-zoom-group").hidden = !isImageLike;
+    if ($("stage-bg-group")) {
+      $("stage-bg-group").hidden = !isImageLike;
+      for (const btn of $("stage-bg-group").querySelectorAll("button[data-stage-bg]")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.stageBg === bg));
+      }
+    }
+    if ($("stage-playback-group")) {
+      $("stage-playback-group").hidden = !isTimeMedia;
+      for (const btn of $("stage-rate-group")?.querySelectorAll("button[data-stage-rate]") || []) {
+        btn.setAttribute("aria-pressed", String(Number(btn.dataset.stageRate) === Number(app.stageRate)));
+      }
+      if ($("stage-loop-toggle")) {
+        $("stage-loop-toggle").setAttribute("aria-pressed", String(Boolean(app.stageLoop)));
+      }
+    }
+    if ($("stage-open-layers")) $("stage-open-layers").hidden = !(kind === "layered" && !isRemote() && item?.layered);
+    if ($("stage-open-svg")) $("stage-open-svg").hidden = !(kind === "svg" && item?.svg);
+    if ($("stage-fullscreen")) $("stage-fullscreen").hidden = kind === "empty" || kind === "audio";
+    if ($("stage-audio-deck")) $("stage-audio-deck").hidden = !(kind === "audio" && app.layout === "stage" && item);
+
+    const hint = $("stage-keys-hint");
+    if (hint) {
+      hint.textContent = isImageLike
+        ? "←/→ Step · Dbl-click Zoom · Drag pan at 200% · S Star · E Enhance · F Fullscreen"
+        : isTimeMedia
+          ? "←/→ Step · Space Play/Pause · S Star · E Enhance · F Fullscreen"
+          : (kind === "dub" || kind === "soundstage")
+            ? "←/→ Step · Click cues or timeline to seek · S Star · F Fullscreen"
+            : "←/→ Step · S Star · E Enhance · F Fullscreen";
+    }
+    syncStagePlaybackProps();
+  };
+
+  const renderStageAudioDeck = () => {
+    const deck = $("stage-audio-deck");
+    const wave = $("stage-audio-wave");
+    const item = app.item;
+    if (!deck || !wave || !item || resolveStageMediaKind() !== "audio") return;
+    const ext = (item.name.split(".").pop() || "AUDIO").toUpperCase();
+    $("stage-audio-format").textContent = ext;
+    $("stage-audio-title").textContent = item.name;
+    const eng = item.summary?.engine || parseCardMeta(item).engine || "";
+    $("stage-audio-engine").hidden = !eng;
+    $("stage-audio-engine").textContent = eng;
+    const sz = item.summary?.file_size || "";
+    $("stage-audio-size").hidden = !sz;
+    $("stage-audio-size").textContent = sz;
+    const prompt = String(item.prompt || "").trim();
+    $("stage-audio-prompt").hidden = !prompt;
+    $("stage-audio-prompt").textContent = prompt;
+    $("stage-audio-clock").textContent = "0:00 / 0:00";
+    wave.dataset.playing = "false";
+    wave.setAttribute("aria-valuenow", "0");
+
+    // Deterministic silhouette per track so each audio file has a distinct waveform signature.
+    let hash = 2166136261;
+    for (let i = 0; i < item.name.length; i++) {
+      hash ^= item.name.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const barCount = 40;
+    const bars = [];
+    for (let i = 0; i < barCount; i++) {
+      hash = Math.imul(hash ^ (i * 2654435761), 1597334677);
+      const norm = ((hash >>> 0) % 1000) / 1000;
+      const env = Math.sin(((i + 0.5) / barCount) * Math.PI);
+      const pct = Math.round(18 + (0.28 + 0.72 * env) * (0.25 + 0.75 * norm) * 78);
+      const bar = h("span", {class: "stage-audio-bar"});
+      bar.style.setProperty("--h", `${pct}%`);
+      bar.style.setProperty("--d", `${(i % 7) * 90}ms`);
+      bars.push(bar);
+    }
+    wave.replaceChildren(...bars);
+  };
+
+  const updateStageAudioProgress = (audio) => {
+    const wave = $("stage-audio-wave");
+    if (!wave || !audio) return;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+    const cur = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const ratio = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
+    const playing = !audio.paused && !audio.ended;
+    wave.dataset.playing = String(playing);
+    wave.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    if ($("stage-audio-clock")) {
+      $("stage-audio-clock").textContent = `${formatClock(cur)} / ${dur > 0 ? formatClock(dur) : "0:00"}`;
+    }
+    const bars = wave.children;
+    const lit = Math.round(ratio * bars.length);
+    for (let i = 0; i < bars.length; i++) {
+      bars[i].classList.toggle("played", i < lit);
+    }
+    if (dur > 0 && $("stage-meta-pill") && resolveStageMediaKind() === "audio") {
+      $("stage-meta-pill").hidden = false;
+      $("stage-meta-pill").textContent = formatClock(dur);
+    }
+  };
+
   const mountPreviewForLayout = () => {
     const inStage = app.layout === "stage" && app.view !== "compare" && !app.batch;
     const target = inStage ? $("stage-hero-mount") : $("inspector-preview-slot");
@@ -181,6 +368,15 @@
       if (views) target.append(views);
     }
     if ($("stage-empty")) $("stage-empty").hidden = Boolean(app.item || app.selected);
+    applyStageMediaAdaptation();
+  };
+
+  const openOnStage = (item) => {
+    if (!item || app.view === "batch") return;
+    const itemMode = item.mode || app.mode;
+    if (app.batch) app.batch = null;
+    select(item.path, {itemMode});
+    setLayout("stage");
   };
 
   const syncWorkspaceChrome = () => {
@@ -234,6 +430,7 @@
     mountPreviewForLayout();
     applyInspectorWidth(app.splitWidths[app.layout]);
     renderStageHeader();
+    applyStageMediaAdaptation();
 
     const hasPair = Boolean(app.pair.a || app.pair.b);
     $("compare-dock").hidden = isCompare || isBatch || isStage || !hasPair;
@@ -246,9 +443,6 @@
       densityBtn.setAttribute("aria-pressed", String(compact));
       densityBtn.textContent = compact ? "Compact" : "Comfort";
       $("grid").dataset.density = app.density;
-    }
-    if ($("stage-hero-mount")) {
-      $("stage-hero-mount").dataset.zoom = app.stageZoom;
     }
     for (const btn of $("stage-zoom-group")?.querySelectorAll("button[data-stage-zoom]") || []) {
       btn.setAttribute("aria-pressed", String(btn.dataset.stageZoom === app.stageZoom));
@@ -369,6 +563,9 @@
         renderSelection();
         syncWorkspaceChrome();
       },
+      ondblclick: () => {
+        if (!app.batch) openOnStage(item);
+      },
     }, thumb, h("span", {class: "label"},
       h("span", {class: "name", text: item.name}),
       h("span", {class: "meta", text: meta})));
@@ -463,6 +660,14 @@
       pill.hidden = !eng;
       pill.textContent = eng;
     }
+    const metaPill = $("stage-meta-pill");
+    if (metaPill) {
+      const specFallback = activeEntry?.specs || "";
+      if (!metaPill.dataset.liveFor || metaPill.dataset.liveFor !== (activeEntry?.path || "")) {
+        metaPill.textContent = specFallback;
+        metaPill.hidden = !specFallback;
+      }
+    }
     const cmpBtn = $("stage-open-compare");
     if (cmpBtn) {
       const readyPair = Boolean(app.pair.a && app.pair.b);
@@ -492,9 +697,21 @@
       const isA = app.pair.a?.path === item.path;
       const isB = app.pair.b?.path === item.path;
       const thumbNode = item.thumb
-        ? h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb})
-        : h("span", {class: "strip-wav", text: itemMode === "Audio" ? "AUDIO" : itemMode});
+        ? h("img", {
+            loading: "lazy", decoding: "async", alt: "", src: item.thumb,
+            onerror: itemMode === "Audio"
+              ? (e) => e.currentTarget.replaceWith(h("span", {class: "strip-wav", innerHTML: AUDIO_WAVE_SVG}))
+              : undefined,
+          })
+        : (itemMode === "Audio"
+            ? h("span", {class: "strip-wav", innerHTML: AUDIO_WAVE_SVG})
+            : h("span", {class: "strip-wav", text: itemMode}));
       const thumbWrap = h("div", {class: "strip-thumb"}, thumbNode);
+      const shortKind = {Image: "IMG", Video: "VID", Audio: "AUD"}[itemMode] || itemMode.slice(0, 3).toUpperCase();
+      const kindTag = item.svg ? "SVG" : item.layered ? "LAY" : (app.mode === "All" ? shortKind : "");
+      if (kindTag) {
+        thumbWrap.append(h("span", {class: "strip-kind", text: kindTag}));
+      }
       if (item.favorite) {
         thumbWrap.append(h("span", {class: "strip-star", "aria-hidden": "true", innerHTML: STAR_SVG}));
       }
@@ -561,11 +778,6 @@
       if (isA) badges.append(h("span", {class: "table-badge accent", text: "Slot A"}));
       if (isB) badges.append(h("span", {class: "table-badge slot-b", text: "Slot B"}));
 
-      const thumbBox = h("div", {class: "table-thumb"},
-        item.thumb
-          ? h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb})
-          : h("span", {class: "table-wav", text: itemMode === "Audio" ? "WAV" : itemMode.slice(0, 3).toUpperCase()}));
-
       const openRow = () => {
         if (app.view === "batch") {
           if (!app.batch) app.batch = new Map();
@@ -585,6 +797,14 @@
         select(item.path, {itemMode});
         syncWorkspaceChrome();
       };
+
+      const thumbBox = h("div", {
+        class: "table-thumb",
+        onclick: openRow,
+      },
+        item.thumb
+          ? h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb})
+          : h("span", {class: "table-wav", text: itemMode === "Audio" ? "WAV" : (itemMode === "Image" ? "IMG" : itemMode.slice(0, 3).toUpperCase())}));
 
       const starBtn = manageable && h("button", {
         type: "button", class: "table-star-btn",
@@ -616,8 +836,7 @@
           title: `Screen ${item.name} on Stage`,
           onclick: (event) => {
             event.stopPropagation();
-            select(item.path, {itemMode});
-            setLayout("stage");
+            openOnStage(item);
           },
         }));
 
@@ -625,6 +844,12 @@
         "data-path": item.path,
         "data-selected": String(isSelected),
         "data-checked": String(isChecked),
+        ondblclick: (event) => {
+          if (app.view === "batch") return;
+          if (event.target.closest(".col-sel, .table-row-actions, input")) return;
+          event.preventDefault();
+          openOnStage(item);
+        },
       },
       h("td", {class: "col-sel"}, checkbox),
       h("td", {class: "col-asset"},
@@ -902,25 +1127,69 @@
     }
     const preview = $("preview");
     preview.replaceChildren();
+    resetStagePan();
+    const metaPill = $("stage-meta-pill");
+    if (metaPill) {
+      metaPill.dataset.liveFor = "";
+    }
     if (!dub && !showStage) {
       const node = item.mode === "Image" ? h("img", {alt: item.name})
         : item.mode === "Audio" ? h("audio", {controls: true, preload: "metadata"})
           : h("video", {controls: true, preload: "metadata", playsInline: true});
       node.src = item.url;
-      if (item.mode === "Image" && item.svg) {
-        node.dataset.svg = "true";
-        node.title = "Click to open fullscreen & zoom";
-        node.addEventListener("click", () => openSvgViewer({url: item.url, title: item.name, live: false}));
+      if (item.mode === "Image") {
+        node.addEventListener("load", () => {
+          if (app.item?.path !== item.path || !metaPill) return;
+          if (node.naturalWidth && node.naturalHeight) {
+            metaPill.dataset.liveFor = item.path;
+            metaPill.textContent = `${node.naturalWidth} × ${node.naturalHeight}`;
+            metaPill.hidden = false;
+          }
+        });
+        if (item.svg) {
+          node.dataset.svg = "true";
+          node.title = "Click to open fullscreen & zoom";
+          node.addEventListener("click", () => openSvgViewer({url: item.url, title: item.name, live: false}));
+        } else {
+          node.addEventListener("dblclick", () => {
+            if (app.layout !== "stage") return;
+            app.stageZoom = app.stageZoom === "200" ? "fit" : "200";
+            resetStagePan();
+            syncWorkspaceChrome();
+          });
+        }
+      } else if (item.mode === "Video") {
+        node.addEventListener("loadedmetadata", () => {
+          if (app.item?.path !== item.path || !metaPill) return;
+          const parts = [];
+          if (node.videoWidth && node.videoHeight) parts.push(`${node.videoWidth} × ${node.videoHeight}`);
+          if (Number.isFinite(node.duration) && node.duration > 0) parts.push(formatClock(node.duration));
+          if (parts.length) {
+            metaPill.dataset.liveFor = item.path;
+            metaPill.textContent = parts.join(" · ");
+            metaPill.hidden = false;
+          }
+        });
+      } else if (item.mode === "Audio") {
+        for (const ev of ["loadedmetadata", "timeupdate", "play", "pause", "ended", "seeked"]) {
+          node.addEventListener(ev, () => {
+            if (app.item?.path === item.path) updateStageAudioProgress(node);
+          });
+        }
       }
       preview.append(node);
     }
     const holder = $("views");
     holder.replaceChildren();
+    renderStageAudioDeck();
+    applyStageMediaAdaptation();
     const mount = (html, bind) => {
       if (!html) return;
       const box = h("div", {class: "view", innerHTML: html});
       holder.append(box);
-      if (bind && app.results) bind(box);
+      if (bind && app.results) {
+        try { bind(box); } catch { /* Non-fatal view binding failure. */ }
+      }
     };
     if (dub) mount(views.dub, app.results?.bindPlayer);
     if (showStage) mount(views.stage, app.results?.bindStage);
@@ -2068,7 +2337,79 @@
       const btn = event.target.closest("button[data-stage-zoom]");
       if (!btn) return;
       app.stageZoom = btn.dataset.stageZoom;
+      resetStagePan();
       syncWorkspaceChrome();
+    });
+    $("stage-bg-group")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-stage-bg]");
+      if (!btn) return;
+      const kind = resolveStageMediaKind();
+      if (kind === "image" || kind === "layered" || kind === "svg") {
+        app.stageBgByKind[kind] = btn.dataset.stageBg;
+        applyStageMediaAdaptation();
+      }
+    });
+    $("stage-rate-group")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-stage-rate]");
+      if (!btn) return;
+      app.stageRate = Number(btn.dataset.stageRate) || 1;
+      applyStageMediaAdaptation();
+    });
+    $("stage-loop-toggle")?.addEventListener("click", () => {
+      app.stageLoop = !app.stageLoop;
+      applyStageMediaAdaptation();
+    });
+    $("stage-open-layers")?.addEventListener("click", () => $("layers-open")?.click());
+    $("stage-open-svg")?.addEventListener("click", () => $("svg-fullscreen")?.click());
+
+    // Stage 200% zoom drag-to-pan on image well
+    const stageWell = $("stage-well");
+    if (stageWell) {
+      let panDrag = null;
+      stageWell.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || app.layout !== "stage" || app.stageZoom !== "200") return;
+        const kind = resolveStageMediaKind();
+        if (kind !== "image" && kind !== "layered" && kind !== "svg") return;
+        panDrag = {x: event.clientX, y: event.clientY, startX: stagePan.x, startY: stagePan.y};
+        $("stage-hero-mount")?.classList.add("is-panning");
+        stageWell.setPointerCapture(event.pointerId);
+      });
+      stageWell.addEventListener("pointermove", (event) => {
+        if (!panDrag) return;
+        stagePan = {
+          x: Math.max(-420, Math.min(420, panDrag.startX + (event.clientX - panDrag.x))),
+          y: Math.max(-320, Math.min(320, panDrag.startY + (event.clientY - panDrag.y))),
+        };
+        applyStagePan();
+      });
+      const endPan = (event) => {
+        if (!panDrag) return;
+        panDrag = null;
+        $("stage-hero-mount")?.classList.remove("is-panning");
+        if (stageWell.hasPointerCapture(event.pointerId)) stageWell.releasePointerCapture(event.pointerId);
+      };
+      stageWell.addEventListener("pointerup", endPan);
+      stageWell.addEventListener("pointercancel", endPan);
+    }
+
+    // Audio Studio Deck click/keyboard seek on waveform
+    const audioWave = $("stage-audio-wave");
+    const seekAudioRatio = (ratio) => {
+      const audio = $("preview")?.querySelector("audio");
+      if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+      audio.currentTime = Math.min(audio.duration, Math.max(0, ratio * audio.duration));
+      updateStageAudioProgress(audio);
+    };
+    audioWave?.addEventListener("click", (event) => {
+      const rect = audioWave.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      seekAudioRatio((event.clientX - rect.left) / rect.width);
+    });
+    audioWave?.addEventListener("keydown", (event) => {
+      const audio = $("preview")?.querySelector("audio");
+      if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+      if (event.key === "ArrowRight") { event.preventDefault(); seekAudioRatio((audio.currentTime + 5) / audio.duration); }
+      else if (event.key === "ArrowLeft") { event.preventDefault(); seekAudioRatio((audio.currentTime - 5) / audio.duration); }
     });
     $("stage-open-compare")?.addEventListener("click", () => {
       if (app.pair.a && app.pair.b && !$("compare-view").children.length) compare();
@@ -2159,7 +2500,14 @@
       if (app.layout === "stage" && app.view === "browse") {
         if (event.key === "ArrowLeft") { event.preventDefault(); stepStage(-1); }
         else if (event.key === "ArrowRight") { event.preventDefault(); stepStage(1); }
-        else if (event.key.toLowerCase() === "s" && app.item && canManage()) {
+        else if (event.key === " " && tag !== "BUTTON" && tag !== "A") {
+          const media = $("preview")?.querySelector("video, audio");
+          if (media) {
+            event.preventDefault();
+            if (media.paused) media.play().catch(() => {});
+            else media.pause();
+          }
+        } else if (event.key.toLowerCase() === "s" && app.item && canManage()) {
           event.preventDefault();
           annotate({favorite: !app.item.favorite});
         } else if (event.key.toLowerCase() === "e" && !$("tab-enhance").hidden) {
@@ -2168,7 +2516,7 @@
           app.tab = "enhance";
           renderTabs();
           syncWorkspaceChrome();
-        } else if (event.key.toLowerCase() === "f") {
+        } else if (event.key.toLowerCase() === "f" && !$("stage-fullscreen")?.hidden) {
           event.preventDefault();
           $("stage-fullscreen")?.click();
         }

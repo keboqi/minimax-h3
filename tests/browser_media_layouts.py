@@ -15,11 +15,29 @@ from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
 from h3_app.jobs import JOBS
+from h3_app.layered_images import create_layer_project
 from h3_app.provenance import write_snapshot
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.media.page import MediaPageServices, MediaPageState, install_media_page
 from tests.browser_media_redesign import StoreBackedFakeIndex
 from tests.test_media_page import FakeController
+
+
+def _tiny_wav_bytes() -> bytes:
+    """Valid 0.25s silent 8kHz mono PCM WAV for real <audio> metadata loading."""
+    import struct
+
+    sr, dur_samples = 8000, 2000
+    data = b"\x00\x00" * dur_samples
+    return (
+        b"RIFF"
+        + struct.pack("<I", 36 + len(data))
+        + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, 1, sr, sr * 2, 2, 16)
+        + b"data"
+        + struct.pack("<I", len(data))
+        + data
+    )
 
 
 def _seed_items(controller: FakeController, store: WorkspaceStore, count: int = 60) -> None:
@@ -333,13 +351,191 @@ def run() -> None:
             assert 660 <= frame_h <= 960, f"Framed media iframe stretched instead of viewport-locking: {frame_h}px"
             framed.close()
 
-            # 8. Mobile (390x844) zero horizontal overflow across all 3 layouts
+            # 8. Double-click in Catalog and Table switches directly to Stage layout
+            page.locator("#grid .card").filter(has_text="take_035.png").locator(".card-main").dblclick()
+            expect(page.locator("#stage-workspace")).to_be_visible()
+            expect(page.locator("#item-name")).to_have_text("take_035.png")
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-media-kind", "image")
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-stage-bg", "dark")
+            expect(page.locator("#stage-meta-pill")).to_contain_text("240 × 135")
+            expect(page.locator("#stage-zoom-group")).to_be_visible()
+            expect(page.locator("#stage-bg-group")).to_be_visible()
+            expect(page.locator("#stage-playback-group")).to_be_hidden()
+
+            # Backdrop toggle (Grid / Light) + double-click image to zoom 200% + drag pan
+            page.locator('#stage-bg-group button[data-stage-bg="grid"]').click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-stage-bg", "grid")
+            page.locator("#stage-hero-mount #preview img").dblclick()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-zoom", "200")
+            well_box = page.locator("#stage-well").bounding_box()
+            assert well_box is not None
+            cx, cy = well_box["x"] + well_box["width"] / 2, well_box["y"] + well_box["height"] / 2
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.mouse.move(cx + 60, cy + 35, steps=4)
+            page.mouse.up()
+            pan_x = page.evaluate("getComputedStyle(document.getElementById('stage-hero-mount')).getPropertyValue('--pan-x').trim()")
+            assert pan_x not in ("", "0px"), f"Expected non-zero pan-x after dragging zoomed image, got {pan_x!r}"
+            page.locator("#stage-zoom-fit").click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-zoom", "fit")
+
+            # Switch to Table -> double-click checkbox must NOT jump to Stage; double-click specs cell DOES
+            page.keyboard.press("3")
+            expect(page.locator("#table-view")).to_be_visible()
+            row_60_dbl = page.locator("#table-body tr").filter(has_text="take_060.png")
+            row_60_dbl.locator("td.col-sel input").dblclick()
+            expect(page.locator("#table-view")).to_be_visible()
+            row_60_dbl.locator("td.col-specs").dblclick()
+            expect(page.locator("#stage-workspace")).to_be_visible()
+            expect(page.locator("#item-name")).to_have_text("take_060.png")
+
+            # 9. Media-type-specific Stage adaptations: SVG, Layered PNG, Video, Audio, Dub & Soundstage
+            svg_path = controller.add("Image", "diagram_blueprint.svg")
+            svg_path.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 120">'
+                '<rect x="10" y="10" width="180" height="100" fill="none" stroke="#111" stroke-width="4"/></svg>',
+                encoding="utf-8",
+            )
+            layered_path = controller.add("Image", "layered_plate.png")
+            Image.new("RGBA", (320, 180), (0, 128, 128, 180)).save(layered_path)
+            Image.new("RGB", (80, 45), "teal").save(controller.root / "layered_plate.webp")
+            plate_layer = root / "stage_plate_layer.png"
+            Image.new("RGBA", (320, 180), (255, 160, 0, 180)).save(plate_layer)
+            create_layer_project(layered_path, [plate_layer], (320, 180))
+
+            vid_path = controller.add("Video", "hero_clip.mp4", data=b"\x00\x00\x00\x18ftypmp42")
+            Image.new("RGB", (80, 45), "navy").save(controller.root / "hero_clip.webp")
+            aud_path = controller.add("Audio", "ambient_score.wav", data=_tiny_wav_bytes())
+            write_snapshot(aud_path, {
+                "family": "Soundstage",
+                "prompt": "Warm analog synthesizer pads with rain ambience.",
+            })
+            store.index_assets([
+                (svg_path, "Image", {"family": "Unlimited-SVG", "_media": {"family": "Unlimited-SVG", "registered_ns": 9_000_001}}),
+                (layered_path, "Image", {"family": "Ming-Image", "_media": {"family": "Ming-Image", "registered_ns": 9_000_002}}),
+                (vid_path, "Video", {"family": "MiniMax H3", "resolution": "1280x720", "fps": 24, "_media": {"family": "MiniMax H3", "registered_ns": 9_000_003}}),
+                (aud_path, "Audio", {"family": "Soundstage", "_media": {"family": "Soundstage", "size": 4044, "registered_ns": 9_000_004}}),
+            ])
+            page.locator("#refresh").click()
+            expect(page.locator("#stage-filmstrip-items .strip-card").filter(has_text="diagram_blueprint.svg")).to_be_visible()
+
+            # SVG in Stage: defaults to light backdrop, shows Zoom viewer button
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="diagram_blueprint.svg").click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-media-kind", "svg")
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-stage-bg", "light")
+            expect(page.locator("#stage-open-svg")).to_be_visible()
+            expect(page.locator("#stage-kind-badge")).to_have_text("Vector SVG")
+
+            # Layered PNG in Stage: defaults to transparency grid backdrop, shows Layers button
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="layered_plate.png").click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-media-kind", "layered")
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-stage-bg", "grid")
+            expect(page.locator("#stage-open-layers")).to_be_visible()
+
+            # Video in Stage: hides zoom/backdrop, shows playback speed & loop and updates <video>
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="hero_clip.mp4").click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-media-kind", "video")
+            expect(page.locator("#stage-zoom-group")).to_be_hidden()
+            expect(page.locator("#stage-bg-group")).to_be_hidden()
+            expect(page.locator("#stage-playback-group")).to_be_visible()
+            page.locator('#stage-rate-group button[data-stage-rate="1.5"]').click()
+            page.locator("#stage-loop-toggle").click()
+            vid_props = page.evaluate("""() => {
+                const v = document.querySelector('#preview video');
+                return {rate: v.playbackRate, loop: v.loop};
+            }""")
+            assert vid_props == {"rate": 1.5, "loop": True}, vid_props
+
+            # Audio in Stage: dedicated Audio Studio Deck with 40 waveform bars, format badge, playback controls, no fullscreen button
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="ambient_score.wav").click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-media-kind", "audio")
+            expect(page.locator("#stage-audio-deck")).to_be_visible()
+            expect(page.locator("#stage-audio-format")).to_have_text("WAV")
+            expect(page.locator("#stage-audio-prompt")).to_contain_text("Warm analog synthesizer")
+            expect(page.locator("#stage-audio-wave .stage-audio-bar")).to_have_count(40)
+            expect(page.locator("#stage-playback-group")).to_be_visible()
+            expect(page.locator("#stage-fullscreen")).to_be_hidden()
+
+            # Dubbing & Soundstage rich views adapt to 2-column grid on wide Stage
+            dub_html = (
+                '<div class="h3-dub-player" data-duration="12">'
+                '<div class="h3-dub-player-screen"><video data-picture muted playsinline></video>'
+                '<div class="h3-dub-player-caption"><span data-caption-translation></span><span data-caption-source></span></div></div>'
+                '<audio data-voice></audio>'
+                '<div class="h3-dub-player-transport">'
+                '<button type="button" data-play>Play</button>'
+                '<input type="range" data-seek min="0" max="12" value="0">'
+                '<span class="h3-dub-player-time" data-time>0:00 / 0:12</span>'
+                '</div>'
+                '<div class="h3-dub-player-options">'
+                '<label class="h3-dub-player-select"><select data-subtitles><option value="both" selected>Both</option></select></label>'
+                '</div>'
+                '<p class="h3-dub-player-note" data-state></p>'
+                '<ul class="h3-dub-player-cues" data-cues>'
+                '<li data-start="0" data-end="4" data-shown-start="0" data-shown-end="4">'
+                '<span class="h3-dub-cue-translation">Line 1</span></li>'
+                '</ul>'
+                '</div>'
+            )
+            def mock_dub_item(req):
+                resp = client.get(
+                    "/media/api/item",
+                    params=parse_qs(urlsplit(req.request.url).query, keep_blank_values=True),
+                    headers=dict(req.request.headers),
+                )
+                data = resp.json()
+                data["views"] = {"dub": dub_html, "stage": "", "soundstage": "", "switch": False}
+                req.fulfill(status=200, json=data)
+
+            page.route("**/media/api/item?*", mock_dub_item, times=1)
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="hero_clip.mp4").click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-media-kind", "dub")
+            expect(page.locator("#stage-zoom-group")).to_be_hidden()
+            dub_cols = page.evaluate("getComputedStyle(document.querySelector('#views .h3-dub-player')).gridTemplateColumns.trim().split(/\\s+/).length")
+            assert dub_cols == 2, f"Expected 2-column wide Stage layout for Dubbing player, got {dub_cols}"
+
+            # Soundstage mix with switchable illustrated video adapts compact audio -> 2-col video+subtitles
+            ss_stage_html = (
+                '<div class="h3-stage-video" data-revision="ss1">'
+                '<div class="h3-dub-player-screen"><video controls></video>'
+                '<div class="h3-dub-player-caption"><span data-caption></span></div>'
+                '<span data-fullscreen-status hidden></span></div></div>'
+            )
+            ss_sub_html = '<div class="h3-soundstage-timeline"></div><ol class="h3-soundstage-subtitles"><li>Cue A</li></ol>'
+            def mock_soundstage_item(req):
+                resp = client.get(
+                    "/media/api/item",
+                    params=parse_qs(urlsplit(req.request.url).query, keep_blank_values=True),
+                    headers=dict(req.request.headers),
+                )
+                data = resp.json()
+                data["views"] = {"dub": "", "stage": ss_stage_html, "soundstage": ss_sub_html, "switch": True}
+                req.fulfill(status=200, json=data)
+
+            page.route("**/media/api/item?*", mock_soundstage_item, times=1)
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="ambient_score.wav").click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-media-kind", "soundstage")
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-stage-mode", "audio")
+            expect(page.locator("#stage-switch-row")).to_be_visible()
+            page.locator('#stage-switch button[data-stage="video"]').click()
+            expect(page.locator("#stage-hero-mount")).to_have_attribute("data-stage-mode", "video")
+            ss_cols = page.evaluate("getComputedStyle(document.getElementById('views')).gridTemplateColumns.trim().split(/\\s+/).length")
+            assert ss_cols == 2, f"Expected 2-column wide Stage layout for Soundstage illustrated video, got {ss_cols}"
+
+            # 10. Mobile (390x844) zero horizontal overflow across all 3 layouts (including Audio & Video in Stage)
             page.set_viewport_size({"width": 390, "height": 844})
             for layout_name in ("catalog", "stage", "table"):
                 page.locator(f'#layout-switch button[data-layout="{layout_name}"]').click()
                 page.wait_for_timeout(120)
                 overflow = page.evaluate("document.documentElement.scrollWidth - innerWidth")
                 assert overflow <= 1, f"Horizontal overflow on mobile in {layout_name} layout: {overflow}px"
+            # Also verify real Audio deck on mobile Stage has zero horizontal overflow
+            page.locator('#layout-switch button[data-layout="stage"]').click()
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="hero_clip.mp4").click()
+            page.locator("#stage-filmstrip-items .strip-card").filter(has_text="ambient_score.wav").click()
+            expect(page.locator("#stage-audio-deck")).to_be_visible()
+            audio_mobile_overflow = page.evaluate("document.documentElement.scrollWidth - innerWidth")
+            assert audio_mobile_overflow <= 1, f"Mobile horizontal overflow on Stage audio deck: {audio_mobile_overflow}px"
 
         browser.close()
 

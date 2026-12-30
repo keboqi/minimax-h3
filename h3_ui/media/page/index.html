@@ -278,23 +278,56 @@
                 </button>
               </div>
               <strong class="mono stage-title" id="stage-title">Select a take to screen</strong>
+              <span class="stage-kind-badge" id="stage-kind-badge" hidden></span>
               <span class="engine-chip" id="stage-engine-pill" hidden></span>
+              <span class="mono stage-meta-pill" id="stage-meta-pill" hidden></span>
             </div>
-            <div class="row tight">
+            <div class="row tight stage-head-controls">
               <div class="seg compact-seg" role="group" aria-label="Stage zoom" id="stage-zoom-group">
                 <button type="button" id="stage-zoom-fit" data-stage-zoom="fit" aria-pressed="true">Fit</button>
                 <button type="button" id="stage-zoom-200" data-stage-zoom="200" aria-pressed="false">200%</button>
               </div>
+              <div class="seg compact-seg" role="group" aria-label="Canvas backdrop" id="stage-bg-group" hidden>
+                <button type="button" data-stage-bg="dark" aria-pressed="true" title="Darkroom backdrop">Dark</button>
+                <button type="button" data-stage-bg="grid" aria-pressed="false" title="Transparency checkerboard">Grid</button>
+                <button type="button" data-stage-bg="light" aria-pressed="false" title="Light studio mat">Light</button>
+              </div>
+              <div class="stage-playback-group" id="stage-playback-group" hidden>
+                <div class="seg compact-seg" role="group" aria-label="Playback speed" id="stage-rate-group">
+                  <button type="button" data-stage-rate="0.5" aria-pressed="false">0.5×</button>
+                  <button type="button" data-stage-rate="1" aria-pressed="true">1×</button>
+                  <button type="button" data-stage-rate="1.5" aria-pressed="false">1.5×</button>
+                  <button type="button" data-stage-rate="2" aria-pressed="false">2×</button>
+                </div>
+                <button type="button" class="btn compact" id="stage-loop-toggle" aria-pressed="false" title="Loop playback">Loop</button>
+              </div>
+              <button type="button" class="btn compact accent-tint" id="stage-open-layers" hidden>Layers</button>
+              <button type="button" class="btn compact accent-tint" id="stage-open-svg" hidden>Zoom viewer</button>
               <button type="button" class="btn compact" id="stage-open-compare" title="Open A/B split compare" hidden>A/B Compare</button>
               <button type="button" class="btn compact icon" id="stage-fullscreen" aria-label="Fullscreen stage" title="Fullscreen stage (F)">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
               </button>
             </div>
           </div>
-          <div class="stage-hero-mount" id="stage-hero-mount">
+          <div class="stage-hero-mount" id="stage-hero-mount" data-media-kind="empty">
             <div class="stage-empty small muted" id="stage-empty">
               <strong>No output selected</strong>
-              <span>Pick any take from the filmstrip below to inspect full-size on the screening stage.</span>
+              <span>Pick any take from the filmstrip below — or double-click any item in Catalog or Table — to inspect full-size on the Stage.</span>
+            </div>
+            <div class="stage-audio-deck" id="stage-audio-deck" hidden>
+              <div class="stage-audio-top">
+                <div class="row tight">
+                  <span class="stage-audio-format mono" id="stage-audio-format">AUDIO</span>
+                  <span class="engine-chip" id="stage-audio-engine" hidden></span>
+                  <span class="small muted mono" id="stage-audio-size" hidden></span>
+                </div>
+                <span class="mono stage-audio-clock" id="stage-audio-clock">0:00 / 0:00</span>
+              </div>
+              <div class="stage-audio-copy">
+                <strong class="mono stage-audio-title" id="stage-audio-title"></strong>
+                <p class="small muted stage-audio-prompt" id="stage-audio-prompt" hidden></p>
+              </div>
+              <div class="stage-audio-wave" id="stage-audio-wave" role="slider" tabindex="0" aria-label="Seek audio position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Click anywhere on waveform to seek"></div>
             </div>
           </div>
         </div>
@@ -302,7 +335,7 @@
         <div class="panel stage-filmstrip-card" aria-label="Take filmstrip">
           <div class="row between tight">
             <span class="section-kicker" id="stage-filmstrip-label">Filmstrip</span>
-            <span class="mono small muted stage-keys-hint">←/→ Step · S Star · E Enhance · F Fullscreen</span>
+            <span class="mono small muted stage-keys-hint" id="stage-keys-hint">←/→ Step · S Star · E Enhance · F Fullscreen</span>
           </div>
           <div class="stage-filmstrip" id="stage-filmstrip">
             <div class="stage-filmstrip-items" id="stage-filmstrip-items"></div>
