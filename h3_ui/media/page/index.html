@@ -112,7 +112,25 @@
       <label class="inline small muted filter-select">Engine <select class="field" id="engine"></select></label>
       <label class="inline small muted filter-select">Sort <select class="field" id="sort"></select></label>
 
-      <button type="button" class="btn compact quiet density-btn" id="density-toggle" aria-pressed="false" title="Toggle grid density">Compact</button>
+      <span class="filter-divider" aria-hidden="true"></span>
+
+      <div class="seg layout-seg" role="group" aria-label="Workspace layout" id="layout-switch">
+        <button type="button" data-layout="catalog" aria-pressed="true" title="Catalog · Browse grid &amp; inspect (1)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="18" rx="1"></rect></svg>
+          <span>Catalog</span>
+        </button>
+        <button type="button" data-layout="stage" aria-pressed="false" title="Stage · Full-size screening, filmstrip &amp; finishing (2)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="12" rx="1.5"></rect><rect x="3" y="18" width="5" height="3" rx="0.8"></rect><rect x="9.5" y="18" width="5" height="3" rx="0.8"></rect><rect x="16" y="18" width="5" height="3" rx="0.8"></rect></svg>
+          <span>Stage</span>
+        </button>
+        <button type="button" data-layout="table" aria-pressed="false" title="Table · Dense metadata audit &amp; inline batch ops (3)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="1.5"></rect><path d="M3 9h18M3 15h18M9 9v12"></path></svg>
+          <span>Table</span>
+        </button>
+      </div>
+
+      <button type="button" class="btn compact quiet density-btn" id="density-toggle" aria-pressed="false" title="Toggle grid or row density">Compact</button>
+      <button type="button" class="btn compact quiet" id="inspector-toggle" aria-pressed="true" title="Show or hide right column" hidden>Hide rail</button>
       <button type="button" class="pill action-pill" id="reset-filters" hidden>Reset filters ×</button>
     </div>
   </div>
@@ -231,32 +249,120 @@
   </div>
 
   <!-- ===================================================================== -->
-  <!-- MAIN SPLIT WORKAREA: CATALOG + DOCKED DARKROOM INSPECTOR              -->
+  <!-- MAIN SPLIT WORKAREA: MULTI-LAYOUT LEFT + RESIZER + PINNED INSPECTOR   -->
   <!-- ===================================================================== -->
-  <div class="workarea" id="browse-workarea">
+  <div class="workarea" id="browse-workarea" data-layout="catalog">
     <div class="browse" id="browse-pane">
       <div class="subbar">
         <div class="row tight grow min-zero">
           <span id="status" class="small" role="status"></span>
         </div>
         <div class="row tight">
+          <button type="button" class="btn compact quiet" id="scroll-top-btn" hidden title="Scroll back to top">↑ Top</button>
           <button type="button" class="btn compact" id="batch-toggle" aria-pressed="false" hidden>Select for batch</button>
         </div>
       </div>
 
-      <section class="library" id="library-panel" aria-label="Library">
-        <div class="empty" id="empty" hidden>
-          <strong>Nothing matches this view</strong>
-          <span>Clear your active filters, import files from your computer, or scan historical studio folders.</span>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="empty-reset" hidden>Reset filters</button>
-            <button type="button" class="btn compact primary" id="empty-add">Add or scan media</button>
+      <!-- STAGE LAYOUT: Hero Darkroom Screening Viewport + Bottom Filmstrip -->
+      <section class="stage-workspace" id="stage-workspace" aria-label="Screening stage" hidden>
+        <div class="panel stage-card">
+          <div class="stage-head-bar">
+            <div class="row tight min-zero grow">
+              <div class="stage-nav-group" role="group" aria-label="Step through takes">
+                <button type="button" class="btn compact icon" id="stage-prev" aria-label="Previous take" title="Previous take (←)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg>
+                </button>
+                <span class="mono stage-counter" id="stage-counter">0 / 0</span>
+                <button type="button" class="btn compact icon" id="stage-next" aria-label="Next take" title="Next take (→)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"></path></svg>
+                </button>
+              </div>
+              <strong class="mono stage-title" id="stage-title">Select a take to screen</strong>
+              <span class="engine-chip" id="stage-engine-pill" hidden></span>
+            </div>
+            <div class="row tight">
+              <div class="seg compact-seg" role="group" aria-label="Stage zoom" id="stage-zoom-group">
+                <button type="button" id="stage-zoom-fit" data-stage-zoom="fit" aria-pressed="true">Fit</button>
+                <button type="button" id="stage-zoom-200" data-stage-zoom="200" aria-pressed="false">200%</button>
+              </div>
+              <button type="button" class="btn compact" id="stage-open-compare" title="Open A/B split compare" hidden>A/B Compare</button>
+              <button type="button" class="btn compact icon" id="stage-fullscreen" aria-label="Fullscreen stage" title="Fullscreen stage (F)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+              </button>
+            </div>
+          </div>
+          <div class="stage-hero-mount" id="stage-hero-mount">
+            <div class="stage-empty small muted" id="stage-empty">
+              <strong>No output selected</strong>
+              <span>Pick any take from the filmstrip below to inspect full-size on the screening stage.</span>
+            </div>
           </div>
         </div>
 
-        <div class="grid" id="grid" data-density="comfort"></div>
-        <div class="center"><button type="button" class="btn" id="more" disabled>Show more</button></div>
+        <div class="panel stage-filmstrip-card" aria-label="Take filmstrip">
+          <div class="row between tight">
+            <span class="section-kicker" id="stage-filmstrip-label">Filmstrip</span>
+            <span class="mono small muted stage-keys-hint">←/→ Step · S Star · E Enhance · F Fullscreen</span>
+          </div>
+          <div class="stage-filmstrip" id="stage-filmstrip">
+            <div class="stage-filmstrip-items" id="stage-filmstrip-items"></div>
+            <div class="stage-filmstrip-sentinel" id="stage-filmstrip-sentinel" hidden>
+              <span class="run-dot pulse" aria-hidden="true"></span>
+              <span class="mono" id="stage-filmstrip-sentinel-text">Auto-load</span>
+            </div>
+          </div>
+        </div>
       </section>
+
+      <!-- CATALOG & TABLE SCROLLABLE VIEWPORT -->
+      <div class="browse-scroll" id="browse-scroll">
+        <section class="library" id="library-panel" aria-label="Library">
+          <div class="empty" id="empty" hidden>
+            <strong>Nothing matches this view</strong>
+            <span>Clear your active filters, import files from your computer, or scan historical studio folders.</span>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="empty-reset" hidden>Reset filters</button>
+              <button type="button" class="btn compact primary" id="empty-add">Add or scan media</button>
+            </div>
+          </div>
+
+          <!-- Layout 1: Catalog Aspect-Aware Grid -->
+          <div class="grid" id="grid" data-density="comfort"></div>
+
+          <!-- Layout 3: Dense Metadata Audit Table -->
+          <div class="table-wrap panel" id="table-view" hidden>
+            <table class="media-table" aria-label="Media metadata ledger">
+              <thead>
+                <tr>
+                  <th scope="col" class="col-sel">
+                    <input type="checkbox" id="table-select-all" aria-label="Select all visible outputs">
+                  </th>
+                  <th scope="col" class="col-asset">Asset</th>
+                  <th scope="col" class="col-kind">Kind</th>
+                  <th scope="col" class="col-engine">Engine</th>
+                  <th scope="col" class="col-specs">Specs</th>
+                  <th scope="col" class="col-tags">Tags</th>
+                  <th scope="col" class="col-size">Size</th>
+                  <th scope="col" class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="table-body"></tbody>
+            </table>
+          </div>
+
+          <!-- Automatic Infinite-Scroll Sentinel (with accessible manual fallback) -->
+          <div class="infinite-sentinel" id="infinite-sentinel" hidden>
+            <div class="row tight">
+              <span class="run-dot" id="infinite-dot" aria-hidden="true"></span>
+              <span class="small muted" id="infinite-status" role="status"></span>
+            </div>
+            <div class="row tight">
+              <div class="infinite-bar" id="infinite-bar" aria-hidden="true"><div class="infinite-bar-fill" id="infinite-bar-fill"></div></div>
+              <button type="button" class="btn compact quiet" id="more" disabled>Show more</button>
+            </div>
+          </div>
+        </section>
+      </div>
 
       <!-- Sticky Compare Mini-Dock -->
       <div class="compare-dock panel" id="compare-dock" role="region" aria-label="Active A/B comparison pair" hidden>
@@ -291,238 +397,271 @@
       </div>
     </div>
 
+    <!-- Storyboard / Soundstage-Style Draggable Split Resizer -->
+    <div class="workarea-resizer" id="workarea-resizer" role="separator" aria-orientation="vertical" aria-label="Resize left and right columns" tabindex="0" title="Drag to resize columns · Double-click to reset"></div>
+
     <aside class="panel inspector" id="inspector" aria-label="Media inspector">
-      <div class="mobile-inspector-top" id="mobile-inspector-top" hidden>
-        <button type="button" class="btn compact" id="mobile-back-grid">↑ Back to Grid</button>
+      <div class="inspector-head-bar" id="inspector-head-bar">
+        <div class="row tight min-zero">
+          <span class="pin-dot" aria-hidden="true"></span>
+          <span class="inspector-pin-label" id="inspector-pin-label">Inspector</span>
+          <span class="mono inspector-width-readout" id="inspector-width-readout">430px</span>
+        </div>
+        <div class="seg compact-seg width-presets" role="group" aria-label="Inspector width presets" id="inspector-width-presets">
+          <button type="button" data-width-preset="compact" aria-pressed="false" title="Compact right column (340px)">S</button>
+          <button type="button" data-width-preset="balanced" aria-pressed="true" title="Balanced right column (430px)">M</button>
+          <button type="button" data-width-preset="wide" aria-pressed="false" title="Wide two-column inspector (580px)">L</button>
+        </div>
       </div>
 
-      <p id="selection-loading" role="status" hidden>Loading preview…</p>
-      <div class="inspector-empty muted small" id="no-selection">
-        <strong>Select an output to inspect it</strong>
-        <span>Preview full-resolution media, inspect generation parameters and lineage, assign A/B comparison, or run GPU enhancement.</span>
-      </div>
+      <div class="inspector-scroll" id="inspector-scroll">
+        <div class="mobile-inspector-top" id="mobile-inspector-top" hidden>
+          <button type="button" class="btn compact" id="mobile-back-grid">↑ Back to Grid</button>
+        </div>
 
-      <div id="selection" hidden>
-        <div class="preview-block">
-          <div class="row between" id="stage-switch-row" hidden>
-            <span class="small muted">Soundstage output view</span>
-            <div class="seg compact-seg" role="group" aria-label="Soundstage mix view" id="stage-switch">
-              <button type="button" data-stage="audio" aria-pressed="true">Audio</button>
-              <button type="button" data-stage="video" aria-pressed="false">Video</button>
+        <p id="selection-loading" role="status" hidden>Loading preview…</p>
+        <div class="inspector-empty muted small" id="no-selection">
+          <strong>Select an output to inspect it</strong>
+          <span>Preview full-resolution media, inspect generation parameters and lineage, assign A/B comparison, or run GPU enhancement.</span>
+        </div>
+
+        <div id="selection" hidden>
+          <div class="preview-block">
+            <div class="inspector-preview-slot" id="inspector-preview-slot">
+              <div class="row between" id="stage-switch-row" hidden>
+                <span class="small muted">Soundstage output view</span>
+                <div class="seg compact-seg" role="group" aria-label="Soundstage mix view" id="stage-switch">
+                  <button type="button" data-stage="audio" aria-pressed="true">Audio</button>
+                  <button type="button" data-stage="video" aria-pressed="false">Video</button>
+                </div>
+              </div>
+
+              <div class="stage-well" id="stage-well">
+                <div id="preview"></div>
+              </div>
+              <div id="views"></div>
+            </div>
+
+            <div class="title-row">
+              <div class="grow min-zero">
+                <h2 class="mono name" id="item-name"></h2>
+                <span class="small muted" id="item-caption"></span>
+              </div>
+              <button type="button" class="btn" id="favorite" aria-pressed="false">
+                <svg width="14" height="14" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>
+                <span id="favorite-label">Favorite</span>
+              </button>
+            </div>
+
+            <div class="row tight inspector-action-row">
+              <a class="btn compact" id="download" download>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg>
+                <span id="download-label">Download</span>
+              </a>
+              <button type="button" class="btn compact primary" id="remote-item-transfer" hidden>Import to this server</button>
+              <button type="button" class="btn compact accent-tint" id="layers-open" aria-haspopup="dialog" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 12 12 17 22 12"></polyline><polyline points="2 17 12 22 22 17"></polyline></svg>
+                <span>Open layers</span>
+              </button>
+              <button type="button" class="btn compact accent-tint" id="svg-fullscreen" aria-haspopup="dialog" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+                <span>Fullscreen &amp; zoom</span>
+              </button>
+              <button type="button" class="btn compact" id="add-a" hidden>Add to compare A</button>
+              <button type="button" class="btn compact" id="add-b" hidden>Add to compare B</button>
+              <button type="button" class="btn compact quiet ink-btn" id="open-on-stage" title="Inspect full-size in Stage layout">Stage ↗</button>
+            </div>
+
+            <div class="set-as" id="set-as" hidden>
+              <div class="row tight end">
+                <label class="stack grow small muted">Send to studio input
+                  <select class="field" id="set-as-name"></select>
+                </label>
+                <button type="button" class="btn primary compact-tall" id="set-as-apply">Set image</button>
+              </div>
+              <span class="small muted" id="set-as-status" role="status">Single images replace; references fill the first empty slot or append to the list.</span>
             </div>
           </div>
 
-          <div class="stage-well" id="stage-well">
-            <div id="preview"></div>
-          </div>
-          <div id="views"></div>
-
-          <div class="title-row">
-            <div class="grow min-zero">
-              <h2 class="mono name" id="item-name"></h2>
-              <span class="small muted" id="item-caption"></span>
+          <div class="tabs-row">
+            <div class="seg full-seg" role="tablist" aria-label="Inspector" id="tabs">
+              <button type="button" role="tab" data-tab="details">Overview &amp; lineage</button>
+              <button type="button" role="tab" data-tab="enhance" id="tab-enhance">Enhance selected media</button>
             </div>
-            <button type="button" class="btn" id="favorite" aria-pressed="false">
-              <svg width="14" height="14" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>
-              <span id="favorite-label">Favorite</span>
-            </button>
           </div>
 
-          <div class="row tight">
-            <a class="btn compact" id="download" download>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg>
-              <span id="download-label">Download</span>
-            </a>
-            <button type="button" class="btn compact primary" id="remote-item-transfer" hidden>Import to this server</button>
-            <button type="button" class="btn compact accent-tint" id="layers-open" aria-haspopup="dialog" hidden>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 12 12 17 22 12"></polyline><polyline points="2 17 12 22 22 17"></polyline></svg>
-              <span>Open layers</span>
-            </button>
-            <button type="button" class="btn compact accent-tint" id="svg-fullscreen" aria-haspopup="dialog" hidden>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
-              <span>Fullscreen &amp; zoom</span>
-            </button>
-            <button type="button" class="btn compact" id="add-a" hidden>Add to compare A</button>
-            <button type="button" class="btn compact" id="add-b" hidden>Add to compare B</button>
-          </div>
+          <!-- Unified Overview: Adaptive 1-col / 2-col wide body -->
+          <div class="tab-body" id="panel-details" role="tabpanel">
+            <div class="param-grid" id="param-grid" hidden></div>
 
-          <div class="set-as" id="set-as" hidden>
-            <div class="row tight end">
-              <label class="stack grow small muted">Send to studio input
-                <select class="field" id="set-as-name"></select>
-              </label>
-              <button type="button" class="btn primary compact-tall" id="set-as-apply">Set image</button>
+            <div class="inspector-overview-grid">
+              <div class="inspector-overview-col">
+                <div class="prompt-card" id="prompt-card" hidden>
+                  <div class="row between">
+                    <span class="section-kicker">Generation Prompt</span>
+                    <button type="button" class="btn compact quiet ink-btn" id="copy-prompt">Copy prompt</button>
+                  </div>
+                  <p class="prompt-copy" id="prompt-text"></p>
+                </div>
+
+                <div class="meta-section">
+                  <div class="row between">
+                    <span class="section-kicker">Tags &amp; Annotations</span>
+                    <span class="small ink" id="tags-status" role="status"></span>
+                  </div>
+                  <div class="tag-chips" id="tag-chips"></div>
+                  <div class="row tight">
+                    <label class="grow min-zero">
+                      <span class="sr-only">Tags (comma separated)</span>
+                      <input class="field" id="tags" placeholder="Add comma-separated tags and press Enter…" autocomplete="off">
+                    </label>
+                    <button type="button" class="btn compact-tall" id="tags-save">Save tags</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="inspector-overview-col">
+                <div class="meta-section">
+                  <span class="section-kicker">Provenance &amp; Lineage</span>
+                  <ol class="lineage" id="lineage" aria-label="Lineage"></ol>
+                </div>
+
+                <details class="raw-json" id="raw-json-box">
+                  <summary id="settings-title">Raw snapshot &amp; asset identity JSON</summary>
+                  <pre id="settings"></pre>
+                  <pre id="identity" hidden></pre>
+                </details>
+              </div>
             </div>
-            <span class="small muted" id="set-as-status" role="status">Single images replace; references fill the first empty slot or append to the list.</span>
           </div>
         </div>
 
-        <div class="tabs-row">
-          <div class="seg full-seg" role="tablist" aria-label="Inspector" id="tabs">
-            <button type="button" role="tab" data-tab="details">Overview &amp; lineage</button>
-            <button type="button" role="tab" data-tab="enhance" id="tab-enhance">Enhance selected media</button>
+        <div class="tab-body" id="batch-selection" hidden>
+          <div>
+            <h2 id="batch-panel-title">Batch Selection</h2>
+            <p class="small muted" id="batch-panel-copy">Select files in the grid to download, organize, transfer, or run GPU enhancement.</p>
           </div>
-        </div>
-
-        <!-- Unified Overview: Prompt + Scannable Params + Tag Chips + Lineage + Collapsible JSON -->
-        <div class="tab-body" id="panel-details" role="tabpanel">
-          <div class="prompt-card" id="prompt-card" hidden>
+          <ol class="batch-picks small" id="batch-picks" aria-label="Files selected for batch actions" hidden></ol>
+          <div class="box stack-gap-sm" id="batch-transfer-box">
             <div class="row between">
-              <span class="section-kicker">Generation Prompt</span>
-              <button type="button" class="btn compact quiet ink-btn" id="copy-prompt">Copy prompt</button>
+              <strong class="small" id="batch-transfer-title">Remote Media Transfer</strong>
+              <span class="small muted" id="batch-transfer-target">Not connected</span>
             </div>
-            <p class="prompt-copy" id="prompt-text"></p>
+            <p class="small muted" id="batch-transfer-note">Connect a remote Studio/Workshop URL or Tailscale peer to push selected media.</p>
+            <label class="stack small muted" id="batch-conflict-box">Duplicate handling
+              <select class="field" id="batch-conflict">
+                <option value="skip" selected>Skip existing (fast SHA-256 dedup)</option>
+                <option value="rename">Keep copy (always import new file)</option>
+                <option value="overwrite">Sync metadata / overwrite matching</option>
+              </select>
+            </label>
+            <div class="row tight">
+              <button type="button" class="btn primary grow" id="batch-transfer-run" disabled>Push to remote</button>
+              <button type="button" class="btn" id="batch-transfer-connect">Connect…</button>
+            </div>
           </div>
 
-          <div class="param-grid" id="param-grid" hidden></div>
-
-          <div class="meta-section">
+          <div class="box stack-gap-sm" id="batch-organize-box">
             <div class="row between">
-              <span class="section-kicker">Tags &amp; Annotations</span>
-              <span class="small ink" id="tags-status" role="status"></span>
+              <strong class="small" id="batch-organize-title">Batch Manage</strong>
+              <span class="small muted" id="batch-organize-scope">Local library</span>
             </div>
-            <div class="tag-chips" id="tag-chips"></div>
+            <div class="row tight">
+              <button type="button" class="btn compact grow" id="batch-star" disabled>Star selected</button>
+              <button type="button" class="btn compact grow" id="batch-unstar" disabled>Unstar selected</button>
+            </div>
             <div class="row tight">
               <label class="grow min-zero">
-                <span class="sr-only">Tags (comma separated)</span>
-                <input class="field" id="tags" placeholder="Add comma-separated tags and press Enter…" autocomplete="off">
+                <span class="sr-only">Batch tags (comma separated)</span>
+                <input class="field" id="batch-tags-input" placeholder="Tags to add or remove…" autocomplete="off">
               </label>
-              <button type="button" class="btn compact-tall" id="tags-save">Save tags</button>
+              <button type="button" class="btn compact-tall" id="batch-tags-add" disabled>Add</button>
+              <button type="button" class="btn compact-tall quiet" id="batch-tags-remove" disabled>Remove</button>
             </div>
-          </div>
-
-          <div class="meta-section">
-            <span class="section-kicker">Provenance &amp; Lineage</span>
-            <ol class="lineage" id="lineage" aria-label="Lineage"></ol>
-          </div>
-
-          <details class="raw-json" id="raw-json-box">
-            <summary id="settings-title">Raw snapshot &amp; asset identity JSON</summary>
-            <pre id="settings"></pre>
-            <pre id="identity" hidden></pre>
-          </details>
-        </div>
-      </div>
-
-      <div class="tab-body" id="batch-selection" hidden>
-        <div>
-          <h2 id="batch-panel-title">Batch Selection</h2>
-          <p class="small muted" id="batch-panel-copy">Select files in the grid to download, organize, transfer, or run GPU enhancement.</p>
-        </div>
-        <ol class="batch-picks small" id="batch-picks" aria-label="Files selected for batch actions" hidden></ol>
-        <div class="box stack-gap-sm" id="batch-transfer-box">
-          <div class="row between">
-            <strong class="small" id="batch-transfer-title">Remote Media Transfer</strong>
-            <span class="small muted" id="batch-transfer-target">Not connected</span>
-          </div>
-          <p class="small muted" id="batch-transfer-note">Connect a remote Studio/Workshop URL or Tailscale peer to push selected media.</p>
-          <label class="stack small muted" id="batch-conflict-box">Duplicate handling
-            <select class="field" id="batch-conflict">
-              <option value="skip" selected>Skip existing (fast SHA-256 dedup)</option>
-              <option value="rename">Keep copy (always import new file)</option>
-              <option value="overwrite">Sync metadata / overwrite matching</option>
-            </select>
-          </label>
-          <div class="row tight">
-            <button type="button" class="btn primary grow" id="batch-transfer-run" disabled>Push to remote</button>
-            <button type="button" class="btn" id="batch-transfer-connect">Connect…</button>
-          </div>
-        </div>
-
-        <div class="box stack-gap-sm" id="batch-organize-box">
-          <div class="row between">
-            <strong class="small" id="batch-organize-title">Batch Manage</strong>
-            <span class="small muted" id="batch-organize-scope">Local library</span>
-          </div>
-          <div class="row tight">
-            <button type="button" class="btn compact grow" id="batch-star" disabled>Star selected</button>
-            <button type="button" class="btn compact grow" id="batch-unstar" disabled>Unstar selected</button>
-          </div>
-          <div class="row tight">
-            <label class="grow min-zero">
-              <span class="sr-only">Batch tags (comma separated)</span>
-              <input class="field" id="batch-tags-input" placeholder="Tags to add or remove…" autocomplete="off">
-            </label>
-            <button type="button" class="btn compact-tall" id="batch-tags-add" disabled>Add</button>
-            <button type="button" class="btn compact-tall quiet" id="batch-tags-remove" disabled>Remove</button>
-          </div>
-          <div class="row tight line-above" id="batch-delete-actions">
-            <button type="button" class="btn compact danger grow" id="batch-delete-ask" disabled>Delete selected…</button>
-          </div>
-          <div class="confirm" id="batch-delete-confirm" role="alertdialog" aria-label="Confirm batch deletion" hidden>
-            <span id="batch-delete-confirm-text"></span>
-            <div class="row tight">
-              <button type="button" class="btn compact solid-danger" id="batch-delete-yes">Confirm permanent deletion</button>
-              <button type="button" class="btn compact" id="batch-delete-no">Keep media</button>
+            <div class="row tight line-above" id="batch-delete-actions">
+              <button type="button" class="btn compact danger grow" id="batch-delete-ask" disabled>Delete selected…</button>
+            </div>
+            <div class="confirm" id="batch-delete-confirm" role="alertdialog" aria-label="Confirm batch deletion" hidden>
+              <span id="batch-delete-confirm-text"></span>
+              <div class="row tight">
+                <button type="button" class="btn compact solid-danger" id="batch-delete-yes">Confirm permanent deletion</button>
+                <button type="button" class="btn compact" id="batch-delete-no">Keep media</button>
+              </div>
             </div>
           </div>
         </div>
+
+        <div class="tab-body" id="panel-enhance" role="tabpanel" hidden>
+          <p class="small muted" id="enhance-copy">Processing creates a new library item linked in lineage.</p>
+          <div class="enhance-adaptive-grid">
+            <div class="enhance-col">
+              <label class="stack small muted">Method
+                <select class="field" id="method"></select>
+                <span id="method-help"></span>
+              </label>
+              <div class="pair">
+                <label class="stack small muted" id="resolution-box">Target resolution
+                  <select class="field" id="resolution"></select>
+                  <span>Fits the source inside this frame while preserving its aspect ratio.</span>
+                </label>
+                <label class="stack small muted" id="seedvr2-box">SeedVR2 model
+                  <select class="field" id="seedvr2"></select>
+                  <span id="seedvr2-help"></span>
+                </label>
+                <label class="stack small muted" id="ltx-box">Finishing LTX model
+                  <select class="field" id="ltx"></select>
+                  <span>Used only for this finishing request. Downloaded on first use.</span>
+                </label>
+                <label class="stack small muted" id="kandinsky-box" hidden>Kandinsky ImageSR model
+                  <select class="field" id="kandinsky"></select>
+                  <span id="kandinsky-help"></span>
+                </label>
+                <label class="stack small muted" id="creativity-box" hidden>Creativity (0–8)
+                  <input class="field num" type="number" id="creativity" value="4" min="0" max="8" step="1">
+                  <span>Level 4 is the calibrated default; lower values preserve fine text and detail.</span>
+                </label>
+                <label class="stack small muted" id="temperature-box" hidden>Temperature (0.0–1.0)
+                  <input class="field num" type="number" id="temperature" value="0" min="0" max="1" step="0.1">
+                  <span>0 uses greedy decoding (best for CAD, charts, and diagrams); 0.5–0.8 adds stroke variety for photos.</span>
+                </label>
+              </div>
+              <details id="seed-box">
+                <summary>Seed and memory</summary>
+                <div class="row pad-top">
+                  <label class="inline small">Seed (-1 random) <input class="field num" type="number" id="seed" value="-1" step="1"></label>
+                  <label class="inline small"><input type="checkbox" id="offload"> Unload resident models first</label>
+                </div>
+                <p class="small muted">Unloading can lower peak VRAM before AI processing starts.</p>
+              </details>
+            </div>
+            <div class="enhance-col">
+              <label class="stack small muted" id="prompt-box">Scene prompt
+                <textarea class="field" id="prompt" rows="3" placeholder="Describe the source scene and desired fine detail"></textarea>
+                <span id="prompt-help"></span>
+              </label>
+              <div class="row tight">
+                <button type="button" class="btn primary big grow" id="enhance-run">Enhance selected media</button>
+                <button type="button" class="btn big" id="enhance-stop">Interrupt</button>
+              </div>
+              <span class="small muted" id="enhance-status" role="status"></span>
+              <div class="live-svg-card" id="enhance-live-box" hidden>
+                <div class="row between">
+                  <span class="inline small">
+                    <span class="run-dot pulse" aria-hidden="true"></span>
+                    <strong>Live SVG drawing</strong>
+                  </span>
+                  <button type="button" class="btn compact" id="enhance-live-fullscreen">Fullscreen &amp; zoom</button>
+                </div>
+                <div class="live-svg-stage">
+                  <img id="enhance-live-preview" alt="Live SVG drawing preview">
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div class="tab-body" id="panel-enhance" role="tabpanel" hidden>
-        <p class="small muted" id="enhance-copy">Processing creates a new library item linked in lineage.</p>
-        <label class="stack small muted">Method
-          <select class="field" id="method"></select>
-          <span id="method-help"></span>
-        </label>
-        <div class="pair">
-          <label class="stack small muted" id="resolution-box">Target resolution
-            <select class="field" id="resolution"></select>
-            <span>Fits the source inside this frame while preserving its aspect ratio.</span>
-          </label>
-          <label class="stack small muted" id="seedvr2-box">SeedVR2 model
-            <select class="field" id="seedvr2"></select>
-            <span id="seedvr2-help"></span>
-          </label>
-          <label class="stack small muted" id="ltx-box">Finishing LTX model
-            <select class="field" id="ltx"></select>
-            <span>Used only for this finishing request. Downloaded on first use.</span>
-          </label>
-          <label class="stack small muted" id="kandinsky-box" hidden>Kandinsky ImageSR model
-            <select class="field" id="kandinsky"></select>
-            <span id="kandinsky-help"></span>
-          </label>
-          <label class="stack small muted" id="creativity-box" hidden>Creativity (0–8)
-            <input class="field num" type="number" id="creativity" value="4" min="0" max="8" step="1">
-            <span>Level 4 is the calibrated default; lower values preserve fine text and detail.</span>
-          </label>
-          <label class="stack small muted" id="temperature-box" hidden>Temperature (0.0–1.0)
-            <input class="field num" type="number" id="temperature" value="0" min="0" max="1" step="0.1">
-            <span>0 uses greedy decoding (best for CAD, charts, and diagrams); 0.5–0.8 adds stroke variety for photos.</span>
-          </label>
-        </div>
-        <label class="stack small muted" id="prompt-box">Scene prompt
-          <textarea class="field" id="prompt" rows="3" placeholder="Describe the source scene and desired fine detail"></textarea>
-          <span id="prompt-help"></span>
-        </label>
-        <details id="seed-box">
-          <summary>Seed and memory</summary>
-          <div class="row pad-top">
-            <label class="inline small">Seed (-1 random) <input class="field num" type="number" id="seed" value="-1" step="1"></label>
-            <label class="inline small"><input type="checkbox" id="offload"> Unload resident models first</label>
-          </div>
-          <p class="small muted">Unloading can lower peak VRAM before AI processing starts.</p>
-        </details>
-        <div class="row tight">
-          <button type="button" class="btn primary big grow" id="enhance-run">Enhance selected media</button>
-          <button type="button" class="btn big" id="enhance-stop">Interrupt</button>
-        </div>
-        <span class="small muted" id="enhance-status" role="status"></span>
-        <div class="live-svg-card" id="enhance-live-box" hidden>
-          <div class="row between">
-            <span class="inline small">
-              <span class="run-dot pulse" aria-hidden="true"></span>
-              <strong>Live SVG drawing</strong>
-            </span>
-            <button type="button" class="btn compact" id="enhance-live-fullscreen">Fullscreen &amp; zoom</button>
-          </div>
-          <div class="live-svg-stage">
-            <img id="enhance-live-preview" alt="Live SVG drawing preview">
-          </div>
-        </div>
-      </div>
-
-      <!-- Safe Single-Asset Footer (Empty library quarantined in Library Upkeep!) -->
+      <!-- Safe Single-Asset Footer (Pinned at bottom of Right Column) -->
       <div class="manage" id="manage" hidden>
         <div class="row tight" id="manage-actions">
           <span class="small muted grow" id="protection-note">Media used by queued or active jobs stays protected.</span>

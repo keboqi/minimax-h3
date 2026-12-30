@@ -61,9 +61,10 @@ class FakeController:
 
     def refresh_media_page(self, mode, limit, *, paths=None):
         listed = list(paths.paths)[:limit]
+        total = int(getattr(paths, "total", len(paths.paths)))
         return SimpleNamespace(items=tuple((str(self.root / f"{path.stem}.webp"), f"Fake · {path.name}") for path in listed),
-                               paths=tuple(str(path) for path in listed), total=len(paths.paths),
-                               next_cursor=limit if len(paths.paths) > limit else None, status=f"{len(listed)} shown")
+                               paths=tuple(str(path) for path in listed), total=total,
+                               next_cursor=limit if total > limit else None, status=f"{len(listed)} shown")
 
     def result(self, mode, message, selected=None):
         return ([], [], message, None, None, None, "", selected, False)
@@ -224,7 +225,58 @@ class MediaPageTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in starred["items"]], ["a.png"])
         paged = self.ok(self.client.get(f"{API}/items", params={"mode": "Image", "limit": 1}))
         self.assertTrue(paged["more"])
+        self.assertEqual(paged["total"], 2)
         self.refused(self.client.get(f"{API}/items", params={"mode": "Other"}), "Video, Image or Audio")
+
+    def test_items_expose_table_metadata_specs_seed_size_and_protection(self):
+        img = self.indexed("Image", "hero_still.png", {
+            "family": "FLUX 3",
+            "resolution": "1920x1080",
+            "seed": 994210,
+            "_media": {"family": "FLUX 3", "size": 2_457_600},
+        })
+        vid = self.indexed("Video", "shot_01.mp4", {
+            "family": "LTX 2.5",
+            "width": 1280,
+            "height": 720,
+            "fps": 24,
+            "duration": 6,
+            "seed": 7711,
+            "_media": {"family": "LTX 2.5", "size": 18_432_000},
+        })
+        orig_inventory = self.index.inventory
+
+        def store_inventory(mode, query="", favorite=False, *, limit=None, engine="", sort="newest"):
+            rows, total = self.store.catalog_page(
+                kind=mode, query=query, favorite=favorite, limit=limit,
+                roots=(self.controller.root.resolve(),), engine=engine, sort=sort,
+            )
+            return SimpleNamespace(
+                paths=tuple(Path(r["path"]) for r in rows),
+                records=tuple(rows),
+                total=total,
+                kind=mode,
+            )
+
+        fake_job = SimpleNamespace(snapshot_json="{}", values=lambda: {"selected_media": str(img.resolve())})
+        with patch.object(self.index, "inventory", side_effect=store_inventory):
+            with JOBS.lock:
+                JOBS.active["test-protect"] = fake_job
+            try:
+                found = self.ok(self.client.get(f"{API}/items", params={"mode": "All"}))
+            finally:
+                with JOBS.lock:
+                    JOBS.active.pop("test-protect", None)
+        by_name = {item["name"]: item for item in found["items"]}
+        self.assertEqual(by_name["hero_still.png"]["specs"], "1920x1080")
+        self.assertEqual(by_name["hero_still.png"]["seed"], "994210")
+        self.assertEqual(by_name["hero_still.png"]["size_bytes"], 2_457_600)
+        self.assertTrue(by_name["hero_still.png"]["protected"])
+        self.assertEqual(by_name["shot_01.mp4"]["specs"], "1280×720 · 24fps · 6s")
+        self.assertEqual(by_name["shot_01.mp4"]["seed"], "7711")
+        self.assertEqual(by_name["shot_01.mp4"]["size_bytes"], 18_432_000)
+        self.assertFalse(by_name["shot_01.mp4"]["protected"])
+        _ = (orig_inventory, vid)
 
     def test_unknown_engine_filter_shows_every_engine(self):
         self.controller.add("Video", "clip.mp4")

@@ -492,6 +492,26 @@ class MediaPageState:
             matching = self._inventory_for(index, mode, query or "", bool(favorite), limit=limit, engine=summary["engine"], sort=sort)
             page = self._refresh_page(mode, limit, matching)
         rows = {str(Path(row["path"])): row for row in getattr(matching, "records", ())}
+        protected_paths: set[str] = set()
+        try:
+            with JOBS.lock:
+                active_jobs = tuple(JOBS.active.values())
+            if active_jobs:
+                def _collect_strings(val):
+                    if isinstance(val, dict):
+                        for v in val.values():
+                            _collect_strings(v)
+                    elif isinstance(val, list):
+                        for v in val:
+                            _collect_strings(v)
+                    elif isinstance(val, str) and val:
+                        protected_paths.add(val)
+
+                for job in active_jobs:
+                    if getattr(job, "snapshot_json", None):
+                        _collect_strings(job.values())
+        except Exception:
+            protected_paths = set()
         items = []
         for path, (thumb, caption) in zip(page.paths, page.items):
             resolved = Path(path)
@@ -526,6 +546,36 @@ class MediaPageState:
                 if rev and rev.get("status") == media_review.DONE
                 else None
             )
+            settings_meta = meta.get("settings") if isinstance(meta.get("settings"), dict) else {}
+            res_val = (
+                meta.get("resolution")
+                or settings_meta.get("resolution")
+                or meta.get("upscale_resolution")
+                or settings_meta.get("upscale_resolution")
+            )
+            if not res_val:
+                w = meta.get("width") or settings_meta.get("width")
+                h = meta.get("height") or settings_meta.get("height")
+                if w and h:
+                    res_val = f"{w}×{h}"
+            fps_val = meta.get("fps") or settings_meta.get("fps") or settings_meta.get("frame_rate")
+            dur_val = meta.get("duration") or settings_meta.get("duration") or settings_meta.get("seconds")
+            spec_parts = []
+            if res_val:
+                spec_parts.append(str(res_val))
+            if fps_val:
+                spec_parts.append(f"{fps_val}fps")
+            if dur_val is not None and dur_val != "":
+                spec_parts.append(f"{dur_val}s" if isinstance(dur_val, (int, float)) else str(dur_val))
+            seed_val = meta.get("seed") if meta.get("seed") not in (None, "") else settings_meta.get("seed")
+            size_bytes = media_meta.get("size")
+            if protected_paths:
+                try:
+                    is_protected = str(path) in protected_paths or str(resolved.resolve()) in protected_paths
+                except OSError:
+                    is_protected = str(path) in protected_paths
+            else:
+                is_protected = False
             items.append({
                 "path": str(path), "mode": item_mode, "name": resolved.name, "caption": caption,
                 "favorite": bool(row.get("favorite")),
@@ -534,6 +584,10 @@ class MediaPageState:
                 "tags": [str(tag).strip() for tag in parsed_tags if str(tag).strip()],
                 "layered": is_layered,
                 "svg": item_mode == "Image" and resolved.suffix.lower() == ".svg",
+                "specs": " · ".join(spec_parts),
+                "seed": "" if seed_val in (None, "") else str(seed_val),
+                "size_bytes": int(size_bytes) if isinstance(size_bytes, (int, float)) else None,
+                "protected": is_protected,
                 "thumb": f"/media-previews/{Path(thumb).name}?v={file_version(thumb) or version}",
                 "review": rev,
                 "review_score": rev_score,

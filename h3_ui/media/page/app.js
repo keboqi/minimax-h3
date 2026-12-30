@@ -43,12 +43,42 @@
     try { return localStorage.getItem("h3_media_density") === "compact" ? "compact" : "comfort"; }
     catch { return "comfort"; }
   };
+  const VALID_LAYOUTS = new Set(["catalog", "stage", "table"]);
+  const DEFAULT_SPLIT_WIDTHS = {catalog: 430, stage: 380, table: 380};
+  const readSavedLayout = () => {
+    try {
+      const saved = localStorage.getItem("h3_media_layout");
+      return VALID_LAYOUTS.has(saved) ? saved : "catalog";
+    } catch { return "catalog"; }
+  };
+  const readSavedSplitWidth = (layout) => {
+    try {
+      const val = Number(localStorage.getItem(`h3_media_split_width_${layout}`));
+      if (Number.isFinite(val) && val >= 310 && val <= 760) return Math.round(val);
+    } catch { /* Storage unavailable. */ }
+    return DEFAULT_SPLIT_WIDTHS[layout] || 430;
+  };
+  const formatBytesCompact = (bytes) => {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1024 ** 3) return `${(n / (1024 ** 3)).toFixed(1)} GB`;
+    if (n >= 1024 ** 2) return `${(n / (1024 ** 2)).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(n / 1024))} KB`;
+  };
 
   const app = {
     boot: null, source: "local", remote: null, remoteScan: null, remoteDialogMode: "url", remoteSwitchOnConnect: false,
     tsPeers: [], tsSelectedPeerId: null,
-    mode: "All", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
+    mode: "All", query: "", favorite: false, engine: "", sort: "newest", limit: 48, total: 0,
     density: readSavedDensity(),
+    layout: readSavedLayout(),
+    splitWidths: {
+      catalog: readSavedSplitWidth("catalog"),
+      stage: readSavedSplitWidth("stage"),
+      table: readSavedSplitWidth("table"),
+    },
+    inspectorOpen: {catalog: true, stage: true, table: true},
+    stageZoom: "fit",
     counts: {Video: 0, Image: 0, Audio: 0}, view: "browse", compareZoom: "fit", diffOnly: false,
     items: [], selected: null, item: null, tab: "details", stage: "audio", batch: null,
     pair: {kind: null, a: null, b: null}, pairMessage: null,
@@ -113,10 +143,55 @@
     else $("remote-banner").hidden = !remote;
   };
 
+  const clampSplitWidth = (px) => {
+    const work = $("browse-workarea");
+    const avail = work?.clientWidth || window.innerWidth || 1280;
+    const maxW = Math.min(720, Math.max(420, Math.floor(avail * 0.62)));
+    return Math.min(maxW, Math.max(310, Math.round(px)));
+  };
+
+  const applyInspectorWidth = (px, {save = false} = {}) => {
+    const layout = app.layout;
+    const width = clampSplitWidth(px ?? app.splitWidths[layout] ?? DEFAULT_SPLIT_WIDTHS[layout]);
+    app.splitWidths[layout] = width;
+    const work = $("browse-workarea");
+    if (work) work.style.setProperty("--inspector-width", `${width}px`);
+    const tier = width >= 520 ? "Wide" : width < 380 ? "Compact" : "Balanced";
+    const roleLabel = layout === "stage" ? "Finishing Rail" : layout === "table" ? "Quick Inspect" : "Inspector";
+    if ($("inspector-pin-label")) $("inspector-pin-label").textContent = `${roleLabel} · ${tier}`;
+    if ($("inspector-width-readout")) $("inspector-width-readout").textContent = `${width}px`;
+    const activePreset = width >= 520 ? "wide" : width < 380 ? "compact" : "balanced";
+    for (const btn of $("inspector-width-presets")?.querySelectorAll("button[data-width-preset]") || []) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.widthPreset === activePreset));
+    }
+    if (save) {
+      try { localStorage.setItem(`h3_media_split_width_${layout}`, String(width)); } catch { /* Storage unavailable. */ }
+    }
+  };
+
+  const mountPreviewForLayout = () => {
+    const inStage = app.layout === "stage" && app.view !== "compare" && !app.batch;
+    const target = inStage ? $("stage-hero-mount") : $("inspector-preview-slot");
+    const switchRow = $("stage-switch-row");
+    const well = $("stage-well");
+    const views = $("views");
+    if (target && well && well.parentElement !== target) {
+      if (switchRow) target.append(switchRow);
+      target.append(well);
+      if (views) target.append(views);
+    }
+    if ($("stage-empty")) $("stage-empty").hidden = Boolean(app.item || app.selected);
+  };
+
   const syncWorkspaceChrome = () => {
     syncSourceChrome();
     const isCompare = app.view === "compare";
     const isBatch = app.view === "batch";
+    const isStage = app.layout === "stage" && !isCompare && !isBatch;
+    const isTable = app.layout === "table" && !isCompare;
+    const isCatalog = !isStage && !isTable && !isCompare;
+
+    $("app").dataset.view = app.view;
     $("mode-browse").setAttribute("aria-pressed", String(app.view === "browse"));
     $("mode-compare").setAttribute("aria-pressed", String(isCompare));
     $("mode-batch").hidden = false;
@@ -126,19 +201,77 @@
     $("batch-mode-count").hidden = !app.batch?.size;
     $("batch-mode-count").textContent = String(app.batch?.size ?? 0);
 
+    for (const btn of $("layout-switch")?.querySelectorAll("button[data-layout]") || []) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.layout === app.layout));
+    }
+
+    const work = $("browse-workarea");
+    if (work) {
+      work.dataset.layout = isBatch && app.layout === "stage" ? "catalog" : app.layout;
+      const allowHideRight = (isStage || isTable) && !isBatch;
+      const collapsed = allowHideRight && !app.inspectorOpen[app.layout];
+      work.classList.toggle("inspector-collapsed", collapsed);
+      const toggleBtn = $("inspector-toggle");
+      if (toggleBtn) {
+        toggleBtn.hidden = !allowHideRight;
+        toggleBtn.setAttribute("aria-pressed", String(!collapsed));
+        toggleBtn.textContent = isStage
+          ? (collapsed ? "Show rail" : "Hide rail")
+          : (collapsed ? "Inspect drawer" : "Hide drawer");
+      }
+    }
+
     $("tray").hidden = !isCompare;
     $("browse-workarea").hidden = isCompare;
+    if ($("stage-workspace")) $("stage-workspace").hidden = !isStage;
+    if ($("browse-scroll")) $("browse-scroll").hidden = isStage;
+    if ($("grid")) $("grid").hidden = isTable || isStage;
+    if ($("table-view")) {
+      $("table-view").hidden = !isTable || app.items.length === 0;
+      $("table-view").dataset.density = app.density;
+    }
+
+    mountPreviewForLayout();
+    applyInspectorWidth(app.splitWidths[app.layout]);
+    renderStageHeader();
+
     const hasPair = Boolean(app.pair.a || app.pair.b);
-    $("compare-dock").hidden = isCompare || isBatch || !hasPair;
-    $("mobile-bar").hidden = isCompare || isBatch || !app.item || hasPair;
+    $("compare-dock").hidden = isCompare || isBatch || isStage || !hasPair;
+    $("mobile-bar").hidden = isCompare || isBatch || isStage || !app.item || hasPair;
     if (app.item) $("mobile-selected-name").textContent = app.item.name;
     const densityBtn = $("density-toggle");
     if (densityBtn) {
+      densityBtn.hidden = isStage;
       const compact = app.density === "compact";
       densityBtn.setAttribute("aria-pressed", String(compact));
       densityBtn.textContent = compact ? "Compact" : "Comfort";
       $("grid").dataset.density = app.density;
     }
+    if ($("stage-hero-mount")) {
+      $("stage-hero-mount").dataset.zoom = app.stageZoom;
+    }
+    for (const btn of $("stage-zoom-group")?.querySelectorAll("button[data-stage-zoom]") || []) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.stageZoom === app.stageZoom));
+    }
+  };
+
+  const setLayout = (nextLayout) => {
+    if (!VALID_LAYOUTS.has(nextLayout)) return;
+    if (app.view === "compare") app.view = "browse";
+    if (nextLayout === "stage" && app.batch) {
+      app.view = "browse";
+      app.batch = null;
+    }
+    app.layout = nextLayout;
+    try { localStorage.setItem("h3_media_layout", nextLayout); } catch { /* Storage unavailable. */ }
+    if (nextLayout === "stage" && !app.selected && app.items.length) {
+      const first = app.items[0];
+      select(first.path, {itemMode: first.mode || app.mode});
+    }
+    renderGrid();
+    renderSelection();
+    syncWorkspaceChrome();
+    queueFit();
   };
 
   const setWorkspaceView = (nextView) => {
@@ -295,6 +428,218 @@
       cards.get(path)?.setSelected(true);
     }
     app.selected = path;
+    syncSecondarySelection();
+  };
+
+  const syncSecondarySelection = () => {
+    for (const tr of $("table-body")?.querySelectorAll("tr[data-path]") || []) {
+      tr.dataset.selected = String(!app.batch && tr.dataset.path === app.selected);
+    }
+    for (const btn of $("stage-filmstrip-items")?.querySelectorAll("button[data-path]") || []) {
+      const active = btn.dataset.path === app.selected;
+      btn.setAttribute("aria-pressed", String(active));
+      if (active && app.layout === "stage") {
+        btn.scrollIntoView({inline: "nearest", block: "nearest"});
+      }
+    }
+    renderStageHeader();
+  };
+
+  const renderStageHeader = () => {
+    const idx = app.items.findIndex((it) => it.path === app.selected);
+    const total = app.total || app.items.length;
+    if ($("stage-counter")) {
+      $("stage-counter").textContent = app.items.length ? `${idx >= 0 ? idx + 1 : 0} / ${app.items.length}` : "0 / 0";
+    }
+    if ($("stage-prev")) $("stage-prev").disabled = app.items.length < 2;
+    if ($("stage-next")) $("stage-next").disabled = app.items.length < 2;
+    const activeEntry = idx >= 0 ? app.items[idx] : app.item;
+    if ($("stage-title")) {
+      $("stage-title").textContent = activeEntry ? activeEntry.name : "Select a take to screen";
+    }
+    const pill = $("stage-engine-pill");
+    if (pill) {
+      const eng = activeEntry ? (parseCardMeta(activeEntry).engine || activeEntry.engine || "") : "";
+      pill.hidden = !eng;
+      pill.textContent = eng;
+    }
+    const cmpBtn = $("stage-open-compare");
+    if (cmpBtn) {
+      const readyPair = Boolean(app.pair.a && app.pair.b);
+      cmpBtn.hidden = !readyPair;
+      cmpBtn.textContent = "A/B Split Compare";
+    }
+    if ($("stage-filmstrip-label")) {
+      $("stage-filmstrip-label").textContent = hasMore
+        ? `Filmstrip · ${app.items.length} of ${total.toLocaleString("en")} loaded (scroll right auto-loads)`
+        : `Filmstrip · ${app.items.length} take${app.items.length === 1 ? "" : "s"} in view`;
+    }
+    if ($("stage-filmstrip-sentinel")) {
+      $("stage-filmstrip-sentinel").hidden = !hasMore;
+      if ($("stage-filmstrip-sentinel-text")) {
+        $("stage-filmstrip-sentinel-text").textContent = loadingMore ? "Loading…" : "Auto +48";
+      }
+    }
+  };
+
+  const renderStageFilmstrip = () => {
+    const holder = $("stage-filmstrip-items");
+    if (!holder) return;
+    if (app.layout !== "stage") return;
+    holder.replaceChildren(...app.items.map((item) => {
+      const itemMode = item.mode || app.mode;
+      const isSelected = item.path === app.selected;
+      const isA = app.pair.a?.path === item.path;
+      const isB = app.pair.b?.path === item.path;
+      const thumbNode = item.thumb
+        ? h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb})
+        : h("span", {class: "strip-wav", text: itemMode === "Audio" ? "AUDIO" : itemMode});
+      const thumbWrap = h("div", {class: "strip-thumb"}, thumbNode);
+      if (item.favorite) {
+        thumbWrap.append(h("span", {class: "strip-star", "aria-hidden": "true", innerHTML: STAR_SVG}));
+      }
+      if (isA || isB) {
+        thumbWrap.append(h("span", {class: "strip-badge", "data-slot": isA ? "a" : "b", text: isA ? "A" : "B"}));
+      }
+      return h("button", {
+        type: "button", class: "strip-card", "data-path": item.path,
+        "aria-pressed": String(isSelected), title: item.caption || item.name,
+        onclick: () => select(item.path, {itemMode}),
+      }, thumbWrap, h("span", {class: "strip-name", text: item.name}));
+    }));
+    renderStageHeader();
+  };
+
+  const parseSizeText = (item) => {
+    if (item.size_bytes) return formatBytesCompact(item.size_bytes);
+    const match = String(item.caption || "").match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB))\b/i);
+    return match ? match[1] : "—";
+  };
+
+  const renderTable = () => {
+    const tbody = $("table-body");
+    if (!tbody) return;
+    if (app.layout !== "table") return;
+    const manageable = canManage();
+    const selAll = $("table-select-all");
+    if (selAll) {
+      const checkedInView = app.batch ? app.items.filter((it) => app.batch.has(it.path)).length : 0;
+      selAll.checked = app.items.length > 0 && checkedInView === app.items.length;
+      selAll.indeterminate = checkedInView > 0 && checkedInView < app.items.length;
+    }
+    tbody.replaceChildren(...app.items.map((item) => {
+      const itemMode = item.mode || app.mode;
+      const {engine, meta} = parseCardMeta(item);
+      const isSelected = !app.batch && item.path === app.selected;
+      const isChecked = Boolean(app.batch?.has(item.path));
+      const isA = app.pair.a?.path === item.path;
+      const isB = app.pair.b?.path === item.path;
+      const canCompare = itemMode !== "Audio";
+      const specsText = [item.specs, item.seed ? `Seed ${item.seed}` : ""].filter(Boolean).join(" · ") || meta;
+      const tags = Array.isArray(item.tags) ? item.tags : [];
+
+      const checkbox = h("input", {
+        type: "checkbox",
+        checked: isChecked,
+        "aria-label": `Select ${item.name} for batch actions`,
+        onchange: (event) => {
+          event.stopPropagation();
+          if (!app.batch) app.batch = new Map();
+          if (checkbox.checked) app.batch.set(item.path, item);
+          else app.batch.delete(item.path);
+          if (!app.batch.size && app.view !== "batch") app.batch = null;
+          renderGrid();
+          renderSelection();
+          syncWorkspaceChrome();
+        },
+      });
+
+      const badges = h("div", {class: "table-badges"});
+      if (item.layered) badges.append(h("span", {class: "table-badge accent", text: "Layered"}));
+      if (item.svg) badges.append(h("span", {class: "table-badge accent", text: "SVG"}));
+      if (item.protected) badges.append(h("span", {class: "table-badge accent", text: "Job Lock"}));
+      if (isA) badges.append(h("span", {class: "table-badge accent", text: "Slot A"}));
+      if (isB) badges.append(h("span", {class: "table-badge slot-b", text: "Slot B"}));
+
+      const thumbBox = h("div", {class: "table-thumb"},
+        item.thumb
+          ? h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb})
+          : h("span", {class: "table-wav", text: itemMode === "Audio" ? "WAV" : itemMode.slice(0, 3).toUpperCase()}));
+
+      const openRow = () => {
+        if (app.view === "batch") {
+          if (!app.batch) app.batch = new Map();
+          if (app.batch.has(item.path)) app.batch.delete(item.path);
+          else app.batch.set(item.path, item);
+          renderGrid();
+          renderSelection();
+          syncWorkspaceChrome();
+          return;
+        }
+        if (app.batch) {
+          app.batch = null;
+          renderGrid();
+          renderSelection();
+        }
+        app.inspectorOpen.table = true;
+        select(item.path, {itemMode});
+        syncWorkspaceChrome();
+      };
+
+      const starBtn = manageable && h("button", {
+        type: "button", class: "table-star-btn",
+        "aria-pressed": String(Boolean(item.favorite)),
+        "aria-label": `${item.favorite ? "Remove star from" : "Star"} ${item.name}`,
+        title: item.favorite ? "Starred" : "Star output",
+        innerHTML: STAR_SVG,
+        onclick: (event) => { event.stopPropagation(); toggleCardFavorite(item); },
+      });
+
+      const tagsWrap = h("div", {class: "table-tags"},
+        ...tags.slice(0, 2).map((tg) => h("span", {class: "table-tag", text: `#${tg}`})),
+        tags.length > 2 && h("span", {class: "small muted", text: `+${tags.length - 2}`}));
+
+      const actionsWrap = h("div", {class: "table-row-actions"},
+        starBtn,
+        canCompare && h("button", {
+          type: "button", class: "ab-btn", "data-slot": "a", "aria-pressed": String(isA),
+          "aria-label": `Assign ${item.name} to compare slot A`, text: "A",
+          onclick: (event) => { event.stopPropagation(); assignEntry("a", item); },
+        }),
+        canCompare && h("button", {
+          type: "button", class: "ab-btn", "data-slot": "b", "aria-pressed": String(isB),
+          "aria-label": `Assign ${item.name} to compare slot B`, text: "B",
+          onclick: (event) => { event.stopPropagation(); assignEntry("b", item); },
+        }),
+        h("button", {
+          type: "button", class: "btn compact quiet", text: "Stage",
+          title: `Screen ${item.name} on Stage`,
+          onclick: (event) => {
+            event.stopPropagation();
+            select(item.path, {itemMode});
+            setLayout("stage");
+          },
+        }));
+
+      return h("tr", {
+        "data-path": item.path,
+        "data-selected": String(isSelected),
+        "data-checked": String(isChecked),
+      },
+      h("td", {class: "col-sel"}, checkbox),
+      h("td", {class: "col-asset"},
+        h("div", {class: "table-asset-cell"},
+          thumbBox,
+          h("div", {class: "table-asset-copy"},
+            h("button", {type: "button", class: "table-asset-btn", text: item.name, title: item.caption || item.name, onclick: openRow}),
+            badges.childElementCount ? badges : null))),
+      h("td", {class: "col-kind"}, h("span", {class: "table-kind-pill", text: itemMode})),
+      h("td", {class: "col-engine"}, h("span", {text: engine})),
+      h("td", {class: "col-specs"}, h("span", {class: "table-specs", text: specsText, title: specsText})),
+      h("td", {class: "col-tags"}, tags.length ? tagsWrap : h("span", {class: "muted", text: "—"})),
+      h("td", {class: "col-size", text: parseSizeText(item)}),
+      h("td", {class: "col-actions"}, actionsWrap));
+    }));
   };
 
   const renderGrid = () => {
@@ -329,20 +674,60 @@
     }
     cards = next;
     $("empty").hidden = app.items.length > 0;
+    if ($("table-view")) $("table-view").hidden = app.layout !== "table" || app.items.length === 0;
+    renderTable();
+    renderStageFilmstrip();
+    renderInfiniteSentinel();
     syncFilterChrome();
   };
 
   // A newer read supersedes both the result and any error from the previous read.
   let listing;
   let hasMore = false;
+  let loadingMore = false;
+  let lastAutoLoadLen = -1;
+
+  const renderInfiniteSentinel = () => {
+    const sentinel = $("infinite-sentinel");
+    if (!sentinel) return;
+    const count = app.items.length;
+    const total = Math.max(count, Number(app.total || 0));
+    sentinel.hidden = count === 0;
+    if (count === 0) return;
+    const state = loadingMore ? "loading" : (hasMore ? "more" : "done");
+    sentinel.dataset.state = state;
+    $("infinite-dot")?.classList.toggle("pulse", loadingMore);
+    if ($("infinite-status")) {
+      $("infinite-status").textContent = loadingMore
+        ? `Loading more outputs… (${count.toLocaleString("en")} of ${total.toLocaleString("en")})`
+        : hasMore
+          ? `Loaded ${count.toLocaleString("en")} of ${total.toLocaleString("en")} · Scroll down to load more automatically`
+          : `All ${count.toLocaleString("en")} matching output${count === 1 ? "" : "s"} loaded`;
+    }
+    const pct = total > 0 ? Math.min(100, Math.round((count / total) * 100)) : 100;
+    if ($("infinite-bar-fill")) $("infinite-bar-fill").style.width = `${pct}%`;
+    if ($("infinite-bar")) $("infinite-bar").hidden = total <= count;
+    $("more").hidden = !hasMore;
+    $("more").disabled = !hasMore || loadingMore;
+    renderStageHeader();
+  };
+
   const loadItems = async ({reset = false, more = false} = {}) => {
+    if (more && (loadingMore || !hasMore)) return false;
     listing?.abort();
     const controller = listing = new AbortController();
     const useRemoteOffset = isRemote() && more && !reset && app.items.length > 0;
     const limit = reset ? app.boot.page_size : app.limit + (more ? app.boot.page_size : 0);
+    if (reset) {
+      lastAutoLoadLen = -1;
+      if ($("browse-scroll")) $("browse-scroll").scrollTop = 0;
+      if ($("scroll-top-btn")) $("scroll-top-btn").hidden = true;
+    }
+    loadingMore = Boolean(more);
     $("grid").setAttribute("aria-busy", "true");
     $("empty").hidden = $("more").disabled = true;
-    $("status").textContent = "Loading media…";
+    if (!more) $("status").textContent = "Loading media…";
+    renderInfiniteSentinel();
     try {
       const endpoint = isRemote() ? "/remote/items" : "/items";
       const params = {
@@ -354,6 +739,7 @@
       if (controller.signal.aborted) return false;
       if (!Array.isArray(found?.items)) throw new Error("Invalid media list.");
       if (found.remote) app.remote = found.remote;
+      const prevLen = app.items.length;
       if (useRemoteOffset) {
         const seen = new Set(app.items.map((it) => it.path));
         const appended = found.items.filter((it) => !seen.has(it.path));
@@ -363,25 +749,40 @@
         app.limit = limit;
         app.items = found.items;
       }
-      hasMore = found.more;
+      hasMore = Boolean(found.more);
+      app.total = Number.isFinite(Number(found.total)) ? Number(found.total) : app.items.length;
+      if (more && app.items.length <= prevLen) hasMore = false;
       $("status").textContent = found.status;
       renderKinds(found.counts);
       renderEngines(found.engines, found.engine);
       renderGrid();
       renderFilmstrip();
       if (app.selected && !cards.has(app.selected)) clearSelection();
+      if (app.layout === "stage" && !app.selected && app.items.length) {
+        const first = app.items[0];
+        select(first.path, {itemMode: first.mode || app.mode});
+      }
       syncWorkspaceChrome();
       return true;
     } catch (error) {
       if (controller.signal.aborted) return false;
-      $("status").textContent = "Couldn’t load media. Use Refresh library to retry.";
+      if (more) lastAutoLoadLen = -1;
+      if (!more) $("status").textContent = "Couldn’t load media. Use Refresh library to retry.";
       throw error;
     } finally {
       if (!controller.signal.aborted) {
+        loadingMore = false;
         $("grid").setAttribute("aria-busy", "false");
-        $("more").disabled = !hasMore;
+        renderInfiniteSentinel();
       }
     }
+  };
+
+  const maybeAutoLoadMore = () => {
+    if (!hasMore || loadingMore || app.view === "compare") return;
+    if (app.items.length === lastAutoLoadLen) return;
+    lastAutoLoadLen = app.items.length;
+    guard(() => loadItems({more: true}))();
   };
 
   const changeMode = (mode) => {
@@ -487,7 +888,7 @@
   });
 
   const pausePreview = () => {
-    for (const media of document.querySelectorAll(".inspector video, .inspector audio")) media.pause();
+    for (const media of document.querySelectorAll(".inspector video, .inspector audio, #stage-hero-mount video, #stage-hero-mount audio")) media.pause();
   };
 
   const renderPreview = () => {
@@ -679,7 +1080,12 @@
     }
     const listed = app.items.find((item) => item.path === path);
     if (listed) listed.favorite = updated.favorite;
+    if (listed && changes.tags !== undefined && typeof updated.tags === "string") {
+      listed.tags = updated.tags.split(",").map((s) => s.trim()).filter(Boolean);
+    }
     cards.get(path)?.setFavorite(updated.favorite);
+    if (app.layout === "table") renderTable();
+    if (app.layout === "stage") renderStageFilmstrip();
     for (const slot of ["a", "b"]) {
       if (app.pair[slot]?.path === path) app.pair[slot].favorite = updated.favorite;
     }
@@ -1457,6 +1863,17 @@
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
+    const isDesktopSplit = window.innerWidth > 820 && app.view !== "compare";
+    if (isDesktopSplit) {
+      try {
+        const parentWin = window.parent;
+        const rect = frame.getBoundingClientRect();
+        const topOffset = rect.top > 0 && rect.top < parentWin.innerHeight - 300 ? rect.top : 72;
+        const targetH = Math.max(660, Math.floor(parentWin.innerHeight - topOffset - 12));
+        if (Math.abs(frame.offsetHeight - targetH) > 4) frame.style.height = `${targetH}px`;
+        return;
+      } catch { /* Cross-origin parent fallback. */ }
+    }
     const content = $("app");
     const measured = content && !content.hidden ? Math.ceil(content.scrollHeight) : document.body.scrollHeight;
     const height = Math.max(860, measured + 24);
@@ -1579,6 +1996,185 @@
       syncWorkspaceChrome();
       queueFit();
     });
+    $("layout-switch")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-layout]");
+      if (!btn || btn.dataset.layout === app.layout) return;
+      setLayout(btn.dataset.layout);
+    });
+    $("inspector-toggle")?.addEventListener("click", () => {
+      app.inspectorOpen[app.layout] = !app.inspectorOpen[app.layout];
+      syncWorkspaceChrome();
+      queueFit();
+    });
+    $("open-on-stage")?.addEventListener("click", () => setLayout("stage"));
+    $("inspector-width-presets")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-width-preset]");
+      if (!btn) return;
+      const preset = btn.dataset.widthPreset;
+      const target = preset === "compact" ? 340 : preset === "wide" ? 580 : 430;
+      applyInspectorWidth(target, {save: true});
+    });
+
+    // Storyboard / Soundstage-Style Draggable Split Resizer
+    const resizer = $("workarea-resizer");
+    if (resizer) {
+      let drag = null;
+      resizer.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        const work = $("browse-workarea");
+        drag = {startX: event.clientX, startW: app.splitWidths[app.layout] || 430};
+        work?.classList.add("is-resizing");
+        resizer.setPointerCapture(event.pointerId);
+      });
+      resizer.addEventListener("pointermove", (event) => {
+        if (!drag) return;
+        applyInspectorWidth(drag.startW + (drag.startX - event.clientX), {save: false});
+      });
+      const finishResize = (event) => {
+        if (!drag) return;
+        drag = null;
+        $("browse-workarea")?.classList.remove("is-resizing");
+        if (resizer.hasPointerCapture(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+        applyInspectorWidth(app.splitWidths[app.layout], {save: true});
+      };
+      resizer.addEventListener("pointerup", finishResize);
+      resizer.addEventListener("pointercancel", finishResize);
+      resizer.addEventListener("dblclick", (event) => {
+        event.preventDefault();
+        applyInspectorWidth(DEFAULT_SPLIT_WIDTHS[app.layout] || 430, {save: true});
+      });
+      resizer.addEventListener("keydown", (event) => {
+        const cur = app.splitWidths[app.layout] || 430;
+        if (event.key === "ArrowLeft") { event.preventDefault(); applyInspectorWidth(cur + 24, {save: true}); }
+        else if (event.key === "ArrowRight") { event.preventDefault(); applyInspectorWidth(cur - 24, {save: true}); }
+        else if (event.key === "Home") { event.preventDefault(); applyInspectorWidth(340, {save: true}); }
+        else if (event.key === "End") { event.preventDefault(); applyInspectorWidth(580, {save: true}); }
+      });
+    }
+
+    // Stage controls: stepping, zoom, compare jump, fullscreen
+    const stepStage = (delta) => {
+      if (!app.items.length) return;
+      const curIdx = app.items.findIndex((it) => it.path === app.selected);
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + app.items.length) % app.items.length;
+      const next = app.items[nextIdx];
+      select(next.path, {itemMode: next.mode || app.mode});
+      if (delta > 0 && nextIdx >= app.items.length - 4) maybeAutoLoadMore();
+    };
+    $("stage-prev")?.addEventListener("click", () => stepStage(-1));
+    $("stage-next")?.addEventListener("click", () => stepStage(1));
+    $("stage-zoom-group")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-stage-zoom]");
+      if (!btn) return;
+      app.stageZoom = btn.dataset.stageZoom;
+      syncWorkspaceChrome();
+    });
+    $("stage-open-compare")?.addEventListener("click", () => {
+      if (app.pair.a && app.pair.b && !$("compare-view").children.length) compare();
+      else setWorkspaceView("compare");
+    });
+    $("stage-fullscreen")?.addEventListener("click", async () => {
+      const mount = $("stage-hero-mount");
+      if (!mount?.requestFullscreen) return;
+      try {
+        if (document.fullscreenElement === mount) await document.exitFullscreen();
+        else await mount.requestFullscreen();
+      } catch { /* Fullscreen blocked by browser policy. */ }
+    });
+
+    // Table select-all checkbox
+    $("table-select-all")?.addEventListener("change", (event) => {
+      if (event.target.checked) {
+        if (!app.batch) app.batch = new Map();
+        for (const entry of app.items) app.batch.set(entry.path, entry);
+      } else if (app.batch) {
+        for (const entry of app.items) app.batch.delete(entry.path);
+        if (!app.batch.size && app.view !== "batch") app.batch = null;
+      }
+      renderGrid();
+      renderSelection();
+      syncWorkspaceChrome();
+    });
+
+    // Scroll-to-top + Automatic Infinite Scroll (both desktop pane & mobile viewport)
+    const browseScroll = $("browse-scroll");
+    const checkScrollNearBottom = () => {
+      if (app.layout === "stage" || app.view === "compare") return;
+      if (window.innerWidth > 820 && browseScroll) {
+        const top = browseScroll.scrollTop;
+        if ($("scroll-top-btn")) $("scroll-top-btn").hidden = top < 260;
+        if (browseScroll.scrollHeight > browseScroll.clientHeight + 4
+            && top + browseScroll.clientHeight >= browseScroll.scrollHeight - 280) {
+          maybeAutoLoadMore();
+        }
+      } else {
+        const doc = document.documentElement;
+        if ($("scroll-top-btn")) $("scroll-top-btn").hidden = window.scrollY < 320;
+        if (window.scrollY + window.innerHeight >= doc.scrollHeight - 320) {
+          maybeAutoLoadMore();
+        }
+      }
+    };
+    browseScroll?.addEventListener("scroll", checkScrollNearBottom, {passive: true});
+    window.addEventListener("scroll", checkScrollNearBottom, {passive: true});
+    $("scroll-top-btn")?.addEventListener("click", () => {
+      const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (window.innerWidth > 820 && browseScroll) {
+        browseScroll.scrollTo({top: 0, behavior: smooth ? "smooth" : "auto"});
+      } else {
+        window.scrollTo({top: 0, behavior: smooth ? "smooth" : "auto"});
+      }
+    });
+    if (typeof IntersectionObserver === "function") {
+      const sentinel = $("infinite-sentinel");
+      if (sentinel && browseScroll) {
+        const paneObserver = new IntersectionObserver((entries) => {
+          if (window.innerWidth > 820 && entries.some((entry) => entry.isIntersecting)) maybeAutoLoadMore();
+        }, {root: browseScroll, rootMargin: "320px 0px"});
+        paneObserver.observe(sentinel);
+        const docObserver = new IntersectionObserver((entries) => {
+          if (window.innerWidth <= 820 && entries.some((entry) => entry.isIntersecting)) maybeAutoLoadMore();
+        }, {root: null, rootMargin: "320px 0px"});
+        docObserver.observe(sentinel);
+      }
+      const strip = $("stage-filmstrip");
+      const stripSentinel = $("stage-filmstrip-sentinel");
+      if (strip && stripSentinel) {
+        new IntersectionObserver((entries) => {
+          if (app.layout === "stage" && entries.some((entry) => entry.isIntersecting)) maybeAutoLoadMore();
+        }, {root: strip, rootMargin: "0px 240px 0px 0px"}).observe(stripSentinel);
+      }
+    }
+
+    // Keyboard shortcuts (1/2/3 layouts, Stage stepping/star/enhance/fullscreen)
+    document.addEventListener("keydown", (event) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (document.querySelector("dialog[open]")) return;
+      const tag = event.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+      if (event.key === "1") { setLayout("catalog"); return; }
+      if (event.key === "2") { setLayout("stage"); return; }
+      if (event.key === "3") { setLayout("table"); return; }
+      if (app.layout === "stage" && app.view === "browse") {
+        if (event.key === "ArrowLeft") { event.preventDefault(); stepStage(-1); }
+        else if (event.key === "ArrowRight") { event.preventDefault(); stepStage(1); }
+        else if (event.key.toLowerCase() === "s" && app.item && canManage()) {
+          event.preventDefault();
+          annotate({favorite: !app.item.favorite});
+        } else if (event.key.toLowerCase() === "e" && !$("tab-enhance").hidden) {
+          event.preventDefault();
+          app.inspectorOpen.stage = true;
+          app.tab = "enhance";
+          renderTabs();
+          syncWorkspaceChrome();
+        } else if (event.key.toLowerCase() === "f") {
+          event.preventDefault();
+          $("stage-fullscreen")?.click();
+        }
+      }
+    });
+
     $("more").addEventListener("click", guard(async () => { await loadItems({more: true}); }));
 
     // Workspace View Switcher
@@ -1812,7 +2408,15 @@
       subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"],
     });
     document.addEventListener("toggle", queueFit, true);
-    window.addEventListener("resize", queueFit);
+    window.addEventListener("resize", () => {
+      applyInspectorWidth(app.splitWidths[app.layout]);
+      queueFit();
+    });
+    try {
+      if (window.frameElement && window.parent && window.parent !== window) {
+        window.parent.addEventListener("resize", queueFit);
+      }
+    } catch { /* Cross-origin parent. */ }
 
     const whenShown = (callback) => {
       let frame = null;
