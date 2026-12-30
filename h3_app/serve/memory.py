@@ -258,20 +258,190 @@ class ModelSupervisor:
         self.prefill_reserve_mib = max(0.0, float(prefill_reserve_mib))
         self._budget_lock = threading.Lock()
         self._pending_mib = 0.0
+        self._lifecycle_depth = 0
         self._drain_until = 0.0
         self._lock = threading.RLock()
+        self._tls = threading.local()
         self._factories: dict[str, tuple[float, Callable[[], ManagedModelRunner]]] = {}
         self._loaded: dict[str, _LoadedModel] = {}
         self._access_order = count()  # Strict LRU ordering even within one clock tick.
         self._spec_signatures: dict[str, str] = {}
         self._shared_assets: dict[str, Any] = {}
+        self._shared_asset_owners: dict[str, set[str]] = {}
 
-    def get_shared_asset(self, key: str, builder: Callable[[], Any]) -> Any:
+    @contextmanager
+    def _lifecycle_locked(self) -> Iterator[None]:
         with self._lock:
+            with self._budget_lock:
+                self._lifecycle_depth += 1
+            try:
+                yield
+            finally:
+                with self._budget_lock:
+                    self._lifecycle_depth -= 1
+
+    def _try_acquire_for_eviction(self) -> bool:
+        """Acquire `_lock` without blocking on a lifecycle mutation that could wait on the caller's runner."""
+        deadline = time.monotonic() + 0.25
+        while True:
+            if self._lock.acquire(blocking=False):
+                return True
+            with self._budget_lock:
+                if self._lifecycle_depth > 0:
+                    return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.0005)
+
+    @staticmethod
+    def _module_shared_refs(module: torch.nn.Module) -> list[tuple[dict[str, Any], str, bool]]:
+        refs: list[tuple[dict[str, Any], str, bool]] = []
+        for sub in module.modules():
+            for k, v in sub._parameters.items():
+                if torch.is_tensor(v):
+                    refs.append((sub._parameters, k, True))
+            for k, v in sub._buffers.items():
+                if torch.is_tensor(v):
+                    refs.append((sub._buffers, k, False))
+        return refs
+
+    @classmethod
+    def _shared_asset_is_offloaded(cls, asset: Any, device: torch.device) -> bool:
+        if not isinstance(asset, torch.nn.Module):
+            return False
+        for container, key, _is_param in cls._module_shared_refs(asset):
+            t = container[key]
+            if t.device != device:
+                return True
+        return False
+
+    @classmethod
+    def _shared_asset_footprint_mib(cls, asset: Any) -> float:
+        if not isinstance(asset, torch.nn.Module):
+            return 0.0
+        sizes: dict[int, int] = {}
+        for container, key, _is_param in cls._module_shared_refs(asset):
+            t = container[key]
+            storage = t.untyped_storage()
+            sizes[storage.data_ptr()] = storage.nbytes()
+        return sum(sizes.values()) / float(1 << 20)
+
+    def _offload_shared_asset(self, asset: Any) -> bool:
+        clear_fn = getattr(asset, "clear_runtime_caches", None)
+        if callable(clear_fn):
+            clear_fn()
+        if not isinstance(asset, torch.nn.Module):
+            return False
+        cpu_dev = torch.device("cpu")
+        use_pin = self.device.type == "cuda"
+        moved = False
+        seen: dict[int, torch.Tensor] = {}
+        for container, key, is_param in self._module_shared_refs(asset):
+            t = container[key]
+            if t.device.type == "cpu":
+                continue
+            moved = True
+            ptr = t.data_ptr()
+            cached = seen.get(ptr)
+            if cached is None:
+                cached = t.detach().to(cpu_dev, copy=True)
+                if use_pin:
+                    try:
+                        cached = cached.pin_memory()
+                    except RuntimeError:
+                        pass
+                seen[ptr] = cached
+            container[key] = torch.nn.Parameter(cached, requires_grad=False) if is_param else cached
+        if moved and self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+        return moved
+
+    def _restore_shared_asset(self, asset: Any) -> None:
+        if not isinstance(asset, torch.nn.Module):
+            return
+        non_blocking = self.device.type == "cuda"
+        moved = False
+        seen: dict[int, torch.Tensor] = {}
+        for container, key, is_param in self._module_shared_refs(asset):
+            t = container[key]
+            if t.device == self.device:
+                continue
+            moved = True
+            ptr = t.data_ptr()
+            cached = seen.get(ptr)
+            if cached is None:
+                cached = t.to(self.device, non_blocking=non_blocking)
+                seen[ptr] = cached
+            container[key] = torch.nn.Parameter(cached, requires_grad=False) if is_param else cached
+        if moved and non_blocking and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+
+    def _sync_shared_assets_locked(self) -> None:
+        if not self._shared_assets:
+            return
+        evicted_cuda = False
+        for key in list(self._shared_assets):
+            asset = self._shared_assets[key]
+            owners = self._shared_asset_owners.get(key)
+            if owners:
+                loaded_owners = [mid for mid in owners if mid in self._loaded]
+                if not loaded_owners:
+                    self._shared_assets.pop(key, None)
+                    self._shared_asset_owners.pop(key, None)
+                    clear_fn = getattr(asset, "clear_runtime_caches", None)
+                    if callable(clear_fn):
+                        clear_fn()
+                    if isinstance(asset, torch.nn.Module):
+                        asset.to("cpu")
+                        evicted_cuda = True
+                    del asset
+                    continue
+                if all(
+                    self._loaded[mid].runner.is_sleeping and not self._loaded[mid].busy
+                    for mid in loaded_owners
+                ):
+                    self._offload_shared_asset(asset)
+            elif self._loaded and all(m.runner.is_sleeping and not m.busy for m in self._loaded.values()):
+                self._offload_shared_asset(asset)
+        if evicted_cuda and self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _restore_shared_assets_for_model_locked(self, model_id: str) -> None:
+        for key, asset in self._shared_assets.items():
+            owners = self._shared_asset_owners.get(key)
+            if owners and model_id not in owners:
+                continue
+            if self._shared_asset_is_offloaded(asset, self.device):
+                self._restore_shared_asset(asset)
+
+    def _offloaded_shared_mib_for_model_locked(self, model_id: str) -> float:
+        extra_mib = 0.0
+        for key, asset in self._shared_assets.items():
+            owners = self._shared_asset_owners.get(key)
+            if owners and model_id not in owners:
+                continue
+            if self._shared_asset_is_offloaded(asset, self.device):
+                extra_mib += self._shared_asset_footprint_mib(asset)
+        return extra_mib
+
+    def get_shared_asset(
+        self,
+        key: str,
+        builder: Callable[[], Any],
+        *,
+        owner_id: str | None = None,
+    ) -> Any:
+        with self._lock:
+            eff_owner = owner_id if owner_id is not None else getattr(self._tls, "loading_model_id", None)
             hit = self._shared_assets.get(key)
             if hit is None:
                 hit = builder()
                 self._shared_assets[key] = hit
+            elif self._shared_asset_is_offloaded(hit, self.device):
+                self._restore_shared_asset(hit)
+            if eff_owner:
+                self._shared_asset_owners.setdefault(key, set()).add(str(eff_owner))
             return hit
 
     def register_factory(
@@ -285,7 +455,7 @@ class ModelSupervisor:
     ) -> None:
         """For hot registration, compare and replace without exposing the old factory to new requests."""
         estimate = float(estimated_footprint_mib)
-        with self._lock:
+        with self._lifecycle_locked():
             if reconfigure and model_id in self._loaded:
                 if self._spec_signatures.get(model_id) == spec_signature:
                     return
@@ -383,8 +553,9 @@ class ModelSupervisor:
             return
         granted = self._try_reserve(minimum, preferred)
         # Scheduler threads may hold a runner lock. Never block them on a
-        # lifecycle operation that could itself be waiting for that runner.
-        if granted is None and self._lock.acquire(blocking=False):
+        # lifecycle operation that could itself be waiting for that runner,
+        # while still riding out brief read-only status_snapshot() polls.
+        if granted is None and self._try_acquire_for_eviction():
             try:
                 with self._budget_lock:
                     target = minimum + self.safety_margin_mib + self._pending_mib
@@ -446,17 +617,24 @@ class ModelSupervisor:
                 del model, runner
                 if self.device.type == "cuda":
                     torch.cuda.empty_cache()
+            self._sync_shared_assets_locked()
             mem = query_cuda_free_total_mib(self.device)
             if mem is not None and mem[0] >= need_free_mib:
                 return mem[0]
+        self._sync_shared_assets_locked()
         mem = query_cuda_free_total_mib(self.device)
         return mem[0] if mem is not None else 0.0
 
     def _wake(self, model_id: str, model: _LoadedModel) -> None:
+        shared_extra = self._offloaded_shared_mib_for_model_locked(model_id)
         if model.runner.is_sleeping:
-            with self._reserve(model_id, model.runner.footprint_mib()):
+            with self._reserve(model_id, model.runner.footprint_mib() + shared_extra):
+                self._restore_shared_assets_for_model_locked(model_id)
                 model.runner.wake_up()
                 model._weights_mib = None
+        elif shared_extra > 0.0:
+            with self._reserve(model_id, shared_extra):
+                self._restore_shared_assets_for_model_locked(model_id)
         model.last_used = next(self._access_order)
 
     def drain_if_idle(self) -> bool:
@@ -482,19 +660,24 @@ class ModelSupervisor:
         if entry is None:
             raise KeyError(f"Unknown model_id {model_id!r} in h3-serve")
         est_mib, factory = entry
-        with self._reserve(model_id, est_mib):
-            model = self._track(model_id, factory())
+        prev_loading = getattr(self._tls, "loading_model_id", None)
+        self._tls.loading_model_id = model_id
+        try:
+            with self._reserve(model_id, est_mib):
+                model = self._track(model_id, factory())
+        finally:
+            self._tls.loading_model_id = prev_loading
         self._loaded[model_id] = model
         return model
 
     def acquire(self, model_id: str) -> ManagedModelRunner:
         """Return an awake runner, sleeping idle peers if VRAM is tight."""
-        with self._lock:
+        with self._lifecycle_locked():
             return self._acquire_locked(model_id).runner
 
     def acquire_lease(self, model_id: str) -> RunnerLease:
         """Reserve the runner before releasing the supervisor lock."""
-        with self._lock:
+        with self._lifecycle_locked():
             model = self._acquire_locked(model_id)
             lease = RunnerLease(self, model_id, model.runner)
             model.leases.add(lease._token)
@@ -504,17 +687,18 @@ class ModelSupervisor:
         return self.acquire_lease(model_id)
 
     def sleep_model(self, model_id: str) -> bool:
-        with self._lock:
+        with self._lifecycle_locked():
             model = self._loaded.get(model_id)
             if model is None:
                 return False
             if model.busy:
                 raise RuntimeError(f"Cannot sleep {model_id!r} while requests are active.")
             model.runner.sleep()
+            self._sync_shared_assets_locked()
             return True
 
     def wake_model(self, model_id: str) -> bool:
-        with self._lock:
+        with self._lifecycle_locked():
             self._check_draining()
             model = self._loaded.get(model_id)
             if model is None:
@@ -523,7 +707,7 @@ class ModelSupervisor:
             return True
 
     def unload_model(self, model_id: str, *, force: bool = False) -> bool:
-        with self._lock:
+        with self._lifecycle_locked():
             model = self._loaded.get(model_id)
             if model is None:
                 return False
@@ -531,6 +715,8 @@ class ModelSupervisor:
                 raise RuntimeError(f"Cannot unload {model_id!r} while requests are active.")
             del self._loaded[model_id]
         model.runner.stop()
+        with self._lock:
+            self._sync_shared_assets_locked()
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
         return True
@@ -538,19 +724,20 @@ class ModelSupervisor:
     def sleep_all(self, *, exclude: set[str] | None = None) -> list[str]:
         excl = exclude or set()
         slept: list[str] = []
-        with self._lock:
+        with self._lifecycle_locked():
             for mid, model in self._idle_models(excl):
                 try:
                     model.runner.sleep()
                     slept.append(mid)
                 except Exception:
                     pass
+            self._sync_shared_assets_locked()
         return slept
 
     def release_vram(self, need_free_mib: float = 0.0, *, exclude: set[str] | None = None) -> dict[str, Any]:
         """Sleep or unload idle models to free at least `need_free_mib` (or sleep all idle when `<= 0`)."""
         excl = exclude or set()
-        with self._lock:
+        with self._lifecycle_locked():
             if need_free_mib <= 0:
                 slept = self.sleep_all(exclude=excl)
                 mem = query_cuda_free_total_mib(self.device)
@@ -567,13 +754,22 @@ class ModelSupervisor:
             }
 
     def stop_all(self) -> None:
-        with self._lock:
+        with self._lifecycle_locked():
             runners = [model.runner for model in self._loaded.values()]
+            shared = list(self._shared_assets.values())
             self._loaded.clear()
             self._shared_assets.clear()
+            self._shared_asset_owners.clear()
         for r in runners:
             try:
                 r.stop()
+            except Exception:
+                pass
+        for asset in shared:
+            try:
+                clear_fn = getattr(asset, "clear_runtime_caches", None)
+                if callable(clear_fn):
+                    clear_fn()
             except Exception:
                 pass
         if self.device.type == "cuda" and torch.cuda.is_available():

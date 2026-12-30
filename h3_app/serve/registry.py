@@ -137,6 +137,7 @@ def _shared_modded_dac_for(
     codec_pth: Path,
     *,
     cache_dir: Path | None,
+    owner_id: str | None = None,
 ) -> ModdedDACCodec:
     st = codec_pth.stat()
     # Drama 3 and S2-Pro ship the exact same 1,871,099,728-byte `codec.pth`; hash head+tail+size for <0.2ms identity check.
@@ -155,7 +156,7 @@ def _shared_modded_dac_for(
 
         return load_modded_dac_codec(codec_pth, supervisor.device, cache_dir=cache_dir)
 
-    codec: ModdedDACCodec = supervisor.get_shared_asset(asset_key, _build)
+    codec: ModdedDACCodec = supervisor.get_shared_asset(asset_key, _build, owner_id=owner_id)
     first_param = next(codec.parameters(), None)
     if first_param is not None and first_param.device != supervisor.device:
         codec.to(supervisor.device)
@@ -201,7 +202,9 @@ def _load_drama3(
     from .models.drama3 import Drama3ModelRunner
 
     opts = spec.options
-    shared_dac = _shared_modded_dac_for(supervisor, spec.model_path / "codec.pth", cache_dir=cache_dir)
+    shared_dac = _shared_modded_dac_for(
+        supervisor, spec.model_path / "codec.pth", cache_dir=cache_dir, owner_id=spec.model_id,
+    )
     runner = Drama3ModelRunner.load(
         spec.model_path,
         model_id=spec.model_id,
@@ -253,7 +256,9 @@ def _load_s2pro(
     from .models.s2pro import S2ProModelRunner
 
     opts = spec.options
-    shared_dac = _shared_modded_dac_for(supervisor, spec.model_path / "codec.pth", cache_dir=cache_dir)
+    shared_dac = _shared_modded_dac_for(
+        supervisor, spec.model_path / "codec.pth", cache_dir=cache_dir, owner_id=spec.model_id,
+    )
     return S2ProModelRunner.load(
         spec.model_path,
         model_id=spec.model_id,
@@ -566,7 +571,7 @@ def _load_amphion_live(
     supervisor: ModelSupervisor,
     spec: ModelSpec,
     _cache_dir: Path | None,
-    _capture_graphs: bool,
+    capture_graphs: bool,
     stamp: Callable[[str], None],
 ) -> ManagedModelRunner:
     from .models.amphion_live import AmphionLiveRunner
@@ -581,6 +586,7 @@ def _load_amphion_live(
         talker_dir=opts.get("talker_path"),
         supervisor=supervisor,
         s2pro_model_id=str(opts.get("s2pro_model_id") or "fishaudio/s2-pro"),
+        capture_graphs=capture_graphs,
         stamp=stamp,
     )
 
@@ -922,7 +928,12 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
             or str(cfg.get("model_type") or "").lower() == "qwen3_5_text"
         ),
         estimate_footprint_mib=_estimate_amphion_mib,
-        signature_options=lambda opts: {"max_sessions": int(opts.get("max_sessions", 4))},
+        signature_options=lambda opts: {
+            "max_sessions": int(opts.get("max_sessions", 4)),
+            "encoder_path": _opt_path_str(opts.get("encoder_path")),
+            "talker_path": _opt_path_str(opts.get("talker_path")),
+            "s2pro_model_id": str(opts.get("s2pro_model_id") or "fishaudio/s2-pro"),
+        },
         load_runner=_load_amphion_live,
     ),
     ModelKindDescriptor(

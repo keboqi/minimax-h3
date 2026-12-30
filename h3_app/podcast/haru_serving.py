@@ -605,7 +605,8 @@ class ManagedHaruServer:
 
                 mgr = shared_h3_serve(self.runtime)
                 if self.config.sleep_mode == "auto" and self._sleep_enabled and _can_sleep_in_host_ram(self.config.model_path):
-                    mgr.sleep_model(self.config.model_path)
+                    if not mgr.sleep_model(self.config.model_path):
+                        return False
                     self.sleeping = True
                     _invalidate_health_cache(self.config.base_url)
                     report("Haru weights offloaded to pinned host RAM (h3-serve <0.5s wake)")
@@ -639,7 +640,8 @@ class ManagedHaruServer:
             if self._h3_serve_url is not None:
                 from h3_app.serve.client import shared_h3_serve
 
-                shared_h3_serve(self.runtime).wake_model(self.config.model_path)
+                if not shared_h3_serve(self.runtime).wake_model(self.config.model_path):
+                    return False
                 self.sleeping = False
                 _invalidate_health_cache(self.config.base_url)
                 report("Woke Haru from pinned host RAM in h3-serve")

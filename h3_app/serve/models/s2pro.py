@@ -1152,13 +1152,9 @@ class S2ProModelRunner:
             if cached is None:
                 mono = decode_audio_bytes_mono(raw_bytes, target_sr=SAMPLE_RATE)
                 wav_t = torch.from_numpy(mono).to(device=self.device, dtype=torch.float32).view(1, -1)
-                with torch.inference_mode(), self._codec_lock:
-                    prev_tf32 = torch.backends.cudnn.allow_tf32
-                    torch.backends.cudnn.allow_tf32 = False
-                    try:
-                        indices = self.codec.encode(wav_t)
-                    finally:
-                        torch.backends.cudnn.allow_tf32 = prev_tf32
+                codec_lock = getattr(self.codec, "lock", None) or self._codec_lock
+                with torch.inference_mode(), codec_lock:
+                    indices = self.codec.encode(wav_t)
                 cached = indices[0].detach().to(device="cpu", dtype=torch.int64).contiguous()
                 if cached.shape[0] > self.cfg.num_codebooks:
                     cached = cached[: self.cfg.num_codebooks]
@@ -1180,7 +1176,8 @@ class S2ProModelRunner:
     def _decode_codes_to_audio(self, codes_10_by_t: torch.Tensor) -> np.ndarray:
         if codes_10_by_t.ndim != 2 or codes_10_by_t.shape[1] == 0:
             return np.zeros((0,), dtype=np.float32)
-        with torch.inference_mode(), self._codec_lock:
+        codec_lock = getattr(self.codec, "lock", None) or self._codec_lock
+        with torch.inference_mode(), codec_lock:
             codes_dev = codes_10_by_t.to(device=self.device, dtype=torch.int64).unsqueeze(0)
             audio = self.codec.decode(codes_dev)
             return audio[0].detach().to(dtype=torch.float32, device="cpu").numpy()

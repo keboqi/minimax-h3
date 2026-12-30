@@ -400,6 +400,14 @@ class ModdedDACCodec(nn.Module):
         self.quantizer = CodecQuantizer(**kw)
         self.decoder = CodecDecoder(**kw)
         self._codec_dtype = dtype
+        self.lock = threading.RLock()
+
+    def clear_runtime_caches(self) -> None:
+        with self.lock:
+            for sub in self.modules():
+                cache = getattr(sub, "_rope_mask_cache", None)
+                if isinstance(cache, dict):
+                    cache.clear()
 
     def _param_dtype(self) -> torch.dtype:
         return self.decoder.model[0].conv.weight.dtype
@@ -407,26 +415,28 @@ class ModdedDACCodec(nn.Module):
     @torch.inference_mode()
     def encode(self, audio: torch.Tensor) -> torch.Tensor:
         """Mono audio `[B, samples]` at 44.1 kHz -> int64 codes `[B, 10, frames]`."""
-        rem = (-audio.shape[-1]) % FRAME_LENGTH
-        if rem:
-            audio = F.pad(audio, (0, rem))
-        param_dtype = self._param_dtype()
-        return self.quantizer.encode(self.encoder(audio.to(param_dtype).unsqueeze(1)))
+        with self.lock:
+            rem = (-audio.shape[-1]) % FRAME_LENGTH
+            if rem:
+                audio = F.pad(audio, (0, rem))
+            param_dtype = self._param_dtype()
+            return self.quantizer.encode(self.encoder(audio.to(param_dtype).unsqueeze(1)))
 
     @torch.inference_mode()
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
         """Codes `[B, 10, frames]` -> mono float32 audio `[B, frames * 2048]`."""
-        if codes.shape[-1] == 0:
-            return torch.zeros((codes.shape[0], 0), dtype=torch.float32, device=codes.device)
-        param_dtype = self._param_dtype()
-        pieces: list[torch.Tensor] = []
-        total_frames = codes.shape[-1]
-        for start in range(0, total_frames, DECODE_WINDOW):
-            first = max(0, start - DECODE_CONTEXT)
-            end = min(total_frames, start + DECODE_WINDOW)
-            wav = self.decoder(self.quantizer.decode(codes[..., first:end], param_dtype))[:, 0]
-            pieces.append(wav[:, (start - first) * FRAME_LENGTH :].float())
-        return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=-1)
+        with self.lock:
+            if codes.shape[-1] == 0:
+                return torch.zeros((codes.shape[0], 0), dtype=torch.float32, device=codes.device)
+            param_dtype = self._param_dtype()
+            pieces: list[torch.Tensor] = []
+            total_frames = codes.shape[-1]
+            for start in range(0, total_frames, DECODE_WINDOW):
+                first = max(0, start - DECODE_CONTEXT)
+                end = min(total_frames, start + DECODE_WINDOW)
+                wav = self.decoder(self.quantizer.decode(codes[..., first:end], param_dtype))[:, 0]
+                pieces.append(wav[:, (start - first) * FRAME_LENGTH :].float())
+            return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=-1)
 
 
 def fold_codec_weight_norm(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:

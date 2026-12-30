@@ -344,7 +344,7 @@ class GatewayContext:
                 ref_path = Path(str(item["audio_path"])).resolve()
                 if not self.media_policy.is_allowed(ref_path):
                     return None, JSONResponse(
-                        status_code=400,
+                        status_code=403,
                         content={"error": {"message": f"references[{idx}].audio_path is outside allowed_media_dir"}},
                     )
                 if not ref_path.is_file():

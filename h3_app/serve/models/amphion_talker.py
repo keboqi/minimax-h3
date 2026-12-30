@@ -497,11 +497,13 @@ class DotsTalkerRunner(nn.Module):
         encode_fn: Callable[[str], list[int]],
         device: torch.device,
         dtype: torch.dtype,
+        xvec_dim: int = 512,
     ) -> None:
         super().__init__()
         self.device = device
         self.dtype = dtype
         self.encode_fn = encode_fn
+        self.xvec_dim = max(1, int(xvec_dim))
         self._sleeping = False
 
         self.embed_tokens = nn.Embedding(vocab_size, llm_hidden)
@@ -513,7 +515,7 @@ class DotsTalkerRunner(nn.Module):
         self.hidden_proj = nn.Linear(llm_hidden, dit_hidden)
         self.latent_proj = nn.Linear(LATENT_DIM, dit_hidden)
         self.coordinate_proj = nn.Linear(LATENT_DIM, dit_hidden)
-        self.xvec_proj = nn.Sequential(nn.Linear(512, dit_hidden), nn.LayerNorm(dit_hidden))
+        self.xvec_proj = nn.Sequential(nn.Linear(self.xvec_dim, dit_hidden), nn.LayerNorm(dit_hidden))
 
         self.time_embedder = _TimestepEmbedder(dit_hidden)
         self.dit_blocks = nn.ModuleList([_DiTBlock(dit_hidden, dit_heads, dit_ffn) for _ in range(dit_layers)])
@@ -528,17 +530,28 @@ class DotsTalkerRunner(nn.Module):
         self._dit_cos, self._dit_sin = build_rope_cache(64, dit_hidden // dit_heads, 10000.0, device, dtype=dtype)
 
     def extract_speaker_embedding(self, pcm_16k: np.ndarray) -> torch.Tensor:
-        """Compute a deterministic 512-dim normalized acoustic summary vector from 16 kHz reference audio."""
+        """Compute a deterministic `xvec_dim`-dim normalized acoustic summary vector from 16 kHz reference audio."""
         arr = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
         if arr.size == 0:
-            return torch.zeros(1, 512, device=self.device, dtype=self.dtype)
+            return torch.zeros(1, self.xvec_dim, device=self.device, dtype=self.dtype)
         wav = torch.from_numpy(arr).to(self.device)
         if wav.numel() < 512:
             wav = F.pad(wav, (0, 512 - wav.numel()))
-        spec = torch.stft(wav, n_fft=512, hop_length=160, win_length=400, return_complex=True).abs()
+        spec = torch.stft(
+            wav,
+            n_fft=512,
+            hop_length=160,
+            win_length=400,
+            window=torch.hann_window(400, device=wav.device),
+            return_complex=True,
+        ).abs()
         mean_spec = spec.mean(dim=-1)  # [257]
         std_spec = spec.std(dim=-1)  # [257]
         feat = torch.cat((mean_spec[:256], std_spec[:256]), dim=0)
+        if feat.numel() < self.xvec_dim:
+            feat = F.pad(feat, (0, self.xvec_dim - feat.numel()))
+        elif feat.numel() > self.xvec_dim:
+            feat = feat[: self.xvec_dim]
         feat = F.normalize(feat.float(), dim=0).unsqueeze(0).to(self.dtype)
         return feat
 
@@ -579,7 +592,7 @@ class DotsTalkerRunner(nn.Module):
         xvec = (
             voice_cond.xvec
             if (voice_cond is not None and voice_cond.xvec is not None)
-            else torch.zeros(1, 512, device=self.device, dtype=self.dtype)
+            else torch.zeros(1, self.xvec_dim, device=self.device, dtype=self.dtype)
         )
         xvec_emb = self.xvec_proj(xvec.to(device=self.device, dtype=self.dtype))
 
@@ -666,6 +679,24 @@ class DotsTalkerRunner(nn.Module):
         dit_cfg = cfg.get("DiT") or {}
         stamp(f"Loading AmphionLive Dots.TTS Talker ({root.name}) onto {dev}")
 
+        model_st = root / "model.safetensors"
+        if not model_st.is_file():
+            raise FileNotFoundError(f"Missing model.safetensors in DotsTalker directory: {root}")
+
+        with PinnedBulkLoader(dev) as bulk:
+            _, hdr, _ = bulk.read_header(model_st)
+            sd, _ = bulk.load_tensors_to_device(model_st, list(hdr.keys()))
+            voc_st = root / "vocoder.safetensors"
+            voc_sd: dict[str, torch.Tensor] = {}
+            if voc_st.is_file():
+                _, v_hdr, _ = bulk.read_header(voc_st)
+                voc_sd, _ = bulk.load_tensors_to_device(voc_st, list(v_hdr.keys()))
+
+        xvec_w = sd.get("xvec_proj.0.weight")
+        xvec_dim = int(xvec_w.shape[1]) if xvec_w is not None and xvec_w.ndim == 2 else int(
+            cfg.get("campplus_embedding_size", 512)
+        )
+
         runner = cls(
             vocab_size=int(llm_cfg.get("vocab_size", 151672)),
             llm_hidden=int(llm_cfg.get("hidden_size", 1536)),
@@ -682,27 +713,59 @@ class DotsTalkerRunner(nn.Module):
             encode_fn=encode_fn,
             device=dev,
             dtype=dt,
+            xvec_dim=xvec_dim,
         )
 
-        with PinnedBulkLoader(dev) as bulk:
-            model_st = root / "model.safetensors"
-            if model_st.is_file():
-                _, hdr, _ = bulk.read_header(model_st)
-                sd, _ = bulk.load_tensors_to_device(model_st, list(hdr.keys()))
-                remapped: dict[str, torch.Tensor] = {}
-                for k, v in sd.items():
-                    v_cast = v.to(device=dev, dtype=dt)
-                    if k.startswith("llm.model.embed_tokens."):
-                        remapped[k.replace("llm.model.", "")] = v_cast
-                    elif k.startswith("llm.model.layers."):
-                        remapped[k.replace("llm.model.layers.", "llm_layers.")] = v_cast
-                    elif k.startswith("llm.model.norm."):
-                        remapped[k.replace("llm.model.norm.", "llm_norm.")] = v_cast
-                    elif k.startswith(("eos_proj.", "hidden_proj.", "latent_proj.", "coordinate_proj.", "xvec_proj.")):
-                        remapped[k] = v_cast
-                    elif k.startswith("velocity_field_predictor.time_embedder."):
-                        remapped[k.replace("velocity_field_predictor.", "")] = v_cast
-                runner.load_state_dict(remapped, strict=False)
+        expected_keys = set(runner.state_dict().keys())
+        remapped: dict[str, torch.Tensor] = {}
+        for k, v in sd.items():
+            v_cast = v.to(device=dev, dtype=dt)
+            if k in expected_keys:
+                remapped[k] = v_cast
+            elif k.startswith("llm.model.embed_tokens."):
+                remapped[k.replace("llm.model.", "", 1)] = v_cast
+            elif k.startswith("llm.model.layers."):
+                remapped[k.replace("llm.model.layers.", "llm_layers.", 1)] = v_cast
+            elif k.startswith("llm.model.norm."):
+                remapped[k.replace("llm.model.norm.", "llm_norm.", 1)] = v_cast
+            elif k.startswith("velocity_field_predictor.time_embedder."):
+                remapped[k.replace("velocity_field_predictor.", "", 1)] = v_cast
+            elif k.startswith("velocity_field_predictor.blocks."):
+                sub = k[len("velocity_field_predictor.blocks.") :]
+                blk_idx, rest = sub.split(".", 1)
+                pfx = f"dit_blocks.{blk_idx}."
+                if rest == "attn.qkv_proj.weight" and v_cast.shape[0] % 3 == 0:
+                    q_w, k_w, v_w = v_cast.chunk(3, dim=0)
+                    remapped[pfx + "q_proj.weight"] = q_w.contiguous()
+                    remapped[pfx + "k_proj.weight"] = k_w.contiguous()
+                    remapped[pfx + "v_proj.weight"] = v_w.contiguous()
+                elif rest.startswith("attn."):
+                    remapped[pfx + rest[len("attn.") :]] = v_cast
+                elif rest.startswith("ffn."):
+                    remapped[pfx + rest[len("ffn.") :]] = v_cast
+                elif rest.startswith("mlp."):
+                    remapped[pfx + rest[len("mlp.") :]] = v_cast
+                else:
+                    remapped[pfx + rest] = v_cast
+            elif k.startswith("velocity_field_predictor.final_layer.adaLN_modulation."):
+                remapped[k.replace("velocity_field_predictor.final_layer.adaLN_modulation.", "dit_final_ada.", 1)] = v_cast
+            elif k.startswith("velocity_field_predictor.final_layer.linear."):
+                remapped[k.replace("velocity_field_predictor.final_layer.linear.", "dit_final_linear.", 1)] = v_cast
+            elif k.startswith("velocity_field_predictor.final_layer.proj."):
+                remapped[k.replace("velocity_field_predictor.final_layer.proj.", "dit_final_linear.", 1)] = v_cast
+
+        for vk, vv in voc_sd.items():
+            v_cast = vv.to(device=dev, dtype=dt)
+            target_k = vk if vk.startswith("vocoder.") else f"vocoder.{vk}"
+            if target_k in expected_keys:
+                remapped[target_k] = v_cast
+
+        incompat = runner.load_state_dict(remapped, strict=False)
+        if incompat.missing_keys:
+            raise RuntimeError(
+                f"Incomplete or incompatible DotsTalker checkpoint in {root}: "
+                f"missing {len(incompat.missing_keys)} parameters (first 5: {incompat.missing_keys[:5]})"
+            )
         runner.to(device=dev, dtype=dt)
         runner.latent_mean = runner.latent_mean.to(device=dev, dtype=torch.float32)
         runner.latent_std = runner.latent_std.to(device=dev, dtype=torch.float32)

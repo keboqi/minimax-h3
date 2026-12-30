@@ -1573,6 +1573,9 @@ class Drama3ModelRunner:
             "kv_pages_allocated": int(self.bb_kv_pool.num_pages + self.tw_kv_pool.num_pages),
         }
 
+    def _effective_codec_lock(self) -> Any:
+        return getattr(self.codec, "lock", None) or self._codec_lock
+
     def encode_reference_audio(self, audio_path_or_bytes: str | Path | bytes) -> torch.Tensor:
         if self.codec is None:
             raise RuntimeError("Drama3ModelRunner has no codec attached")
@@ -1585,7 +1588,7 @@ class Drama3ModelRunner:
         samples = decode_audio_bytes_mono(raw_bytes, SAMPLE_RATE)
         if samples.size == 0:
             raise ValueError("Reference audio clip is empty")
-        with self._codec_lock, self._codec_context(), torch.inference_mode():
+        with self._effective_codec_lock(), self._codec_context(), torch.inference_mode():
             wav_t = torch.from_numpy(samples).unsqueeze(0).to(self.device, dtype=torch.float32)
             gpu_codes = self.codec.encode(wav_t)[0]
             codes = gpu_codes.to(device="cpu", dtype=torch.int64, non_blocking=(self._codec_stream is not None)).contiguous()
@@ -1600,7 +1603,7 @@ class Drama3ModelRunner:
             raise RuntimeError("Drama3ModelRunner has no codec attached")
         if codes.ndim != 2 or codes.shape[1] == 0:
             return b""
-        with self._codec_lock, self._codec_context(), torch.inference_mode():
+        with self._effective_codec_lock(), self._codec_context(), torch.inference_mode():
             gpu_codes = codes.unsqueeze(0).to(self.device, dtype=torch.int64)
             gpu_audio = self.codec.decode(gpu_codes)[0].detach()
             cpu_audio = gpu_audio.to(device="cpu", non_blocking=(self._codec_stream is not None))

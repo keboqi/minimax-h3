@@ -21,6 +21,7 @@ TORCHAUDIO_VERSION = "2.11.0"
 TENSORRT_PACKAGE = "tensorrt-cu13>=11.2,<12"
 NUMPY_VERSION = "1.26.4"
 SCIPY_VERSION = "1.15.3"
+WSPROTO_VERSION = "1.2.0"
 # Keep the validated Hub 1.x stack; newer Transformers releases allow Hub 2.x
 # but require a separate model-loading and kernels compatibility review.
 HUGGINGFACE_HUB_REQUIREMENT = "huggingface-hub>=1.5,<2"
@@ -127,7 +128,9 @@ DRAMA3_NATIVE_REQUIREMENTS = (
     "tokenizers>=0.21,<1",
     "fastapi>=0.115",
     "uvicorn>=0.32",
+    f"wsproto=={WSPROTO_VERSION}",
     f"numpy=={NUMPY_VERSION}",
+    f"scipy=={SCIPY_VERSION}",
     "pillow<13",
     "huggingface-hub>=1.5,<2",
     "hf-xet>=1.1",
@@ -136,7 +139,7 @@ DRAMA3_NATIVE_REQUIREMENTS = (
     SR_CORRNET_REQUIREMENT,
 )
 DRAMA3_NATIVE_SMOKE = (
-    "import importlib, pathlib, sys, sysconfig, torch, safetensors, tokenizers, fastapi, uvicorn, numpy, PIL, requests, filelock\n"
+    "import importlib, pathlib, sys, sysconfig, torch, safetensors, tokenizers, fastapi, uvicorn, wsproto, numpy, scipy, PIL, requests, filelock\n"
     "assert torch.version.cuda, 'drama3-serve installed CPU-only Torch'\n"
     "assert hasattr(tokenizers.Tokenizer, 'encode') and hasattr(tokenizers.models.BPE, 'from_file'), "
     "'h3-serve requires tokenizers 0.x API'\n"
@@ -155,7 +158,6 @@ FISH_REALTIME_ATD_HF_REPO = "fishaudio/realtime1-mini-atd"
 FISH_REALTIME_ATD_HF_REVISION = "86d58f08907d3c9f304eff936109f586516fb2d2"
 # Zyphra ZONOS3-Small (Apache 2.0) served natively by unified `h3-serve`.
 ZONOS3_HF_REPO = "Zyphra/ZONOS3-Small"
-WSPROTO_VERSION = "1.2.0"
 # Drama 3 speaker vocal effects; without it they fall back to cruder scipy versions.
 PEDALBOARD_VERSION = "0.9.19"
 # Face refine's YOLO face detector. AGPL-3.0, used as an installed runtime dependency.

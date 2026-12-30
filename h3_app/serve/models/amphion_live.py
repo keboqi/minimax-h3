@@ -35,6 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    HAS_TRITON,
     PAGE_SIZE,
     apply_partial_rope,
     build_rope_cache,
@@ -48,7 +49,8 @@ from h3_app.serve.kernels import (
     paged_kv_write_prefill,
     qwen3_rms_norm,
 )
-from h3_app.serve.memory import PagedKVPool
+from h3_app.serve.kernels.paged_attn import supports_paged_decode_graph
+from h3_app.serve.memory import EngineOverloadedError, PagedKVPool
 from h3_app.serve.models._common import (
     cuda_sync,
     cuda_sync_and_empty_cache,
@@ -370,6 +372,7 @@ class AmphionLiveRunner:
         max_sessions: int = 4,
         sampling_cfg: Optional[ThinkerSamplingConfig] = None,
         model_id: str = DEFAULT_AMPHION_LIVE_MODEL_ID,
+        capture_graphs: bool = True,
     ) -> None:
         self.cfg = cfg
         self.model_id = model_id
@@ -394,6 +397,17 @@ class AmphionLiveRunner:
 
         self.num_gdn_layers = sum(1 for l in layers if isinstance(l, _GDNLayerWeights))
         self.num_attn_layers = sum(1 for l in layers if isinstance(l, _FullAttnLayerWeights))
+        self.capture_graphs = (
+            bool(capture_graphs)
+            and HAS_TRITON
+            and device.type == "cuda"
+            and (
+                self.num_attn_layers == 0
+                or supports_paged_decode_graph(
+                    device, cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads,
+                )
+            )
+        )
 
         self.kv_pool = PagedKVPool(
             num_layers=self.num_attn_layers,
@@ -619,6 +633,7 @@ class AmphionLiveRunner:
         talker_dir: str | Path | None = None,
         supervisor: Any = None,
         s2pro_model_id: str = "fishaudio/s2-pro",
+        capture_graphs: bool = True,
         stamp: Callable[[str], None] = lambda _m: None,
     ) -> "AmphionLiveRunner":
         dev = torch.device(device)
@@ -804,6 +819,7 @@ class AmphionLiveRunner:
             dtype=dt,
             max_sessions=max_sessions,
             model_id=model_id,
+            capture_graphs=capture_graphs,
         )
 
     # ------------------------------------------------------------------
@@ -1017,7 +1033,7 @@ class AmphionLiveRunner:
 
     @torch.inference_mode()
     def _ensure_decode_graph(self) -> None:
-        if self.device.type != "cuda" or not torch.cuda.is_available():
+        if not self.capture_graphs or self.device.type != "cuda" or not torch.cuda.is_available():
             return
         cur_gen = self.kv_pool.generation
         if self._decode_graph is not None and self._decode_graph_gen == cur_gen:
@@ -1155,6 +1171,21 @@ class AmphionLiveRunner:
         session_slot: Optional[int] = None,
     ) -> dict[str, Any]:
         eff_cfg = sampling_cfg if sampling_cfg is not None else self.sampling_cfg
+        ephemeral_slot: Optional[int] = None
+        if session_slot is not None:
+            slot = int(session_slot)
+            if not (0 <= slot < self.max_sessions):
+                raise ValueError(f"Invalid AmphionLive session_slot={session_slot} (max_sessions={self.max_sessions})")
+            persistent = True
+        else:
+            acq = self._acquire_session_slot()
+            if acq is None:
+                raise EngineOverloadedError(
+                    f"AmphionLiveRunner has no free session slots (max_sessions={self.max_sessions})"
+                )
+            slot = acq
+            ephemeral_slot = acq
+            persistent = False
         with self._state_lock:
             self._active_requests += 1
         try:
@@ -1164,8 +1195,6 @@ class AmphionLiveRunner:
                 ids = self.encode_fn(prompt) or [0]
                 prompt_len = len(ids)
                 max_gen = min(max(1, int(max_new_tokens)), max(1, self.cfg.max_position_embeddings - prompt_len))
-                persistent = session_slot is not None and 0 <= int(session_slot) < self.max_sessions
-                slot = int(session_slot) if persistent else 0
                 start_pos = 0
                 if persistent:
                     live_ids = self._slot_token_ids.get(slot)
@@ -1227,6 +1256,8 @@ class AmphionLiveRunner:
         finally:
             with self._state_lock:
                 self._active_requests = max(0, self._active_requests - 1)
+                if ephemeral_slot is not None and ephemeral_slot not in self._free_slots:
+                    self._free_slots.append(ephemeral_slot)
 
     async def handle_realtime_websocket(self, ws: Any) -> None:
         """Serve the `AmphionSessionStream` full-duplex WebSocket protocol (`/ws/amphionlive`, `/v1/realtime`)."""
@@ -1249,7 +1280,18 @@ class AmphionLiveRunner:
         duplex_managed = False
         offline_mode = False
         acquire_slot = getattr(self, "_acquire_session_slot", None)
-        ws_slot = acquire_slot() if callable(acquire_slot) else None
+        has_slot_pool = callable(acquire_slot)
+        ws_slot = acquire_slot() if has_slot_pool else None
+        if has_slot_pool and ws_slot is None:
+            err_msg = f"AmphionLive session slots exhausted (max_sessions={getattr(self, 'max_sessions', 0)})"
+            try:
+                await ws.send_text(json.dumps({"type": "error", "code": "overloaded", "message": err_msg}))
+                close_fn = getattr(ws, "close", None)
+                if callable(close_fn):
+                    await close_fn(code=1013, reason="AmphionLive session slots exhausted")
+            except Exception:
+                pass
+            return
         min_user_speech_frames = 4
         reply_gap_frames = 6  # 480 ms at the normal podcast handoff
         user_speech_frames = 0

@@ -9,10 +9,10 @@ import json
 import threading
 from typing import Any, Callable, Iterable
 
-from .memory import EngineOverloadedError, ModelSupervisor, RunnerLease
+from .memory import EngineOverloadedError, ModelBusyError, ModelSupervisor, RunnerLease
 
 
-def overloaded_response(exc: EngineOverloadedError) -> Any:
+def overloaded_response(exc: EngineOverloadedError | ModelBusyError) -> Any:
     from fastapi.responses import JSONResponse
 
     return JSONResponse(status_code=503, headers={"Retry-After": "2"}, content={"error": {"message": str(exc)}})
@@ -61,8 +61,10 @@ async def run_leased_call(
 
     try:
         lease = await acquire_lease(supervisor, mid)
-    except EngineOverloadedError as exc:
+    except (EngineOverloadedError, ModelBusyError) as exc:
         return overloaded_response(exc)
+    except KeyError as exc:
+        return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
     except Exception as exc:
         return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
 

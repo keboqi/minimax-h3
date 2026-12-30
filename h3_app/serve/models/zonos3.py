@@ -1922,6 +1922,17 @@ class Zonos3SmallRunner:
     # Voice Registry (`POST/GET/DELETE /v1/voices` & `/v1/audio/voices`)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _voice_storage_stem(name: str) -> str:
+        prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")[:48] or "voice"
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+        return f"{prefix}_{digest}"
+
+    @staticmethod
+    def _legacy_voice_stem(name: str) -> str:
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "voice"
+        return "voice" if stem in {".", ".."} else stem
+
     def _load_persisted_voices(self) -> None:
         if self.voices_dir is None or not self.voices_dir.is_dir():
             return
@@ -1961,7 +1972,18 @@ class Zonos3SmallRunner:
             if self.voices_dir is not None:
                 try:
                     self.voices_dir.mkdir(parents=True, exist_ok=True)
-                    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("_") or "voice"
+                    safe_stem = self._voice_storage_stem(raw_name)
+                    legacy_stem = self._legacy_voice_stem(raw_name)
+                    if legacy_stem != safe_stem:
+                        legacy_meta = self.voices_dir / f"{legacy_stem}.json"
+                        if legacy_meta.is_file():
+                            try:
+                                info = json.loads(legacy_meta.read_text(encoding="utf-8"))
+                                if str(info.get("name") or "") == raw_name:
+                                    legacy_meta.unlink(missing_ok=True)
+                                    (self.voices_dir / f"{legacy_stem}.pt").unlink(missing_ok=True)
+                            except Exception:
+                                pass
                     torch.save(voice.latents, str(self.voices_dir / f"{safe_stem}.pt"))
                     (self.voices_dir / f"{safe_stem}.json").write_text(
                         json.dumps({"name": raw_name, "transcript": voice.transcript, "frames": voice.frames}),
@@ -1979,8 +2001,34 @@ class Zonos3SmallRunner:
             ]
 
     def delete_voice_http(self, name: str) -> bool:
+        key = str(name or "").strip()
+        if not key:
+            return False
         with self._voices_lock:
-            removed = self._voices.pop(str(name or "").strip(), None)
+            removed = self._voices.pop(key, None)
+            if self.voices_dir is not None and self.voices_dir.is_dir():
+                safe_stem = self._voice_storage_stem(key)
+                stems = [safe_stem]
+                legacy_stem = self._legacy_voice_stem(key)
+                if legacy_stem != safe_stem:
+                    stems.append(legacy_stem)
+                for stem in stems:
+                    meta_p = self.voices_dir / f"{stem}.json"
+                    pt_p = self.voices_dir / f"{stem}.pt"
+                    if stem != safe_stem:
+                        if not meta_p.is_file():
+                            continue
+                        try:
+                            info = json.loads(meta_p.read_text(encoding="utf-8"))
+                            if str(info.get("name") or "") != key:
+                                continue
+                        except Exception:
+                            continue
+                    for p in (meta_p, pt_p):
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
         return removed is not None
 
     # ------------------------------------------------------------------

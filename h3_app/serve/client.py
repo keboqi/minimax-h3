@@ -25,6 +25,7 @@ import sysconfig
 import threading
 import time
 from typing import Any, Callable
+import urllib.parse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -86,7 +87,7 @@ def python_supports_h3_serve(python_bin: str | Path, *, require_triton: bool = F
     if not os.path.isfile(exe_path):
         return False
 
-    required = ["torch", "safetensors", "tokenizers", "fastapi", "uvicorn", "numpy", "PIL"]
+    required = ["torch", "safetensors", "tokenizers", "fastapi", "uvicorn", "numpy", "scipy", "PIL"]
     if require_triton and sys.platform.startswith("linux"):
         required.append("triton")
     need_headers = bool(require_triton and sys.platform.startswith("linux"))
@@ -97,7 +98,11 @@ def python_supports_h3_serve(python_bin: str | Path, *, require_triton: bool = F
             for k in ("include", "platinclude")
         )
         has_pkgs = all(importlib.util.find_spec(mod) is not None for mod in required)
-        if has_headers and has_pkgs:
+        has_ws = (
+            importlib.util.find_spec("wsproto") is not None
+            or importlib.util.find_spec("websockets") is not None
+        )
+        if has_headers and has_pkgs and has_ws:
             if "torch" in sys.modules:
                 ok = bool(getattr(sys.modules["torch"].version, "cuda", None))
             else:
@@ -112,13 +117,14 @@ def python_supports_h3_serve(python_bin: str | Path, *, require_triton: bool = F
                 _PROBED_PYTHON_CACHE[key] = True
                 return True
 
-    imports_csv = ", ".join(["pathlib", "sysconfig", *required])
+    imports_csv = ", ".join(["importlib.util", "pathlib", "sysconfig", *required])
+    ws_assert = "; assert (importlib.util.find_spec('wsproto') is not None or importlib.util.find_spec('websockets') is not None)"
     header_assert = (
         "; assert any((pathlib.Path(sysconfig.get_path(k) or '') / 'Python.h').is_file() for k in ('include', 'platinclude'))"
         if need_headers
         else ""
     )
-    probe = f"import {imports_csv}; assert bool(torch.version.cuda){header_assert}"
+    probe = f"import {imports_csv}; assert bool(torch.version.cuda){ws_assert}{header_assert}"
     try:
         subprocess.run(
             [exe_path, "-c", probe],
@@ -637,8 +643,15 @@ class H3ServeManager:
             with self._active_lock:
                 self._active_requests -= 1
 
+    def _local_daemon_active(self, *, timeout: float = 1.0) -> bool:
+        if self.settings.endpoint_url:
+            return False
+        if self.running():
+            return self.healthy(timeout=timeout)
+        return self.healthy(timeout=timeout)
+
     def sleep_model(self, model_id: str) -> bool:
-        if self.settings.endpoint_url or not self.running() or not self.healthy(timeout=1.0):
+        if not self._local_daemon_active(timeout=1.0):
             return False
         try:
             resp = self.http().post(f"{self.base_url}/sleep", params={"model": model_id}, timeout=30.0)
@@ -647,9 +660,10 @@ class H3ServeManager:
             return False
 
     def wake_model(self, model_id: str) -> bool:
-        if not self.settings.endpoint_url and not self.running():
-            return False
-        if not self.healthy(timeout=1.0):
+        if self.settings.endpoint_url:
+            if not self.healthy(timeout=1.0):
+                return False
+        elif not self._local_daemon_active(timeout=1.0):
             return False
         try:
             resp = self.http().post(f"{self.base_url}/wake_up", params={"model": model_id}, timeout=120.0)
@@ -658,21 +672,22 @@ class H3ServeManager:
             return False
 
     def unload_model(self, model_id: str) -> bool:
-        if self.settings.endpoint_url or not self.running() or not self.healthy(timeout=1.0):
+        if not self._local_daemon_active(timeout=1.0):
             return False
+        encoded_id = urllib.parse.quote(str(model_id), safe="/")
         try:
-            resp = self.http().post(f"{self.base_url}/v1/models/{model_id}/unload", timeout=30.0)
+            resp = self.http().post(f"{self.base_url}/v1/models/{encoded_id}/unload", timeout=30.0)
             return resp.ok
         except requests.RequestException:
             return False
 
     def sleep_all(self) -> bool:
-        if self.settings.endpoint_url or not self.running():
+        if self.settings.endpoint_url:
             return False
         with self._active_lock:
             if self._active_requests > 0:
                 return False
-        if not self.healthy(timeout=1.0):
+        if not self._local_daemon_active(timeout=1.0):
             return False
         try:
             resp = self.http().post(f"{self.base_url}/sleep", timeout=30.0)
@@ -712,7 +727,7 @@ class H3ServeManager:
         exclude: list[str] | None = None,
         unload: bool = False,
     ) -> dict[str, Any] | None:
-        if self.settings.endpoint_url or not self.running() or not self.healthy(timeout=1.0):
+        if not self._local_daemon_active(timeout=1.0):
             return None
         try:
             resp = self.http().post(

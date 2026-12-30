@@ -152,7 +152,20 @@ def register_vision_text_routes(app: FastAPI, ctx: GatewayContext) -> None:
         image_size = int(body.get("image_size", 2048))
         prompt = str(body.get("prompt") or "<image> SVG:")
         preview_raw = str(body.get("preview_path") or "").strip()
-        preview_path = Path(preview_raw) if preview_raw else None
+        preview_path: Path | None = None
+        if preview_raw:
+            cand_preview = Path(preview_raw)
+            if cand_preview.suffix.lower() != ".svg":
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"message": "preview_path must have a .svg extension"}},
+                )
+            if not ctx.media_policy.is_allowed(cand_preview):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"message": "preview_path is outside allowed_media_dir"}},
+                )
+            preview_path = cand_preview.resolve()
 
         def svg_stream(lease: RunnerLease) -> Response:
             return ctx.sse_from_sync_iter(

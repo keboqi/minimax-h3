@@ -575,7 +575,7 @@ class EngineBulkLoaderAndHttpAppTests(unittest.TestCase):
                 "references": [{"audio_path": str(outside_wav), "text": "Ref."}],
                 "max_new_tokens": 4,
             })
-            self.assertEqual(escaped.status_code, 400)
+            self.assertEqual(escaped.status_code, 403)
             self.assertIn("outside allowed_media_dir", escaped.text)
 
             # Valid staged audio_path & base64 inline reference

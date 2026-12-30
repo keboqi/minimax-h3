@@ -1887,7 +1887,8 @@ class ManagedAmphionServer:
 
                 mgr = shared_h3_serve(self.runtime)
                 if getattr(self.config, "sleep_mode", "auto") == "auto" and self._sleep_enabled:
-                    mgr.sleep_model(self.config.model_path)
+                    if not mgr.sleep_model(self.config.model_path):
+                        return False
                     self.sleeping = True
                     haru_serving._invalidate_health_cache(self._h3_serve_url)
                     report("AmphionLive weights offloaded to pinned host RAM (h3-serve <0.5s wake)")
@@ -1919,7 +1920,8 @@ class ManagedAmphionServer:
             if self._h3_serve_url is not None:
                 from h3_app.serve.client import shared_h3_serve
 
-                shared_h3_serve(self.runtime).wake_model(self.config.model_path)
+                if not shared_h3_serve(self.runtime).wake_model(self.config.model_path):
+                    return False
                 self.sleeping = False
                 haru_serving._invalidate_health_cache(self._h3_serve_url)
                 report("Woke AmphionLive from pinned host RAM in h3-serve")

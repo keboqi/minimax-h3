@@ -335,6 +335,11 @@ def run(
     else:
         root = Path(UNLIMITED_SVG_ID)
 
+    resolved_preview = (
+        Path(preview_path).resolve()
+        if (preview_path is not None and not mgr.settings.endpoint_url)
+        else None
+    )
     model_id = UNLIMITED_SVG_ID
     mgr.ensure_model_ready(
         model_id=model_id,
@@ -343,6 +348,7 @@ def run(
         estimated_footprint_mib=LOAD_HEADROOM_MIB,
         free_gpu=free_gpu,
         progress=report or (lambda _m: None),
+        allowed_media_dir=resolved_preview.parent if resolved_preview is not None else None,
         require_triton=False,
     )
     with _STATE_LOCK:
@@ -358,8 +364,8 @@ def run(
         "image_size": CANVAS_SIZE,
         "stream": report is not None,
     }
-    if preview_path is not None and not mgr.settings.endpoint_url:
-        req_body["preview_path"] = str(Path(preview_path).resolve())
+    if resolved_preview is not None:
+        req_body["preview_path"] = str(resolved_preview)
 
     try:
         done_ev: dict[str, Any] | None = None

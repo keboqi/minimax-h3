@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import math
@@ -91,6 +92,47 @@ def float_wav_to_pcm16_bytes(wav_bytes: bytes) -> bytes:
     return wav_bytes
 
 
+@functools.lru_cache(maxsize=32)
+def _kaiser_polyphase_bank(up: int, down: int) -> tuple[np.ndarray, int]:
+    """Build a reversed `(up, taps_per_phase)` Kaiser-windowed sinc polyphase filter bank."""
+    max_rate = max(up, down)
+    half_len = 16 * max_rate
+    n = np.arange(-half_len, half_len + 1, dtype=np.float64)
+    fc = 0.945 / float(max_rate)
+    h = fc * np.sinc(fc * n) * np.kaiser(2 * half_len + 1, 6.0)
+    h *= float(up) / float(np.sum(h))
+    taps_per_phase = (h.shape[0] + up - 1) // up
+    h_pad = np.zeros(up * taps_per_phase, dtype=np.float32)
+    h_pad[: h.shape[0]] = h.astype(np.float32)
+    poly_rev = np.ascontiguousarray(h_pad.reshape(taps_per_phase, up).T[:, ::-1])
+    return poly_rev, half_len
+
+
+def _resample_poly_sinc_fallback(samples: np.ndarray, up: int, down: int) -> np.ndarray:
+    """Zero-SciPy anti-aliased polyphase Kaiser-sinc resampler matching `scipy.signal.resample_poly`."""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    n_in = int(arr.shape[0])
+    if n_in == 0 or up == down:
+        return arr.astype(np.float32, copy=False)
+    n_out = (n_in * up + down - 1) // down
+    poly_rev, half_len = _kaiser_polyphase_bank(int(up), int(down))
+    p_taps = int(poly_rev.shape[1])
+    max_k = ((n_out - 1) * down + half_len) // up
+    pad_left = p_taps - 1
+    pad_right = max(0, max_k - n_in + 1)
+    padded = np.pad(arr, (pad_left, pad_right), mode="constant")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, p_taps)
+    out = np.empty(n_out, dtype=np.float32)
+    chunk = 32768
+    for start in range(0, n_out, chunk):
+        stop = min(n_out, start + chunk)
+        t = np.arange(start, stop, dtype=np.int64) * down + half_len
+        k_idx = t // up
+        phases = t % up
+        out[start:stop] = np.einsum("cp,cp->c", windows[k_idx], poly_rev[phases], optimize=True)
+    return out
+
+
 def resample_1d(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
     if orig_sr == target_sr or samples.size == 0:
         return samples.astype(np.float32, copy=False)
@@ -101,10 +143,7 @@ def resample_1d(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray
 
         return resample_poly(samples, up, down).astype(np.float32, copy=False)
     except ImportError:
-        target_len = max(1, int(round(samples.shape[0] * float(target_sr) / float(orig_sr))))
-        x_old = np.linspace(0.0, 1.0, samples.shape[0], endpoint=False)
-        x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
-        return np.interp(x_new, x_old, samples).astype(np.float32, copy=False)
+        return _resample_poly_sinc_fallback(samples, up, down)
 
 
 def decode_riff_wav_bytes(raw: bytes, *, default_sr: int = DEFAULT_ASR_SAMPLE_RATE) -> tuple[np.ndarray, int]:

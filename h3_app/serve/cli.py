@@ -46,6 +46,55 @@ def parse_model_entry(entry: str) -> tuple[str, str, str]:
     return "", raw, raw
 
 
+def _collect_early_model_paths(raw_argv: list[str]) -> list[str]:
+    paths: list[str] = []
+    for p in _peek_cli_values(raw_argv, "--model-path"):
+        if p.strip():
+            paths.append(p.strip())
+    for m_entry in _peek_cli_values(raw_argv, "--model"):
+        try:
+            _, _, raw_p = parse_model_entry(m_entry)
+            if raw_p:
+                paths.append(raw_p)
+        except ValueError:
+            continue
+    for csv_entry in _peek_cli_values(raw_argv, "--models"):
+        for item in csv_entry.split(","):
+            if not item.strip():
+                continue
+            try:
+                _, _, raw_p = parse_model_entry(item)
+                if raw_p:
+                    paths.append(raw_p)
+            except ValueError:
+                continue
+    return paths
+
+
+def _resolve_model_options_for_spec(
+    extra_model_opts: dict[str, object],
+    *,
+    model_id: str,
+    kind: str,
+    all_model_ids: set[str],
+    all_kinds: set[str],
+) -> dict[str, object]:
+    if not extra_model_opts:
+        return {}
+    known_scopes = all_model_ids | all_kinds | {"*"}
+    is_scoped = all(isinstance(v, dict) for v in extra_model_opts.values()) and any(
+        k in known_scopes for k in extra_model_opts
+    )
+    if not is_scoped:
+        return dict(extra_model_opts)
+    merged: dict[str, object] = {}
+    for key in ("*", kind, model_id):
+        sub = extra_model_opts.get(key)
+        if isinstance(sub, dict):
+            merged.update(sub)
+    return merged
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     from . import DEFAULT_H3_SERVE_HOST, DEFAULT_H3_SERVE_PORT
 
@@ -97,21 +146,34 @@ def main(argv: list[str] | None = None) -> None:
     raw_compile_env = os.environ.get("H3_SERVE_COMPILE_CACHE", "").strip()
     early_compile_dir = Path(raw_compile_env).expanduser().resolve() if raw_compile_env else early_cache_dir
 
-    early_paths = _peek_cli_values(raw_argv, "--model-path")
-    for m_entry in _peek_cli_values(raw_argv, "--model"):
-        if "=" in m_entry:
-            early_paths.append(m_entry.split("=", 1)[1])
+    early_paths = _collect_early_model_paths(raw_argv)
     prefetcher: ColdPrefetcher | None = None
     page_cached = False
     if early_paths and "--lazy" not in raw_argv:
-        cand_dir = Path(early_paths[0]).expanduser()
-        if cand_dir.is_dir():
-            os.environ.setdefault("HF_HUB_OFFLINE", "1")
-            probe_shard = next(iter(sorted(cand_dir.glob("*.safetensors"))), cand_dir / "config.json")
-            page_cached = is_file_page_cached(probe_shard)
+        cand_dirs: list[Path] = []
+        seen_resolved: set[Path] = set()
+        all_local_dirs = True
+        for raw_p in early_paths:
+            cand_dir = Path(raw_p).expanduser()
+            if cand_dir.is_dir():
+                resolved_cand = cand_dir.resolve()
+                if resolved_cand not in seen_resolved:
+                    seen_resolved.add(resolved_cand)
+                    cand_dirs.append(cand_dir)
+            else:
+                all_local_dirs = False
+        if cand_dirs:
+            if all_local_dirs:
+                os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            uncached_dirs: list[Path] = []
+            for cand_dir in cand_dirs:
+                probe_shard = next(iter(sorted(cand_dir.glob("*.safetensors"))), cand_dir / "config.json")
+                if not is_file_page_cached(probe_shard):
+                    uncached_dirs.append(cand_dir)
+            page_cached = not uncached_dirs
             fast_ok = os.environ.get("H3_SERVE_FAST_STARTUP", "1").strip().lower() not in {"0", "false", "no", "off"}
-            if fast_ok and not page_cached and sys.platform.startswith("linux"):
-                prefetcher = ColdPrefetcher([cand_dir], early_cache_dir, compile_cache_dir=early_compile_dir)
+            if fast_ok and uncached_dirs and sys.platform.startswith("linux"):
+                prefetcher = ColdPrefetcher(uncached_dirs, early_cache_dir, compile_cache_dir=early_compile_dir)
 
     try:
         import torch
@@ -168,13 +230,19 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit("[h3-serve] --model-options must encode a JSON object")
             extra_model_opts = dict(parsed_opts)
 
-        model_kinds: dict[str, str] = {}
-        eager_ids: list[str] = []
-        for idx, (raw_kind, model_id, raw_path) in enumerate(raw_specs):
+        resolved_specs: list[tuple[str, str, Path]] = []
+        for raw_kind, model_id, raw_path in raw_specs:
             resolved_dir = resolve_checkpoint_target(raw_path, kind=raw_kind)
             if resolved_dir is None:
                 raise SystemExit(f"[h3-serve] Checkpoint directory is incomplete or missing: {raw_path}")
             kind = raw_kind or infer_model_kind(model_id, resolved_dir)
+            resolved_specs.append((kind, model_id, resolved_dir))
+
+        all_spec_ids = {mid for _, mid, _ in resolved_specs}
+        all_spec_kinds = {k for k, _, _ in resolved_specs}
+        model_kinds: dict[str, str] = {}
+        eager_ids: list[str] = []
+        for idx, (kind, model_id, resolved_dir) in enumerate(resolved_specs):
             opts: dict[str, object] = {
                 "cuda_graphs": not args.no_cuda_graphs,
             }
@@ -186,11 +254,19 @@ def main(argv: list[str] | None = None) -> None:
                 opts["max_seq_len"] = int(args.max_seq_len)
             if cache_dir is not None:
                 opts["cache_dir"] = str(cache_dir)
-            if idx == 0 and extra_model_opts:
-                opts.update(extra_model_opts)
+            if extra_model_opts:
+                opts.update(
+                    _resolve_model_options_for_spec(
+                        extra_model_opts,
+                        model_id=model_id,
+                        kind=kind,
+                        all_model_ids=all_spec_ids,
+                        all_kinds=all_spec_kinds,
+                    )
+                )
             est_mib = (
                 float(args.estimated_footprint_mib)
-                if (idx == 0 and float(args.estimated_footprint_mib) > 0.0)
+                if (len(resolved_specs) == 1 and idx == 0 and float(args.estimated_footprint_mib) > 0.0)
                 else default_estimated_footprint_mib(kind, resolved_dir)
             )
             spec = ModelSpec(
