@@ -13,7 +13,8 @@
 
     const renderCompareDecisions = () => {
       const {a, b} = app.pair;
-      const ready = Boolean(a && b) && app.source !== "remote";
+      const canAnnotate = app.source !== "remote" || Boolean(app.remote?.manage);
+      const ready = Boolean(a && b) && canAnnotate;
       $("compare-decisions").hidden = !ready;
       if (!ready) return;
       $("compare-star-a").textContent = a.favorite ? "Slot A Starred ★" : "Star Slot A";

@@ -137,6 +137,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         set_as = services.set_as()
         downloads = services.downloads
         video_methods = list(catalog.POSTPROCESS_OPTIONS)
+        from h3_app.media_transfer import CONFLICT_MODES, DEFAULT_CONFLICT_MODE
         from h3_app.project_transfer import tailscale
         from h3_app.video_download import DEFAULT_QUALITY, QUALITIES
 
@@ -146,6 +147,8 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             "downloads": downloads is not None,
             "tailscale": tailscale.client_enabled(),
             "remote": public_remote_session(owner),
+            "conflict_modes": list(CONFLICT_MODES),
+            "default_conflict": DEFAULT_CONFLICT_MODE,
             "qualities": list(QUALITIES), "quality": DEFAULT_QUALITY,
             "enhance": {
                 "on": bool(services.enhance),
@@ -256,6 +259,47 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         favorite = body.get("favorite")
         return pages.annotate(str(body.get("mode")), str(body.get("path") or ""),
                               body.get("tags"), None if favorite is None else bool(favorite))
+
+    @app.post(f"{API}/annotate-batch", include_in_schema=False)
+    @guarded
+    def annotate_batch(request: Request, body: dict = Body(...)):
+        from h3_app.media_transfer import parse_tags
+
+        owner_of(request)
+        raw_items = body.get("items") or []
+        entries = [
+            (str(it.get("mode") or ALL_KIND), str(it.get("path") or ""))
+            for it in raw_items
+            if isinstance(it, dict) and str(it.get("path") or "").strip()
+        ]
+        favorite = body.get("favorite")
+        has_set = "set_tags" in body and body.get("set_tags") is not None
+        return pages.annotate_batch(
+            entries,
+            add_tags=parse_tags(body.get("add_tags")),
+            remove_tags=parse_tags(body.get("remove_tags")),
+            set_tags=parse_tags(body.get("set_tags")) if has_set else None,
+            favorite=None if favorite is None else bool(favorite),
+        )
+
+    @app.post(f"{API}/delete-batch", include_in_schema=False)
+    @guarded
+    def delete_batch(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        raw_items = body.get("items") or []
+        entries = [
+            (str(it.get("mode") or ALL_KIND), str(it.get("path") or ""))
+            for it in raw_items
+            if isinstance(it, dict) and str(it.get("path") or "").strip()
+        ]
+        with enhancements.lock:
+            batch_paths = {
+                path
+                for run in enhancements.items.values()
+                if run.finished_at is None
+                for path in run.batch_paths
+            }
+            return pages.delete_batch(entries, batch_paths=batch_paths)
 
     # Set as --------------------------------------------------------------------------
     @app.post(f"{API}/set-as", include_in_schema=False)

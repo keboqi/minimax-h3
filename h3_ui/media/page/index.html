@@ -71,14 +71,15 @@
     </div>
   </header>
 
-  <!-- Remote View-Only Banner -->
+  <!-- Remote Library Banner -->
   <div class="remote-banner" id="remote-banner" hidden>
     <span class="run-dot remote-dot" aria-hidden="true"></span>
     <div class="grow min-zero">
-      <strong class="small" id="remote-banner-title">Viewing remote media · View only</strong>
+      <strong class="small" id="remote-banner-title">Remote Media</strong>
       <span class="small" id="remote-banner-sub"></span>
     </div>
     <div class="row tight">
+      <button type="button" class="btn compact" id="remote-banner-scan" hidden>Scan remote</button>
       <button type="button" class="btn compact" id="remote-banner-local">Back to Local</button>
       <button type="button" class="btn compact" id="remote-banner-change">Change server</button>
       <button type="button" class="btn compact quiet" id="remote-banner-disconnect">Disconnect</button>
@@ -116,11 +117,22 @@
     </div>
   </div>
 
-  <!-- Active Remote Transfer Banner -->
-  <div class="run-banner panel" id="transfer-progress" hidden>
-    <span class="run-dot pulse" aria-hidden="true"></span>
-    <span id="transfer-status" class="grow small" role="status"></span>
-    <button type="button" class="btn compact danger" id="transfer-stop" hidden>Interrupt transfer</button>
+  <!-- Active Remote Transfer Progress Card -->
+  <div class="transfer-card panel" id="transfer-progress" hidden>
+    <div class="row tight between">
+      <div class="row tight grow min-zero">
+        <span class="run-dot pulse" aria-hidden="true"></span>
+        <span id="transfer-status" class="small grow min-zero" role="status"></span>
+      </div>
+      <div class="row tight">
+        <span class="mono small muted" id="transfer-metrics"></span>
+        <button type="button" class="btn compact quiet" id="transfer-details-toggle" aria-expanded="false" hidden>Queue</button>
+        <button type="button" class="btn compact danger" id="transfer-stop" hidden>Interrupt</button>
+        <button type="button" class="btn compact quiet" id="transfer-dismiss" hidden>Dismiss</button>
+      </div>
+    </div>
+    <div class="transfer-bar" aria-hidden="true"><div class="transfer-bar-fill" id="transfer-bar-fill"></div></div>
+    <ol class="transfer-items" id="transfer-items" hidden></ol>
   </div>
 
   <!-- Active Batch / Background Job Banner -->
@@ -395,7 +407,7 @@
       <div class="tab-body" id="batch-selection" hidden>
         <div>
           <h2 id="batch-panel-title">Batch Selection</h2>
-          <p class="small muted" id="batch-panel-copy">Select files in the grid to download, push to a remote server, or run GPU enhancement.</p>
+          <p class="small muted" id="batch-panel-copy">Select files in the grid to download, organize, transfer, or run GPU enhancement.</p>
         </div>
         <ol class="batch-picks small" id="batch-picks" aria-label="Files selected for batch actions" hidden></ol>
         <div class="box stack-gap-sm" id="batch-transfer-box">
@@ -404,9 +416,45 @@
             <span class="small muted" id="batch-transfer-target">Not connected</span>
           </div>
           <p class="small muted" id="batch-transfer-note">Connect a remote Studio/Workshop URL or Tailscale peer to push selected media.</p>
+          <label class="stack small muted" id="batch-conflict-box">Duplicate handling
+            <select class="field" id="batch-conflict">
+              <option value="skip" selected>Skip existing (fast SHA-256 dedup)</option>
+              <option value="rename">Keep copy (always import new file)</option>
+              <option value="overwrite">Sync metadata / overwrite matching</option>
+            </select>
+          </label>
           <div class="row tight">
             <button type="button" class="btn primary grow" id="batch-transfer-run" disabled>Push to remote</button>
             <button type="button" class="btn" id="batch-transfer-connect">Connect…</button>
+          </div>
+        </div>
+
+        <div class="box stack-gap-sm" id="batch-organize-box">
+          <div class="row between">
+            <strong class="small" id="batch-organize-title">Batch Manage</strong>
+            <span class="small muted" id="batch-organize-scope">Local library</span>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact grow" id="batch-star" disabled>Star selected</button>
+            <button type="button" class="btn compact grow" id="batch-unstar" disabled>Unstar selected</button>
+          </div>
+          <div class="row tight">
+            <label class="grow min-zero">
+              <span class="sr-only">Batch tags (comma separated)</span>
+              <input class="field" id="batch-tags-input" placeholder="Tags to add or remove…" autocomplete="off">
+            </label>
+            <button type="button" class="btn compact-tall" id="batch-tags-add" disabled>Add</button>
+            <button type="button" class="btn compact-tall quiet" id="batch-tags-remove" disabled>Remove</button>
+          </div>
+          <div class="row tight line-above" id="batch-delete-actions">
+            <button type="button" class="btn compact danger grow" id="batch-delete-ask" disabled>Delete selected…</button>
+          </div>
+          <div class="confirm" id="batch-delete-confirm" role="alertdialog" aria-label="Confirm batch deletion" hidden>
+            <span id="batch-delete-confirm-text"></span>
+            <div class="row tight">
+              <button type="button" class="btn compact solid-danger" id="batch-delete-yes">Confirm permanent deletion</button>
+              <button type="button" class="btn compact" id="batch-delete-no">Keep media</button>
+            </div>
           </div>
         </div>
       </div>
@@ -798,7 +846,7 @@
   <header class="sheet-head">
     <div class="grow">
       <h2>Remote Media Server</h2>
-      <span class="small muted">Browse remote media view-only or batch import &amp; push via Endpoint URL or Persistent Tailscale.</span>
+      <span class="small muted">Browse, organize (star, tag, delete, scan), and fast-transfer media via Endpoint URL or Persistent Tailscale.</span>
     </div>
     <button type="button" class="btn quiet icon" id="remote-close" aria-label="Close">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
@@ -836,6 +884,10 @@
     </div>
 
     <form id="remote-url-form" class="stack-gap-sm">
+      <div class="stack-gap-sm" id="remote-recent-box" hidden>
+        <span class="section-kicker">Recent servers</span>
+        <div class="row tight" id="remote-recent-list"></div>
+      </div>
       <label class="stack small muted">Remote Studio or Workshop URL
         <input type="url" class="field mono" id="remote-url-input" placeholder="https://your-server.modal.run or http://host:7860" required>
       </label>
@@ -857,13 +909,14 @@
     </form>
   </div>
   <footer class="sheet-foot">
-    <span class="small muted grow">Remote media browsing is view-only. Import items to this server to edit, tag, or enhance them.</span>
+    <span class="small muted grow">Transfers use SHA-256 deduplication, parallel Range resume, and chunked uploads for speed and reliability.</span>
     <button type="button" class="btn" id="remote-done">Done</button>
   </footer>
 </dialog>
 <script src="common.js"></script>
 <script src="compare.js"></script>
 <script src="layers.js"></script>
+<script src="remote.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

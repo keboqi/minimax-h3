@@ -63,6 +63,7 @@ STATIC_TYPES = {
     "app.css": "text/css",
     "compare.js": "application/javascript",
     "layers.js": "application/javascript",
+    "remote.js": "application/javascript",
 }
 ROUTE = "/media"
 API = f"{ROUTE}/api"
@@ -193,13 +194,18 @@ class MediaPageServices:
 
 @dataclass
 class MediaRun(Run):
-    """A scan, download or enhancement, and what it left for the page."""
+    """A scan, download, transfer or enhancement, and what it left for the page."""
 
     result: str | None = None
     mode: str | None = None
     batch_paths: tuple[str, ...] = ()
     preview_path: str | None = None
     preview_rev: int = 0
+    progress: float | None = None
+    direction: str | None = None
+    items: list[dict[str, Any]] | None = None
+    summary: dict[str, Any] | None = None
+    cancel: Any = field(default=None, repr=False, compare=False)
     stop_requested: Event = field(default_factory=Event, repr=False, compare=False)
 
     def public(self, scene_id=None) -> dict[str, Any]:
@@ -208,7 +214,7 @@ class MediaRun(Run):
             if self.finished_at is None and self.preview_path and Path(self.preview_path).is_file()
             else None
         )
-        return {
+        payload = {
             **super().public(scene_id),
             "result": self.result,
             "mode": self.mode,
@@ -216,6 +222,15 @@ class MediaRun(Run):
             "stopping": self.stop_requested.is_set(),
             **({"preview_url": preview_url} if preview_url else {}),
         }
+        if self.progress is not None:
+            payload["progress"] = self.progress
+        if self.direction is not None:
+            payload["direction"] = self.direction
+        if self.items is not None:
+            payload["items"] = self.items
+        if self.summary is not None:
+            payload["summary"] = self.summary
+        return payload
 
 
 def media_url(path, mode: str, *, download: bool = False) -> str:
@@ -764,6 +779,95 @@ class MediaPageState:
             favorite=bool(row["favorite"]) if favorite is None else bool(favorite),
         )
         return self.describe(mode, path)
+
+    def annotate_batch(
+        self,
+        entries: list[tuple[str, str]],
+        *,
+        add_tags: list[str] = (),
+        remove_tags: list[str] = (),
+        set_tags: list[str] | None = None,
+        favorite: bool | None = None,
+    ) -> dict[str, Any]:
+        if not entries:
+            raise H3Error("Select at least one media item first.")
+        if len(entries) > IMPORT_LIMIT:
+            raise H3Error(f"Batch annotate supports up to {IMPORT_LIMIT} items at once.")
+        remove_lower = {t.casefold() for t in remove_tags if t.strip()}
+        add_clean = [t.strip() for t in add_tags if t.strip()]
+        updated: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        for item_mode, item_path in entries:
+            try:
+                resolved_mode = self.resolve_mode(item_mode, item_path)
+                file = self.managed(item_path, resolved_mode)
+                row = self.asset_row(file)
+                if row is None:
+                    raise H3Error("Item is not indexed yet; scan historical media first.")
+                current = json.loads(row["tags"]) if isinstance(row.get("tags"), str) else list(row.get("tags") or ())
+                if set_tags is not None:
+                    next_tags = [t.strip() for t in set_tags if t.strip()]
+                else:
+                    next_tags = [t for t in current if str(t).strip().casefold() not in remove_lower]
+                    for tag in add_clean:
+                        if all(str(existing).strip().casefold() != tag.casefold() for existing in next_tags):
+                            next_tags.append(tag)
+                next_fav = bool(row["favorite"]) if favorite is None else bool(favorite)
+                JOBS.store.annotate(row["id"], tags=next_tags, favorite=next_fav)
+                refreshed = self.asset_row(file)
+                saved_tags = json.loads(refreshed["tags"]) if refreshed and isinstance(refreshed.get("tags"), str) else next_tags
+                updated.append({
+                    "path": str(file),
+                    "mode": resolved_mode,
+                    "tags": saved_tags,
+                    "favorite": bool(refreshed["favorite"]) if refreshed else next_fav,
+                })
+            except (H3Error, OSError, ValueError) as exc:
+                failed.append({"path": item_path, "error": str(exc)})
+        if not updated and failed:
+            raise H3Error(failed[0]["error"])
+        noun = "item" if len(updated) == 1 else "items"
+        msg = f"Updated {len(updated)} {noun}."
+        if failed:
+            msg += f" {len(failed)} failed."
+        return {"updated": updated, "failed": failed, "message": msg}
+
+    def delete_batch(self, entries: list[tuple[str, str]], *, batch_paths=frozenset()) -> dict[str, Any]:
+        if not entries:
+            raise H3Error("Select at least one media item to delete.")
+        if len(entries) > IMPORT_LIMIT:
+            raise H3Error(f"Batch delete supports up to {IMPORT_LIMIT} items at once.")
+        deleted: list[dict[str, str]] = []
+        protected: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+        for item_mode, item_path in entries:
+            try:
+                resolved_mode = self.resolve_mode(item_mode, item_path)
+                file = self.managed(item_path, resolved_mode)
+                resolved_str = str(file.resolve())
+                if resolved_str in batch_paths or JOBS.references_path(resolved_str):
+                    protected.append({"path": str(file), "name": file.name, "reason": "Used by a queued or active job."})
+                    continue
+                with project_lock:
+                    result = self.controller.delete_selected_gallery_media(resolved_mode, str(file), True)
+                msg_text = plain(result[2])
+                if msg_text.lower().startswith("delete failed:"):
+                    failed.append({"path": str(file), "name": file.name, "error": msg_text})
+                else:
+                    deleted.append({"path": str(file), "name": file.name, "mode": resolved_mode})
+            except (H3Error, OSError, ValueError) as exc:
+                failed.append({"path": item_path, "name": Path(item_path).name, "error": str(exc)})
+        if not deleted and protected and not failed:
+            raise H3Error("Selected media is used by a queued or active job. Cancel or finish that job first.")
+        if not deleted and failed:
+            raise H3Error(failed[0]["error"])
+        noun = "item" if len(deleted) == 1 else "items"
+        parts = [f"Deleted {len(deleted)} {noun}."]
+        if protected:
+            parts.append(f"{len(protected)} protected by active jobs.")
+        if failed:
+            parts.append(f"{len(failed)} failed.")
+        return {"deleted": deleted, "protected": protected, "failed": failed, "message": " ".join(parts)}
 
     # Deletion -------------------------------------------------------------------
     def prepare_deletion(self, owner: str, mode: str, selected: str | None, action: str) -> str:

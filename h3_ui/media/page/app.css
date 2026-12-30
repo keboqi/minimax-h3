@@ -602,3 +602,42 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 240px; overflow: auto; border-
 .peer-item[aria-checked="true"] { border-color: var(--accent); background: var(--soft); }
 .peer-item .peer-name { font: 600 13px "IBM Plex Mono", ui-monospace, monospace; color: var(--text); }
 .peer-item .peer-meta { font-size: 12px; color: var(--muted); }
+.recent-url-pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+
+/* Rich Live Remote Transfer Card */
+.transfer-card {
+  display: flex; flex-direction: column; gap: 8px;
+  margin: 10px 18px 0; padding: 10px 14px;
+  border-color: var(--soft-line); background: var(--surface);
+}
+.transfer-card[data-state="active"] { background: var(--soft); }
+.transfer-card[data-state="done"] { border-color: var(--ok-line); background: var(--ok-bg); }
+.transfer-card[data-state="done"] .run-dot { background: var(--ok); }
+.transfer-card[data-state="failed"] { border-color: var(--fail-line); background: var(--fail); color: var(--fail-ink); }
+.transfer-card[data-state="failed"] .run-dot { background: var(--fail-ink); }
+.transfer-bar { width: 100%; height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--line) 85%, transparent); overflow: hidden; }
+.transfer-bar-fill { width: 0%; height: 100%; border-radius: 999px; background: var(--accent); transition: width 180ms ease; }
+.transfer-card[data-state="done"] .transfer-bar-fill { background: var(--ok); }
+.transfer-card[data-state="failed"] .transfer-bar-fill { background: var(--fail-ink); }
+.transfer-items {
+  margin: 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+}
+.transfer-item-row {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  border-top: 1px solid var(--line); font-size: 12px; color: var(--text);
+}
+.transfer-item-row:first-child { border-top: 0; }
+.transfer-badge {
+  flex: none; padding: 1px 7px; border-radius: 999px;
+  font: 600 10.5px "IBM Plex Mono", ui-monospace, monospace;
+  background: var(--raised); color: var(--muted); border: 1px solid var(--line);
+}
+.transfer-badge[data-state="active"] { background: var(--soft); border-color: var(--soft-line); color: var(--ink); }
+.transfer-badge[data-state="done"] { background: var(--ok-bg); border-color: var(--ok-line); color: var(--ok-ink); }
+.transfer-badge[data-state="skipped"] { background: var(--slot-b-soft); border-color: var(--slot-b-line); color: var(--slot-b-ink); }
+.transfer-badge[data-state="failed"],
+.transfer-badge[data-state="cancelled"] { background: var(--fail); border-color: var(--fail-line); color: var(--fail-ink); }
+.transfer-item-name { flex: 1 1 120px; min-width: 0; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-item-detail { flex: 0 1 auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.transfer-item-cancel { min-height: 22px; width: 24px; padding: 0; }

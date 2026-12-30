@@ -541,7 +541,18 @@ class WorkspaceStore:
             params += tuple(value for prefix in prefixes for value in (len(prefix), prefix))
         return where, params
 
-    def catalog_page(self, *, kind, query="", favorite=False, limit=None, roots=None, engine="", sort="newest"):
+    def catalog_page(
+        self,
+        *,
+        kind,
+        query="",
+        favorite=False,
+        limit=None,
+        offset=0,
+        roots=None,
+        engine="",
+        sort="newest",
+    ):
         """Read a bounded, persisted media page without touching output files."""
         pattern = "%" + query.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         where, params = self._catalog_scope(roots)
@@ -556,12 +567,16 @@ class WorkspaceStore:
         if engine:
             where += f"AND {_FAMILY_SQL}=? "
             params += (engine,)
+        safe_limit = -1 if limit is None else max(0, int(limit))
+        safe_offset = max(0, int(offset or 0))
+        page_sql = " LIMIT ? OFFSET ?" if safe_offset > 0 else " LIMIT ?"
+        page_params = (*params, safe_limit, safe_offset) if safe_offset > 0 else (*params, safe_limit)
         with self.connect() as db:
             total = db.execute("SELECT COUNT(*) " + where, params).fetchone()[0]
             rows = db.execute(
                 "SELECT a.*, COALESCE(n.tags,'[]') AS tags, COALESCE(n.favorite,0) AS favorite "
-                + where + "ORDER BY " + _CATALOG_ORDER.get(sort, _CATALOG_ORDER["newest"]) + " LIMIT ?",
-                (*params, -1 if limit is None else max(0, int(limit))),
+                + where + "ORDER BY " + _CATALOG_ORDER.get(sort, _CATALOG_ORDER["newest"]) + page_sql,
+                page_params,
             ).fetchall()
         records = []
         for row in rows:

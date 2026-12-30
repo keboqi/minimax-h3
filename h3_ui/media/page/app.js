@@ -45,7 +45,7 @@
   };
 
   const app = {
-    boot: null, source: "local", remote: null, remoteDialogMode: "url", remoteSwitchOnConnect: false,
+    boot: null, source: "local", remote: null, remoteScan: null, remoteDialogMode: "url", remoteSwitchOnConnect: false,
     tsPeers: [], tsSelectedPeerId: null,
     mode: "All", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
     density: readSavedDensity(),
@@ -57,6 +57,7 @@
 
   // Helpers -------------------------------------------------------------------
   const isRemote = () => app.source === "remote";
+  const canManage = () => !isRemote() || Boolean(app.remote?.manage);
   const hasActiveFilters = () => Boolean(app.query || app.favorite || app.engine);
 
   const batchEnhanceMode = () => {
@@ -96,6 +97,7 @@
     $("favorite-only").setAttribute("aria-pressed", String(app.favorite));
   };
 
+  let remoteApi = null;
   const syncSourceChrome = () => {
     const remote = isRemote();
     const conn = app.remote;
@@ -107,12 +109,8 @@
     $("add-open").hidden = remote;
     $("upkeep-open").hidden = remote;
     $("empty-add").hidden = remote;
-    $("remote-banner").hidden = !remote;
-    if (remote && conn) {
-      const via = conn.kind === "tailscale" ? "Persistent Tailscale" : conn.target;
-      $("remote-banner-title").textContent = `Viewing remote media · ${conn.label} · View only`;
-      $("remote-banner-sub").textContent = `${conn.app} (${via}) — preview, compare, download, or batch import to this server.`;
-    }
+    if (remoteApi) remoteApi.syncRemoteBanner();
+    else $("remote-banner").hidden = !remote;
   };
 
   const syncWorkspaceChrome = () => {
@@ -242,7 +240,7 @@
       h("span", {class: "name", text: item.name}),
       h("span", {class: "meta", text: meta})));
 
-    const starButton = !inBatch && !isRemote() && h("button", {
+    const starButton = !inBatch && canManage() && h("button", {
       type: "button",
       class: "card-star",
       innerHTML: STAR_SVG,
@@ -287,7 +285,7 @@
       setSelected(order >= 0);
       thumb.querySelector(".batch-check").textContent = order >= 0 ? `#${order + 1}` : "+";
     };
-    return {node, item, inBatch, isRemote: isRemote(), isA, isB, setSelected, setOrder, setFavorite};
+    return {node, item, inBatch, isRemote: isRemote(), canManage: canManage(), isA, isB, setSelected, setOrder, setFavorite};
   };
 
   let cards = new Map();
@@ -309,6 +307,7 @@
       let card = cards.get(item.path);
       const prev = card?.item;
       if (!card || card.inBatch !== Boolean(app.batch) || card.isRemote !== isRemote()
+          || card.canManage !== canManage()
           || card.isA !== (app.pair.a?.path === item.path) || card.isB !== (app.pair.b?.path === item.path)
           || prev.caption !== item.caption || prev.thumb !== item.thumb || prev.engine !== item.engine
           || prev.layered !== item.layered || prev.mode !== item.mode) {
@@ -339,20 +338,31 @@
   const loadItems = async ({reset = false, more = false} = {}) => {
     listing?.abort();
     const controller = listing = new AbortController();
+    const useRemoteOffset = isRemote() && more && !reset && app.items.length > 0;
     const limit = reset ? app.boot.page_size : app.limit + (more ? app.boot.page_size : 0);
     $("grid").setAttribute("aria-busy", "true");
     $("empty").hidden = $("more").disabled = true;
     $("status").textContent = "Loading media…";
     try {
       const endpoint = isRemote() ? "/remote/items" : "/items";
-      const found = await request("GET", `${endpoint}?${query({
-        mode: app.mode, query: app.query, favorite: app.favorite, engine: app.engine, sort: app.sort, limit,
-      })}`, undefined, {signal: controller.signal});
+      const params = {
+        mode: app.mode, query: app.query, favorite: app.favorite, engine: app.engine, sort: app.sort,
+        limit: useRemoteOffset ? app.boot.page_size : limit,
+      };
+      if (useRemoteOffset) params.offset = app.items.length;
+      const found = await request("GET", `${endpoint}?${query(params)}`, undefined, {signal: controller.signal});
       if (controller.signal.aborted) return false;
       if (!Array.isArray(found?.items)) throw new Error("Invalid media list.");
       if (found.remote) app.remote = found.remote;
-      app.limit = limit;
-      app.items = found.items;
+      if (useRemoteOffset) {
+        const seen = new Set(app.items.map((it) => it.path));
+        const appended = found.items.filter((it) => !seen.has(it.path));
+        app.items = [...app.items, ...appended];
+        app.limit = Math.max(limit, app.items.length);
+      } else {
+        app.limit = limit;
+        app.items = found.items;
+      }
       hasMore = found.more;
       $("status").textContent = found.status;
       renderKinds(found.counts);
@@ -554,11 +564,13 @@
   const renderSelection = () => {
     const item = app.item;
     const remote = isRemote();
+    const manageable = canManage();
     const enhMode = batchEnhanceMode();
     renderBatch();
     $("no-selection").hidden = Boolean(item || app.batch);
     $("selection").hidden = !item || Boolean(app.batch);
-    $("manage").hidden = remote || $("selection").hidden;
+    $("manage").hidden = !manageable || $("selection").hidden;
+    $("delete-selected").textContent = remote ? "Delete remote item…" : "Delete item…";
     pausePreview();
     if (app.batch && enhMode) fillMethods(enhMode);
     if (!item || app.batch) { renderTabs(); return; }
@@ -571,7 +583,7 @@
 
     $("favorite").setAttribute("aria-pressed", String(item.favorite));
     $("favorite-label").textContent = item.favorite ? "Starred" : "Favorite";
-    $("favorite").disabled = remote || !item.asset_id;
+    $("favorite").disabled = !manageable || !item.asset_id;
 
     $("download").href = item.download;
     $("download").setAttribute("download", item.name);
@@ -612,9 +624,9 @@
       h("strong", {text: entry.value, title: entry.value}))));
 
     $("tags").value = item.tags;
-    $("tags").disabled = $("tags-save").disabled = remote || !item.asset_id;
-    $("tags").closest(".row").hidden = remote;
-    renderTagChips(item.tags, !remote && Boolean(item.asset_id));
+    $("tags").disabled = $("tags-save").disabled = !manageable || !item.asset_id;
+    $("tags").closest(".row").hidden = !manageable;
+    renderTagChips(item.tags, manageable && Boolean(item.asset_id));
     renderLineage(item.lineage);
 
     $("settings-title").textContent = `Raw snapshot & identity JSON · ${item.name}`;
@@ -654,9 +666,10 @@
   const saveAnnotation = async (entry, changes, message) => {
     const {path, mode = app.mode} = entry;
     const draft = $("tags").value;
+    const endpoint = (isRemote() || entry.remote) ? "/remote/annotate" : "/annotate";
     const previous = saves.get(path);
     const pending = (previous || Promise.resolve()).catch(() => {}).then(() =>
-      post("/annotate", {mode, path, ...changes}));
+      post(endpoint, {mode, path, ...changes}));
     saves.set(path, pending);
     let updated;
     try {
@@ -677,12 +690,12 @@
       if (changes.tags !== undefined) {
         app.item.tags = updated.tags;
         if ($("tags").value === draft) $("tags").value = updated.tags;
-        renderTagChips(updated.tags, Boolean(updated.asset_id));
+        renderTagChips(updated.tags, canManage() && Boolean(updated.asset_id));
         if (message) $("tags-status").textContent = message;
       }
     }
     renderCompareDecisions();
-    if (app.mode === mode && app.favorite && !updated.favorite) await loadItems();
+    if ((app.mode === "All" || app.mode === mode) && app.favorite && !updated.favorite) await loadItems();
   };
 
   const annotate = guard((changes, message) => {
@@ -765,14 +778,14 @@
     $("batch-transfer-title").textContent = remote ? "Import from Remote" : "Push to Remote";
     if (remote && app.remote) {
       $("batch-transfer-target").textContent = `From ${app.remote.label}`;
-      $("batch-transfer-note").textContent = "Copies selected remote media, provenance snapshots, tags, and stars into this server's local library.";
+      $("batch-transfer-note").textContent = "Copies selected remote media, provenance snapshots, reviews, layers, tags, and stars into this server's local library.";
       $("batch-transfer-run").textContent = count ? `Import ${count} item${count === 1 ? "" : "s"} to this server` : "Select items to import";
       $("batch-transfer-run").disabled = !count || transferBusy;
       $("batch-transfer-connect").textContent = "Change…";
     } else if (app.remote) {
       $("batch-transfer-target").textContent = `To ${app.remote.label}`;
       $("batch-transfer-note").textContent = app.remote.push
-        ? `Uploads selected local media, snapshots, tags, and stars to ${app.remote.label}.`
+        ? `Uploads selected local media, snapshots, reviews, layers, tags, and stars to ${app.remote.label}.`
         : `${app.remote.label} does not support pushing media yet.`;
       $("batch-transfer-run").textContent = count ? `Push ${count} item${count === 1 ? "" : "s"} to ${app.remote.label}` : "Select items to push";
       $("batch-transfer-run").disabled = !count || transferBusy || !app.remote.push;
@@ -783,6 +796,23 @@
       $("batch-transfer-run").textContent = "Connect & push…";
       $("batch-transfer-run").disabled = !count;
       $("batch-transfer-connect").textContent = "Connect…";
+    }
+
+    // Batch Organize & Delete box (Local AND manageable Remote!)
+    const orgBox = $("batch-organize-box");
+    if (orgBox) {
+      const manageable = canManage();
+      orgBox.hidden = !manageable;
+      $("batch-organize-scope").textContent = remote && app.remote ? `Remote · ${app.remote.label}` : "Local library";
+      $("batch-star").disabled = !count;
+      $("batch-unstar").disabled = !count;
+      $("batch-tags-add").disabled = !count;
+      $("batch-tags-remove").disabled = !count;
+      $("batch-delete-ask").disabled = !count;
+      $("batch-delete-ask").textContent = count
+        ? `Delete ${count} selected${remote ? " on remote" : ""}…`
+        : "Delete selected…";
+      if (!count) hideBatchDeleteConfirm();
     }
   };
 
@@ -864,13 +894,25 @@
     }
   });
 
-  // Deletion (Single-item in Inspector vs Quarantined Library Upkeep) ----------
+  // Deletion (Single-item in Inspector, Batch Organize, vs Quarantined Library Upkeep)
   const hideConfirm = () => { $("confirm").hidden = true; $("manage-actions").hidden = false; };
   const hideUpkeepConfirm = () => { $("upkeep-confirm").hidden = true; $("upkeep-actions").hidden = false; };
+  const hideBatchDeleteConfirm = () => {
+    if ($("batch-delete-confirm")) $("batch-delete-confirm").hidden = true;
+    if ($("batch-delete-actions")) $("batch-delete-actions").hidden = false;
+  };
 
   const askSelectedDeletion = guard(async () => {
     const item = app.item;
     if (!item) return;
+    if (isRemote()) {
+      $("confirm-text").textContent =
+        `Permanently delete ${item.name} from ${app.remote?.label || "remote server"}? Sidecars and previews are removed too.`;
+      $("confirm").hidden = false;
+      $("manage-actions").hidden = true;
+      queueFit();
+      return;
+    }
     const answer = await post("/delete/prepare", {mode: item.mode, path: item.path, action: "selected"});
     if (app.item !== item) return;
     $("confirm-text").textContent = answer.message;
@@ -883,12 +925,70 @@
     const path = app.selected;
     const mode = app.item?.mode || app.mode;
     try {
-      const answer = await post("/delete/confirm", {mode, path});
-      toast(answer.message);
-      if (app.selected === path) clearSelection();
+      if (isRemote()) {
+        const answer = await post("/remote/delete", {items: [{mode, path}]});
+        if (answer.remote) app.remote = answer.remote;
+        toast(answer.message || "Deleted remote item.");
+        if (app.selected === path) clearSelection();
+      } else {
+        const answer = await post("/delete/confirm", {mode, path});
+        toast(answer.message);
+        if (app.selected === path) clearSelection();
+      }
     } finally {
       hideConfirm();
       await loadItems();
+    }
+  });
+
+  const runBatchAnnotate = guard(async (changes) => {
+    if (!app.batch?.size) return;
+    const items = Array.from(app.batch.values(), (entry) => ({
+      mode: entry.mode || app.mode,
+      path: entry.path,
+    }));
+    const endpoint = isRemote() ? "/remote/annotate" : "/annotate-batch";
+    const answer = await post(endpoint, {items, ...changes});
+    for (const upd of answer.updated || []) {
+      const listed = app.items.find((it) => it.path === upd.path);
+      if (listed) {
+        listed.favorite = upd.favorite;
+        if (Array.isArray(upd.tags)) listed.tags = upd.tags;
+      }
+      cards.get(upd.path)?.setFavorite(upd.favorite);
+    }
+    toast(answer.message || "Updated selected items.");
+    if (app.favorite && changes.favorite === false) await loadItems();
+  });
+
+  const askBatchDeletion = () => {
+    const count = app.batch?.size ?? 0;
+    if (!count) return;
+    const where = isRemote() ? `on ${app.remote?.label || "the remote server"}` : "from the local library";
+    $("batch-delete-confirm-text").textContent =
+      `Permanently delete ${count} selected item${count === 1 ? "" : "s"} ${where}? Items used by active jobs stay protected.`;
+    $("batch-delete-confirm").hidden = false;
+    $("batch-delete-actions").hidden = true;
+    queueFit();
+  };
+
+  const confirmBatchDeletion = guard(async () => {
+    if (!app.batch?.size) return;
+    const items = Array.from(app.batch.values(), (entry) => ({
+      mode: entry.mode || app.mode,
+      path: entry.path,
+    }));
+    const endpoint = isRemote() ? "/remote/delete" : "/delete-batch";
+    try {
+      const answer = await post(endpoint, {items});
+      if (answer.remote) app.remote = answer.remote;
+      for (const del of answer.deleted || []) {
+        app.batch?.delete(del.path);
+      }
+      toast(answer.message || "Deleted selected media.");
+    } finally {
+      hideBatchDeleteConfirm();
+      await loadItems({reset: true});
     }
   });
 
@@ -982,9 +1082,7 @@
     $("batch-stop").hidden = !enhancement?.active;
     $("batch-stop").disabled = Boolean(enhancement?.stopping);
     const transfer = app.runs.transfer;
-    $("transfer-progress").hidden = !transfer;
-    $("transfer-stop").hidden = !transfer?.active;
-    $("transfer-stop").disabled = Boolean(transfer?.stopping);
+    remoteApi?.renderTransferProgress(transfer);
     renderBatch();
     if (app.item) {
       $("remote-item-transfer").disabled = Boolean(transfer?.active);
@@ -1013,7 +1111,17 @@
     if (run.error) toast(run.error, true);
     else if (kind === "transfer" && run.status) toast(run.status);
     if (kind === "transfer") {
-      if (!isRemote()) await loadItems();
+      const dir = run.direction;
+      if ((dir === "pull" || !dir) && !isRemote()) {
+        await loadItems();
+      } else if (dir === "push" && isRemote()) {
+        await loadItems();
+      } else if (dir === "push" && !isRemote() && app.remote) {
+        try {
+          const st = await request("GET", "/remote/status");
+          if (st?.remote) { app.remote = st.remote; syncWorkspaceChrome(); }
+        } catch { /* Non-fatal status refresh. */ }
+      }
       return;
     }
     if (run.result && run.mode && !app.batch && !isRemote()) {
@@ -1033,7 +1141,7 @@
     let failures = 0;
     try {
       while (anyActive()) {
-        const delay = app.runs.enhance?.active ? 600 : 1200;
+        const delay = app.runs.transfer?.active ? 450 : (app.runs.enhance?.active ? 600 : 1200);
         await new Promise((resolve) => setTimeout(resolve, delay * 2 ** failures));
         let result;
         try {
@@ -1381,189 +1489,25 @@
     },
   });
 
-  // Remote Media Connection & Source Switching --------------------------------
-  const switchSource = guard(async (nextSource) => {
-    if (nextSource === "remote" && !app.remote) {
-      openRemoteDialog({switchOnConnect: true});
-      return;
-    }
-    if (nextSource === app.source) return;
-    app.source = nextSource;
-    app.engine = "";
-    app.view = "browse";
-    app.batch = null;
-    app.items = [];
-    app.pair = {kind: null, a: null, b: null};
-    app.pairMessage = null;
-    $("compare-view").replaceChildren();
-    hasMore = false;
-    clearSelection();
-    renderKinds();
-    renderEngines([], "");
-    renderGrid();
-    renderTray();
-    syncWorkspaceChrome();
-    await loadItems({reset: true});
+  // Remote Media Connection, Management & Transfer ----------------------------
+  remoteApi = globalThis.createMediaRemote({
+    app,
+    guard,
+    toast,
+    request,
+    post,
+    takeRuns,
+    loadItems,
+    clearSelection,
+    renderKinds,
+    renderEngines,
+    renderGrid,
+    renderTray,
+    renderSelection,
+    syncWorkspaceChrome,
+    queueFit,
   });
-
-  const renderRemoteMode = () => {
-    const hasTs = Boolean(app.boot?.tailscale);
-    $("remote-mode-seg").hidden = !hasTs;
-    if (!hasTs) app.remoteDialogMode = "url";
-    for (const btn of $("remote-mode-seg").querySelectorAll("button")) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.remoteMode === app.remoteDialogMode));
-    }
-    $("remote-tailscale-pane").hidden = !hasTs || app.remoteDialogMode !== "tailscale";
-    $("remote-url-form").hidden = hasTs && app.remoteDialogMode === "tailscale";
-  };
-
-  const renderRemoteDialog = () => {
-    const conn = app.remote;
-    $("remote-connected-box").hidden = !conn;
-    if (conn) {
-      $("remote-conn-label").textContent = conn.label;
-      const total = ["Video", "Image", "Audio"].reduce((s, k) => s + Number(conn.counts?.[k] || 0), 0);
-      const via = conn.kind === "tailscale" ? "Persistent Tailscale" : conn.target;
-      $("remote-conn-sub").textContent = `${conn.app} · ${via} · ${total.toLocaleString("en")} media items`;
-      $("remote-view-now").hidden = isRemote();
-    }
-    renderRemoteMode();
-  };
-
-  const renderTailscalePeers = () => {
-    const list = $("remote-ts-peers");
-    list.replaceChildren(...app.tsPeers.map((peer) => {
-      const checked = peer.id === app.tsSelectedPeerId;
-      const route = peer.direct ? "Direct" : (peer.relay ? `Relay (${peer.relay})` : "Tailnet");
-      return h("button", {
-        type: "button", class: "peer-item", role: "radio", "aria-checked": String(checked),
-        onclick: () => {
-          app.tsSelectedPeerId = peer.id;
-          renderTailscalePeers();
-        },
-      },
-      h("span", {class: "peer-name", text: peer.name}),
-      h("span", {class: "peer-meta", text: route}));
-    }));
-    $("remote-ts-connect").disabled = !app.tsSelectedPeerId;
-  };
-
-  const loadTailscalePeers = guard(async () => {
-    if (!app.boot?.tailscale) return;
-    $("remote-ts-status").textContent = "Discovering Persistent Tailscale Workshops…";
-    $("remote-ts-refresh").disabled = true;
-    try {
-      const res = await request("GET", "/remote/tailscale");
-      app.tsPeers = Array.isArray(res?.peers) ? res.peers : [];
-      if (!app.tsPeers.some((p) => p.id === app.tsSelectedPeerId)) {
-        app.tsSelectedPeerId = app.tsPeers[0]?.id || null;
-      }
-      renderTailscalePeers();
-      $("remote-ts-status").textContent = app.tsPeers.length
-        ? `${app.tsPeers.length} online Workshop${app.tsPeers.length === 1 ? "" : "s"} found on your tailnet.`
-        : "No online Persistent Tailscale Workshops found.";
-    } finally {
-      $("remote-ts-refresh").disabled = false;
-    }
-  });
-
-  const openRemoteDialog = ({switchOnConnect = false} = {}) => {
-    app.remoteSwitchOnConnect = Boolean(switchOnConnect);
-    if (app.boot?.tailscale && !app.remote) app.remoteDialogMode = "tailscale";
-    $("remote-connect-status").textContent = "";
-    renderRemoteDialog();
-    $("remote-dialog").showModal();
-    if (app.boot?.tailscale && app.remoteDialogMode === "tailscale") loadTailscalePeers();
-  };
-
-  const finishRemoteConnect = async (remote) => {
-    app.remote = remote;
-    renderRemoteDialog();
-    syncWorkspaceChrome();
-    renderSelection();
-    toast(`Connected to ${remote.label}.`);
-    $("remote-dialog").close();
-    if (app.remoteSwitchOnConnect || isRemote()) {
-      app.remoteSwitchOnConnect = false;
-      if (!isRemote()) {
-        await switchSource("remote");
-      } else {
-        await loadItems({reset: true});
-      }
-    }
-  };
-
-  const connectRemoteUrl = guard(async (event) => {
-    event.preventDefault();
-    const url = $("remote-url-input").value.trim();
-    if (!url) throw new Error("Enter a remote Studio or Workshop URL.");
-    $("remote-url-connect").disabled = true;
-    $("remote-connect-status").textContent = "Connecting…";
-    try {
-      const res = await post("/remote/connect", {
-        url,
-        modal_key: $("remote-modal-key").value.trim(),
-        modal_secret: $("remote-modal-secret").value.trim(),
-      });
-      await finishRemoteConnect(res.remote);
-    } finally {
-      $("remote-url-connect").disabled = false;
-      $("remote-connect-status").textContent = "";
-    }
-  });
-
-  const connectRemoteTailscale = guard(async () => {
-    if (!app.tsSelectedPeerId) return;
-    $("remote-ts-connect").disabled = true;
-    $("remote-ts-status").textContent = "Connecting over Tailscale…";
-    try {
-      const res = await post("/remote/connect", {peer_id: app.tsSelectedPeerId});
-      await finishRemoteConnect(res.remote);
-    } finally {
-      $("remote-ts-connect").disabled = !app.tsSelectedPeerId;
-    }
-  });
-
-  const disconnectRemote = guard(async () => {
-    await post("/remote/disconnect");
-    app.remote = null;
-    if (isRemote()) {
-      await switchSource("local");
-    } else {
-      syncWorkspaceChrome();
-      renderSelection();
-    }
-    renderRemoteDialog();
-    toast("Disconnected from remote media server.");
-  });
-
-  const runBatchTransfer = guard(async () => {
-    if (!app.batch?.size) return;
-    if (!app.remote) {
-      openRemoteDialog({switchOnConnect: false});
-      return;
-    }
-    const items = Array.from(app.batch.values(), (entry) => ({
-      mode: entry.mode || app.mode,
-      path: entry.path,
-      name: entry.name,
-    }));
-    const endpoint = isRemote() ? "/remote/pull" : "/remote/push";
-    const answer = await post(endpoint, {items});
-    takeRuns(answer.runs);
-  });
-
-  const runSingleItemTransfer = guard(async () => {
-    if (!app.item) return;
-    if (!app.remote) {
-      openRemoteDialog({switchOnConnect: false});
-      return;
-    }
-    const items = [{mode: app.item.mode, path: app.item.path, name: app.item.name}];
-    const endpoint = isRemote() ? "/remote/pull" : "/remote/push";
-    const answer = await post(endpoint, {items});
-    takeRuns(answer.runs);
-  });
+  const {openRemoteDialog, runBatchTransfer, bindRemote} = remoteApi;
 
   const downloadBatchOneByOne = guard(async () => {
     if (!app.batch?.size) return;
@@ -1697,37 +1641,27 @@
       queueFit();
     });
 
-    // Source switcher & Remote Connect Dialog
-    $("source-local").addEventListener("click", () => switchSource("local"));
-    $("source-remote").addEventListener("click", () => switchSource("remote"));
-    $("remote-open").addEventListener("click", () => openRemoteDialog({switchOnConnect: false}));
-    $("remote-banner-local").addEventListener("click", () => switchSource("local"));
-    $("remote-banner-change").addEventListener("click", () => openRemoteDialog({switchOnConnect: true}));
-    $("remote-banner-disconnect").addEventListener("click", disconnectRemote);
-    for (const id of ["remote-close", "remote-done"]) {
-      $(id).addEventListener("click", () => $("remote-dialog").close());
-    }
-    $("remote-view-now").addEventListener("click", () => {
-      $("remote-dialog").close();
-      switchSource("remote");
+    // Source switcher, Remote Connect Dialog & Transfer Progress
+    bindRemote();
+
+    // Batch Organize & Delete (Local + Manageable Remote)
+    $("batch-star")?.addEventListener("click", () => runBatchAnnotate({favorite: true}));
+    $("batch-unstar")?.addEventListener("click", () => runBatchAnnotate({favorite: false}));
+    $("batch-tags-add")?.addEventListener("click", () => {
+      const text = $("batch-tags-input").value.trim();
+      if (!text) return toast("Enter one or more comma-separated tags first.", true);
+      runBatchAnnotate({add_tags: text});
+      $("batch-tags-input").value = "";
     });
-    $("remote-disconnect-btn").addEventListener("click", disconnectRemote);
-    $("remote-mode-seg").addEventListener("click", (event) => {
-      const btn = event.target.closest("button[data-remote-mode]");
-      if (!btn) return;
-      app.remoteDialogMode = btn.dataset.remoteMode;
-      renderRemoteMode();
-      if (app.remoteDialogMode === "tailscale") loadTailscalePeers();
+    $("batch-tags-remove")?.addEventListener("click", () => {
+      const text = $("batch-tags-input").value.trim();
+      if (!text) return toast("Enter one or more comma-separated tags to remove.", true);
+      runBatchAnnotate({remove_tags: text});
+      $("batch-tags-input").value = "";
     });
-    $("remote-ts-refresh").addEventListener("click", loadTailscalePeers);
-    $("remote-ts-connect").addEventListener("click", connectRemoteTailscale);
-    $("remote-url-form").addEventListener("submit", connectRemoteUrl);
-    $("remote-item-transfer").addEventListener("click", runSingleItemTransfer);
-    $("transfer-stop").addEventListener("click", guard(async () => {
-      const answer = await post("/remote/transfer/stop");
-      toast(answer.message);
-      takeRuns(answer.runs);
-    }));
+    $("batch-delete-ask")?.addEventListener("click", askBatchDeletion);
+    $("batch-delete-yes")?.addEventListener("click", confirmBatchDeletion);
+    $("batch-delete-no")?.addEventListener("click", hideBatchDeleteConfirm);
 
     // Batch & Enhance
     $("method").addEventListener("change", renderMethod);
@@ -1803,7 +1737,10 @@
     // Deletion (Single-item vs Quarantined Upkeep)
     $("delete-selected").addEventListener("click", askSelectedDeletion);
     $("confirm-yes").addEventListener("click", confirmSelectedDeletion);
-    $("confirm-no").addEventListener("click", guard(async () => { hideConfirm(); await post("/delete/cancel"); }));
+    $("confirm-no").addEventListener("click", guard(async () => {
+      hideConfirm();
+      if (!isRemote()) await post("/delete/cancel");
+    }));
 
     $("empty-library").addEventListener("click", askLibraryDeletion);
     $("upkeep-confirm-yes").addEventListener("click", confirmLibraryDeletion);
