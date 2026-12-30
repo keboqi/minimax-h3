@@ -17,6 +17,93 @@ import {
 } from "./review_tools.js";
 
 const TONES = ["#c92a2a", "#1864ab", "#2b8a3e", "#6741d9", "#d9480f", "#9c36b5", "#c2255c", "#a07800"];
+const REVIEW_WIDTH_STORAGE_KEY = "h3-dubbing-review-width";
+const REVIEW_DEFAULT_WIDTH = 460;
+const REVIEW_MIN_WIDTH = 340;
+const REVIEW_MAX_WIDTH = 760;
+
+function readStoredReviewWidth() {
+  try {
+    const parsed = Number(localStorage.getItem(REVIEW_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(parsed) && parsed >= REVIEW_MIN_WIDTH) return parsed;
+  } catch (_) { /* Storage unavailable. */ }
+  return REVIEW_DEFAULT_WIDTH;
+}
+
+let reviewInspectorWidth = readStoredReviewWidth();
+
+function clampReviewWidth(px) {
+  const work = document.getElementById("review-workarea");
+  const avail = work?.clientWidth || window.innerWidth || 1280;
+  const maxW = Math.min(REVIEW_MAX_WIDTH, Math.max(440, Math.floor(avail * 0.62)));
+  return Math.min(maxW, Math.max(REVIEW_MIN_WIDTH, Math.round(Number(px) || REVIEW_DEFAULT_WIDTH)));
+}
+
+function reviewTierOf(width) {
+  return width >= 560 ? "Wide" : width < 420 ? "Compact" : "Balanced";
+}
+
+function reviewPresetOf(width) {
+  return width >= 560 ? "wide" : width < 420 ? "compact" : "balanced";
+}
+
+function applyReviewWidth(px, {save = false} = {}) {
+  const width = clampReviewWidth(px ?? reviewInspectorWidth);
+  reviewInspectorWidth = width;
+  const work = document.getElementById("review-workarea");
+  if (work) work.style.setProperty("--inspector-width", `${width}px`);
+  const tierEl = document.getElementById("review-tier-label");
+  if (tierEl) tierEl.textContent = `Line Inspector · ${reviewTierOf(width)}`;
+  const readoutEl = document.getElementById("review-width-readout");
+  if (readoutEl) readoutEl.textContent = `${width}px`;
+  const resizer = document.getElementById("review-resizer");
+  if (resizer) resizer.setAttribute("aria-valuenow", String(width));
+  const activePreset = reviewPresetOf(width);
+  for (const btn of document.querySelectorAll('#review-width-presets button[data-width-preset]')) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.widthPreset === activePreset));
+  }
+  if (save) {
+    try { localStorage.setItem(REVIEW_WIDTH_STORAGE_KEY, String(width)); } catch (_) { /* Storage unavailable. */ }
+  }
+}
+
+function bindReviewResizer() {
+  applyReviewWidth(reviewInspectorWidth, {save: false});
+  const resizer = document.getElementById("review-resizer");
+  if (!resizer || resizer.dataset.bound) return;
+  resizer.dataset.bound = "true";
+  let drag = null;
+  resizer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    drag = {startX: event.clientX, startW: reviewInspectorWidth};
+    document.getElementById("review-workarea")?.classList.add("is-resizing");
+    if (resizer.setPointerCapture) resizer.setPointerCapture(event.pointerId);
+  });
+  resizer.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    applyReviewWidth(drag.startW + (drag.startX - event.clientX), {save: false});
+  });
+  const finishResize = (event) => {
+    if (!drag) return;
+    drag = null;
+    document.getElementById("review-workarea")?.classList.remove("is-resizing");
+    if (resizer.hasPointerCapture?.(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+    applyReviewWidth(reviewInspectorWidth, {save: true});
+  };
+  resizer.addEventListener("pointerup", finishResize);
+  resizer.addEventListener("pointercancel", finishResize);
+  resizer.addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    applyReviewWidth(REVIEW_DEFAULT_WIDTH, {save: true});
+  });
+  resizer.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowLeft") { event.preventDefault(); applyReviewWidth(reviewInspectorWidth + 24, {save: true}); }
+    else if (event.key === "ArrowRight") { event.preventDefault(); applyReviewWidth(reviewInspectorWidth - 24, {save: true}); }
+    else if (event.key === "Home") { event.preventDefault(); applyReviewWidth(360, {save: true}); }
+    else if (event.key === "End") { event.preventDefault(); applyReviewWidth(640, {save: true}); }
+  });
+}
 
 function editTime(seconds) {
   const ms = Math.round(seconds * 1000);
@@ -422,6 +509,7 @@ function picksBarHtml(app) {
 function renderLineRow(app, line, index, same, group) {
   const flag = flagOf(line, same);
   const picked = app.picks.has(index);
+  const speed = speedOf(line);
   return `
         <div class="line-row ${index === app.focus ? "selected" : ""} ${picked ? "picked" : ""} ${group !== null ? `combine-group combine-${group % 2}` : ""}" data-line-row="${index}">
           <span><input type="checkbox" data-action="pick" data-line="${index}" ${picked ? "checked" : ""} aria-label="Pick line ${index + 1}"></span>
@@ -430,7 +518,8 @@ function renderLineRow(app, line, index, same, group) {
           <button type="button" class="line-text" data-action="focus" data-line="${index}" aria-label="Edit line ${index + 1}">
             <span class="line-meta"><span class="speaker" style="color:${TONES[line.tone]}">${esc(line.label)}</span>
               ${line.voice ? `<span class="chip chip-voice" title="Line voice override (priority over speaker settings)">${icon("speaker", 11)} ${esc(line.voice_label || line.voice.name || line.voice.key || "Custom voice")}</span>` : ""}
-              <span class="mobile-meta mono muted small">#${index + 1} · ${clock(line.s)}${flag ? ` · ${esc(flag[0])}` : ""}</span>
+              <span class="board-inline-time mono muted small">${clock(line.s)} · ${(line.e - line.s).toFixed(1)}s</span>
+              <span class="mobile-meta mono muted small">#${index + 1} · ${clock(line.s)}${speed ? ` · ${speed.toFixed(1)}×` : ""}${flag ? ` · ${esc(flag[0])}` : ""}</span>
               <span class="muted small ellipsis">${esc(line.source)}</span></span>
             <span class="line-new ${line.translation ? (line.dub ? "" : "muted") : "missing"}">${esc(line.translation || (same ? "No new text" : "Not translated yet"))}</span>
             ${line.drama3_text ? `
@@ -442,7 +531,7 @@ function renderLineRow(app, line, index, same, group) {
             ${line.check ? `<span class="small warn-text">${esc(line.check)}</span>` : ""}
           </button>
           ${fitCell(line)}
-          <span class="status-cell">${flag ? `<span class="flag ${flag[1]}">${flag[0]}</span>` : ""}${group !== null ? '<span class="flag flag-info">To combine</span>' : ""}</span>
+          <span class="status-cell">${speed ? `<span class="board-inline-fit mono small ${speed > RUSHED ? "warn-text" : "muted"}">${speed.toFixed(1)}×</span>` : ""}${flag ? `<span class="flag ${flag[1]}">${flag[0]}</span>` : ""}${group !== null ? '<span class="flag flag-info">To combine</span>' : ""}</span>
           <button type="button" class="switch" role="switch" aria-checked="${line.dub}" aria-label="Dub line ${index + 1}"
             data-action="dub" data-line="${index}"></button>
         </div>`;
@@ -714,8 +803,23 @@ function inspector(app) {
   const activeEngine = app.settings.tts_engine || app.boot.default_tts_engine || "drama3";
   const hasEnhance = Boolean(line.drama3_text);
   const tab = app.inspectorTab === "enhance" ? "enhance" : "edit";
+  const curWidth = clampReviewWidth(reviewInspectorWidth);
+  const curTier = reviewTierOf(curWidth);
+  const curPreset = reviewPresetOf(curWidth);
   return `
-    <aside class="card inspector" aria-label="Line inspector">
+    <aside class="card inspector review-inspector" aria-label="Line inspector">
+      <div class="review-width-bar" id="review-width-bar">
+        <div class="review-width-meta">
+          <span class="review-pin-dot" aria-hidden="true"></span>
+          <span class="review-tier-label" id="review-tier-label">Line Inspector · ${curTier}</span>
+          <span class="mono review-width-readout" id="review-width-readout">${curWidth}px</span>
+        </div>
+        <div class="review-width-presets" role="group" aria-label="Inspector width presets" id="review-width-presets">
+          <button type="button" data-action="review-width-preset" data-width-preset="compact" aria-pressed="${curPreset === "compact"}" title="Compact right column (360px)">S</button>
+          <button type="button" data-action="review-width-preset" data-width-preset="balanced" aria-pressed="${curPreset === "balanced"}" title="Balanced right column (460px)">M</button>
+          <button type="button" data-action="review-width-preset" data-width-preset="wide" aria-pressed="${curPreset === "wide"}" title="Wide side-by-side ADR inspector (640px)">L</button>
+        </div>
+      </div>
       <div class="card-head">
         <h2>Line ${app.focus + 1}</h2>
         <span class="speaker small" style="color:${TONES[line.tone]}">${esc(line.label)}</span>
@@ -726,22 +830,24 @@ function inspector(app) {
         <button type="button" class="btn btn-icon" data-action="step" data-step="-1" title="Previous line (Alt+Up)" aria-label="Previous line">${icon("prev")}</button>
         <button type="button" class="btn btn-icon" data-action="step" data-step="1" title="Next line (Alt+Down)" aria-label="Next line">${icon("next")}</button>
       </div>
-      ${isVideo && app.videoOpen ? `
-        <div class="review-video-box" style="border:0;border-radius:0;border-bottom:1px solid var(--line-soft)">
-          <div class="review-video-slot" data-review-video-slot data-src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></div>
-          <div class="review-video-bar">
-            <span class="mono small muted">${clock(line.s)} – ${clock(line.e)}</span>
-            <span class="muted small">· synced with audio</span>
-            <span class="spacer"></span>
-            <button type="button" class="btn btn-small" data-action="play-video-span">${icon("play", 12)} Play clip</button>
-          </div>
-        </div>` : ""}
-      <div class="inspector-audition">
-        <button type="button" class="btn" data-action="listen" title="Play original audio${isVideo ? " synced with video" : ""} (Alt+O)">${icon("speaker")} Original</button>
-        ${app.boot.gpu ? `<button type="button" class="btn btn-primary" data-action="preview" data-busy="lines" title="Play dubbed take${isVideo ? " synced with video" : ""} (Alt+P)">${icon("play", 14)} Preview dub</button>`
-          : '<span class="small info-text" style="align-self:center">Preview runs in Studio</span>'}
-        <button type="button" class="btn btn-small audition-ctx-btn ${app.previewContext ? "ls-pill-active" : ""}" data-action="toggle-preview-context" aria-pressed="${!!app.previewContext}"
-          title="Include ±${CONTEXT_PAD_SECONDS}s surrounding context when listening to Original">±${CONTEXT_PAD_SECONDS}s context</button>
+      <div class="review-media-hero${isVideo && app.videoOpen ? " has-video" : ""}">
+        ${isVideo && app.videoOpen ? `
+          <div class="review-video-box" style="border:0;border-radius:0;border-bottom:1px solid var(--line-soft)">
+            <div class="review-video-slot" data-review-video-slot data-src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></div>
+            <div class="review-video-bar">
+              <span class="mono small muted">${clock(line.s)} – ${clock(line.e)}</span>
+              <span class="muted small">· synced with audio</span>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-small" data-action="play-video-span">${icon("play", 12)} Play clip</button>
+            </div>
+          </div>` : ""}
+        <div class="inspector-audition">
+          <button type="button" class="btn" data-action="listen" title="Play original audio${isVideo ? " synced with video" : ""} (Alt+O)">${icon("speaker")} Original</button>
+          ${app.boot.gpu ? `<button type="button" class="btn btn-primary" data-action="preview" data-busy="lines" title="Play dubbed take${isVideo ? " synced with video" : ""} (Alt+P)">${icon("play", 14)} Preview dub</button>`
+            : '<span class="small info-text" style="align-self:center">Preview runs in Studio</span>'}
+          <button type="button" class="btn btn-small audition-ctx-btn ${app.previewContext ? "ls-pill-active" : ""}" data-action="toggle-preview-context" aria-pressed="${!!app.previewContext}"
+            title="Include ±${CONTEXT_PAD_SECONDS}s surrounding context when listening to Original">±${CONTEXT_PAD_SECONDS}s context</button>
+        </div>
       </div>
       <div class="inspector-tabs" role="tablist" aria-label="Inspector sections">
         <button type="button" role="tab" class="inspector-tab" data-action="inspector-tab" data-tab="edit" aria-selected="${tab === "edit"}">Edit &amp; Fit</button>
@@ -754,7 +860,7 @@ function inspector(app) {
         ${line.check ? `<div class="alert alert-warn" role="status">${esc(line.check)} Edit the line or translate it again; editing clears this.</div>` : ""}
         ${tab === "edit" ? `
         <div class="inspector-tab-body">
-          <div class="grid-3">
+          <div class="grid-3 review-time-grid">
             <div class="field">
               <div class="row align-center">
                 <label class="grow" for="insp-start">Start</label>
@@ -775,14 +881,16 @@ function inspector(app) {
               </div>
               <input id="insp-end" class="mono" data-line-field="end" value="${esc(editTime(line.e))}">
             </div>
-            <label class="field">Speaker<input data-line-field="speaker" list="speaker-list" value="${esc(line.speakerId)}">
+            <label class="field review-speaker-field">Speaker<input data-line-field="speaker" list="speaker-list" value="${esc(line.speakerId)}">
               <datalist id="speaker-list">${speakers.map((s) => `<option value="${esc(s)}"></option>`).join("")}</datalist>
             </label>
           </div>
           <span class="muted small">Saves on Tab/blur · Ctrl+Enter saves &amp; steps next · Shift+click picks a range.</span>
-          <label class="field">${same ? "What was said" : "Original"}<textarea data-line-field="original" rows="2">${esc(line.source)}</textarea></label>
-          <label class="field"><span>${same ? "New text" : "Translation"} <span class="muted small">· plain text for subtitles &amp; word timing</span></span><textarea data-line-field="translation" rows="3"
-            placeholder="${same ? "Same as what was said" : "Not translated yet"}">${esc(line.translation)}</textarea></label>
+          <div class="review-text-pair">
+            <label class="field">${same ? "What was said" : "Original"}<textarea data-line-field="original" rows="2">${esc(line.source)}</textarea></label>
+            <label class="field"><span>${same ? "New text" : "Translation"} <span class="muted small">· plain text for subtitles &amp; word timing</span></span><textarea data-line-field="translation" rows="3"
+              placeholder="${same ? "Same as what was said" : "Not translated yet"}">${esc(line.translation)}</textarea></label>
+          </div>
           ${line.drama3_text ? `
           <div class="field">
             <div class="row align-center">
@@ -823,14 +931,16 @@ function inspector(app) {
             <input type="checkbox" data-setting="enhance_refine" data-redraw ${app.settings.enhance_refine ? "checked" : ""}>
             <span>Refine ${same ? "rewrites" : "translations"} while enhancing</span>
           </label>
-          <div class="field">
-            <div class="row align-center">
-              <label for="inspector-drama3" class="small-label grow"><strong>Expressive markup</strong> · [delivery cues], [sighs] &amp; &lt;scoped&gt; tags (Drama 3 &amp; ZONOS3-Small)</label>
-              ${line.drama3_text ? '<button type="button" class="linkish small" data-action="clear-enhance" data-field="drama3">Clear</button>' : ""}
+          <div class="review-enhance-grid">
+            <div class="field">
+              <div class="row align-center">
+                <label for="inspector-drama3" class="small-label grow"><strong>Expressive markup</strong> · [delivery cues], [sighs] &amp; &lt;scoped&gt; tags (Drama 3 &amp; ZONOS3-Small)</label>
+                ${line.drama3_text ? '<button type="button" class="linkish small" data-action="clear-enhance" data-field="drama3">Clear</button>' : ""}
+              </div>
+              <textarea id="inspector-drama3" data-line-field="drama3_text" rows="3"
+                placeholder="Optional — uses plain translation when empty">${esc(line.drama3_text || "")}</textarea>
             </div>
-            <textarea id="inspector-drama3" data-line-field="drama3_text" rows="2"
-              placeholder="Optional — uses plain translation when empty">${esc(line.drama3_text || "")}</textarea>
-            <div data-tagbar="drama3"></div>
+            <div class="review-tagbar-col" data-tagbar="drama3"></div>
           </div>
         </div>`}
         <div class="row align-center">
@@ -879,13 +989,15 @@ function inspector(app) {
 
 export function renderReview(app) {
   if (!app.session) return "";
+  const curWidth = clampReviewWidth(reviewInspectorWidth);
   return `
     <div class="stack-16 wide">
       ${readiness(app)}
       ${renderCastDrawer(app)}
       ${timeline(app)}
-      <div class="layout">
-        <div class="main-col">${app.table ? table(app) : board(app)}</div>
+      <div class="layout review-workarea" id="review-workarea" style="--inspector-width:${curWidth}px">
+        <div class="main-col review-board-col">${app.table ? table(app) : board(app)}</div>
+        <div class="workarea-resizer" id="review-resizer" role="separator" aria-orientation="vertical" aria-label="Resize lines board and inspector columns" aria-valuemin="${REVIEW_MIN_WIDTH}" aria-valuemax="${REVIEW_MAX_WIDTH}" aria-valuenow="${curWidth}" tabindex="0" title="Drag to resize columns · Double-click to reset"></div>
         ${inspector(app)}
       </div>
     </div>`;
@@ -1606,6 +1718,7 @@ function saveTable(app) {
 }
 
 function mountReviewEnhancements(app) {
+  bindReviewResizer();
   const kit = window.H3AudioKit;
   const langHint = (app.session?.target_language || "").toLowerCase().includes("chinese") ? "zh" : "en";
   const d3Bar = document.querySelector('[data-tagbar="drama3"]');
@@ -1723,6 +1836,17 @@ export function bindReview(app) {
     mountedReviewVideo = {src: "", node: null, start: 0, end: 0};
   };
   const screen = document.getElementById("screen");
+  window.addEventListener("resize", () => {
+    if (app.screen === "review") applyReviewWidth(reviewInspectorWidth, {save: false});
+  });
+  screen.addEventListener("click", (event) => {
+    if (app.screen !== "review") return;
+    const presetBtn = event.target.closest('button[data-action="review-width-preset"]');
+    if (!presetBtn) return;
+    const preset = presetBtn.dataset.widthPreset;
+    const target = preset === "compact" ? 360 : preset === "wide" ? 640 : REVIEW_DEFAULT_WIDTH;
+    applyReviewWidth(target, {save: true});
+  });
   screen.addEventListener("pointerdown", () => {
     if (app.screen === "review") pointerDownOnScreen = true;
   });

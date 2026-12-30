@@ -2515,15 +2515,51 @@
       video));
   };
 
+  const INSPECTOR_MIN_WIDTH = 340;
+  const INSPECTOR_MAX_WIDTH = 760;
+  const INSPECTOR_DEFAULT_WIDTH = 460;
+  const clampInspectorWidth = (px) => {
+    const workarea = document.querySelector?.(".workarea");
+    const winW = typeof window !== "undefined" ? (window.innerWidth || 1280) : 1280;
+    const avail = workarea?.clientWidth || winW;
+    const maxW = Math.min(INSPECTOR_MAX_WIDTH, Math.max(440, Math.floor(avail * 0.62)));
+    return Math.min(maxW, Math.max(INSPECTOR_MIN_WIDTH, Math.round(Number(px) || INSPECTOR_DEFAULT_WIDTH)));
+  };
+  const syncInspectorWidthUi = () => {
+    const width = clampInspectorWidth(state.inspectorWidth);
+    state.inspectorWidth = width;
+    const tier = width >= 560 ? "Wide" : width < 420 ? "Compact" : "Balanced";
+    const activePreset = width >= 560 ? "wide" : width < 420 ? "compact" : "balanced";
+    const pinLabel = $("sb-inspector-pin-label");
+    if (pinLabel) pinLabel.textContent = `Inspector · ${tier}`;
+    const readout = $("sb-inspector-width-readout");
+    if (readout) readout.textContent = `${width}px`;
+    const resizer = $("inspector-resizer");
+    if (resizer?.setAttribute) resizer.setAttribute("aria-valuenow", String(width));
+    const presets = $("sb-inspector-width-presets");
+    if (presets?.querySelectorAll) {
+      for (const btn of presets.querySelectorAll("button[data-width-preset]")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.widthPreset === activePreset));
+      }
+    }
+  };
+  const setInspectorWidth = (px, {save = true} = {}) => {
+    state.inspectorWidth = clampInspectorWidth(px);
+    if (save) persistent.set("h3-storyboard-inspector-width", String(state.inspectorWidth));
+    applyLayoutPrefs();
+  };
   const applyLayoutPrefs = () => {
-    const filmstrip = document.querySelector(".filmstrip");
+    const filmstrip = document.querySelector?.(".filmstrip");
     if (filmstrip) filmstrip.classList.toggle("is-compact", Boolean(state.compactTimeline));
-    const workarea = document.querySelector(".workarea");
+    const workarea = document.querySelector?.(".workarea");
+    const width = clampInspectorWidth(state.inspectorWidth);
+    state.inspectorWidth = width;
     if (workarea) {
-      workarea.style.setProperty("--inspector-width", `${Math.min(680, Math.max(340, state.inspectorWidth))}px`);
+      workarea.style.setProperty("--inspector-width", `${width}px`);
       workarea.classList.toggle("is-focus-prompt", state.focusMode === "prompt" && !state.panel);
       workarea.classList.toggle("is-cinema", state.focusMode === "cinema" && !state.panel);
     }
+    syncInspectorWidthUi();
   };
   const toggleCompactTimeline = () => {
     state.compactTimeline = !state.compactTimeline;
@@ -2543,28 +2579,38 @@
     const resizer = $("inspector-resizer");
     if (!resizer || resizer.dataset.bound) return;
     resizer.dataset.bound = "true";
-    const setWidth = (px) => {
-      state.inspectorWidth = Math.min(680, Math.max(340, Math.round(px)));
-      persistent.set("h3-storyboard-inspector-width", String(state.inspectorWidth));
-      applyLayoutPrefs();
-    };
-    resizer.addEventListener("mousedown", (event) => {
+    let drag = null;
+    resizer.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
       event.preventDefault();
+      drag = {startX: event.clientX, startW: state.inspectorWidth};
       resizer.classList.add("is-dragging");
-      const startX = event.clientX;
-      const startWidth = state.inspectorWidth;
-      const onMove = (moveEvent) => setWidth(startWidth + (startX - moveEvent.clientX));
-      const onUp = () => {
-        resizer.classList.remove("is-dragging");
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      document.querySelector?.(".workarea")?.classList.add("is-resizing");
+      if (resizer.setPointerCapture) resizer.setPointerCapture(event.pointerId);
+    });
+    resizer.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      setInspectorWidth(drag.startW + (drag.startX - event.clientX), {save: false});
+    });
+    const finishResize = (event) => {
+      if (!drag) return;
+      drag = null;
+      resizer.classList.remove("is-dragging");
+      document.querySelector?.(".workarea")?.classList.remove("is-resizing");
+      if (resizer.hasPointerCapture?.(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+      setInspectorWidth(state.inspectorWidth, {save: true});
+    };
+    resizer.addEventListener("pointerup", finishResize);
+    resizer.addEventListener("pointercancel", finishResize);
+    resizer.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      setInspectorWidth(INSPECTOR_DEFAULT_WIDTH, {save: true});
     });
     resizer.addEventListener("keydown", (event) => {
-      if (event.key === "ArrowLeft") { setWidth(state.inspectorWidth + 24); event.preventDefault(); }
-      if (event.key === "ArrowRight") { setWidth(state.inspectorWidth - 24); event.preventDefault(); }
+      if (event.key === "ArrowLeft") { setInspectorWidth(state.inspectorWidth + 24); event.preventDefault(); }
+      else if (event.key === "ArrowRight") { setInspectorWidth(state.inspectorWidth - 24); event.preventDefault(); }
+      else if (event.key === "Home") { setInspectorWidth(360); event.preventDefault(); }
+      else if (event.key === "End") { setInspectorWidth(660); event.preventDefault(); }
     });
   };
 
@@ -3227,6 +3273,32 @@
       $(`inspector-tab-${id}`).focus();
     };
 
+    const curWidth = clampInspectorWidth(state.inspectorWidth);
+    const curTier = curWidth >= 560 ? "Wide" : curWidth < 420 ? "Compact" : "Balanced";
+    const curPreset = curWidth >= 560 ? "wide" : curWidth < 420 ? "compact" : "balanced";
+    const widthBar = h("div", {className: "inspector-width-bar", id: "sb-inspector-head-bar"},
+      h("div", {className: "inspector-width-meta"},
+        h("span", {className: "inspector-pin-dot", "aria-hidden": "true"}),
+        h("span", {className: "inspector-pin-label", id: "sb-inspector-pin-label"}, `Inspector · ${curTier}`),
+        h("span", {className: "mono inspector-width-readout", id: "sb-inspector-width-readout"}, `${curWidth}px`)),
+      h("div", {className: "inspector-width-controls"},
+        h("div", {className: "width-presets", role: "group", "aria-label": "Inspector width presets", id: "sb-inspector-width-presets"},
+          [
+            ["compact", "S", 360, "Compact right column (360px)"],
+            ["balanced", "M", 480, "Balanced right column (480px)"],
+            ["wide", "L", 660, "Wide two-column inspector (660px)"],
+          ].map(([key, label, targetW, title]) => h("button", {
+            type: "button",
+            "data-width-preset": key,
+            "aria-pressed": String(key === curPreset),
+            title,
+            onclick: () => setInspectorWidth(targetW, {save: true}),
+          }, label))),
+        button(state.focusMode === "prompt" ? "Exit focus" : "Focus", () => toggleFocusMode("prompt"), "btn sm", {
+          id: "toggle-focus-prompt",
+          title: "Expand inspector for focused prompt editing",
+        })));
+
     const headerBar = h("div", {className: "inspector-head"},
       h("div", {className: "inspector-tabs", role: "tablist", "aria-label": "Inspector sections"},
         tabs.map(([id, label], index) => h("button", {
@@ -3251,61 +3323,63 @@
             event.preventDefault();
             activateTab(tabs[next][0]);
           },
-        }, label))),
-      button(state.focusMode === "prompt" ? "Exit focus" : "Focus", () => toggleFocusMode("prompt"), "btn sm", {
-        id: "toggle-focus-prompt",
-        title: "Expand inspector for focused prompt editing",
-      }));
+        }, label))));
 
     const titleField = textField("Scene title", "title", {maxLength: 120});
 
     const promptTab = [
       h("div", {className: "column"}, [
-        titleField,
-        h("div", {className: "inspector-config-card"}, [
-          item.number > 1 && h("fieldset", {}, h("legend", {}, "How does this scene start?"),
-            h("div", {className: "segmented two"},
-              chip(`Continue scene ${item.number - 1}`, item.link === "flow", () => choose({link: "flow"})),
-              chip("Start fresh", item.link === "cut", () => choose({link: "cut"})))),
-          h("fieldset", {},
-            h("div", {className: "inspector-config-head"},
-              h("legend", {}, "Conditioning"),
-              item.flow ? h("span", {className: "inspector-config-rec"}, "References recommended") : null),
-            h("div", {className: "segmented three"},
-              chip("Text", item.mode === "Text to video", () => choose({mode: "Text to video"})),
-              chip(item.flow ? "Last frame" : "Frames", item.mode === "First / last frame", () => choose({mode: "First / last frame"})),
-              chip(item.flow ? "References ★" : "References", item.mode === "Reference media", () => choose({mode: "Reference media"}))),
-            (() => {
-              const [code, desc] = effectiveModeInfo(item);
-              return h("div", {className: "mode-explain small muted"},
-                h("strong", {className: "mono"}, code), ` — ${desc}`);
-            })()),
-          h("fieldset", {},
-            h("div", {className: "inspector-config-head"},
-              h("legend", {}, "Silent acting"),
-              item.silent_acting
-                ? button("Reset to 0.50", () => choose({silent_acting_strength: 0.5}), "btn sm")
-                : h("span", {className: "small muted"}, "Suppress unwanted lip/jaw speech")),
-            h("div", {className: "segmented two"},
-              chip("Off", !item.silent_acting, () => choose({silent_acting: false})),
-              chip("On", Boolean(item.silent_acting), () => choose({silent_acting: true}))),
-            item.silent_acting && h("div", {className: "row", style: "margin-top:8px;align-items:center;gap:8px"},
-              h("span", {className: "small muted"}, "Strength"),
-              h("input", {
-                type: "range", min: 0, max: 2, step: 0.05,
-                value: Number(item.silent_acting_strength ?? 0.5),
-                style: "flex:1",
-                "aria-label": "Silent acting LoRA strength",
-                oninput: (event) => {
-                  const val = Number(event.target.value);
-                  edit("silent_acting_strength", val);
-                  const lbl = $("scene-silent-acting-strength");
-                  if (lbl) lbl.textContent = val.toFixed(2);
-                },
-              }),
-              h("span", {id: "scene-silent-acting-strength", className: "mono small"},
-                Number(item.silent_acting_strength ?? 0.5).toFixed(2)))),
-        ].filter(Boolean)),
+        h("div", {className: "sb-prompt-config-grid"}, [
+          h("div", {className: "sb-config-col"}, [
+            titleField,
+            item.number > 1 && h("fieldset", {}, h("legend", {}, "How does this scene start?"),
+              h("div", {className: "segmented two"},
+                chip(`Continue scene ${item.number - 1}`, item.link === "flow", () => choose({link: "flow"})),
+                chip("Start fresh", item.link === "cut", () => choose({link: "cut"})))),
+          ].filter(Boolean)),
+          h("div", {className: "sb-config-col"}, [
+            h("div", {className: "inspector-config-card"}, [
+              h("fieldset", {},
+                h("div", {className: "inspector-config-head"},
+                  h("legend", {}, "Conditioning"),
+                  item.flow ? h("span", {className: "inspector-config-rec"}, "References recommended") : null),
+                h("div", {className: "segmented three"},
+                  chip("Text", item.mode === "Text to video", () => choose({mode: "Text to video"})),
+                  chip(item.flow ? "Last frame" : "Frames", item.mode === "First / last frame", () => choose({mode: "First / last frame"})),
+                  chip(item.flow ? "References ★" : "References", item.mode === "Reference media", () => choose({mode: "Reference media"}))),
+                (() => {
+                  const [code, desc] = effectiveModeInfo(item);
+                  return h("div", {className: "mode-explain small muted"},
+                    h("strong", {className: "mono"}, code), ` — ${desc}`);
+                })()),
+              h("fieldset", {},
+                h("div", {className: "inspector-config-head"},
+                  h("legend", {}, "Silent acting"),
+                  item.silent_acting
+                    ? button("Reset to 0.50", () => choose({silent_acting_strength: 0.5}), "btn sm")
+                    : h("span", {className: "small muted"}, "Suppress unwanted lip/jaw speech")),
+                h("div", {className: "segmented two"},
+                  chip("Off", !item.silent_acting, () => choose({silent_acting: false})),
+                  chip("On", Boolean(item.silent_acting), () => choose({silent_acting: true}))),
+                item.silent_acting && h("div", {className: "row", style: "margin-top:8px;align-items:center;gap:8px"},
+                  h("span", {className: "small muted"}, "Strength"),
+                  h("input", {
+                    type: "range", min: 0, max: 2, step: 0.05,
+                    value: Number(item.silent_acting_strength ?? 0.5),
+                    style: "flex:1",
+                    "aria-label": "Silent acting LoRA strength",
+                    oninput: (event) => {
+                      const val = Number(event.target.value);
+                      edit("silent_acting_strength", val);
+                      const lbl = $("scene-silent-acting-strength");
+                      if (lbl) lbl.textContent = val.toFixed(2);
+                    },
+                  }),
+                  h("span", {id: "scene-silent-acting-strength", className: "mono small"},
+                    Number(item.silent_acting_strength ?? 0.5).toFixed(2)))),
+            ].filter(Boolean)),
+          ]),
+        ]),
         tagHintNode(item),
         promptField(item),
         h("div", {className: "row"},
@@ -3362,7 +3436,7 @@
     ];
 
     const timingTab = [
-      h("div", {className: "column"}, [
+      h("div", {className: "sb-timing-grid"}, [
         h("div", {className: "timing-meter-card"},
           h("div", {className: "timing-meter-head"},
             h("span", {id: "seconds-label", style: "font-weight:700;font-size:13px"}, `Length: ${item.seconds} s`),
@@ -3376,31 +3450,33 @@
             if (summary) summary.replaceWith(timingMeterSummary(scene()));
           }}),
           timingMeterSummary(item)),
-        h("div", {className: "split"},
-          h("label", {className: "field"}, "Frames shared with the previous scene",
-            h("select", {disabled: !item.flow, onchange: (event) => edit("overlap", Number(event.target.value))},
-              state.boot.overlaps.map((frames) => h("option", {value: frames, selected: frames === item.overlap}, `${frames} frames`)))),
-          h("label", {className: "field"}, "Takes per click",
-            h("select", {onchange: (event) => edit("takes_per_run", Number(event.target.value))},
-              Array.from({length: state.boot.max_takes}, (_, i) => h("option", {value: i + 1, selected: i + 1 === item.takes_per_run}, String(i + 1)))))),
-        h("label", {className: "field"}, "Seed (-1 is random)",
-          h("div", {className: "seed-input-row"},
-            h("input", {type: "number", step: 1, id: "scene-seed", value: item.seed,
-              onchange: (event) => {
-                const seed = Number.parseInt(event.target.value, 10);
-                edit("seed", Number.isNaN(seed) ? -1 : seed);
-              }}),
-            button("Randomize", () => {
-              edit("seed", -1);
-              const input = $("scene-seed");
-              if (input) input.value = "-1";
-            }, "btn sm"))),
+        h("div", {className: "sb-timing-controls-card"}, [
+          h("div", {className: "split"},
+            h("label", {className: "field"}, "Frames shared with the previous scene",
+              h("select", {disabled: !item.flow, onchange: (event) => edit("overlap", Number(event.target.value))},
+                state.boot.overlaps.map((frames) => h("option", {value: frames, selected: frames === item.overlap}, `${frames} frames`)))),
+            h("label", {className: "field"}, "Takes per click",
+              h("select", {onchange: (event) => edit("takes_per_run", Number(event.target.value))},
+                Array.from({length: state.boot.max_takes}, (_, i) => h("option", {value: i + 1, selected: i + 1 === item.takes_per_run}, String(i + 1)))))),
+          h("label", {className: "field"}, "Seed (-1 is random)",
+            h("div", {className: "seed-input-row"},
+              h("input", {type: "number", step: 1, id: "scene-seed", value: item.seed,
+                onchange: (event) => {
+                  const seed = Number.parseInt(event.target.value, 10);
+                  edit("seed", Number.isNaN(seed) ? -1 : seed);
+                }}),
+              button("Randomize", () => {
+                edit("seed", -1);
+                const input = $("scene-seed");
+                if (input) input.value = "-1";
+              }, "btn sm"))),
+        ]),
       ]),
     ];
 
     if (tab === "review") state.takeReviewKey = takeReviewRenderKey(item, shown);
     const reviewTab = [
-      h("div", {className: "column"}, buildTakeReviewNodes(item, shown)),
+      h("div", {className: "column sb-review-grid"}, buildTakeReviewNodes(item, shown)),
     ];
 
     const footer = h("div", {className: "inspector-footer"},
@@ -3449,7 +3525,7 @@
 
     const body = tab === "media" ? mediaTab : (tab === "timing" ? timingTab : (tab === "review" ? reviewTab : promptTab));
     const panel = h("div", {id: "inspector-tab-panel", role: "tabpanel", "aria-labelledby": `inspector-tab-${tab}`}, body);
-    return [headerBar, panel, footer];
+    return [widthBar, headerBar, panel, footer];
   };
 
   // The ticked cast, first in the prompt's picture order; the scene's own images follow below.
@@ -3621,6 +3697,25 @@
           {disabled: item.issues.length > 0 || busy || item.state === "done", id: "prepare-scene",
             title: busy ? "Wait for the current run to finish." : "Fit the clip to the storyboard and cut its ending for the next scene"})));
     return [
+      h("div", {className: "inspector-width-bar", id: "sb-inspector-head-bar"},
+        h("div", {className: "inspector-width-meta"},
+          h("span", {className: "inspector-pin-dot", "aria-hidden": "true"}),
+          h("span", {className: "inspector-pin-label", id: "sb-inspector-pin-label"},
+            `Inspector · ${clampInspectorWidth(state.inspectorWidth) >= 560 ? "Wide" : clampInspectorWidth(state.inspectorWidth) < 420 ? "Compact" : "Balanced"}`),
+          h("span", {className: "mono inspector-width-readout", id: "sb-inspector-width-readout"}, `${clampInspectorWidth(state.inspectorWidth)}px`)),
+        h("div", {className: "inspector-width-controls"},
+          h("div", {className: "width-presets", role: "group", "aria-label": "Inspector width presets", id: "sb-inspector-width-presets"},
+            [
+              ["compact", "S", 360, "Compact right column (360px)"],
+              ["balanced", "M", 480, "Balanced right column (480px)"],
+              ["wide", "L", 660, "Wide two-column inspector (660px)"],
+            ].map(([key, label, targetW, title]) => h("button", {
+              type: "button",
+              "data-width-preset": key,
+              "aria-pressed": String(key === (clampInspectorWidth(state.inspectorWidth) >= 560 ? "wide" : clampInspectorWidth(state.inspectorWidth) < 420 ? "compact" : "balanced")),
+              title,
+              onclick: () => setInspectorWidth(targetW, {save: true}),
+            }, label))))),
       h("div", {className: "media-clip-stack"},
         h("div", {className: "column"}, inputs),
         h("div", {className: "column"}, fitting)),
@@ -4616,7 +4711,10 @@
     const views = new ResizeObserver(queueFit);
     views.observe($("editor"));
     views.observe($("start"));
-    window.addEventListener("resize", queueFit);
+    window.addEventListener("resize", () => {
+      applyLayoutPrefs();
+      queueFit();
+    });
     try {
       window.parent.addEventListener("scroll", queueFit, {passive: true});
     } catch { /* Framed by another origin. */ }

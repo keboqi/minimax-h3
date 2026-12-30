@@ -999,10 +999,101 @@
     queueFit();
   };
 
+  const COMPOSE_STORAGE_KEY = "h3-compose-width";
+  const COMPOSE_DEFAULT_WIDTH = 480;
+  const COMPOSE_MIN_WIDTH = 340;
+  const COMPOSE_MAX_WIDTH = 760;
+  const readStoredComposeWidth = () => {
+    try {
+      const parsed = Number(localStorage.getItem(COMPOSE_STORAGE_KEY));
+      if (Number.isFinite(parsed) && parsed >= COMPOSE_MIN_WIDTH) return parsed;
+    } catch { /* Storage unavailable. */ }
+    return COMPOSE_DEFAULT_WIDTH;
+  };
+  let composeWidth = readStoredComposeWidth();
+  const clampComposeWidth = (px) => {
+    const work = $("workarea");
+    const avail = work?.clientWidth || window.innerWidth || 1280;
+    const maxW = Math.min(COMPOSE_MAX_WIDTH, Math.max(440, Math.floor(avail * 0.62)));
+    return Math.min(maxW, Math.max(COMPOSE_MIN_WIDTH, Math.round(px)));
+  };
+  const applyComposeWidth = (px, {save = false} = {}) => {
+    const width = clampComposeWidth(px ?? composeWidth);
+    composeWidth = width;
+    const work = $("workarea");
+    if (work) work.style.setProperty("--inspector-width", `${width}px`);
+    const tier = width >= 560 ? "Wide" : width < 420 ? "Compact" : "Balanced";
+    if ($("inspector-pin-label")) $("inspector-pin-label").textContent = `Compose · ${tier}`;
+    if ($("inspector-width-readout")) $("inspector-width-readout").textContent = `${width}px`;
+    const resizer = $("workarea-resizer");
+    if (resizer) resizer.setAttribute("aria-valuenow", String(width));
+    const activePreset = width >= 560 ? "wide" : width < 420 ? "compact" : "balanced";
+    for (const btn of $("inspector-width-presets")?.querySelectorAll("button[data-width-preset]") || []) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.widthPreset === activePreset));
+    }
+    if (save) {
+      try { localStorage.setItem(COMPOSE_STORAGE_KEY, String(width)); } catch { /* Storage unavailable. */ }
+    }
+  };
+  const initComposeResizer = () => {
+    applyComposeWidth(composeWidth, {save: false});
+    $("inspector-width-presets")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-width-preset]");
+      if (!btn) return;
+      const preset = btn.dataset.widthPreset;
+      const target = preset === "compact" ? 360 : preset === "wide" ? 660 : COMPOSE_DEFAULT_WIDTH;
+      applyComposeWidth(target, {save: true});
+    });
+    const resizer = $("workarea-resizer");
+    if (!resizer || resizer.dataset.bound) return;
+    resizer.dataset.bound = "true";
+    let drag = null;
+    resizer.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      drag = {startX: event.clientX, startW: composeWidth};
+      $("workarea")?.classList.add("is-resizing");
+      if (resizer.setPointerCapture) resizer.setPointerCapture(event.pointerId);
+    });
+    resizer.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      applyComposeWidth(drag.startW + (drag.startX - event.clientX), {save: false});
+    });
+    const finishResize = (event) => {
+      if (!drag) return;
+      drag = null;
+      $("workarea")?.classList.remove("is-resizing");
+      if (resizer.hasPointerCapture?.(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+      applyComposeWidth(composeWidth, {save: true});
+    };
+    resizer.addEventListener("pointerup", finishResize);
+    resizer.addEventListener("pointercancel", finishResize);
+    resizer.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      applyComposeWidth(COMPOSE_DEFAULT_WIDTH, {save: true});
+    });
+    resizer.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowLeft") { event.preventDefault(); applyComposeWidth(composeWidth + 24, {save: true}); }
+      else if (event.key === "ArrowRight") { event.preventDefault(); applyComposeWidth(composeWidth - 24, {save: true}); }
+      else if (event.key === "Home") { event.preventDefault(); applyComposeWidth(360, {save: true}); }
+      else if (event.key === "End") { event.preventDefault(); applyComposeWidth(660, {save: true}); }
+    });
+  };
+
   // Frame height, as on the other pages ----------------------------------
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
+    if (window.innerWidth > 920) {
+      try {
+        const parentWin = window.parent;
+        const rect = frame.getBoundingClientRect();
+        const topOffset = rect.top > 0 && rect.top < parentWin.innerHeight - 300 ? rect.top : 72;
+        const targetH = Math.max(660, Math.floor(parentWin.innerHeight - topOffset - 12));
+        if (Math.abs(frame.offsetHeight - targetH) > 4) frame.style.height = `${targetH}px`;
+        return;
+      } catch { /* Cross-origin parent fallback. */ }
+    }
     const height = Math.max(860, document.body.scrollHeight + 24);
     if (Math.abs(frame.offsetHeight - height) > 4) frame.style.height = `${height}px`;
   };
@@ -1137,14 +1228,23 @@
     if (window.frameElement) document.documentElement.dataset.framed = "true";
     new MutationObserver(queueFit).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"]});
     document.addEventListener("toggle", queueFit, true);
-    window.addEventListener("resize", queueFit);
+    window.addEventListener("resize", () => {
+      applyComposeWidth(composeWidth, {save: false});
+      queueFit();
+    });
     try {
       const frame = window.frameElement;
       if (frame) {
+        if (window.parent && window.parent !== window) {
+          window.parent.addEventListener("resize", queueFit);
+        }
         let shown = frame.getClientRects().length > 0;
         new window.parent.ResizeObserver(() => {
           const visible = frame.getClientRects().length > 0;
-          if (visible && !shown) queueFit();
+          if (visible && !shown) {
+            applyComposeWidth(composeWidth, {save: false});
+            queueFit();
+          }
           shown = visible;
         }).observe(frame);
       }
@@ -1153,6 +1253,7 @@
       app.boot = await request("GET", "/boot");
       app.input.model = app.boot.default_input_model;
       bind();
+      initComposeResizer();
       $("workshop-note").hidden = app.boot.gpu;
       $("loading").hidden = true;
       $("editor").hidden = false;

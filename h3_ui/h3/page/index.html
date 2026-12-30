@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">
 <link rel="stylesheet" href="/page-common/typography.css">
-<link rel="stylesheet" href="app.css?v=6">
+<link rel="stylesheet" href="app.css?v=7">
 <link rel="stylesheet" href="score_radar.css?v=1">
 <link rel="stylesheet" href="motion_guide_kit.css?v=4">
 </head>
@@ -29,7 +29,7 @@
   </section>
   <p class="status" id="run-status" role="status" aria-label="Generation progress" hidden></p>
 
-  <div class="workarea">
+  <div class="workarea" id="workarea">
     <div class="main">
       <section class="panel" aria-label="Viewer">
         <div class="head">
@@ -99,7 +99,22 @@
       </section>
     </div>
 
-    <aside class="panel inspector" aria-label="Compose">
+    <div class="workarea-resizer" id="workarea-resizer" role="separator" aria-orientation="vertical" aria-label="Resize viewer and compose columns" aria-valuemin="340" aria-valuemax="760" aria-valuenow="480" tabindex="0" title="Drag to resize columns · Double-click to reset"></div>
+
+    <aside class="panel inspector" id="inspector" aria-label="Compose">
+      <div class="inspector-head-bar" id="inspector-head-bar">
+        <div class="row tightrow min-zero">
+          <span class="pin-dot" aria-hidden="true"></span>
+          <span class="inspector-pin-label" id="inspector-pin-label">Compose · Balanced</span>
+          <span class="mono inspector-width-readout" id="inspector-width-readout">480px</span>
+        </div>
+        <div class="seg compact-seg width-presets" role="group" aria-label="Compose width presets" id="inspector-width-presets">
+          <button type="button" data-width-preset="compact" aria-pressed="false" title="Compact right column (360px)">S</button>
+          <button type="button" data-width-preset="balanced" aria-pressed="true" title="Balanced right column (480px)">M</button>
+          <button type="button" data-width-preset="wide" aria-pressed="false" title="Wide two-column compose cockpit (660px)">L</button>
+        </div>
+      </div>
+      <div class="inspector-scroll" id="inspector-scroll">
       <section class="block" id="references" aria-label="Reference media" hidden>
         <div class="row between">
           <h3>Reference media <span class="small muted" id="reference-count"></span></h3>
@@ -157,46 +172,53 @@
       </section>
 
       <section class="block last" aria-label="Output">
-        <div class="backend-box" id="backend-box">
-          <div class="row between">
-            <span class="strong">Execution backend</span>
-            <div class="seg" role="group" aria-label="Execution backend" id="h3-backend"></div>
+        <div class="output-adaptive-grid">
+          <div class="output-col output-col-backend">
+            <div class="backend-box" id="backend-box">
+              <div class="row between">
+                <span class="strong">Execution backend</span>
+                <div class="seg" role="group" aria-label="Execution backend" id="h3-backend"></div>
+              </div>
+              <div class="backend-status" id="backend-routing" role="status"></div>
+              <div class="backend-actual small" id="backend-actual" hidden></div>
+              <details class="backend-caps" id="backend-caps">
+                <summary class="small">What Tela supports vs ComfyUI</summary>
+                <div class="backend-caps-body" id="backend-caps-body"></div>
+              </details>
+            </div>
+            <div class="row between line-above">
+              <h3>Recipe</h3>
+              <button type="button" class="link" id="open-model">Model &amp; sampling</button>
+            </div>
+            <div class="recipes" role="group" aria-label="Recipe" id="preset"></div>
+            <p class="small muted">Sets Fine-tune's sampling, attention, memory, refinement and decoding. Keeps your prompt, media and output size.</p>
+            <div class="row setting"><span class="small muted name">Silent Acting</span>
+              <label class="inline small"><input type="checkbox" id="silent-acting"> Suppress unwanted lip/jaw speech motion (SOLRICKS v1 LoRA)</label></div>
+            <div class="row setting wrap" id="silent-acting-strength-row" hidden><label class="small muted name" for="silent-acting-strength">LoRA strength</label>
+              <input type="range" id="silent-acting-strength" min="0" max="2" step="0.05" class="grow">
+              <span class="mono small value" id="silent-acting-strength-value"></span>
+              <button type="button" class="link" id="silent-acting-reset">Reset to 0.50</button></div>
           </div>
-          <div class="backend-status" id="backend-routing" role="status"></div>
-          <div class="backend-actual small" id="backend-actual" hidden></div>
-          <details class="backend-caps" id="backend-caps">
-            <summary class="small">What Tela supports vs ComfyUI</summary>
-            <div class="backend-caps-body" id="backend-caps-body"></div>
-          </details>
-        </div>
-        <div class="row between line-above">
-          <h3>Recipe</h3>
-          <button type="button" class="link" id="open-model">Model &amp; sampling</button>
-        </div>
-        <div class="recipes" role="group" aria-label="Recipe" id="preset"></div>
-        <p class="small muted">Sets Fine-tune's sampling, attention, memory, refinement and decoding. Keeps your prompt, media and output size.</p>
-        <label class="row setting"><span class="small muted name">Seconds</span>
-          <input type="range" id="duration" min="2" max="60" step="0.5" class="grow">
-          <span class="mono small value" id="duration-value"></span></label>
-        <p class="small muted" id="duration-note" hidden></p>
-        <div class="row setting"><span class="small muted name">Variations</span>
-          <div class="seg" role="group" aria-label="Variations" id="batch"></div>
-          <span class="small muted">independent random seeds</span></div>
-        <div class="row setting"><span class="small muted name">Aspect ratio</span>
-          <div class="seg wrap" role="group" aria-label="Aspect ratio" id="aspect"></div></div>
-        <div class="row setting"><span class="small muted name">Size</span>
-          <div class="seg wrap" role="group" aria-label="Size" id="tier"></div></div>
-        <div class="row setting"><span class="small muted name">Silent Acting</span>
-          <label class="inline small"><input type="checkbox" id="silent-acting"> Suppress unwanted lip/jaw speech motion (SOLRICKS v1 LoRA)</label></div>
-        <div class="row setting wrap" id="silent-acting-strength-row" hidden><label class="small muted name" for="silent-acting-strength">LoRA strength</label>
-          <input type="range" id="silent-acting-strength" min="0" max="2" step="0.05" class="grow">
-          <span class="mono small value" id="silent-acting-strength-value"></span>
-          <button type="button" class="link" id="silent-acting-reset">Reset to 0.50</button></div>
-        <div class="row between line-above">
-          <span class="small" id="resolution"></span>
-          <button type="button" class="link" id="open-size">Exact size &amp; seed</button>
+          <div class="output-col output-col-format">
+            <label class="row setting"><span class="small muted name">Seconds</span>
+              <input type="range" id="duration" min="2" max="60" step="0.5" class="grow">
+              <span class="mono small value" id="duration-value"></span></label>
+            <p class="small muted" id="duration-note" hidden></p>
+            <div class="row setting"><span class="small muted name">Variations</span>
+              <div class="seg" role="group" aria-label="Variations" id="batch"></div>
+              <span class="small muted">independent random seeds</span></div>
+            <div class="row setting"><span class="small muted name">Aspect ratio</span>
+              <div class="seg wrap" role="group" aria-label="Aspect ratio" id="aspect"></div></div>
+            <div class="row setting"><span class="small muted name">Size</span>
+              <div class="seg wrap" role="group" aria-label="Size" id="tier"></div></div>
+            <div class="row between line-above output-resolution-row">
+              <span class="small" id="resolution"></span>
+              <button type="button" class="link" id="open-size">Exact size &amp; seed</button>
+            </div>
+          </div>
         </div>
       </section>
+      </div>
     </aside>
   </div>
 </div>
@@ -208,6 +230,6 @@
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=3"></script>
 <script src="motion_guide_kit.js?v=8"></script>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=14"></script>
 </body>
 </html>
