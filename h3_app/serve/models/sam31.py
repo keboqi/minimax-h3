@@ -12,6 +12,7 @@ detection, box/point interactive segmentation, and iterative SAM mask refinement
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 import gzip
@@ -29,12 +30,12 @@ from PIL import Image, ImageOps
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision.ops import roi_align
 
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.models._common import (
     offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,
     restore_module_to_device as _restore_module_to_device,
+    vision_stream,
 )
 
 DEFAULT_SAM31_MODEL_ID = "Comfy-Org/sam3.1"
@@ -827,6 +828,8 @@ class _GeometryEncoder(nn.Module):
         h, w = img_feat_2d.shape[-2:]
         boxes_xyxy = _box_cxcywh_to_xyxy(boxes)
         scale = torch.tensor([w, h, w, h], dtype=boxes_xyxy.dtype, device=boxes_xyxy.device)
+        from torchvision.ops import roi_align
+
         sampled = roi_align(img_feat_2d, (boxes_xyxy * scale).view(-1, 4).split(n), self.roi_size)
         embed = embed + self.boxes_pool_project(sampled).view(b, n, -1)
         enc = self.pos_enc.encode_boxes(
@@ -1209,6 +1212,7 @@ class SAM31DetectModel(nn.Module):
         text_mask: torch.Tensor | None = None,
         boxes: torch.Tensor | None = None,
         orig_size: tuple[int, int] | None = None,
+        resize_masks: bool = True,
     ) -> dict[str, torch.Tensor]:
         if text_embeddings is not None:
             text_embeddings = self.detector.backbone["language_backbone"]["resizer"](text_embeddings)
@@ -1256,7 +1260,8 @@ class SAM31DetectModel(nn.Module):
         if orig_size is not None:
             oh, ow = orig_size
             boxes_xyxy = boxes_xyxy * torch.tensor([ow, oh, ow, oh], device=boxes_xyxy.device, dtype=boxes_xyxy.dtype)
-            masks = F.interpolate(masks, size=orig_size, mode="bilinear", align_corners=False)
+            if resize_masks:
+                masks = F.interpolate(masks, size=orig_size, mode="bilinear", align_corners=False)
         return {"boxes": boxes_xyxy, "scores": scores, "masks": masks}
 
     def prepare_interactive_features(self, trunk_out: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -1422,7 +1427,7 @@ def _load_pil_rgb(source: Path | bytes) -> Image.Image:
 
 
 def _encode_mask_png_b64(mask_hw: np.ndarray) -> str:
-    arr = np.clip(np.rint(mask_hw * 255.0), 0, 255).astype(np.uint8)
+    arr = mask_hw.astype(np.uint8) * 255
     buf = io.BytesIO()
     Image.fromarray(arr, mode="L").save(buf, format="PNG", compress_level=1)
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -1457,6 +1462,7 @@ class SAM31Runner:
         self.tokenizer = tokenizer
         self.model_id = model_id
         self.device = torch.device(device)
+        self._stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         if dtype is not None:
             self.dtype = dtype
         elif self.device.type == "cuda":
@@ -1470,6 +1476,14 @@ class SAM31Runner:
         self._active_requests = 0
         self._processed_images = 0
         self._processed_queries = 0
+        # Repeated labels across stills share the same frozen CLIP encoder.
+        self._text_cache = lru_cache(maxsize=128)(self._encode_prompt)
+
+    def _encode_prompt(self, text: str) -> tuple[torch.Tensor, torch.Tensor]:
+        ids, mask = self.tokenizer.encode(text)
+        ids_t = torch.tensor([ids], dtype=torch.long, device=self.device)
+        mask_t = torch.tensor([mask], dtype=torch.int64, device=self.device)
+        return self.model.encode_text(ids_t, mask_t).to(dtype=self.dtype), mask_t
 
     @property
     def is_sleeping(self) -> bool:
@@ -1499,6 +1513,7 @@ class SAM31Runner:
                     return
                 if self._active_requests > 0:
                     raise RuntimeError(f"Cannot sleep {self.model_id!r} while requests are active")
+            self._text_cache.cache_clear()
             _offload_module_to_pinned_cpu(self.model, self.device)
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -1519,6 +1534,7 @@ class SAM31Runner:
 
     def stop(self) -> None:
         with self._lock:
+            self._text_cache.cache_clear()
             self.model = None  # type: ignore[assignment]
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1577,15 +1593,12 @@ class SAM31Runner:
         h: int,
         w: int,
         iterations: int,
+        full_features: Callable[[], tuple[torch.Tensor, list[torch.Tensor]]],
     ) -> torch.Tensor:
-        def _fallback() -> torch.Tensor:
-            return (
-                F.interpolate(coarse_mask.unsqueeze(0).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False)[0]
-                > 0
-            ).float()
-
+        # Detection supplies full-resolution logits for the selected boxes.
+        combined = (coarse_mask > 0).unsqueeze(0)
         if iterations <= 0:
-            return _fallback()
+            return combined
 
         pad_frac = 0.1
         x1, y1, x2, y2 = box_xyxy.tolist()
@@ -1595,25 +1608,21 @@ class SAM31Runner:
         cx2 = min(w, int(x2 + bw * pad_frac))
         cy2 = min(h, int(y2 + bh * pad_frac))
         if cx2 <= cx1 or cy2 <= cy1:
-            return _fallback()
+            return combined
 
-        crop = orig_rgb_hwc[cy1:cy2, cx1:cx2, :3].permute(2, 0, 1).unsqueeze(0)
-        crop_1008 = F.interpolate(
-            crop, size=(SAM31_IMAGE_SIZE, SAM31_IMAGE_SIZE), mode="bilinear", align_corners=False,
-        ).to(device=self.device, dtype=self.dtype)
         crop_h, crop_w = cy2 - cy1, cx2 - cx1
+        if (crop_h, crop_w) == (h, w):
+            # Padding can expand a large detection to the entire image.
+            crop_feat, crop_hr = full_features()
+        else:
+            crop = orig_rgb_hwc[cy1:cy2, cx1:cx2, :3].permute(2, 0, 1).unsqueeze(0)
+            crop_1008 = F.interpolate(
+                crop, size=(SAM31_IMAGE_SIZE, SAM31_IMAGE_SIZE), mode="bilinear", align_corners=False,
+            ).to(device=self.device, dtype=self.dtype)
+            crop_trunk = self.model.encode_trunk(crop_1008)
+            crop_feat, crop_hr = self.model.prepare_interactive_features(crop_trunk)
 
-        mh, mw = coarse_mask.shape[-2:]
-        mx1, my1 = int(cx1 / w * mw), int(cy1 / h * mh)
-        mx2, my2 = int(cx2 / w * mw), int(cy2 / h * mh)
-        if mx2 <= mx1 or my2 <= my1:
-            return _fallback()
-
-        # Encode crop trunk ONCE and reuse interactive features across all refinement iterations!
-        crop_trunk = self.model.encode_trunk(crop_1008)
-        crop_feat, crop_hr = self.model.prepare_interactive_features(crop_trunk)
-
-        mask_logit = coarse_mask[..., my1:my2, mx1:mx2].unsqueeze(0).unsqueeze(0)
+        mask_logit = coarse_mask[None, None, cy1:cy2, cx1:cx2]
         for _ in range(iterations):
             coarse_in = F.interpolate(
                 mask_logit, size=(SAM31_IMAGE_SIZE, SAM31_IMAGE_SIZE), mode="bilinear", align_corners=False,
@@ -1621,10 +1630,8 @@ class SAM31Runner:
             mask_logit = self.model.segment_from_interactive(crop_feat, crop_hr, mask_inputs=coarse_in)
 
         refined_crop = F.interpolate(mask_logit, size=(crop_h, crop_w), mode="bilinear", align_corners=False)
-        full_mask = torch.zeros(1, 1, h, w, device=self.device, dtype=self.dtype)
-        full_mask[:, :, cy1:cy2, cx1:cx2] = refined_crop
-        coarse_full = F.interpolate(coarse_mask.unsqueeze(0).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False)
-        return ((full_mask[0] > 0) | (coarse_full[0] > 0)).float()
+        combined[:, cy1:cy2, cx1:cx2] |= refined_crop[0].to(self.dtype) > 0
+        return combined
 
     @torch.inference_mode()
     def segment_image(
@@ -1643,7 +1650,7 @@ class SAM31Runner:
         with self._state_lock:
             self._active_requests += 1
         try:
-            with self._lock:
+            with ThreadPoolExecutor(max_workers=2) as pool, self._lock, vision_stream(self._stream):
                 if self._sleeping:
                     raise RuntimeError(f"{self.model_id!r} is sleeping; wake_up() before inference")
                 orig_hwc = torch.from_numpy(np.ascontiguousarray(rgb_np)).to(device=self.device, dtype=torch.float32)
@@ -1660,7 +1667,6 @@ class SAM31Runner:
                 det_positions: list[torch.Tensor] | None = None
                 inter_feat: torch.Tensor | None = None
                 inter_hr: list[torch.Tensor] | None = None
-                text_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
                 def _get_det_fpn() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
                     nonlocal det_features, det_positions
@@ -1673,17 +1679,6 @@ class SAM31Runner:
                     if inter_feat is None or inter_hr is None:
                         inter_feat, inter_hr = self.model.prepare_interactive_features(trunk_out)
                     return inter_feat, inter_hr
-
-                def _get_text_cond(prompt_text: str) -> tuple[torch.Tensor, torch.Tensor]:
-                    cached = text_cache.get(prompt_text)
-                    if cached is not None:
-                        return cached
-                    ids, mask = self.tokenizer.encode(prompt_text)
-                    ids_t = torch.tensor([ids], dtype=torch.long, device=self.device)
-                    mask_t = torch.tensor([mask], dtype=torch.int64, device=self.device)
-                    emb = self.model.encode_text(ids_t, mask_t).to(dtype=self.dtype)
-                    text_cache[prompt_text] = (emb, mask_t)
-                    return emb, mask_t
 
                 outputs: list[dict[str, Any]] = []
                 for q in queries:
@@ -1731,7 +1726,7 @@ class SAM31Runner:
                         for _ in range(max(0, int(q.refine_iterations) - 1)):
                             mask_logit = self.model.segment_from_interactive(feat, hr, mask_inputs=mask_logit)
                         m = F.interpolate(mask_logit, size=(h, w), mode="bilinear", align_corners=False)
-                        frame_masks.append((m[0] > 0).float())
+                        frame_masks.append(m[0] > 0)
 
                     # 2. Interactive box prompts (when no text prompt is given)
                     if b_boxes is not None and not has_text:
@@ -1750,28 +1745,34 @@ class SAM31Runner:
                             for _ in range(max(0, int(q.refine_iterations) - 1)):
                                 mask_logit = self.model.segment_from_interactive(feat, hr, mask_inputs=mask_logit)
                             m = F.interpolate(mask_logit, size=(h, w), mode="bilinear", align_corners=False)
-                            frame_masks.append((m[0] > 0).float())
+                            frame_masks.append(m[0] > 0)
 
                     # 3. Text-prompted open-vocabulary detection
                     if has_text:
                         df, dp = _get_det_fpn()
                         for ptext, max_det in parsed_prompts:
-                            t_emb, t_mask = _get_text_cond(ptext)
+                            t_emb, t_mask = self._text_cache(ptext)
                             res = self.model.detect_from_fpn(
                                 df, dp, text_embeddings=t_emb, text_mask=t_mask, boxes=b_boxes, orig_size=(h, w),
+                                resize_masks=False,
                             )
                             pred_boxes = res["boxes"][0]
                             scores = res["scores"][0]
                             masks = res["masks"][0]
-                            probs = scores.sigmoid()
-                            keep = probs > float(q.threshold)
-                            kept_boxes = pred_boxes[keep].cpu()
-                            kept_scores = probs[keep].cpu()
-                            kept_masks = masks[keep]
-                            order = kept_scores.argsort(descending=True)[:max_det]
-                            kept_boxes = kept_boxes[order]
-                            kept_scores = kept_scores[order]
-                            kept_masks = kept_masks[order]
+                            # Rank the small score vector on CPU as before. Upsampling
+                            # all 200 logits to 1080p would allocate ~791 MiB in fp16.
+                            probs = scores.sigmoid().cpu()
+                            keep = (probs > float(q.threshold)).nonzero().flatten()
+                            if not keep.numel():
+                                continue
+                            order = keep[probs[keep].argsort(descending=True)[:max_det]]
+                            kept_scores = probs[order]
+                            kept_boxes = pred_boxes.cpu()[order]
+                            kept_masks = masks.index_select(0, order.to(masks.device))
+                            if kept_masks.shape[-2:] != (h, w):
+                                kept_masks = F.interpolate(
+                                    kept_masks[None], size=(h, w), mode="bilinear", align_corners=False,
+                                )[0]
 
                             for box, score in zip(kept_boxes, kept_scores):
                                 frame_bboxes.append({
@@ -1783,15 +1784,17 @@ class SAM31Runner:
                                 })
                             for cm, box in zip(kept_masks, kept_boxes):
                                 frame_masks.append(
-                                    self._refine_coarse_mask(orig_hwc, cm, box, h, w, int(q.refine_iterations))
+                                    self._refine_coarse_mask(
+                                        orig_hwc, cm, box, h, w, int(q.refine_iterations), _get_inter_fpn,
+                                    )
                                 )
 
                     if frame_masks:
                         combined = torch.cat(frame_masks, dim=0)  # [N, H, W]
                         if not q.individual_masks:
-                            combined = (combined > 0).any(dim=0, keepdim=True).float()
+                            combined = combined.any(dim=0, keepdim=True)
                         masks_np = combined.detach().cpu().numpy()
-                        encoded = [_encode_mask_png_b64(masks_np[i]) for i in range(masks_np.shape[0])]
+                        encoded = [pool.submit(_encode_mask_png_b64, mask) for mask in masks_np]
                     else:
                         encoded = []
 
@@ -1805,7 +1808,9 @@ class SAM31Runner:
                 with self._state_lock:
                     self._processed_images += 1
                     self._processed_queries += len(queries)
-                return outputs
+            for output in outputs:
+                output["masks_png_base64"] = [job.result() for job in output["masks_png_base64"]]
+            return outputs
         finally:
             with self._state_lock:
                 self._active_requests = max(0, self._active_requests - 1)

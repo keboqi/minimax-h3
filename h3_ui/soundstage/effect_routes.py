@@ -26,7 +26,8 @@ from .page_store import editing
 from .project_visuals import planning_mix
 
 SEGMENT, ENHANCE, REFINE_MASK = "segment_effects", "enhance_effects", "refine_effect_mask"
-EFFECT_RUNS = (SEGMENT, ENHANCE, REFINE_MASK)
+GENERATE_VFX = "generate_vfx"
+EFFECT_RUNS = (SEGMENT, ENHANCE, REFINE_MASK, GENERATE_VFX)
 WRITER_BATCH_SIZE = 8
 MAX_TOTAL_REGIONS = 24
 
@@ -138,6 +139,16 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
     @app.post(f"{api}/project/video/effects/segment", include_in_schema=False)
     @guarded
     def segment_effects(name: str, request: Request, body: dict = Body(default={})):
+        return start_segmentation(name, request, body, include_geometry=False)
+
+    @app.post(f"{api}/project/video/effects/generate-all", include_in_schema=False)
+    @guarded
+    def generate_all_vfx(name: str, request: Request, body: dict = Body(default={})):
+        # The combined action only fills gaps. Never forward force or shot overrides.
+        options = {k: body[k] for k in ("writer", "verify_masks") if k in body}
+        return start_segmentation(name, request, options, include_geometry=True)
+
+    def start_segmentation(name, request, body, *, include_geometry):
         if not has_gpu():
             raise H3Error("Open Sound Stage on the GPU server to run SAM 3.1.")
         folder, items, _, settings, _ = effect_context(name)
@@ -155,7 +166,11 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 pending_map.setdefault(key, item)
         pending = sorted(pending_map)
         clear_overrides = force_resegment or only_fallback
-        if not pending:
+        depths = missing_depth_for(folder, target_items, depth_model) if include_geometry else []
+        normals = missing_normal_for(folder, target_items, normal_model) if include_geometry else []
+        if not pending and not depths and not normals:
+            if include_geometry:
+                return {**payload(owner_of(request), name), "message": "All enabled VFX maps and masks are ready."}
             return {**payload(owner_of(request), name), "message": "Shot regions are already available."}
         owner, session = owner_of(request), session_of(request)
         runtime = export.deps.runtime_config()
@@ -169,7 +184,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             total_proposed = 0
             total_matched = 0
 
-            def generate():
+            def segment():
                 nonlocal total_proposed, total_matched
                 services = export.deps.generation_services()
                 if pending:
@@ -220,16 +235,71 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                             for shot_item in target_items:
                                 if shot_item["image"] in resegmented_images:
                                     fixes.pop(shot_item["shot_id"], None)
+            def geometry():
+                def progress(label):
+                    def update(index, total):
+                        if not run.stop_requested:
+                            run.status = f"{label} {index}/{total}…"
+                    return update
+
+                depth_count, normal_count = effect_depth.ensure_stills_depth_and_normal(
+                    folder, depths, normals, depth_model, normal_model,
+                    export.deps.generation_services(), runtime,
+                    on_depth_progress=progress("Depth"), on_normal_progress=progress("Normals"),
+                    on_joint_progress=progress("Depth & normals"),
+                )
+                check_cancelled()
+                # Individual sidecar failures are logged and skipped by the
+                # estimators. Don't report a successful pass with missing maps.
+                if depth_count < len(depths) or normal_count < len(normals):
+                    left_d = missing_depth_for(folder, target_items, depth_model)
+                    left_n = missing_normal_for(folder, target_items, normal_model)
+                    if left_d or left_n:
+                        raise H3Error(
+                            f"Still missing {len(left_d)} depth maps and {len(left_n)} normal maps. "
+                            "Check the model logs and retry Generate All."
+                        )
+
+            def generate():
+                if not depths and not normals:
+                    yield from segment()
+                    return
+                # Only overlap independent resident runners. ComfyUI shares model
+                # state across workflows and must finish geometry before SAM.
+                parallel = (
+                    pending and effect_regions._h3_serve_sam31_available(runtime) is not None
+                    and (not depths or effect_depth._h3_serve_depth_ready(depth_model, runtime))
+                    and (not normals or effect_normal._h3_serve_normal_ready(normal_model, runtime))
+                )
+                if parallel:
+                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vfx-geometry") as pool:
+                        maps = pool.submit(contextvars.copy_context().run, geometry)
+                        yield from segment()
+                        maps.result()
+                else:
+                    geometry()
+                    check_cancelled()
+                    if pending and not run.stop_requested:
+                        yield from segment()
+                run.revision += 1
+                yield run.status
+
             run_visual_job(run, owner, session, generate)
             if pending and len(failures) == len(pending):
                 raise H3Error(f"SAM 3.1 could not segment these shots. {failures[0]}")
-            if pending:
+            if include_geometry and not run.stop_requested:
+                run.status = "VFX generation finished."
+                if failures:
+                    run.status += f" {len(failures)} SAM shots failed and can be retried."
+            elif pending:
                 run.status = f"Processed {len(pending) - len(failures)} shots."
                 if total_proposed:
                     run.status += f" VLM detected {total_proposed} → SAM caught {total_matched}."
                 if failures:
                     run.status += f" {len(failures)} failed and can be retried."
 
+        if include_geometry:
+            return start_effect_job(request, name, GENERATE_VFX, "Preparing depth, normals and SAM 3.1…", work)
         return start_effect_job(request, name, SEGMENT, "Preparing SAM 3.1…", work)
 
     def current_prompt(name, include_manual, editing_data=None, *, include_shot_prompt=False):

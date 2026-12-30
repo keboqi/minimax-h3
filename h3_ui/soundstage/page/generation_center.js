@@ -19,6 +19,7 @@ const VIDEO_KIND_LABELS = {
   normal: "Estimating surface normals",
   background: "Updating AI backgrounds",
   segment_effects: "Segmenting shots (SAM 3.1)",
+  generate_vfx: "Generating depth, normals and SAM 3.1 masks",
   enhance_effects: "Enhancing visual effects",
   refine_effect_mask: "Updating segment mask",
   save: "Saving video to Media",
@@ -138,7 +139,8 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       : imageStills.filter((s) => Boolean(s.normal_url || s.normal_file)).length);
   const segmented = enhancementShots.filter((s) => Boolean(s.segmented)).length;
   const proposals = enhancementShots.filter((s) => Boolean(s.proposal)).length;
-  const vfxReady = drawnStills > 0 && depthReady >= drawnStills && (!normalEnabled || normalReady >= drawnStills);
+  const vfxReady = drawnStills > 0 && depthReady >= drawnStills
+    && (!normalEnabled || normalReady >= drawnStills) && segmented >= drawnStills;
 
   const enabledSlots = rows.filter((r) => Boolean(r.video?.enabled));
   const readySlots = enabledSlots.filter((r) => r.video?.state === "ready" && Boolean(r.video_url));
@@ -320,7 +322,7 @@ export function createGenerationCenter({
   api = null, onSubtitleUpdate = null,
   isRunning, castRunning, videoRunning,
   rewrite, setScriptPrepared = null, make, generateBackgroundMusic, speak, repairWords,
-  planShots, drawImages, generateDepth, generateNormal, generateLayers, generateVideos, saveVideoToMedia,
+  planShots, drawImages, generateDepth, generateNormal, generateSegments, generateAllVfx, generateLayers, generateVideos, saveVideoToMedia,
   openDrawing, openEffectsPass, startAuto, openBatch,
   interruptRun, interruptCast, interruptVideo,
   show, openCastMusic, navigateIssue,
@@ -845,7 +847,9 @@ export function createGenerationCenter({
               ? `All ${info.vfx.drawnStills} ready`
               : info.vfx.depthReady < info.vfx.drawnStills
                 ? `Depth ${info.vfx.depthReady}/${info.vfx.drawnStills}`
-                : `Normals ${info.vfx.normalReady}/${info.vfx.drawnStills}`,
+                : info.vfx.normalEnabled && info.vfx.normalReady < info.vfx.drawnStills
+                  ? `Normals ${info.vfx.normalReady}/${info.vfx.drawnStills}`
+                  : `SAM 3.1 ${info.vfx.segmented}/${info.vfx.drawnStills}`,
           stateClass: !info.vfx.drawnStills ? "idle" : (info.vfx.ready ? "ready" : "needs"),
           detail: info.vfx.drawnStills
             ? `Depth (${cfg?.depth.label}) ${info.vfx.depthReady}/${info.vfx.drawnStills} · Normals (${cfg?.normal.label}) ${info.vfx.normalEnabled ? `${info.vfx.normalReady}/${info.vfx.drawnStills}` : "Off"} · ${cfg?.segment.label} ${info.vfx.segmented}/${info.vfx.drawnStills}${info.visuals.motion ? ` · ${plural(info.visuals.motion, "HyperFrame shot")} excluded` : ""}${info.vfx.proposals ? ` · ${info.vfx.proposals} AI suggestions` : ""}.`
@@ -853,6 +857,12 @@ export function createGenerationCenter({
               ? "Pure HyperFrame shots render procedurally and do not require depth maps, normals, or SAM 3.1 masks."
               : "Draw at least one still shot before generating depth maps, normals, or SAM 3.1 masks.",
           actions: [
+            info.vfx.drawnStills && !info.vfx.ready ? h("button", {
+              type: "button", class: "btn btn-small btn-primary",
+              disabled: audioBusy || !hasGpu,
+              title: hasGpu ? "Generate missing depth maps, enabled normals and SAM 3.1 masks" : NO_GPU,
+              onclick: runAndKeep(() => generateAllVfx()),
+            }, "Generate All") : null,
             info.vfx.drawnStills && info.vfx.depthReady < info.vfx.drawnStills ? h("button", {
               type: "button", class: "btn btn-small",
               disabled: audioBusy || !hasGpu,
@@ -865,6 +875,12 @@ export function createGenerationCenter({
               title: hasGpu ? "Estimate MoGe-3 surface normals for all drawn still shots" : NO_GPU,
               onclick: runAndKeep(() => generateNormal()),
             }, "Generate Normals") : null,
+            info.vfx.drawnStills > info.vfx.segmented ? h("button", {
+              type: "button", class: "btn btn-small",
+              disabled: audioBusy || !hasGpu,
+              title: hasGpu ? "Segment still shots without SAM 3.1 masks, keeping existing masks" : NO_GPU,
+              onclick: runAndKeep(() => generateSegments()),
+            }, `Generate SAM 3.1 Masks (${info.vfx.drawnStills - info.vfx.segmented})`) : null,
             info.vfx.drawnStills ? h("button", {
               type: "button", class: "btn btn-small",
               onclick: closeAnd(() => openEffectsPass()),

@@ -321,6 +321,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     verify_masks: verifyMasks,
     writer: selectedWriter(),
   });
+  const generateSegments = () => api("segment", segmentPayload());
+  const generateAllVfx = () => api("generate-all", segmentPayload());
   const verifyMasksToggle = (disabled) => h("label", {
     class: "check",
     title: "Use Gemini Decision to check and filter inaccurate SAM 3.1 masks",
@@ -1029,7 +1031,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               h("div", {class: "pass-progress-fill", style: {width: `${segPct}%`}}))),
           verifyMasksToggle(locked || !state.boot.gpu),
           h("div", {class: "pass-actions pass-stage-actions"},
-            button(segmented ? `Segment missing (${segMissing})` : "Segment shots", () => api("segment", segmentPayload()),
+            button(segmented ? `Segment missing (${segMissing})` : "Segment shots", generateSegments,
               locked || segmented === shots.length || !state.boot.gpu, segMissing ? "btn-primary" : ""),
             nonVlmSegmented ? button(`Retry non-VLM (${nonVlmSegmented})`, () => api("segment", segmentPayload({only_fallback: true})),
               locked || !state.boot.gpu) : null,
@@ -1888,7 +1890,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     if (!force && modal.contains?.(document.activeElement) && document.activeElement.matches("textarea, input[type='text']")) return;
     const shot = panel().shots.find((item) => item.shot_id === selected);
     const run = state.videoRun;
-    const running = run?.active && ["segment_effects", "enhance_effects", "refine_effect_mask", "depth", "normal", "background"].includes(run.kind);
+    const running = run?.active && ["generate_vfx", "segment_effects", "enhance_effects", "refine_effect_mask", "depth", "normal", "background"].includes(run.kind);
     if (mode === "edit" && shot) {
       syncShotProposal(shot, state.boot.video.enhancement_presets);
       if (refine?.mode === "add" && refine.pendingFrom) {
@@ -1971,5 +1973,5 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     modal.querySelector(".style-body").scrollTop = scroll;
   }
 
-  return {open, render};
+  return {open, render, generateSegments, generateAllVfx};
 }

@@ -206,6 +206,7 @@ class TestSAM31RunnerAndRoute(unittest.TestCase):
             def __init__(self) -> None:
                 super().__init__()
                 self.trunk_calls = 0
+                self.text_calls = 0
                 self.p = nn.Parameter(torch.zeros(1))
                 self.detector = nn.Module()
                 self.detector.backbone = nn.ModuleDict({"vision_backbone": _StubVisionBackbone()})
@@ -215,14 +216,16 @@ class TestSAM31RunnerAndRoute(unittest.TestCase):
                 return torch.zeros(1, 4, 4, 4, device=img.device, dtype=img.dtype)
 
             def encode_text(self, ids: torch.Tensor, _mask: torch.Tensor) -> torch.Tensor:
+                self.text_calls += 1
                 return torch.zeros(ids.shape[0], ids.shape[1], 4, device=ids.device, dtype=torch.float32)
 
-            def detect_from_fpn(self, _f, _p, *, orig_size, **_kw):
-                h, w = orig_size
-                mask = torch.full((1, 1, h, w), 5.0)
+            def detect_from_fpn(self, _f, _p, *, orig_size, resize_masks, **_kw):
+                assert not resize_masks
+                mask = torch.full((1, 3, 2, 2), -5.0)
+                mask[0, 1, :, 0] = 5.0
                 return {
-                    "boxes": torch.tensor([[[10.0, 10.0, 50.0, 50.0]]]),
-                    "scores": torch.tensor([[4.0]]),
+                    "boxes": torch.tensor([[[0., 0., 80., 60.], [10., 10., 50., 50.], [1., 1., 5., 5.]]]),
+                    "scores": torch.tensor([[2.0, 4.0, 0.0]]),
                     "masks": mask,
                 }
 
@@ -260,11 +263,29 @@ class TestSAM31RunnerAndRoute(unittest.TestCase):
         self.assertEqual(len(body["results"][1]["masks_png_base64"]), 1)
         # Shared ViTDet trunk called ONLY ONCE for both queries!
         self.assertEqual(stub.trunk_calls, 1)
+        first = body["results"][0]
+        self.assertEqual(first["bboxes"][0]["x"], 10.0)
+        with Image.open(io.BytesIO(base64.b64decode(first["masks_png_base64"][0]))) as mask:
+            self.assertEqual(mask.size, (128, 96))
+            self.assertEqual(mask.getpixel((63, 48)), 255)
+            self.assertEqual(mask.getpixel((64, 48)), 0)
+
+        def repeat_prompt():
+            return runner.segment_http(
+                image_source=_png_bytes(80, 60),
+                queries=[{"text": "person:3", "threshold": 0.5, "refine_iterations": 1}],
+            )["results"][0]
+
+        self.assertEqual(len(repeat_prompt()["masks_png_base64"]), 2)
+        self.assertEqual(stub.trunk_calls, 3)  # Two stills and just one partial crop.
+        self.assertEqual(stub.text_calls, 1)
 
         runner.sleep()
         self.assertTrue(runner.is_sleeping)
         runner.wake_up()
         self.assertFalse(runner.is_sleeping)
+        repeat_prompt()
+        self.assertEqual(stub.text_calls, 2)
 
 
 class TestSoundstageParallelGeometryAndSAM(unittest.TestCase):

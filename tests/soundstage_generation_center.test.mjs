@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {computeGenerationOverview, createGenerationCenter} from "../h3_ui/soundstage/page/generation_center.js";
+import {createEffectsPass} from "../h3_ui/soundstage/page/effects_pass.js";
 
 test("computeGenerationOverview summarizes readiness, pending items, and active jobs across all stages", () => {
   const boot = {
@@ -225,6 +226,10 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
       drawImages: (o) => called.push(`draw:${o}`),
       generateDepth: () => called.push("depth"),
       generateNormal: () => called.push("normal"),
+      ...createEffectsPass({
+        state, writer: () => ({model: "selected"}),
+        call: (path, body) => called.push({path, body}),
+      }),
       generateLayers: () => called.push("layers"),
       generateVideos: (w) => called.push(`videos:${w}`),
       saveVideoToMedia: () => called.push("save"),
@@ -273,6 +278,41 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
     assert.ok(layerRefreshBtn);
     assert.equal(layerRefreshBtn.disabled, false);
     layerRefreshBtn.onclick();
+
+    // SAM can run without opening VFX Studio, even with normals disabled.
+    state.project.video.normal_model = "off";
+    state.project.video.effect_enhancement = {shots: [{segmented: true}, {segmented: false}]};
+    const samButton = () => {
+      center.render();
+      return walk(els["gen-center-body"]).find(n =>
+        n.tag === "button" && n.children.join("") === "Generate SAM 3.1 Masks (1)");
+    };
+    const allButton = () => walk(els["gen-center-body"]).find(n =>
+      n.tag === "button" && n.children.join("") === "Generate All");
+    state.boot.gpu = false;
+    assert.equal(samButton().disabled, true);
+    assert.equal(allButton().disabled, true);
+    state.boot.gpu = true;
+    state.writing = true;
+    assert.equal(samButton().disabled, true);
+    assert.equal(allButton().disabled, true);
+    state.writing = false;
+    assert.equal(samButton().disabled, false);
+    assert.equal(allButton().disabled, false);
+    allButton().onclick();
+    assert.deepEqual(called.pop(), {
+      path: "/project/video/effects/generate-all", body: {verify_masks: false, writer: {model: "selected"}},
+    });
+    assert.equal(computeGenerationOverview(state.project, state.boot).vfx.ready, false);
+    samButton().onclick();
+    assert.equal(els["gen-center-dialog"].open, true);
+    assert.deepEqual(called.pop(), {
+      path: "/project/video/effects/segment", body: {verify_masks: false, writer: {model: "selected"}},
+    });
+    state.project.video.effect_enhancement.shots[1].segmented = true;
+    assert.equal(samButton(), undefined);
+    assert.equal(allButton(), undefined);
+    assert.equal(computeGenerationOverview(state.project, state.boot).vfx.ready, true);
 
     // Clicking generator setting chips closes dialog and jumps to the exact setting location.
     const ttsChip = buttons.find((b) => b["data-gen-setting"] === "tts");

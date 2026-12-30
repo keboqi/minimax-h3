@@ -1969,7 +1969,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     drawButton.disabled = busy || !canDraw();
     drawButton.title = canDraw() ? "Draw the shots not drawn from their current prompt; the others keep their images" : NO_GPU;
     drawButton.textContent = `Draw ${plural(needs, "shot")}`;
-    stop.hidden = !["draw", "preview", "depth", "normal", "background", "segment_effects", "enhance_effects", "refine_effect_mask", "video_slot"].some(videoRunning);
+    stop.hidden = !["draw", "preview", "depth", "normal", "background", "generate_vfx", "segment_effects", "enhance_effects", "refine_effect_mask", "video_slot"].some(videoRunning);
     if (busy) {
       title.textContent = {
         plan: "Planning shots…",
@@ -1978,6 +1978,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         preview: "Drawing style previews…",
         depth: "Estimating depth…",
         normal: "Estimating surface normals…",
+        generate_vfx: "Generating maps and masks…",
         segment_effects: "Segmenting shots…",
         enhance_effects: "Enhancing visual effects…",
         refine_effect_mask: "Updating segment mask…",
@@ -1992,6 +1993,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         preview: "Style previews stopped",
         depth: "Depth estimation stopped",
         normal: "Normal estimation stopped",
+        generate_vfx: "Map and mask generation stopped",
         segment_effects: "Segmentation stopped",
         enhance_effects: "Effects enhancement stopped",
         refine_effect_mask: "Mask update stopped",
@@ -2039,5 +2041,6 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
 
   return {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
           renderIllustrateActions, illustrateSummary, shotLanes, pickShot, scrollShotIntoView, stageInteraction,
-          openDrawing, openEffectsPass: () => effectPass.open(), generateVideos};
+          openDrawing, openEffectsPass: () => effectPass.open(), generateSegments: effectPass.generateSegments,
+          generateAllVfx: effectPass.generateAllVfx, generateVideos};
 }

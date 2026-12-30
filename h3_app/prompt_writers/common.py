@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 import re
 from typing import Any, Iterable
@@ -203,6 +204,7 @@ def write_prompt(
     request_text: str | None = None,
     json_output: bool = False,
     system_prompt_override: str | None = None,
+    inline_still: bool = False,
 ) -> tuple[str, str]:
     """Generate a model-specific prompt from text and optional media inputs.
 
@@ -282,7 +284,16 @@ def write_prompt(
             for label, path in media:
                 noun = _media_noun(path)
                 parts.append({"text": f"The next uploaded {noun} is {label}."})
-                parts.append(session.file_part(path))
+                # A single small grounding image fits in generateContent. Keep
+                # original pixels and avoid separate file upload and deletion.
+                mime = media_type(path)
+                if (inline_still and len(media) == 1 and mime in ("image/jpeg", "image/png", "image/webp")
+                        and path.stat().st_size <= 4 * 1024 * 1024):
+                    parts.append({"inlineData": {
+                        "mimeType": mime, "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                    }})
+                else:
+                    parts.append(session.file_part(path))
             payload = session.generate(
                 model,
                 parts,

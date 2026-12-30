@@ -368,6 +368,12 @@ Choose **Dolly Focus** to move the framing with the target. Fixed single-region 
 still use the selected region as their centre. The lens scales its maximum blur radius
 with the output size up to a 3840-pixel long edge.
 
+After drawing, **Generation Center → 4B → Generate All** fills missing depth maps, enabled
+surface normals and SAM 3.1 masks in one interruptible job. Existing results are kept.
+The unified server can run segmentation alongside geometry. When both geometry settings use
+the same MoGe-3 model, it computes both maps together. The ComfyUI fallback finishes geometry
+before starting segmentation. Depth layers remain a separate action.
+
 After drawing, **Enhance visual effects** can segment the finished stills in a batch with SAM 3.1
 on the GPU server. The first run downloads the optional SAM checkpoint. Then choose **Generate**
 with the writer selected in Script, or **Copy prompt** and paste the text reply from another

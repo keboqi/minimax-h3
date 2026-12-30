@@ -274,7 +274,7 @@ def _h3_serve_sam31_available(runtime) -> Path | None:
     ckpt_path = Path(runtime.comfy_dir) / "models" / spec.folder / spec.local_name
     if cfg.endpoint_url:
         return ckpt_path
-    if not supports_local_gpu("soundstage_sam31"):
+    if not supports_local_gpu("soundstage_geometry"):
         return None
     return ckpt_path if ckpt_path.is_file() else None
 
@@ -1461,7 +1461,16 @@ def segment_stills(
     prefetched_grounding=None,
 ):
     """Overlap parallel VLM grounding calls with SAM 3.1 batch segmentation."""
-    batch_window = 6 if _h3_serve_sam31_available(runtime) is not None else SAM_GRAPH_STILLS
+    unified = _h3_serve_sam31_available(runtime) is not None
+    batch_window = 6 if unified else SAM_GRAPH_STILLS
+
+    if unified and prefetched_grounding is None:
+        # Keep the VLM workers busy across SAM batch boundaries. Consume
+        # futures in request order so masks stay paired with their shots.
+        prefetched_grounding = start_grounding_prefetch(
+            requests, writer=writer, runtime=runtime, on_status=on_status,
+            max_workers=batch_window if writer and writer[2] == "Gemini" else 4,
+        )
 
     if prefetched_grounding is not None:
         pool, all_futures = prefetched_grounding

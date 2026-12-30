@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -11,6 +12,21 @@ from ..memory import (
     offload_tensor_refs_to_cpu,
     restore_tensor_refs_to_device as _restore_refs_to_device,
 )
+
+
+@contextmanager
+def vision_stream(stream: torch.cuda.Stream | None):
+    """Keep independent vision runners off the shared default stream."""
+    if stream is None:
+        yield
+        return
+    stream.wait_stream(torch.cuda.current_stream(stream.device))
+    with torch.cuda.stream(stream):
+        try:
+            yield
+        finally:
+            # Drain outstanding kernels before sleep/offload, including on cancellation.
+            stream.synchronize()
 
 
 def _module_tensor_refs(module: torch.nn.Module) -> list[tuple[dict[str, Any], str]]:

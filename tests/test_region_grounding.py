@@ -15,6 +15,42 @@ from h3_ui.soundstage import effect_regions
 
 
 class RegionGroundingTests(unittest.TestCase):
+    def test_local_sam_uses_soundstage_geometry_capability(self):
+        import os
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"H3_SERVE_URL": "", "H3_SERVE_SAM31": "1"}):
+            runtime = SimpleNamespace(comfy_dir=Path(tmp), script_dir=Path(tmp))
+            spec = effect_regions.MODEL_SPECS[effect_regions.MODEL]
+            checkpoint = Path(tmp) / "models" / spec.folder / spec.local_name
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.touch()
+            with patch("h3_gpu.supports_local_gpu", return_value=True) as supports:
+                self.assertEqual(effect_regions._h3_serve_sam31_available(runtime), checkpoint)
+                supports.assert_called_once_with("soundstage_geometry")
+
+    def test_gemini_grounding_inlines_original_still_only_when_small(self):
+        import base64
+        from h3_app.prompt_writers import common
+
+        with TemporaryDirectory() as tmp, patch.object(common.gemini, "Session") as session_cls:
+            still = Path(tmp) / "scene.jpg"
+            Image.new("RGB", (80, 48)).save(still)
+            session = session_cls.return_value.__enter__.return_value
+            session.generate.return_value = {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+            opts = dict(
+                prompt="detect", model=common.GEMINI_PROMPT_MODELS[0], temporary_api_key="fake",
+                target="Sound Stage region grounding", system_path=Path(tmp), system_prompt_override="detect",
+                media_values=[("scene", still)], context="", inline_still=True,
+            )
+            common.write_prompt(**opts)
+            part = session.generate.call_args.args[1][-1]["inlineData"]
+            self.assertEqual(part["mimeType"], "image/jpeg")
+            self.assertEqual(base64.b64decode(part["data"]), still.read_bytes())
+            session.file_part.assert_not_called()
+            with still.open("ab") as f:
+                f.truncate(4 * 1024 * 1024 + 1)
+            common.write_prompt(**opts)
+            session.file_part.assert_called_once_with(still)
+
     def test_parse_vlm_grounding_reply_handles_box2d_normalized_box_and_fallback_points(self):
         reply = json.dumps({
             "regions": [
@@ -96,6 +132,7 @@ class RegionGroundingTests(unittest.TestCase):
             self.assertEqual(proposals[0]["prompt"], "man in dark coat")
             kwargs = mock_write.call_args.kwargs
             self.assertTrue(kwargs["json_output"])
+            self.assertTrue(kwargs["inline_still"])
             self.assertEqual(kwargs["media_values"], [("<Shot Image>", still)])
             req = json.loads(kwargs["request_text"])
             self.assertEqual(req["shot_prompt"], "Detective stands in rain.")
@@ -203,10 +240,9 @@ class RegionGroundingTests(unittest.TestCase):
                 },
             ]
 
-            with patch.object(
-                region_grounding,
-                "verify_region_masks",
-                return_value={"region_1": 0.92, "region_2": 0.18},
+            with patch(
+                "h3_app.soundstage.geometry.segment_audit.audit_region_masks_decision",
+                return_value={"region_1": {"score": 92}, "region_2": {"score": 18}},
             ) as mock_verify:
                 regions = effect_regions.segment_grounded(
                     still,
@@ -220,21 +256,47 @@ class RegionGroundingTests(unittest.TestCase):
 
             self.assertEqual(len(submitted), 1)
             mock_verify.assert_called_once()
-            # region_2 failed verification (0.18 < 0.50) and was filtered out.
-            self.assertEqual(len(regions), 1)
+            # Preserve low-scoring masks for manual review.
+            self.assertEqual(len(regions), 2)
+            self.assertEqual(regions[1]["verify_score"], 0.18)
+            self.assertTrue(regions[1]["flagged"])
             self.assertEqual(regions[0]["label"], "desk lantern")
             self.assertEqual(regions[0]["role"], "light_source")
             self.assertEqual(regions[0]["verify_score"], 0.92)
             self.assertEqual(effect_regions.read_regions(root, still.name, ["person", "lamp"]), regions)
 
-            # Grounding report records proposed vs caught vs verify-rejected items.
+            # Grounding reports distinguish flagged matches from rejected items.
             report = effect_regions.read_grounding_report(root, still.name)
             self.assertIsNotNone(report)
             self.assertEqual(report["proposed_count"], 2)
-            self.assertEqual(report["matched_count"], 1)
-            self.assertEqual(report["matched"], ["desk lantern"])
-            self.assertEqual(report["rejected_verify"], ["bad prop"])
+            self.assertEqual(report["matched_count"], 2)
+            self.assertEqual(report["matched"], ["desk lantern", "bad prop"])
+            self.assertEqual(report["flagged_verify"], ["bad prop"])
+            self.assertEqual(report["rejected_verify"], [])
             self.assertEqual(report["missed"], [])
+
+    def test_unified_prefetch_continues_past_first_window(self):
+        from threading import Event
+        next_started = Event()
+        paths = [Path(f"shot_{i}.jpg") for i in range(7)]
+
+        def ground(path, labels, *args, **kwargs):
+            if path == paths[-1]:
+                next_started.set()
+            elif path == paths[0]:
+                self.assertTrue(next_started.wait(3))
+            return SimpleNamespace(path=path, proposals=[{}])
+
+        with (
+            patch.object(effect_regions, "_h3_serve_sam31_available", return_value=Path("sam")),
+            patch.object(effect_regions, "_ground_still", side_effect=ground),
+            patch.object(effect_regions, "_segment_batch", side_effect=lambda jobs, *a, **kw: [j.path for j in jobs]),
+        ):
+            results = list(effect_regions.segment_stills(
+                [(p, ("lamp",), {}, {}) for p in paths], None, None,
+                writer=["model", "", "Gemini"], api_key="", verify_masks=False, refine_roles=False,
+            ))
+        self.assertEqual(results, paths)
 
     def test_pipeline_overlaps_next_grounding_and_keeps_mask_outputs_per_shot(self):
         from threading import Event, get_ident

@@ -1734,6 +1734,85 @@ class SoundstagePageVideoTests(unittest.TestCase):
                                     json={"video_depth_model": "invalid-depth"})
         self.assertEqual(refused.status_code, 400)
 
+    def test_generate_all_vfx_overlaps_ready_runners_and_skips_existing_maps(self):
+        from threading import Barrier
+        from h3_ui.soundstage import effect_depth, effect_normal, effect_regions
+
+        self.runtime.script_dir = Path.cwd()
+        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
+        self.ok(self.client.post(f"{API}/project/video/draw", params=NAME))
+        self.assertIsNone(self.wait()["error"])
+        self.export.deps.generation_services = lambda: self._depth_services(self.runtime.output_dir)
+        overlap = Barrier(2, timeout=5)
+
+        def geometry(folder, depths, normals, *args, **kwargs):
+            self.assertEqual(len(depths), 2)
+            self.assertEqual(len(normals), 2)
+            overlap.wait()
+            return 2, 2
+
+        def masks(requests, *args, **kwargs):
+            self.assertTrue(kwargs["verify_masks"])
+            overlap.wait()
+            return [[] for _ in requests]
+
+        url = f"{API}/project/video/effects/generate-all"
+        with (
+            patch.object(effect_depth, "_h3_serve_depth_ready", return_value=True),
+            patch.object(effect_normal, "_h3_serve_normal_ready", return_value=True),
+            patch.object(effect_regions, "_h3_serve_sam31_available", return_value=Path("sam")),
+            patch.object(effect_regions, "prepare"),
+            patch.object(effect_regions, "segment_stills", side_effect=masks) as segment,
+            patch.object(effect_depth, "ensure_stills_depth_and_normal", side_effect=geometry) as maps,
+        ):
+            started = self.ok(self.client.post(url, params=NAME, json={"verify_masks": True}))
+            self.assertEqual(started["video_run"]["kind"], "generate_vfx")
+            self.assertIsNone(self.wait()["error"])
+            maps.assert_called_once()
+            segment.assert_called_once()
+            overlap = Barrier(1)
+            with patch.object(effect_depth, "missing_stills", return_value=[]), patch.object(
+                effect_normal, "missing_stills", return_value=[]
+            ):
+                self.ok(self.client.post(url, params=NAME, json={"verify_masks": True}))
+                self.assertIsNone(self.wait()["error"])
+                maps.assert_called_once()
+                self.assertEqual(segment.call_count, 2)
+            maps.side_effect = None
+            maps.return_value = (0, 0)
+            self.ok(self.client.post(url, params=NAME, json={"verify_masks": True}))
+            self.assertIn("Still missing 2 depth maps and 2 normal maps", self.wait()["error"])
+
+    def test_generate_all_vfx_fallback_finishes_geometry_before_sam(self):
+        from h3_ui.soundstage import effect_regions
+
+        self.runtime.script_dir = Path.cwd()
+        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
+        self.ok(self.client.post(f"{API}/project/video/draw", params=NAME))
+        self.assertIsNone(self.wait()["error"])
+        self.export.deps.generation_services = lambda: self._depth_services(self.runtime.output_dir)
+
+        def masks(requests, *args, **kwargs):
+            from h3_ui.soundstage import effect_depth, effect_normal
+            requests = list(requests)
+            folder = requests[0][0].parent
+            images = [path.name for path, *_ in requests]
+            self.assertFalse(effect_depth.missing_stills(folder, images, settings["depth_model"]))
+            self.assertFalse(effect_normal.missing_stills(folder, images, settings["normal_model"]))
+            return [[] for _ in requests]
+
+        settings = self.project()["video"]
+        with (
+            patch.object(effect_regions, "_h3_serve_sam31_available", return_value=None),
+            patch.object(effect_regions, "prepare"),
+            patch.object(effect_regions, "segment_stills", side_effect=masks) as segment,
+        ):
+            self.ok(self.client.post(f"{API}/project/video/effects/generate-all", params=NAME))
+            self.assertIsNone(self.wait()["error"])
+            segment.assert_called_once()
+        video = self.project()["video"]
+        self.assertEqual((video["depth_missing"], video["normal_missing"]), (0, 0))
+
     def test_depth_and_normal_are_on_demand_not_auto_generated(self):
         from PIL import Image
         from h3_ui.soundstage import effect_depth, effect_regions, effects_pass

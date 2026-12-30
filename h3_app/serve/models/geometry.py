@@ -9,7 +9,7 @@ serialization, `model.to(device) -> model.to("cpu")` thrashing, and temp PNG rou
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
 import io
 import math
@@ -27,6 +27,7 @@ from h3_app.serve.models._common import (
     cuda_sync_and_empty_cache,
     offload_module_to_pinned_cpu,
     restore_module_to_device,
+    vision_stream,
 )
 
 DEFAULT_DEPTH_PRO2_MODEL_ID = "apple/DepthPro2-L"
@@ -65,9 +66,9 @@ def encode_depthpro2_artifacts(
         valid_inv = inv[valid_mask]
         valid_z = np.clip(depth_arr[valid_mask], 0.1, 150.0)
         inv_min = 0.0
-        inv_max = float(max(float(np.percentile(valid_inv, 99.5)), 1e-3))
+        inv_max = float(max(float(np.percentile(valid_inv, 99.5, overwrite_input=True)), 1e-3))
         z_p10, z_p25, z_p50, z_p75, z_p90 = [
-            float(v) for v in np.percentile(valid_z, (10.0, 25.0, 50.0, 75.0, 90.0))
+            float(v) for v in np.percentile(valid_z, (10.0, 25.0, 50.0, 75.0, 90.0), overwrite_input=True)
         ]
     else:
         inv_min, inv_max = 0.0, 1.0
@@ -202,8 +203,11 @@ def encode_moge_normal_artifacts(
         raise ValueError(f"Expected (H, W, 3) normal map, got {arr.shape}")
     height, width = int(arr.shape[0]), int(arr.shape[1])
 
-    finite = np.isfinite(arr).all(axis=-1)
-    norms = np.linalg.norm(np.where(finite[..., None], arr, 0.0), axis=-1)
+    # Contiguous planes avoid repeated reductions across interleaved channels.
+    x, y, z = arr.transpose(2, 0, 1).copy()
+    finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
+    x[~finite] = y[~finite] = z[~finite] = 0.0
+    norms = np.sqrt(x * x + y * y + z * z)
     valid = finite & (norms > 1e-4)
     if mask_np is not None:
         mask_arr = np.asarray(mask_np)
@@ -213,20 +217,23 @@ def encode_moge_normal_artifacts(
             else:
                 valid = valid & (mask_arr.astype(bool))
 
-    safe_norms = np.where(valid, norms, 1.0)[..., None]
-    raw_unit = np.where(valid[..., None], arr / safe_norms, np.array([0.0, 0.0, -1.0], dtype=np.float32))
-    clamped = raw_unit.copy()
-    clamped[..., 2] = np.minimum(clamped[..., 2], 0.0)
-    clamped_norms = np.linalg.norm(clamped, axis=-1)
-    ok_clamped = valid & (clamped_norms > 1e-4)
-    safe_clamped = np.where(ok_clamped, clamped_norms, 1.0)[..., None]
-    unit = np.where(ok_clamped[..., None], clamped / safe_clamped, np.array([0.0, 0.0, -1.0], dtype=np.float32))
-
-    r_ch = np.rint(np.clip(unit[..., 0] * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
-    g_ch = np.rint(np.clip(unit[..., 1] * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
-    b_ch = np.rint(np.clip(-unit[..., 2], 0.0, 1.0) * 255.0).astype(np.uint8)
-    a_ch = np.where(valid, 255, 0).astype(np.uint8)
-    png_image = Image.fromarray(np.stack((r_ch, g_ch, b_ch, a_ch), axis=-1), mode="RGBA")
+    # Keep both normalization passes and preserve alpha for collapsed normals.
+    norms[~valid] = 1.0
+    x /= norms
+    y /= norms
+    z /= norms
+    np.minimum(z, 0.0, out=z)
+    norms = np.sqrt(x * x + y * y + z * z)
+    fallback = ~(valid & (norms > 1e-4))
+    norms[fallback] = 1.0
+    x[fallback] = y[fallback] = 0.0
+    z[fallback] = -1.0
+    rgba = np.empty((height, width, 4), dtype=np.uint8)
+    for i, component in enumerate((x, y)):
+        rgba[..., i] = np.rint(np.clip(component / norms * 0.5 + 0.5, 0.0, 1.0) * 255.0)
+    rgba[..., 2] = np.rint(np.clip(-z / norms, 0.0, 1.0) * 255.0)
+    rgba[..., 3] = valid.astype(np.uint8) * 255
+    png_image = Image.fromarray(rgba, mode="RGBA")
 
     valid_fraction = float(valid.mean()) if height * width > 0 else 0.0
     meta = {
@@ -241,8 +248,13 @@ def encode_moge_normal_artifacts(
 
 def _image_to_png_b64(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=4)
+    img.save(buf, format="PNG", compress_level=1)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _encode_artifact(encoder: Callable, *args: Any) -> dict[str, Any]:
+    image, meta = encoder(*args)
+    return {"png_base64": _image_to_png_b64(image), "meta": meta}
 
 
 def _load_rgb_array(source: Path | bytes) -> np.ndarray:
@@ -286,6 +298,7 @@ class _BaseGeometryRunner:
         self.preset = preset
         self.model_id = model_id
         self.device = device
+        self._stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._sleeping = False
@@ -417,8 +430,10 @@ class DepthPro2Runner(_BaseGeometryRunner):
             precision=prec,
         )
         with PinnedBulkLoader(dev) as bulk:
-            state_dict = bulk.load_file(main_file)
-            fov_state = bulk.load_file(fov_file)
+            _, main_header, _ = bulk.read_header(main_file)
+            _, fov_header, _ = bulk.read_header(fov_file)
+            state_dict, _ = bulk.load_tensors_to_device(main_file, list(main_header))
+            fov_state, _ = bulk.load_tensors_to_device(fov_file, list(fov_header))
         state_dict.update({f"fov.{k}": v for k, v in fov_state.items()})
         model.load_state_dict(state_dict, strict=True)
         model.to(dev).eval()
@@ -445,8 +460,9 @@ class DepthPro2Runner(_BaseGeometryRunner):
         with self._state_lock:
             self._active_requests += 1
         try:
-            raw_preds: list[tuple[np.ndarray, np.ndarray, float]] = []
-            with self._lock:
+            pending = []
+            # Release the inference lock before waiting for the last CPU encodes.
+            with ThreadPoolExecutor(max_workers=min(4, len(rgb_list))) as pool, self._lock, vision_stream(self._stream):
                 if self._sleeping:
                     raise RuntimeError("DepthPro2Runner is sleeping; wake_up() before inference")
                 for rgb_np in rgb_list:
@@ -468,16 +484,13 @@ class DepthPro2Runner(_BaseGeometryRunner):
                         if focal_t is not None
                         else float(max(rgb_np.shape[0], rgb_np.shape[1]) * 1.1)
                     )
-                    raw_preds.append((depth_np, rgb_np, f_px))
+                    pending.append(pool.submit(
+                        _encode_artifact, encode_depthpro2_artifacts, depth_np, rgb_np, f_px, eff_preset,
+                    ))
                 with self._state_lock:
-                    self._processed_images += len(raw_preds)
+                    self._processed_images += len(pending)
 
-            def _encode_one(item: tuple[np.ndarray, np.ndarray, float]) -> dict[str, Any]:
-                d_np, r_np, fp = item
-                png_img, meta = encode_depthpro2_artifacts(d_np, r_np, fp, eff_preset)
-                return {"png_base64": _image_to_png_b64(png_img), "meta": meta}
-
-            return {"depth_maps": _map_parallel(raw_preds, _encode_one)}
+            return {"depth_maps": [job.result() for job in pending]}
         finally:
             with self._state_lock:
                 self._active_requests = max(0, self._active_requests - 1)
@@ -559,8 +572,8 @@ class MoGe3Runner(_BaseGeometryRunner):
         for idx, arr in enumerate(rgb_list):
             size_groups.setdefault((int(arr.shape[0]), int(arr.shape[1])), []).append(idx)
 
-        raw_depth: list[tuple[np.ndarray, np.ndarray, float] | None] = [None] * len(rgb_list)
-        raw_normal: list[tuple[np.ndarray, np.ndarray | None] | None] = [None] * len(rgb_list)
+        depth_jobs: dict[int, Future] = {}
+        normal_jobs: dict[int, Future] = {}
 
         use_fp16 = self.device.type == "cuda"
         can_direct_forward = hasattr(self.model, "num_tokens_range") and callable(getattr(self.model, "forward", None))
@@ -570,7 +583,8 @@ class MoGe3Runner(_BaseGeometryRunner):
         with self._state_lock:
             self._active_requests += 1
         try:
-            with self._lock:
+            workers = min(4, len(rgb_list) * (want_depth + want_normal))
+            with ThreadPoolExecutor(max_workers=workers) as pool, self._lock, vision_stream(self._stream):
                 if self._sleeping:
                     raise RuntimeError("MoGe3Runner is sleeping; wake_up() before inference")
                 for (_h, _w), indices in size_groups.items():
@@ -646,34 +660,26 @@ class MoGe3Runner(_BaseGeometryRunner):
                                         fy = float(k_mat[1, 1]) * h_i
                                         if math.isfinite(fx) and math.isfinite(fy) and fx > 1.0 and fy > 1.0:
                                             f_px = 0.5 * (fx + fy)
-                                raw_depth[orig_idx] = (d_np, rgb_np, f_px)
+                                depth_jobs[orig_idx] = pool.submit(
+                                    _encode_artifact, encode_depthpro2_artifacts, d_np, rgb_np, f_px, eff_preset,
+                                )
                             if want_normal:
                                 if normal_b is None:
                                     raise RuntimeError("MoGe-3 produced no surface normal output.")
                                 n_np = normal_b[local_i].detach().float().cpu().numpy()
                                 m_np = mask_b[local_i].detach().float().cpu().numpy() if mask_b is not None else None
-                                raw_normal[orig_idx] = (n_np, m_np)
+                                normal_jobs[orig_idx] = pool.submit(
+                                    _encode_artifact, encode_moge_normal_artifacts, n_np, m_np, eff_preset,
+                                )
                         pos += cur
                 with self._state_lock:
                     self._processed_images += len(rgb_list)
 
             result: dict[str, Any] = {}
             if want_depth:
-                def _enc_d(item: tuple[np.ndarray, np.ndarray, float] | None) -> dict[str, Any]:
-                    assert item is not None
-                    png_img, meta = encode_depthpro2_artifacts(item[0], item[1], item[2], eff_preset)
-                    return {"png_base64": _image_to_png_b64(png_img), "meta": meta}
-
-                result["depth_maps"] = _map_parallel(raw_depth, _enc_d)
-
+                result["depth_maps"] = [depth_jobs[i].result() for i in range(len(rgb_list))]
             if want_normal:
-                def _enc_n(item: tuple[np.ndarray, np.ndarray | None] | None) -> dict[str, Any]:
-                    assert item is not None
-                    png_img, meta = encode_moge_normal_artifacts(item[0], item[1], eff_preset)
-                    return {"png_base64": _image_to_png_b64(png_img), "meta": meta}
-
-                result["normal_maps"] = _map_parallel(raw_normal, _enc_n)
-
+                result["normal_maps"] = [normal_jobs[i].result() for i in range(len(rgb_list))]
             return result
         finally:
             with self._state_lock:

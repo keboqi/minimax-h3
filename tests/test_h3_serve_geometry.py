@@ -93,6 +93,16 @@ class _DummyMoGe3Module(torch.nn.Module):
 
 
 class TestGeometryH3Serve(unittest.TestCase):
+    def test_normal_encoding_preserves_validity_and_input(self) -> None:
+        normals = np.array([[[np.nan, 0, 0], [0, 0, 1], [3, 4, 5], [1, 0, 0]]], dtype=np.float32)
+        original = normals.copy()
+        image, meta = encode_moge_normal_artifacts(normals, np.array([[1., 1., 1., 0.5]]), "test")
+        np.testing.assert_array_equal(normals, original)
+        np.testing.assert_array_equal(np.asarray(image), [[
+            [128, 128, 255, 0], [128, 128, 255, 255], [204, 230, 0, 255], [128, 128, 255, 0],
+        ]])
+        self.assertEqual(meta["valid_fraction"], 0.5)
+
     def test_artifact_encoders_and_registry(self) -> None:
         rgb = np.full((24, 32, 3), 128, dtype=np.uint8)
         depth = np.linspace(1.0, 12.0, 24 * 32, dtype=np.float32).reshape(24, 32)
