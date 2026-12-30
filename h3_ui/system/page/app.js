@@ -85,6 +85,9 @@
 
   const app = {
     tab: "runtime",
+    runtimeTier: "h3_serve",
+    servingSubtab: "speech",
+    modelsSubtab: "models",
     backend: null,
     serve: null,
     serveBusy: false,
@@ -218,9 +221,125 @@
     return ordered;
   };
 
+  const computeVramSegments = () => {
+    const b = app.backend || {};
+    const vram = b.vram;
+    const total = vram && vram.total_gib > 0 ? Number(vram.total_gib) : 0;
+    const used = vram && vram.used_gib !== null ? Math.max(0, Number(vram.used_gib)) : 0;
+    if (!total) return {total: 0, used: 0, free: 0, serveGib: 0, telaGib: 0, comfyGib: 0, pct: () => 0};
+    const serveReadyMib = (app.serve?.loaded_models || [])
+      .filter((m) => m.state === "ready")
+      .reduce((acc, m) => acc + (Number(m.footprint_mib) || 0), 0);
+    const serveGib = Math.min(used, serveReadyMib / 1024);
+    const remainder = Math.max(0, used - serveGib);
+    const telaActive = Boolean(app.tela?.running && app.tela?.vram_loaded);
+    const telaGib = telaActive ? remainder : 0;
+    const comfyGib = telaActive ? 0 : remainder;
+    const free = vram.free_gib !== null ? Math.max(0, Number(vram.free_gib)) : Math.max(0, total - used);
+    const pct = (gib) => Math.min(100, Math.max(0, (gib / total) * 100));
+    return {total, used, free, serveGib, telaGib, comfyGib, telaActive, pct};
+  };
+
+  const renderGpuCommandStrip = () => {
+    const body = $("gpu-command-body");
+    if (!body) return;
+    const b = app.backend;
+    if (!b) return;
+    const isStudioLike = b.mode === "studio" || b.mode === "local_studio";
+    const isWorkshopGpu = b.mode === "workshop" && Boolean(b.can_unload_vram);
+
+    if (b.mode === "workshop" && !isWorkshopGpu) {
+      body.replaceChildren(
+        h("div", {class: "callout warn", role: "status"},
+          h("div", {class: "row tight"},
+            h("span", {class: "pill warn", text: "CPU Workshop"}),
+            h("strong", {text: "No local GPU backend attached"})),
+          h("p", {class: "small", text: "ComfyUI, Tela, and h3-serve GPU workers are disabled. All UI pages, Media library, Models manager, prompt writers, project transfer, and hosted APIs remain available."})));
+      return;
+    }
+
+    if (b.mode === "attention") {
+      body.replaceChildren(
+        h("div", {class: "callout fail", role: "alert"},
+          h("strong", {text: "Backend needs attention"}),
+          h("p", {class: "mono small", text: b.message || "Backend unavailable."})));
+      return;
+    }
+
+    const segs = computeVramSegments();
+    const t = app.tela || {};
+    const leaseNote = b.mode === "studio"
+      ? (t.running && t.vram_loaded
+        ? "Tela holds active VRAM · Exclusive ComfyUI handoff"
+        : "ComfyUI ↔ Tela exclusive handoff · h3-serve capacity reclaim")
+      : (isWorkshopGpu ? "Workshop Local GPU Assist" : "Local GPU workers · ComfyUI detached");
+
+    const nodes = [
+      h("div", {class: "gpu-cmd-head"},
+        h("div", {class: "row tight"},
+          h("span", {class: "pill", text: b.status_label || "Ready"}),
+          h("strong", {class: "gpu-cmd-title", text: b.gpu || b.headline || "GPU ready"}),
+          h("span", {class: "small muted", text: leaseNote})),
+        segs.total > 0 && b.vram?.used_gib !== null
+          ? h("div", {class: "gpu-cmd-readout mono"},
+            h("span", {class: "gpu-cmd-num", text: segs.used.toFixed(1)}),
+            h("span", {class: "small muted", text: `/ ${segs.total.toFixed(1)} GiB`}),
+            h("span", {class: "gpu-cmd-free", text: `${segs.free.toFixed(1)} GiB free`}))
+          : (segs.total > 0
+            ? h("span", {class: "mono small muted", text: `${segs.total.toFixed(1)} GiB total VRAM`})
+            : null)),
+    ];
+
+    if (segs.total > 0 && b.vram?.used_gib !== null) {
+      const telaW = segs.pct(segs.telaGib);
+      const serveW = segs.pct(segs.serveGib);
+      const comfyW = segs.pct(segs.comfyGib);
+      nodes.push(
+        h("div", {class: "vram-command-bar", role: "img", "aria-label": `VRAM allocation: ${segs.used.toFixed(1)} of ${segs.total.toFixed(1)} GiB used`},
+          h("div", {class: "vram-seg seg-tela", style: `width: ${telaW.toFixed(1)}%`}),
+          h("div", {class: "vram-seg seg-serve", style: `width: ${serveW.toFixed(1)}%`}),
+          h("div", {class: "vram-seg seg-comfy", style: `width: ${comfyW.toFixed(1)}%`})),
+        h("div", {class: "vram-legend"},
+          h("div", {class: "vram-legend-items"},
+            h("span", {class: "vram-legend-item"},
+              h("span", {class: "vram-swatch sw-tela", "aria-hidden": "true"}),
+              "Tela ",
+              h("strong", {class: "mono", text: segs.telaActive ? `${segs.telaGib.toFixed(1)} GiB` : "Idle"})),
+            h("span", {class: "vram-legend-item"},
+              h("span", {class: "vram-swatch sw-serve", "aria-hidden": "true"}),
+              "h3-serve ",
+              h("strong", {class: "mono", text: `${segs.serveGib.toFixed(1)} GiB`})),
+            h("span", {class: "vram-legend-item"},
+              h("span", {class: "vram-swatch sw-comfy", "aria-hidden": "true"}),
+              "ComfyUI / Torch ",
+              h("strong", {class: "mono", text: `${segs.comfyGib.toFixed(1)} GiB`}))),
+          h("span", {class: "mono small muted", text: `${b.vram.used_pct ?? Math.round((segs.used / segs.total) * 100)}% allocated`})));
+    }
+    body.replaceChildren(...nodes);
+  };
+
+  const renderMaintenanceDiagnostics = () => {
+    const dl = $("maint-diag-list");
+    if (!dl) return;
+    const b = app.backend || {};
+    const s = app.serve || {};
+    const t = app.tela || {};
+    const m = app.models || {};
+    const rows = [
+      ["Runtime mode", b.status_label || "—"],
+      ["h3-serve runners", s.runner_count != null ? `${s.runner_count} registered · ${s.state_label || "Standby"}` : "—"],
+      ["Tela routing", t.mode_label ? `${t.mode_label} · ${t.state_label || "Standby"}` : "—"],
+      ["Local checkpoints", app.models ? `${m.present_count ?? 0} / ${m.total_count ?? 0} local` : "—"],
+      ["Saved projects", app.projects ? `${app.projects.projects.length} on this server` : "—"],
+    ];
+    dl.replaceChildren(...rows.map(([k, v]) =>
+      h("div", {class: "diag-row"},
+        h("dt", {text: k}),
+        h("dd", {class: "mono", text: v}))));
+  };
+
   const renderHeroAndTiles = () => {
     const b = app.backend || {};
-    const d = app.drama3 || {};
     const m = app.models || {};
     const pCount = app.projects?.projects.length;
 
@@ -235,25 +354,26 @@
     $("open-comfy-link").hidden = !b.can_open_comfyui;
     $("open-comfy-disabled").hidden = Boolean(b.can_open_comfyui);
 
-    // Tile 1: Runtime (rail summary + compact badge)
+    // Rail mode tag & ComfyUI heartbeat
+    const modeTag = $("rail-mode-tag");
+    if (modeTag) {
+      modeTag.textContent = b.mode === "studio" ? "Studio" : b.mode === "local_studio" ? "Local GPU" : b.mode === "workshop" ? "CPU" : b.mode ? "Alert" : "—";
+    }
     const rVal = $("tile-runtime-val");
-    rVal.textContent = b.mode === "studio"
-      ? "Connected"
-      : b.mode === "local_studio"
-        ? "Local Studio"
-        : isWorkshopGpu
-          ? "Workshop · Local GPU"
-          : b.mode === "workshop" ? "CPU Workshop" : b.mode ? "Unavailable" : "—";
-    rVal.className = isStudioLike || isWorkshopGpu ? "ink" : b.mode === "workshop" ? "warn" : b.mode ? "fail" : "";
-    $("tile-runtime-sub").textContent = b.mode === "studio"
-      ? (b.gpu || "GPU worker ready")
-      : b.mode === "local_studio"
-        ? (b.gpu ? `${b.gpu} · No ComfyUI` : "Local GPU workers · No ComfyUI")
-        : isWorkshopGpu
-          ? (b.headline || "Local GPU assist enabled")
-          : b.mode === "workshop"
-            ? "No GPU backend"
-            : b.mode ? "Backend check failed" : "";
+    const rDot = $("hb-dot-comfy");
+    if (rVal) {
+      rVal.textContent = b.mode === "studio"
+        ? "Connected"
+        : b.mode === "local_studio"
+          ? "Detached"
+          : isWorkshopGpu
+            ? "Local GPU"
+            : b.mode === "workshop" ? "Disabled" : b.mode ? "Alert" : "—";
+      rVal.className = `hb-val mono ${b.mode === "studio" ? "info" : b.mode === "workshop" ? "warn" : b.mode === "attention" ? "fail" : ""}`.trim();
+    }
+    if (rDot) {
+      rDot.className = `hb-dot ${b.mode === "studio" ? "info" : b.mode === "workshop" ? "warn" : b.mode === "attention" ? "fail" : ""}`.trim();
+    }
 
     const gpuBadge = $("rail-runtime-badge");
     if (gpuBadge) {
@@ -269,14 +389,19 @@
       gpuBadge.textContent = shortGpu;
     }
 
-    // Tile 2: VRAM (inline topbar meter)
+    // Inline topbar VRAM meter (segmented when breakdown available)
     const vram = b.vram;
     const vramWrap = $("vram-meter-wrap");
     if (isStudioLike && vram && vram.used_gib !== null) {
       if (vramWrap) vramWrap.hidden = false;
       $("tile-vram-val").textContent = `${vram.used_gib.toFixed(1)} / ${vram.total_gib.toFixed(1)} GiB used`;
       $("tile-vram-track").hidden = false;
-      $("tile-vram-bar").style.width = `${Math.min(100, Math.max(0, vram.used_pct || 0))}%`;
+      const segs = computeVramSegments();
+      const hasSplit = segs.serveGib > 0 || segs.telaGib > 0;
+      if ($("topbar-seg-tela")) $("topbar-seg-tela").style.width = hasSplit ? `${segs.pct(segs.telaGib).toFixed(1)}%` : "0%";
+      if ($("topbar-seg-serve")) $("topbar-seg-serve").style.width = hasSplit ? `${segs.pct(segs.serveGib).toFixed(1)}%` : "0%";
+      if ($("topbar-seg-comfy")) $("topbar-seg-comfy").style.width = hasSplit ? `${segs.pct(segs.comfyGib).toFixed(1)}%` : "0%";
+      $("tile-vram-bar").style.width = hasSplit ? "0%" : `${Math.min(100, Math.max(0, vram.used_pct || 0))}%`;
       $("tile-vram-sub").textContent = `${vram.free_gib.toFixed(1)} GiB free`;
     } else if (isStudioLike && vram) {
       if (vramWrap) vramWrap.hidden = false;
@@ -290,42 +415,10 @@
       $("tile-vram-sub").textContent = isWorkshopGpu ? "On-demand VRAM" : b.mode === "workshop" ? "CPU mode active" : b.mode ? "VRAM stats unavailable" : "";
     }
 
-    // Tile 3: Drama 3 serving (rail summary)
-    $("tile-drama-val").textContent = d.backend_label || "—";
-    $("tile-drama-sub").textContent = [
-      d.model_label,
-      d.show_comfy_experts ? `experts ${d.comfy_experts}` : "",
-    ].filter(Boolean).join(" · ");
-
-    // Topbar active services summary
-    const svcEl = $("topbar-services");
-    if (svcEl) {
-      const l = app.llm || {};
-      const s = app.serve || {};
-      const t = app.tela || {};
-      const bsState = l.basalt_status?.state;
-      const llmText = l.provider === "basalt"
-        ? `Basalt ${bsState === "awake" ? "Awake" : bsState === "asleep" ? "Asleep" : "Standby"}`
-        : (l.provider_label || "");
-      const serveText = s.state === "running"
-        ? `h3-serve (${s.ready_count || 0} ready)`
-        : (s.state === "sleeping" ? "h3-serve (Sleeping)" : (s.state === "remote" ? "h3-serve (Remote)" : ""));
-      const telaText = t.running
-        ? (t.vram_loaded || t.jobs_in_progress > 0 ? "Tela (VRAM)" : "Tela (Idle)")
-        : "";
-      const svcText = [serveText, telaText, llmText, d.backend_label].filter(Boolean).join(" · ");
-      svcEl.hidden = !svcText;
-      svcEl.textContent = svcText;
-    }
-
+    renderGpuCommandStrip();
     renderRuntimeOverview();
-
-    // Tile 4: Local readiness (rail summary)
-    $("tile-ready-val").textContent = app.models ? `${m.present_count} / ${m.total_count} local` : "—";
-    $("tile-ready-sub").textContent = [
-      pCount === undefined ? "" : `${pCount} saved project${pCount === 1 ? "" : "s"}`,
-      app.models ? `${m.missing_count} on demand` : "",
-    ].filter(Boolean).join(" · ");
+    renderWorkersInspector();
+    renderMaintenanceDiagnostics();
 
     // Tab counts & active jobs jump pill
     const jCounts = app.jobs?.counts;
@@ -342,8 +435,118 @@
     $("tab-projects-count").textContent = pCount ?? "";
     $("tab-models-count").hidden = !app.models;
     $("tab-models-count").textContent = app.models ? `${m.present_count}/${m.total_count}` : "";
+    const qcEnabled = Boolean(app.decision?.enabled);
     const qcBadge = $("rail-qc-badge");
-    if (qcBadge) qcBadge.hidden = !app.decision?.enabled;
+    if (qcBadge) qcBadge.hidden = !qcEnabled;
+    const subQcBadge = $("subtab-qc-badge");
+    if (subQcBadge) subQcBadge.hidden = !qcEnabled;
+  };
+
+  const selectRuntimeTier = (tier) => {
+    app.runtimeTier = tier;
+    const tabWrap = $("runtime-tier-tabs");
+    if (tabWrap) {
+      for (const btn of tabWrap.querySelectorAll("button[data-tier]")) {
+        btn.setAttribute("aria-selected", String(btn.dataset.tier === tier));
+      }
+    }
+    const map = {
+      h3_serve: "serve-runtime-panel",
+      tela: "tela-runtime-panel",
+      comfyui: "comfy-runtime-panel",
+      workers: "workers-runtime-panel",
+    };
+    for (const [key, panelId] of Object.entries(map)) {
+      const el = $(panelId);
+      if (el) el.hidden = key !== tier;
+    }
+    queueFit();
+  };
+
+  const renderWorkersInspector = () => {
+    const b = app.backend || {};
+    const l = app.llm || {};
+    const bs = l.basalt_status || {};
+    const st = bs.state || "stopped";
+
+    const pill = $("workers-basalt-pill");
+    if (pill) {
+      const variant = st === "awake" || st === "remote" ? "" : (st === "asleep" || st === "starting" ? "warn" : (st === "unreachable" ? "fail" : "muted-pill"));
+      const stateLabels = {
+        awake: "Awake (VRAM)",
+        asleep: "Asleep (RAM)",
+        starting: "Starting…",
+        remote: "Remote ready",
+        unreachable: "Unreachable",
+        stopped: "Stopped",
+      };
+      setPill(pill, variant, stateLabels[st] || st);
+    }
+    const meta = $("workers-basalt-meta");
+    if (meta) {
+      const bits = [
+        bs.is_remote ? bs.base_url : `port ${l.basalt_port || 8095}`,
+        l.basalt_model || "Qwen4-35B-A3B NVFP4",
+        l.provider === "basalt" ? "Active Global LLM" : `Global LLM: ${l.provider_label || "Cloud"}`,
+      ].filter(Boolean);
+      meta.textContent = bits.join(" · ");
+    }
+    const disabled = app.basaltBusy || Boolean(bs.cpu_only && !bs.is_remote);
+    if ($("workers-basalt-wake")) $("workers-basalt-wake").disabled = disabled || st === "awake";
+    if ($("workers-basalt-sleep")) $("workers-basalt-sleep").disabled = disabled || st === "stopped" || st === "asleep";
+    if ($("workers-basalt-stop")) $("workers-basalt-stop").disabled = disabled || st === "stopped" || Boolean(bs.is_remote);
+
+    const cloudNote = $("workers-cloud-note");
+    if (cloudNote) {
+      const residentWhileCloud = Boolean(l.provider && l.provider !== "basalt" && ["awake", "asleep", "starting"].includes(st));
+      cloudNote.hidden = !residentWhileCloud;
+      if (residentWhileCloud) {
+        cloudNote.textContent = `Global LLM is set to ${l.provider_label || l.provider}, while local Basalt is still ${st}. Use Sleep or Stop above to release it explicitly.`;
+      }
+    }
+
+    const listEl = $("workers-slots-list");
+    if (listEl) {
+      const labels = {
+        vidu_s3: ["Vidu S3 Avatar Worker", "Audio-driven character animation (Mini / Pro)"],
+        lip_sync: ["Lip-Sync Worker", "MuseTalk / LatentSync / TBDub runtime"],
+        dub_tools: ["Dubbing DSP Worker", "Audio separation & forced alignment"],
+      };
+      const entries = Object.entries(b.workers || {});
+      if (entries.length) {
+        listEl.replaceChildren(...entries.map(([key, wState]) => {
+          const [title, desc] = labels[key] || [key, "Dedicated local worker"];
+          const isActive = ["running", "busy"].includes(wState);
+          const isIdle = wState === "idle";
+          const pillCls = isActive ? "pill" : (isIdle ? "pill info" : "pill muted-pill");
+          return h("div", {class: "serve-model-row"},
+            h("div", {class: "row tight"},
+              h("span", {class: pillCls, text: String(wState || "stopped")}),
+              h("div", {class: "stack-0"},
+                h("strong", {class: "small-title", text: title}),
+                h("span", {class: "small muted", text: desc}))),
+            h("span", {class: "mono small muted", text: key}));
+        }));
+      } else {
+        listEl.replaceChildren(
+          h("div", {class: "callout soft small"}, "No dedicated local worker slots reported yet. Workers start on demand for Avatar, Lip-Sync, and Dubbing."));
+      }
+    }
+
+    // Update heartbeat row for Workers
+    const wVal = $("tile-workers-val");
+    const wDot = $("hb-dot-workers");
+    const workers = Object.entries(b.workers || {});
+    const activeCount = workers.filter(([, s]) => ["running", "busy"].includes(s)).length;
+    if (wVal) {
+      wVal.textContent = b.mode === "workshop"
+        ? "CPU"
+        : (activeCount > 0 ? `${activeCount} active` : (st === "awake" ? "Basalt On" : (st === "asleep" ? "Asleep" : "Standby")));
+      wVal.className = `hb-val mono ${activeCount > 0 || st === "awake" ? "ink" : (st === "asleep" ? "warn" : "")}`.trim();
+    }
+    if (wDot) {
+      wDot.className = `hb-dot ${activeCount > 0 || st === "awake" ? "ok" : (st === "asleep" ? "warn" : "")}`.trim();
+    }
   };
 
   const serveAction = (route, body = {}, busyText = "Updating h3-serve…") => guard(async () => {
@@ -429,17 +632,15 @@
     }
 
     const tileVal = $("tile-tela-val");
-    const tileSub = $("tile-tela-sub");
+    const tileDot = $("hb-dot-tela");
     if (tileVal) {
       tileVal.textContent = state === "running"
-        ? "Running"
-        : (state === "idle" ? "Idle" : (state === "bypassed" ? "ComfyUI" : (state === "disabled" ? "Disabled" : (state === "unavailable" ? "Unavailable" : "Standby"))));
-      tileVal.className = state === "running" || state === "idle" ? "ink" : (state === "disabled" || state === "bypassed" ? "warn" : "");
+        ? (t.vram_loaded ? "VRAM" : "Running")
+        : (state === "idle" ? "Idle" : (state === "bypassed" ? "ComfyUI" : (state === "disabled" ? "Disabled" : (state === "unavailable" ? "Unavail" : "Standby"))));
+      tileVal.className = `hb-val mono ${state === "running" || state === "idle" ? "tela" : (state === "disabled" || state === "bypassed" ? "warn" : "")}`.trim();
     }
-    if (tileSub) {
-      tileSub.textContent = t.running
-        ? (t.vram_loaded ? `VRAM · :${t.port || 8192}` : `Free · :${t.port || 8192}`)
-        : `${t.mode_label || "Auto"} · :${t.port || 8192}`;
+    if (tileDot) {
+      tileDot.className = `hb-dot ${state === "running" || state === "idle" ? "tela" : (state === "disabled" || state === "bypassed" ? "warn" : "")}`.trim();
     }
 
     const freeBtn = $("tela-free-btn");
@@ -590,13 +791,15 @@
     if (poolEp) poolEp.textContent = endpoint;
 
     const tileVal = $("tile-serve-val");
-    const tileSub = $("tile-serve-sub");
+    const tileDot = $("hb-dot-serve");
     if (tileVal) {
-      tileVal.textContent = state === "running" ? "Running" : (state === "sleeping" ? "Sleeping" : (state === "remote" ? "Remote" : (state === "disabled" ? "Disabled" : "Standby")));
-      tileVal.className = state === "running" || state === "remote" ? "ink" : (state === "sleeping" || state === "disabled" ? "warn" : (state === "unreachable" ? "fail" : ""));
+      tileVal.textContent = state === "running"
+        ? (loaded.length ? `${s.ready_count || 0}r·${s.sleeping_count || 0}s` : "Running")
+        : (state === "sleeping" ? "Sleeping" : (state === "remote" ? "Remote" : (state === "disabled" ? "Disabled" : "Standby")));
+      tileVal.className = `hb-val mono ${state === "running" || state === "remote" ? "ink" : (state === "sleeping" || state === "disabled" ? "warn" : (state === "unreachable" ? "fail" : ""))}`.trim();
     }
-    if (tileSub) {
-      tileSub.textContent = loaded.length ? `${s.ready_count || 0} ready · ${s.sleeping_count || 0} sleep` : endpoint;
+    if (tileDot) {
+      tileDot.className = `hb-dot ${state === "running" || state === "remote" ? "ok" : (state === "sleeping" || state === "disabled" ? "warn" : (state === "unreachable" ? "fail" : ""))}`.trim();
     }
 
     const canCtrl = Boolean(s.can_control) && !app.serveBusy;
@@ -746,16 +949,21 @@
     }
 
     // Capabilities grid
-    $("runtime-caps").replaceChildren(...(b.capabilities || []).map((cap) => {
-      const val = String(cap.value || "");
-      const lower = val.toLowerCase();
-      const dotClass = (!val || val === "—" || lower.includes("unavailable") || lower === "disabled")
-        ? "cap-dot off"
-        : (lower.includes("cpu only") ? "cap-dot warn" : "cap-dot");
-      return h("div", {class: "cap-item"},
-        h("dt", {}, h("span", {text: cap.label}), h("span", {class: dotClass, "aria-hidden": "true"})),
-        h("dd", {class: "mono", text: val}));
-    }));
+    const caps = b.capabilities || [];
+    const capsEl = $("runtime-caps");
+    if (capsEl) {
+      capsEl.parentElement.hidden = !caps.length;
+      capsEl.replaceChildren(...caps.map((cap) => {
+        const val = String(cap.value || "");
+        const lower = val.toLowerCase();
+        const dotClass = (!val || val === "—" || lower.includes("unavailable") || lower === "disabled")
+          ? "cap-dot off"
+          : (lower.includes("cpu only") ? "cap-dot warn" : "cap-dot");
+        return h("div", {class: "cap-item"},
+          h("dt", {}, h("span", {text: cap.label}), h("span", {class: dotClass, "aria-hidden": "true"})),
+          h("dd", {class: "mono", text: val}));
+      }));
+    }
 
     // Diagnostics & profiles
     const diagBody = $("diagnostics-body");
@@ -974,6 +1182,8 @@
     if (tpmBar) tpmBar.style.width = `${tpmLimit > 0 ? Math.min(100, Math.round((tpmUsed / tpmLimit) * 100)) : 0}%`;
     const qcBadge = $("rail-qc-badge");
     if (qcBadge) qcBadge.hidden = !d.enabled;
+    const subQcBadge = $("subtab-qc-badge");
+    if (subQcBadge) subQcBadge.hidden = !d.enabled;
   };
 
   const renderGemini = () => {
@@ -2191,6 +2401,21 @@
       $("models-summary-pill").textContent = `${m.present_count ?? 0} present locally${totalSizeTag} · ${m.missing_count ?? 0} downloads when used`;
     }
 
+    const kpiStrip = $("models-kpi-strip");
+    if (kpiStrip) {
+      kpiStrip.hidden = false;
+      $("models-stat-local").textContent = `${m.present_count ?? 0} / ${m.total_count ?? 0}`;
+      $("models-stat-size").textContent = m.total_bytes > 0
+        ? formatBytes(m.total_bytes) + (m.has_unmeasured ? "+" : "")
+        : "0 B";
+      $("models-stat-missing-label").textContent = managed ? "Missing / Incomplete" : "On-Demand";
+      $("models-stat-missing").textContent = managed
+        ? `${m.missing_count ?? 0} / ${m.incomplete_count ?? 0}`
+        : `${m.missing_count ?? 0}`;
+    }
+    const subModelsCount = $("models-subtab-count");
+    if (subModelsCount) subModelsCount.textContent = `${m.present_count ?? 0}/${m.total_count ?? 0}`;
+
     const measureBtn = $("models-measure");
     measureBtn.hidden = !managed;
     measureBtn.disabled = busy || !(m.items?.length > 0);
@@ -2724,6 +2949,8 @@
     const engines = app.engines;
     $("engines-grid").hidden = false;
     $("engines-heading").textContent = `Engine capabilities (${engines.length})`;
+    const subEngCount = $("engines-subtab-count");
+    if (subEngCount) subEngCount.textContent = String(engines.length);
 
     const rtCounts = {all: engines.length, h3_serve: 0, tela: 0, comfyui: 0, selfhost: 0, cloud: 0};
     for (const eng of engines) {
@@ -2788,16 +3015,48 @@
     if (box.textContent !== msg) box.textContent = msg;
   };
 
+  const switchServingSubtab = (subtab) => {
+    app.servingSubtab = subtab === "credentials" ? "credentials" : "speech";
+    const wrap = $("serving-subtabs");
+    if (wrap) {
+      for (const btn of wrap.querySelectorAll("button[data-subtab]")) {
+        btn.setAttribute("aria-selected", String(btn.dataset.subtab === app.servingSubtab));
+      }
+    }
+    if ($("serving-subpanel-speech")) $("serving-subpanel-speech").hidden = app.servingSubtab !== "speech";
+    if ($("panel-credentials")) $("panel-credentials").hidden = app.servingSubtab !== "credentials";
+    queueFit();
+  };
+
+  const switchModelsSubtab = (subtab) => {
+    app.modelsSubtab = subtab === "engines" ? "engines" : "models";
+    const wrap = $("models-subtabs");
+    if (wrap) {
+      for (const btn of wrap.querySelectorAll("button[data-subtab]")) {
+        btn.setAttribute("aria-selected", String(btn.dataset.subtab === app.modelsSubtab));
+      }
+    }
+    if ($("models-subpanel-models")) $("models-subpanel-models").hidden = app.modelsSubtab !== "models";
+    if ($("models-subpanel-engines")) $("models-subpanel-engines").hidden = app.modelsSubtab !== "engines";
+    queueFit();
+  };
+
   const switchTab = (tabId) => {
-    app.tab = tabId;
+    let targetTab = tabId;
+    if (tabId === "credentials") {
+      targetTab = "serving";
+      switchServingSubtab("credentials");
+    }
+    app.tab = targetTab;
     for (const button of $("section-tabs").querySelectorAll("button[data-tab]")) {
-      button.setAttribute("aria-selected", String(button.dataset.tab === tabId));
+      button.setAttribute("aria-selected", String(button.dataset.tab === targetTab));
     }
-    for (const id of ["runtime", "serving", "credentials", "jobs", "projects", "models", "maintenance"]) {
-      $(`panel-${id}`).hidden = id !== tabId;
+    for (const id of ["runtime", "serving", "jobs", "projects", "models", "maintenance"]) {
+      const panel = $(`panel-${id}`);
+      if (panel) panel.hidden = id !== targetTab;
     }
-    if (tabId === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
-    if (tabId === "jobs") loadSection("jobs");
+    if (targetTab === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
+    if (targetTab === "jobs") loadSection("jobs");
     scheduleJobsPoll(2000);
     queueFit();
   };
@@ -3257,8 +3516,42 @@
 
   const bind = () => {
     $("section-tabs").addEventListener("click", (event) => {
+      const jump = event.target.closest("button[data-jump-tier]");
+      if (jump) {
+        switchTab("runtime");
+        selectRuntimeTier(jump.dataset.jumpTier);
+        return;
+      }
       const button = event.target.closest("button[data-tab]");
       if (button) switchTab(button.dataset.tab);
+    });
+
+    $("topbar-vram-jump")?.addEventListener("click", () => switchTab("runtime"));
+
+    $("runtime-tier-tabs")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-tier]");
+      if (btn) selectRuntimeTier(btn.dataset.tier);
+    });
+
+    $("serving-subtabs")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-subtab]");
+      if (btn) switchServingSubtab(btn.dataset.subtab);
+    });
+
+    $("models-subtabs")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-subtab]");
+      if (btn) switchModelsSubtab(btn.dataset.subtab);
+    });
+
+    $("maint-goto-models")?.addEventListener("click", () => {
+      switchTab("models");
+      switchModelsSubtab("models");
+    });
+    $("maint-goto-projects")?.addEventListener("click", () => switchTab("projects"));
+    $("maint-goto-recovery")?.addEventListener("click", () => {
+      switchTab("jobs");
+      const det = $("jobs-recovery-details");
+      if (det) det.open = true;
     });
 
     $("refresh-backend").addEventListener("click", async () => {
@@ -3272,7 +3565,10 @@
     $("serve-sleep-btn")?.addEventListener("click", serveAction("/serve/sleep", {}, "Putting h3-serve models to sleep…"));
     $("serve-unload-btn")?.addEventListener("click", serveAction("/serve/unload", {}, "Unloading h3-serve models…"));
     $("serve-stop-btn")?.addEventListener("click", serveAction("/serve/stop", {}, "Stopping h3-serve daemon…"));
-    $("serve-goto-serving")?.addEventListener("click", () => switchTab("serving"));
+    $("serve-goto-serving")?.addEventListener("click", () => {
+      switchTab("serving");
+      switchServingSubtab("speech");
+    });
     $("tela-refresh")?.addEventListener("click", async () => {
       if (await loadSection("tela")) toast("Tela sidecar status refreshed.");
     });
@@ -3282,19 +3578,25 @@
       app.modelRuntimeFilter = "tela";
       app.familyFilter = "all";
       switchTab("models");
+      switchModelsSubtab("models");
       renderModels();
     });
-    $("selfhost-goto-llm")?.addEventListener("click", () => switchTab("serving"));
+    $("selfhost-goto-llm")?.addEventListener("click", () => {
+      switchTab("serving");
+      switchServingSubtab("speech");
+    });
     $("comfy-goto-models")?.addEventListener("click", () => {
       app.modelRuntimeFilter = "comfyui";
       app.familyFilter = "all";
       switchTab("models");
+      switchModelsSubtab("models");
       renderModels();
     });
     $("selfhost-goto-models")?.addEventListener("click", () => {
       app.modelRuntimeFilter = "selfhost";
       app.familyFilter = "all";
       switchTab("models");
+      switchModelsSubtab("models");
       renderModels();
     });
 
@@ -3360,6 +3662,7 @@
     const basaltAction = (route, busyText) => guard(async () => {
       app.basaltBusy = true;
       renderLlm();
+      renderWorkersInspector();
       toast(busyText);
       try {
         const data = await post(route, {});
@@ -3368,6 +3671,7 @@
       } finally {
         app.basaltBusy = false;
         renderLlm();
+        renderWorkersInspector();
         reloadSection("backend");
         queueFit();
       }
@@ -3375,6 +3679,9 @@
     $("llm-basalt-wake").addEventListener("click", basaltAction("/llm/basalt/wake", "Waking / loading Basalt…"));
     $("llm-basalt-sleep").addEventListener("click", basaltAction("/llm/basalt/sleep", "Putting Basalt to sleep…"));
     $("llm-basalt-stop").addEventListener("click", basaltAction("/llm/basalt/stop", "Stopping Basalt…"));
+    $("workers-basalt-wake")?.addEventListener("click", basaltAction("/llm/basalt/wake", "Waking / loading Basalt…"));
+    $("workers-basalt-sleep")?.addEventListener("click", basaltAction("/llm/basalt/sleep", "Putting Basalt to sleep…"));
+    $("workers-basalt-stop")?.addEventListener("click", basaltAction("/llm/basalt/stop", "Stopping Basalt…"));
 
     $("llm-openai-form").addEventListener("submit", (event) => {
       event.preventDefault();

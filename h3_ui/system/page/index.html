@@ -15,7 +15,7 @@
 </head>
 <body>
 
-<!-- Compact 52px Live Telemetry Top Bar -->
+<!-- Streamlined 50px Command Top Bar -->
 <header class="topbar" aria-label="System telemetry bar">
   <div class="topbar-left">
     <div class="brand">
@@ -33,20 +33,19 @@
     </span>
 
     <div class="vram-meter" id="vram-meter-wrap" aria-label="VRAM telemetry">
-      <div class="vram-meter-readout">
-        <div class="vram-meter-head mono">
-          <span class="vram-meter-label">VRAM</span>
-          <span class="vram-meter-val" id="tile-vram-val">—</span>
-        </div>
-        <div class="bar-track sm" id="tile-vram-track" aria-hidden="true" hidden>
-          <div class="bar-fill" id="tile-vram-bar"></div>
-        </div>
+      <button type="button" class="vram-meter-jump" id="topbar-vram-jump" title="Open Runtime &amp; GPU">
+        <span class="vram-meter-label">VRAM</span>
+        <span class="bar-track sm vram-seg-track" id="tile-vram-track" aria-hidden="true" hidden>
+          <span class="vram-seg seg-tela" id="topbar-seg-tela"></span>
+          <span class="vram-seg seg-serve" id="topbar-seg-serve"></span>
+          <span class="vram-seg seg-comfy" id="topbar-seg-comfy"></span>
+          <span class="bar-fill" id="tile-vram-bar"></span>
+        </span>
+        <span class="vram-meter-val mono" id="tile-vram-val">—</span>
         <span class="vram-meter-sub mono" id="tile-vram-sub"></span>
-      </div>
+      </button>
       <button type="button" class="btn compact" id="topbar-unload-btn" disabled>Free VRAM</button>
     </div>
-
-    <span class="topbar-services small" id="topbar-services" hidden></span>
   </div>
 
   <div class="topbar-right">
@@ -55,18 +54,18 @@
       <span id="topbar-jobs-text">0 active</span>
     </button>
     <a class="btn compact" id="open-comfy-link" href="/comfyui/" target="_top" rel="noopener">
-      <span>Open ComfyUI</span>
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"></path></svg>
+      <span>ComfyUI</span>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"></path></svg>
     </a>
-    <button type="button" class="btn compact" id="open-comfy-disabled" disabled hidden>Open ComfyUI ↗</button>
+    <button type="button" class="btn compact" id="open-comfy-disabled" disabled hidden>ComfyUI ↗</button>
     <button type="button" class="btn compact primary" id="refresh-backend">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>
       <span>Refresh</span>
     </button>
   </div>
 </header>
 
-<!-- 2-Column App Shell: 248px Left Rail + Fluid Content Pane -->
+<!-- 2-Column App Shell: 236px Streamlined Rail + Fluid Content Pane -->
 <div class="shell">
   <nav class="rail" aria-label="System navigation">
     <div id="section-tabs" role="tablist" aria-label="System sections" class="rail-tabs">
@@ -74,14 +73,14 @@
         <div class="rail-group-title">Infrastructure</div>
         <button type="button" role="tab" class="rail-tab" data-tab="runtime" aria-selected="true">
           <span class="rail-tab-main">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="2"></rect><rect x="4" y="13" width="16" height="7" rx="2"></rect><path d="M8 7.5h1M8 16.5h1"></path></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="2"></rect><rect x="4" y="13" width="16" height="7" rx="2"></rect><path d="M8 7.5h1M8 16.5h1"></path></svg>
             <span>Runtime &amp; GPU</span>
           </span>
           <span class="rail-badge mono" id="rail-runtime-badge" hidden></span>
         </button>
         <button type="button" role="tab" class="rail-tab" data-tab="models" aria-selected="false">
           <span class="rail-tab-main">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"></path><path d="m3 12 9 5 9-5"></path><path d="m3 16 9 5 9-5"></path></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"></path><path d="m3 12 9 5 9-5"></path><path d="m3 16 9 5 9-5"></path></svg>
             <span>Models &amp; Engines</span>
           </span>
           <span class="rail-badge mono" id="tab-models-count" hidden></span>
@@ -89,18 +88,11 @@
       </div>
 
       <div class="rail-group">
-        <div class="rail-group-title">AI Serving &amp; Keys</div>
+        <div class="rail-group-title">AI Serving</div>
         <button type="button" role="tab" class="rail-tab" data-tab="serving" aria-selected="false">
           <span class="rail-tab-main">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><path d="M12 19v3"></path></svg>
-            <span>Speech &amp; LLM</span>
-          </span>
-          <span class="rail-badge mono" id="rail-serving-badge" hidden></span>
-        </button>
-        <button type="button" role="tab" class="rail-tab" data-tab="credentials" aria-selected="false">
-          <span class="rail-tab-main">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 7a4 4 0 1 1-7.6 1.7L3 13v4h4l1-1v-2h2l1.4-1.4A4 4 0 0 1 15 7Z"></path><circle cx="16.5" cy="7.5" r="0.8" fill="currentColor"></circle></svg>
-            <span>Credentials &amp; QC</span>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><path d="M12 19v3"></path></svg>
+            <span>Serving &amp; Keys</span>
           </span>
           <span class="rail-badge accent mono" id="rail-qc-badge" hidden>QC</span>
         </button>
@@ -110,69 +102,56 @@
         <div class="rail-group-title">Workspace</div>
         <button type="button" role="tab" class="rail-tab" data-tab="jobs" aria-selected="false">
           <span class="rail-tab-main">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg>
             <span>Jobs</span>
           </span>
           <span class="rail-badge active mono" id="tab-jobs-count" hidden></span>
         </button>
         <button type="button" role="tab" class="rail-tab" data-tab="projects" aria-selected="false">
           <span class="rail-tab-main">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"></path></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"></path></svg>
             <span>Projects &amp; Transfer</span>
           </span>
           <span class="rail-badge mono" id="tab-projects-count" hidden></span>
         </button>
       </div>
 
-      <div class="rail-group">
-        <div class="rail-group-title">System</div>
-        <button type="button" role="tab" class="rail-tab" data-tab="maintenance" aria-selected="false">
+      <!-- Compact Tier Heartbeat + Pinned Maintenance Utility -->
+      <div class="rail-bottom">
+        <div class="rail-heartbeat" aria-label="Runtime tier heartbeat">
+          <div class="rail-heartbeat-head">
+            <span>Tier Heartbeat</span>
+            <span class="mono" id="rail-mode-tag">—</span>
+          </div>
+          <div class="rail-heartbeat-list">
+            <button type="button" class="hb-row" data-jump-tier="h3_serve">
+              <span class="hb-name"><span class="hb-dot" id="hb-dot-serve" aria-hidden="true"></span>h3-serve</span>
+              <span class="hb-val mono" id="tile-serve-val">—</span>
+            </button>
+            <button type="button" class="hb-row" data-jump-tier="tela">
+              <span class="hb-name"><span class="hb-dot" id="hb-dot-tela" aria-hidden="true"></span>Tela</span>
+              <span class="hb-val mono" id="tile-tela-val">—</span>
+            </button>
+            <button type="button" class="hb-row" data-jump-tier="comfyui">
+              <span class="hb-name"><span class="hb-dot" id="hb-dot-comfy" aria-hidden="true"></span>ComfyUI</span>
+              <span class="hb-val mono" id="tile-runtime-val">—</span>
+            </button>
+            <button type="button" class="hb-row" data-jump-tier="workers">
+              <span class="hb-name"><span class="hb-dot" id="hb-dot-workers" aria-hidden="true"></span>Workers</span>
+              <span class="hb-val mono" id="tile-workers-val">—</span>
+            </button>
+          </div>
+        </div>
+
+        <button type="button" role="tab" class="rail-tab rail-maint-btn" data-tab="maintenance" aria-selected="false">
           <span class="rail-tab-main">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"></path></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"></path></svg>
             <span>Maintenance</span>
           </span>
+          <span class="rail-arrow" aria-hidden="true">→</span>
         </button>
       </div>
     </div>
-
-    <!-- Compact Node Summary Footer -->
-    <dl class="rail-foot" aria-label="Node summary">
-      <div class="rail-foot-row">
-        <dt>ComfyUI</dt>
-        <dd class="rail-foot-val">
-          <span id="tile-runtime-val">—</span>
-          <span class="rail-foot-sub mono" id="tile-runtime-sub"></span>
-        </dd>
-      </div>
-      <div class="rail-foot-row">
-        <dt>Tela</dt>
-        <dd class="rail-foot-val">
-          <span id="tile-tela-val">—</span>
-          <span class="rail-foot-sub mono" id="tile-tela-sub"></span>
-        </dd>
-      </div>
-      <div class="rail-foot-row">
-        <dt>h3-serve</dt>
-        <dd class="rail-foot-val">
-          <span id="tile-serve-val">—</span>
-          <span class="rail-foot-sub mono" id="tile-serve-sub"></span>
-        </dd>
-      </div>
-      <div class="rail-foot-row">
-        <dt>Drama 3</dt>
-        <dd class="rail-foot-val">
-          <span id="tile-drama-val">—</span>
-          <span class="rail-foot-sub" id="tile-drama-sub"></span>
-        </dd>
-      </div>
-      <div class="rail-foot-row">
-        <dt>Readiness</dt>
-        <dd class="rail-foot-val">
-          <span class="mono" id="tile-ready-val">—</span>
-          <span class="rail-foot-sub" id="tile-ready-sub"></span>
-        </dd>
-      </div>
-    </dl>
   </nav>
 
   <main class="content">
@@ -182,557 +161,758 @@
         <div class="stack-4">
           <span class="eyebrow">Infrastructure</span>
           <h1>Runtime &amp; GPU</h1>
-          <p class="muted small">Monitor the four runtime tiers — Unified h3-serve, Tela hybrid sidecar, ComfyUI workflows, and Self-hosted services — and manage shared GPU VRAM.</p>
+          <p class="muted small">Shared GPU lease, segmented VRAM ownership, and live lifecycle control across all four runtime tiers.</p>
         </div>
         <button type="button" class="btn compact" id="unload-btn" disabled>Unload all models / free VRAM</button>
       </div>
 
-      <!-- 4-Tier Runtime Overview -->
-      <div class="runtime-tiers-grid" aria-label="Runtime architecture overview">
-        <article class="tier-card tier-unified">
-          <div class="row between">
-            <div class="stack-0">
-              <span class="eyebrow ink">Unified Serve Engine</span>
-              <h2 class="tier-title">h3-serve</h2>
-            </div>
+      <!-- Unified GPU & VRAM Command Strip -->
+      <section class="panel gpu-command-strip" aria-label="Unified GPU and VRAM allocation">
+        <div id="backend-load" role="status"></div>
+        <div id="unload-status" class="callout soft small" role="status" hidden></div>
+        <div id="gpu-command-body" class="stack-12"></div>
+      </section>
+
+      <!-- 4-Tier Master Selector Deck -->
+      <div class="runtime-tiers-grid" id="runtime-tier-tabs" role="tablist" aria-label="Runtime tiers">
+        <button type="button" role="tab" class="tier-card tier-unified" data-tier="h3_serve" aria-selected="true">
+          <div class="tier-card-top">
+            <span class="tier-kicker"><span class="tier-dot dot-serve" aria-hidden="true"></span>Unified Serve</span>
             <span class="pill muted-pill" id="serve-overview-pill">Standby</span>
           </div>
-          <p class="small muted">Single-process PyTorch + Triton daemon for speech, ASR, translation, duplex podcasts, geometry &amp; vision with fast pinned-RAM sleep/wake.</p>
-          <div class="tier-meta mono small" id="serve-overview-meta">Checking runners…</div>
-          <div class="row tight tier-actions">
-            <button type="button" class="btn compact" id="serve-sleep-btn" disabled>Sleep all</button>
-            <button type="button" class="btn compact" id="serve-unload-btn" disabled>Unload</button>
-            <button type="button" class="btn compact danger" id="serve-stop-btn" disabled>Stop</button>
-            <button type="button" class="btn compact ghost" id="serve-goto-serving">Configure →</button>
+          <div class="tier-card-mid">
+            <strong class="tier-title">h3-serve</strong>
+            <span class="small muted">Speech, ASR, translation, podcast &amp; vision in one CUDA pool.</span>
           </div>
-        </article>
+          <div class="tier-meta mono small" id="serve-overview-meta">Checking runners…</div>
+        </button>
 
-        <article class="tier-card tier-tela">
-          <div class="row between">
-            <div class="stack-0">
-              <span class="eyebrow tela-ink">Hybrid CUDA Sidecar</span>
-              <h2 class="tier-title">Tela</h2>
-            </div>
+        <button type="button" role="tab" class="tier-card tier-tela" data-tier="tela" aria-selected="false">
+          <div class="tier-card-top">
+            <span class="tier-kicker"><span class="tier-dot dot-tela" aria-hidden="true"></span>Hybrid Sidecar</span>
             <span class="pill muted-pill" id="tela-overview-pill">Checking…</span>
           </div>
-          <p class="small muted">Native sm_120 sidecar accelerating MiniMax H3, Storyboard, Viggle Remake, Ideogram 4.6, H3-Image, RelayVSR &amp; SeedVR2 with exclusive ComfyUI VRAM handoff.</p>
-          <div class="tier-meta mono small" id="tela-overview-meta">port 8192 · Auto</div>
-          <div class="row tight tier-actions">
-            <button type="button" class="btn compact" id="tela-free-btn" disabled>Free VRAM</button>
-            <button type="button" class="btn compact danger" id="tela-stop-btn" disabled>Stop</button>
-            <button type="button" class="btn compact ghost" id="tela-goto-models">Models →</button>
+          <div class="tier-card-mid">
+            <strong class="tier-title">Tela</strong>
+            <span class="small muted">Native sm_120 accelerator for H3, Storyboard, Remake &amp; VSR.</span>
           </div>
-        </article>
+          <div class="tier-meta mono small" id="tela-overview-meta">port 8192 · Auto</div>
+        </button>
 
-        <article class="tier-card tier-comfy">
-          <div class="row between">
-            <div class="stack-0">
-              <span class="eyebrow">Workflow Backend</span>
-              <h2 class="tier-title">ComfyUI</h2>
-            </div>
+        <button type="button" role="tab" class="tier-card tier-comfy" data-tier="comfyui" aria-selected="false">
+          <div class="tier-card-top">
+            <span class="tier-kicker"><span class="tier-dot dot-comfy" aria-hidden="true"></span>Workflow Graph</span>
             <span class="pill muted-pill" id="comfy-overview-pill">Checking…</span>
           </div>
-          <p class="small muted">Node-graph GPU backend powering LTX 2.5, Qwen Image, FLUX 3, Music 3, YuE2, ACE Music, and full ComfyUI fallback for MiniMax H3, Remake &amp; VSR.</p>
-          <div class="tier-meta mono small" id="comfy-overview-meta">—</div>
-          <div class="row tight tier-actions">
-            <a class="btn compact" id="comfy-overview-link" href="/comfyui/" target="_top" rel="noopener">Open ComfyUI ↗</a>
-            <button type="button" class="btn compact ghost" id="comfy-goto-models">Models →</button>
+          <div class="tier-card-mid">
+            <strong class="tier-title">ComfyUI</strong>
+            <span class="small muted">LTX 2.5, Qwen Image, FLUX 3, Music 3 &amp; H3 node fallback.</span>
           </div>
-        </article>
+          <div class="tier-meta mono small" id="comfy-overview-meta">—</div>
+        </button>
 
-        <article class="tier-card tier-selfhost">
-          <div class="row between">
-            <div class="stack-0">
-              <span class="eyebrow">Self-hosted Services</span>
-              <h2 class="tier-title">Local Workers &amp; LLM</h2>
-            </div>
+        <button type="button" role="tab" class="tier-card tier-selfhost" data-tier="workers" aria-selected="false">
+          <div class="tier-card-top">
+            <span class="tier-kicker"><span class="tier-dot dot-workers" aria-hidden="true"></span>Self-Hosted</span>
             <span class="pill muted-pill" id="selfhost-overview-pill">Standby</span>
           </div>
-          <p class="small muted">Dedicated self-hosted runtimes outside h3-serve and ComfyUI: local Basalt LLM, Vidu S3 worker, and Lip-Sync / DSP tools.</p>
-          <div class="tier-meta mono small" id="selfhost-overview-meta">Basalt · Vidu S3 · Lip-Sync</div>
-          <div class="row tight tier-actions">
-            <button type="button" class="btn compact" id="selfhost-goto-llm">Manage LLM →</button>
-            <button type="button" class="btn compact ghost" id="selfhost-goto-models">Models →</button>
+          <div class="tier-card-mid">
+            <strong class="tier-title">Workers &amp; Basalt</strong>
+            <span class="small muted">Local Basalt LLM, Vidu S3, Lip-Sync &amp; Dubbing workers.</span>
           </div>
-        </article>
+          <div class="tier-meta mono small" id="selfhost-overview-meta">Basalt · Vidu S3 · Lip-Sync</div>
+        </button>
       </div>
 
-      <!-- Unified h3-serve Live Pool -->
-      <section class="panel" id="serve-runtime-panel" aria-label="Unified h3-serve runtime">
-        <div class="panel-head">
-          <div class="stack-4">
+      <!-- Master-Detail Inline Inspector -->
+      <div id="runtime-inspector" class="runtime-inspector">
+        <!-- INSPECTOR 1: Unified h3-serve Pool -->
+        <section class="panel" id="serve-runtime-panel" role="tabpanel" aria-label="Unified h3-serve runtime">
+          <div class="panel-head">
+            <div class="stack-4">
+              <div class="row tight">
+                <h2>Unified h3-serve Pool</h2>
+                <span class="pill muted-pill" id="serve-pool-pill">Standby</span>
+                <span class="small muted mono" id="serve-pool-endpoint"></span>
+              </div>
+              <p class="muted small">Loaded models share one CUDA context with automatic VRAM budgeting and &lt;0.5s pinned-RAM sleep/wake.</p>
+            </div>
             <div class="row tight">
-              <h2>Unified h3-serve Pool</h2>
-              <span class="pill muted-pill" id="serve-pool-pill">Standby</span>
-              <span class="small muted mono" id="serve-pool-endpoint"></span>
+              <button type="button" class="btn compact" id="serve-sleep-btn" disabled>Sleep all</button>
+              <button type="button" class="btn compact" id="serve-unload-btn" disabled>Unload</button>
+              <button type="button" class="btn compact danger" id="serve-stop-btn" disabled>Stop</button>
+              <button type="button" class="btn compact ghost" id="serve-goto-serving">Configure speech →</button>
+              <button type="button" class="btn compact" id="serve-refresh">Refresh</button>
             </div>
-            <p class="muted small">Loaded models share one CUDA context with automatic VRAM budgeting and &lt;0.5s pinned-RAM sleep/wake.</p>
-          </div>
-          <button type="button" class="btn compact" id="serve-refresh">Refresh h3-serve</button>
-        </div>
-
-        <div id="serve-load" role="status"></div>
-        <div id="serve-loaded-list" class="serve-loaded-list"></div>
-
-        <details class="disclosure" id="serve-runners-details">
-          <summary><span id="serve-runners-summary">Supported unified h3-serve runners (23)</span></summary>
-          <div class="disclosure-body">
-            <div class="serve-runners-grid" id="serve-runners-grid"></div>
-          </div>
-        </details>
-      </section>
-
-      <!-- Tela Hybrid Sidecar -->
-      <section class="panel" id="tela-runtime-panel" aria-label="Tela hybrid sidecar">
-        <div class="panel-head">
-          <div class="stack-4">
-            <div class="row tight">
-              <h2>Tela Hybrid Sidecar</h2>
-              <span class="pill muted-pill" id="tela-panel-pill">Checking…</span>
-              <span class="small muted mono" id="tela-panel-endpoint"></span>
-            </div>
-            <p class="muted small">Shared execution preference for MiniMax H3, Storyboard, Viggle Remake, Ideogram 4.6, H3-Image, RelayVSR &amp; SeedVR2. Reads checkpoints from <code>ComfyUI/models</code> with automatic exclusive VRAM handoff.</p>
-          </div>
-          <button type="button" class="btn compact" id="tela-refresh">Refresh Tela</button>
-        </div>
-
-        <div id="tela-load" role="status"></div>
-        <div id="tela-content" class="stack-12" hidden>
-          <div id="tela-status-banner"></div>
-
-          <div class="stack-8">
-            <div class="row between">
-              <h3 class="section-subhead">Routing mode</h3>
-              <span class="small muted">Shared across MiniMax H3, Storyboard, Soundstage, Remake &amp; Media upscalers</span>
-            </div>
-            <div class="card-radio-grid" role="radiogroup" aria-label="Tela routing mode" id="tela-modes"></div>
           </div>
 
-          <details class="disclosure" id="tela-caps-details">
-            <summary>Tela supported capabilities &amp; ComfyUI auto-fallback rules</summary>
+          <div id="serve-load" role="status"></div>
+          <div id="serve-loaded-list" class="serve-loaded-list"></div>
+
+          <details class="disclosure" id="serve-runners-details">
+            <summary><span id="serve-runners-summary">Supported unified h3-serve runners</span></summary>
             <div class="disclosure-body">
-              <div class="tela-caps-grid" id="tela-caps-grid"></div>
+              <div class="serve-runners-grid" id="serve-runners-grid"></div>
             </div>
           </details>
-        </div>
-      </section>
+        </section>
 
-      <!-- ComfyUI Backend & GPU Telemetry -->
-      <section class="panel" aria-label="ComfyUI backend and VRAM">
-        <div class="panel-head">
-          <div class="stack-4">
-            <h2>ComfyUI Backend &amp; GPU Telemetry</h2>
-            <p class="muted small">Live GPU allocation, ComfyUI kernel hooks, and active diffusion profiles.</p>
+        <!-- INSPECTOR 2: Tela Hybrid Sidecar -->
+        <section class="panel" id="tela-runtime-panel" role="tabpanel" aria-label="Tela hybrid sidecar" hidden>
+          <div class="panel-head">
+            <div class="stack-4">
+              <div class="row tight">
+                <h2>Tela Hybrid Sidecar</h2>
+                <span class="pill muted-pill" id="tela-panel-pill">Checking…</span>
+                <span class="small muted mono" id="tela-panel-endpoint"></span>
+              </div>
+              <p class="muted small">Shared execution preference for MiniMax H3, Storyboard, Viggle Remake, Ideogram 4.6, H3-Image, RelayVSR &amp; SeedVR2. Reads checkpoints from <code>ComfyUI/models</code> with verified exclusive VRAM handoff.</p>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="tela-free-btn" disabled>Free VRAM</button>
+              <button type="button" class="btn compact danger" id="tela-stop-btn" disabled>Stop</button>
+              <button type="button" class="btn compact ghost" id="tela-goto-models">Tela models →</button>
+              <button type="button" class="btn compact" id="tela-refresh">Refresh</button>
+            </div>
           </div>
-        </div>
-        <div id="backend-load" role="status"></div>
-        <div id="unload-status" class="callout soft" role="status" hidden></div>
 
-        <div id="backend-content" class="stack-14" hidden>
-          <div id="runtime-banner"></div>
+          <div id="tela-load" role="status"></div>
+          <div id="tela-content" class="stack-12" hidden>
+            <div id="tela-status-banner"></div>
+
+            <div class="stack-8">
+              <div class="row between">
+                <h3 class="section-subhead">Routing mode</h3>
+                <span class="small muted">Shared across MiniMax H3, Storyboard, Soundstage, Remake &amp; Media upscalers</span>
+              </div>
+              <div class="card-radio-grid" role="radiogroup" aria-label="Tela routing mode" id="tela-modes"></div>
+            </div>
+
+            <details class="disclosure" id="tela-caps-details">
+              <summary>Tela supported capabilities &amp; ComfyUI auto-fallback rules</summary>
+              <div class="disclosure-body">
+                <div class="tela-caps-grid" id="tela-caps-grid"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- INSPECTOR 3: ComfyUI Backend & GPU Telemetry -->
+        <section class="panel" id="comfy-runtime-panel" role="tabpanel" aria-label="ComfyUI backend and VRAM" hidden>
+          <div class="panel-head">
+            <div class="stack-4">
+              <h2>ComfyUI Backend &amp; Kernels</h2>
+              <p class="muted small">Detected CUDA attention kernels, memory allocator profile, and active diffusion diagnostics.</p>
+            </div>
+            <div class="row tight">
+              <a class="btn compact" id="comfy-overview-link" href="/comfyui/" target="_top" rel="noopener">Open ComfyUI ↗</a>
+              <button type="button" class="btn compact ghost" id="comfy-goto-models">ComfyUI models →</button>
+            </div>
+          </div>
+
+          <div id="backend-content" class="stack-14" hidden>
+            <div id="runtime-banner"></div>
+            <div class="stack-8">
+              <div class="row between">
+                <h3 class="section-subhead">ComfyUI kernels &amp; acceleration</h3>
+                <span class="small muted">Detected attention, memory profile, and cache hooks</span>
+              </div>
+              <dl class="caps-grid" id="runtime-caps"></dl>
+            </div>
+
+            <details class="disclosure" id="diagnostics-details" open>
+              <summary>ComfyUI diagnostics &amp; active model profiles</summary>
+              <div class="disclosure-body" id="diagnostics-body"></div>
+            </details>
+          </div>
+        </section>
+
+        <!-- INSPECTOR 4: Local Workers & Basalt -->
+        <section class="panel" id="workers-runtime-panel" role="tabpanel" aria-label="Local workers and Basalt runtime" hidden>
+          <div class="panel-head">
+            <div class="stack-4">
+              <div class="row tight">
+                <h2>Local Workers &amp; Basalt LLM</h2>
+                <span class="pill muted-pill" id="workers-panel-pill">Tracked independently</span>
+              </div>
+              <p class="muted small">Dedicated local runtimes tracked individually — switching Global LLM to a cloud provider never hides a still-resident local Basalt server.</p>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact ghost" id="selfhost-goto-llm">Manage LLM →</button>
+              <button type="button" class="btn compact ghost" id="selfhost-goto-models">Self-hosted models →</button>
+            </div>
+          </div>
+
+          <div id="workers-basalt-card" class="serve-model-row">
+            <div class="row tight">
+              <span class="pill muted-pill" id="workers-basalt-pill">Stopped</span>
+              <div class="stack-0">
+                <strong class="small-title" id="workers-basalt-title">Basalt Self-Hosted LLM</strong>
+                <span class="small muted mono" id="workers-basalt-meta">port 8095</span>
+              </div>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="workers-basalt-wake">Wake</button>
+              <button type="button" class="btn compact" id="workers-basalt-sleep">Sleep</button>
+              <button type="button" class="btn compact danger" id="workers-basalt-stop">Stop</button>
+            </div>
+          </div>
+
+          <div id="workers-cloud-note" class="callout warn small" hidden></div>
+
           <div class="stack-8">
-            <div class="row between">
-              <h3 class="section-subhead">ComfyUI kernels &amp; acceleration</h3>
-              <span class="small muted">Detected attention, memory profile, and cache hooks</span>
-            </div>
-            <dl class="caps-grid" id="runtime-caps"></dl>
+            <span class="eyebrow">Resident Worker Slots</span>
+            <div id="workers-slots-list" class="serve-loaded-list"></div>
           </div>
-
-          <details class="disclosure" id="diagnostics-details" open>
-            <summary>ComfyUI diagnostics &amp; active model profiles</summary>
-            <div class="disclosure-body" id="diagnostics-body"></div>
-          </details>
-        </div>
-      </section>
+        </section>
+      </div>
     </section>
 
-    <!-- TAB 2: Speech & LLM Serving -->
+    <!-- TAB 2: Serving & Keys (Sub-tabbed Speech & LLM + Credentials & QC) -->
     <section id="panel-serving" role="tabpanel" class="tab-panel" hidden>
       <div class="section-head">
         <div class="stack-4">
-          <span class="eyebrow">AI Serving &amp; Keys</span>
-          <h1>Speech &amp; LLM Serving</h1>
-          <p class="muted small">Configure unified h3-serve speech checkpoints alongside self-hosted Basalt and cloud LLM providers.</p>
+          <span class="eyebrow">AI Serving &amp; Credentials</span>
+          <h1>Serving &amp; Keys</h1>
+          <p class="muted small">Configure unified speech checkpoints, global LLM routing, session-scoped API keys, and Gemini Decision QC gates.</p>
         </div>
-        <button type="button" class="btn compact" id="serving-open-creds">Manage session keys</button>
+        <div class="seg" id="serving-subtabs" role="tablist" aria-label="Serving and keys sections">
+          <button type="button" role="tab" data-subtab="speech" aria-selected="true">Speech &amp; LLM</button>
+          <button type="button" role="tab" data-subtab="credentials" aria-selected="false">
+            <span>Credentials &amp; QC</span>
+            <span class="subtab-badge mono" id="subtab-qc-badge" hidden>QC</span>
+          </button>
+        </div>
       </div>
 
-      <!-- Tier 1: Unified h3-serve Models -->
-      <div class="tier-section-head">
-        <div class="row tight">
-          <span class="runtime-badge runtime-h3_serve">Unified h3-serve</span>
-          <h2 class="section-subhead">Unified Served Models</h2>
+      <!-- SUB-PANEL 2A: Speech & LLM -->
+      <div id="serving-subpanel-speech" role="tabpanel" class="stack-16">
+        <div class="tier-section-head">
+          <div class="row tight">
+            <span class="runtime-badge runtime-h3_serve">Unified h3-serve</span>
+            <h2 class="section-subhead">Unified Speech Serving</h2>
+          </div>
+          <span class="pill muted-pill" id="serving-h3serve-pill">Standby</span>
         </div>
-        <span class="pill muted-pill" id="serving-h3serve-pill">Standby</span>
-      </div>
 
-      <!-- 2-Column Unified Speech Serving Grid -->
-      <div class="serving-grid">
-        <!-- Drama 3 -->
-        <section class="panel" aria-label="Drama 3 speech serving">
-          <div class="panel-head">
-            <div class="panel-head-col">
-              <h2>Drama 3</h2>
-              <p class="muted small">Global checkpoint used across Soundstage, Voice Design, and Dubbing via unified h3-serve.</p>
-            </div>
-            <span class="runtime-badge runtime-h3_serve">h3-serve</span>
-          </div>
-
-          <div id="drama3-load" role="status"></div>
-          <div id="drama3-content" class="stack-10" hidden>
-            <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
-
-            <label class="stack small muted">
-              <span class="label-strong">Model checkpoint</span>
-              <select class="field" id="drama3-model"></select>
-            </label>
-
-            <div class="stack-8" id="drama3-experts-wrap" hidden>
-              <span class="label-strong small muted">ComfyUI expert placement</span>
-              <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
-            </div>
-
-            <div id="drama3-error" class="callout fail" role="alert" hidden></div>
-
-            <div class="callout soft" id="drama3-summary-box">
-              <span class="eyebrow ink">Active configuration</span>
-              <p class="small" id="drama3-summary-text"></p>
-              <p class="small muted">Persisted across tabs. Changing checkpoint unloads the active Drama 3 runner in h3-serve.</p>
-            </div>
-          </div>
-        </section>
-
-        <!-- ZONOS3-Small -->
-        <section class="panel" aria-label="ZONOS3-Small audio-language serving">
-          <div class="panel-head">
-            <div class="panel-head-col">
-              <h2>ZONOS3-Small</h2>
-              <p class="muted small">Served locally through unified h3-serve (NVFP4 / Q8 / BF16 on SM80–SM120) or connected to a Remote URL / Zyphra Cloud API.</p>
-            </div>
-            <span class="runtime-badge runtime-h3_serve">h3-serve · Remote</span>
-          </div>
-
-          <div id="zonos3-load" role="status"></div>
-          <form id="zonos3-serving-form" class="stack-10" hidden>
-            <label class="stack small muted">
-              <span class="label-strong">Serving backend</span>
-              <select class="field" id="zonos3-backend"></select>
-            </label>
-            <div class="stack-10" id="zonos3-native-wrap">
-              <label class="stack small muted">
-                <span class="label-strong">Model / Checkpoint (HF repo or local path)</span>
-                <input class="field mono" id="zonos3-model-id" type="text" list="zonos3-model-presets" placeholder="Zyphra/ZONOS3-Small">
-                <datalist id="zonos3-model-presets">
-                  <option value="Zyphra/ZONOS3-Small"></option>
-                </datalist>
-              </label>
-              <label class="stack small muted">
-                <span class="label-strong">Quantization / Precision</span>
-                <select class="field" id="zonos3-precision"></select>
-              </label>
-              <div class="auth-grid">
-                <label class="stack small muted">
-                  <span class="label-strong">Local port</span>
-                  <input class="field mono" id="zonos3-port" type="number" min="1024" max="65535" required>
-                </label>
-                <label class="stack small muted">
-                  <span class="label-strong">Max streams</span>
-                  <input class="field mono" id="zonos3-max-streams" type="number" min="1" max="64" required>
-                </label>
+        <div class="serving-grid">
+          <!-- Drama 3 -->
+          <section class="panel" aria-label="Drama 3 speech serving">
+            <div class="panel-head">
+              <div class="panel-head-col">
+                <h2>Drama 3</h2>
+                <p class="muted small">Global checkpoint used across Soundstage, Voice Design, and Dubbing via unified h3-serve.</p>
               </div>
-              <label class="stack small muted">
-                <span class="label-strong">CUDA devices</span>
-                <input class="field mono" id="zonos3-devices" type="text" placeholder="0 (or 0,1 for bf16)">
-              </label>
+              <span class="runtime-badge runtime-h3_serve">h3-serve</span>
             </div>
-            <div class="stack-10" id="zonos3-remote-wrap">
+
+            <div id="drama3-load" role="status"></div>
+            <div id="drama3-content" class="stack-10" hidden>
+              <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
+
               <label class="stack small muted">
-                <span class="label-strong">Endpoint URL</span>
-                <input class="field mono" id="zonos3-url" type="url" placeholder="http://127.0.0.1:8090">
+                <span class="label-strong">Model checkpoint</span>
+                <select class="field" id="drama3-model"></select>
               </label>
+
+              <div class="stack-8" id="drama3-experts-wrap" hidden>
+                <span class="label-strong small muted">ComfyUI expert placement</span>
+                <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
+              </div>
+
+              <div id="drama3-error" class="callout fail" role="alert" hidden></div>
+
+              <div class="callout soft" id="drama3-summary-box">
+                <span class="eyebrow ink">Active configuration</span>
+                <p class="small" id="drama3-summary-text"></p>
+                <p class="small muted">Persisted across tabs. Changing checkpoint unloads the active Drama 3 runner in h3-serve.</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- ZONOS3-Small -->
+          <section class="panel" aria-label="ZONOS3-Small audio-language serving">
+            <div class="panel-head">
+              <div class="panel-head-col">
+                <h2>ZONOS3-Small</h2>
+                <p class="muted small">Served locally through unified h3-serve (NVFP4 / Q8 / BF16 on SM80–SM120) or connected to a Remote URL / Zyphra Cloud API.</p>
+              </div>
+              <span class="runtime-badge runtime-h3_serve">h3-serve · Remote</span>
+            </div>
+
+            <div id="zonos3-load" role="status"></div>
+            <form id="zonos3-serving-form" class="stack-10" hidden>
               <label class="stack small muted">
-                <span class="label-strong">API key (optional Bearer token)</span>
-                <input class="field mono" id="zonos3-api-key" type="password" placeholder="Leave blank to keep existing key">
+                <span class="label-strong">Serving backend</span>
+                <select class="field" id="zonos3-backend"></select>
               </label>
-              <p class="small muted">Leave URL blank for managed local h3-serve. Remote / Zyphra Cloud requires a URL.</p>
+              <div class="stack-10" id="zonos3-native-wrap">
+                <label class="stack small muted">
+                  <span class="label-strong">Model / Checkpoint (HF repo or local path)</span>
+                  <input class="field mono" id="zonos3-model-id" type="text" list="zonos3-model-presets" placeholder="Zyphra/ZONOS3-Small">
+                  <datalist id="zonos3-model-presets">
+                    <option value="Zyphra/ZONOS3-Small"></option>
+                  </datalist>
+                </label>
+                <label class="stack small muted">
+                  <span class="label-strong">Quantization / Precision</span>
+                  <select class="field" id="zonos3-precision"></select>
+                </label>
+                <div class="zonos-num-grid">
+                  <label class="stack small muted">
+                    <span class="label-strong">Local port</span>
+                    <input class="field mono" id="zonos3-port" type="number" min="1024" max="65535" required>
+                  </label>
+                  <label class="stack small muted">
+                    <span class="label-strong">Max streams</span>
+                    <input class="field mono" id="zonos3-max-streams" type="number" min="1" max="64" required>
+                  </label>
+                  <label class="stack small muted">
+                    <span class="label-strong">CUDA devices</span>
+                    <input class="field mono" id="zonos3-devices" type="text" placeholder="0 (or 0,1)">
+                  </label>
+                </div>
+              </div>
+              <div class="stack-10" id="zonos3-remote-wrap">
+                <label class="stack small muted">
+                  <span class="label-strong">Endpoint URL</span>
+                  <input class="field mono" id="zonos3-url" type="url" placeholder="http://127.0.0.1:8090">
+                </label>
+                <label class="stack small muted">
+                  <span class="label-strong">API key (optional Bearer token)</span>
+                  <input class="field mono" id="zonos3-api-key" type="password" placeholder="Leave blank to keep existing key">
+                </label>
+                <p class="small muted">Leave URL blank for managed local h3-serve. Remote / Zyphra Cloud requires a URL.</p>
+              </div>
+              <div class="row between">
+                <span></span>
+                <button class="btn compact primary" type="submit">Save ZONOS3 settings</button>
+              </div>
+            </form>
+          </section>
+        </div>
+
+        <div class="tier-section-head">
+          <div class="row tight">
+            <span class="runtime-badge runtime-selfhost">Self-hosted · Cloud</span>
+            <h2 class="section-subhead">Global LLM Provider</h2>
+          </div>
+          <button type="button" class="btn compact ghost" id="serving-open-creds">Manage session keys →</button>
+        </div>
+
+        <!-- Global LLM Full-Width Card -->
+        <section class="panel" aria-label="Global LLM settings">
+          <div class="panel-head">
+            <div class="stack-4">
+              <div class="row tight">
+                <h2>Global LLM</h2>
+                <span class="pill" id="llm-active-pill">Loading…</span>
+              </div>
+              <p class="muted small">Unified language model shared by all prompt writers (MiniMax H3, Image, LTX 2.5, Song, Remake), Soundstage, Storyboard, Podcast Studio, and Dubbing text tasks.</p>
             </div>
-            <div class="row between">
-              <span></span>
-              <button class="btn compact primary" type="submit">Save ZONOS3 settings</button>
+            <button type="button" class="btn compact" id="llm-refresh">Refresh status</button>
+          </div>
+
+          <div id="llm-load" role="status"></div>
+          <div id="llm-content" class="stack-12" hidden>
+            <div class="card-radio-grid" role="radiogroup" aria-label="LLM provider" id="llm-providers"></div>
+
+            <!-- Gemini provider panel -->
+            <div id="llm-panel-gemini" class="sub-panel stack-10" hidden>
+              <label class="stack small muted">
+                <span class="label-strong">Gemini model</span>
+                <select class="field" id="llm-gemini-model"></select>
+              </label>
+              <div class="row between">
+                <p class="small muted">Uses the Session Gemini API key or the server's <code>GEMINI_API_KEY</code>. Supports text, images, video, and audio.</p>
+                <button type="button" class="btn compact open-creds-link">Open Credentials &amp; QC</button>
+              </div>
             </div>
-          </form>
+
+            <!-- Local (Basalt) provider panel -->
+            <div id="llm-panel-basalt" class="sub-panel stack-12" hidden>
+              <div class="row between">
+                <div class="row tight">
+                  <span class="label-strong small">Basalt self-hosted runtime</span>
+                  <span class="pill muted-pill" id="llm-basalt-state-pill">Stopped</span>
+                  <span class="small muted mono" id="llm-basalt-meta"></span>
+                </div>
+                <div class="row tight">
+                  <button type="button" class="btn compact" id="llm-basalt-wake">Wake / Load</button>
+                  <button type="button" class="btn compact" id="llm-basalt-sleep">Sleep</button>
+                  <button type="button" class="btn compact danger" id="llm-basalt-stop">Stop</button>
+                </div>
+              </div>
+
+              <form id="llm-basalt-form" class="stack-10">
+                <label class="stack small muted">
+                  <span class="label-strong">Local model pack</span>
+                  <select class="field" id="llm-basalt-model"></select>
+                </label>
+
+                <div class="auth-grid">
+                  <label class="stack small muted">
+                    <span class="label-strong">Auto sleep / wake</span>
+                    <select class="field" id="llm-basalt-sleep-mode">
+                      <option value="auto">Auto sleep/wake on demand (recommended)</option>
+                      <option value="off">Off (stop when another GPU task runs)</option>
+                    </select>
+                  </label>
+                  <label class="stack small muted">
+                    <span class="label-strong">Idle sleep timeout (seconds)</span>
+                    <input type="number" class="field mono" id="llm-basalt-idle-sleep" min="0" max="86400" step="30">
+                  </label>
+                  <label class="stack small muted">
+                    <span class="label-strong">Max context window</span>
+                    <select class="field" id="llm-basalt-context"></select>
+                  </label>
+                  <label class="stack small muted">
+                    <span class="label-strong">Reasoning effort</span>
+                    <select class="field" id="llm-basalt-reasoning"></select>
+                  </label>
+                </div>
+
+                <details class="disclosure">
+                  <summary>Advanced Basalt binary, port &amp; remote URL</summary>
+                  <div class="disclosure-body auth-grid">
+                    <label class="stack small muted">
+                      <span>Managed local port</span>
+                      <input type="number" class="field mono" id="llm-basalt-port" min="1024" max="65535">
+                    </label>
+                    <label class="stack small muted">
+                      <span>Remote Basalt URL (optional)</span>
+                      <input type="url" class="field mono" id="llm-basalt-url" placeholder="Leave blank for managed local server">
+                    </label>
+                    <label class="stack small muted">
+                      <span>Custom basalt binary path (optional)</span>
+                      <input type="text" class="field mono" id="llm-basalt-bin" placeholder="Auto-installs official Basalt release when blank">
+                    </label>
+                  </div>
+                </details>
+
+                <div class="row between">
+                  <span class="small muted">Runs Qwen4-35B-A3B NVFP4 locally on Blackwell. Automatically sleeps when ComfyUI or h3-serve needs VRAM and wakes on the next LLM request.</span>
+                  <button type="submit" class="btn primary compact">Save Basalt settings</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- OpenAI-compatible provider panel -->
+            <div id="llm-panel-openai" class="sub-panel stack-10" hidden>
+              <form id="llm-openai-form" class="stack-10">
+                <div class="auth-grid">
+                  <label class="stack small muted">
+                    <span class="label-strong">OpenAI-compatible model</span>
+                    <input type="text" class="field mono" id="llm-openai-model" list="llm-openai-datalist" placeholder="gpt-6-luna">
+                    <datalist id="llm-openai-datalist"></datalist>
+                  </label>
+                  <label class="stack small muted">
+                    <span class="label-strong">Base URL (optional)</span>
+                    <input type="url" class="field mono" id="llm-openai-base-url" placeholder="Uses OPENAI_BASE_URL or official OpenAI API when blank">
+                  </label>
+                </div>
+                <div class="row between">
+                  <span class="small muted">Supports text and images on OpenAI, Azure AI Foundry, OpenRouter, or custom routers. Configure the key in Credentials &amp; QC.</span>
+                  <div class="row tight">
+                    <button type="button" class="btn compact open-creds-link">Open Credentials &amp; QC</button>
+                    <button type="submit" class="btn primary compact">Save OpenAI settings</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+
+            <div id="llm-error" class="callout fail" role="alert" hidden></div>
+
+            <div class="callout soft" id="llm-summary-box">
+              <span class="eyebrow ink">Active global LLM</span>
+              <p class="small" id="llm-summary-text"></p>
+            </div>
+          </div>
         </section>
       </div>
 
-      <!-- Tier 2: Global LLM (Self-hosted Basalt & Cloud APIs) -->
-      <div class="tier-section-head">
-        <div class="row tight">
-          <span class="runtime-badge runtime-selfhost">Self-hosted · Cloud</span>
-          <h2 class="section-subhead">Global LLM Provider</h2>
+      <!-- SUB-PANEL 2B: Session Credentials Vault & Decision QC Gates -->
+      <div id="panel-credentials" role="tabpanel" class="stack-16" hidden>
+        <div class="callout info row tight" role="note">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+          <span class="small">Session-scoped vault — keys stay in server memory only and are never written to disk or browser storage.</span>
+        </div>
+
+        <section class="vault-panel" aria-label="Session credentials">
+          <div class="vault-head">
+            <h2>Session credentials</h2>
+            <span class="small muted mono">3 providers · RAM-scoped</span>
+          </div>
+
+          <!-- Gemini API key -->
+          <div class="vault-row" aria-label="Session Gemini API key">
+            <div class="row between">
+              <div class="stack-4">
+                <strong class="small-title">Gemini API key</strong>
+                <p class="muted small">Shared across prompt writers, Nano Banana images, Dubbing, Storyboard translation, Soundstage, and Decision QC.</p>
+              </div>
+              <span class="pill" id="gemini-key-pill">Checking…</span>
+            </div>
+            <div id="gemini-load" role="status"></div>
+            <form id="gemini-key-form" class="key-form" autocomplete="off" hidden>
+              <label class="grow">
+                <span class="sr-only">Temporary Gemini API key for this session</span>
+                <input type="password" class="field mono full" id="gemini-key-input" placeholder="Paste temporary Gemini API key…" autocomplete="new-password">
+              </label>
+              <button type="submit" class="btn compact primary" id="gemini-key-save">Save for session</button>
+              <button type="button" class="btn compact" id="gemini-key-clear" hidden>Clear key</button>
+            </form>
+          </div>
+
+          <!-- Hugging Face token -->
+          <div class="vault-row" aria-label="Session Hugging Face token">
+            <div class="row between">
+              <div class="stack-4">
+                <strong class="small-title">Hugging Face token</strong>
+                <p class="muted small">Used when downloading gated Hugging Face models (such as Stable Audio 3 Medium, Haru, and official checkpoints).</p>
+              </div>
+              <span class="pill" id="hf-token-pill">Checking…</span>
+            </div>
+            <div id="hf-load" role="status"></div>
+            <form id="hf-token-form" class="key-form" autocomplete="off" hidden>
+              <label class="grow">
+                <span class="sr-only">Temporary Hugging Face token for this session</span>
+                <input type="password" class="field mono full" id="hf-token-input" placeholder="Paste temporary Hugging Face token (hf_…)…" autocomplete="new-password">
+              </label>
+              <button type="submit" class="btn compact primary" id="hf-token-save">Save for session</button>
+              <button type="button" class="btn compact" id="hf-token-clear" hidden>Clear token</button>
+            </form>
+          </div>
+
+          <!-- OpenAI-compatible API key -->
+          <div class="vault-row" aria-label="Session OpenAI API key">
+            <div class="row between">
+              <div class="stack-4">
+                <strong class="small-title">OpenAI-compatible API key</strong>
+                <p class="muted small">Used when Global LLM is switched to OpenAI, Azure AI Foundry, OpenRouter, or custom routers.</p>
+              </div>
+              <span class="pill" id="openai-key-pill">Checking…</span>
+            </div>
+            <form id="openai-key-form" class="key-form" autocomplete="off">
+              <label class="grow">
+                <span class="sr-only">Temporary OpenAI API key for this session</span>
+                <input type="password" class="field mono full" id="openai-key-input" placeholder="Paste temporary OpenAI-compatible API key…" autocomplete="new-password">
+              </label>
+              <button type="submit" class="btn compact primary" id="openai-key-save">Save for session</button>
+              <button type="button" class="btn compact" id="openai-key-clear" hidden>Clear key</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- Gemini Decision Auto-Reviews & QC Gates -->
+        <section class="panel" aria-label="Gemini Decision auto-reviews and QC gates">
+          <div id="decision-controls" class="stack-14" hidden>
+            <div class="row between">
+              <div class="stack-4">
+                <div class="row tight">
+                  <h2>Gemini Decision auto-reviews &amp; QC gates</h2>
+                  <span class="pill muted-pill" id="decision-status-pill">Loading…</span>
+                </div>
+                <span class="small muted">Automatically audits storyboard takes, prompt fidelity, and audio sync before export.</span>
+              </div>
+              <label class="qc-switch">
+                <input type="checkbox" id="decision-enabled">
+                <span class="label-strong small">Enabled</span>
+              </label>
+            </div>
+
+            <div class="row between">
+              <label class="row tight small muted">
+                <span class="label-strong">Rate-limit tier</span>
+                <select class="field" id="decision-tier">
+                  <option value="free">Free (200 RPM · 50k TPM)</option>
+                  <option value="paid">Paid (1,500 RPM · 1M TPM)</option>
+                </select>
+              </label>
+              <div class="row tight">
+                <span class="small muted mono" id="decision-telemetry"></span>
+                <button type="button" class="btn compact" id="decision-reset-usage">Reset counters</button>
+              </div>
+            </div>
+
+            <div class="decision-gauges">
+              <div class="gauge-card">
+                <div class="row between">
+                  <span class="small muted label-strong">Requests per minute (RPM)</span>
+                  <span class="mono small-title" id="decision-rpm-val">0 / 200</span>
+                </div>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill" id="decision-rpm-bar"></div></div>
+              </div>
+              <div class="gauge-card">
+                <div class="row between">
+                  <span class="small muted label-strong">Tokens per minute (TPM)</span>
+                  <span class="mono small-title" id="decision-tpm-val">0 / 50,000</span>
+                </div>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill active" id="decision-tpm-bar"></div></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 3: Models & Engines (Sub-tabbed Local Models + Engine Capabilities) -->
+    <section id="panel-models" role="tabpanel" class="tab-panel" hidden>
+      <div class="section-head">
+        <div class="stack-4">
+          <span class="eyebrow">Infrastructure</span>
+          <h1>Models &amp; Engines</h1>
+          <p class="muted small">Audit local checkpoint footprint, filter by runtime tier or Tela acceleration, and inspect registered workflow engines.</p>
+        </div>
+        <div class="seg" id="models-subtabs" role="tablist" aria-label="Models and engines views">
+          <button type="button" role="tab" data-subtab="models" aria-selected="true">
+            <span>Local Models</span>
+            <span class="count mono" id="models-subtab-count"></span>
+          </button>
+          <button type="button" role="tab" data-subtab="engines" aria-selected="false">
+            <span>Engine Capabilities</span>
+            <span class="count mono" id="engines-subtab-count"></span>
+          </button>
         </div>
       </div>
 
-      <!-- Global LLM Full-Width Card -->
-      <section class="panel" aria-label="Global LLM settings">
+      <!-- SUB-PANEL 3A: Local Models -->
+      <section class="panel" id="models-subpanel-models" role="tabpanel">
         <div class="panel-head">
           <div class="stack-4">
             <div class="row tight">
-              <h2>Global LLM</h2>
-              <span class="pill" id="llm-active-pill">Loading…</span>
+              <h2 id="models-heading">Model readiness</h2>
+              <span class="pill mono" id="models-summary-pill"></span>
             </div>
-            <p class="muted small">Unified language model shared by all prompt writers (MiniMax H3, Image, LTX 2.5, Song, Remake), Soundstage, Storyboard, Podcast Studio, and Dubbing text tasks.</p>
+            <p class="muted small" id="models-subtitle">Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).</p>
           </div>
-          <button type="button" class="btn compact" id="llm-refresh">Refresh status</button>
-        </div>
-
-        <div id="llm-load" role="status"></div>
-        <div id="llm-content" class="stack-12" hidden>
-          <div class="card-radio-grid" role="radiogroup" aria-label="LLM provider" id="llm-providers"></div>
-
-          <!-- Gemini provider panel -->
-          <div id="llm-panel-gemini" class="sub-panel stack-10" hidden>
-            <label class="stack small muted">
-              <span class="label-strong">Gemini model</span>
-              <select class="field" id="llm-gemini-model"></select>
-            </label>
-            <div class="row between">
-              <p class="small muted">Uses the Session Gemini API key or the server's <code>GEMINI_API_KEY</code>. Supports text, images, video, and audio.</p>
-              <button type="button" class="btn compact open-creds-link">Open Credentials &amp; QC</button>
-            </div>
-          </div>
-
-          <!-- Local (Basalt) provider panel -->
-          <div id="llm-panel-basalt" class="sub-panel stack-12" hidden>
-            <div class="row between">
-              <div class="row tight">
-                <span class="label-strong small">Basalt self-hosted runtime</span>
-                <span class="pill muted-pill" id="llm-basalt-state-pill">Stopped</span>
-                <span class="small muted mono" id="llm-basalt-meta"></span>
-              </div>
-              <div class="row tight">
-                <button type="button" class="btn compact" id="llm-basalt-wake">Wake / Load</button>
-                <button type="button" class="btn compact" id="llm-basalt-sleep">Sleep</button>
-                <button type="button" class="btn compact danger" id="llm-basalt-stop">Stop</button>
-              </div>
-            </div>
-
-            <form id="llm-basalt-form" class="stack-10">
-              <label class="stack small muted">
-                <span class="label-strong">Local model pack</span>
-                <select class="field" id="llm-basalt-model"></select>
-              </label>
-
-              <div class="auth-grid">
-                <label class="stack small muted">
-                  <span class="label-strong">Auto sleep / wake</span>
-                  <select class="field" id="llm-basalt-sleep-mode">
-                    <option value="auto">Auto sleep/wake on demand (recommended)</option>
-                    <option value="off">Off (stop when another GPU task runs)</option>
-                  </select>
-                </label>
-                <label class="stack small muted">
-                  <span class="label-strong">Idle sleep timeout (seconds)</span>
-                  <input type="number" class="field mono" id="llm-basalt-idle-sleep" min="0" max="86400" step="30">
-                </label>
-                <label class="stack small muted">
-                  <span class="label-strong">Max context window</span>
-                  <select class="field" id="llm-basalt-context"></select>
-                </label>
-                <label class="stack small muted">
-                  <span class="label-strong">Reasoning effort</span>
-                  <select class="field" id="llm-basalt-reasoning"></select>
-                </label>
-              </div>
-
-              <details class="disclosure">
-                <summary>Advanced Basalt binary, port &amp; remote URL</summary>
-                <div class="disclosure-body auth-grid">
-                  <label class="stack small muted">
-                    <span>Managed local port</span>
-                    <input type="number" class="field mono" id="llm-basalt-port" min="1024" max="65535">
-                  </label>
-                  <label class="stack small muted">
-                    <span>Remote Basalt URL (optional)</span>
-                    <input type="url" class="field mono" id="llm-basalt-url" placeholder="Leave blank for managed local server">
-                  </label>
-                  <label class="stack small muted">
-                    <span>Custom basalt binary path (optional)</span>
-                    <input type="text" class="field mono" id="llm-basalt-bin" placeholder="Auto-installs official Basalt release when blank">
-                  </label>
-                </div>
-              </details>
-
-              <div class="row between">
-                <span class="small muted">Runs Qwen4-35B-A3B NVFP4 locally on Blackwell. Automatically sleeps when ComfyUI or h3-serve needs VRAM and wakes on the next LLM request.</span>
-                <button type="submit" class="btn primary compact">Save Basalt settings</button>
-              </div>
-            </form>
-          </div>
-
-          <!-- OpenAI-compatible provider panel -->
-          <div id="llm-panel-openai" class="sub-panel stack-10" hidden>
-            <form id="llm-openai-form" class="stack-10">
-              <div class="auth-grid">
-                <label class="stack small muted">
-                  <span class="label-strong">OpenAI-compatible model</span>
-                  <input type="text" class="field mono" id="llm-openai-model" list="llm-openai-datalist" placeholder="gpt-6-luna">
-                  <datalist id="llm-openai-datalist"></datalist>
-                </label>
-                <label class="stack small muted">
-                  <span class="label-strong">Base URL (optional)</span>
-                  <input type="url" class="field mono" id="llm-openai-base-url" placeholder="Uses OPENAI_BASE_URL or official OpenAI API when blank">
-                </label>
-              </div>
-              <div class="row between">
-                <span class="small muted">Supports text and images on OpenAI, Azure AI Foundry, OpenRouter, or custom routers. Configure the key in Credentials &amp; QC.</span>
-                <div class="row tight">
-                  <button type="button" class="btn compact open-creds-link">Open Credentials &amp; QC</button>
-                  <button type="submit" class="btn primary compact">Save OpenAI settings</button>
-                </div>
-              </div>
-            </form>
-          </div>
-
-          <div id="llm-error" class="callout fail" role="alert" hidden></div>
-
-          <div class="callout soft" id="llm-summary-box">
-            <span class="eyebrow ink">Active global LLM</span>
-            <p class="small" id="llm-summary-text"></p>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="models-measure" hidden disabled>Measure folder sizes</button>
+            <button type="button" class="btn compact danger" id="models-clear-all" disabled>Clear downloaded models</button>
+            <button type="button" class="btn compact" id="models-refresh">Refresh local model presence</button>
           </div>
         </div>
-      </section>
-    </section>
 
-    <!-- TAB 3: Credentials & QC Gates -->
-    <section id="panel-credentials" role="tabpanel" class="tab-panel" hidden>
-      <div class="section-head">
-        <div class="stack-4">
-          <span class="eyebrow">AI Serving &amp; Keys</span>
-          <h1>Credentials &amp; QC Gates</h1>
-          <p class="muted small">Temporary API credentials scoped to this browser session and Gemini Decision automated quality telemetry.</p>
-        </div>
-      </div>
-
-      <div class="callout info row tight" role="note">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
-        <span class="small">Session-scoped vault — keys stay in server memory only and are never written to disk or browser storage.</span>
-      </div>
-
-      <!-- Unified Session Credentials Vault -->
-      <section class="vault-panel" aria-label="Session credentials">
-        <div class="vault-head">
-          <h2>Session credentials</h2>
-          <span class="small muted mono">3 providers</span>
+        <!-- Storage Readiness Strip -->
+        <div class="models-kpi-strip" id="models-kpi-strip" hidden>
+          <div class="models-kpi">
+            <span class="eyebrow">Local Readiness</span>
+            <strong class="mono" id="models-stat-local">—</strong>
+          </div>
+          <div class="models-kpi">
+            <span class="eyebrow">Disk Footprint</span>
+            <strong class="mono ink" id="models-stat-size">—</strong>
+          </div>
+          <div class="models-kpi">
+            <span class="eyebrow" id="models-stat-missing-label">On-Demand</span>
+            <strong class="mono muted" id="models-stat-missing">—</strong>
+          </div>
         </div>
 
-        <!-- Gemini API key -->
-        <div class="vault-row" aria-label="Session Gemini API key">
+        <div id="models-workshop-note" class="callout soft small" hidden>
+          Stop GPU endpoints before changing the shared volume. Restart them afterward to load changes. For gated models, accept the Hugging Face terms and set <code>HF_TOKEN</code> in your Modal Secret.
+        </div>
+
+        <div id="models-load" role="status"></div>
+        <div id="models-op-status" class="callout soft stack-4 small" role="status" hidden>
           <div class="row between">
-            <div class="stack-4">
-              <strong class="small-title">Gemini API key</strong>
-              <p class="muted small">Shared across prompt writers, Nano Banana images, Dubbing, Storyboard translation, Soundstage, and Decision QC.</p>
-            </div>
-            <span class="pill" id="gemini-key-pill">Checking…</span>
+            <strong id="models-op-title"></strong>
+            <span class="mono small" id="models-op-pct" hidden></span>
           </div>
-          <div id="gemini-load" role="status"></div>
-          <form id="gemini-key-form" class="key-form" autocomplete="off" hidden>
-            <label class="grow">
-              <span class="sr-only">Temporary Gemini API key for this session</span>
-              <input type="password" class="field mono full" id="gemini-key-input" placeholder="Paste temporary Gemini API key…" autocomplete="new-password">
-            </label>
-            <button type="submit" class="btn compact primary" id="gemini-key-save">Save for session</button>
-            <button type="button" class="btn compact" id="gemini-key-clear" hidden>Clear key</button>
-          </form>
+          <div class="bar-track" id="models-op-bar" aria-hidden="true" hidden><div class="bar-fill" id="models-op-fill"></div></div>
+          <pre class="models-review-pre mono small" id="models-op-detail" hidden></pre>
         </div>
 
-        <!-- Hugging Face token -->
-        <div class="vault-row" aria-label="Session Hugging Face token">
-          <div class="row between">
-            <div class="stack-4">
-              <strong class="small-title">Hugging Face token</strong>
-              <p class="muted small">Used when downloading gated Hugging Face models (such as Stable Audio 3 Medium, Haru, and official checkpoints).</p>
-            </div>
-            <span class="pill" id="hf-token-pill">Checking…</span>
-          </div>
-          <div id="hf-load" role="status"></div>
-          <form id="hf-token-form" class="key-form" autocomplete="off" hidden>
-            <label class="grow">
-              <span class="sr-only">Temporary Hugging Face token for this session</span>
-              <input type="password" class="field mono full" id="hf-token-input" placeholder="Paste temporary Hugging Face token (hf_…)…" autocomplete="new-password">
+        <div id="models-content" class="stack-10" hidden>
+          <div class="filter-bar" id="models-presets-bar" hidden>
+            <select class="field" id="models-preset" aria-label="Model preset">
+              <option value="">Choose a preset…</option>
+            </select>
+            <button type="button" class="btn compact" id="models-add-preset" disabled>Add preset</button>
+            <button type="button" class="btn compact danger" id="models-retry-failed" hidden>Select failed items</button>
+            <label class="row tight small muted checkbox-label">
+              <input type="checkbox" id="models-selected-only">
+              <span>Selected only</span>
             </label>
-            <button type="submit" class="btn compact primary" id="hf-token-save">Save for session</button>
-            <button type="button" class="btn compact" id="hf-token-clear" hidden>Clear token</button>
-          </form>
-        </div>
-
-        <!-- OpenAI-compatible API key -->
-        <div class="vault-row" aria-label="Session OpenAI API key">
-          <div class="row between">
-            <div class="stack-4">
-              <strong class="small-title">OpenAI-compatible API key</strong>
-              <p class="muted small">Used when Global LLM is switched to OpenAI, Azure AI Foundry, OpenRouter, or custom routers.</p>
-            </div>
-            <span class="pill" id="openai-key-pill">Checking…</span>
-          </div>
-          <form id="openai-key-form" class="key-form" autocomplete="off">
-            <label class="grow">
-              <span class="sr-only">Temporary OpenAI API key for this session</span>
-              <input type="password" class="field mono full" id="openai-key-input" placeholder="Paste temporary OpenAI-compatible API key…" autocomplete="new-password">
-            </label>
-            <button type="submit" class="btn compact primary" id="openai-key-save">Save for session</button>
-            <button type="button" class="btn compact" id="openai-key-clear" hidden>Clear key</button>
-          </form>
-        </div>
-      </section>
-
-      <!-- Gemini Decision Auto-Reviews & QC Gates -->
-      <section class="panel" aria-label="Gemini Decision auto-reviews and QC gates">
-        <div id="decision-controls" class="stack-14" hidden>
-          <div class="row between">
-            <div class="stack-4">
-              <div class="row tight">
-                <h2>Gemini Decision auto-reviews &amp; QC gates</h2>
-                <span class="pill muted-pill" id="decision-status-pill">Loading…</span>
-              </div>
-              <span class="small muted">Automatically audits storyboard takes, prompt fidelity, and audio sync before export.</span>
-            </div>
-            <label class="qc-switch">
-              <input type="checkbox" id="decision-enabled">
-              <span class="label-strong small">Enabled</span>
-            </label>
+            <button type="button" class="btn compact" id="models-reset-filters">Reset filters</button>
           </div>
 
-          <div class="row between">
-            <label class="row tight small muted">
-              <span class="label-strong">Rate-limit tier</span>
-              <select class="field" id="decision-tier">
-                <option value="free">Free (200 RPM · 50k TPM)</option>
-                <option value="paid">Paid (1,500 RPM · 1M TPM)</option>
-              </select>
-            </label>
+          <div class="filter-bar">
+            <div class="seg wrap" role="group" aria-label="Filter by runtime" id="models-runtime-filters"></div>
+            <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
+            <select class="field" id="models-family" aria-label="Filter by model family"></select>
+            <input type="search" class="field grow" id="models-search" placeholder="Search component or filename…" aria-label="Search model inventory">
+            <span class="mono small muted" id="models-shown-count"></span>
+          </div>
+
+          <div class="select-hint" id="models-select-hint">
+            <span id="models-select-hint-text">Select downloaded models to remove them and free disk space.</span>
             <div class="row tight">
-              <span class="small muted mono" id="decision-telemetry"></span>
-              <button type="button" class="btn compact" id="decision-reset-usage">Reset counters</button>
+              <button type="button" class="btn compact" id="models-select-local">Select shown local</button>
+              <button type="button" class="btn compact" id="models-select-installed" hidden>Select installed</button>
+              <button type="button" class="btn compact" id="models-select-missing" hidden>Select missing</button>
+              <button type="button" class="btn compact" id="models-select-incomplete" hidden>Select incomplete</button>
+            </div>
+          </div>
+          <div class="selection-bar" id="models-selection-bar" role="region" aria-label="Model selection actions" hidden>
+            <div class="selection-count">
+              <span class="selection-badge mono" id="models-selection-count">0</span>
+              <span id="models-selection-label">selected</span>
+              <button type="button" class="link-btn" id="models-clear-selection">Clear</button>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact on-ink solid" id="models-download-selected" hidden>Download / update selected</button>
+              <button type="button" class="btn compact on-ink solid" id="models-remove-selected">Remove selected</button>
             </div>
           </div>
 
-          <div class="decision-gauges">
-            <div class="gauge-card">
-              <div class="row between">
-                <span class="small muted label-strong">Requests per minute (RPM)</span>
-                <span class="mono small-title" id="decision-rpm-val">0 / 200</span>
+          <div class="callout fail stack-8" id="models-confirm" role="alert" hidden>
+            <div class="row between">
+              <span class="small" id="models-confirm-text"></span>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="models-confirm-cancel">Cancel</button>
+                <button type="button" class="btn compact solid-danger" id="models-confirm-go">Remove</button>
               </div>
-              <div class="bar-track" aria-hidden="true"><div class="bar-fill" id="decision-rpm-bar"></div></div>
             </div>
-            <div class="gauge-card">
-              <div class="row between">
-                <span class="small muted label-strong">Tokens per minute (TPM)</span>
-                <span class="mono small-title" id="decision-tpm-val">0 / 50,000</span>
-              </div>
-              <div class="bar-track" aria-hidden="true"><div class="bar-fill active" id="decision-tpm-bar"></div></div>
-            </div>
+            <pre class="models-review-pre mono small" id="models-confirm-detail" hidden></pre>
+          </div>
+
+          <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col" class="models-check-col"><span class="sr-only">Select</span></th>
+                  <th scope="col">Component</th>
+                  <th scope="col">Runtime</th>
+                  <th scope="col">Family</th>
+                  <th scope="col">Folder / File</th>
+                  <th scope="col" class="models-size-col">Size</th>
+                  <th scope="col">Presence</th>
+                  <th scope="col" class="models-action-col">Action</th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody"></tbody>
+            </table>
+          </div>
+          <div class="empty-box muted" id="models-empty" hidden>No matching models. Change your search or reset filters.</div>
+        </div>
+      </section>
+
+      <!-- SUB-PANEL 3B: Engine Capabilities -->
+      <section class="panel" id="models-subpanel-engines" role="tabpanel" hidden>
+        <div class="panel-head">
+          <div class="stack-4">
+            <h2 id="engines-heading">Engine capabilities</h2>
+            <p class="muted small">Browse registered engines by runtime tier (Unified h3-serve, Tela-accelerated, ComfyUI, Self-hosted, or Cloud API) and creative task.</p>
+          </div>
+          <div class="row tight">
+            <div class="seg wrap" role="group" aria-label="Filter engines by runtime" id="engine-runtime-filters"></div>
+            <div class="seg wrap" role="group" aria-label="Filter engines by task" id="engine-task-filters"></div>
           </div>
         </div>
+
+        <div id="engines-load" role="status"></div>
+        <div class="engines-grid" id="engines-grid" hidden></div>
       </section>
     </section>
 
@@ -744,10 +924,12 @@
           <h1>Jobs &amp; Recovery</h1>
           <p class="muted small">Track requests, download outputs, and recover unfinished work. Updates every 2 seconds while this tab is open.</p>
         </div>
-        <button type="button" class="btn compact primary" id="jobs-refresh">Refresh jobs</button>
+        <div class="row tight">
+          <span class="jobs-sync-dot mono small muted"><span class="dot" aria-hidden="true"></span>Auto-sync 2s</span>
+          <button type="button" class="btn compact primary" id="jobs-refresh">Refresh jobs</button>
+        </div>
       </div>
 
-      <!-- Streamlined Filter Pills (replaces redundant 4-tile KPI strip) -->
       <div class="jobs-filter-bar">
         <div class="chips" role="group" aria-label="Filter jobs by status" id="jobs-filter-pills">
           <button type="button" class="chip" data-filter="all" aria-pressed="true">All <span class="count mono" id="jobs-count-all">0</span></button>
@@ -765,7 +947,6 @@
           <option value="needs_attention">Needs attention</option>
           <option value="cancelled">Cancelled</option>
         </select>
-        <span class="small muted mono">Auto-sync every 2s</span>
       </div>
 
       <div class="split">
@@ -858,7 +1039,7 @@
       </div>
 
       <section class="panel" aria-label="Browser ownership and recovery">
-        <details class="disclosure">
+        <details class="disclosure" id="jobs-recovery-details">
           <summary>Browser ownership and recovery</summary>
           <div class="disclosure-body stack-10">
             <p class="small muted">Technical job history survives server restarts. Unsaved prompts and uploaded input copies expire after 30 minutes or a restart. This browser's signed ownership cookie expires after 30 days. Recovery never automatically repeats inference. Keep a recovery key to reopen jobs after losing browser cookies. The key grants access to your job history; keep it private.</p>
@@ -1215,145 +1396,13 @@
       </div>
     </section>
 
-    <!-- TAB 6: Models & Engines -->
-    <section id="panel-models" role="tabpanel" class="tab-panel" hidden>
-      <div class="section-head">
-        <div class="stack-4">
-          <span class="eyebrow">Infrastructure</span>
-          <h1>Models &amp; Engines</h1>
-          <p class="muted small">Audit local checkpoint readiness, manage disk footprint, and inspect registered workflow engine capabilities.</p>
-        </div>
-      </div>
-
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <div class="row tight">
-              <h2 id="models-heading">Model readiness</h2>
-              <span class="pill mono" id="models-summary-pill"></span>
-            </div>
-            <p class="muted small" id="models-subtitle">Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).</p>
-          </div>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="models-measure" hidden disabled>Measure folder sizes</button>
-            <button type="button" class="btn compact danger" id="models-clear-all" disabled>Clear downloaded models</button>
-            <button type="button" class="btn compact" id="models-refresh">Refresh local model presence</button>
-          </div>
-        </div>
-
-        <div id="models-workshop-note" class="callout soft small" hidden>
-          Stop GPU endpoints before changing the shared volume. Restart them afterward to load changes. For gated models, accept the Hugging Face terms and set <code>HF_TOKEN</code> in your Modal Secret.
-        </div>
-
-        <div id="models-load" role="status"></div>
-        <div id="models-op-status" class="callout soft stack-4 small" role="status" hidden>
-          <div class="row between">
-            <strong id="models-op-title"></strong>
-            <span class="mono small" id="models-op-pct" hidden></span>
-          </div>
-          <div class="bar-track" id="models-op-bar" aria-hidden="true" hidden><div class="bar-fill" id="models-op-fill"></div></div>
-          <pre class="models-review-pre mono small" id="models-op-detail" hidden></pre>
-        </div>
-
-        <div id="models-content" class="stack-10" hidden>
-          <div class="filter-bar" id="models-presets-bar" hidden>
-            <select class="field" id="models-preset" aria-label="Model preset">
-              <option value="">Choose a preset…</option>
-            </select>
-            <button type="button" class="btn compact" id="models-add-preset" disabled>Add preset</button>
-            <button type="button" class="btn compact danger" id="models-retry-failed" hidden>Select failed items</button>
-            <label class="row tight small muted checkbox-label">
-              <input type="checkbox" id="models-selected-only">
-              <span>Selected only</span>
-            </label>
-            <button type="button" class="btn compact" id="models-reset-filters">Reset filters</button>
-          </div>
-
-          <div class="filter-bar">
-            <div class="seg wrap" role="group" aria-label="Filter by runtime" id="models-runtime-filters"></div>
-            <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
-            <select class="field" id="models-family" aria-label="Filter by model family"></select>
-            <input type="search" class="field grow" id="models-search" placeholder="Search component or filename…" aria-label="Search model inventory">
-            <span class="mono small muted" id="models-shown-count"></span>
-          </div>
-
-          <div class="select-hint" id="models-select-hint">
-            <span id="models-select-hint-text">Select downloaded models to remove them and free disk space.</span>
-            <div class="row tight">
-              <button type="button" class="btn compact" id="models-select-local">Select shown local</button>
-              <button type="button" class="btn compact" id="models-select-installed" hidden>Select installed</button>
-              <button type="button" class="btn compact" id="models-select-missing" hidden>Select missing</button>
-              <button type="button" class="btn compact" id="models-select-incomplete" hidden>Select incomplete</button>
-            </div>
-          </div>
-          <div class="selection-bar" id="models-selection-bar" role="region" aria-label="Model selection actions" hidden>
-            <div class="selection-count">
-              <span class="selection-badge mono" id="models-selection-count">0</span>
-              <span id="models-selection-label">selected</span>
-              <button type="button" class="link-btn" id="models-clear-selection">Clear</button>
-            </div>
-            <div class="row tight">
-              <button type="button" class="btn compact on-ink solid" id="models-download-selected" hidden>Download / update selected</button>
-              <button type="button" class="btn compact on-ink solid" id="models-remove-selected">Remove selected</button>
-            </div>
-          </div>
-
-          <div class="callout fail stack-8" id="models-confirm" role="alert" hidden>
-            <div class="row between">
-              <span class="small" id="models-confirm-text"></span>
-              <div class="row tight">
-                <button type="button" class="btn compact" id="models-confirm-cancel">Cancel</button>
-                <button type="button" class="btn compact solid-danger" id="models-confirm-go">Remove</button>
-              </div>
-            </div>
-            <pre class="models-review-pre mono small" id="models-confirm-detail" hidden></pre>
-          </div>
-
-          <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col" class="models-check-col"><span class="sr-only">Select</span></th>
-                  <th scope="col">Component</th>
-                  <th scope="col">Runtime</th>
-                  <th scope="col">Family</th>
-                  <th scope="col">Folder / File</th>
-                  <th scope="col" class="models-size-col">Size</th>
-                  <th scope="col">Presence</th>
-                  <th scope="col" class="models-action-col">Action</th>
-                </tr>
-              </thead>
-              <tbody id="models-tbody"></tbody>
-            </table>
-          </div>
-          <div class="empty-box muted" id="models-empty" hidden>No matching models. Change your search or reset filters.</div>
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h2 id="engines-heading">Engine capabilities</h2>
-            <p class="muted small">Browse registered engines by runtime tier (Unified h3-serve, Tela-accelerated, ComfyUI, Self-hosted, or Cloud API) and creative task.</p>
-          </div>
-          <div class="row tight">
-            <div class="seg wrap" role="group" aria-label="Filter engines by runtime" id="engine-runtime-filters"></div>
-            <div class="seg wrap" role="group" aria-label="Filter engines by task" id="engine-task-filters"></div>
-          </div>
-        </div>
-
-        <div id="engines-load" role="status"></div>
-        <div class="engines-grid" id="engines-grid" hidden></div>
-      </section>
-    </section>
-
-    <!-- TAB 7: Maintenance -->
+    <!-- TAB 6: Maintenance & Diagnostics -->
     <section id="panel-maintenance" role="tabpanel" class="tab-panel" hidden>
       <div class="section-head">
         <div class="stack-4">
-          <span class="eyebrow">System</span>
-          <h1>Maintenance</h1>
-          <p class="muted small">Repair historical media index entries or reset preferences stored in this browser.</p>
+          <span class="eyebrow">System Utilities</span>
+          <h1>Maintenance &amp; Diagnostics</h1>
+          <p class="muted small">Repair historical media index entries, inspect live runtime integrity, or reset browser preferences.</p>
         </div>
       </div>
 
@@ -1384,6 +1433,26 @@
               <button type="button" class="btn compact" id="reset-cancel">Cancel</button>
               <button type="button" class="btn compact solid-danger" id="reset-go">Confirm reset</button>
             </div>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="Runtime and workspace integrity">
+          <div class="panel-head-col">
+            <h2>Runtime &amp; lease integrity</h2>
+            <p class="muted small">Live read-only snapshot from loaded system telemetry.</p>
+          </div>
+          <dl class="diag-list" id="maint-diag-list"></dl>
+        </section>
+
+        <section class="panel" aria-label="Workspace housekeeping shortcuts">
+          <div class="panel-head-col">
+            <h2>Workspace housekeeping</h2>
+            <p class="muted small">Jump directly to storage cleanup and session recovery tools.</p>
+          </div>
+          <div class="stack-8">
+            <button type="button" class="btn compact full maint-shortcut" id="maint-goto-models">Manage local checkpoints &amp; download caches →</button>
+            <button type="button" class="btn compact full maint-shortcut" id="maint-goto-projects">Clear unused project history takes →</button>
+            <button type="button" class="btn compact full maint-shortcut" id="maint-goto-recovery">Open browser job recovery key →</button>
           </div>
         </section>
       </div>

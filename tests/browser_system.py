@@ -73,6 +73,11 @@ def check_system_page(browser):
                 "mode": "studio", "status_label": "Connected", "gpu": "Test GPU",
                 "can_unload_vram": True,
                 "vram": {"used_gib": used, "free_gib": 80 - used, "total_gib": 80, "used_pct": used / 80 * 100},
+                "capabilities": [
+                    {"label": "Sparse attention", "value": "Sage 2"},
+                    {"label": "Dense attention", "value": "Flash 3"},
+                ],
+                "workers": {"vidu_s3": "stopped", "lip_sync": "idle"},
             }})
         if path == "models":
             model_reads += 1
@@ -178,9 +183,25 @@ def check_system_page(browser):
     page.goto("https://system.test/system/")
     expect(page.locator("#tile-vram-val")).to_have_text("25.0 / 80.0 GiB used")
     expect(page.locator("#tile-vram-sub")).to_have_text("55.0 GiB free")
+    expect(page.locator("#gpu-command-body")).to_contain_text("Test GPU")
     expect(page.locator("#serve-overview-pill")).to_have_text("Standby (starts on demand)")
     expect(page.locator("#tela-overview-pill")).to_have_text("Standby (starts on demand)")
     expect(page.locator("#comfy-overview-pill")).to_have_text("Connected")
+
+    # Verify 4-tier master-detail runtime deck switches inline inspector cleanly.
+    expect(page.locator("#serve-runtime-panel")).to_be_visible()
+    expect(page.locator("#tela-runtime-panel")).to_be_hidden()
+    page.locator('#runtime-tier-tabs button[data-tier="tela"]').click()
+    expect(page.locator("#tela-runtime-panel")).to_be_visible()
+    expect(page.locator("#tela-modes")).to_be_visible()
+    page.locator('#runtime-tier-tabs button[data-tier="comfyui"]').click()
+    expect(page.locator("#comfy-runtime-panel")).to_be_visible()
+    expect(page.locator("#runtime-caps")).to_be_visible()
+    page.locator('#runtime-tier-tabs button[data-tier="workers"]').click()
+    expect(page.locator("#workers-runtime-panel")).to_be_visible()
+    expect(page.locator("#workers-basalt-card")).to_be_visible()
+    page.locator('#runtime-tier-tabs button[data-tier="h3_serve"]').click()
+    expect(page.locator("#serve-runtime-panel")).to_be_visible()
 
     page.get_by_role("tab", name="Maintenance").click()
     page.get_by_role("button", name="Scan historical media").click()
@@ -246,22 +267,24 @@ def check_system_page(browser):
 
     page.get_by_role("tab", name="Models & Engines").click()
     expect(page.locator("#models-load")).to_contain_text("Inventory unavailable")
+    page.get_by_role("button", name="Retry").click()
+    expect(page.locator("#models-content")).to_be_visible()
+    expect(page.locator("#models-kpi-strip")).to_be_visible()
+    expect(page.locator("#models-runtime-filters")).to_be_visible()
+    page.locator('#models-subtabs button[data-subtab="engines"]').click()
     expect(page.get_by_role("heading", name="Engine capabilities (2)")).to_be_visible()
     expect(page.locator("#engine-runtime-filters")).to_be_visible()
     page.locator("#engine-runtime-filters").get_by_role("button", name="Unified h3-serve 1").click()
     expect(page.locator("#engines-grid")).to_contain_text("Soundstage (Drama 3)")
     expect(page.locator("#engines-grid")).not_to_contain_text("MiniMax H3")
     page.locator("#engine-runtime-filters").get_by_role("button", name="All runtimes 2").click()
-    page.get_by_role("button", name="Retry").click()
-    expect(page.locator("#models-content")).to_be_visible()
-    expect(page.locator("#models-runtime-filters")).to_be_visible()
 
-    page.get_by_role("tab", name="Speech & LLM").click()
+    page.get_by_role("tab", name="Serving & Keys").click()
     expect(page.locator("#llm-content")).to_be_visible()
     expect(page.locator("#drama3-content")).to_be_visible()
     expect(page.locator("#zonos3-serving-form")).to_be_visible()
 
-    page.get_by_role("tab", name="Credentials & QC").click()
+    page.locator('#serving-subtabs button[data-subtab="credentials"]').click()
     expect(page.locator("#gemini-key-form")).to_be_visible()
     expect(page.locator("#hf-token-form")).to_be_visible()
     expect(page.locator("#openai-key-form")).to_be_visible()
