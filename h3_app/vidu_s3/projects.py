@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from functools import lru_cache
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -20,6 +21,17 @@ _LOCK = threading.RLock()
 _INBOX: dict[str, dict[str, Any]] = {}
 
 
+def workspace_root(runtime, store=None) -> Path:
+    db = getattr(store, "database", None)
+    if db is not None:
+        return Path(db).parent
+    return Path(os.getenv("H3_WORKSPACE_DIR") or Path(runtime.outputs_dir) / ".h3-workspace")
+
+
+def project_lock():
+    return _LOCK
+
+
 def _safe_id(raw: str | None) -> str:
     cleaned = _SLUG_RE.sub("-", str(raw or "").strip()).strip("-.")
     return cleaned[:64] or f"avatar-{uuid.uuid4().hex[:10]}"
@@ -33,7 +45,10 @@ def _avatar_base_root(workspace_root: Path) -> Path:
 
 def _projects_root(workspace_root: Path, owner: str) -> Path:
     safe_owner = _SLUG_RE.sub("_", str(owner or "default").strip())[:64] or "default"
-    root = _avatar_base_root(workspace_root) / safe_owner
+    base = _avatar_base_root(workspace_root).resolve()
+    root = base / safe_owner
+    if root.resolve() != root or root.parent != base or safe_owner in {".", ".."}:
+        raise H3Error("Invalid Avatar owner.")
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -41,14 +56,16 @@ def _projects_root(workspace_root: Path, owner: str) -> Path:
 def _find_project_dir(workspace_root: Path, owner: str, project_id: str) -> Path | None:
     """Locate an existing Avatar project across owners so Workshop, Studio, and Agents share projects."""
     pid = _safe_id(project_id)
+    if pid != project_id:
+        raise H3Error("Invalid Avatar project ID.")
     own_root = _projects_root(workspace_root, owner).resolve()
     direct = (own_root / pid).resolve()
-    if own_root in direct.parents and (direct / "project.json").is_file():
+    if direct == own_root / pid and (direct / "project.json").is_file():
         return direct
     base = _avatar_base_root(workspace_root).resolve()
     for candidate in sorted(base.glob(f"*/{pid}/project.json")):
         folder = candidate.parent.resolve()
-        if base in folder.parents:
+        if folder == candidate.parent and folder.parent.parent == base:
             return folder
     return None
 
@@ -56,8 +73,11 @@ def _find_project_dir(workspace_root: Path, owner: str, project_id: str) -> Path
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def default_project(name: str = "Untitled Avatar", *, project_id: str | None = None) -> dict[str, Any]:
@@ -96,43 +116,52 @@ def default_project(name: str = "Untitled Avatar", *, project_id: str | None = N
     }
 
 
+def _read_project(meta: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise H3Error(f"Cannot read Avatar project {meta.parent.name}.") from exc
+    if not isinstance(data, dict) or data.get("id", meta.parent.name) != meta.parent.name:
+        raise H3Error("Invalid Avatar project metadata.")
+    return data
+
+
+@lru_cache(maxsize=512)
+def _project_summary(meta: Path, mtime_ns: int, size: int, inode: int) -> dict[str, Any]:
+    """Cache only small picker rows. Atomic replacement changes the file identity."""
+    data = _read_project(meta)
+    return {
+        "id": meta.parent.name,
+        "name": str(data.get("name") or meta.parent.name),
+        "updated_at": float(data.get("updated_at") or 0.0),
+        "engine": str(data.get("engine") or "vidu_s3"),
+        "variant": str(data.get("variant") or policy.DEFAULT_VARIANT),
+        "duration": float(data.get("duration") or policy.DEFAULT_AVATAR_DURATION_S),
+        "has_portrait": bool(data.get("portrait")),
+        "has_audio": bool(data.get("audio")),
+        "take_count": len(data.get("takes") or []),
+        "active_take": data.get("active_take"),
+        "portrait": data.get("portrait"),
+    }
+
+
 def list_projects(workspace_root: Path, owner: str) -> list[dict[str, Any]]:
-    """List saved Avatar projects shared across the workspace (Workshop, Studio, and API agents)."""
-    base = _avatar_base_root(workspace_root)
+    """Prefer this owner's copy of a shared project, then the most recent copy."""
+    base = Path(workspace_root) / "avatar"
     safe_owner = _SLUG_RE.sub("_", str(owner or "default").strip())[:64] or "default"
-    rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    rows = {}
     with _LOCK:
-        metas = sorted(
-            base.glob("*/*/project.json"),
-            key=lambda p: (p.parent.parent.name != safe_owner, -(p.stat().st_mtime if p.is_file() else 0.0)),
-        )
-        for meta in metas:
-            folder = meta.parent
+        for meta in base.glob("*/*/project.json"):
             try:
-                data = json.loads(meta.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                st = meta.stat()
+                row = _project_summary(meta, st.st_mtime_ns, st.st_size, st.st_ino)
+            except (H3Error, OSError, TypeError, ValueError, OverflowError):
                 continue
-            pid = str(data.get("id") or folder.name)
-            if pid in seen:
-                continue
-            seen.add(pid)
-            takes = data.get("takes") or []
-            rows.append({
-                "id": pid,
-                "name": str(data.get("name") or folder.name),
-                "updated_at": float(data.get("updated_at") or 0.0),
-                "engine": str(data.get("engine") or "vidu_s3"),
-                "variant": str(data.get("variant") or policy.DEFAULT_VARIANT),
-                "duration": float(data.get("duration") or policy.DEFAULT_AVATAR_DURATION_S),
-                "has_portrait": bool(data.get("portrait")),
-                "has_audio": bool(data.get("audio")),
-                "take_count": len(takes),
-                "active_take": data.get("active_take"),
-                "portrait": data.get("portrait"),
-            })
-    rows.sort(key=lambda row: row["updated_at"], reverse=True)
-    return rows
+            priority = (meta.parent.parent.name == safe_owner, st.st_mtime_ns)
+            pid = row["id"]
+            if pid not in rows or priority > rows[pid][0]:
+                rows[pid] = (priority, row.copy())
+    return sorted((row for _, row in rows.values()), key=lambda row: row["updated_at"], reverse=True)
 
 
 def project_dir(workspace_root: Path, owner: str, project_id: str) -> Path:
@@ -142,30 +171,40 @@ def project_dir(workspace_root: Path, owner: str, project_id: str) -> Path:
     root = _projects_root(workspace_root, owner)
     pid = _safe_id(project_id)
     folder = (root / pid).resolve()
-    if root.resolve() not in folder.parents:
+    if folder != root / pid:
         raise H3Error("Invalid Avatar project ID.")
     return folder
 
 
 def load_project(workspace_root: Path, owner: str, project_id: str) -> dict[str, Any]:
-    folder = project_dir(workspace_root, owner, project_id)
-    meta = folder / "project.json"
-    if not meta.is_file():
-        raise H3Error(f"Avatar project '{project_id}' was not found.")
     with _LOCK:
-        data = json.loads(meta.read_text(encoding="utf-8"))
-    base = default_project(data.get("name") or project_id, project_id=project_id)
-    base.update(data)
-    return base
+        folder = _find_project_dir(workspace_root, owner, project_id)
+        if folder is None:
+            raise H3Error(f"Avatar project '{project_id}' was not found.")
+        data = _read_project(folder / "project.json")
+        return {**default_project(project_id=folder.name), **data}
 
 
-def save_project(workspace_root: Path, owner: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def save_project(workspace_root: Path, owner: str, payload: Mapping[str, Any], *, editor=False) -> dict[str, Any]:
     pid = _safe_id(str(payload.get("id") or ""))
-    folder = project_dir(workspace_root, owner, pid)
-    folder.mkdir(parents=True, exist_ok=True)
     with _LOCK:
-        existing = load_project(workspace_root, owner, pid) if (folder / "project.json").is_file() else default_project(project_id=pid)
-        merged = {**existing, **dict(payload), "id": pid, "updated_at": time.time()}
+        folder = project_dir(workspace_root, owner, pid)
+        meta = folder / "project.json"
+        exists = meta.is_file()
+        if editor and not exists:
+            raise H3Error("This Avatar project was removed. Reload the project list.")
+        existing = default_project(project_id=pid)
+        if exists:
+            existing.update(_read_project(meta))
+        fields = dict(payload)
+        if editor:
+            fields.pop("takes", None)
+        if exists and fields.get("updated_at", existing["updated_at"]) != existing["updated_at"]:
+            # A render or another editor committed after this snapshot was read.
+            for key in ("takes", "active_take", "name"):
+                fields.pop(key, None)
+        merged = {**existing, **fields, "id": pid, "updated_at": time.time()}
+        merged.pop("file_versions", None)
         merged["name"] = str(merged.get("name") or "Untitled Avatar").strip() or "Untitled Avatar"
         raw_engine = str(merged.get("engine") or "vidu_s3").strip().lower()
         merged["engine"] = raw_engine if raw_engine in {"vidu_s3", "sensenova_realita"} else "vidu_s3"
@@ -180,24 +219,31 @@ def save_project(workspace_root: Path, owner: str, payload: Mapping[str, Any]) -
         except ValueError:
             merged["duration"] = policy.DEFAULT_AVATAR_DURATION_S
         merged["seed"] = int(merged.get("seed") if merged.get("seed") is not None else 42)
-        _atomic_write_json(folder / "project.json", merged)
+        _atomic_write_json(meta, merged)
         return merged
+
+
+def save_editor_project(workspace_root: Path, owner: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Only the renderer and history manager own take records."""
+    return save_project(workspace_root, owner, payload, editor=True)
 
 
 def rename_project(workspace_root: Path, owner: str, project_id: str, name: str) -> dict[str, Any]:
     clean = str(name or "").strip()
     if not clean:
         raise H3Error("Enter a project name.")
-    data = load_project(workspace_root, owner, project_id)
-    data["name"] = clean
-    return save_project(workspace_root, owner, data)
+    with _LOCK:
+        data = load_project(workspace_root, owner, project_id)
+        data["name"] = clean
+        return save_project(workspace_root, owner, data)
 
 
 def delete_project(workspace_root: Path, owner: str, project_id: str) -> None:
-    folder = project_dir(workspace_root, owner, project_id)
     with _LOCK:
-        if folder.is_dir():
-            shutil.rmtree(folder, ignore_errors=True)
+        folder = _find_project_dir(workspace_root, owner, project_id)
+        if folder is None:
+            raise H3Error("Avatar project no longer exists.")
+        shutil.rmtree(folder)
 
 
 def adopt_project_file(workspace_root: Path, owner: str, project_id: str, src: Path | str, kind: str) -> Path:
@@ -234,7 +280,6 @@ def record_take(
     engine: str = "vidu_s3",
     realita_mode: str | None = None,
 ) -> dict[str, Any]:
-    data = load_project(workspace_root, owner, project_id)
     take_id = f"take-{uuid.uuid4().hex[:8]}"
     entry: dict[str, Any] = {
         "id": take_id,
@@ -261,11 +306,13 @@ def record_take(
         entry["kv_checkpoints"] = list(kv_checkpoints)
     if partial_label:
         entry["partial_label"] = str(partial_label)
-    takes = list(data.get("takes") or [])
-    takes.insert(0, entry)
-    data["takes"] = takes
-    data["active_take"] = take_id
-    return save_project(workspace_root, owner, data)
+    with _LOCK:
+        data = load_project(workspace_root, owner, project_id)
+        takes = list(data.get("takes") or [])
+        takes.insert(0, entry)
+        data["takes"] = takes
+        data["active_take"] = take_id
+        return save_project(workspace_root, owner, data)
 
 
 # ---------------------------------------------------------------------------

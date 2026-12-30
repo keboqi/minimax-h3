@@ -47,6 +47,7 @@ from h3_app.workflows.realita import (
     normalize_realita_resolution,
 )
 from h3_app.vidu_s3 import decision as vidu_decision
+from h3_app.vidu_s3.projects import save_editor_project, workspace_root
 from h3_app.vidu_s3 import (
     ATTRIBUTION_TEXT,
     AVATAR_SECTIONS,
@@ -157,16 +158,7 @@ class AvatarPageServices:
 
 
 def _workspace_root(runtime: RuntimeConfig) -> Path:
-    import os
-
-    store = getattr(JOBS, "store", None)
-    db = getattr(store, "database", None)
-    if db is not None:
-        return Path(db).parent
-    env_dir = os.environ.get("H3_WORKSPACE_DIR")
-    if env_dir:
-        return Path(env_dir)
-    return Path(runtime.outputs_dir) / ".h3-workspace"
+    return workspace_root(runtime, getattr(JOBS, "store", None))
 
 
 def _slice_audio_segment(src: Path, dest: Path, start: float, duration: float) -> Path:
@@ -245,6 +237,15 @@ def _try_isolate_vocals(audio_path: Path, runtime: RuntimeConfig, free_gpu, repo
 def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
     """Mount the `/avatar/` standalone page and `/avatar/api/*` endpoints."""
     runs = Runs(busy="An Avatar generation is already running.")
+    from h3_app.take_cleanup import ensure_project_idle, register_project_busy_check
+
+    def busy_project(pid):
+        with runs.lock:
+            if any(run.project == pid and run.finished_at is None for run in runs.items.values()):
+                return "Wait for the Avatar render to finish."
+        return None
+
+    register_project_busy_check(app, "avatar", busy_project)
     granted: dict[str, set[str]] = {}
 
     def grant(owner: str, path: str | Path) -> str:
@@ -788,7 +789,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             merged = {**created, **{k: v for k, v in body.items() if k != "id"}}
             saved = save_project(ws, owner, merged)
         else:
-            saved = save_project(ws, owner, body)
+            saved = save_editor_project(ws, owner, body)
         commit_shared_volume(app)
         return {"project": _with_file_versions(saved), "projects": list_projects(ws, owner)}
 
@@ -810,11 +811,13 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         owner = owner_of(request)
         ws = _workspace_root(services.runtime())
         updated = rename_project(ws, owner, project_id, str(body.get("name") or ""))
+        commit_shared_volume(app)
         return {"project": updated, "projects": list_projects(ws, owner)}
 
     @app.delete(f"{API}/projects/{{project_id}}", include_in_schema=False)
     @guarded
     def remove_project(project_id: str, request: Request):
+        ensure_project_idle("avatar", project_id)
         owner = owner_of(request)
         runtime = services.runtime()
         ws = _workspace_root(runtime)
@@ -829,6 +832,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         except Exception:
             pass
         delete_project(ws, owner, project_id)
+        commit_shared_volume(app)
         return {"projects": list_projects(ws, owner), "cache": draft_cache_stats(runtime.output_dir)}
 
     @app.post(f"{API}/projects/{{project_id}}/upload", include_in_schema=False)
@@ -1103,7 +1107,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         require_gpu()
         owner = owner_of(request)
         ws = _workspace_root(services.runtime())
-        proj = save_project(ws, owner, {**load_project(ws, owner, project_id), **body, "id": project_id})
+        proj = save_editor_project(ws, owner, {**body, "id": project_id})
         if not proj.get("portrait") or not Path(proj["portrait"]).is_file():
             raise H3Error("Add a character portrait image before generating.")
         engine = str(proj.get("engine") or "vidu_s3").strip().lower()
@@ -1292,7 +1296,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         owner = owner_of(request)
         ws = _workspace_root(services.runtime())
         saved_fields = {k: v for k, v in body.items() if k not in {"take_id", "segment_index"}}
-        proj = save_project(ws, owner, {**load_project(ws, owner, project_id), **saved_fields, "id": project_id})
+        proj = save_editor_project(ws, owner, {**saved_fields, "id": project_id})
         if not proj.get("portrait") or not Path(proj["portrait"]).is_file():
             raise H3Error("Add a character portrait image before generating.")
         if not proj.get("audio") or not Path(proj["audio"]).is_file():
@@ -1366,7 +1370,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         runtime = services.runtime()
         ws = _workspace_root(runtime)
         saved_fields = {k: v for k, v in body.items() if k not in {"segment_index"}}
-        proj = save_project(ws, owner, {**load_project(ws, owner, project_id), **saved_fields, "id": project_id})
+        proj = save_editor_project(ws, owner, {**saved_fields, "id": project_id})
         if not proj.get("portrait") or not Path(proj["portrait"]).is_file():
             raise H3Error("Add a character portrait image first.")
         if not proj.get("audio") or not Path(proj["audio"]).is_file():

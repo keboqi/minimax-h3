@@ -1104,6 +1104,9 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     }
   });
 
+  let savedDraft = "";
+  let switching = false;
+
   const renderProject = () => {
     const proj = state.project;
     if (!proj) return;
@@ -1125,10 +1128,15 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     renderUnifiedTimeline();
     renderReadinessRail();
     renderRun();
+    savedDraft = draftSnapshot();
   };
 
   const collectProjectPayload = () => ({
-    ...state.project,
+    id: state.project.id,
+    updated_at: state.project.updated_at,
+    active_take: state.project.active_take,
+    prompt_timeline: state.project.prompt_timeline,
+    reference_timeline: state.project.reference_timeline,
     engine: currentEngine(),
     realita_mode: currentRealitaMode(),
     realita_resolution: currentRealitaResolution(),
@@ -1142,15 +1150,59 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     direction_brief: $("direction-brief").value,
   });
 
+  const draftSnapshot = () => JSON.stringify(collectProjectPayload());
+  const isDirty = () => state.project && draftSnapshot() !== savedDraft;
+
   const saveCurrent = async ({quiet = false} = {}) => {
     if (!state.project) return null;
-    const data = await post("/projects", collectProjectPayload());
+    const payload = collectProjectPayload();
+    const snapshot = JSON.stringify(payload);
+    const data = await post("/projects", payload);
+    if (state.project?.id !== payload.id) return null;
+    if (draftSnapshot() !== snapshot) {
+      state.project.updated_at = data.project.updated_at;
+      throw new Error("Avatar changed during save. Save again to keep your latest edits.");
+    }
     state.project = data.project;
+    savedDraft = draftSnapshot();
     state.projects = data.projects;
     renderProjectSelect();
     if (!quiet) toast("Avatar project saved.");
     return state.project;
   };
+
+  const savePending = async () => {
+    if (isDirty()) await saveCurrent({quiet: true});
+  };
+
+  const switchProject = async (open) => {
+    if (switching) return;
+    switching = true;
+    const controls = ["project-select", "refresh-projects", "new-project", "delete-project", "rename-project", "save-project"];
+    controls.forEach(id => { $(id).disabled = true; });
+    try {
+      await savePending();
+      const data = await open();
+      if (isDirty()) throw new Error("Avatar changed while opening a project. Please try again.");
+      state.project = data.project;
+      if (data.projects) state.projects = data.projects;
+      state.stageView = "auto";
+      state.focusedSegment = 0;
+      state.pendingRefEvent = null;
+      renderProject();
+    } finally {
+      renderProjectSelect();
+      controls.forEach(id => { $(id).disabled = false; });
+      switching = false;
+    }
+  };
+
+  window.addEventListener("beforeunload", event => {
+    if (isDirty()) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+  });
 
   const openLibrary = safely(async (kind, refEventIndex = null) => {
     const dialog = $("library-dialog");
@@ -1161,6 +1213,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
       grid.replaceChildren(...(items || []).map((item) => h("button", {
         type: "button", className: "lib-item",
         onclick: safely(async () => {
+          await savePending();
           const data = await post(`/projects/${state.project.id}/library`, {
             kind: kind === "reference" ? "reference" : kind,
             source: item.path,
@@ -1201,11 +1254,16 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
       state.run = data.run;
       renderRun();
       if (state.run && !state.run.active) {
-        if (state.project) {
-          const refreshed = await request("GET", `/projects/${state.project.id}`);
-          state.project = refreshed.project;
-          state.stageView = "take";
-          renderProject();
+        if (state.project && state.run.project === state.project.id) {
+          const {project} = await request("GET", `/projects/${state.project.id}`);
+          if (state.project?.id === project.id) {
+            const pending = isDirty();
+            state.project = pending ? {...project, ...collectProjectPayload(),
+              updated_at: project.updated_at, active_take: project.active_take} : project;
+            state.stageView = "take";
+            renderProject();
+            if (pending) savedDraft = "";
+          }
         }
         refreshCache();
         return;
@@ -1223,10 +1281,13 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
       try {
         const data = await request("GET", "/pulse");
         if (data.incoming_project) {
-          state.project = data.incoming_project;
-          state.stageView = "auto";
-          if (data.projects) state.projects = data.projects;
-          renderProject();
+          if (isDirty() || switching) {
+            if (data.projects) state.projects = data.projects;
+            renderProjectSelect();
+            toast("Incoming Avatar is available in the project list. Your edits are still open.");
+            return;
+          }
+          await switchProject(() => ({project: data.incoming_project, projects: data.projects}));
           toast(`Loaded "${state.project.name}" into Avatar Studio.`);
         }
       } catch { /* ignore transient */ }
@@ -1266,30 +1327,30 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
       renderPromptTimeline();
     });
 
+    $("refresh-projects").addEventListener("click", safely(() => switchProject(async () => {
+      const {projects} = await request("GET", "/projects");
+      const current = projects.find(item => item.id === state.project?.id) || projects[0];
+      if (!current) return post("/projects", {name: "Untitled Avatar"});
+      const {project} = await request("GET", `/projects/${current.id}`);
+      return {project, projects};
+    })));
     $("project-select").addEventListener("change", safely(async (e) => {
-      const data = await request("GET", `/projects/${e.target.value}`);
-      state.project = data.project;
-      state.stageView = "auto";
-      state.focusedSegment = 0;
-      renderProject();
+      const id = e.target.value;
+      await switchProject(() => request("GET", `/projects/${id}`));
     }));
     $("new-project").addEventListener("click", safely(async () => {
       const name = prompt("New Avatar project name:", "Untitled Avatar");
-      if (!name) return;
-      const data = await post("/projects", {name});
-      state.project = data.project;
-      state.projects = data.projects;
-      state.stageView = "auto";
-      state.focusedSegment = 0;
-      renderProject();
+      if (name) await switchProject(() => post("/projects", {name}));
     }));
     $("rename-project").addEventListener("click", safely(async () => {
       if (!state.project) return;
       const name = prompt("Rename Avatar project:", state.project.name);
       if (!name) return;
+      await savePending();
       const data = await request("PATCH", `/projects/${state.project.id}`, {name});
       state.project = data.project;
       state.projects = data.projects;
+      savedDraft = draftSnapshot();
       renderProjectSelect();
     }));
     $("delete-project").addEventListener("click", safely(async () => {
@@ -1359,6 +1420,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
       const file = e.target.files?.[0];
       e.target.value = "";
       if (!file || !state.project) return;
+      await savePending();
       const form = new FormData();
       form.append("kind", kind);
       form.append("file", file);
@@ -1468,6 +1530,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
       renderEngineSummaryAndPipeline();
     });
     $("clear-cache")?.addEventListener("click", safely(async () => {
+      await savePending();
       const data = await post("/cache/clear", {});
       renderCache(data.cache);
       if (state.project) {

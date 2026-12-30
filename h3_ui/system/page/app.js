@@ -14,6 +14,7 @@
     ["storyboard", "Storyboard"],
     ["dubbing", "Dubbing"],
     ["remake", "Remake"],
+    ["avatar", "Avatar"],
     ["podcast", "Podcast"],
     ["virtual_host", "Virtual Host"],
   ];
@@ -1013,7 +1014,7 @@
     return "project";
   };
   const pluralItems = (items, prefix = "") => plural(items.length, `${prefix}${itemNoun(items)}`);
-  const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM", podcast: "PD", virtual_host: "VH"};
+  const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM", avatar: "AV", podcast: "PD", virtual_host: "VH"};
   const KIND_ORDER = Object.fromEntries(PROJECT_KINDS.map(([kind], index) => [kind, index]));
   const ICONS = {
     pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',

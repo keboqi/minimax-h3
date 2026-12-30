@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from h3_app.soundstage.results import latest_illustrated_video, planning_audio, resolve_result
 from h3_app.errors import H3Error
+from h3_app.vidu_s3 import projects as avatar
 from h3_app.formatting import plural
 from h3_app.provenance import snapshot_path
 from h3_models import write_json_atomic
@@ -251,8 +252,23 @@ def _list_virtual_hosts(runtime) -> list[dict[str, Any]]:
     return items
 
 
+def _list_avatars(root, runtime):
+    from .avatar import media_roots, portrait_source
+
+    roots = media_roots(root, runtime)
+    return [
+        {
+            "kind": "avatar", "id": row["id"], "name": row["name"],
+            "updated": row["updated_at"],
+            **thumb_meta_from_source(portrait_source(row.get("portrait"), roots)),
+            "summary": f"{row['engine']} · {plural(row['take_count'], 'take')}",
+        }
+        for row in avatar.list_projects(root, "imported")
+    ]
+
+
 def list_local_projects(store, runtime) -> list[dict[str, Any]]:
-    """Return every local Soundstage, Storyboard, Dubbing, Remake, Podcast, and Virtual Host item, newest first."""
+    """Return every local Soundstage, Storyboard, Dubbing, Remake, Avatar, Podcast, and Virtual Host item, newest first."""
     from h3_app.dubbing import session as dub_sessions
     from h3_app.remake.project import FOLDER as REMAKE_FOLDER
 
@@ -276,6 +292,9 @@ def list_local_projects(store, runtime) -> list[dict[str, Any]]:
         fs_tasks.append(lambda: _list_dubbing(runtime))
     if remake_root.is_dir():
         fs_tasks.append(lambda: _list_remake(runtime))
+    avatar_root = avatar.workspace_root(runtime, store)
+    if (avatar_root / "avatar").is_dir():
+        fs_tasks.append(lambda: _list_avatars(avatar_root, runtime))
     if podcast_root.is_dir():
         fs_tasks.append(lambda: _list_podcast(runtime))
     if vh_root.is_dir() or legacy_vh_root.is_dir():
@@ -387,6 +406,15 @@ def project_export_stamp(
         ]
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
+    if kind == "avatar":
+        from .avatar import portable_project
+
+        data, files = portable_project(project_id, store=store, runtime=runtime)
+        stamp = hashlib.sha256(json.dumps(data, sort_keys=True).encode())
+        for path in files:
+            stamp.update(f"{path}:{_stat_stamp(path)}".encode())
+        return stamp.hexdigest()[:24]
+
     if kind == "podcast":
         from h3_app.podcast import schema as podcast_schema
 
@@ -397,10 +425,11 @@ def project_export_stamp(
             raise H3Error(f'Podcast project "{project_id}" no longer exists.') from exc
         pdir = st.project_dir(project_id)
         parts = [_stat_stamp(st.json_path(project_id)), str(proj.get("updated_at") or "")]
-        scenes_dir = pdir / "scenes"
-        if scenes_dir.is_dir():
-            for fpath, rel in sorted(_iter_scandir_files(scenes_dir), key=lambda pair: pair[1]):
-                parts.append(f"{rel}:{_stat_stamp(fpath)}")
+        for folder in ("scenes", "music"):
+            directory = pdir / folder
+            if directory.is_dir():
+                for path, rel in sorted(_iter_scandir_files(directory), key=lambda pair: pair[1]):
+                    parts.append(f"{folder}/{rel}:{_stat_stamp(path)}")
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
     if kind == "virtual_host":
@@ -442,7 +471,7 @@ def rename_local_project(
     runtime,
     on_changed: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Rename a local Soundstage, Storyboard, Dubbing, or Remake project."""
+    """Rename a local project."""
     if kind not in PROJECT_KINDS:
         raise H3Error(f"Unsupported project kind: {kind!r}")
     cleaned = str(new_name or "").strip()
@@ -514,6 +543,10 @@ def rename_local_project(
                 "name": updated,
                 "message": f'Renamed Dubbing "{project_id}" to "{updated}".',
             }
+        elif kind == "avatar":
+            avatar.rename_project(avatar.workspace_root(runtime, store), "imported", project_id, cleaned)
+            outcome = dict(kind=kind, old_id=project_id, id=project_id, name=cleaned,
+                           message=f'Renamed Avatar project to "{cleaned}".')
         elif kind == "podcast":
             from h3_app.podcast import schema as podcast_schema
 
@@ -579,7 +612,7 @@ def delete_local_project(
     runtime,
     on_changed: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Remove a local Soundstage, Storyboard, Dubbing, or Remake project."""
+    """Remove a local project."""
     if kind not in PROJECT_KINDS:
         raise H3Error(f"Unsupported project kind: {kind!r}")
 
@@ -629,6 +662,15 @@ def delete_local_project(
                 "name": project_id,
                 "message": f'Removed Dubbing "{project_id}".',
             }
+        elif kind == "avatar":
+            from h3_app.take_cleanup import ensure_project_idle
+
+            ensure_project_idle(kind, project_id)
+            root = avatar.workspace_root(runtime, store)
+            with avatar.project_lock():
+                name = avatar.load_project(root, "imported", project_id)["name"]
+                avatar.delete_project(root, "imported", project_id)
+            outcome = dict(kind=kind, id=project_id, name=name, message=f'Removed Avatar "{name}".')
         elif kind == "podcast":
             from h3_app.podcast import schema as podcast_schema
 
@@ -720,6 +762,10 @@ def _build_local_lookup(
                 for alias in item.get("aliases", ()):
                     if alias:
                         remake_by_alias.setdefault(str(alias), pair)
+        avatars = {}
+        if "avatar" in kinds:
+            avatars = {row["id"]: (row["id"], row["name"])
+                       for row in avatar.list_projects(avatar.workspace_root(runtime, store), "imported")}
         if "podcast" in kinds:
             from h3_app.podcast import schema as podcast_schema
 
@@ -759,6 +805,8 @@ def _build_local_lookup(
                 return None
             local_id, local_name = found
             return local_id, (local_name or remote_name or local_id)
+        if kind == "avatar":
+            return avatars.get(project_id)
         if kind == "podcast":
             return podcast_by_id.get(project_id) or (podcast_by_title.get(remote_name) if remote_name else None)
         if kind == "virtual_host":
@@ -818,6 +866,12 @@ def find_existing_local_project(
         local_id = str(existing_remake["key"])
         local_name = str(existing_remake.get("name") or remote_name or local_id)
         return local_id, local_name
+    if kind == "avatar":
+        try:
+            data = avatar.load_project(avatar.workspace_root(runtime, store), "imported", project_id)
+        except H3Error:
+            return None
+        return data["id"], data["name"]
     if kind == "podcast":
         from h3_app.podcast import schema as podcast_schema
 

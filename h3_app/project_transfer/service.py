@@ -25,6 +25,7 @@ from .constants import (
     PROJECT_TRANSFER_LOCK,
     normalize_storyboard_takes,
 )
+from .avatar import export_avatar, import_avatar
 from .dubbing import _export_dubbing, _import_dubbing
 from .podcast import _export_podcast, _import_podcast
 from .remake import _export_remake, _import_remake
@@ -60,6 +61,8 @@ def build_project_export_plan(
             )
         elif kind == "dubbing":
             plan.display_name = _export_dubbing(plan, project_id, runtime=runtime)
+        elif kind == "avatar":
+            plan.display_name = export_avatar(plan, project_id, store=store, runtime=runtime)
         elif kind == "podcast":
             plan.display_name = _export_podcast(plan, project_id, runtime=runtime)
         elif kind == "virtual_host":
@@ -215,6 +218,11 @@ def import_project_archive(
                     source_name=source_name,
                     deferred_media=deferred_media,
                 )
+        if kind == "avatar":
+            return import_avatar(
+                src, store=store, runtime=runtime, conflict=conflict, owner=owner,
+                source_id=source_id, source_name=source_name,
+            )
         if kind == "podcast":
             return _import_podcast(
                 src,

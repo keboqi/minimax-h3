@@ -1275,18 +1275,12 @@ def build_project_manage_view(
     with root, gr.Column(elem_classes=["h3-ops-panel"]):
         gr.Markdown(
             "### Manage local projects\n"
-            "Rename or remove saved Soundstage, Storyboard, Dubbing, and Remake projects on this server.",
+            "Rename or remove saved projects and custom Virtual Hosts on this server.",
             elem_classes=["h3-ops-section-title"],
         )
         with gr.Row():
             kind_filter = gr.Radio(
-                [
-                    ("All", "all"),
-                    ("Soundstage", "soundstage"),
-                    ("Storyboard", "storyboard"),
-                    ("Dubbing", "dubbing"),
-                    ("Remake", "remake"),
-                ],
+                [("All", "all"), *((label, kind) for kind, label in KIND_LABELS.items())],
                 value="all",
                 label="Project type",
                 scale=1,
@@ -1435,8 +1429,8 @@ def build_project_import_view(
     with root, gr.Column(elem_classes=["h3-ops-panel"]):
         gr.Markdown(
             "### Import projects from another server\n"
-            "Works with both Prism Studio and Prism Workshop URLs. Imports Soundstage, "
-            "Storyboard, Dubbing, and Remake projects along with their clips, cast, takes, and results. "
+            "Works with both Prism Studio and Prism Workshop URLs. Imports projects and custom Virtual Hosts. "
+            "Avatar transfers include rendered takes. GPU draft and checkpoint caches stay on the source server. "
             "Choosing **Overwrite existing** syncs incrementally so only changed or newly generated files transfer.",
             elem_classes=["h3-ops-section-title"],
         )

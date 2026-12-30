@@ -796,6 +796,7 @@ class SystemPageTests(unittest.TestCase):
                 "storyboard": 1,
                 "dubbing": 2,
                 "remake": 1,
+                "avatar": 0,
                 "podcast": 0,
                 "virtual_host": 0,
                 "custom": 1,

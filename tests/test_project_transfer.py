@@ -3895,3 +3895,187 @@ def test_podcast_project_transfer_roundtrip_delta_and_speakers(tmp_path: Path, m
     assert all(item["id"] != pid for item in list_local_projects(dst_store, dst_runtime))
 
 
+
+
+def test_avatar_project_lifecycle_and_delta(tmp_path: Path):
+    from h3_app.vidu_s3 import projects as avatar
+    from h3_app.project_transfer.service import build_project_export_plan, export_project_delta_archive
+    from h3_app.project_transfer.catalog import inspect_local_project_for_delta, _build_local_lookup
+
+    runtime, store = _make_workspace(tmp_path / "source")
+    target, dest = _make_workspace(tmp_path / "target")
+    src = dict(runtime=runtime, store=store)
+    dst = dict(runtime=target, store=dest)
+    root = store.root
+    portrait = runtime.input_dir / "portrait.png"
+    portrait.write_bytes(b"portrait")
+    audio = runtime.input_dir / "voice.wav"
+    audio.write_bytes(b"voice")
+    draft = avatar.default_project("Demo")
+    draft.update(portrait=str(portrait), audio=str(audio), engine="sensenova_realita",
+                 reference_timeline=[{"start": 0, "images": [str(portrait)]}])
+    pid = draft["id"]
+    old = avatar.save_project(root, "artist", draft)
+    for i in range(2):
+        video = runtime.output_dir / f"take{i}.mp4"
+        video.write_bytes(bytes([i]) * 512)
+        latest = avatar.record_take(root, "artist", pid, video_path=video, variant="mini",
+                                    resolution="544", duration=10, seed=i, width=544, height=544,
+                                    draft_latent="local-only", kv_dir="local-cache")
+    assert len(avatar.save_project(root, "artist", old)["takes"]) == 2
+    saved = avatar.save_editor_project(root, "artist", {**old, "direction_brief": "updated"})
+    assert saved["active_take"] == latest["active_take"]
+    assert len(saved["takes"]) == 2
+    assert saved["direction_brief"] == "updated"
+    assert _build_local_lookup({"avatar"}, **src)("avatar", pid, None) == (pid, "Demo")
+    assert list_local_projects(store, runtime)[0]["kind"] == "avatar"
+    plan = build_project_export_plan("avatar", pid, compute_digests=True, **src)
+    assert len(plan.files) == 4
+    archive = export_project_archive("avatar", pid, tmp_path / "avatar.zip", **src)
+    with zipfile.ZipFile(archive) as z:
+        meta = z.read("project.json")
+        assert b"local-only" not in meta and b"local-cache" not in meta
+        assert str(tmp_path).encode() not in meta
+    assert import_project_archive(archive, **dst)["status"] == "imported"
+    restored = avatar.load_project(dest.root, "viewer", pid)
+    assert restored["engine"] == "sensenova_realita"
+    assert restored["reference_timeline"][0]["images"] == [restored["portrait"]]
+    assert Path(restored["portrait"]).read_bytes() == b"portrait"
+    assert Path(restored["audio"]).read_bytes() == b"voice"
+    assert Path(restored["takes"][0]["video"]).read_bytes() == video.read_bytes()
+    assert import_project_archive(archive, conflict="skip", **dst)["status"] == "skipped"
+    assert import_project_archive(archive, conflict="rename", **dst)["status"] == "renamed"
+    state = inspect_local_project_for_delta("avatar", pid, **dst)
+    assert state.portable_digest == plan.portable_digest
+    rename_local_project("avatar", pid, "Changed", **src)
+    delta = export_project_delta_archive("avatar", pid, tmp_path / "delta.zip",
+                                         known_digests=state.files_by_sha256, **src)
+    with zipfile.ZipFile(delta) as z:
+        assert not any(n.startswith("media/") for n in z.namelist())
+    result = import_project_archive(delta, conflict="overwrite", expected_local_digest=state.portable_digest, **dst)
+    assert result["status"] == "overwritten"
+    assert avatar.load_project(dest.root, "viewer", pid)["name"] == "Changed"
+    # Prepending a take must not repurpose an earlier take's path.
+    new_video = runtime.output_dir / "new.mp4"
+    new_video.write_bytes(b"latest")
+    avatar.record_take(root, "artist", pid, video_path=new_video, variant="mini",
+                       resolution="544", duration=10, seed=3, width=544, height=544)
+    updated = export_project_archive("avatar", pid, tmp_path / "updated.zip", **src)
+    import_project_archive(updated, conflict="overwrite", **dst)
+    current = avatar.load_project(dest.root, "viewer", pid)
+    assert current["takes"][1:] == restored["takes"]
+    assert Path(restored["takes"][0]["video"]).read_bytes() == video.read_bytes()
+    assert clear_local_project_history_takes("avatar", pid, **dst)["removed_takes"] == 2
+    assert avatar.load_project(dest.root, "viewer", pid)["takes"] == current["takes"][:1]
+    delete_local_project("avatar", pid, **dst)
+    with pytest.raises(H3Error):
+        avatar.save_editor_project(dest.root, "viewer", restored)
+
+
+def test_avatar_project_missing_media_preserves_destination(tmp_path: Path):
+    from h3_app.vidu_s3 import projects as avatar
+
+    runtime, store = _make_workspace(tmp_path)
+    data = avatar.save_project(store.root, "artist", avatar.default_project("Original"))
+    pid = data["id"]
+    archive = export_project_archive("avatar", pid, tmp_path / "good.zip", runtime=runtime, store=store)
+    broken = tmp_path / "broken.zip"
+    with zipfile.ZipFile(archive) as z, zipfile.ZipFile(broken, "w") as out:
+        out.writestr("manifest.json", z.read("manifest.json"))
+        out.writestr("project.json", json.dumps({**data, "portrait": "media/0.png"}))
+    with pytest.raises(H3Error):
+        import_project_archive(broken, runtime=runtime, store=store, conflict="overwrite")
+    assert avatar.load_project(store.root, "artist", pid) == data
+
+
+def test_podcast_music_stamp_invalidates_cached_archive(tmp_path: Path, monkeypatch):
+    from h3_app.podcast.schema import PodcastStore
+    from h3_ui.project_transfer import _ExportArchiveCache
+
+    monkeypatch.delenv("H3_WORKSPACE_DIR", raising=False)
+    runtime, store = _make_workspace(tmp_path)
+    podcasts = PodcastStore.for_runtime(runtime)
+    pid = podcasts.create()["project_id"]
+    track = podcasts.project_dir(pid) / "music" / "theme.wav"
+    track.parent.mkdir(exist_ok=True)
+    cache = _ExportArchiveCache()
+    try:
+        for content in (b"first", b"updated", None):
+            if content is None:
+                track.unlink()
+            else:
+                track.write_bytes(content)
+            path = cache.get_or_build("podcast", pid, runtime=runtime, store=store)
+            with zipfile.ZipFile(path) as z:
+                if content is None:
+                    assert "music/theme.wav" not in z.namelist()
+                else:
+                    assert z.read("music/theme.wav") == content
+    finally:
+        cache.cleanup()
+
+
+def test_avatar_project_http_push_skip_delta_and_pull(tmp_path: Path):
+    from h3_app.vidu_s3 import projects as avatar
+    from h3_app.project_transfer.remote import push_remote_projects
+
+    runtime, store = _make_workspace(tmp_path / "studio")
+    remote, dest = _make_workspace(tmp_path / "workshop")
+    app = FastAPI()
+    install_project_transfer_routes(app, store=dest, runtime_config=lambda: remote)
+    portrait = runtime.input_dir / "face.png"
+    portrait.write_bytes(b"portrait")
+    data = avatar.save_project(store.root, "artist", {**avatar.default_project("Host"), "portrait": str(portrait)})
+    pid = data["id"]
+    selection = [("avatar", pid, "Host")]
+    options = dict(runtime=runtime, store=store)
+    with _serve_fastapi(app) as url:
+        def push(mode):
+            return push_remote_projects(url, selection, **options, conflict=mode, storyboard_takes="all",
+                                        progress=lambda _: None)[0]
+
+        assert push("rename")["status"] == "imported"
+        assert push("skip")["status"] == "skipped"
+        assert push("overwrite")["status"] == "up_to_date"
+        avatar.save_editor_project(store.root, "artist", {"id": pid, "seed": 91})
+        assert push("overwrite")["status"] == "overwritten"
+        assert avatar.load_project(dest.root, "viewer", pid)["seed"] == 91
+        avatar.rename_project(dest.root, "viewer", pid, "From Workshop")
+        result = import_remote_projects(url, selection, conflict="overwrite", **options)
+        assert result[0]["status"] == "overwritten"
+        assert avatar.load_project(store.root, "artist", pid)["name"] == "From Workshop"
+
+
+def test_avatar_project_index_cache_and_busy_guard(tmp_path, monkeypatch):
+    from h3_app.vidu_s3 import projects as avatar
+    from h3_app.take_cleanup import register_project_busy_check
+
+    runtime, store = _make_workspace(tmp_path)
+    opts = dict(store=store, runtime=runtime)
+    data = avatar.save_project(store.root, "artist", avatar.default_project("Original"))
+    pid = data["id"]
+    broken = store.root / "avatar" / "artist" / "broken" / "project.json"
+    broken.parent.mkdir()
+    broken.write_text("[]")
+    calls = []
+    read = avatar._read_project
+
+    def count(path):
+        calls.append(path.parent.name)
+        return read(path)
+
+    monkeypatch.setattr(avatar, "_read_project", count)
+    avatar.list_projects(store.root, "artist")[0]["name"] = "Changed locally"
+    assert avatar.list_projects(store.root, "artist")[0]["name"] == "Original"
+    assert calls.count(pid) == 1
+    rename_local_project("avatar", pid, "Renamed", **opts)
+    assert avatar.list_projects(store.root, "artist")[0]["name"] == "Renamed"
+    app = FastAPI()
+    register_project_busy_check(app, "avatar", lambda key: "Rendering" if key == pid else None)
+    archive = export_project_archive("avatar", pid, tmp_path / "busy.zip", **opts)
+    with pytest.raises(H3Error, match="Rendering"):
+        import_project_archive(archive, conflict="overwrite", **opts)
+    for operation in (delete_local_project, clear_local_project_history_takes):
+        with pytest.raises(H3Error, match="Rendering"):
+            operation("avatar", pid, **opts)
+    assert avatar.load_project(store.root, "artist", pid)["name"] == "Renamed"
