@@ -136,6 +136,11 @@ def parse_kandinsky3d_options(raw: dict[str, Any] | None, *, strict: bool = Fals
     """Normalize and validate Kandinsky3D generation / cutout options once for all UI routes."""
     cfg = raw if isinstance(raw, dict) else {}
     with_texture = bool(cfg.get("with_texture", True))
+    renderer = str(cfg.get("renderer") or "auto").strip().lower()
+    if renderer not in {"auto", "native", "blender", "official", "fast"}:
+        if strict:
+            raise H3Error("Unknown Kandinsky3D texture renderer.")
+        renderer = "auto"
 
     raw_faces = cfg.get("max_faces", KANDINSKY3D_DEFAULT_MAX_FACES)
     if raw_faces in (None, ""):
@@ -184,6 +189,7 @@ def parse_kandinsky3d_options(raw: dict[str, Any] | None, *, strict: bool = Fals
 
     return {
         "with_texture": with_texture,
+        "renderer": renderer,
         "max_faces": max_faces,
         "background_mode": bg_mode,
         "sam31_prompt": sam31_prompt,
@@ -716,7 +722,8 @@ def texture_mesh(
 
     resolved_mask = _load_mask_bytes(mask_path, mask_bytes)
     mgr = shared_h3_serve(runtime)
-    opts: dict[str, Any] = {"offload": offload, "renderer": renderer}
+    # Renderer selection is request-local. Changing modes reuses the same loaded DiT.
+    opts: dict[str, Any] = {"offload": offload}
     if blender_path:
         opts["blender_path"] = str(Path(blender_path).expanduser().resolve())
     if not mgr.settings.endpoint_url:

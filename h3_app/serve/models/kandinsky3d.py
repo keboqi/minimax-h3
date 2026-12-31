@@ -251,7 +251,14 @@ def _load_trimesh_from_source(mesh_source: Path | bytes, *, file_type: str = "gl
     if isinstance(loaded, trimesh.Trimesh):
         mesh = loaded
     elif isinstance(loaded, trimesh.Scene):
-        mesh = loaded.to_geometry()
+        # Scene.to_geometry copies meshes without their imported vertex normals.
+        # Our single-mesh GLBs already use world coordinates and need no flattening.
+        nodes = loaded.graph.nodes_geometry
+        if len(nodes) == 1:
+            transform, name = loaded.graph[next(iter(nodes))]
+            mesh = loaded.geometry[name] if np.array_equal(transform, np.eye(4)) else loaded.to_geometry()
+        else:
+            mesh = loaded.to_geometry()
         if not isinstance(mesh, trimesh.Trimesh):
             raise ValueError("No triangle mesh geometry found in input mesh")
     else:
@@ -937,7 +944,7 @@ def _clean_mesh_for_uv(mesh: Any) -> Any:
     return _wrap_uv_mesh(clean_verts, clean_faces)
 
 
-def _uv_interiors_overlap(tri: np.ndarray) -> bool:
+def _uv_interiors_overlap(tri: np.ndarray, conflicts: np.ndarray | None = None) -> bool:
     """Sweep U bounds, then test separating edges on candidate CCW triangles."""
     lo, hi = tri.min(axis=1), tri.max(axis=1)
     order = np.argsort(lo[:, 0])
@@ -963,12 +970,17 @@ def _uv_interiors_overlap(tri: np.ndarray) -> bool:
             for offset in range(0, len(i), 8192):
                 chunk = slice(offset, offset + 8192)
                 a, b = tri[start + i[chunk]], tri[left + j[chunk]]
-                if (~(separated(a, b) | separated(b, a))).any():
-                    return True
-    return False
+                overlaps = ~(separated(a, b) | separated(b, a))
+                if overlaps.any():
+                    if conflicts is None:
+                        return True
+                    # Removing one endpoint per conflicting pair leaves disjoint interiors.
+                    conflicts[order[left + j[chunk][overlaps]]] = True
+    return conflicts is not None and bool(conflicts.any())
 
 
-def _validate_uv_fast(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray) -> bool:
+def _validate_uv_fast(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray,
+                      *, conflicts: np.ndarray | None = None) -> bool:
     """Fast vectorized UV validity check (milliseconds instead of per-triangle Python loops)."""
     if uv.ndim != 2 or uv.shape != (len(vertices), 2) or not len(faces):
         return False
@@ -983,11 +995,58 @@ def _validate_uv_fast(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray) -
     e1 = tri_uv[:, 1] - tri_uv[:, 0]
     e2 = tri_uv[:, 2] - tri_uv[:, 0]
     doubled_area = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
-    if (np.abs(doubled_area) <= 1e-12).any():
-        return False
+    collapsed = np.abs(doubled_area) <= 1e-12
+    if collapsed.any():
+        if conflicts is None:
+            return False
+        conflicts[collapsed] = True
     clockwise = doubled_area < 0
     tri_uv[clockwise] = tri_uv[clockwise, ::-1]
-    return not _uv_interiors_overlap(tri_uv)
+    return not _uv_interiors_overlap(tri_uv, conflicts)
+
+
+def _finish_uv_atlas(
+    source: Any, mapping: np.ndarray, faces: np.ndarray, uv: np.ndarray, resolution: int, method: str
+) -> tuple[Any, str]:
+    """Keep healthy charts intact and reserve a padded strip for isolated bad faces."""
+    vertices = np.asarray(source.vertices)
+    conflicts = np.zeros(len(faces), dtype=bool)
+    if _validate_uv_fast(vertices[mapping], faces, uv, conflicts=conflicts):
+        return _remap_uv_mesh(source, mapping, faces, uv), method
+
+    count = int(conflicts.sum())
+    # A single bad triangle must not turn a 100k-face mesh into 100k UV seams.
+    # Reject globally broken atlases so the caller can try another projection.
+    cell = 16 if count <= (resolution // 16) * (resolution // 64) else 12
+    columns = max(1, resolution // cell)
+    # Scaling to make room can collapse extremely thin triangles at float32
+    # precision. Check the final coordinates before detaching the patches.
+    for _ in range(4):
+        count = int(conflicts.sum())
+        rows = math.ceil(count / columns)
+        if not count or count == len(faces) or rows * cell > resolution // 4:
+            raise ValueError(f"Unusable {method} atlas ({count} conflicting faces of {len(faces)})")
+        scaled = uv.astype(np.float32, copy=True)
+        scaled[:, 1] *= 1 - rows * cell / resolution
+        remaining = ~conflicts
+        extra = np.zeros(remaining.sum(), dtype=bool)
+        if _validate_uv_fast(vertices[mapping], faces[remaining], scaled, conflicts=extra):
+            break
+        conflicts[remaining] = extra
+    else:
+        raise ValueError(f"Could not repair {method} atlas")
+
+    used, inverse = np.unique(faces[~conflicts], return_inverse=True)
+    kept = scaled[used]
+    ids = np.arange(count)
+    origins = np.column_stack((ids % columns * cell, resolution - (1 + ids // columns) * cell))
+    patches = (origins[:, None, :] + np.array([[3, 3], [cell - 3, 3], [3, cell - 3]])) / resolution
+    packed = np.vstack((kept, patches.reshape(-1, 2))).astype(np.float32)
+    remap = np.concatenate((mapping[used], mapping[faces[conflicts].ravel()]))
+    repaired = np.empty_like(faces)
+    repaired[~conflicts] = inverse.reshape(-1, 3)
+    repaired[conflicts] = np.arange(len(used), len(remap)).reshape(-1, 3)
+    return _remap_uv_mesh(source, remap, repaired, packed), method + "_repaired"
 
 
 def _shelf_pack_boxes(widths: np.ndarray, heights: np.ndarray, pad: float) -> tuple[np.ndarray, np.ndarray, float]:
@@ -1046,7 +1105,12 @@ def _shelf_pack_boxes(widths: np.ndarray, heights: np.ndarray, pad: float) -> tu
 
 
 def build_box_island_uv_atlas(mesh: Any, *, uv_resolution: int = 2048) -> Any:
-    """Fast pure-NumPy 6-direction connected-island orthographic UV atlas (<0.5s, <30 MB RAM).
+    """Build a six-direction atlas while keeping adjacent faces in shared charts."""
+    return _box_island_atlas(mesh, uv_resolution)[0]
+
+
+def _box_island_atlas(mesh: Any, uv_resolution: int) -> tuple[Any, str]:
+    """Build and validate a connected-island orthographic atlas.
 
     Splits faces into 6 dominant-normal buckets (`±X, ±Y, ±Z`), separates edge-connected islands
     within each bucket so distinct parts (hair strands, limbs, clothing folds) never collide, and
@@ -1098,84 +1162,32 @@ def build_box_island_uv_atlas(mesh: Any, *, uv_resolution: int = 2048) -> Any:
     except Exception:
         island_labels = buckets.copy()
 
-    # Keep connected islands separate (never collapse back into 6 overlapping orthographic buckets).
-    n_islands = int(island_labels.max()) + 1 if len(island_labels) else 0
-    def face_grid():
-        # Guaranteed disjoint cells for fragmented meshes or self-overlapping projections.
-        grid_n = max(1, math.ceil(math.sqrt(n_faces)))
-        cell = 1.0 / float(grid_n)
-        pad_c = cell * 0.08
-        idx = np.arange(n_faces, dtype=np.int64)
-        gx = (idx % grid_n).astype(np.float32) * cell
-        gy = (idx // grid_n).astype(np.float32) * cell
-        out_faces = np.arange(n_faces * 3, dtype=np.int64).reshape(-1, 3)
-        out_uv = np.empty((n_faces * 3, 2), dtype=np.float32)
-        out_uv[0::3, 0], out_uv[0::3, 1] = gx + pad_c, gy + pad_c
-        out_uv[1::3, 0], out_uv[1::3, 1] = gx + cell - pad_c, gy + pad_c
-        out_uv[2::3, 0], out_uv[2::3, 1] = gx + pad_c, gy + cell - pad_c
-        return _remap_uv_mesh(mesh, faces.reshape(-1), out_faces, np.clip(out_uv, 0.0, 1.0))
-
-    if n_islands > 12_000:
-        return face_grid()
-
-    f_order = np.argsort(island_labels, kind="mergesort")
-    sorted_labels = island_labels[f_order]
-    split_pts = np.flatnonzero(sorted_labels[1:] != sorted_labels[:-1]) + 1
-    groups = np.split(f_order, split_pts)
-
-    island_v_ids: list[np.ndarray] = []
-    island_local_f: list[np.ndarray] = []
-    island_uv_local: list[np.ndarray] = []
-    widths = np.empty(len(groups), dtype=np.float64)
-    heights = np.empty(len(groups), dtype=np.float64)
-
-    for gi, f_idx in enumerate(groups):
-        g_faces = faces[f_idx]
-        u_verts, inv = np.unique(g_faces, return_inverse=True)
-        pts = verts[u_verts]
-        b_id = int(buckets[f_idx[0]])
-        ax = b_id // 2
-        neg = (b_id % 2) == 0
-        if ax == 0:
-            u_c, v_c = (-pts[:, 1] if neg else pts[:, 1]), pts[:, 2]
-        elif ax == 1:
-            u_c, v_c = (-pts[:, 0] if neg else pts[:, 0]), pts[:, 2]
-        else:
-            u_c, v_c = (-pts[:, 0] if neg else pts[:, 0]), pts[:, 1]
-        u_c = u_c - float(u_c.min())
-        v_c = v_c - float(v_c.min())
-        widths[gi] = max(float(u_c.max()), 1e-6)
-        heights[gi] = max(float(v_c.max()), 1e-6)
-        island_v_ids.append(u_verts)
-        island_local_f.append(inv.reshape(-1, 3))
-        island_uv_local.append(np.stack((u_c, v_c), axis=-1))
-
-    est_side = max(float(widths.max()), float(heights.max()), math.sqrt(float(np.sum(widths * heights))))
-    pad = est_side * (2.5 / max(256.0, float(uv_resolution)))
+    # Split vertices only at chart boundaries, even on highly fragmented meshes.
+    # Vectorized packing avoids a Python mesh allocation per island.
+    _, labels = np.unique(island_labels, return_inverse=True)
+    labels = labels.ravel()
+    keys = labels[:, None] * np.int64(len(verts)) + faces
+    unique, inverse = np.unique(keys, return_inverse=True)
+    chart, mapping = np.divmod(unique, len(verts))
+    out_faces = inverse.reshape(-1, 3)
+    chart_bucket = np.empty(int(labels.max()) + 1, dtype=np.int64)
+    chart_bucket[labels] = buckets
+    direction = chart_bucket[chart]
+    axis = direction // 2
+    pts = verts[mapping]
+    u = np.where(axis == 0, pts[:, 1], pts[:, 0]) * np.where(direction % 2, 1, -1)
+    v = np.where(axis == 2, pts[:, 1], pts[:, 2])
+    local = np.column_stack((u, v))
+    starts = np.r_[0, np.flatnonzero(np.diff(chart)) + 1]
+    local -= np.minimum.reduceat(local, starts, axis=0)[chart]
+    widths, heights = np.maximum(np.maximum.reduceat(local, starts, axis=0), 1e-6).T
+    est_side = max(widths.max(), heights.max(), math.sqrt(float(widths @ heights)))
+    margin = 2.0 / max(256, uv_resolution)
+    pad = est_side * 2.5 * margin
     xs, ys, side = _shelf_pack_boxes(widths, heights, pad)
-
-    margin = 2.0 / max(256.0, float(uv_resolution))
-    scale = (1.0 - 2.0 * margin) / side
-
-    out_faces_list: list[np.ndarray] = []
-    out_uv_list: list[np.ndarray] = []
-    v_offset = 0
-    for gi in range(len(groups)):
-        v_ids = island_v_ids[gi]
-        out_faces_list.append(island_local_f[gi] + v_offset)
-        uv_g = island_uv_local[gi]
-        uv_packed = np.empty_like(uv_g, dtype=np.float32)
-        uv_packed[:, 0] = np.clip((uv_g[:, 0] + xs[gi]) * scale + margin, 0.0, 1.0)
-        uv_packed[:, 1] = np.clip((uv_g[:, 1] + ys[gi]) * scale + margin, 0.0, 1.0)
-        out_uv_list.append(uv_packed)
-        v_offset += len(v_ids)
-
-    mapping = np.concatenate(island_v_ids)
-    out_faces = np.concatenate(out_faces_list, axis=0).astype(np.int64)
-    out_uv = np.concatenate(out_uv_list, axis=0).astype(np.float32)
-    if not _validate_uv_fast(verts[mapping], out_faces, out_uv):
-        return face_grid()
-    return _remap_uv_mesh(mesh, mapping, out_faces, out_uv)
+    local += np.column_stack((xs, ys))[chart]
+    packed = (local * ((1 - 2 * margin) / side) + margin).astype(np.float32)
+    return _finish_uv_atlas(mesh, mapping, out_faces, packed, uv_resolution, "box_island")
 
 
 _XATLAS_WORKER_SCRIPT = r"""
@@ -1304,6 +1316,7 @@ def prepare_mesh_uv_fast(
     max_uv_faces: int | None = 50_000,
     work_dir: str | Path | None = None,
     xatlas_timeout_seconds: float = 60.0,
+    skip_xatlas: bool = False,
     cancel_event: threading.Event | None = None,
     emit: Callable[[str, float], None] | None = None,
 ) -> tuple[Any, str]:
@@ -1313,7 +1326,7 @@ def prepare_mesh_uv_fast(
     in <0.5s so `xatlas` stays fast (~10-25s for 30k-50k faces with ~55% UV coverage), runs
     block-aligned `xatlas` in a cancellable subprocess with live SSE heartbeats, and falls back
     cleanly to `build_box_island_uv_atlas` if `xatlas` times out or is unavailable.
-    Returns `(uv_mesh, method)` where `method` is `"xatlas"` or `"box_island"`.
+    Method names end in `_repaired` when individual faces needed separate UV patches.
     """
     if cancel_event is not None and cancel_event.is_set():
         raise _RequestCancelledError("UV unwrapping cancelled")
@@ -1328,6 +1341,10 @@ def prepare_mesh_uv_fast(
     if emit is not None:
         emit(f"uv_unwrap ({n_faces:,} faces)", 0.12)
 
+    if skip_xatlas:
+        if emit is not None:
+            emit(f"uv_unwrap (fast box-atlas · {n_faces:,} faces)", 0.22)
+        return _box_island_atlas(cleaned, int(uv_resolution))
     timeout = max(5.0, min(float(xatlas_timeout_seconds or 60.0), 180.0))
     tmp_ctx = tempfile.TemporaryDirectory(prefix="h3-uv-", dir=str(work_dir) if work_dir else None)
     try:
@@ -1359,9 +1376,7 @@ def prepare_mesh_uv_fast(
                 if not np.isfinite(uv).all() or uv.min() < -1e-4 or uv.max() > 1.0001:
                     raise ValueError("Invalid xatlas UV coordinates")
                 uv_clamped = np.clip(uv, 0.0, 1.0).astype(np.float32)
-                new_verts = verts[vmapping]
-                if _validate_uv_fast(new_verts, out_faces, uv_clamped):
-                    return _remap_uv_mesh(cleaned, vmapping, out_faces, uv_clamped), "xatlas"
+                return _finish_uv_atlas(cleaned, vmapping, out_faces, uv_clamped, int(uv_resolution), "xatlas")
     except _RequestCancelledError:
         raise
     except Exception:
@@ -1371,7 +1386,7 @@ def prepare_mesh_uv_fast(
         raise _RequestCancelledError("UV unwrapping cancelled")
     if emit is not None:
         emit(f"uv_unwrap (fast box-atlas · {n_faces:,} faces)", 0.22)
-    return build_box_island_uv_atlas(cleaned, uv_resolution=int(uv_resolution)), "box_island"
+    return _box_island_atlas(cleaned, int(uv_resolution))
 
 
 def _import_kandinsky3d_error_message(exc: Exception) -> str:
@@ -1832,6 +1847,20 @@ def _cancel_between_forwards(pipe: Any, event: threading.Event | None):
             handle.remove()
 
 
+def _extend_uv_edges(baked: np.ndarray, valid: np.ndarray) -> None:
+    """Pad empty UV gutters from the nearest covered texel, including both PBR channels."""
+    from scipy.ndimage import distance_transform_edt
+
+    covered = np.asarray(valid, dtype=bool)
+    if covered.shape != baked.shape[:2] or not covered.any() or covered.all():
+        return
+    # Only touch the gutters. Preserve upstream inpainting on all surface texels.
+    y, x = distance_transform_edt(~covered, return_distances=False, return_indices=True)
+    near = ~covered & (np.abs(y - np.arange(len(y), dtype=np.int32)[:, None]) <= 4)
+    near &= np.abs(x - np.arange(x.shape[1], dtype=np.int32)) <= 4
+    baked[near] = baked[y[near], x[near]]
+
+
 def _cancellable_bake(run_def: Callable, event: threading.Event | None, *args: Any):
     """Check cancellation between upstream projection stages and each F2 channel."""
     _check_texture_cancel(event)
@@ -1880,7 +1909,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         self.offload = _resolve_tex_offload(offload, self.device)
         self.blender_path = str(Path(blender_path).expanduser().resolve()) if blender_path else None
         eff_renderer = str(renderer or "auto").strip().lower()
-        self.renderer = eff_renderer if eff_renderer in {"auto", "blender", "native"} else "auto"
+        self.renderer = eff_renderer if eff_renderer in {"auto", "blender", "native", "official", "fast"} else "auto"
         self._rmbg_remover: Any = None
         self._textured_meshes = 0
 
@@ -1961,9 +1990,8 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         return runner
 
     def _resolve_blender_executable(self, requested_renderer: str) -> str | None:
-        # `auto` defaults to the zero-Blender native orthographic renderer (pixel-exact to Blender 4.1.1
-        # in ~1.4s without Cycles PTX JIT compile stalls); only launch Blender when explicitly requested.
-        if requested_renderer != "blender":
+        # Only launch Blender when explicitly requested.
+        if requested_renderer not in {"blender", "official"}:
             return None
         from kandinsky3d.rendering.blender import resolve_blender
 
@@ -2070,6 +2098,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         material_guidance_scale: float | None,
         max_uv_faces: int | None,
         blender_exe: str | None,
+        skip_xatlas: bool,
         render_timeout_seconds: float,
         xatlas_timeout_seconds: float,
         cancel_event: threading.Event | None,
@@ -2090,6 +2119,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                 uv_resolution=uv_res,
                 max_uv_faces=max_uv_faces,
                 work_dir=tmp_dir,
+                skip_xatlas=skip_xatlas,
                 xatlas_timeout_seconds=xatlas_timeout_seconds,
                 cancel_event=cancel_event,
                 emit=emit,
@@ -2138,7 +2168,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
             ]
             exec_dev = getattr(pipe, "_execution_device", self.device)
             with self._stage_heartbeat("project_bake", 0.78, 0.93, 20.0, emit, cancel_event):
-                baked, _, _ = _cancellable_bake(
+                baked, observed, diagnostics = _cancellable_bake(
                     run_def,
                     cancel_event,
                     prepared_mesh,
@@ -2148,6 +2178,9 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                     exec_dev,
                     [1.0] * 6,
                 )
+                coverage = diagnostics["surface"]["valid"]
+                del diagnostics, observed
+                _extend_uv_edges(baked, coverage)
 
         albedo_image = Image.fromarray(baked[..., :3], mode="RGB")
         metallic_roughness = np.zeros((*baked.shape[:2], 3), dtype=np.uint8)
@@ -2193,7 +2226,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         max_uv_faces: int | None = 50_000,
         renderer: str | None = None,
         render_timeout_seconds: float = 600.0,
-        xatlas_timeout_seconds: float = 60.0,
+        xatlas_timeout_seconds: float | None = None,
         output_path: Path | None = None,
         return_textures: bool = False,
         render_preview: bool = False,
@@ -2241,7 +2274,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
 
                 mesh = _load_trimesh_from_source(mesh_source, file_type=mesh_file_type)
                 eff_renderer = str(renderer or self.renderer or "auto").strip().lower()
-                if eff_renderer not in {"auto", "blender", "native"}:
+                if eff_renderer not in {"auto", "blender", "native", "official", "fast"}:
                     raise ValueError(f"Unsupported Kandinsky3D texture renderer: {eff_renderer!r}")
 
                 gen: torch.Generator | None = None
@@ -2250,16 +2283,23 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                     gen = torch.Generator(device=gen_dev).manual_seed(int(seed))
 
                 blender_exe = self._resolve_blender_executable(eff_renderer)
-                used_renderer = "blender" if blender_exe else "native"
-                uv_method = "pipeline"
+                official = eff_renderer == "official"
+                used_renderer = "native" if eff_renderer == "auto" else eff_renderer
+                uv_method = "upstream_xatlas" if official else "pipeline"
+                if xatlas_timeout_seconds is None:
+                    uv_timeout = 300.0 if official else 60.0
+                else:
+                    uv_timeout = float(xatlas_timeout_seconds)
 
-                if not hasattr(self.pipe, "generate_texture_maps"):
+                # Upstream owns UV preparation, Blender, diffusion and baking.
+                # Never substitute the native renderer or fallback atlas on failure.
+                if official or not hasattr(self.pipe, "generate_texture_maps"):
                     _emit("texture_pipeline", 0.20)
                     call_kwargs: dict[str, Any] = {
                         "generator": gen,
                         "remove_background": False,
                         "render_timeout_seconds": float(render_timeout_seconds),
-                        "xatlas_timeout_seconds": float(xatlas_timeout_seconds),
+                        "xatlas_timeout_seconds": uv_timeout,
                     }
                     if blender_exe is not None:
                         call_kwargs["blender_path"] = blender_exe
@@ -2270,7 +2310,8 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                     ):
                         if val is not None:
                             call_kwargs[key] = cast(val)
-                    textured = self.pipe(pil_img, mesh, **call_kwargs)
+                    with self._stage_heartbeat("texture_pipeline", 0.20, 0.93, 120.0, _emit, cancel_event):
+                        textured = self.pipe(pil_img, mesh, **call_kwargs)
                 else:
                     textured, uv_method = self._run_native_texture_pipeline(
                         pil_img,
@@ -2281,8 +2322,9 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                         material_guidance_scale=material_guidance_scale,
                         max_uv_faces=max_uv_faces,
                         blender_exe=blender_exe,
+                        skip_xatlas=eff_renderer == "fast",
                         render_timeout_seconds=float(render_timeout_seconds),
-                        xatlas_timeout_seconds=float(xatlas_timeout_seconds),
+                        xatlas_timeout_seconds=uv_timeout,
                         cancel_event=cancel_event,
                         emit=_emit,
                     )

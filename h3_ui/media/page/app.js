@@ -1814,6 +1814,7 @@
         temperature: Number($("temperature").value || 0),
         with_texture: Boolean($("k3d-texture")?.checked ?? true),
         max_faces: Number($("k3d-faces")?.value || 50000),
+        renderer: $("k3d-renderer")?.value || "auto",
         ...k3dCutoutParams(),
         prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
       });

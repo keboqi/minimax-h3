@@ -306,6 +306,8 @@ def install_media_work_routes(
                 "max_faces": opts["max_faces"],
                 "background_mode": opts["background_mode"],
             }
+            if opts["renderer"] != "auto":
+                k3d_payload["renderer"] = opts["renderer"]
             for opt_key in ("sam31_prompt", "bg_tolerance", "layer_id"):
                 if opts[opt_key] not in (None, ""):
                     k3d_payload[opt_key] = opts[opt_key]

@@ -126,7 +126,7 @@ _TEXTURE3D_NUM_SPECS = (
     ("material_guidance_scale", "material_guidance_scale", float, "a number", None, 0.0),
     ("max_uv_faces", "max_uv_faces", int, "an integer", 50_000, _MIN_FACES),
     ("render_timeout_seconds", "render_timeout_seconds", float, "a number", 600.0, 5.0),
-    ("xatlas_timeout_seconds", "xatlas_timeout_seconds", float, "a number", 60.0, 5.0),
+    ("xatlas_timeout_seconds", "xatlas_timeout_seconds", float, "a number", None, 5.0),
     ("preview_resolution", "preview_resolution", int, "an integer", 512, 64),
 )
 
@@ -180,8 +180,8 @@ def register_mesh3d_routes(app: FastAPI, ctx: GatewayContext) -> None:
         if err is not None:
             return err
         renderer_val = str(body.get("renderer") or "").strip().lower() or None
-        if renderer_val is not None and renderer_val not in {"auto", "blender", "native"}:
-            return _err(400, "renderer must be one of: auto, blender, native")
+        if renderer_val is not None and renderer_val not in {"auto", "blender", "native", "official", "fast"}:
+            return _err(400, "renderer must be one of: auto, blender, native, official, fast")
         call_kwargs = {
             **(common or {}),
             "mesh_source": mesh_src,

@@ -431,10 +431,7 @@ class TestKandinsky3DNativeRasterizerAndPrep(unittest.TestCase):
         expected = split.vertices / np.linalg.norm(split.vertices, axis=1, keepdims=True)
         np.testing.assert_allclose(split.vertex_normals, expected, atol=1e-6)
         if hasattr(split, "export"):
-            import trimesh
-
-            scene = trimesh.load(io.BytesIO(k3d._export_mesh_glb_bytes(split)), file_type="glb", process=False)
-            loaded = next(iter(scene.geometry.values()))
+            loaded = k3d._load_trimesh_from_source(k3d._export_mesh_glb_bytes(split))
             np.testing.assert_allclose(loaded.vertex_normals, expected, atol=1e-6)
 
     def test_uv_rejects_partial_collapse_and_overlap_but_allows_shared_edges(self):
@@ -451,14 +448,63 @@ class TestKandinsky3DNativeRasterizerAndPrep(unittest.TestCase):
             with self.subTest(second=second):
                 self.assertEqual(k3d._validate_uv_fast(vertices, faces, uv), valid)
 
-    def test_uv_overlap_falls_back_to_disjoint_cells(self):
+    def test_uv_overlap_repairs_only_bad_xatlas_faces(self):
         mesh = _make_unit_cube_mesh()
         mesh.faces = np.repeat(mesh.faces[:1], 2, axis=0)
         uv = np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32)
         with patch.object(k3d, "_run_xatlas_tuned_subprocess", return_value=(np.arange(3), mesh.faces, uv)):
             result, method = prepare_mesh_uv_fast(mesh)
-        self.assertEqual(method, "box_island")
+        self.assertEqual(method, "xatlas_repaired")
         self.assertTrue(k3d._validate_uv_fast(result.vertices, result.faces, result.visual.uv))
+
+    def test_box_projection_conflict_preserves_other_connected_charts(self):
+        mesh = _make_unit_cube_mesh()
+        mesh.faces = np.vstack([mesh.faces, mesh.faces[0]])
+        with patch.object(k3d, "_run_xatlas_tuned_subprocess", side_effect=TimeoutError):
+            result, method = prepare_mesh_uv_fast(mesh)
+        self.assertEqual(method, "box_island_repaired")
+        self.assertEqual(len(result.vertices), 6 * 4 + 3)
+        self.assertTrue(k3d._validate_uv_fast(result.vertices, result.faces, result.visual.uv))
+        np.testing.assert_allclose(result.vertices[result.faces], mesh.vertices[mesh.faces])
+
+    def test_fast_mode_matches_fallback_without_starting_xatlas(self):
+        mesh = _make_unit_cube_mesh()
+        with patch.object(k3d, "_run_xatlas_tuned_subprocess", side_effect=TimeoutError) as unwrap:
+            fast, method = prepare_mesh_uv_fast(mesh, skip_xatlas=True)
+            unwrap.assert_not_called()
+            fallback, fallback_method = prepare_mesh_uv_fast(mesh)
+            unwrap.assert_called_once()
+        self.assertEqual(method, fallback_method)
+        np.testing.assert_array_equal(fast.faces, fallback.faces)
+        np.testing.assert_array_equal(fast.visual.uv, fallback.visual.uv)
+        self.assertEqual(k3d_client.parse_kandinsky3d_options({"renderer": "fast"}, strict=True)["renderer"],
+                         "fast")
+
+    def test_uv_gutters_copy_nearest_albedo_and_material_only_outside_surface(self):
+        texture = np.zeros((16, 16, 5), dtype=np.uint8)
+        texture[7, 3] = [254, 0, 30, 120, 10]
+        texture[7, 9] = [0, 0, 255, 10, 240]
+        covered = texture.any(axis=-1)
+        original = texture.copy()
+        k3d._extend_uv_edges(texture, covered)
+        np.testing.assert_array_equal(texture[covered], original[covered])
+        np.testing.assert_array_equal(texture[7, 5], original[7, 3])
+        np.testing.assert_array_equal(texture[7, 7], original[7, 9])
+        np.testing.assert_array_equal(texture[0], original[0])
+
+    def test_uv_repair_fits_more_than_4096_conflicts_in_2k_atlas(self):
+        # 16px cells exhausted the strip for a 96k-face mesh with 4559 conflicts.
+        count = 4559
+        ids = np.arange(count)
+        origins = np.column_stack((ids % 80, ids // 80))
+        uv = ((origins[:, None, :] + [[0, 0], [.8, 0], [0, .8]]) / 80).reshape(-1, 2)
+        vertices = np.column_stack((uv, np.zeros(len(uv))))
+        faces = np.repeat(np.arange(len(uv)).reshape(-1, 3), 2, axis=0)
+        mesh = SimpleNamespace(vertices=vertices, faces=faces)
+        result, method = k3d._finish_uv_atlas(mesh, np.arange(len(uv)), faces, uv, 2048, "box_island")
+        self.assertEqual(method, "box_island_repaired")
+        self.assertTrue(k3d._validate_uv_fast(result.vertices, result.faces, result.visual.uv))
+        np.testing.assert_allclose(result.vertices[result.faces], vertices[faces], atol=1e-7)
 
     def test_small_face_budgets_match_and_trigger_uv_decimation(self):
         for key, specs in (("max_faces", mesh3d._MESH3D_NUM_SPECS),
@@ -523,6 +569,28 @@ class TestKandinsky3DNativeRasterizerAndPrep(unittest.TestCase):
 
 
 class TestKandinsky3DHttpAndLifecycle(unittest.TestCase):
+    def test_official_delegates_whole_pipeline_without_native_fallback(self):
+        pipe = _FakeTexturePipeline()
+        pipe.generate_texture_maps = MagicMock(side_effect=AssertionError("native pipeline selected"))
+        runner = Kandinsky3DTextureRunner(pipe, device="cpu")
+        self.assertEqual(k3d_client.parse_kandinsky3d_options({"renderer": "official"}, strict=True)["renderer"],
+                         "official")
+        with (
+            patch.object(k3d, "_load_trimesh_from_source", return_value=_make_unit_cube_mesh()),
+            patch.object(runner, "_resolve_blender_executable", return_value="/opt/blender") as resolve,
+        ):
+            args = dict(image_source=_make_png_bytes(), mesh_source=b"mesh", renderer="official", seed=42)
+            reply = runner.texture_mesh_http(**args)
+            resolve.assert_called_once_with("official")
+            self.assertEqual(reply["renderer"], "official")
+            self.assertEqual(reply["uv_method"], "upstream_xatlas")
+            self.assertEqual(pipe.last_call_kwargs["xatlas_timeout_seconds"], 300)
+            self.assertEqual(pipe.last_call_kwargs["generator"].initial_seed(), 42)
+            self.assertEqual(pipe.last_call_kwargs["blender_path"], "/opt/blender")
+            with patch.object(_FakeTexturePipeline, "__call__", side_effect=TimeoutError("xatlas")):
+                with self.assertRaisesRegex(TimeoutError, "xatlas"):
+                    runner.texture_mesh_http(**args)
+
     def test_geometry_inference_mode_is_enabled_inside_worker(self):
         modes = []
 

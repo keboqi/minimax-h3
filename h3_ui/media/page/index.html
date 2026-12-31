@@ -671,6 +671,13 @@
                     <p class="small" id="k3d-guide-text"></p>
                   </div>
                   <label class="inline small"><input type="checkbox" id="k3d-texture" checked> Generate PBR texture (Kandinsky3D-tex)</label>
+                  <label class="stack small muted">Texture pipeline
+                    <select class="field" id="k3d-renderer">
+                      <option value="auto">Native (xatlas with UV fallback)</option>
+                      <option value="fast">Fast (skip xatlas, box projection)</option>
+                      <option value="official">Official (requires Blender, strict xatlas)</option>
+                    </select>
+                  </label>
                   <div class="pair">
                     <label class="stack small muted">Max faces
                       <input class="field num" type="number" id="k3d-faces" value="50000" min="2000" max="250000" step="5000">

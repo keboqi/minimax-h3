@@ -1625,6 +1625,7 @@ def install_hyperframe_routes(
                             output_path=target_glb,
                             with_texture=with_texture,
                             max_faces=max_faces,
+                            renderer=k3d_opts["renderer"],
                             mask_path=mask_path,
                             remove_background=(bg_mode == "rmbg"),
                             background_mode=bg_mode,

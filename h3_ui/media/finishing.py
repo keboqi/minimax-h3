@@ -539,6 +539,8 @@ class MediaFinishingMixin:
                     "force_offload": bool(force_offload),
                     "report": lambda msg: progress_queue.put(str(msg)),
                 }
+                if opts["renderer"] != "auto":
+                    run_kwargs["renderer"] = opts["renderer"]
                 if sam31_prompt:
                     run_kwargs["sam31_prompt"] = sam31_prompt
                 if bg_tolerance is not None:
