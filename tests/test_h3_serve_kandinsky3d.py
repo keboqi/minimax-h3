@@ -876,6 +876,118 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             mock_fb2.assert_not_called()
             self.assertTrue(k3d_client.dino_weights_ready(root / "models_approved"))
 
+    def test_sam31_mask_extraction_uses_folder_and_masks_png_base64_and_auto_mode_never_drops_mask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comfy_dir = root / "ComfyUI"
+            models_root = comfy_dir / "models"
+            # Seed dummy SAM 3.1 checkpoint at the real ModelSpec folder + local_name path
+            from h3_models import MODEL_SPECS
+
+            sam_spec = MODEL_SPECS["soundstage_sam31"]
+            sam_ckpt = models_root / sam_spec.folder / sam_spec.local_name
+            sam_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            sam_ckpt.write_bytes(b"sam31")
+
+            # Seed dummy Kandinsky3D geo + dino weights
+            geo_dir = k3d_client.geo_bundle_dir(models_root)
+            for sub in k3d_client.GEO_REQUIRED_SUBDIRS:
+                (geo_dir / sub).mkdir(parents=True, exist_ok=True)
+                (geo_dir / sub / "config.json").write_text("{}", encoding="utf-8")
+                (geo_dir / sub / "model.safetensors").write_bytes(b"w")
+            (geo_dir / "model_index.json").write_text("{}", encoding="utf-8")
+            dino_dir = k3d_client.dino_bundle_dir(models_root)
+            dino_dir.mkdir(parents=True, exist_ok=True)
+            (dino_dir / "config.json").write_text("{}", encoding="utf-8")
+            (dino_dir / "preprocessor_config.json").write_text("{}", encoding="utf-8")
+            (dino_dir / "model.safetensors").write_bytes(b"w")
+
+            # Create an opaque RGB image with a centered red square on a solid neutral-grey studio backdrop
+            src_rgb = root / "studio_prop.png"
+            arr = np.full((64, 64, 3), 210, dtype=np.uint8)
+            arr[16:48, 16:48] = (200, 40, 30)
+            Image.fromarray(arr, mode="RGB").save(src_rgb)
+
+            # 1) Verify uniform-background CPU matte works on clean studio backdrops
+            studio_mask_png = k3d_client.extract_uniform_background_mask(src_rgb)
+            self.assertIsNotNone(studio_mask_png)
+            with Image.open(io.BytesIO(studio_mask_png)) as m_im:
+                m_arr = np.asarray(m_im.convert("L"))
+                self.assertEqual(m_arr.shape, (64, 64))
+                self.assertEqual(int(m_arr[0, 0]), 0)      # corner background = 0
+                self.assertEqual(int(m_arr[32, 32]), 255)  # center object = 255
+
+            # 2) Verify image_to_3d(background_mode="auto", remove_background=False) invokes SAM 3.1
+            #    and decodes SAM31Runner's canonical `masks_png_base64` field!
+            runtime = SimpleNamespace(comfy_dir=comfy_dir, output_dir=root / "out", generation_timeout=60.0)
+            fake_mgr = MagicMock()
+            fake_mgr.settings = SimpleNamespace(endpoint_url="")
+            sam_mask_b64 = base64.b64encode(studio_mask_png).decode("ascii")
+            geo_glb_b64 = base64.b64encode(b"glTF\x02\x00\x00\x00GEO").decode("ascii")
+
+            def _fake_post(path: str, payload: dict, timeout: float = 600.0):
+                resp = MagicMock()
+                resp.status_code = 200
+                if path == "/v1/vision/segment":
+                    resp.json.return_value = {
+                        "results": [{"masks_png_base64": [sam_mask_b64], "bboxes": [], "width": 64, "height": 64}]
+                    }
+                elif path == "/v1/vision/mesh3d":
+                    # Must have received the SAM 3.1 mask even though remove_background=False!
+                    self.assertEqual(payload.get("mask"), sam_mask_b64)
+                    self.assertFalse(payload.get("remove_background"))
+                    resp.json.return_value = {
+                        "type": "done",
+                        "glb_base64": geo_glb_b64,
+                        "vertices": 100,
+                        "faces": 200,
+                        "watertight": True,
+                        "elapsed_s": 0.5,
+                    }
+                else:
+                    raise AssertionError(f"Unexpected path: {path}")
+                return resp
+
+            fake_mgr.post_json.side_effect = _fake_post
+            out_glb = root / "out" / "prop.glb"
+            with (
+                patch("h3_app.kandinsky3d.supports_local_gpu", return_value=True),
+                patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr),
+                patch("h3_app.gpu_runtime.persist_caches"),
+            ):
+                res = k3d_client.image_to_3d(
+                    input_path=src_rgb,
+                    output_path=out_glb,
+                    with_texture=False,
+                    remove_background=False,  # exact args sent by Media Finishing & Soundstage in auto mode!
+                    background_mode="auto",
+                    runtime=runtime,
+                    report=None,
+                )
+            self.assertTrue(out_glb.is_file())
+            self.assertEqual(res["vertices"], 100)
+            fake_mgr.sleep_model.assert_any_call("Comfy-Org/sam3.1")
+
+            # 3) If SAM 3.1 is absent on disk, auto mode still isolates clean studio backgrounds via CPU matte!
+            sam_ckpt.unlink()
+            out_glb2 = root / "out" / "prop2.glb"
+            with (
+                patch("h3_app.kandinsky3d.supports_local_gpu", return_value=True),
+                patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr),
+                patch("h3_app.gpu_runtime.persist_caches"),
+            ):
+                res2 = k3d_client.image_to_3d(
+                    input_path=src_rgb,
+                    output_path=out_glb2,
+                    with_texture=False,
+                    remove_background=False,
+                    background_mode="auto",
+                    runtime=runtime,
+                    report=None,
+                )
+            self.assertTrue(out_glb2.is_file())
+            self.assertEqual(res2["faces"], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

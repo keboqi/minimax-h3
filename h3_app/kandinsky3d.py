@@ -88,6 +88,7 @@ __all__ = [
     "ensure_rmbg_weights",
     "ensure_tex_weights",
     "extract_foreground_mask_via_sam31",
+    "extract_uniform_background_mask",
     "generate_mesh",
     "geo_bundle_dir",
     "geo_weights_ready",
@@ -682,6 +683,135 @@ def _image_has_alpha(image_path: Path) -> bool:
         return bool(alpha.size > 0 and alpha.min() < 250 and alpha.max() > 5)
 
 
+def extract_uniform_background_mask(image_path: Path | str) -> bytes | None:
+    """Extract a border-connected foreground matte for clean solid/studio background images.
+
+    Returns PNG mask bytes (``L`` mode, 255 = foreground, 0 = background) when the image border
+    is sufficiently uniform, or ``None`` for complex/textured scenes where semantic matting is
+    required instead.
+    """
+    from collections import deque
+    from io import BytesIO
+    import numpy as np
+    from PIL import Image
+
+    src = Path(image_path).resolve()
+    with Image.open(src) as im:
+        rgb_img = im.convert("RGB")
+        orig_w, orig_h = rgb_img.size
+        if orig_w < 8 or orig_h < 8:
+            return None
+        # Compute connected border flood-fill at <= 512px for guaranteed fast CPU execution
+        max_dim = max(orig_w, orig_h)
+        if max_dim > 512:
+            scale = 512.0 / float(max_dim)
+            work_img = rgb_img.resize((max(8, int(round(orig_w * scale))), max(8, int(round(orig_h * scale)))), Image.BILINEAR)
+        else:
+            work_img = rgb_img
+        arr = np.asarray(work_img, dtype=np.float32)
+
+    h, w, _ = arr.shape
+    border = np.concatenate([arr[0, :, :], arr[-1, :, :], arr[:, 0, :], arr[:, -1, :]], axis=0)
+    bg_rgb = np.median(border, axis=0)
+    border_dist = np.linalg.norm(border - bg_rgb[None, :], axis=-1)
+    if float((border_dist <= 32.0).mean()) < 0.78:
+        return None
+
+    dist = np.linalg.norm(arr - bg_rgb[None, None, :], axis=-1)
+    bg_cand = dist <= 34.0
+
+    # Keep only background pixels 4-connected to the image perimeter so interior object regions stay solid.
+    bg_conn = np.zeros((h, w), dtype=bool)
+    try:
+        from scipy import ndimage
+
+        labeled, _ = ndimage.label(bg_cand)
+        border_labels = np.unique(
+            np.concatenate([labeled[0, :], labeled[-1, :], labeled[:, 0], labeled[:, -1]])
+        )
+        border_labels = border_labels[border_labels > 0]
+        if border_labels.size:
+            bg_conn = np.isin(labeled, border_labels)
+    except Exception:
+        q: deque[tuple[int, int]] = deque()
+        for x in range(w):
+            if bg_cand[0, x] and not bg_conn[0, x]:
+                bg_conn[0, x] = True
+                q.append((0, x))
+            if bg_cand[h - 1, x] and not bg_conn[h - 1, x]:
+                bg_conn[h - 1, x] = True
+                q.append((h - 1, x))
+        for y in range(h):
+            if bg_cand[y, 0] and not bg_conn[y, 0]:
+                bg_conn[y, 0] = True
+                q.append((y, 0))
+            if bg_cand[y, w - 1] and not bg_conn[y, w - 1]:
+                bg_conn[y, w - 1] = True
+                q.append((y, w - 1))
+        while q:
+            cy, cx = q.popleft()
+            if cy > 0 and bg_cand[cy - 1, cx] and not bg_conn[cy - 1, cx]:
+                bg_conn[cy - 1, cx] = True
+                q.append((cy - 1, cx))
+            if cy + 1 < h and bg_cand[cy + 1, cx] and not bg_conn[cy + 1, cx]:
+                bg_conn[cy + 1, cx] = True
+                q.append((cy + 1, cx))
+            if cx > 0 and bg_cand[cy, cx - 1] and not bg_conn[cy, cx - 1]:
+                bg_conn[cy, cx - 1] = True
+                q.append((cy, cx - 1))
+            if cx + 1 < w and bg_cand[cy, cx + 1] and not bg_conn[cy, cx + 1]:
+                bg_conn[cy, cx + 1] = True
+                q.append((cy, cx + 1))
+
+    fg = ~bg_conn
+    fg_ratio = float(fg.mean())
+    if fg_ratio < 0.02 or fg_ratio > 0.96:
+        return None
+
+    # Soften 1-pixel fringe adjacent to the connected background for clean anti-aliased edges.
+    padded_bg = np.pad(bg_conn, 1, mode="constant", constant_values=True)
+    adj_bg = (
+        padded_bg[:-2, 1:-1]
+        | padded_bg[2:, 1:-1]
+        | padded_bg[1:-1, :-2]
+        | padded_bg[1:-1, 2:]
+    )
+    alpha = np.where(fg, 255.0, 0.0)
+    fringe = fg & adj_bg & (dist < 48.0)
+    alpha[fringe] = np.clip((dist[fringe] - 24.0) / 24.0, 0.0, 1.0) * 255.0
+
+    mask_img = Image.fromarray(alpha.astype(np.uint8), mode="L")
+    if mask_img.size != (orig_w, orig_h):
+        mask_img = mask_img.resize((orig_w, orig_h), Image.BILINEAR)
+    buf = BytesIO()
+    mask_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _extract_sam31_mask_bytes(data: dict[str, Any]) -> bytes | None:
+    """Decode the combined foreground PNG mask returned by `POST /v1/vision/segment`."""
+    results = data.get("results") or []
+    for res in results:
+        if not isinstance(res, dict):
+            continue
+        # Canonical SAM31Runner.segment_http() field: list of PNG base64 masks
+        png_list = res.get("masks_png_base64")
+        if isinstance(png_list, list):
+            for raw in png_list:
+                if raw:
+                    return base64.b64decode(raw)
+        for key in ("combined_mask_base64", "mask_base64"):
+            raw = res.get(key)
+            if raw:
+                return base64.b64decode(raw)
+        for m in res.get("masks") or []:
+            if isinstance(m, dict):
+                raw = m.get("png_base64") or m.get("mask_base64")
+                if raw:
+                    return base64.b64decode(raw)
+    return None
+
+
 def extract_foreground_mask_via_sam31(
     *,
     image_path: Path | str,
@@ -694,18 +824,20 @@ def extract_foreground_mask_via_sam31(
     """Use co-hosted SAM 3.1 on `h3-serve` to extract a PNG foreground mask (zero gated RMBG needed).
 
     Returns PNG bytes of the union foreground alpha mask, or ``None`` if SAM 3.1 weights are not
-    locally installed and no remote `h3-serve` URL is configured.
+    locally installed and no remote `h3-serve` URL is configured (or no foreground is detected).
     """
     from h3_app.serve.client import shared_h3_serve
     from h3_models import MODEL_SPECS
 
     src = Path(image_path).resolve()
     mgr = shared_h3_serve(runtime)
+    sam_loaded_here = False
     if not mgr.settings.endpoint_url:
         sam_spec = MODEL_SPECS.get("soundstage_sam31")
         if sam_spec is None:
             return None
-        sam_path = (models_dir(runtime) / sam_spec.subfolder / sam_spec.local_name).resolve()
+        folder = getattr(sam_spec, "folder", None) or getattr(sam_spec, "subfolder", "")
+        sam_path = (models_dir(runtime) / folder / sam_spec.local_name).resolve()
         if not sam_path.is_file():
             return None
         if report is not None:
@@ -719,33 +851,111 @@ def extract_foreground_mask_via_sam31(
             progress=report or (lambda _m: None),
             require_triton=False,
         )
+        sam_loaded_here = True
 
-    resp = mgr.post_json(
-        "/v1/vision/segment",
-        {
-            "model": "Comfy-Org/sam3.1",
-            "image": base64.b64encode(src.read_bytes()).decode("ascii"),
-            "text": prompt,
-            "threshold": float(threshold),
-            "refine_iterations": 2,
-            "individual_masks": False,
-        },
-        timeout=min(180.0, float(getattr(runtime, "generation_timeout", 600.0))),
-    )
-    if int(resp.status_code) >= 400:
+    img_b64 = base64.b64encode(src.read_bytes()).decode("ascii")
+    prompts_to_try: list[str] = []
+    for cand in (prompt, "object", "subject", "person, animal, vehicle, item"):
+        cleaned = str(cand or "").strip()
+        if cleaned and cleaned not in prompts_to_try:
+            prompts_to_try.append(cleaned)
+
+    timeout = min(180.0, float(getattr(runtime, "generation_timeout", 600.0)))
+    try:
+        for idx, query_text in enumerate(prompts_to_try):
+            thresh = float(threshold) if idx == 0 else max(0.25, float(threshold) - 0.08)
+            resp = mgr.post_json(
+                "/v1/vision/segment",
+                {
+                    "model": "Comfy-Org/sam3.1",
+                    "image": img_b64,
+                    "text": query_text,
+                    "threshold": thresh,
+                    "refine_iterations": 2,
+                    "individual_masks": False,
+                },
+                timeout=timeout,
+            )
+            if int(resp.status_code) >= 400:
+                return None
+            mask_png = _extract_sam31_mask_bytes(resp.json())
+            if mask_png is not None:
+                return mask_png
         return None
-    data = resp.json()
-    results = data.get("results") or []
-    for res in results:
-        for key in ("combined_mask_base64", "mask_base64"):
-            raw = res.get(key)
-            if raw:
-                return base64.b64decode(raw)
-        for m in res.get("masks") or []:
-            raw = m.get("png_base64") or m.get("mask_base64")
-            if raw:
-                return base64.b64decode(raw)
-    return None
+    finally:
+        if sam_loaded_here:
+            try:
+                mgr.sleep_model("Comfy-Org/sam3.1")
+            except Exception:
+                pass
+
+
+def _resolve_foreground_cutout(
+    *,
+    src_path: Path,
+    mask_path: Path | str | None,
+    mask_bytes: bytes | None,
+    remove_background: bool,
+    background_mode: str,
+    sam31_prompt: str,
+    runtime,
+    free_gpu=None,
+    report: Callable[[str], None] | None = None,
+) -> tuple[bytes | None, bool]:
+    """Resolve foreground mask bytes and whether to invoke RMBG for opaque RGB inputs."""
+    resolved_mask_bytes = mask_bytes
+    if resolved_mask_bytes is None and mask_path is not None:
+        mp = Path(mask_path).resolve()
+        if not mp.is_file():
+            raise H3Error(f"Mask image not found: {mp}")
+        resolved_mask_bytes = mp.read_bytes()
+
+    if resolved_mask_bytes is not None or _image_has_alpha(src_path):
+        return resolved_mask_bytes, False
+
+    eff_bg_mode = str(background_mode or "auto").strip().lower()
+    if eff_bg_mode == "alpha":
+        raise H3Error(
+            "This image has no transparent alpha channel. Switch Background mode to Auto (SAM 3.1) "
+            "or use a transparent PNG / Ming-Image foreground layer."
+        )
+    if eff_bg_mode == "rmbg":
+        return None, True
+
+    if eff_bg_mode in {"auto", "sam31"}:
+        sam_mask = extract_foreground_mask_via_sam31(
+            image_path=src_path,
+            runtime=runtime,
+            free_gpu=free_gpu,
+            prompt=sam31_prompt,
+            report=report,
+        )
+        if sam_mask is not None:
+            return sam_mask, False
+        if eff_bg_mode == "sam31":
+            raise H3Error(
+                "SAM 3.1 could not extract a foreground mask (ensure SAM 3.1 is installed or switch "
+                "Background mode to Auto)."
+            )
+
+        # Clean solid/studio background fallback (ideal for Text-to-3D concept images & product stills)
+        studio_mask = extract_uniform_background_mask(src_path)
+        if studio_mask is not None:
+            if report is not None:
+                report("Isolated foreground silhouette from clean studio background…")
+            return studio_mask, False
+
+        # Fall back to RMBG if explicitly requested or already installed locally
+        if remove_background or rmbg_weights_ready(models_dir(runtime)):
+            return None, True
+
+        raise H3Error(
+            "Could not isolate the foreground object automatically (SAM 3.1 is unavailable or found no "
+            "object, and the image does not have a transparent or uniform studio background). Install "
+            "SAM 3.1, provide a transparent/clean-background image, or switch Background mode to BRIA RMBG-2.0."
+        )
+
+    return None, bool(remove_background)
 
 
 def _consume_sse_or_json(
@@ -831,30 +1041,17 @@ def generate_mesh(
         raise H3Error(f"Source image not found: {src_path}")
     out_file = Path(output_path)
 
-    resolved_mask_bytes = mask_bytes
-    if resolved_mask_bytes is None and mask_path is not None:
-        mp = Path(mask_path).resolve()
-        if not mp.is_file():
-            raise H3Error(f"Mask image not found: {mp}")
-        resolved_mask_bytes = mp.read_bytes()
-
-    needs_cutout = resolved_mask_bytes is None and not _image_has_alpha(src_path)
-    eff_bg_mode = str(background_mode or "auto").strip().lower()
-    use_rmbg = bool(remove_background)
-    if needs_cutout and (use_rmbg or eff_bg_mode == "sam31"):
-        if eff_bg_mode in {"sam31", "auto"}:
-            sam_mask = extract_foreground_mask_via_sam31(
-                image_path=src_path,
-                runtime=runtime,
-                free_gpu=free_gpu,
-                prompt=sam31_prompt,
-                report=report,
-            )
-            if sam_mask is not None:
-                resolved_mask_bytes = sam_mask
-                use_rmbg = False
-            elif eff_bg_mode == "sam31":
-                raise H3Error("SAM 3.1 could not extract a foreground mask for Kandinsky3D.")
+    resolved_mask_bytes, use_rmbg = _resolve_foreground_cutout(
+        src_path=src_path,
+        mask_path=mask_path,
+        mask_bytes=mask_bytes,
+        remove_background=remove_background,
+        background_mode=background_mode,
+        sam31_prompt=sam31_prompt,
+        runtime=runtime,
+        free_gpu=free_gpu,
+        report=report,
+    )
 
     mgr = shared_h3_serve(runtime)
     opts: dict[str, Any] = {"placement": placement}
@@ -1089,25 +1286,28 @@ def image_to_3d(
 
     out_file = Path(output_path)
     src_path = Path(input_path).resolve()
+    if not src_path.is_file():
+        raise H3Error(f"Source image not found: {src_path}")
 
-    resolved_mask_bytes: bytes | None = None
-    if mask_path is not None:
-        resolved_mask_bytes = Path(mask_path).resolve().read_bytes()
-    elif remove_background and not _image_has_alpha(src_path) and background_mode in {"auto", "sam31"}:
-        resolved_mask_bytes = extract_foreground_mask_via_sam31(
-            image_path=src_path,
-            runtime=runtime,
-            free_gpu=free_gpu,
-            report=report,
-        )
+    resolved_mask_bytes, use_rmbg = _resolve_foreground_cutout(
+        src_path=src_path,
+        mask_path=mask_path,
+        mask_bytes=None,
+        remove_background=remove_background,
+        background_mode=background_mode,
+        sam31_prompt="main foreground object",
+        runtime=runtime,
+        free_gpu=free_gpu,
+        report=report,
+    )
 
     geo_target = out_file.with_name(f"{out_file.stem}_geometry.glb") if with_texture else out_file
     geo_res = generate_mesh(
         input_path=src_path,
         output_path=geo_target,
         mask_bytes=resolved_mask_bytes,
-        remove_background=remove_background and resolved_mask_bytes is None,
-        background_mode="rmbg" if resolved_mask_bytes is None else "alpha",
+        remove_background=use_rmbg,
+        background_mode="rmbg" if use_rmbg else ("alpha" if resolved_mask_bytes is None else "auto"),
         seed=seed,
         max_faces=max_faces,
         render_preview=render_preview and not with_texture,
@@ -1127,7 +1327,7 @@ def image_to_3d(
         mesh_path=geo_target,
         output_path=out_file,
         mask_bytes=resolved_mask_bytes,
-        remove_background=remove_background and resolved_mask_bytes is None,
+        remove_background=use_rmbg,
         seed=seed,
         offload=offload,
         renderer=renderer,
