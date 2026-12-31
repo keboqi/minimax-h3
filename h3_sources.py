@@ -45,6 +45,8 @@ UTILS3D_MOGE_REF = "62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 UTILS3D_MOGE_REPO = "https://github.com/EasternJournalist/utils3d-moge.git"
 FLEX_GEMM_REF = "b2fadb29d41846c7981ade6801ffc689fae119cf"
 FLEX_GEMM_REPO = "https://github.com/JeffreyXiang/FlexGEMM.git"
+KANDINSKY3D_REF = "9e93523d15308afc4dfe6a247b8640a82958b531"
+KANDINSKY3D_REPO = "https://github.com/ai-forever/Kandinsky3D.git"
 # CodecOPSD (research/non-commercial code license): standalone ComfyUI pack lives under comfyui/.
 CODECOPSD_REF = "2def493ed155260ed3340e5be4b9b963b2ea5efc"  # feat: v1.5 weight updates (all-rows LoRA + auto scope)
 CODECOPSD_REPO = "https://github.com/Kiteretsu77/CodecOPSD.git"

@@ -15,7 +15,7 @@ import zipfile
 
 import h3_models as models
 from h3_app import catalog
-from h3_app.catalog import IMAGE_EXTENSIONS
+from h3_app.catalog import IMAGE_EXTENSIONS, MODEL_3D_EXTENSIONS
 from h3_app.errors import H3Error
 from h3_app.llm import gemini
 from h3_app.workflows.ming_layers import (
@@ -89,10 +89,13 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         return found
 
     def serve(file: Path, download: bool, request: Request) -> Response:
-        extra_headers = {"Content-Security-Policy": "sandbox"} if file.suffix.lower() == ".svg" and not download else None
+        suffix = file.suffix.lower()
+        extra_headers = {"Content-Security-Policy": "sandbox"} if suffix == ".svg" and not download else None
+        media_type = "model/gltf-binary" if suffix in MODEL_3D_EXTENSIONS else None
         return file_response(
             file,
             request=request,
+            media_type=media_type,
             filename=file.name if download else None,
             version=file_version(file),
             unversioned_cache="private, max-age=3600",
@@ -156,6 +159,14 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
                 "default_methods": {"Video": catalog.DEFAULT_RECAVSR_OPTION, "Image": catalog.KANDINSKY_IMAGESR_4X},
                 "fields": {method: method_fields(method) for method in {*video_methods, *IMAGE_METHODS}},
                 "method_help": METHOD_HELP, "seedvr2_help": SEEDVR2_HELP,
+                "kandinsky3d_defaults": {
+                    "with_texture": True,
+                    "max_faces": catalog.KANDINSKY3D_DEFAULT_MAX_FACES,
+                    "min_faces": catalog.KANDINSKY3D_MIN_FACES,
+                    "max_faces_limit": catalog.KANDINSKY3D_MAX_FACES,
+                    "background_modes": list(catalog.KANDINSKY3D_BACKGROUND_MODES),
+                    "background_mode": catalog.KANDINSKY3D_DEFAULT_BACKGROUND_MODE,
+                },
                 "layer_count": {"min": MIN_LAYERS, "max": MAX_LAYERS, "default": DEFAULT_LAYERS},
                 "layer_resolutions": list(LAYER_RESOLUTIONS),
                 "layer_resolution": DEFAULT_LAYER_RESOLUTION,
@@ -310,10 +321,81 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         if destinations is None:
             raise H3Error("Set as isn't available here.")
         managed = pages.managed(str(body.get("path") or ""), "Image")
+        if managed.suffix.lower() in MODEL_3D_EXTENSIONS:
+            raise H3Error("3D GLB files cannot be sent directly to raster studio inputs; save a 3D view snapshot to Media first.")
         if managed.suffix.lower() not in IMAGE_EXTENSIONS:
             raise H3Error("SVG files cannot be sent to raster studio inputs; choose a PNG, JPG, or WebP image.")
         path = str(managed)
         return {"message": plain(destinations.queue(owner, str(body.get("name") or ""), path))}
+
+    @app.post(f"{API}/model3d/snapshot", include_in_schema=False)
+    @guarded
+    async def save_model3d_snapshot(
+        request: Request,
+        file: UploadFile = File(...),
+        source_path: str = Form(""),
+        kind: str = Form("view"),
+    ):
+        """Save a rendered PNG view or 6-view turnaround sheet from the interactive 3D viewer into Media."""
+        owner_of(request)
+        from h3_app.media_catalog import get_media_catalog
+        from h3_app.provenance import write_snapshot
+
+        kind_clean = "turnaround" if str(kind or "").strip().lower() == "turnaround" else "view"
+        source_file: Path | None = None
+        if str(source_path or "").strip():
+            source_file = pages.managed(str(source_path).strip(), "Image").resolve()
+            if source_file.suffix.lower() not in MODEL_3D_EXTENSIONS:
+                raise H3Error("Select a 3D GLB model first.")
+        raw = await file.read()
+        await file.close()
+        if not raw or len(raw) > 25 * 1024 * 1024:
+            raise H3Error("Snapshot PNG is empty or exceeds the 25 MB limit.")
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise H3Error("Snapshot must be a valid PNG image.")
+
+        stem = source_file.stem if source_file is not None else "model3d"
+        filename = f"{stem}_{kind_clean}_{uuid.uuid4().hex[:8]}.png"
+        media_catalog = getattr(services.index(), "catalog", None) or get_media_catalog()
+        runtime = media_catalog.runtime() if media_catalog is not None else None
+        if runtime is not None:
+            out_dir = (Path(runtime.output_dir) / "h3" / "kandinsky3d_views").resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            saved_path = out_dir / filename
+            saved_path.write_bytes(raw)
+            meta: dict[str, Any] = {
+                "family": "Kandinsky3D View" if kind_clean == "view" else "Kandinsky3D Turnaround",
+                "settings": {
+                    "source": source_file.name if source_file is not None else "",
+                    "kind": kind_clean,
+                    "method": "Interactive 3D Snapshot" if kind_clean == "view" else "6-View 3D Turnaround Sheet",
+                },
+            }
+            if source_file is not None:
+                meta["source_asset_ids"] = [uuid.uuid5(uuid.NAMESPACE_URL, source_file.as_uri()).hex]
+            write_snapshot(saved_path, meta)
+            return {
+                "path": str(saved_path),
+                "mode": "Image",
+                "name": saved_path.name,
+                "url": media_url(saved_path, "Image"),
+                "message": f"Saved 3D {'turnaround sheet' if kind_clean == 'turnaround' else 'view'} as {saved_path.name} in Media.",
+            }
+        # Fallback for unit tests using FakeController without a real MediaCatalog runtime
+        folder = Path(tempfile.mkdtemp(prefix="h3-k3d-snap-"))
+        try:
+            tmp_file = folder / filename
+            tmp_file.write_bytes(raw)
+            entry = pages.import_file(tmp_file, filename)
+            return {
+                "path": entry["selected"],
+                "mode": entry["mode"],
+                "name": Path(entry["selected"]).name,
+                "url": media_url(entry["selected"], entry["mode"]),
+                "message": f"Saved 3D {'turnaround sheet' if kind_clean == 'turnaround' else 'view'} to Media.",
+            }
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     # Deletion --------------------------------------------------------------------------
     @app.post(f"{API}/delete/prepare", include_in_schema=False)

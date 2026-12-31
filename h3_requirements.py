@@ -44,6 +44,8 @@ VIDEO_DOWNLOAD_REQUIREMENTS = ("yt-dlp[default]>=2026.8.19", "deno>=2.5")
 PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
+# Kandinsky3D (Image-to-3D geometry + PBR texture) lightweight runtime extras compatible with NumPy 1.26.4.
+KANDINSKY3D_EXTRA_REQUIREMENTS = ("trimesh>=4.6,<5", "mapbox-earcut>=1.0", "xatlas>=0.0.9")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
 H3_AUDIO_T8_REF = "59a6082e72bdf1bebf2a5a8b2d6fb5a44e90462a"  # v1.119.0
 
@@ -71,6 +73,15 @@ KANDINSKY_VSR_REF = "7bbb6024f9a06b34d40103fc11df562a96e2c03f"  # 0.2.0: Split K
 # Baidu Unlimited-SVG (DeepSeek-OCR / MoE) runs directly inside unified zero-transformers `h3-serve`.
 UNLIMITED_SVG_HF_REPO = "baidu/Unlimited-SVG"
 UNLIMITED_SVG_HF_REVISION = "b75458ab68df9088cbb3ad64db7ea59ac6d062d6"
+# Kandinsky3D (Image-to-3D geometry + 6-view PBR texture) runs inside unified `h3-serve`.
+KANDINSKY3D_GEO_HF_REPO = "ai-forever/Kandinsky3D-geo"
+KANDINSKY3D_GEO_HF_REVISION = "a01e741b3367179a23bef6a338518fc059aca212"
+KANDINSKY3D_TEX_HF_REPO = "ai-forever/Kandinsky3D-tex"
+KANDINSKY3D_TEX_HF_REVISION = "2dfe28d9346aa33184d0e73b3971548b7834427e"
+KANDINSKY3D_DINO_HF_REPO = "facebook/dinov3-vith16plus-pretrain-lvd1689m"
+KANDINSKY3D_DINO_HF_REVISION = "c807c9eeea853df70aec4069e6f56b28ddc82acc"
+KANDINSKY3D_RMBG_HF_REPO = "briaai/RMBG-2.0"
+KANDINSKY3D_RMBG_HF_REVISION = "21d558afe7050ed1d07bf7302ed77e1f440c81ab"
 # Shengshu Vidu S3 (Avatar + Editing): requires Python 3.14, PyTorch 2.11+cu130,
 # NumPy >=2.2.1, Transformers 4.57.x, and prebuilt cp314 SageAttention/FlashAttention wheels,
 # so it runs in its own isolated venv beside ComfyUI (single-GPU staged inference).

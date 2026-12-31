@@ -16,10 +16,20 @@ export function videoSlotReady(shot) {
   );
 }
 
+export function model3dSlotReady(shot) {
+  return Boolean(
+    shot
+    && shot.model3d
+    && shot.model3d.enabled
+    && shot.model3d.state === "ready"
+    && shot.model3d_url
+  );
+}
+
 export function shotNeedsDynamicCompositor(shot) {
   if (!shot) return false;
   const mode = shot.mode || "image";
-  return mode === "motion" || mode === "hybrid" || videoSlotReady(shot);
+  return mode === "motion" || mode === "hybrid" || videoSlotReady(shot) || model3dSlotReady(shot);
 }
 
 export function createHyperframeLayers() {
@@ -48,7 +58,20 @@ export function createHyperframeLayers() {
   else if (typeof videoWrap.appendChild === "function") videoWrap.appendChild(videoEl);
   videoWrap._video = videoEl;
 
-  return {hyperframe, videoWrap};
+  const model3dWrap = document.createElement("div");
+  model3dWrap.id = "still-model3d-wrap";
+  model3dWrap.className = "still-model3d-wrap";
+  model3dWrap.setAttribute("aria-hidden", "true");
+  model3dWrap.hidden = true;
+
+  const model3dCanvas = document.createElement("canvas");
+  model3dCanvas.id = "still-model3d";
+  model3dCanvas.className = "still-model3d";
+  if (typeof model3dWrap.append === "function") model3dWrap.append(model3dCanvas);
+  else if (typeof model3dWrap.appendChild === "function") model3dWrap.appendChild(model3dCanvas);
+  model3dWrap._canvas = model3dCanvas;
+
+  return {hyperframe, videoWrap, model3dWrap};
 }
 
 function ensureIframeVideoReady(iframe, localTime, reader) {
@@ -219,8 +242,65 @@ async function seekVideoElement(videoEl, targetTime, {playing = false, exact = f
  * When ``exact`` is true (headless export), awaits iframe readiness, deterministic seeking,
  * and two animation frames so DOM/SVG/video pixels are fully settled before screenshot capture.
  */
+function syncStageModel3dOverlay(model3dWrap, shot, localTime, shotDuration, {exact = false} = {}) {
+  if (!model3dWrap) return Promise.resolve();
+  const canvas = model3dWrap.querySelector?.("canvas") || model3dWrap._canvas;
+  if (!model3dSlotReady(shot) || !canvas) {
+    model3dWrap.hidden = true;
+    return Promise.resolve();
+  }
+  const slot = shot.model3d;
+  const win = slot.window || {};
+  const mStart = Math.max(0, Number(win.start) || 0);
+  const mEnd = win.end != null ? Number(win.end) : shotDuration;
+  const mDur = Math.max(0.1, mEnd - mStart);
+  const inWindow = localTime >= mStart - 0.001 && localTime <= mEnd + 0.001;
+  if (!inWindow) {
+    model3dWrap.hidden = true;
+    return Promise.resolve();
+  }
+  const rect = slot.rect || {x: 66, y: 32, w: 30, h: 32, radius: 14};
+  const motion = slot.motion || {};
+  const transparent = motion.transparent_bg !== false;
+  model3dWrap.style.left = `${rect.x ?? 0}%`;
+  model3dWrap.style.top = `${rect.y ?? 0}%`;
+  model3dWrap.style.width = `${rect.w ?? 100}%`;
+  model3dWrap.style.height = `${rect.h ?? 100}%`;
+  model3dWrap.style.borderRadius = `${rect.radius ?? 0}px`;
+  model3dWrap.dataset.transparent = transparent ? "true" : "false";
+  canvas.style.borderRadius = `${rect.radius ?? 0}px`;
+  model3dWrap.hidden = false;
+
+  const GlbViewer = globalThis.H3GlbViewer;
+  if (!GlbViewer?.createViewer) return Promise.resolve();
+  if (!model3dWrap._viewer) {
+    try {
+      model3dWrap._viewer = GlbViewer.createViewer(canvas, {
+        interactive: false,
+        autoRotate: false,
+        background: transparent ? "transparent" : "dark",
+      });
+    } catch {
+      return Promise.resolve();
+    }
+  }
+  const viewer = model3dWrap._viewer;
+  if (model3dWrap._loadedUrl !== shot.model3d_url) {
+    model3dWrap._loadedUrl = shot.model3d_url;
+    model3dWrap._loadPromise = viewer.loadUrl(shot.model3d_url).catch(() => {});
+  }
+  const relTime = Math.max(0, Math.min(mDur, localTime - mStart));
+  const apply = () => viewer.setTimelinePose(relTime, mDur, motion);
+  if (exact) {
+    return Promise.resolve(model3dWrap._loadPromise).then(apply);
+  }
+  apply();
+  Promise.resolve(model3dWrap._loadPromise).then(apply);
+  return Promise.resolve();
+}
+
 export function syncStageHyperframe(layers, frame, {playing = false, exact = false, settle = true} = {}) {
-  const {hyperframe, videoWrap, back, front, exportReader: reader} = layers || {};
+  const {hyperframe, videoWrap, model3dWrap, back, front, exportReader: reader} = layers || {};
   if (reader) reader.sample = null;
   const shot = frame?.shot;
   if (!hyperframe || !videoWrap || !shot) return Promise.resolve();
@@ -234,9 +314,10 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
     // Pure motion hides underlying still images; hybrid keeps still + VFX visible under transparent HyperFrame.
     if (back) back.style.visibility = mode === "motion" ? "hidden" : "";
     if (front) front.style.visibility = mode === "motion" ? "hidden" : "";
-    // Hide the separate stage video overlay: HyperFrame manages its native <video> element internally.
+    // Hide the separate stage overlays: HyperFrame manages its native <video> and <canvas> internally.
     videoWrap.hidden = true;
     if (videoEl && !videoEl.paused) videoEl.pause();
+    if (model3dWrap) model3dWrap.hidden = true;
 
     const url = shot.hyperframe_url || "";
     if (!url) {
@@ -273,11 +354,13 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
     hyperframe.hidden = true;
   }
 
+  const m3dPromise = syncStageModel3dOverlay(model3dWrap, shot, localTime, shotDuration, {exact});
+
   // Graceful-hide rule: planned or missing video slots remain strictly hidden at runtime & export.
   if (!videoSlotReady(shot) || !videoEl) {
     videoWrap.hidden = true;
     if (videoEl && !videoEl.paused) videoEl.pause();
-    return Promise.resolve();
+    return exact && settle ? m3dPromise.then(twoAnimationFrames) : m3dPromise;
   }
 
   const slot = shot.video;
@@ -288,7 +371,7 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
   if (!inWindow) {
     videoWrap.hidden = true;
     if (!videoEl.paused) videoEl.pause();
-    return Promise.resolve();
+    return exact && settle ? m3dPromise.then(twoAnimationFrames) : m3dPromise;
   }
 
   const rect = slot.rect || {x: 66, y: 32, w: 30, h: 32, radius: 14, fit: "cover"};
@@ -303,6 +386,9 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
   videoEl.loop = true;
   videoWrap.hidden = false;
   const targetTime = Math.max(0, localTime - vStart + (Number(win.trim_start) || 0));
-  const seekPromise = seekVideoElement(videoEl, targetTime, {playing, exact, reader, src: shot.video_url});
+  const seekPromise = Promise.all([
+    seekVideoElement(videoEl, targetTime, {playing, exact, reader, src: shot.video_url}),
+    m3dPromise,
+  ]).then(() => undefined);
   return exact && settle ? seekPromise.then(twoAnimationFrames) : seekPromise;
 }

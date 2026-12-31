@@ -16,7 +16,16 @@ from fastapi.responses import Response
 
 import h3_models as models
 from h3_app import catalog, media_review
-from h3_app.catalog import LAYER_DECOMPOSITION, UNLIMITED_SVG
+from h3_app.catalog import (
+    KANDINSKY3D_3D,
+    KANDINSKY3D_BACKGROUND_MODES,
+    KANDINSKY3D_DEFAULT_BACKGROUND_MODE,
+    KANDINSKY3D_DEFAULT_MAX_FACES,
+    KANDINSKY3D_MAX_FACES,
+    KANDINSKY3D_MIN_FACES,
+    LAYER_DECOMPOSITION,
+    UNLIMITED_SVG,
+)
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, JobCancelled
 from h3_app.llm import decisions, gemini
@@ -295,6 +304,32 @@ def install_media_work_routes(
                 body.get("temperature", catalog.UNLIMITED_SVG_DEFAULT_TEMPERATURE)
             )
             prompt_value = f"{temperature:g}"
+        if method == KANDINSKY3D_3D:
+            with_texture = bool(body.get("with_texture", True))
+            try:
+                max_faces = int(body.get("max_faces", KANDINSKY3D_DEFAULT_MAX_FACES))
+            except (TypeError, ValueError) as exc:
+                raise H3Error("Max faces must be a whole number.") from exc
+            if not KANDINSKY3D_MIN_FACES <= max_faces <= KANDINSKY3D_MAX_FACES:
+                raise H3Error(f"Max faces must be between {KANDINSKY3D_MIN_FACES:,} and {KANDINSKY3D_MAX_FACES:,}.")
+            bg_mode = str(body.get("background_mode") or KANDINSKY3D_DEFAULT_BACKGROUND_MODE).strip().lower()
+            if bg_mode not in KANDINSKY3D_BACKGROUND_MODES:
+                raise H3Error("Choose a valid foreground masking mode (auto, sam31, alpha, or rmbg).")
+            k3d_payload: dict[str, Any] = {
+                "with_texture": with_texture,
+                "max_faces": max_faces,
+                "background_mode": bg_mode,
+            }
+            raw_layer_id = body.get("layer_id")
+            if raw_layer_id not in (None, ""):
+                try:
+                    layer_id = int(raw_layer_id)
+                except (TypeError, ValueError) as exc:
+                    raise H3Error("Layer ID must be a whole number.") from exc
+                if layer_id < 0:
+                    raise H3Error("Layer ID must be non-negative.")
+                k3d_payload["layer_id"] = layer_id
+            prompt_value = json.dumps(k3d_payload)
         settings = [method, seed,
                   choice(body.get("seedvr2_model"), models.SEEDVR2_MODEL_CHOICES, "SeedVR2 model",
                          services.seedvr2_default or models.DEFAULT_SEEDVR2_MODEL),
@@ -354,7 +389,7 @@ def install_media_work_routes(
         def work(run: MediaRun):
             if not run.batch_paths:
                 run.result, detail = process(run, paths[0])
-                if method in (LAYER_DECOMPOSITION, UNLIMITED_SVG) and run.result is None:
+                if method in (LAYER_DECOMPOSITION, UNLIMITED_SVG, KANDINSKY3D_3D) and run.result is None:
                     raise H3Error(detail)
                 return
 

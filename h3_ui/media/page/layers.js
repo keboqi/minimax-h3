@@ -2,7 +2,7 @@
 (() => {
   const {$, h} = globalThis.H3PageCommon;
 
-  globalThis.createMediaLayers = ({API, guard, request, post, query, takeRuns, getItem, onLayerSaved}) => {
+  globalThis.createMediaLayers = ({API, guard, request, post, query, takeRuns, getItem, canEnhance, onLayerSaved}) => {
     let decomposition = null;
     let layerMode = "general";
     let layerResolution = 1024;
@@ -269,6 +269,12 @@
       $("layer-y").value = layer.y;
       $("layer-up").disabled = project.saving || index === 0;
       $("layer-down").disabled = project.saving || index === project.layers.length - 1;
+      const to3dRow = $("layer-to-3d-row");
+      if (to3dRow) {
+        const enabled = typeof canEnhance === "function" ? canEnhance() : false;
+        to3dRow.hidden = !enabled;
+        if ($("layer-to-3d")) $("layer-to-3d").disabled = project.saving || !enabled;
+      }
       renderLayerList();
       updateLayerExports();
     };
@@ -508,6 +514,31 @@
       $("layer-panel-adjust").addEventListener("click", () => setLayerPanel("adjust"));
       $("layer-up").addEventListener("click", () => moveLayer(-1));
       $("layer-down").addEventListener("click", () => moveLayer(1));
+      $("layer-to-3d")?.addEventListener("click", guard(async () => {
+        if (!project || project.saving) return;
+        const layer = selectedLayer();
+        if (!layer) return;
+        const btn = $("layer-to-3d");
+        btn.disabled = true;
+        $("layers-status").textContent = `Sending layer "${layer.name || layer.id}" to Kandinsky3D…`;
+        try {
+          const answer = await post("/enhance", {
+            mode: "Image",
+            path: project.path,
+            method: "Kandinsky3D Image to 3D (GLB)",
+            layer_id: layer.id,
+            with_texture: true,
+            max_faces: 50000,
+            background_mode: "alpha",
+            seed: -1,
+          });
+          takeRuns(answer.runs);
+          $("layers-status").textContent = `Started Kandinsky3D 3D generation from layer "${layer.name || layer.id}".`;
+          if (!project.dirty) closeLayers();
+        } finally {
+          btn.disabled = false;
+        }
+      }));
       $("layer-name").addEventListener("input", (event) => {
         selectedLayer().name = event.target.value;
         renderLayerList();

@@ -417,6 +417,60 @@ def _unlimited_svg_download(root: Path) -> None:
     unlimited_svg.download(str(root))
 
 
+def _kandinsky3d_geo_path(root: Path) -> Path:
+    from h3_app import kandinsky3d
+
+    return kandinsky3d.geo_bundle_dir(root)
+
+
+def _kandinsky3d_geo_ready(root: Path) -> bool:
+    from h3_app import kandinsky3d
+
+    return kandinsky3d.geo_weights_ready(root)
+
+
+def _kandinsky3d_geo_download(root: Path) -> None:
+    from h3_app import kandinsky3d
+
+    kandinsky3d.download_geo(root, token=os.environ.get("HF_TOKEN"))
+
+
+def _kandinsky3d_tex_path(root: Path) -> Path:
+    from h3_app import kandinsky3d
+
+    return kandinsky3d.tex_bundle_dir(root)
+
+
+def _kandinsky3d_tex_ready(root: Path) -> bool:
+    from h3_app import kandinsky3d
+
+    return kandinsky3d.tex_weights_ready(root)
+
+
+def _kandinsky3d_tex_download(root: Path) -> None:
+    from h3_app import kandinsky3d
+
+    kandinsky3d.download_tex(root, token=os.environ.get("HF_TOKEN"))
+
+
+def _kandinsky3d_dino_path(root: Path) -> Path:
+    from h3_app import kandinsky3d
+
+    return kandinsky3d.dino_bundle_dir(root)
+
+
+def _kandinsky3d_dino_ready(root: Path) -> bool:
+    from h3_app import kandinsky3d
+
+    return kandinsky3d.dino_weights_ready(root)
+
+
+def _kandinsky3d_dino_download(root: Path) -> None:
+    from h3_app import kandinsky3d
+
+    kandinsky3d.download_dino(root, token=os.environ.get("HF_TOKEN"))
+
+
 def _cohere_transcribe_path(root: Path) -> Path:
     from h3_app.dubbing import cohere_transcribe
 
@@ -638,6 +692,9 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
         FISH_REALTIME_ATD_HF_REVISION,
         FISH_REALTIME_THINKER_HF_REPO,
         FISH_REALTIME_THINKER_HF_REVISION,
+        KANDINSKY3D_DINO_HF_REPO,
+        KANDINSKY3D_GEO_HF_REPO,
+        KANDINSKY3D_TEX_HF_REPO,
         S2_PRO_HF_REPO,
         UNLIMITED_SVG_HF_REPO,
         VIDU_S3_TEXT_ENCODER_REPO,
@@ -783,6 +840,30 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
             _unlimited_svg_path,
             _unlimited_svg_ready,
             _unlimited_svg_download,
+        ),
+        "kandinsky3d_geo": SnapshotSpec(
+            "Kandinsky3D",
+            KANDINSKY3D_GEO_HF_REPO,
+            "Kandinsky3D Geometry two-stage Image-to-3D mesh checkpoint (~18 GB)",
+            _kandinsky3d_geo_path,
+            _kandinsky3d_geo_ready,
+            _kandinsky3d_geo_download,
+        ),
+        "kandinsky3d_tex": SnapshotSpec(
+            "Kandinsky3D",
+            KANDINSKY3D_TEX_HF_REPO,
+            "Kandinsky3D Texture six-view PBR albedo + metallic-roughness checkpoint (~14 GB)",
+            _kandinsky3d_tex_path,
+            _kandinsky3d_tex_ready,
+            _kandinsky3d_tex_download,
+        ),
+        "kandinsky3d_dino": SnapshotSpec(
+            "Kandinsky3D",
+            KANDINSKY3D_DINO_HF_REPO,
+            "DINOv3 ViT-H+/16 image encoder required by Kandinsky3D Geometry (gated)",
+            _kandinsky3d_dino_path,
+            _kandinsky3d_dino_ready,
+            _kandinsky3d_dino_download,
         ),
         "dubbing_cohere_transcribe": SnapshotSpec(
             "Dubbing",
@@ -1054,6 +1135,8 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         "Vidu S3 Editing Pro (H200/B200/B300)": ("vidu_s3_editing_pro",),
         "Vidu S3 Avatar Pro (H200/B200/B300)": ("vidu_s3_avatar_pro",),
         "Unlimited-SVG": ("unlimited_svg",),
+        "Kandinsky3D (Geometry + DINOv3 + PBR Texture)": ("kandinsky3d_geo", "kandinsky3d_dino", "kandinsky3d_tex"),
+        "Kandinsky3D Geometry only": ("kandinsky3d_geo", "kandinsky3d_dino"),
         "Dubbing (Cohere + MOSS + Nemotron Diarization)": (
             "dubbing_cohere_transcribe",
             "dubbing_moss_official",

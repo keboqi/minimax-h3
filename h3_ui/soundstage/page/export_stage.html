@@ -18,6 +18,7 @@
 <canvas id="dialogue-overlay"></canvas>
 <script src="/avatar.js"></script>
 <script src="/rich_subtitles.js"></script>
+<script src="/glb_viewer.js"></script>
 <script type="module">
   import {compositeStage, paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
   import {needsStageEffects, prepareStageEffects, preloadRegionMasks, preloadShotAssets} from "./effects.js";
@@ -31,7 +32,7 @@
     waitForCapacity,
   } from "./browser_export.js";
   import {Muxer, StreamTarget} from "./mp4-muxer.js";
-  import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
+  import {model3dSlotReady, shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
   import {dialogueRoster, normalizeDialogueStyle, resolveDialogueFrame, styleUsesAvatars} from "./dialogue_stage.js";
   import {createDialogueExportRenderer, nextSubtitleWordChange} from "./dialogue_export.js";
 
@@ -46,7 +47,7 @@
   overlay.width = width;
   overlay.height = height;
   const overlayCtx = overlay.getContext("2d");
-  document.querySelector(".stills").append(layers.back, layers.front, layers.overlay, layers.hyperframe, layers.videoWrap);
+  document.querySelector(".stills").append(layers.back, layers.front, layers.overlay, layers.hyperframe, layers.videoWrap, layers.model3dWrap);
 
   let timeline = null;
   let stageSounds = [];
@@ -89,7 +90,12 @@
       const stage = doc?.getElementById("stage") || doc?.querySelector("[data-composition-id]");
       const wrap = stage?.querySelector(".hf-video-wrap");
       const v = wrap?.querySelector("video.hf-video");
-      return Boolean(stage?.dataset.hasVideo === "true" && wrap && wrap.style.display !== "none" && v && v.getAttribute("src"));
+      if (stage?.dataset.hasVideo === "true" && wrap && wrap.style.display !== "none" && v && v.getAttribute("src")) {
+        return true;
+      }
+      const mWrap = stage?.querySelector(".hf-model3d-wrap");
+      const mCanvas = mWrap?.querySelector("canvas.hf-model3d-canvas");
+      return Boolean(stage?.dataset.hasModel3d === "true" && mWrap && mWrap.style.display !== "none" && mCanvas && mCanvas.dataset.src);
     } catch {
       return false;
     }
@@ -201,7 +207,7 @@
     const isDynamic = shotNeedsDynamicCompositor(frame.shot) || (frame.fading && shotNeedsDynamicCompositor(frame.background));
     if (isDynamic) {
       const staticUnderlay = frame.shot.mode === "motion" || shotIsStatic(frame.shot, true, true);
-      const canReuseCheck = staticUnderlay && frameIsReusable(frame, dlg, true) && !videoSlotReady(frame.shot);
+      const canReuseCheck = staticUnderlay && frameIsReusable(frame, dlg, true) && !videoSlotReady(frame.shot) && !model3dSlotReady(frame.shot);
       await syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false});
       if (canReuseCheck && layers.hyperframe.__hfLastSeekMutated === false && !iframeHasVisibleVideo(layers.hyperframe)) {
         return "REUSE";

@@ -30,11 +30,15 @@ from starlette.background import BackgroundTask
 from h3_app.soundstage import effect_enhancement, voice_looks
 from h3_app.soundstage.geometry import layers as depth_layers
 from h3_app.soundstage.hyperframes import (
+    MODEL3D_LIGHTING_PRESETS,
+    MODEL3D_MOTION_PRESETS,
     PLANNED_VIDEO_POLICIES,
     SHOT_MODE_LABELS,
     SHOT_MODES,
     STORY_PROFILES,
     VIDEO_LAYOUT_PRESETS,
+    model3d_slot_is_planned,
+    model3d_slot_is_ready,
     normalize_planned_video_policy,
     normalize_story_profile,
     template_catalog_payload,
@@ -64,10 +68,15 @@ from .effect_routes import EFFECT_RUNS, install_effect_routes
 from .effects_export import EffectScene
 from .hyperframe_routes import (
     HYPERFRAME_RUN,
+    MODEL3D_SLOT_RUN,
     VIDEO_SLOT_RUN,
     hyperframe_url,
     install_hyperframe_routes,
+    resolve_shot_model3d_concept_path,
+    resolve_shot_model3d_path,
     resolve_shot_video_path,
+    shot_model3d_concept_url,
+    shot_model3d_url,
     shot_video_url,
     soundstage_h3_routing_payload,
 )
@@ -79,7 +88,7 @@ from .stage_video import latest_export
 from . import effect_depth, effect_normal, effects_pass, visuals
 from .project_visuals import planning_mix, project_mix, save_project_plan
 
-VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_model": str, "video_style": str,
+VIDEO_FIELDS = {"video_engine": str, "video_model3d_engine": str, "video_depth_model": str, "video_normal_model": str, "video_style": str,
                 "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
                 "video_subtitle_size": int, "video_subtitle_style": str,
                 "video_avatar_size": int, "video_avatar_hold": int, "video_dialogue_opacity": int,
@@ -164,6 +173,8 @@ def video_settings(data: dict, engines: list) -> dict:
     engine = data.get("video_engine")
     if engine not in engine_ids:
         engine = "gpt_image" if "gpt_image" in engine_ids else (engine_ids[0] if engine_ids else None)
+    raw_m3d_engine = str(data.get("video_model3d_engine") or "").strip()
+    model3d_engine = raw_m3d_engine if raw_m3d_engine in engine_ids else ""
     from h3_app.soundstage.visuals import resolution_of
     limit = int(data.get("video_limit") or 16)
     subtitle_style = str(data.get("video_subtitle_style") or DEFAULT_SUBTITLE_STYLE).strip().lower()
@@ -171,7 +182,7 @@ def video_settings(data: dict, engines: list) -> dict:
         subtitle_style = DEFAULT_SUBTITLE_STYLE
     avatar_size = data.get("video_avatar_size")
     dialogue_opacity = data.get("video_dialogue_opacity")
-    return {"engine": engine, "depth_model": effect_depth.normalize_depth_model(data.get("video_depth_model")),
+    return {"engine": engine, "model3d_engine": model3d_engine, "depth_model": effect_depth.normalize_depth_model(data.get("video_depth_model")),
             "normal_model": effect_normal.normalize_normal_model(data.get("video_normal_model")),
             "style": style, "preset": visuals.preset_for(style), "limit": limit,
             "orientation": visuals.orientation_of(data.get("video_orientation")),
@@ -388,6 +399,10 @@ def _motion_shot_entry(row: dict, *, index: int, fps: float) -> dict:
         shot["video"] = row["video"]
     if row.get("video_url"):
         shot["video_url"] = row["video_url"]
+    if row.get("model3d"):
+        shot["model3d"] = row["model3d"]
+    if row.get("model3d_url"):
+        shot["model3d_url"] = row["model3d_url"]
     return shot
 
 
@@ -415,7 +430,7 @@ def stills_payload(
         fps = float(visuals.FPS)
         shots = [_motion_shot_entry(row, index=i, fps=fps) for i, row in enumerate(rows) if row.get("mode") == "motion"]
         rev_src = json.dumps(
-            [(s.get("shot_id"), s.get("start"), s.get("end"), s.get("hyperframe"), s.get("video")) for s in shots],
+            [(s.get("shot_id"), s.get("start"), s.get("end"), s.get("hyperframe"), s.get("video"), s.get("model3d")) for s in shots],
             sort_keys=True,
         )
         import hashlib as _hashlib
@@ -461,6 +476,10 @@ def stills_payload(
             shot["video"] = row["video"]
         if row.get("video_url"):
             shot["video_url"] = row["video_url"]
+        if row.get("model3d"):
+            shot["model3d"] = row["model3d"]
+        if row.get("model3d_url"):
+            shot["model3d_url"] = row["model3d_url"]
         enhanced = by_id.get(shot_id)
         if enhanced and enhanced["image"] == item["image"] and enhanced.get("regions"):
             shot["regions"] = effects_pass.describe_shot_regions(
@@ -563,6 +582,7 @@ def _shot_needs_browser_stage(shot: dict) -> bool:
         or shot.get("transition") in _OPTICAL_TRANSITIONS
         or shot.get("mode") in ("motion", "hybrid")
         or (video_slot_is_ready(shot.get("video")) and shot.get("video_url"))
+        or (model3d_slot_is_ready(shot.get("model3d")) and shot.get("model3d_url"))
     )
 
 
@@ -710,6 +730,23 @@ def plan_rows(name, current, duration, record, settings, *, root=None, audio=Non
                 v_url = shot_video_url(name, v_slot["media_file"], v_slot.get("origin") or "project")
             else:
                 v_slot = {**v_slot, "state": "planned"}
+        m3d_slot = shot.model3d
+        m3d_url = None
+        m3d_concept_url = None
+        if model3d_slot_is_ready(m3d_slot) and folder is not None and root is not None:
+            resolved_m3d = resolve_shot_model3d_path(
+                m3d_slot["media_file"],
+                m3d_slot.get("origin") or "project",
+                stills_folder=folder,
+                output_dir=root,
+            )
+            if resolved_m3d is not None:
+                m3d_url = shot_model3d_url(name, m3d_slot["media_file"], m3d_slot.get("origin") or "project")
+            else:
+                m3d_slot = {**m3d_slot, "state": "planned"}
+        if isinstance(m3d_slot, dict) and m3d_slot.get("concept_image") and folder is not None:
+            if resolve_shot_model3d_concept_path(m3d_slot["concept_image"], stills_folder=folder) is not None:
+                m3d_concept_url = shot_model3d_concept_url(name, m3d_slot["concept_image"])
         rows.append({"index": index, "shot_id": shot_id,
                      "image_file": still["image"] if still else None, "start": round(shot.first / visuals.FPS, 3),
                      "end": round((shot.first + shot.frames) / visuals.FPS, 3),
@@ -726,6 +763,9 @@ def plan_rows(name, current, duration, record, settings, *, root=None, audio=Non
                      "video_url": v_url,
                      "video_outdated": bool(v_url and row.get("video_inputs") and
                          row["video_inputs"] != [v_slot.get("description", ""), v_slot.get("match_style", True)]),
+                     "model3d": m3d_slot,
+                     "model3d_url": m3d_url,
+                     "model3d_concept_url": m3d_concept_url,
                      **({"attribution": row["attribution"]} if isinstance(row.get("attribution"), dict) else {})})
     return rows
 
@@ -798,8 +838,12 @@ def plan_payload(name: str, current: dict | None, duration: float, record: dict 
         "ready": sum(1 for row in rows if video_slot_is_ready(row.get("video")) and row.get("video_url")),
         "planned": sum(1 for row in rows if video_slot_is_planned(row.get("video"))),
     }
+    model3d_counts = {
+        "ready": sum(1 for row in rows if model3d_slot_is_ready(row.get("model3d")) and row.get("model3d_url")),
+        "planned": sum(1 for row in rows if model3d_slot_is_planned(row.get("model3d"))),
+    }
     return {"rows": rows, "subjects": found, "counts": counts,
-            "mode_counts": mode_counts, "video_counts": video_counts,
+            "mode_counts": mode_counts, "video_counts": video_counts, "model3d_counts": model3d_counts,
             "art_style": str(plan.get("art_style") or plan.get("style") or "")}
 
 
@@ -1072,6 +1116,8 @@ def boot_payload(engines: list) -> dict:
             "story_profiles": list(STORY_PROFILES.values()),
             "planned_video_policies": list(PLANNED_VIDEO_POLICIES.values()),
             "video_layout_presets": list(VIDEO_LAYOUT_PRESETS.values()),
+            "model3d_motion_presets": list(MODEL3D_MOTION_PRESETS.values()),
+            "model3d_lighting_presets": list(MODEL3D_LIGHTING_PRESETS),
             "hyperframe_templates": template_catalog_payload(),
             "h3_backend_choices": [
                 {"label": label, "value": val}
@@ -1324,6 +1370,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         with editing(store, name) as data:
             apply_fields(data, body, VIDEO_FIELDS, VIDEO_RANGES,
                          choices={"video_engine": [key for _, key in export.engines],
+                                  "video_model3d_engine": ["", *[key for _, key in export.engines]],
                                   "video_depth_model": list(SOUNDSTAGE_DEPTH_MODEL_KEYS),
                                   "video_normal_model": list(SOUNDSTAGE_NORMAL_MODEL_LABELS),
                                   "video_orientation": list(visuals.ORIENTATIONS),
@@ -1400,6 +1447,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             effects=body.get("effects"), effect_kind=body.get("effect_kind"), effect=body.get("effect"),
             mode=body.get("mode"), hyperframe=body.get("hyperframe"),
             video=body.get("video"), clear_video=bool(body.get("clear_video")),
+            model3d=body.get("model3d"), clear_model3d=bool(body.get("clear_model3d")),
             attribution=body.get("attribution")))(request)
 
     @app.patch(f"{api}/project/video/subject", include_in_schema=False)
@@ -1918,7 +1966,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                                     mix_settings.get("voices", {}), root, result, settings)
                 include_fx = settings["effects_enabled"] and body.get("include_effects") is not False
                 has_dynamic_shots = any(
-                    r.get("mode") in ("motion", "hybrid") or (video_slot_is_ready(r.get("video")) and r.get("video_url"))
+                    r.get("mode") in ("motion", "hybrid")
+                    or (video_slot_is_ready(r.get("video")) and r.get("video_url"))
+                    or (model3d_slot_is_ready(r.get("model3d")) and r.get("model3d_url"))
                     for r in plan["rows"]
                 )
                 try:
@@ -2014,6 +2064,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             return {"message": "Stopping effects enhancement."}
         if kind == VIDEO_SLOT_RUN:
             return {"message": "Stopping video generation…"}
+        if kind == MODEL3D_SLOT_RUN:
+            return {"message": "Stopping 3D object generation…"}
         if kind == HYPERFRAME_RUN:
             return {"message": "Stopping HyperFrame generation…"}
         return {"message": "The run is still starting. Try again in a moment."}

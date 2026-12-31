@@ -160,6 +160,8 @@ from h3_sources import (  # noqa: E402
     DEPTH_PRO2_REPO,
     FLEX_GEMM_REF,
     FLEX_GEMM_REPO,
+    KANDINSKY3D_REF,
+    KANDINSKY3D_REPO,
     MOGE_REF,
     MOGE_REPO,
     UTILS3D_MOGE_REF,
@@ -186,6 +188,7 @@ from h3_requirements import (  # noqa: E402
     PLAYWRIGHT_REQUIREMENT,
     TIMM_REQUIREMENT,
     DEPTH_PRO2_EXTRA_REQUIREMENTS,
+    KANDINSKY3D_EXTRA_REQUIREMENTS,
     VIDEO_DOWNLOAD_REQUIREMENTS,
     H3_AUDIO_T8_REPO,
     H3_AUDIO_T8_REF,
@@ -448,6 +451,7 @@ def build(revision: str) -> None:
         SR_CORRNET_REQUIREMENT,
         "Pillow>=10",
         *DEPTH_PRO2_EXTRA_REQUIREMENTS,
+        *KANDINSKY3D_EXTRA_REQUIREMENTS,
         *VIDEO_DOWNLOAD_REQUIREMENTS,
         f"numpy=={NUMPY_VERSION}",
         f"scipy=={SCIPY_VERSION}",
@@ -584,6 +588,7 @@ def build(revision: str) -> None:
         f"git+{DEPTH_PRO2_REPO}@{DEPTH_PRO2_REF}",
         f"git+{UTILS3D_MOGE_REPO}@{UTILS3D_MOGE_REF}",
         f"git+{FLEX_GEMM_REPO}@{FLEX_GEMM_REF}",
+        f"git+{KANDINSKY3D_REPO}@{KANDINSKY3D_REF}#subdirectory=kandinsky3d",
         f"git+{MOGE_REPO}@{MOGE_REF}",
     )
 

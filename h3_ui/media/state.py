@@ -31,8 +31,10 @@ from h3_app.llm import decisions
 from h3_app.catalog import (
     AUDIO_EXTENSIONS,
     IMAGE_EXTENSIONS,
+    KANDINSKY3D_3D,
     LAYER_DECOMPOSITION,
     MEDIA_IMAGE_EXTENSIONS,
+    MODEL_3D_EXTENSIONS,
     UNLIMITED_SVG,
     VIDEO_EXTENSIONS,
 )
@@ -91,6 +93,7 @@ IMAGE_METHODS = (
     catalog.LTX25_CQ_IMAGE_ENHANCER,
     LAYER_DECOMPOSITION,
     UNLIMITED_SVG,
+    KANDINSKY3D_3D,
 )
 LTX_OPTIONS = {catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE} | set(catalog.LTX25_SAME_RESOLUTION_OPTIONS)
 METHOD_HELP = ("H3 refinement uses the current Minimax H3 settings, including text encoder, prompt and seed. "
@@ -133,9 +136,10 @@ def method_fields(value: str) -> dict[str, Any]:
         or value in catalog.KANDINSKY_IMAGESR_OPTIONS
     )
     return {
-        "seed": grouped or value in (LAYER_DECOMPOSITION, UNLIMITED_SVG),
+        "seed": grouped or value in (LAYER_DECOMPOSITION, UNLIMITED_SVG, KANDINSKY3D_3D),
         "layers": value == LAYER_DECOMPOSITION,
         "svg": value == UNLIMITED_SVG,
+        "kandinsky3d": value == KANDINSKY3D_3D,
         "seedvr2": grouped and value == catalog.SEEDVR2_UPSCALE,
         "ltx_model": grouped and value in LTX_OPTIONS,
         "kandinsky_model": value in catalog.KANDINSKY_IMAGESR_OPTIONS,
@@ -584,6 +588,7 @@ class MediaPageState:
                 "tags": [str(tag).strip() for tag in parsed_tags if str(tag).strip()],
                 "layered": is_layered,
                 "svg": item_mode == "Image" and resolved.suffix.lower() == ".svg",
+                "model3d": item_mode == "Image" and resolved.suffix.lower() in MODEL_3D_EXTENSIONS,
                 "specs": " · ".join(spec_parts),
                 "seed": "" if seed_val in (None, "") else str(seed_val),
                 "size_bytes": int(size_bytes) if isinstance(size_bytes, (int, float)) else None,
@@ -696,6 +701,8 @@ class MediaPageState:
         found["views"] = self.views(file, mode, snapshot)
         if mode == "Image" and file.suffix.lower() == ".svg":
             found["svg"] = True
+        if mode == "Image" and file.suffix.lower() in MODEL_3D_EXTENSIONS:
+            found["model3d"] = True
         project = layer_project_path(file.resolve())
         is_layered = mode == "Image" and project.is_file() and not project.is_symlink()
         if is_layered:

@@ -15,6 +15,7 @@ from .fish_realtime import (
 from .geometry import DepthPro2Runner, MoGe3Runner
 from .haru import HaruDuplexRunner, HaruFrameEmission, HaruMeanFlowHead
 from .hymt2 import HyMT2Config, HyMT2ModelRunner
+from .kandinsky3d import Kandinsky3DGeometryRunner, Kandinsky3DTextureRunner
 from .kandinsky_imagesr import KandinskyImageSRRunner
 from .minicpm_o import (
     DuplexTokenTable,
@@ -56,6 +57,8 @@ __all__ = [
     "HaruMeanFlowHead",
     "HyMT2Config",
     "HyMT2ModelRunner",
+    "Kandinsky3DGeometryRunner",
+    "Kandinsky3DTextureRunner",
     "KandinskyImageSRRunner",
     "MiniCPMDuplexSession",
     "MiniCPMOmniRunner",

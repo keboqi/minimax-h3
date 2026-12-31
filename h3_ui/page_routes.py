@@ -145,6 +145,7 @@ COMMON_STATIC_TYPES = {
     "rich_subtitles_ui.js": "application/javascript",
     "motion_guide_kit.js": "application/javascript",
     "motion_guide_kit.css": "text/css",
+    "glb_viewer.js": "application/javascript",
 }
 COMMON_VIRTUAL_HOST_TYPES = {
     "avatar.js": "application/javascript",

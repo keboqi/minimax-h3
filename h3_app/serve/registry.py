@@ -128,6 +128,49 @@ def _has_stable_audio3_bundle(folder: Path) -> bool:
     )
 
 
+def _has_kandinsky3d_geo_bundle(folder: Path) -> bool:
+    if not folder.is_dir() or not (folder / "model_index.json").is_file():
+        return False
+    return all(
+        (folder / sub / "config.json").is_file() and _has_complete_safetensors(folder / sub)
+        for sub in ("coarse_transformer", "coarse_vae", "transformer", "vae")
+    )
+
+
+def _has_kandinsky3d_tex_bundle(folder: Path) -> bool:
+    if not folder.is_dir() or not (folder / "model_index.json").is_file():
+        return False
+    if (folder / "coarse_transformer").is_dir():
+        return False
+    return all(
+        (folder / sub / "config.json").is_file() and _has_complete_safetensors(folder / sub)
+        for sub in ("transformer", "vae")
+    )
+
+
+def _is_kandinsky3d_geo_dir(mdir: Path) -> bool:
+    if not mdir.is_dir():
+        return False
+    idx = _read_json_dict(mdir / "model_index.json")
+    cls_name = str(idx.get("_class_name") or "").lower()
+    if "kandinsky3dgeometry" in cls_name:
+        return True
+    return (mdir / "coarse_transformer" / "config.json").is_file() and (mdir / "coarse_vae" / "config.json").is_file()
+
+
+def _is_kandinsky3d_tex_dir(mdir: Path) -> bool:
+    if not mdir.is_dir():
+        return False
+    idx = _read_json_dict(mdir / "model_index.json")
+    cls_name = str(idx.get("_class_name") or "").lower()
+    if "kandinsky3dtexture" in cls_name:
+        return True
+    tx_entry = idx.get("transformer")
+    if isinstance(tx_entry, list) and any("kandinsky3dtexture" in str(x).lower() for x in tx_entry):
+        return True
+    return False
+
+
 def _opt_path_str(raw: Any) -> str:
     return str(Path(raw).expanduser().resolve()) if raw else ""
 
@@ -436,6 +479,54 @@ def _load_kandinsky_imagesr(
     )
 
 
+def _load_kandinsky3d_geo(
+    supervisor: ModelSupervisor,
+    spec: ModelSpec,
+    _cache_dir: Path | None,
+    _capture_graphs: bool,
+    stamp: Callable[[str], None],
+) -> ManagedModelRunner:
+    from .models.kandinsky3d import Kandinsky3DGeometryRunner
+
+    opts = spec.options
+    return Kandinsky3DGeometryRunner.load(
+        spec.model_path,
+        dino_path=opts.get("dino_path"),
+        rmbg_path=opts.get("rmbg_path"),
+        placement=str(opts.get("placement", "staged")),
+        dtype=str(opts.get("dtype", "float16")),
+        dit_flash_backend=opts.get("dit_flash_backend"),
+        vae_flash_backend=opts.get("vae_flash_backend"),
+        model_id=spec.model_id,
+        device=supervisor.device,
+        stamp=stamp,
+    )
+
+
+def _load_kandinsky3d_tex(
+    supervisor: ModelSupervisor,
+    spec: ModelSpec,
+    _cache_dir: Path | None,
+    _capture_graphs: bool,
+    stamp: Callable[[str], None],
+) -> ManagedModelRunner:
+    from .models.kandinsky3d import Kandinsky3DTextureRunner
+
+    opts = spec.options
+    return Kandinsky3DTextureRunner.load(
+        spec.model_path,
+        offload=str(opts.get("offload", "model")),
+        blender_path=opts.get("blender_path"),
+        renderer=str(opts.get("renderer", "auto")),
+        rmbg_path=opts.get("rmbg_path"),
+        uv_resolution=int(opts["uv_resolution"]) if opts.get("uv_resolution") else None,
+        render_resolution=int(opts["render_resolution"]) if opts.get("render_resolution") else None,
+        model_id=spec.model_id,
+        device=supervisor.device,
+        stamp=stamp,
+    )
+
+
 def _load_sam31(
     supervisor: ModelSupervisor,
     spec: ModelSpec,
@@ -707,6 +798,58 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
             "max_batch_size": int(opts.get("max_batch_size", 4)),
         },
         load_runner=_load_kandinsky_imagesr,
+    ),
+    ModelKindDescriptor(
+        kind="kandinsky3d_geo",
+        aliases=(
+            "ai-forever/Kandinsky3D-geo",
+            "kandinsky3d-geo",
+            "kandinsky3d-geometry",
+        ),
+        check_complete=_has_kandinsky3d_geo_bundle,
+        matches=lambda mid, mdir, _cfg: (
+            "kandinsky3d-geo" in mid
+            or "kandinsky3d_geo" in mid
+            or "kandinsky3d-geometry" in mid
+            or "kandinsky3d-geo" in str(mdir).lower()
+            or _is_kandinsky3d_geo_dir(mdir)
+        ),
+        estimate_footprint_mib=lambda _dir: 18.0 * 1024.0,
+        signature_options=lambda opts: {
+            "dino_path": _opt_path_str(opts.get("dino_path")),
+            "rmbg_path": _opt_path_str(opts.get("rmbg_path")),
+            "placement": str(opts.get("placement", "staged")).lower(),
+            "dtype": str(opts.get("dtype", "float16")).lower(),
+            "dit_flash_backend": str(opts.get("dit_flash_backend") or "").lower(),
+            "vae_flash_backend": str(opts.get("vae_flash_backend") or "").lower(),
+        },
+        load_runner=_load_kandinsky3d_geo,
+    ),
+    ModelKindDescriptor(
+        kind="kandinsky3d_tex",
+        aliases=(
+            "ai-forever/Kandinsky3D-tex",
+            "kandinsky3d-tex",
+            "kandinsky3d-texture",
+        ),
+        check_complete=_has_kandinsky3d_tex_bundle,
+        matches=lambda mid, mdir, _cfg: (
+            "kandinsky3d-tex" in mid
+            or "kandinsky3d_tex" in mid
+            or "kandinsky3d-texture" in mid
+            or "kandinsky3d-tex" in str(mdir).lower()
+            or _is_kandinsky3d_tex_dir(mdir)
+        ),
+        estimate_footprint_mib=lambda _dir: 24.0 * 1024.0,
+        signature_options=lambda opts: {
+            "offload": str(opts.get("offload", "model")).lower(),
+            "blender_path": _opt_path_str(opts.get("blender_path")),
+            "renderer": str(opts.get("renderer", "auto")).lower(),
+            "rmbg_path": _opt_path_str(opts.get("rmbg_path")),
+            "uv_resolution": int(opts["uv_resolution"]) if opts.get("uv_resolution") else None,
+            "render_resolution": int(opts["render_resolution"]) if opts.get("render_resolution") else None,
+        },
+        load_runner=_load_kandinsky3d_tex,
     ),
     ModelKindDescriptor(
         kind="sam31",

@@ -32,7 +32,7 @@ export function createMotionStudio({
 
   const isHyperframeRunning = () => aiBusy || Boolean(state.videoRun?.active && state.videoRun?.kind === "hyperframe");
   const rowSignature = (row) => (row
-    ? `${row.shot_id || ""}|${row.mode || ""}|${row.hyperframe?.revision || 0}|${row.hyperframe?.content_hash || ""}|${row.video?.media_file || ""}|${row.video?.state || ""}`
+    ? `${row.shot_id || ""}|${row.mode || ""}|${row.hyperframe?.revision || 0}|${row.hyperframe?.content_hash || ""}|${row.video?.media_file || ""}|${row.video?.state || ""}|${row.model3d?.media_file || ""}|${row.model3d?.state || ""}`
     : "");
 
   const currentRow = () => state.project?.video?.plan?.rows?.[activeShotIndex] || null;
@@ -43,6 +43,14 @@ export function createMotionStudio({
     {id: "pip", label: "Corner PiP", x: 66, y: 32, w: 30, h: 32, radius: 14, fit: "cover"},
     {id: "inset", label: "Upper inset", x: 54, y: 10, w: 40, h: 34, radius: 14, fit: "cover"},
   ];
+  const model3dMotionPresets = () => state.boot?.video?.model3d_motion_presets || [
+    {id: "turntable", label: "360° Turntable"},
+    {id: "hero_arc", label: "Hero Orbit Arc"},
+    {id: "float_inspect", label: "Floating Inspect"},
+    {id: "reveal_zoom", label: "Reveal Dolly Zoom"},
+    {id: "static", label: "Static Pose"},
+  ];
+  const model3dLightingPresets = () => state.boot?.video?.model3d_lighting_presets || ["studio", "warm", "dramatic", "clay"];
 
   function shotDuration(row) {
     if (state.project?.video?.timing_pending) {
@@ -117,18 +125,20 @@ export function createMotionStudio({
     const iframe = $("ms-iframe");
     const row = currentRow();
     const hasVideo = Boolean(row?.video?.enabled && row.video.state === "ready" && row.video_url);
+    const hasModel3d = Boolean(row?.model3d?.enabled && row.model3d.state === "ready" && row.model3d_url);
     try {
       iframe?.contentWindow?.postMessage({
         type: "hf:config",
         authoring: previewMode === "authoring",
         hasVideo,
+        hasModel3d,
       }, "*");
     } catch { /* ignore */ }
     const badge = $("ms-preview-note");
     if (badge) {
       badge.textContent = previewMode === "authoring"
-        ? "Authoring preview: planned video slots show dashed placement guides."
-        : "Runtime / Export preview: unfilled video slots are hidden and layouts adapt.";
+        ? "Authoring preview: planned video & 3D slots show dashed placement guides."
+        : "Runtime / Export preview: unfilled video & 3D slots are hidden and layouts adapt.";
     }
     for (const btn of document.querySelectorAll("#ms-preview-toggle button")) {
       btn.setAttribute("aria-pressed", String(btn.dataset.mode === previewMode));
@@ -621,12 +631,320 @@ export function createMotionStudio({
           : null));
   }
 
+  async function saveModel3dSlotPatch(patch) {
+    const row = currentRow();
+    if (!row) return;
+    await editShot({index: row.index, model3d: patch});
+    renderStudio();
+    onUpdated?.();
+  }
+
+  async function uploadLocalModel3d(index, file) {
+    if (!file) return;
+    try {
+      const form = new FormData();
+      form.append("index", String(index));
+      form.append("file", file);
+      const response = await fetch(`${API}${named("/project/video/slot-model3d/upload")}`, {
+        method: "POST",
+        credentials: "same-origin",
+        body: form,
+      });
+      const data = await response.json();
+      if (!response.ok || data.error) throw new Error(data.error || data.detail || "3D upload failed.");
+      if (data.video) state.project.video = data.video;
+      if (data.message) toast(data.message);
+      onUpdated?.();
+      if ($("motion-studio-dialog")?.open) renderStudio();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function generateShotModel3d(index, {
+    sourceKind = "text",
+    prompt = "",
+    imageEngine = "",
+    matchStyle = undefined,
+    mediaImage = "",
+    regionId = "",
+    withTexture = true,
+    backgroundMode = "auto",
+  } = {}) {
+    const body = {
+      index,
+      source_kind: sourceKind,
+      with_texture: withTexture,
+      background_mode: backgroundMode,
+    };
+    if (prompt) body.prompt = prompt;
+    if (imageEngine) body.image_engine = imageEngine;
+    if (matchStyle !== undefined) body.match_style = Boolean(matchStyle);
+    if (mediaImage) body.media_image = mediaImage;
+    if (regionId) body.region_id = regionId;
+    await videoCall("/project/video/slot-model3d/generate", body);
+    onUpdated?.();
+  }
+
+  function renderModel3dTab(row) {
+    const dur = shotDuration(row);
+    const m = row.model3d;
+    const enabled = Boolean(m?.enabled);
+    const ready = Boolean(enabled && m.state === "ready" && row.model3d_url);
+    const rect = m?.rect || {preset: "split", x: 50, y: 10, w: 46, h: 54, radius: 14, fit: "cover"};
+    const win = m?.window || {start: 0, end: dur};
+    const motion = m?.motion || {preset: "turntable", speed: 1.0, azimuth: 25, elevation: 16, zoom: 1.0, lighting: "studio", wireframe: false, transparent_bg: true};
+    const videoCfg = state.project?.video || {};
+    const engines = state.boot?.video?.engines || [];
+    const engineLabelOf = (id) => engines.find((eng) => eng.id === id)?.label || id || "Image model";
+    const drawEngineId = videoCfg.engine || "";
+    const drawEngineLabel = engineLabelOf(drawEngineId);
+    const project3dEngineId = videoCfg.model3d_engine || "";
+    const defaultOptionLabel = project3dEngineId
+      ? `Project 3D model (${engineLabelOf(project3dEngineId)})`
+      : `Same as draw shots (${drawEngineLabel})`;
+    const effectiveEngineId = m?.image_engine || project3dEngineId || drawEngineId;
+    const effectiveEngineLabel = engineLabelOf(effectiveEngineId);
+    const enhancement = state.project?.video?.effect_enhancement?.shots?.find((s) => s.index === row.index);
+    const regions = enhancement?.regions || [];
+    const regionSelect = regions.length
+      ? h("select", {id: "ms-m3d-region", "aria-label": "SAM 3.1 region source"},
+          h("option", {value: ""}, "Whole shot still (auto foreground)"),
+          regions.map((r) => h("option", {value: r.id}, `Region: ${r.label || r.id}`)))
+      : null;
+    const promptInput = h("textarea", {
+      rows: 2,
+      value: m?.description || "",
+      placeholder: "Describe the 3D object to generate on a clean studio background…",
+      onchange: (e) => saveModel3dSlotPatch({description: e.target.value}),
+    });
+    const engineSelect = h("select", {
+      value: m?.image_engine || "",
+      "aria-label": "3D concept image model",
+      onchange: (e) => saveModel3dSlotPatch({image_engine: e.target.value}),
+    },
+      h("option", {value: "", selected: !m?.image_engine}, defaultOptionLabel),
+      engines.map((eng) => h("option", {value: eng.id, selected: eng.id === m?.image_engine}, eng.label)));
+    const matchStyleCheck = h("input", {
+      type: "checkbox",
+      checked: m?.match_style !== false,
+      onchange: (e) => saveModel3dSlotPatch({match_style: e.target.checked}),
+    });
+    const textureCheck = h("input", {
+      type: "checkbox",
+      checked: m?.with_texture !== false,
+      onchange: (e) => saveModel3dSlotPatch({with_texture: e.target.checked}),
+    });
+    const fileInput = h("input", {
+      type: "file",
+      accept: ".glb,model/gltf-binary",
+      hidden: true,
+      onchange: (e) => {
+        const f = e.target.files?.[0];
+        if (f) uploadLocalModel3d(row.index, f);
+        e.target.value = "";
+      },
+    });
+    return h("div", {class: "ms-tab-body"},
+      fileInput,
+      h("div", {class: "ms-card"},
+        h("div", {class: "ms-row-between"},
+          h("label", {class: "check"},
+            h("input", {
+              type: "checkbox",
+              checked: enabled,
+              onchange: (e) => {
+                if (e.target.checked) {
+                  saveModel3dSlotPatch({
+                    enabled: true,
+                    state: ready ? "ready" : "planned",
+                    description: m?.description || row.beat || "",
+                    rect,
+                    window: {start: 0, end: dur},
+                    motion,
+                  });
+                } else {
+                  saveModel3dSlotPatch({enabled: false});
+                }
+              },
+            }),
+            h("strong", {}, "Enable optional 3D object slot (.glb)")),
+          enabled ? h("span", {class: `shot-pill ${ready ? "is-model3d-ready" : "is-model3d-planned"}`},
+            ready ? "3D Ready · Attached" : "3D Planned · Hidden at runtime") : null),
+        !enabled
+          ? h("p", {class: "muted small"}, "Embed a time-synced 3D GLB object inside this HyperFrame — generate from a text prompt (clean-background image → 3D) or pick a .glb from Media.")
+          : [
+              h("div", {class: `ms-slot-banner ${ready ? "is-ready" : "is-planned"}`},
+                h("div", {class: "ms-concept-row"},
+                  row.model3d_concept_url ? h("a", {
+                    href: row.model3d_concept_url,
+                    target: "_blank",
+                    rel: "noopener",
+                    title: "Open generated clean-background concept image",
+                  }, h("img", {class: "ms-concept-thumb", src: row.model3d_concept_url, alt: "3D concept image"})) : null,
+                  h("div", {},
+                    h("strong", {}, ready ? `3D model attached: ${m.media_file}` : "Pre-planned 3D placeholder (no .glb yet)"),
+                    h("p", {class: "muted small"}, ready
+                      ? `Source: ${m.source || "media"} · Animates deterministically during ${Number(win.start).toFixed(1)}s–${Number(win.end ?? dur).toFixed(1)}s.`
+                      : `Generates a clean-background image with ${effectiveEngineLabel}, then builds a 3D GLB via Kandinsky3D. Empty slots hide cleanly at runtime & export.`))),
+                h("div", {class: "ms-btn-row"},
+                  h("button", {
+                    type: "button", class: "btn btn-small btn-primary",
+                    disabled: !state.boot?.gpu,
+                    title: state.boot?.gpu
+                      ? `Generate a clean-background concept image with ${effectiveEngineLabel}, then convert it to 3D GLB via Kandinsky3D`
+                      : "3D generation needs Studio GPU",
+                    onclick: () => generateShotModel3d(row.index, {
+                      sourceKind: "text",
+                      prompt: promptInput.value.trim(),
+                      imageEngine: engineSelect.value,
+                      matchStyle: matchStyleCheck.checked,
+                      withTexture: textureCheck.checked,
+                    }),
+                  }, ready ? "Regenerate" : "Generate now"),
+                  h("button", {
+                    type: "button", class: "btn btn-small",
+                    onclick: () => openMediaModel3dPicker(row.index, {tab: "models"}),
+                  }, "Select from Media"),
+                  h("button", {
+                    type: "button", class: "btn btn-small",
+                    onclick: () => fileInput.click(),
+                  }, "Upload .glb"),
+                  ready ? h("a", {
+                    class: "btn btn-small",
+                    href: row.model3d_url,
+                    download: m.media_file || "model3d.glb",
+                  }, "Export .glb") : null,
+                  ready ? h("button", {
+                    type: "button", class: "btn btn-small",
+                    onclick: () => saveModel3dSlotPatch({state: "planned", media_file: "", origin: ""}),
+                  }, "Unassign") : null)),
+              h("label", {class: "ms-field"},
+                h("span", {class: "small muted"}, "3D object prompt (generates clean-background image first)"),
+                promptInput),
+              h("label", {class: "ms-field"},
+                h("span", {class: "small muted"}, "Image model for 3D concept"),
+                engineSelect,
+                h("span", {class: "muted small"}, `Defaults to your draw-shots model (${drawEngineLabel}) unless a separate 3D model is chosen here or in How it's drawn.`)),
+              h("div", {class: "ms-field"},
+                h("label", {class: "check small"},
+                  matchStyleCheck,
+                  `Match project image style (${videoCfg.preset || "current"})`),
+                h("label", {class: "check small"},
+                  textureCheck,
+                  "Generate PBR texture (Kandinsky3D-tex)")),
+              h("details", {class: "more ms-m3d-reuse"},
+                h("summary", {class: "small"}, "Or build 3D from an existing image"),
+                h("div", {class: "more-body"},
+                  regionSelect ? h("label", {class: "ms-field"},
+                    h("span", {class: "small muted"}, "Shot still source region (optional SAM 3.1 mask)"),
+                    regionSelect) : null,
+                  h("div", {class: "ms-btn-row"},
+                    row.image ? h("button", {
+                      type: "button", class: "btn btn-small",
+                      disabled: !state.boot?.gpu,
+                      title: state.boot?.gpu ? "Convert this shot's illustrated still (or chosen SAM region) to 3D via Kandinsky3D" : "3D generation needs Studio GPU",
+                      onclick: () => generateShotModel3d(row.index, {
+                        sourceKind: "shot_still",
+                        regionId: regionSelect?.value || "",
+                        withTexture: textureCheck.checked,
+                      }),
+                    }, "3D from Shot Still") : null,
+                    h("button", {
+                      type: "button", class: "btn btn-small",
+                      disabled: !state.boot?.gpu,
+                      title: state.boot?.gpu ? "Pick any existing image from Media Library and convert it to 3D via Kandinsky3D" : "3D generation needs Studio GPU",
+                      onclick: () => openMediaModel3dPicker(row.index, {tab: "images"}),
+                    }, "3D from Media Image…")))),
+              h("div", {class: "ms-field"},
+                h("span", {class: "small muted"}, "Screen placement & size"),
+                h("div", {class: "ms-preset-row"},
+                  presets().map((p) => h("button", {
+                    type: "button",
+                    class: "btn btn-small",
+                    "aria-pressed": String(rect.preset === p.id),
+                    onclick: () => saveModel3dSlotPatch({
+                      rect: {preset: p.id, x: p.x, y: p.y, w: p.w, h: p.h, radius: p.radius, fit: p.fit},
+                    }),
+                  }, p.label))),
+                h("div", {class: "ms-grid-4"},
+                  [["X %", "x", 0, 95], ["Y %", "y", 0, 95], ["W %", "w", 10, 100], ["H %", "h", 10, 100]].map(([lbl, key, min, max]) =>
+                    h("label", {class: "ms-num-field"},
+                      h("span", {class: "small muted"}, lbl),
+                      h("input", {
+                        type: "number", min: String(min), max: String(max), step: "1",
+                        value: String(Math.round(rect[key] ?? 0)),
+                        onchange: (e) => saveModel3dSlotPatch({rect: {...rect, preset: "custom", [key]: Number(e.target.value)}}),
+                      }))))),
+              h("div", {class: "ms-field"},
+                h("span", {class: "small muted"}, `In-shot time frame (shot length ${dur.toFixed(2)}s)`),
+                h("div", {class: "ms-grid-2"},
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "In (s)"),
+                    h("input", {
+                      type: "number", min: "0", max: String(dur), step: "0.1",
+                      value: String(Number(win.start ?? 0).toFixed(1)),
+                      onchange: (e) => saveModel3dSlotPatch({window: {...win, start: Number(e.target.value)}}),
+                    })),
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "Out (s)"),
+                    h("input", {
+                      type: "number", min: "0.2", max: String(dur), step: "0.1",
+                      value: String(Number(win.end ?? dur).toFixed(1)),
+                      onchange: (e) => saveModel3dSlotPatch({window: {...win, end: Number(e.target.value)}}),
+                    })))),
+              h("div", {class: "ms-field"},
+                h("span", {class: "small muted"}, "3D Camera Motion & Look (deterministic)"),
+                h("div", {class: "ms-grid-2"},
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "Motion preset"),
+                    h("select", {
+                      value: motion.preset || "turntable",
+                      onchange: (e) => saveModel3dSlotPatch({motion: {...motion, preset: e.target.value}}),
+                    }, model3dMotionPresets().map((p) => h("option", {value: p.id, selected: p.id === motion.preset}, p.label)))),
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "Lighting"),
+                    h("select", {
+                      value: motion.lighting || "studio",
+                      onchange: (e) => saveModel3dSlotPatch({motion: {...motion, lighting: e.target.value}}),
+                    }, model3dLightingPresets().map((l) => h("option", {value: l, selected: l === motion.lighting}, l[0].toUpperCase() + l.slice(1)))))),
+                h("div", {class: "ms-grid-4"},
+                  [
+                    ["Speed", "speed", 0.1, 4, 0.1],
+                    ["Azimuth°", "azimuth", -360, 360, 5],
+                    ["Elev°", "elevation", -80, 80, 2],
+                    ["Zoom", "zoom", 0.4, 2.5, 0.05],
+                  ].map(([lbl, key, min, max, step]) =>
+                    h("label", {class: "ms-num-field"},
+                      h("span", {class: "small muted"}, lbl),
+                      h("input", {
+                        type: "number", min: String(min), max: String(max), step: String(step),
+                        value: String(motion[key] ?? 1),
+                        onchange: (e) => saveModel3dSlotPatch({motion: {...motion, [key]: Number(e.target.value)}}),
+                      })))),
+                h("div", {class: "ms-btn-row"},
+                  h("label", {class: "check small"},
+                    h("input", {
+                      type: "checkbox",
+                      checked: motion.transparent_bg !== false,
+                      onchange: (e) => saveModel3dSlotPatch({motion: {...motion, transparent_bg: e.target.checked}}),
+                    }), "Transparent background (float over scene)"),
+                  h("label", {class: "check small"},
+                    h("input", {
+                      type: "checkbox",
+                      checked: Boolean(motion.wireframe),
+                      onchange: (e) => saveModel3dSlotPatch({motion: {...motion, wireframe: e.target.checked}}),
+                    }), "Wireframe overlay"))),
+            ]));
+  }
+
   function renderWorkbench() {
     const host = $("ms-workbench");
     const row = currentRow();
     if (!host || !row) return;
     const tabs = [
       ["video", "Video"],
+      ["model3d", "3D Object"],
       ["params", "Params"],
       ["ai", "AI Direct"],
       ["source", "Source"],
@@ -644,6 +962,7 @@ export function createMotionStudio({
           },
         }, label))),
       activeTab === "video" ? renderVideoTab(row)
+        : activeTab === "model3d" ? renderModel3dTab(row)
         : activeTab === "params" ? renderParamsTab(row)
         : activeTab === "ai" ? renderAiTab(row)
         : renderSourceTab(row));
@@ -874,11 +1193,148 @@ export function createMotionStudio({
     renderWorkbench();
   }
 
+  // -- Media Library 3D (.glb) & Image-to-3D Picker -------------------------
+  let m3dPickerShotIndex = 0;
+  let m3dPickerTab = "models"; // "models" | "images"
+  let m3dPickerItems = [];
+  let m3dPickerQuery = "";
+
+  async function refreshModel3dMediaList() {
+    const body = $("media-model3d-list");
+    if (!body) return;
+    body.replaceChildren(h("p", {class: "muted small"},
+      m3dPickerTab === "models" ? "Scanning Media Library 3D (.glb) assets…" : "Scanning Media Library images…"));
+    try {
+      const q = m3dPickerQuery ? `&q=${encodeURIComponent(m3dPickerQuery)}` : "";
+      const ep = m3dPickerTab === "models" ? "/video/media-models3d" : "/video/media-images";
+      const data = await api(named(`${ep}?limit=80${q}`));
+      m3dPickerItems = data.items || [];
+      renderModel3dMediaList();
+    } catch (error) {
+      body.replaceChildren(h("p", {class: "small error"}, error.message));
+    }
+  }
+
+  function renderModel3dMediaList() {
+    const body = $("media-model3d-list");
+    if (!body) return;
+    if (!m3dPickerItems.length) {
+      body.replaceChildren(h("p", {class: "muted small"},
+        m3dPickerTab === "models"
+          ? (m3dPickerQuery ? `No .glb models match "${m3dPickerQuery}".` : "No .glb 3D objects in Media yet. Switch to 'Convert Image to 3D' or upload a .glb file.")
+          : (m3dPickerQuery ? `No images match "${m3dPickerQuery}".` : "No raster images found in Media yet.")));
+      return;
+    }
+    body.replaceChildren(
+      h("div", {class: "media-video-grid"},
+        m3dPickerItems.map((item) => {
+          if (m3dPickerTab === "images") {
+            return h("div", {class: "media-video-card"},
+              h("img", {src: item.url, alt: item.name, style: "width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:6px;background:#0b1018;"}),
+              h("div", {class: "media-video-meta"},
+                h("strong", {title: item.rel_path}, item.name),
+                h("span", {class: "muted small"}, `${(item.size / 1024).toFixed(0)} KB · ${item.ext.toUpperCase()}`)),
+              h("button", {
+                type: "button", class: "btn btn-small btn-primary",
+                disabled: !state.boot?.gpu,
+                onclick: async () => {
+                  $("media-model3d-dialog")?.close();
+                  await generateShotModel3d(m3dPickerShotIndex, {
+                    sourceKind: "media_image",
+                    mediaImage: item.rel_path,
+                    withTexture: true,
+                  });
+                },
+              }, `Generate 3D for Shot ${m3dPickerShotIndex + 1}`));
+          }
+          const badge = h("div", {
+            class: "media-glb-thumb",
+            style: "width:100%;aspect-ratio:16/9;display:grid;place-items:center;border-radius:6px;background:radial-gradient(circle at 50% 40%, #1a2940 0%, #0a0f18 100%);color:#7dd3fc;font-weight:700;font-size:13px;letter-spacing:0.08em;",
+          }, "3D GLB");
+          return h("div", {class: "media-video-card"},
+            badge,
+            h("div", {class: "media-video-meta"},
+              h("strong", {title: item.rel_path}, item.name),
+              h("span", {class: "muted small"}, `${(item.size / (1024 * 1024)).toFixed(2)} MB · GLB`)),
+            h("button", {
+              type: "button", class: "btn btn-small btn-primary",
+              onclick: async () => {
+                await editShot({
+                  index: m3dPickerShotIndex,
+                  model3d: {
+                    enabled: true,
+                    state: "ready",
+                    source: "media",
+                    media_file: item.rel_path,
+                    origin: "media",
+                  },
+                });
+                $("media-model3d-dialog")?.close();
+                if ($("motion-studio-dialog")?.open) renderStudio();
+                onUpdated?.();
+                toast(`Attached 3D model ${item.name} to Shot ${m3dPickerShotIndex + 1}.`);
+              },
+            }, `Attach 3D to Shot ${m3dPickerShotIndex + 1}`));
+        })));
+  }
+
+  function openMediaModel3dPicker(shotIndex, {tab = "models"} = {}) {
+    m3dPickerShotIndex = shotIndex;
+    m3dPickerTab = tab;
+    m3dPickerQuery = "";
+    const dialog = $("media-model3d-dialog");
+    if (!dialog) return;
+    const uploadInput = h("input", {
+      type: "file",
+      accept: ".glb,model/gltf-binary",
+      hidden: true,
+      onchange: async (e) => {
+        const f = e.target.files?.[0];
+        if (f) {
+          await uploadLocalModel3d(m3dPickerShotIndex, f);
+          dialog.close();
+        }
+        e.target.value = "";
+      },
+    });
+    const renderHead = () => {
+      dialog.replaceChildren(
+        uploadInput,
+        h("div", {class: "dialog-head"},
+          h("h2", {}, `3D Object for Shot ${shotIndex + 1}`),
+          h("button", {type: "button", class: "btn btn-small", onclick: () => dialog.close()}, "Close")),
+        h("div", {class: "media-video-toolbar"},
+          h("div", {class: "seg", role: "group", "aria-label": "3D source"},
+            h("button", {
+              type: "button", "aria-pressed": String(m3dPickerTab === "models"),
+              onclick: () => { m3dPickerTab = "models"; renderHead(); refreshModel3dMediaList(); },
+            }, "Media 3D (.glb)"),
+            h("button", {
+              type: "button", "aria-pressed": String(m3dPickerTab === "images"),
+              onclick: () => { m3dPickerTab = "images"; renderHead(); refreshModel3dMediaList(); },
+            }, "Convert Media Image → 3D")),
+          h("input", {
+            type: "search",
+            placeholder: m3dPickerTab === "models" ? "Filter .glb models…" : "Filter Media images…",
+            value: m3dPickerQuery,
+            oninput: (e) => { m3dPickerQuery = e.target.value; refreshModel3dMediaList(); },
+          }),
+          h("button", {type: "button", class: "btn btn-small", onclick: () => uploadInput.click()}, "Upload .glb")),
+        h("div", {id: "media-model3d-list", class: "media-video-list"}));
+    };
+    renderHead();
+    if (!dialog.open) dialog.showModal();
+    refreshModel3dMediaList();
+  }
+
   return {
     openMotionStudio,
     openMediaVideoPicker,
     uploadLocalVideo,
     generateShotVideo,
+    openMediaModel3dPicker,
+    uploadLocalModel3d,
+    generateShotModel3d,
     syncFromState,
   };
 }

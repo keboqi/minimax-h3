@@ -18,6 +18,7 @@ from .hyperframes import (
     default_video_preset_for,
     normalize_hyperframe,
     normalize_mode,
+    normalize_model3d_slot,
     normalize_planned_video_policy,
     normalize_story_profile,
     normalize_video_slot,
@@ -281,9 +282,14 @@ def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape
             shot_duration=shot_dur,
             default_preset=default_video_preset_for(hyperframe, mode),
         )
+        model3d = normalize_model3d_slot(
+            row.get("model3d"),
+            shot_duration=shot_dur,
+            default_preset=default_video_preset_for(hyperframe, mode),
+        )
         shots.append(Shot(
             first, frames, dissolve, prompt, row["beat"], references, tagged,
-            row.get("id", ""), eff_transition, mode=mode, hyperframe=hyperframe, video=video,
+            row.get("id", ""), eff_transition, mode=mode, hyperframe=hyperframe, video=video, model3d=model3d,
         ))
     return shots
 
@@ -301,6 +307,8 @@ def edit_shot(
     hyperframe=None,
     video=None,
     clear_video=False,
+    model3d=None,
+    clear_model3d=False,
     attribution=None,
 ):
     """Copy a plan with one shot's prompt, transition, effects, mode, hyperframe or video slot changed."""
@@ -394,6 +402,27 @@ def edit_shot(
                 row.pop("video", None)
             else:
                 row["video"] = normalized_v
+    if clear_model3d:
+        row.pop("model3d", None)
+    elif model3d is not None:
+        if model3d is False or model3d == {}:
+            row.pop("model3d", None)
+        elif isinstance(model3d, dict):
+            existing_m = row.get("model3d") if isinstance(row.get("model3d"), dict) else {}
+            merged_m = {**existing_m, **model3d}
+            if isinstance(existing_m.get("rect"), dict) and isinstance(model3d.get("rect"), dict):
+                merged_m["rect"] = {**existing_m["rect"], **model3d["rect"]}
+            if isinstance(existing_m.get("window"), dict) and isinstance(model3d.get("window"), dict):
+                merged_m["window"] = {**existing_m["window"], **model3d["window"]}
+            if isinstance(existing_m.get("motion"), dict) and isinstance(model3d.get("motion"), dict):
+                merged_m["motion"] = {**existing_m["motion"], **model3d["motion"]}
+            cur_mode = normalize_mode(row.get("mode"))
+            preset = default_video_preset_for(row.get("hyperframe"), cur_mode)
+            normalized_m = normalize_model3d_slot(merged_m, default_preset=preset)
+            if normalized_m is None:
+                row.pop("model3d", None)
+            else:
+                row["model3d"] = normalized_m
     # A generated clip remains playable after a prompt change. Keep the original
     # inputs so undoing the change clears the warning without generating again.
     if clear_video or video is not None:

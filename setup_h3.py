@@ -63,6 +63,8 @@ from h3_sources import (
     DEPTH_PRO2_REPO,
     FLEX_GEMM_REF,
     FLEX_GEMM_REPO,
+    KANDINSKY3D_REF,
+    KANDINSKY3D_REPO,
     MOGE_REF,
     MOGE_REPO,
     UTILS3D_MOGE_REF,
@@ -101,6 +103,7 @@ from h3_requirements import (
     SR_CORRNET_REQUIREMENT,
     TIMM_REQUIREMENT,
     DEPTH_PRO2_EXTRA_REQUIREMENTS,
+    KANDINSKY3D_EXTRA_REQUIREMENTS,
     ULTRALYTICS_VERSION,
     VIDEO_DOWNLOAD_REQUIREMENTS,
     HUGGINGFACE_HUB_REQUIREMENT,
@@ -153,6 +156,7 @@ def _setup_inputs() -> dict[str, str]:
     inputs = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     inputs["depth_pro2_ref"] = DEPTH_PRO2_REF
     inputs["flex_gemm_ref"] = FLEX_GEMM_REF
+    inputs["kandinsky3d_ref"] = KANDINSKY3D_REF
     inputs["moge_ref"] = MOGE_REF
     inputs["utils3d_moge_ref"] = UTILS3D_MOGE_REF
     inputs["timm_requirement"] = TIMM_REQUIREMENT
@@ -864,6 +868,7 @@ def install_environment(comfy: Path) -> None:
             SR_CORRNET_REQUIREMENT,
             "Pillow>=10",
             *DEPTH_PRO2_EXTRA_REQUIREMENTS,
+            *KANDINSKY3D_EXTRA_REQUIREMENTS,
             *VIDEO_DOWNLOAD_REQUIREMENTS,
             PLAYWRIGHT_REQUIREMENT,
             "--constraint",
@@ -1102,6 +1107,7 @@ def sync_external_nodes(
         f"git+{DEPTH_PRO2_REPO}@{DEPTH_PRO2_REF}",
         f"git+{UTILS3D_MOGE_REPO}@{UTILS3D_MOGE_REF}",
         f"git+{FLEX_GEMM_REPO}@{FLEX_GEMM_REF}",
+        f"git+{KANDINSKY3D_REPO}@{KANDINSKY3D_REF}#subdirectory=kandinsky3d",
         f"git+{MOGE_REPO}@{MOGE_REF}",
         f"kornia=={KORNIA_VERSION}",
         f"kornia-rs=={KORNIA_RS_VERSION}",

@@ -66,6 +66,9 @@ H3_SERVE_FAMILIES = frozenset({
     "soundstage_normal",
     "soundstage_sam31",
     "kandinsky_imagesr_flash",
+    "kandinsky3d",
+    "kandinsky3d_geo",
+    "kandinsky3d_tex",
     "unlimited_svg",
     "cohere_transcribe",
     "diarization",
@@ -331,7 +334,7 @@ class H3ServeManager:
         shared_cache = self.settings.cache_dir
         compile_cache = self.settings.compile_cache_dir
         (shared_cache / "ref_codes").mkdir(parents=True, exist_ok=True)
-        for sub in ("triton", "cuda", "torchinductor", "xdg"):
+        for sub in ("triton", "cuda", "torchinductor", "torch_extensions", "xdg"):
             (compile_cache / sub).mkdir(parents=True, exist_ok=True)
         env = worker_env.worker_env()
         env.update(worker_env.compiler_env(env))
@@ -355,6 +358,7 @@ class H3ServeManager:
             CUDA_CACHE_PATH=str(compile_cache / "cuda"),
             CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
             TORCHINDUCTOR_CACHE_DIR=str(compile_cache / "torchinductor"),
+            TORCH_EXTENSIONS_DIR=str(compile_cache / "torch_extensions"),
             XDG_CACHE_HOME=str(compile_cache / "xdg"),
         )
         if self.settings.cuda_device is not None:

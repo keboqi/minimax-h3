@@ -3,7 +3,7 @@ import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, StreamTarget, FileSystemWritableFileStreamTarget} from "./mp4-muxer.js";
 import {stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
-import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
+import {model3dSlotReady, shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
 import {
   dialogueRoster,
   normalizeDialogueStyle,
@@ -127,6 +127,50 @@ function drawVideoInRect(ctx, videoEl, rect, width, height, {framed = true} = {}
   }
 }
 
+function drawModel3dInRect(ctx, canvasEl, rect, width, height, {framed = true, transparentBg = true} = {}) {
+  const cw = canvasEl?.width || 0, ch = canvasEl?.height || 0;
+  if (!cw || !ch) return;
+  const rx = Number(rect?.x) || 0;
+  const ry = Number(rect?.y) || 0;
+  const rw = Number(rect?.w) || 100;
+  const rh = Number(rect?.h) || 100;
+  const dx = (rx / 100) * width;
+  const dy = (ry / 100) * height;
+  const dw = (rw / 100) * width;
+  const dh = (rh / 100) * height;
+  if (dw <= 0 || dh <= 0) return;
+  const isFull = rw >= 95 && rh >= 95;
+  const radius = isFull ? 0 : Math.max(0, Number(rect?.radius) || 0);
+  const showFrame = framed && !isFull && !transparentBg;
+
+  ctx.save();
+  if (showFrame) {
+    ctx.shadowColor = "rgba(0, 0, 0, 0.38)";
+    ctx.shadowBlur = 24;
+    ctx.shadowOffsetY = 8;
+    ctx.fillStyle = "rgba(10, 16, 26, 0.9)";
+    ctx.beginPath();
+    ctx.roundRect(dx, dy, dw, dh, radius);
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+  }
+  ctx.beginPath();
+  ctx.roundRect(dx, dy, dw, dh, radius);
+  ctx.clip();
+  ctx.drawImage(canvasEl, 0, 0, cw, ch, dx, dy, dw, dh);
+  ctx.restore();
+
+  if (showFrame) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.28)";
+    ctx.lineWidth = Math.max(1, width / 1280);
+    ctx.beginPath();
+    ctx.roundRect(dx + 0.5, dy + 0.5, dw - 1, dh - 1, radius);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
 export function createDynamicCompositor(width, height) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -171,7 +215,7 @@ export function createDynamicCompositor(width, height) {
     const override = doc.createElement("style");
     override.textContent = [
       `html, body { width: ${width}px !important; height: ${height}px !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; background: transparent !important; }`,
-      ".hf-video-wrap { visibility: hidden !important; }",
+      ".hf-video-wrap, .hf-model3d-wrap { visibility: hidden !important; }",
       transparentStage ? "#stage, [data-composition-id] { background: transparent !important; }" : "",
     ].join("\n");
     (clone.querySelector("head") || clone).appendChild(override);
@@ -275,16 +319,35 @@ export function createDynamicCompositor(width, height) {
           radius: parseFloat(wrap?.style.borderRadius) || 0,
           fit: hfVideo?.style.objectFit || "cover",
         };
+        const m3dWrap = stage?.querySelector(".hf-model3d-wrap");
+        const hfModel3dCanvas = m3dWrap?.querySelector("canvas.hf-model3d-canvas");
+        const hasVisibleModel3d = Boolean(
+          stage?.dataset.hasModel3d === "true"
+          && m3dWrap
+          && m3dWrap.style.display !== "none"
+          && m3dWrap.style.visibility !== "hidden"
+          && Number(m3dWrap.style.opacity || "1") > 0.01
+          && hfModel3dCanvas
+          && hfModel3dCanvas.width > 0,
+        );
+        const m3dRect = shot?.model3d?.rect || {
+          x: parseFloat(m3dWrap?.style.left) || 50,
+          y: parseFloat(m3dWrap?.style.top) || 10,
+          w: parseFloat(m3dWrap?.style.width) || 46,
+          h: parseFloat(m3dWrap?.style.height) || 54,
+          radius: parseFloat(m3dWrap?.style.borderRadius) || 14,
+        };
+        const m3dTransparent = m3dWrap?.dataset.transparent !== "false";
         const isFullBg = hasVisibleVideo && (wrap.dataset.full === "true" || ((Number(rect.w) || 0) >= 90 && (Number(rect.h) || 0) >= 90));
         const shotKey = `${shot?.shot_id || shot?.index || ""}:${shot?.hyperframe_url || ""}`;
         const domChanged = await drawHyperframeDom(iframe, {transparentStage: isFullBg, shotKey});
-        const sig = `${shotKey}|${isFullBg ? 1 : 0}|${hasVisibleVideo ? 1 : 0}`;
-        if (isFullBg && nativeSize) {
+        const sig = `${shotKey}|${isFullBg ? 1 : 0}|${hasVisibleVideo ? 1 : 0}|${hasVisibleModel3d ? 1 : 0}`;
+        if (isFullBg && nativeSize && !hasVisibleModel3d) {
           const changed = domChanged || sig !== lastRenderedSig;
           lastRenderedSig = sig;
           return {video: sample, canvas: hfCacheCanvas, changed, hasVideo: true};
         }
-        if (!hasVisibleVideo && !domChanged && hasHfCache && sig === lastRenderedSig) {
+        if (!hasVisibleVideo && !hasVisibleModel3d && !domChanged && hasHfCache && sig === lastRenderedSig) {
           return {canvas, changed: false, hasVideo: false};
         }
         ctx.clearRect(0, 0, width, height);
@@ -297,26 +360,40 @@ export function createDynamicCompositor(width, height) {
         if (hasVisibleVideo && !isFullBg) {
           drawVideoInRect(ctx, sample || hfVideo, rect, width, height, {framed: true});
         }
+        if (hasVisibleModel3d) {
+          drawModel3dInRect(ctx, hfModel3dCanvas, m3dRect, width, height, {framed: true, transparentBg: m3dTransparent});
+        }
         lastRenderedSig = sig;
-        return {canvas, changed: true, hasVideo: hasVisibleVideo};
+        return {canvas, changed: true, hasVideo: hasVisibleVideo || hasVisibleModel3d};
       }
       const visible = videoSlotReady(shot) && layers.videoWrap && !layers.videoWrap.hidden;
-      if (visible && nativeSize) {
+      const m3dVisible = model3dSlotReady(shot) && layers.model3dWrap && !layers.model3dWrap.hidden;
+      if (visible && nativeSize && !m3dVisible) {
         lastRenderedSig = "";
         return {video: sample, changed: true, hasVideo: true};
       }
       // Repeated source frame (for instance 24 fps into 60 fps).
-      if (visible && sample && sample === lastSample && lastRenderedSig === shot) {
+      if (visible && !m3dVisible && sample && sample === lastSample && lastRenderedSig === shot) {
         return {canvas, changed: false, hasVideo: true};
       }
       lastSample = sample;
-      lastRenderedSig = visible ? shot : "";
+      lastRenderedSig = (visible && !m3dVisible) ? shot : "";
       ctx.clearRect(0, 0, width, height);
       let hasVideo = false;
       if (visible) {
         const stillVideo = layers.videoWrap.querySelector?.("video") || layers.videoWrap._video;
         if (sample || (stillVideo?.readyState >= 2 && stillVideo.videoWidth > 0)) {
           drawVideoInRect(ctx, sample || stillVideo, shot.video.rect, width, height, {framed: true});
+          hasVideo = true;
+        }
+      }
+      if (m3dVisible) {
+        const stillM3dCanvas = layers.model3dWrap.querySelector?.("canvas") || layers.model3dWrap._canvas;
+        if (stillM3dCanvas?.width > 0) {
+          drawModel3dInRect(ctx, stillM3dCanvas, shot.model3d.rect, width, height, {
+            framed: true,
+            transparentBg: shot.model3d?.motion?.transparent_bg !== false,
+          });
           hasVideo = true;
         }
       }

@@ -41,8 +41,8 @@ export function stageLayers(onload) {
   const overlay = document.createElement("canvas");
   overlay.id = overlay.className = "still-effects";
   overlay.setAttribute("aria-hidden", "true");
-  const {hyperframe, videoWrap} = createHyperframeLayers();
-  return {back, front, overlay, hyperframe, videoWrap};
+  const {hyperframe, videoWrap, model3dWrap} = createHyperframeLayers();
+  return {back, front, overlay, hyperframe, videoWrap, model3dWrap};
 }
 
 export function stageTimeline(shots, sounds) {
@@ -99,10 +99,10 @@ export function showStageStills({back, front}, {shot, background, fading}) {
   return changed;
 }
 
-export function paintStage({back, front, overlay, hyperframe, videoWrap, exportSize, stageSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
-  if ((hyperframe || videoWrap) && !interaction?.skipHyperframeSync) {
+export function paintStage({back, front, overlay, hyperframe, videoWrap, model3dWrap, exportSize, stageSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
+  if ((hyperframe || videoWrap || model3dWrap) && !interaction?.skipHyperframeSync) {
     syncStageHyperframe(
-      {back, front, overlay, hyperframe, videoWrap},
+      {back, front, overlay, hyperframe, videoWrap, model3dWrap},
       {shot, background, fading, time},
       {playing: Boolean(interaction?.playing), exact: false},
     );

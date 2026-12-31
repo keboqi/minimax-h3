@@ -59,6 +59,7 @@ CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
     "moss_asr": CapabilitySpec(min_vram_mib=8 * 1024, label="MOSS ASR"),
     "soundstage_geometry": CapabilitySpec(min_vram_mib=8 * 1024, label="Soundstage Masks & Depth"),
     "unlimited_svg": CapabilitySpec(min_vram_mib=10 * 1024, label="Unlimited-SVG"),
+    "kandinsky3d": CapabilitySpec(min_vram_mib=16 * 1024, label="Kandinsky3D (Image-to-3D + PBR)"),
     # Linux Native / SGLang-Omni / vLLM local servers (remote endpoint URLs remain available anywhere)
     "drama3_serve": CapabilitySpec(min_vram_mib=24 * 1024, linux_only=True, label="Drama 3 (h3-serve)"),
     "s2pro_local": CapabilitySpec(min_vram_mib=16 * 1024, linux_only=True, label="Fish S2 Pro (Local)"),
@@ -276,6 +277,7 @@ def runtime_capabilities(
         "cohere_transcribe": can("cohere_transcribe"),
         "diarization": can("diarization"),
         "kandinsky_imagesr_flash": can("kandinsky_imagesr_flash"),
+        "kandinsky3d": can("kandinsky3d"),
         "unlimited_svg": can("unlimited_svg"),
         "tts_dub": can("drama3_serve") or can("s2pro_local") or can("zonos3_small"),
         "zonos3_small": can("zonos3_small"),

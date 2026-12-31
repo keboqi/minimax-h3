@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from h3_app.errors import H3Error
-from h3_app.soundstage.hyperframes import video_slot_is_ready
+from h3_app.soundstage.hyperframes import model3d_slot_is_ready, video_slot_is_ready
 from h3_app.soundstage.visual_effects import EFFECT_PRESETS
 
 from .effects_export import PAGE, PAGE_STATIC_DIR, VIRTUAL_HOSTS_DIR, _build_scene_assets
@@ -37,6 +37,7 @@ _MEDIA_MIMES = {
     ".m4v": "video/mp4",
     ".webm": "video/webm",
     ".mov": "video/quicktime",
+    ".glb": "model/gltf-binary",
 }
 _MIME_SUFFIXES = {
     "image/png": ".png",
@@ -123,6 +124,7 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
             archive.write(PAGE / f"{module}.js", f"{module}.js", compress_type=ZIP_DEFLATED)
         archive.write(VIRTUAL_HOSTS_DIR / "avatar.js", "avatar.js", compress_type=ZIP_DEFLATED)
         archive.write(PAGE_STATIC_DIR / "rich_subtitles.js", "rich_subtitles.js", compress_type=ZIP_DEFLATED)
+        archive.write(PAGE_STATIC_DIR / "glb_viewer.js", "glb_viewer.js", compress_type=ZIP_DEFLATED)
         public_dialogue = {
             **dialogue,
             "lines": [{k: v for k, v in line.items() if k != "take"} for line in dialogue.get("lines", [])],
@@ -149,22 +151,27 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
             return name
 
         mix = add(audio)
-        for group in ("images", "masks", "depths", "normals", "clips"):
+        for group in ("images", "masks", "depths", "normals", "clips", "models3d"):
             for url, path in assets[f"{group}_by_url"].items():
-                if group != "clips" and not path.resolve().is_relative_to(folder):
+                if group not in ("clips", "models3d") and not path.resolve().is_relative_to(folder):
                     raise H3Error("A stage asset is outside the project's stills folder.")
                 urls[url] = add(path)
 
         for i, (shot, original) in enumerate(zip(assets["timeline"], shots, strict=True)):
             if video_slot_is_ready(original.get("video")) and not shot.get("video_url"):
                 raise H3Error(f"Shot {i + 1} is missing its attached video.")
+            if model3d_slot_is_ready(original.get("model3d")) and not shot.get("model3d_url"):
+                raise H3Error(f"Shot {i + 1} is missing its attached 3D model.")
             if shot.get("hyperframe_url"):
                 html = assets["hyperframes_by_url"][shot["hyperframe_url"]].decode("utf-8")
                 if clip := shot.get("video_url"):
                     html = html.replace(clip, urls[clip])
+                if m3d := shot.get("model3d_url"):
+                    html = html.replace(m3d, urls[m3d])
+                html = html.replace("/page-common/glb_viewer.js", "glb_viewer.js")
                 shot["hyperframe_url"] = f"scene-{i}.html"
                 archive.writestr(shot["hyperframe_url"], html, compress_type=ZIP_DEFLATED)
-            for key in ("url", "depth_url", "normal_url", "video_url"):
+            for key in ("url", "depth_url", "normal_url", "video_url", "model3d_url"):
                 if shot.get(key):
                     shot[key] = urls[shot[key]]
             for layer in shot.get("effect_layers", []):
@@ -176,6 +183,8 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
                                if region.get("url") in urls]
             if shot.get("video"):
                 shot["video"] = {k: shot["video"][k] for k in ("enabled", "state", "rect", "window") if k in shot["video"]}
+            if shot.get("model3d"):
+                shot["model3d"] = {k: shot["model3d"][k] for k in ("enabled", "state", "rect", "window", "motion") if k in shot["model3d"]}
             for key in ("beat", "hyperframe", "depth_file", "normal_file"):
                 shot.pop(key, None)
         sounds = timeline.get("sounds") or []

@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from h3_app.soundstage.visuals import FPS
 from h3_app.soundstage.geometry.layers import is_valid_layer_file
-from h3_app.soundstage.hyperframes import resolve_hyperframe_html, video_slot_is_ready
+from h3_app.soundstage.hyperframes import model3d_slot_is_ready, resolve_hyperframe_html, video_slot_is_ready
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
 from .effect_depth import DEPTH_FOLDER
@@ -607,6 +607,8 @@ def _static_shot_index(timeline: list[dict], time_s: float) -> int:
         return -1
     if video_slot_is_ready(shot.get("video")) and shot.get("video_url"):
         return -1
+    if model3d_slot_is_ready(shot.get("model3d")) and shot.get("model3d_url"):
+        return -1
     return index
 
 
@@ -620,6 +622,7 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
     normals_by_url: dict[str, Path] = {}
     hyperframes_by_url: dict[str, bytes] = {}
     clips_by_url: dict[str, Path] = {}
+    models3d_by_url: dict[str, Path] = {}
     inferred_stills = stills_folder or (Path(non_null_images[0]).parent if non_null_images else None)
     timeline: list[dict] = []
 
@@ -720,6 +723,28 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
             if isinstance(entry.get("video"), dict):
                 entry["video"] = {**entry["video"], "state": "planned"}
 
+        # Graceful-hide rule for optional 3D object slots (identical to video slots).
+        m3d_url = ""
+        m3d_slot = shot.get("model3d")
+        if model3d_slot_is_ready(m3d_slot) and inferred_stills is not None:
+            from .hyperframe_routes import resolve_shot_model3d_path
+
+            m3d_path = resolve_shot_model3d_path(
+                m3d_slot["media_file"],
+                m3d_slot.get("origin") or "project",
+                stills_folder=inferred_stills,
+                output_dir=output_dir or inferred_stills.parent,
+            )
+            if m3d_path is not None:
+                m3d_url = f"/models3d/{idx}.glb"
+                models3d_by_url[m3d_url] = m3d_path
+        if m3d_url:
+            entry["model3d_url"] = m3d_url
+        else:
+            entry.pop("model3d_url", None)
+            if isinstance(entry.get("model3d"), dict):
+                entry["model3d"] = {**entry["model3d"], "state": "planned"}
+
         if shot.get("mode") in ("motion", "hybrid"):
             shot_id = str(shot.get("shot_id") or f"shot_{idx + 1}")
             shot_dur = max(0.2, float(shot["end"]) - float(shot["start"]))
@@ -730,7 +755,9 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
                 duration=shot_dur,
                 video=entry.get("video"),
                 video_url=clip_url,
-                authoring=False,  # Export ALWAYS runs with authoring=False so unfilled video slots stay hidden.
+                model3d=entry.get("model3d"),
+                model3d_url=m3d_url,
+                authoring=False,  # Export ALWAYS runs with authoring=False so unfilled slots stay hidden.
             )
             hf_path = f"/hyperframes/{idx}.html"
             hyperframes_by_url[hf_path] = hf_html.encode("utf-8")
@@ -767,6 +794,7 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
         "normals_by_url": normals_by_url,
         "hyperframes_by_url": hyperframes_by_url,
         "clips_by_url": clips_by_url,
+        "models3d_by_url": models3d_by_url,
         "avatar_store": avatar_store,
         "avatar_tracks_body": avatar_tracks_body,
     }
@@ -863,6 +891,8 @@ class _ExportHTTPServer:
                     self._send_bytes(200, hf_doc, "text/html; charset=utf-8")
                 elif clip_path := a["clips_by_url"].get(path):
                     self._send_video(clip_path)
+                elif m3d_path := a["models3d_by_url"].get(path):
+                    self._send_file(m3d_path, "model/gltf-binary")
                 elif mask := a["masks_by_url"].get(path):
                     self._send_file(mask, "image/png")
                 elif depth := a["depths_by_url"].get(path):
@@ -875,6 +905,9 @@ class _ExportHTTPServer:
                 elif path == "/rich_subtitles.js":
                     rs_js = (PAGE_STATIC_DIR / "rich_subtitles.js").resolve()
                     self._send_file(rs_js, "application/javascript; charset=utf-8")
+                elif path in ("/glb_viewer.js", "/page-common/glb_viewer.js"):
+                    gv_js = (PAGE_STATIC_DIR / "glb_viewer.js").resolve()
+                    self._send_file(gv_js, "application/javascript; charset=utf-8")
                 elif path == "/api/avatar-tracks":
                     self._send_bytes(200, a["avatar_tracks_body"], "application/json; charset=utf-8")
                 elif path.startswith("/api/avatars/") and a["avatar_store"] is not None:

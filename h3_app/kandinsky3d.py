@@ -1,0 +1,908 @@
+"""Kandinsky3D client, weight layout, and Image-to-3D + PBR orchestration backed by unified `h3-serve`.
+
+Routes two-stage Image-to-3D mesh generation (`POST /v1/vision/mesh3d`), six-view PBR texture
+baking (`POST /v1/vision/texture3d`), and deterministic multi-view turnaround rendering
+(`POST /v1/vision/mesh3d/render`) through the shared single-process `h3-serve` daemon so
+Kandinsky3D co-hosts cleanly with SAM 3.1, Depth Pro 2, MoGe-3, Kandinsky ImageSR,
+Unlimited-SVG, and audio models with `<0.5s` pinned-RAM `/sleep` and `/wake_up`.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import threading
+from typing import Any, Callable, Sequence
+
+from h3_app.errors import H3Error
+from h3_app.workers.resident import RequestFailed
+from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
+from h3_requirements import (
+    KANDINSKY3D_DINO_HF_REPO,
+    KANDINSKY3D_DINO_HF_REVISION,
+    KANDINSKY3D_GEO_HF_REPO,
+    KANDINSKY3D_GEO_HF_REVISION,
+    KANDINSKY3D_RMBG_HF_REPO,
+    KANDINSKY3D_RMBG_HF_REVISION,
+    KANDINSKY3D_TEX_HF_REPO,
+    KANDINSKY3D_TEX_HF_REVISION,
+)
+
+LABEL = "Kandinsky3D"
+FAMILY = "kandinsky3d"
+GEO_HEADROOM_MIB = 18.0 * 1024.0
+TEX_HEADROOM_MIB = 24.0 * 1024.0
+TEX_SEQUENTIAL_HEADROOM_MIB = 12.0 * 1024.0
+
+GEO_MODEL_ID = KANDINSKY3D_GEO_HF_REPO
+GEO_REVISION = KANDINSKY3D_GEO_HF_REVISION
+TEX_MODEL_ID = KANDINSKY3D_TEX_HF_REPO
+TEX_REVISION = KANDINSKY3D_TEX_HF_REVISION
+DINO_MODEL_ID = KANDINSKY3D_DINO_HF_REPO
+DINO_REVISION = KANDINSKY3D_DINO_HF_REVISION
+RMBG_MODEL_ID = KANDINSKY3D_RMBG_HF_REPO
+RMBG_REVISION = KANDINSKY3D_RMBG_HF_REVISION
+
+GEO_REQUIRED_SUBDIRS = ("coarse_transformer", "coarse_vae", "transformer", "vae")
+TEX_REQUIRED_SUBDIRS = ("transformer", "vae")
+
+__all__ = [
+    "DINO_MODEL_ID",
+    "DINO_REVISION",
+    "FAMILY",
+    "GEO_HEADROOM_MIB",
+    "GEO_MODEL_ID",
+    "GEO_REVISION",
+    "LABEL",
+    "RMBG_MODEL_ID",
+    "RMBG_REVISION",
+    "RequestFailed",
+    "TEX_HEADROOM_MIB",
+    "TEX_MODEL_ID",
+    "TEX_REVISION",
+    "dino_bundle_dir",
+    "dino_weights_ready",
+    "download_dino",
+    "download_geo",
+    "download_rmbg",
+    "download_tex",
+    "ensure_dino_weights",
+    "ensure_geo_weights",
+    "ensure_rmbg_weights",
+    "ensure_tex_weights",
+    "extract_foreground_mask_via_sam31",
+    "generate_mesh",
+    "geo_bundle_dir",
+    "geo_weights_ready",
+    "image_to_3d",
+    "loaded_models",
+    "models_dir",
+    "release_for_job",
+    "render_turnaround",
+    "rmbg_bundle_dir",
+    "rmbg_weights_ready",
+    "stop",
+    "tex_bundle_dir",
+    "tex_weights_ready",
+    "texture_mesh",
+]
+
+_STATE_LOCK = threading.Lock()
+_LOADED_MODELS: set[str] = set()
+_LAST_RUNTIME = None
+
+
+def models_dir(runtime) -> Path:
+    return (runtime.comfy_dir / "models").resolve()
+
+
+def _kandinsky3d_root(models_root: Path | str) -> Path:
+    return Path(models_root) / "kandinsky3d"
+
+
+def geo_bundle_dir(models_root: Path | str) -> Path:
+    return _kandinsky3d_root(models_root) / "Kandinsky3D-geo"
+
+
+def tex_bundle_dir(models_root: Path | str) -> Path:
+    return _kandinsky3d_root(models_root) / "Kandinsky3D-tex"
+
+
+def dino_bundle_dir(models_root: Path | str) -> Path:
+    return _kandinsky3d_root(models_root) / "dinov3-vith16plus-pretrain-lvd1689m"
+
+
+def rmbg_bundle_dir(models_root: Path | str) -> Path:
+    return _kandinsky3d_root(models_root) / "RMBG-2.0"
+
+
+def _subdir_has_safetensors(folder: Path) -> bool:
+    if not folder.is_dir():
+        return False
+    idx = folder / "diffusion_pytorch_model.safetensors.index.json"
+    if idx.is_file():
+        try:
+            wm = json.loads(idx.read_text(encoding="utf-8")).get("weight_map") or {}
+            shards = set(wm.values())
+            return bool(shards) and all((folder / s).is_file() for s in shards)
+        except (OSError, ValueError, TypeError):
+            return False
+    return any(folder.glob("*.safetensors"))
+
+
+def geo_weights_ready(models_root: Path | str) -> bool:
+    root = geo_bundle_dir(models_root)
+    if not (root / "model_index.json").is_file():
+        return False
+    return all(
+        (root / sub / "config.json").is_file() and _subdir_has_safetensors(root / sub)
+        for sub in GEO_REQUIRED_SUBDIRS
+    )
+
+
+def tex_weights_ready(models_root: Path | str) -> bool:
+    root = tex_bundle_dir(models_root)
+    if not (root / "model_index.json").is_file():
+        return False
+    return all(
+        (root / sub / "config.json").is_file() and _subdir_has_safetensors(root / sub)
+        for sub in TEX_REQUIRED_SUBDIRS
+    )
+
+
+def dino_weights_ready(models_root: Path | str) -> bool:
+    root = dino_bundle_dir(models_root)
+    return (
+        root.is_dir()
+        and (root / "config.json").is_file()
+        and (root / "preprocessor_config.json").is_file()
+        and any(root.glob("*.safetensors"))
+    )
+
+
+def rmbg_weights_ready(models_root: Path | str) -> bool:
+    root = rmbg_bundle_dir(models_root)
+    return root.is_dir() and (root / "config.json").is_file() and any(root.glob("*.safetensors"))
+
+
+def _with_online_hf_env(hf_token: str | None, fn: Callable[[], None]) -> None:
+    token = hf_token
+    if not token:
+        from h3_models import resolve_hf_token
+
+        token = resolve_hf_token()
+    prev_env = {k: os.environ.get(k) for k in ("HF_TOKEN", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
+    try:
+        if token:
+            os.environ["HF_TOKEN"] = token
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
+        fn()
+    finally:
+        for k, prev in prev_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
+def download_geo(models_root: str | Path, *, token: str | None = None) -> None:
+    """Download the pinned `ai-forever/Kandinsky3D-geo` geometry snapshot."""
+    from huggingface_hub import snapshot_download
+
+    root = Path(models_root)
+    target = geo_bundle_dir(root)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        GEO_MODEL_ID,
+        revision=GEO_REVISION,
+        ignore_patterns=["assets/*", "README.md", "image_encoder/**", "feature_extractor/**"],
+        local_dir=str(target),
+        token=token,
+    )
+    if not geo_weights_ready(root):
+        raise RuntimeError("Kandinsky3D Geometry download finished without required model files.")
+
+
+def download_tex(models_root: str | Path, *, token: str | None = None) -> None:
+    """Download the pinned `ai-forever/Kandinsky3D-tex` PBR texture snapshot."""
+    from huggingface_hub import snapshot_download
+
+    root = Path(models_root)
+    target = tex_bundle_dir(root)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        TEX_MODEL_ID,
+        revision=TEX_REVISION,
+        ignore_patterns=["assets/*", "README.md"],
+        local_dir=str(target),
+        token=token,
+    )
+    if not tex_weights_ready(root):
+        raise RuntimeError("Kandinsky3D Texture download finished without required model files.")
+
+
+def download_dino(models_root: str | Path, *, token: str | None = None) -> None:
+    """Download the pinned gated DINOv3 ViT-H+/16 encoder required by Kandinsky3D Geometry."""
+    from huggingface_hub import snapshot_download
+
+    root = Path(models_root)
+    target = dino_bundle_dir(root)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        DINO_MODEL_ID,
+        revision=DINO_REVISION,
+        ignore_patterns=["README.md"],
+        local_dir=str(target),
+        token=token,
+    )
+    if not dino_weights_ready(root):
+        raise RuntimeError(
+            "DINOv3 ViT-H+ download finished without required files. Accept access to "
+            f"{DINO_MODEL_ID} on Hugging Face and configure HF_TOKEN."
+        )
+
+
+def download_rmbg(models_root: str | Path, *, token: str | None = None) -> None:
+    """Download the optional pinned BRIA RMBG-2.0 foreground matting checkpoint."""
+    from huggingface_hub import snapshot_download
+
+    root = Path(models_root)
+    target = rmbg_bundle_dir(root)
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        RMBG_MODEL_ID,
+        revision=RMBG_REVISION,
+        ignore_patterns=["README.md"],
+        local_dir=str(target),
+        token=token,
+    )
+    if not rmbg_weights_ready(root):
+        raise RuntimeError(
+            "RMBG-2.0 download finished without required files. Accept access to "
+            f"{RMBG_MODEL_ID} on Hugging Face and configure HF_TOKEN."
+        )
+
+
+def ensure_geo_weights(
+    runtime,
+    *,
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> tuple[Path, Path]:
+    """Ensure both Kandinsky3D-geo and its DINOv3 ViT-H+ encoder are present locally."""
+    root = models_dir(runtime)
+    geo_dir = geo_bundle_dir(root)
+    dino_dir = dino_bundle_dir(root)
+    downloaded = False
+    if not geo_weights_ready(root):
+        if report is not None:
+            report("Downloading Kandinsky3D Geometry weights…")
+        _with_online_hf_env(hf_token, lambda: download_geo(root, token=hf_token))
+        downloaded = True
+    if not dino_weights_ready(root):
+        if report is not None:
+            report("Downloading DINOv3 ViT-H+ image encoder for Kandinsky3D…")
+        _with_online_hf_env(hf_token, lambda: download_dino(root, token=hf_token))
+        downloaded = True
+    if downloaded:
+        from h3_app.gpu_runtime import persist_caches
+
+        persist_caches()
+    return geo_dir, dino_dir
+
+
+def ensure_tex_weights(
+    runtime,
+    *,
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> Path:
+    """Ensure Kandinsky3D-tex weights are present locally."""
+    root = models_dir(runtime)
+    tex_dir = tex_bundle_dir(root)
+    if not tex_weights_ready(root):
+        if report is not None:
+            report("Downloading Kandinsky3D PBR Texture weights…")
+        _with_online_hf_env(hf_token, lambda: download_tex(root, token=hf_token))
+        from h3_app.gpu_runtime import persist_caches
+
+        persist_caches()
+    return tex_dir
+
+
+def ensure_dino_weights(
+    runtime,
+    *,
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> Path:
+    root = models_dir(runtime)
+    dino_dir = dino_bundle_dir(root)
+    if not dino_weights_ready(root):
+        if report is not None:
+            report("Downloading DINOv3 ViT-H+ image encoder…")
+        _with_online_hf_env(hf_token, lambda: download_dino(root, token=hf_token))
+        from h3_app.gpu_runtime import persist_caches
+
+        persist_caches()
+    return dino_dir
+
+
+def ensure_rmbg_weights(
+    runtime,
+    *,
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> Path:
+    root = models_dir(runtime)
+    rmbg_dir = rmbg_bundle_dir(root)
+    if not rmbg_weights_ready(root):
+        if report is not None:
+            report("Downloading BRIA RMBG-2.0 background remover…")
+        _with_online_hf_env(hf_token, lambda: download_rmbg(root, token=hf_token))
+        from h3_app.gpu_runtime import persist_caches
+
+        persist_caches()
+    return rmbg_dir
+
+
+def loaded_models() -> set[str]:
+    with _STATE_LOCK:
+        return set(_LOADED_MODELS)
+
+
+def stop() -> bool:
+    """Sleep any loaded Kandinsky3D runners in `h3-serve` so their VRAM is reclaimed."""
+    from h3_app.serve.client import shared_h3_serve
+
+    with _STATE_LOCK:
+        active = list(_LOADED_MODELS)
+        rt = _LAST_RUNTIME
+        _LOADED_MODELS.clear()
+    if not active or rt is None:
+        return False
+    mgr = shared_h3_serve(rt)
+    slept = False
+    for mid in active:
+        slept = mgr.sleep_model(mid) or slept
+    return slept
+
+
+def release_for_job(family: str) -> None:
+    """Other GPU job families reclaim VRAM by sleeping Kandinsky3D runners."""
+    if family not in {FAMILY, "kandinsky3d_geo", "kandinsky3d_tex"}:
+        stop()
+
+
+def _save_bytes_atomic(output_path: Path, data: bytes) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
+    tmp.write_bytes(data)
+    tmp.replace(output_path)
+
+
+def _image_has_alpha(image_path: Path) -> bool:
+    from PIL import Image
+    import numpy as np
+
+    with Image.open(image_path) as im:
+        if im.mode not in ("RGBA", "LA", "PA") and "transparency" not in im.info:
+            return False
+        alpha = np.asarray(im.convert("RGBA").getchannel("A"), dtype=np.uint8)
+        return bool(alpha.size > 0 and alpha.min() < 250 and alpha.max() > 5)
+
+
+def extract_foreground_mask_via_sam31(
+    *,
+    image_path: Path | str,
+    runtime,
+    free_gpu=None,
+    prompt: str = "main foreground object",
+    threshold: float = 0.35,
+    report: Callable[[str], None] | None = None,
+) -> bytes | None:
+    """Use co-hosted SAM 3.1 on `h3-serve` to extract a PNG foreground mask (zero gated RMBG needed).
+
+    Returns PNG bytes of the union foreground alpha mask, or ``None`` if SAM 3.1 weights are not
+    locally installed and no remote `h3-serve` URL is configured.
+    """
+    from h3_app.serve.client import shared_h3_serve
+    from h3_models import MODEL_SPECS
+
+    src = Path(image_path).resolve()
+    mgr = shared_h3_serve(runtime)
+    if not mgr.settings.endpoint_url:
+        sam_spec = MODEL_SPECS.get("soundstage_sam31")
+        if sam_spec is None:
+            return None
+        sam_path = (models_dir(runtime) / sam_spec.subfolder / sam_spec.local_name).resolve()
+        if not sam_path.is_file():
+            return None
+        if report is not None:
+            report("Extracting foreground silhouette with SAM 3.1…")
+        mgr.ensure_model_ready(
+            model_id="Comfy-Org/sam3.1",
+            kind="sam31",
+            model_path=sam_path,
+            estimated_footprint_mib=1.8 * 1024.0,
+            free_gpu=free_gpu,
+            progress=report or (lambda _m: None),
+            require_triton=False,
+        )
+
+    resp = mgr.post_json(
+        "/v1/vision/segment",
+        {
+            "model": "Comfy-Org/sam3.1",
+            "image": base64.b64encode(src.read_bytes()).decode("ascii"),
+            "text": prompt,
+            "threshold": float(threshold),
+            "refine_iterations": 2,
+            "individual_masks": False,
+        },
+        timeout=min(180.0, float(getattr(runtime, "generation_timeout", 600.0))),
+    )
+    if int(resp.status_code) >= 400:
+        return None
+    data = resp.json()
+    results = data.get("results") or []
+    for res in results:
+        for key in ("combined_mask_base64", "mask_base64"):
+            raw = res.get(key)
+            if raw:
+                return base64.b64decode(raw)
+        for m in res.get("masks") or []:
+            raw = m.get("png_base64") or m.get("mask_base64")
+            if raw:
+                return base64.b64decode(raw)
+    return None
+
+
+def _consume_sse_or_json(
+    mgr,
+    endpoint: str,
+    req_body: dict[str, Any],
+    *,
+    timeout: float,
+    label: str,
+    report: Callable[[str], None] | None,
+) -> dict[str, Any]:
+    if report is not None:
+        with mgr.post_json_stream(endpoint, {**req_body, "stream": True}, timeout=timeout) as resp:
+            if int(resp.status_code) >= 400:
+                raise H3Error(f"h3-serve {label} failed (HTTP {resp.status_code}): {resp.text[:400]}")
+            done_ev: dict[str, Any] | None = None
+            for raw_line in resp.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                ev = json.loads(data_str)
+                ev_type = ev.get("type")
+                if ev_type == "progress":
+                    stage = str(ev.get("stage") or "working")
+                    step = ev.get("step")
+                    total = ev.get("total_steps")
+                    pct = int(round(float(ev.get("progress") or 0.0) * 100.0))
+                    if step is not None and total:
+                        report(f"{label} · {stage} {step}/{total} ({pct}%)")
+                    else:
+                        report(f"{label} · {stage} ({pct}%)")
+                elif ev_type == "error":
+                    raise H3Error(f"{label} failed: {ev.get('message') or ev.get('error') or ev}")
+                elif ev_type == "done":
+                    done_ev = ev
+            if not done_ev:
+                raise H3Error(f"{label} stream ended without a completion payload.")
+            return done_ev
+
+    resp = mgr.post_json(endpoint, {**req_body, "stream": False}, timeout=timeout)
+    if int(resp.status_code) >= 400:
+        raise H3Error(f"h3-serve {label} failed (HTTP {resp.status_code}): {resp.text[:400]}")
+    return resp.json()
+
+
+def generate_mesh(
+    *,
+    input_path: Path | str,
+    output_path: Path | str,
+    mask_path: Path | str | None = None,
+    mask_bytes: bytes | None = None,
+    remove_background: bool = False,
+    background_mode: str = "auto",
+    sam31_prompt: str = "main foreground object",
+    seed: int = 42,
+    coarse_steps: int | None = None,
+    detail_steps: int | None = None,
+    max_faces: int | None = None,
+    placement: str = "staged",
+    render_preview: bool = False,
+    runtime,
+    free_gpu=None,
+    force_offload: bool = False,
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Generate a watertight 3D triangle mesh (`.glb`) from a single image via unified `h3-serve`."""
+    global _LAST_RUNTIME
+    from h3_app.gpu_runtime import persist_caches
+    from h3_app.jobs import JOBS
+    from h3_app.serve.client import shared_h3_serve
+
+    if not os.getenv("H3_SERVE_URL", "").strip() and not supports_local_gpu("kandinsky3d"):
+        raise H3Error(CPU_ONLY_MESSAGE)
+
+    src_path = Path(input_path).resolve()
+    if not src_path.is_file():
+        raise H3Error(f"Source image not found: {src_path}")
+    out_file = Path(output_path)
+
+    resolved_mask_bytes = mask_bytes
+    if resolved_mask_bytes is None and mask_path is not None:
+        mp = Path(mask_path).resolve()
+        if not mp.is_file():
+            raise H3Error(f"Mask image not found: {mp}")
+        resolved_mask_bytes = mp.read_bytes()
+
+    needs_cutout = resolved_mask_bytes is None and not _image_has_alpha(src_path)
+    eff_bg_mode = str(background_mode or "auto").strip().lower()
+    use_rmbg = bool(remove_background)
+    if needs_cutout and (use_rmbg or eff_bg_mode == "sam31"):
+        if eff_bg_mode in {"sam31", "auto"}:
+            sam_mask = extract_foreground_mask_via_sam31(
+                image_path=src_path,
+                runtime=runtime,
+                free_gpu=free_gpu,
+                prompt=sam31_prompt,
+                report=report,
+            )
+            if sam_mask is not None:
+                resolved_mask_bytes = sam_mask
+                use_rmbg = False
+            elif eff_bg_mode == "sam31":
+                raise H3Error("SAM 3.1 could not extract a foreground mask for Kandinsky3D.")
+
+    mgr = shared_h3_serve(runtime)
+    opts: dict[str, Any] = {"placement": placement}
+    if not mgr.settings.endpoint_url:
+        geo_dir, dino_dir = ensure_geo_weights(runtime, hf_token=hf_token, report=report)
+        opts["dino_path"] = str(dino_dir)
+        if use_rmbg:
+            rmbg_dir = ensure_rmbg_weights(runtime, hf_token=hf_token, report=report)
+            opts["rmbg_path"] = str(rmbg_dir)
+        JOBS.add_gpu_claim_hook(release_for_job)
+    else:
+        geo_dir = Path(GEO_MODEL_ID)
+
+    est_mib = (32.0 if placement == "resident" else 18.0) * 1024.0
+    mgr.ensure_model_ready(
+        model_id=GEO_MODEL_ID,
+        kind="kandinsky3d_geo",
+        model_path=geo_dir,
+        estimated_footprint_mib=est_mib,
+        free_gpu=free_gpu,
+        progress=report or (lambda _m: None),
+        options=opts,
+        require_triton=False,
+    )
+    with _STATE_LOCK:
+        _LAST_RUNTIME = runtime
+        _LOADED_MODELS.add(GEO_MODEL_ID)
+
+    req_body: dict[str, Any] = {
+        "model": GEO_MODEL_ID,
+        "image": base64.b64encode(src_path.read_bytes()).decode("ascii"),
+        "seed": int(seed),
+        "remove_background": bool(use_rmbg),
+        "render_preview": bool(render_preview),
+    }
+    if resolved_mask_bytes is not None:
+        req_body["mask"] = base64.b64encode(resolved_mask_bytes).decode("ascii")
+    if coarse_steps is not None:
+        req_body["coarse_steps"] = int(coarse_steps)
+    if detail_steps is not None:
+        req_body["detail_steps"] = int(detail_steps)
+    if max_faces is not None:
+        req_body["max_faces"] = int(max_faces)
+
+    try:
+        done = _consume_sse_or_json(
+            mgr,
+            "/v1/vision/mesh3d",
+            req_body,
+            timeout=max(600.0, float(getattr(runtime, "generation_timeout", 600.0))),
+            label="Kandinsky3D Geometry",
+            report=report,
+        )
+        glb_b64 = done.get("glb_base64")
+        if not glb_b64:
+            raise H3Error("Kandinsky3D Geometry returned no GLB payload.")
+        glb_bytes = base64.b64decode(glb_b64)
+        _save_bytes_atomic(out_file, glb_bytes)
+        persist_caches()
+        return {
+            "output": str(out_file),
+            "bytes": len(glb_bytes),
+            "vertices": int(done.get("vertices") or 0),
+            "faces": int(done.get("faces") or 0),
+            "watertight": bool(done.get("watertight", False)),
+            "bounds": done.get("bounds"),
+            "elapsed_s": float(done.get("elapsed_s") or 0.0),
+            **({"preview_png_base64": done["preview_png_base64"]} if done.get("preview_png_base64") else {}),
+        }
+    finally:
+        if force_offload:
+            mgr.sleep_model(GEO_MODEL_ID)
+
+
+def texture_mesh(
+    *,
+    input_path: Path | str,
+    mesh_path: Path | str,
+    output_path: Path | str,
+    mask_path: Path | str | None = None,
+    mask_bytes: bytes | None = None,
+    remove_background: bool = False,
+    seed: int = 42,
+    num_inference_steps: int | None = None,
+    guidance_scale: float | None = None,
+    material_guidance_scale: float | None = None,
+    offload: str = "model",
+    renderer: str = "auto",
+    blender_path: Path | str | None = None,
+    return_textures: bool = False,
+    render_preview: bool = False,
+    runtime,
+    free_gpu=None,
+    force_offload: bool = False,
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Generate and bake PBR albedo + metallic-roughness textures onto an existing 3D mesh via `h3-serve`."""
+    global _LAST_RUNTIME
+    from h3_app.gpu_runtime import persist_caches
+    from h3_app.jobs import JOBS
+    from h3_app.serve.client import shared_h3_serve
+
+    if not os.getenv("H3_SERVE_URL", "").strip() and not supports_local_gpu("kandinsky3d"):
+        raise H3Error(CPU_ONLY_MESSAGE)
+
+    src_img = Path(input_path).resolve()
+    src_mesh = Path(mesh_path).resolve()
+    if not src_img.is_file():
+        raise H3Error(f"Reference image not found: {src_img}")
+    if not src_mesh.is_file():
+        raise H3Error(f"Input mesh not found: {src_mesh}")
+    out_file = Path(output_path)
+
+    resolved_mask_bytes = mask_bytes
+    if resolved_mask_bytes is None and mask_path is not None:
+        mp = Path(mask_path).resolve()
+        if not mp.is_file():
+            raise H3Error(f"Mask image not found: {mp}")
+        resolved_mask_bytes = mp.read_bytes()
+
+    mgr = shared_h3_serve(runtime)
+    opts: dict[str, Any] = {
+        "offload": offload,
+        "renderer": renderer,
+    }
+    if blender_path:
+        opts["blender_path"] = str(Path(blender_path).expanduser().resolve())
+    if not mgr.settings.endpoint_url:
+        tex_dir = ensure_tex_weights(runtime, hf_token=hf_token, report=report)
+        if remove_background and resolved_mask_bytes is None and not _image_has_alpha(src_img):
+            rmbg_dir = ensure_rmbg_weights(runtime, hf_token=hf_token, report=report)
+            opts["rmbg_path"] = str(rmbg_dir)
+        JOBS.add_gpu_claim_hook(release_for_job)
+    else:
+        tex_dir = Path(TEX_MODEL_ID)
+
+    est_mib = TEX_SEQUENTIAL_HEADROOM_MIB if offload == "sequential" else TEX_HEADROOM_MIB
+    mgr.ensure_model_ready(
+        model_id=TEX_MODEL_ID,
+        kind="kandinsky3d_tex",
+        model_path=tex_dir,
+        estimated_footprint_mib=est_mib,
+        free_gpu=free_gpu,
+        progress=report or (lambda _m: None),
+        options=opts,
+        require_triton=False,
+    )
+    with _STATE_LOCK:
+        _LAST_RUNTIME = runtime
+        _LOADED_MODELS.add(TEX_MODEL_ID)
+
+    req_body: dict[str, Any] = {
+        "model": TEX_MODEL_ID,
+        "image": base64.b64encode(src_img.read_bytes()).decode("ascii"),
+        "mesh": base64.b64encode(src_mesh.read_bytes()).decode("ascii"),
+        "mesh_format": src_mesh.suffix.lstrip(".").lower() or "glb",
+        "seed": int(seed),
+        "remove_background": bool(remove_background),
+        "renderer": renderer,
+        "return_textures": bool(return_textures),
+        "render_preview": bool(render_preview),
+    }
+    if resolved_mask_bytes is not None:
+        req_body["mask"] = base64.b64encode(resolved_mask_bytes).decode("ascii")
+    if num_inference_steps is not None:
+        req_body["num_inference_steps"] = int(num_inference_steps)
+    if guidance_scale is not None:
+        req_body["guidance_scale"] = float(guidance_scale)
+    if material_guidance_scale is not None:
+        req_body["material_guidance_scale"] = float(material_guidance_scale)
+
+    try:
+        done = _consume_sse_or_json(
+            mgr,
+            "/v1/vision/texture3d",
+            req_body,
+            timeout=max(600.0, float(getattr(runtime, "generation_timeout", 600.0))),
+            label="Kandinsky3D PBR Texture",
+            report=report,
+        )
+        glb_b64 = done.get("glb_base64")
+        if not glb_b64:
+            raise H3Error("Kandinsky3D Texture returned no GLB payload.")
+        glb_bytes = base64.b64decode(glb_b64)
+        _save_bytes_atomic(out_file, glb_bytes)
+        persist_caches()
+        result: dict[str, Any] = {
+            "output": str(out_file),
+            "bytes": len(glb_bytes),
+            "renderer": str(done.get("renderer") or renderer),
+            "vertices": int(done.get("vertices") or 0),
+            "faces": int(done.get("faces") or 0),
+            "watertight": bool(done.get("watertight", False)),
+            "bounds": done.get("bounds"),
+            "elapsed_s": float(done.get("elapsed_s") or 0.0),
+        }
+        for extra_key in ("albedo_png_base64", "metallic_roughness_png_base64", "preview_png_base64"):
+            if done.get(extra_key):
+                result[extra_key] = done[extra_key]
+        return result
+    finally:
+        if force_offload:
+            mgr.sleep_model(TEX_MODEL_ID)
+
+
+def image_to_3d(
+    *,
+    input_path: Path | str,
+    output_path: Path | str,
+    with_texture: bool = True,
+    max_faces: int | None = 100_000,
+    mask_path: Path | str | None = None,
+    remove_background: bool = True,
+    background_mode: str = "auto",
+    seed: int = 42,
+    renderer: str = "auto",
+    offload: str = "model",
+    render_preview: bool = True,
+    runtime,
+    free_gpu=None,
+    force_offload: bool = False,
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """End-to-end Image -> 3D Mesh -> (optional) PBR Textured GLB orchestrated via unified `h3-serve`.
+
+    When ``with_texture=True``, automatically sleeps `kandinsky3d_geo` before waking `kandinsky3d_tex`
+    so both pipelines share one GPU safely without OOM.
+    """
+    from h3_app.serve.client import shared_h3_serve
+
+    out_file = Path(output_path)
+    src_path = Path(input_path).resolve()
+
+    resolved_mask_bytes: bytes | None = None
+    if mask_path is not None:
+        resolved_mask_bytes = Path(mask_path).resolve().read_bytes()
+    elif remove_background and not _image_has_alpha(src_path) and background_mode in {"auto", "sam31"}:
+        resolved_mask_bytes = extract_foreground_mask_via_sam31(
+            image_path=src_path,
+            runtime=runtime,
+            free_gpu=free_gpu,
+            report=report,
+        )
+
+    geo_target = out_file.with_name(f"{out_file.stem}_geometry.glb") if with_texture else out_file
+    geo_res = generate_mesh(
+        input_path=src_path,
+        output_path=geo_target,
+        mask_bytes=resolved_mask_bytes,
+        remove_background=remove_background and resolved_mask_bytes is None,
+        background_mode="rmbg" if resolved_mask_bytes is None else "alpha",
+        seed=seed,
+        max_faces=max_faces,
+        render_preview=render_preview and not with_texture,
+        runtime=runtime,
+        free_gpu=free_gpu,
+        force_offload=with_texture or force_offload,
+        hf_token=hf_token,
+        report=report,
+    )
+    if not with_texture:
+        return {**geo_res, "textured": False}
+
+    # Explicitly sleep geometry before waking texture so peak VRAM stays bounded on 24-48 GB cards.
+    shared_h3_serve(runtime).sleep_model(GEO_MODEL_ID)
+    tex_res = texture_mesh(
+        input_path=src_path,
+        mesh_path=geo_target,
+        output_path=out_file,
+        mask_bytes=resolved_mask_bytes,
+        remove_background=remove_background and resolved_mask_bytes is None,
+        seed=seed,
+        offload=offload,
+        renderer=renderer,
+        render_preview=render_preview,
+        runtime=runtime,
+        free_gpu=free_gpu,
+        force_offload=force_offload,
+        hf_token=hf_token,
+        report=report,
+    )
+    return {
+        **tex_res,
+        "textured": True,
+        "geometry_output": str(geo_target),
+        "geometry_elapsed_s": geo_res.get("elapsed_s", 0.0),
+    }
+
+
+def render_turnaround(
+    *,
+    mesh_path: Path | str,
+    angles: Sequence[dict[str, Any]] | None = None,
+    resolution: int = 512,
+    include_contact_sheet: bool = True,
+    runtime,
+) -> dict[str, Any]:
+    """Render deterministic multi-angle PNG views and a contact sheet from a `.glb` mesh via `h3-serve`."""
+    from h3_app.serve.client import shared_h3_serve
+
+    src_mesh = Path(mesh_path).resolve()
+    if not src_mesh.is_file():
+        raise H3Error(f"Mesh file not found: {src_mesh}")
+
+    mgr = shared_h3_serve(runtime)
+    if mgr.running() or mgr.healthy(timeout=1.0):
+        body: dict[str, Any] = {
+            "mesh": base64.b64encode(src_mesh.read_bytes()).decode("ascii"),
+            "mesh_format": src_mesh.suffix.lstrip(".").lower() or "glb",
+            "resolution": int(resolution),
+            "include_contact_sheet": bool(include_contact_sheet),
+        }
+        if angles:
+            body["angles"] = list(angles)
+        resp = mgr.post_json("/v1/vision/mesh3d/render", body, timeout=120.0)
+        if int(resp.status_code) < 400:
+            return resp.json()
+
+    # Pure-CPU fallback (works on CPU Workshop too without starting h3-serve)
+    from h3_app.serve.models.kandinsky3d import render_mesh_http
+
+    parsed_angles = (
+        [
+            (str(a.get("label") or f"view_{i}"), float(a.get("azimuth_deg", 0.0)), float(a.get("elevation_deg", 12.0)))
+            for i, a in enumerate(angles)
+        ]
+        if angles
+        else None
+    )
+    return render_mesh_http(
+        mesh_source=src_mesh,
+        mesh_file_type=src_mesh.suffix.lstrip(".").lower() or "glb",
+        angles=parsed_angles,
+        resolution=int(resolution),
+        include_contact_sheet=bool(include_contact_sheet),
+    )

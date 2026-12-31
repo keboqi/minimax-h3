@@ -111,6 +111,7 @@ class MediaServices:
     probe_video_metadata: Callable[..., Any]
     write_snapshot: Callable[..., Any]
     run_unlimited_svg: Callable[..., Any] | None = None
+    run_kandinsky3d: Callable[..., Any] | None = None
 
 
 from .media.finishing import MediaFinishingMixin
@@ -533,6 +534,7 @@ class MediaController(MediaFinishingMixin):
         snapshot_path(media).unlink(missing_ok=True)
         score_path(media).unlink(missing_ok=True)
         review_path(media).unlink(missing_ok=True)
+        media.with_name(f"{media.name}.preview").unlink(missing_ok=True)
         thumbnail.unlink(missing_ok=True)
         placeholder.unlink(missing_ok=True)
         return media.name

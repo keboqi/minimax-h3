@@ -87,6 +87,7 @@ class Shot:
     mode: str = "image"  # Visual mode: "image" (Image + VFX), "motion" (HyperFrame), or "hybrid".
     hyperframe: dict | None = field(default=None, hash=False)
     video: dict | None = field(default=None, hash=False)
+    model3d: dict | None = field(default=None, hash=False)
 
 
 def shot_transition(shot: Shot) -> str:
@@ -637,7 +638,7 @@ def carry_shot_assets(previous_audio, audio, root):
         return
     src_folder = stills_dir(previous_audio, root)
     dst_folder = stills_dir(audio, root)
-    for sub in ("hyperframes", "videos"):
+    for sub in ("hyperframes", "videos", "models3d"):
         src_sub = src_folder / sub
         if src_sub.is_dir():
             dst_sub = dst_folder / sub

@@ -960,7 +960,7 @@ async function start() {
   clockEl.textContent = `0:00 / ${clock(duration)}`;
 
   const layers = stageLayers(schedule);
-  stillsBox.append(layers.back, layers.front, layers.overlay, layers.hyperframe, layers.videoWrap);
+  stillsBox.append(layers.back, layers.front, layers.overlay, layers.hyperframe, layers.videoWrap, layers.model3dWrap);
   layers.videoWrap.addEventListener("loadeddata", schedule, true);
   layers.hyperframe.addEventListener("load", () => {
     layers.hyperframe.contentDocument?.addEventListener("loadeddata", schedule, true);
@@ -1195,6 +1195,7 @@ async function start() {
     const hfWaiting = waiting && (mode === "motion" || mode === "hybrid") && !frame.shot.hyperframe_url?.startsWith("blob:");
     if (hfWaiting) {
       layers.videoWrap.hidden = true;
+      if (layers.model3dWrap) layers.model3dWrap.hidden = true;
       if (mode === "motion") {
         layers.back.style.visibility = "hidden";
         layers.front.style.visibility = "hidden";

@@ -111,6 +111,20 @@ VIDEO_LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
     "inset": {"id": "inset", "label": "Upper inset", "x": 54.0, "y": 10.0, "w": 40.0, "h": 34.0, "radius": 14, "fit": "cover"},
 }
 
+MODEL3D_LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
+    k: {**v} for k, v in VIDEO_LAYOUT_PRESETS.items()
+}
+
+MODEL3D_MOTION_PRESETS: dict[str, dict[str, str]] = {
+    "turntable": {"id": "turntable", "label": "360° Turntable", "description": "Steady deterministic 360° orbit synchronized to the shot timeline."},
+    "hero_arc": {"id": "hero_arc", "label": "Hero Orbit Arc", "description": "Cinematic museum arc sweeping ±38° with gentle elevation lift."},
+    "float_inspect": {"id": "float_inspect", "label": "Floating Inspect", "description": "Subtle weightless hover combined with smooth side-to-side yaw."},
+    "reveal_zoom": {"id": "reveal_zoom", "label": "Reveal Dolly Zoom", "description": "Ease-out dolly zoom and reveal turn from 3/4 profile."},
+    "static": {"id": "static", "label": "Static Pose", "description": "Fixed azimuth, elevation, and zoom angle throughout the slot window."},
+}
+DEFAULT_MODEL3D_MOTION = "turntable"
+MODEL3D_LIGHTING_PRESETS = ("studio", "warm", "dramatic", "clay")
+
 HYPERFRAME_TEMPLATES: dict[str, dict[str, Any]] = {
     "split_chart_video": {
         "id": "split_chart_video",
@@ -215,6 +229,25 @@ HYPERFRAME_TEMPLATES: dict[str, dict[str, Any]] = {
             "steps": "1974|First relay, 1988|Storm outage, 2003|Archive found, 2026|Signal decoded",
             "accent": "#60a5fa",
             "bg": "#0d1320",
+        },
+    },
+    "3d_artifact_showcase": {
+        "id": "3d_artifact_showcase",
+        "name": "3D Artifact Showcase",
+        "description": "Editorial exhibit card on the left paired with an interactive/time-synced 3D GLB showcase stage on the right.",
+        "default_mode": "motion",
+        "alpha": False,
+        "video_preset": "split",
+        "accent": "#0ea5e9",
+        "default_params": {
+            "eyebrow": "3D ARTIFACT",
+            "title": "Recovered field specimen",
+            "subtitle": "Time-synced WebGL2 PBR turntable synchronized to narration",
+            "spec_1": "PBR Textured GLB",
+            "spec_2": "360° Turntable",
+            "spec_3": "Offline WebGL2",
+            "accent": "#38bdf8",
+            "bg": "#0a111c",
         },
     },
 }
@@ -348,6 +381,84 @@ def video_slot_is_ready(slot: Any) -> bool:
 
 def video_slot_is_planned(slot: Any) -> bool:
     return bool(isinstance(slot, dict) and slot.get("enabled") and not video_slot_is_ready(slot))
+
+
+def normalize_model3d_motion(raw: Any) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    preset = str(src.get("preset") or DEFAULT_MODEL3D_MOTION).strip().lower()
+    if preset not in MODEL3D_MOTION_PRESETS:
+        preset = DEFAULT_MODEL3D_MOTION
+    lighting = str(src.get("lighting") or "studio").strip().lower()
+    if lighting not in MODEL3D_LIGHTING_PRESETS:
+        lighting = "studio"
+    return {
+        "preset": preset,
+        "speed": round(_clamp(src.get("speed"), 0.1, 4.0, 1.0), 2),
+        "azimuth": round(_clamp(src.get("azimuth"), -360.0, 360.0, 25.0), 1),
+        "elevation": round(_clamp(src.get("elevation"), -80.0, 80.0, 16.0), 1),
+        "zoom": round(_clamp(src.get("zoom"), 0.4, 2.5, 1.0), 2),
+        "lighting": lighting,
+        "wireframe": bool(src.get("wireframe", False)),
+        "transparent_bg": True if src.get("transparent_bg") is None else bool(src.get("transparent_bg")),
+    }
+
+
+def normalize_model3d_slot(
+    raw: Any,
+    *,
+    shot_duration: float | None = None,
+    default_preset: str = "split",
+) -> dict[str, Any] | None:
+    """Normalize an optional 3D GLB object slot on a shot (mirrors ``normalize_video_slot``)."""
+    if not isinstance(raw, dict):
+        return None
+    enabled = bool(raw.get("enabled", True))
+    description = str(raw.get("description") or "").strip()
+    media_file = str(raw.get("media_file") or "").strip()
+    origin = str(raw.get("origin") or "").strip()
+    source = str(raw.get("source") or ("media" if media_file and origin == "media" else "generate")).strip().lower()
+    if source not in ("generate", "media", "upload", "shot_still"):
+        source = "generate"
+    if not enabled and not description and not media_file:
+        return None
+    state = "ready" if media_file and str(raw.get("state") or "ready").strip().lower() != "planned" else "planned"
+    if not media_file:
+        state = "planned"
+    match_style = True if raw.get("match_style") is None else bool(raw.get("match_style"))
+    image_engine = str(raw.get("image_engine") or "").strip()
+    out: dict[str, Any] = {
+        "enabled": enabled,
+        "state": state,
+        "description": description,
+        "source": source,
+        "media_file": media_file,
+        "origin": origin,
+        "match_style": match_style,
+        "with_texture": True if raw.get("with_texture") is None else bool(raw.get("with_texture")),
+        "rect": normalize_video_rect(raw.get("rect"), default_preset=default_preset),
+        "window": normalize_video_window(raw.get("window"), shot_duration=shot_duration),
+        "motion": normalize_model3d_motion(raw.get("motion")),
+    }
+    if image_engine:
+        out["image_engine"] = image_engine
+    if raw.get("concept_image"):
+        out["concept_image"] = str(raw.get("concept_image")).strip()
+    if raw.get("source_image"):
+        out["source_image"] = str(raw.get("source_image")).strip()
+    return out
+
+
+def model3d_slot_is_ready(slot: Any) -> bool:
+    return bool(
+        isinstance(slot, dict)
+        and slot.get("enabled")
+        and slot.get("state") == "ready"
+        and str(slot.get("media_file") or "").strip()
+    )
+
+
+def model3d_slot_is_planned(slot: Any) -> bool:
+    return bool(isinstance(slot, dict) and slot.get("enabled") and not model3d_slot_is_ready(slot))
 
 
 def normalize_hyperframe(raw: Any, *, mode: str = "image", beat: str = "", prompt: str = "") -> dict[str, Any] | None:
@@ -580,6 +691,44 @@ def _video_slot_markup(video: dict[str, Any] | None, *, video_url: str, duration
     return markup, {"rect": rect, "start": v_start, "end": v_end, "duration": v_dur, "trim_start": v_trim}
 
 
+def _model3d_slot_markup(
+    model3d: dict[str, Any] | None,
+    *,
+    model3d_url: str,
+    duration: float,
+    always_emit: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    if not always_emit and not (isinstance(model3d, dict) and model3d.get("enabled")) and not model3d_url:
+        return "", {}
+    rect = normalize_video_rect((model3d or {}).get("rect") if isinstance(model3d, dict) else None)
+    win = normalize_video_window((model3d or {}).get("window") if isinstance(model3d, dict) else None, shot_duration=duration)
+    motion = normalize_model3d_motion((model3d or {}).get("motion") if isinstance(model3d, dict) else None)
+    m_start = float(win["start"])
+    m_end = float(win["end"]) if win.get("end") is not None else float(duration)
+    m_dur = max(0.1, round(m_end - m_start, 3))
+    desc = _esc((model3d or {}).get("description") or "Optional 3D object slot")
+    style = (
+        f"left:{rect['x']}%;top:{rect['y']}%;width:{rect['w']}%;height:{rect['h']}%;"
+        f"border-radius:{rect['radius']}px;"
+    )
+    src_attr = f' data-src="{_esc(model3d_url)}"' if model3d_url else ""
+    is_full = "true" if (rect["w"] >= 90.0 and rect["h"] >= 90.0) else "false"
+    is_trans = "true" if motion.get("transparent_bg", True) else "false"
+    motion_json = _esc(json.dumps(motion, separators=(",", ":")))
+    preset_label = MODEL3D_MOTION_PRESETS.get(motion["preset"], {}).get("label", motion["preset"])
+    markup = f"""
+    <div class="hf-model3d-wrap" data-optional="true" data-full="{is_full}" data-transparent="{is_trans}" data-start="{m_start}" data-duration="{m_dur}" data-motion="{motion_json}" style="{style}">
+      <canvas class="hf-model3d-canvas" data-optional="true"{src_attr} style="width:100%;height:100%;border-radius:{rect['radius']}px;"></canvas>
+      <div class="hf-model3d-placeholder" aria-hidden="true">
+        <span class="hf-m3d-tag">PLANNED 3D OBJECT SLOT · HIDDEN AT RUNTIME</span>
+        <strong class="hf-vp-desc">{desc}</strong>
+        <span class="hf-vp-meta">{m_start:.1f}s – {m_end:.1f}s · {int(round(rect['w']))}% × {int(round(rect['h']))}% · {_esc(preset_label)}</span>
+      </div>
+    </div>
+    """
+    return markup, {"rect": rect, "start": m_start, "end": m_end, "duration": m_dur, "motion": motion}
+
+
 _COMMON_STYLE = """
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root { color-scheme: light; }
@@ -657,6 +806,62 @@ _COMMON_STYLE = """
   .hf-vp-meta {
     font-size: clamp(9px, 0.9vw, 12px); color: rgba(254, 243, 199, 0.82);
     font-variant-numeric: tabular-nums;
+  }
+  .hf-model3d-wrap {
+    position: absolute; overflow: hidden; z-index: 5;
+    box-shadow: 0 22px 60px rgba(0,0,0,0.42);
+    border: 1px solid rgba(56, 189, 248, 0.24);
+    background: radial-gradient(circle at 50% 38%, rgba(22, 33, 50, 0.86) 0%, rgba(8, 12, 20, 0.92) 100%);
+    transition: opacity 0.12s linear;
+  }
+  #stage[data-has-model3d="true"] .hf-model3d-wrap[data-transparent="true"] {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+  .hf-model3d-canvas { display: block; width: 100%; height: 100%; }
+  .hf-model3d-placeholder { display: none; }
+  /* Runtime & Export graceful-hide rule for unfilled 3D object slots (mirrors video slot). */
+  #stage:not([data-has-model3d="true"])[data-authoring="false"] .hf-model3d-wrap[data-optional="true"] {
+    display: none !important;
+  }
+  #stage:not([data-has-model3d="true"])[data-authoring="true"] .hf-model3d-wrap[data-optional="true"] {
+    display: flex !important;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 6px;
+    padding: clamp(8px, 1.8vw, 18px);
+    text-align: center;
+    background: rgba(10, 22, 34, 0.72);
+    border: 2px dashed rgba(56, 189, 248, 0.85);
+    box-shadow: inset 0 0 0 9999px rgba(56, 189, 248, 0.08);
+  }
+  #stage:not([data-has-model3d="true"])[data-authoring="true"] .hf-model3d-wrap[data-optional="true"][data-full="true"] {
+    justify-content: flex-start;
+    align-items: flex-end;
+    padding: 4% 4.5%;
+    background: rgba(56, 189, 248, 0.04);
+    box-shadow: none;
+  }
+  #stage:not([data-has-model3d="true"])[data-authoring="true"] .hf-model3d-wrap[data-full="true"] .hf-model3d-placeholder {
+    max-width: 42%;
+    align-items: flex-end;
+    text-align: right;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(10, 18, 28, 0.84);
+    border: 1px dashed rgba(56, 189, 248, 0.76);
+  }
+  #stage:not([data-has-model3d="true"])[data-authoring="true"] .hf-model3d-canvas { display: none; }
+  #stage:not([data-has-model3d="true"])[data-authoring="true"] .hf-model3d-placeholder {
+    display: flex; flex-direction: column; align-items: center; gap: 5px;
+    max-width: 100%; overflow: hidden;
+  }
+  .hf-m3d-tag {
+    font-size: clamp(8px, 0.85vw, 11px); font-weight: 700; letter-spacing: 0.07em;
+    color: #38bdf8; background: rgba(15, 23, 42, 0.86);
+    padding: 3px 8px; border-radius: 999px; white-space: nowrap;
   }
   .hf-eyebrow {
     font-size: clamp(11px, 1.2vw, 15px);
@@ -749,6 +954,72 @@ _COMMON_RUNTIME_SCRIPT = """
       return Promise.resolve();
     }
 
+    let m3dViewer = null;
+    let m3dLoadedUrl = "";
+    let m3dLoadPromise = Promise.resolve();
+
+    function parseModel3dMotion(wrap) {
+      try {
+        const raw = wrap.dataset.motion;
+        return raw ? JSON.parse(raw) : {};
+      } catch {
+        return {};
+      }
+    }
+
+    function ensureModel3dLoaded(canvas, url) {
+      if (!url || !window.H3GlbViewer) return Promise.resolve();
+      if (!m3dViewer) {
+        try {
+          m3dViewer = window.H3GlbViewer.createViewer(canvas, {
+            interactive: false,
+            autoRotate: false,
+            background: "transparent",
+          });
+        } catch {
+          return Promise.resolve();
+        }
+      }
+      if (m3dLoadedUrl !== url) {
+        m3dLoadedUrl = url;
+        m3dLoadPromise = m3dViewer.loadUrl(url).catch(() => {});
+      }
+      return m3dLoadPromise;
+    }
+
+    function syncOptionalModel3d(localTime, opts) {
+      const wrap = stage.querySelector(".hf-model3d-wrap");
+      const canvas = stage.querySelector("canvas.hf-model3d-canvas");
+      if (!wrap || !canvas) return Promise.resolve();
+      const url = canvas.dataset.src || "";
+      const hasModel3d = stage.dataset.hasModel3d === "true" && Boolean(url);
+      const authoring = stage.dataset.authoring === "true";
+      const start = Number(wrap.dataset.start) || 0;
+      const dur = Math.max(0.1, Number(wrap.dataset.duration) || totalDuration);
+      const inWindow = localTime >= start - 0.001 && localTime <= start + dur + 0.001;
+
+      if (!hasModel3d) {
+        wrap.style.opacity = authoring ? (inWindow ? "1" : "0.42") : "0";
+        return Promise.resolve();
+      }
+      wrap.style.opacity = inWindow ? "1" : "0";
+      wrap.style.visibility = inWindow ? "visible" : "hidden";
+      if (!inWindow) return Promise.resolve();
+
+      const motion = parseModel3dMotion(wrap);
+      const relTime = Math.max(0, Math.min(dur, localTime - start));
+      const readyP = ensureModel3dLoaded(canvas, url);
+      const applyPose = () => {
+        if (m3dViewer) m3dViewer.setTimelinePose(relTime, dur, motion);
+      };
+      if (opts && opts.exact) {
+        return readyP.then(applyPose);
+      }
+      applyPose();
+      readyP.then(applyPose);
+      return Promise.resolve();
+    }
+
     let lastTime = 0;
     function applyTime(time, opts) {
       const t = Math.max(0, Math.min(totalDuration, Number(time) || 0));
@@ -756,7 +1027,7 @@ _COMMON_RUNTIME_SCRIPT = """
       if (typeof window.__hfRenderFrame === "function") {
         window.__hfRenderFrame(t, totalDuration, {clamp01, easeOutCubic, easeOutQuart, stage});
       }
-      return syncOptionalVideo(t, opts);
+      return Promise.all([syncOptionalVideo(t, opts), syncOptionalModel3d(t, opts)]).then(() => undefined);
     }
 
     const timeline = {
@@ -778,6 +1049,7 @@ _COMMON_RUNTIME_SCRIPT = """
       if (msg.type === "hf:config") {
         if (typeof msg.authoring === "boolean") stage.dataset.authoring = msg.authoring ? "true" : "false";
         if (typeof msg.hasVideo === "boolean") stage.dataset.hasVideo = msg.hasVideo ? "true" : "false";
+        if (typeof msg.hasModel3d === "boolean") stage.dataset.hasModel3d = msg.hasModel3d ? "true" : "false";
         const wrap = stage.querySelector(".hf-video-wrap");
         const video = stage.querySelector("video.hf-video");
         if (wrap && msg.rect) {
@@ -806,6 +1078,29 @@ _COMMON_RUNTIME_SCRIPT = """
             video.load();
           }
         }
+        const mWrap = stage.querySelector(".hf-model3d-wrap");
+        const mCanvas = stage.querySelector("canvas.hf-model3d-canvas");
+        if (mWrap && msg.model3dRect) {
+          mWrap.style.left = msg.model3dRect.x + "%";
+          mWrap.style.top = msg.model3dRect.y + "%";
+          mWrap.style.width = msg.model3dRect.w + "%";
+          mWrap.style.height = msg.model3dRect.h + "%";
+          mWrap.dataset.full = (Number(msg.model3dRect.w) >= 90 && Number(msg.model3dRect.h) >= 90) ? "true" : "false";
+          mWrap.style.borderRadius = (msg.model3dRect.radius ?? 0) + "px";
+          if (mCanvas) mCanvas.style.borderRadius = (msg.model3dRect.radius ?? 0) + "px";
+        }
+        if (mWrap && msg.model3dWindow) {
+          mWrap.dataset.start = String(msg.model3dWindow.start ?? 0);
+          const mEnd = msg.model3dWindow.end != null ? Number(msg.model3dWindow.end) : totalDuration;
+          mWrap.dataset.duration = String(Math.max(0.1, mEnd - Number(msg.model3dWindow.start ?? 0)));
+        }
+        if (mWrap && msg.model3dMotion) {
+          mWrap.dataset.motion = JSON.stringify(msg.model3dMotion);
+          mWrap.dataset.transparent = msg.model3dMotion.transparent_bg === false ? "false" : "true";
+        }
+        if (mCanvas && typeof msg.model3dUrl === "string") {
+          mCanvas.dataset.src = msg.model3dUrl;
+        }
         applyTime(lastTime, {playing: false});
       } else if (msg.type === "hf:seek") {
         applyTime(msg.time, {playing: Boolean(msg.playing), exact: Boolean(msg.exact)});
@@ -819,7 +1114,7 @@ _COMMON_RUNTIME_SCRIPT = """
 """
 
 
-def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool) -> str:
+def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool, model3d: dict[str, Any] | None = None, model3d_url: str = "", has_model3d: bool = False) -> str:
     accent = _safe_color(params.get("accent"), "#38bdf8")
     bg = _safe_color(params.get("bg"), "#0c131d")
     eyebrow = _esc(params.get("eyebrow") or "KEY METRIC")
@@ -847,6 +1142,7 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
         for i, (val, lbl) in enumerate(zip(bars, labels))
     )
     video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
+    model3d_html, _ = _model3d_slot_markup(model3d, model3d_url=model3d_url, duration=duration, always_emit=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -876,9 +1172,12 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
     overflow: hidden;
     z-index: 2;
   }}
-  /* Graceful layout expansion when video is hidden at runtime/export */
+  /* Graceful layout expansion when video is hidden at runtime/export (re-splits if a 3D object is active) */
   #stage[data-has-video="false"][data-authoring="false"] .panel {{
     width: 91%;
+  }}
+  #stage[data-has-model3d="true"] .panel {{
+    width: 42%;
   }}
   .head {{ display: flex; flex-direction: column; gap: 10px; }}
   .title {{ font-size: clamp(22px, 3.1vw, 44px); font-weight: 800; line-height: 1.08; letter-spacing: -0.02em; }}
@@ -908,7 +1207,7 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
 </style>
 </head>
 <body>
-  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}">
+  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}"{' data-has-model3d="true"' if has_model3d else ''}>
     <div class="grid-bg"></div>
     <section class="panel" id="panel">
       <div class="head" id="head">
@@ -920,7 +1219,9 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
       <div class="bars">{bars_html}</div>
     </section>
     {video_html}
+    {model3d_html}
   </div>
+<script src="/page-common/glb_viewer.js"></script>
 <script>
   window.__hfRenderFrame = function(t, dur, api) {{
     const head = document.getElementById("head");
@@ -946,7 +1247,7 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
 </html>"""
 
 
-def _render_full_video_title(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool) -> str:
+def _render_full_video_title(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool, model3d: dict[str, Any] | None = None, model3d_url: str = "", has_model3d: bool = False) -> str:
     accent = _safe_color(params.get("accent"), "#f59e0b")
     bg = _safe_color(params.get("bg"), "#111015")
     eyebrow = _esc(params.get("eyebrow") or "CHAPTER 01")
@@ -954,6 +1255,7 @@ def _render_full_video_title(comp_id: str, duration: float, params: dict[str, An
     subtitle = _esc(params.get("subtitle") or "")
     tag = _esc(params.get("tag") or "FEATURED")
     video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
+    model3d_html, _ = _model3d_slot_markup(model3d, model3d_url=model3d_url, duration=duration, always_emit=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -989,8 +1291,9 @@ def _render_full_video_title(comp_id: str, duration: float, params: dict[str, An
 </style>
 </head>
 <body>
-  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}">
+  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}"{' data-has-model3d="true"' if has_model3d else ''}>
     {video_html}
+    {model3d_html}
     <div class="scrim"></div>
     <div class="pill" id="pill">{tag}</div>
     <div class="card" id="card">
@@ -1000,6 +1303,7 @@ def _render_full_video_title(comp_id: str, duration: float, params: dict[str, An
       <p class="sub">{subtitle}</p>
     </div>
   </div>
+<script src="/page-common/glb_viewer.js"></script>
 <script>
   window.__hfRenderFrame = function(t, dur, api) {{
     const p1 = api.easeOutCubic(t / 0.7);
@@ -1018,7 +1322,7 @@ def _render_full_video_title(comp_id: str, duration: float, params: dict[str, An
 </html>"""
 
 
-def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool) -> str:
+def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool, model3d: dict[str, Any] | None = None, model3d_url: str = "", has_model3d: bool = False) -> str:
     accent = _safe_color(params.get("accent"), "#34d399")
     bg = _safe_color(params.get("bg"), "#0b1417")
     eyebrow = _esc(params.get("eyebrow") or "ROUTE TRACE")
@@ -1028,6 +1332,7 @@ def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], vid
     p_c = _esc(params.get("point_c") or "Destination")
     distance = _esc(params.get("distance") or "42.8 km")
     video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
+    model3d_html, _ = _model3d_slot_markup(model3d, model3d_url=model3d_url, duration=duration, always_emit=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1051,7 +1356,7 @@ def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], vid
 </style>
 </head>
 <body>
-  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}">
+  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}"{' data-has-model3d="true"' if has_model3d else ''}>
     <svg class="map-svg" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid slice">
       <defs>
         <pattern id="topo" width="80" height="80" patternUnits="userSpaceOnUse">
@@ -1071,7 +1376,9 @@ def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], vid
       <span class="dist">{distance}</span>
     </div>
     {video_html}
+    {model3d_html}
   </div>
+<script src="/page-common/glb_viewer.js"></script>
 <script>
   window.__hfRenderFrame = function(t, dur, api) {{
     const line = document.getElementById("route-line");
@@ -1093,7 +1400,7 @@ def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], vid
 </html>"""
 
 
-def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool) -> str:
+def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool, model3d: dict[str, Any] | None = None, model3d_url: str = "", has_model3d: bool = False) -> str:
     accent = _safe_color(params.get("accent"), "#f59e0b")
     eyebrow = _esc(params.get("eyebrow") or "DETAIL CALLOUT")
     title = _esc(params.get("title") or "Subject highlight")
@@ -1101,6 +1408,7 @@ def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str,
     pin_x = _clamp(params.get("pin_x"), 10.0, 90.0, 62.0)
     pin_y = _clamp(params.get("pin_y"), 10.0, 64.0, 34.0)
     video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
+    model3d_html, _ = _model3d_slot_markup(model3d, model3d_url=model3d_url, duration=duration, always_emit=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1139,7 +1447,7 @@ def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str,
 </style>
 </head>
 <body>
-  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="true" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}">
+  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="true" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}"{' data-has-model3d="true"' if has_model3d else ''}>
     <div class="pin" id="pin">
       <span class="pin-dot"></span>
       <span class="pin-tag">{title}</span>
@@ -1153,7 +1461,9 @@ def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str,
       </div>
     </div>
     {video_html}
+    {model3d_html}
   </div>
+<script src="/page-common/glb_viewer.js"></script>
 <script>
   window.__hfRenderFrame = function(t, dur, api) {{
     const fadeOut = dur > 1.0 ? (1 - api.clamp01((t - (dur - 0.35)) / 0.35)) : 1;
@@ -1172,7 +1482,7 @@ def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str,
 </html>"""
 
 
-def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool) -> str:
+def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool, model3d: dict[str, Any] | None = None, model3d_url: str = "", has_model3d: bool = False) -> str:
     accent = _safe_color(params.get("accent"), "#a78bfa")
     bg = _safe_color(params.get("bg"), "#110f1a")
     eyebrow = _esc(params.get("eyebrow") or "EXCERPT")
@@ -1181,6 +1491,7 @@ def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any],
     words = quote_text.split()
     words_html = " ".join(f'<span class="q-word" data-w="{i}">{_esc(word)}</span>' for i, word in enumerate(words))
     video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
+    model3d_html, _ = _model3d_slot_markup(model3d, model3d_url=model3d_url, duration=duration, always_emit=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1199,6 +1510,7 @@ def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any],
     max-width: 56%;
   }}
   #stage[data-has-video="false"][data-authoring="false"] .wrap {{ max-width: 82%; }}
+  #stage[data-has-model3d="true"] .wrap {{ max-width: 56%; }}
   .mark {{ font-size: clamp(44px, 6vw, 88px); line-height: 0.6; color: var(--hf-accent); font-family: Georgia, serif; opacity: 0.7; }}
   .quote {{ font-size: clamp(24px, 3.6vw, 52px); font-weight: 700; line-height: 1.24; letter-spacing: -0.015em; }}
   .q-word {{ display: inline-block; opacity: 0; transform: translateY(14px); }}
@@ -1206,7 +1518,7 @@ def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any],
 </style>
 </head>
 <body>
-  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}">
+  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}"{' data-has-model3d="true"' if has_model3d else ''}>
     <div class="wrap">
       <span class="hf-eyebrow">{eyebrow}</span>
       <div class="mark">“</div>
@@ -1214,7 +1526,9 @@ def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any],
       <div class="attr" id="attr">— {attribution}</div>
     </div>
     {video_html}
+    {model3d_html}
   </div>
+<script src="/page-common/glb_viewer.js"></script>
 <script>
   window.__hfRenderFrame = function(t, dur, api) {{
     const words = document.querySelectorAll(".q-word");
@@ -1234,7 +1548,7 @@ def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any],
 </html>"""
 
 
-def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool) -> str:
+def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool, model3d: dict[str, Any] | None = None, model3d_url: str = "", has_model3d: bool = False) -> str:
     accent = _safe_color(params.get("accent"), "#60a5fa")
     bg = _safe_color(params.get("bg"), "#0d1320")
     eyebrow = _esc(params.get("eyebrow") or "TIMELINE")
@@ -1258,6 +1572,7 @@ def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any]
         for i, (yr, lbl) in enumerate(milestones)
     )
     video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
+    model3d_html, _ = _model3d_slot_markup(model3d, model3d_url=model3d_url, duration=duration, always_emit=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1271,6 +1586,7 @@ def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any]
   }}
   .top {{ position: absolute; left: 6%; top: 10%; max-width: 45%; z-index: 2; display: flex; flex-direction: column; gap: 8px; }}
   #stage[data-has-video="false"][data-authoring="false"] .top {{ max-width: 86%; }}
+  #stage[data-has-model3d="true"] .top {{ max-width: 45%; }}
   .top h1 {{ font-size: clamp(20px, 2.9vw, 42px); font-weight: 800; line-height: 1.08; }}
   .strip {{
     position: absolute; left: 6%; right: 6%; bottom: 32%; z-index: 2;
@@ -1286,7 +1602,7 @@ def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any]
 </style>
 </head>
 <body>
-  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}">
+  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}"{' data-has-model3d="true"' if has_model3d else ''}>
     <div class="top" id="top">
       <span class="hf-eyebrow">{eyebrow}</span>
       <h1>{title}</h1>
@@ -1296,7 +1612,9 @@ def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any]
       <div class="nodes">{nodes_html}</div>
     </div>
     {video_html}
+    {model3d_html}
   </div>
+<script src="/page-common/glb_viewer.js"></script>
 <script>
   window.__hfRenderFrame = function(t, dur, api) {{
     const p = api.easeOutCubic(t / Math.max(0.8, dur * 0.78));
@@ -1315,6 +1633,97 @@ def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any]
 </html>"""
 
 
+def _render_3d_artifact_showcase(comp_id: str, duration: float, params: dict[str, Any], video: dict[str, Any] | None, *, video_url: str, has_video: bool, authoring: bool, model3d: dict[str, Any] | None = None, model3d_url: str = "", has_model3d: bool = False) -> str:
+    accent = _safe_color(params.get("accent"), "#38bdf8")
+    bg = _safe_color(params.get("bg"), "#0a111c")
+    eyebrow = _esc(params.get("eyebrow") or "3D ARTIFACT")
+    title = _esc(params.get("title") or "Recovered field specimen")
+    subtitle = _esc(params.get("subtitle") or "")
+    specs = [
+        _esc(params.get("spec_1") or ""),
+        _esc(params.get("spec_2") or ""),
+        _esc(params.get("spec_3") or ""),
+    ]
+    specs_html = "".join(
+        f'<span class="spec-chip" data-spec="{i}">{s}</span>' for i, s in enumerate(specs) if s
+    )
+    video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
+    model3d_html, _ = _model3d_slot_markup(model3d, model3d_url=model3d_url, duration=duration, always_emit=True)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+{_COMMON_STYLE}
+  #stage {{
+    --hf-bg: {bg};
+    --hf-accent: {accent};
+    background: radial-gradient(circle at 72% 40%, rgba(56,189,248,0.18), transparent 48%),
+                linear-gradient(145deg, {bg} 0%, #05080f 100%);
+  }}
+  .pedestal-glow {{
+    position: absolute; right: 12%; top: 44%; width: 34%; height: 22%;
+    border-radius: 50%;
+    background: radial-gradient(ellipse at center, rgba(56,189,248,0.22) 0%, transparent 70%);
+    filter: blur(18px); pointer-events: none; z-index: 1;
+  }}
+  .exhibit-card {{
+    position: absolute; left: 5%; top: 12%; bottom: 36%; width: 41%;
+    display: flex; flex-direction: column; justify-content: center; gap: 14px;
+    padding: clamp(14px, 2.8%, 30px); border-radius: 20px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(255,255,255,0.12);
+    backdrop-filter: blur(12px);
+    z-index: 2;
+  }}
+  #stage[data-has-video="false"][data-authoring="false"] .exhibit-card {{
+    width: 90%;
+  }}
+  #stage[data-has-model3d="true"] .exhibit-card {{
+    width: 41%;
+  }}
+  .exhibit-title {{ font-size: clamp(24px, 3.4vw, 48px); font-weight: 800; line-height: 1.06; letter-spacing: -0.02em; }}
+  .exhibit-sub {{ font-size: clamp(13px, 1.35vw, 19px); color: rgba(226,232,240,0.78); line-height: 1.35; }}
+  .spec-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }}
+  .spec-chip {{
+    font-size: clamp(11px, 1.05vw, 14px); font-weight: 600;
+    padding: 5px 12px; border-radius: 999px;
+    background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.34);
+    color: #e0f2fe; opacity: 0;
+  }}
+</style>
+</head>
+<body>
+  <div id="stage" data-composition-id="{_esc(comp_id)}" data-duration="{duration:.3f}" data-alpha="false" data-has-video="{'true' if has_video else 'false'}" data-authoring="{'true' if authoring else 'false'}"{' data-has-model3d="true"' if has_model3d else ''}>
+    <div class="pedestal-glow"></div>
+    <section class="exhibit-card" id="exhibit">
+      <span class="hf-eyebrow">{eyebrow}</span>
+      <h1 class="exhibit-title">{title}</h1>
+      <p class="exhibit-sub">{subtitle}</p>
+      <div class="spec-row">{specs_html}</div>
+    </section>
+    {video_html}
+    {model3d_html}
+  </div>
+<script src="/page-common/glb_viewer.js"></script>
+<script>
+  window.__hfRenderFrame = function(t, dur, api) {{
+    const card = document.getElementById("exhibit");
+    const p = api.easeOutCubic(t / 0.6);
+    card.style.opacity = String(p);
+    card.style.transform = "translateY(" + ((1 - p) * 20).toFixed(2) + "px)";
+    document.querySelectorAll(".spec-chip").forEach((el, idx) => {{
+      const sp = api.easeOutQuart((t - 0.25 - idx * 0.12) / 0.45);
+      el.style.opacity = String(sp);
+      el.style.transform = "translateY(" + ((1 - sp) * 10).toFixed(2) + "px)";
+    }});
+  }};
+{_COMMON_RUNTIME_SCRIPT}
+</script>
+</body>
+</html>"""
+
+
 _TEMPLATE_RENDERERS = {
     "split_chart_video": _render_split_chart_video,
     "full_video_title": _render_full_video_title,
@@ -1322,6 +1731,7 @@ _TEMPLATE_RENDERERS = {
     "callout_lower_third": _render_callout_lower_third,
     "kinetic_quote": _render_kinetic_quote,
     "timeline_strip": _render_timeline_strip,
+    "3d_artifact_showcase": _render_3d_artifact_showcase,
 }
 
 
@@ -1334,6 +1744,9 @@ def render_hyperframe_template(
     video: dict[str, Any] | None = None,
     video_url: str = "",
     has_video: bool = False,
+    model3d: dict[str, Any] | None = None,
+    model3d_url: str = "",
+    has_model3d: bool = False,
     authoring: bool = False,
 ) -> str:
     """Render one of the built-in offline deterministic HyperFrame templates."""
@@ -1347,6 +1760,9 @@ def render_hyperframe_template(
         video,
         video_url=video_url if has_video else "",
         has_video=bool(has_video and video_url),
+        model3d=model3d,
+        model3d_url=model3d_url if has_model3d else "",
+        has_model3d=bool(has_model3d and model3d_url),
         authoring=bool(authoring),
     )
 
@@ -1358,9 +1774,12 @@ def inject_runtime_video_state(
     has_video: bool,
     video_url: str = "",
     video: dict[str, Any] | None = None,
+    has_model3d: bool = False,
+    model3d_url: str = "",
+    model3d: dict[str, Any] | None = None,
     authoring: bool = False,
 ) -> str:
-    """Patch runtime flags (data-has-video, data-authoring, video src) onto a saved HyperFrame HTML."""
+    """Patch runtime flags (data-has-video, data-has-model3d, data-authoring, media URLs) onto a saved HyperFrame HTML."""
     out = str(html_source)
     # Match the host <iframe> color-scheme: light so Chromium keeps alpha HyperFrames transparent even in dark mode.
     if "color-scheme:" not in out:
@@ -1379,6 +1798,7 @@ def inject_runtime_video_state(
             1,
         )
     has_val = "true" if (has_video and video_url) else "false"
+    has_m3d_val = "true" if (has_model3d and model3d_url) else "false"
     auth_val = "true" if authoring else "false"
     dur_val = f"{max(0.2, float(duration or 4.0)):.3f}"
 
@@ -1388,6 +1808,13 @@ def inject_runtime_video_state(
             tag = re.sub(r'data-has-video="(?:true|false)"', f'data-has-video="{has_val}"', tag, count=1)
         else:
             tag = tag[:-1] + f' data-has-video="{has_val}">'
+        if 'data-has-model3d="' in tag:
+            if has_m3d_val == "true":
+                tag = re.sub(r'data-has-model3d="(?:true|false)"', 'data-has-model3d="true"', tag, count=1)
+            else:
+                tag = re.sub(r'\s*data-has-model3d="(?:true|false)"', "", tag, count=1)
+        elif has_m3d_val == "true":
+            tag = tag[:-1] + ' data-has-model3d="true">'
         if 'data-authoring="' in tag:
             tag = re.sub(r'data-authoring="(?:true|false)"', f'data-authoring="{auth_val}"', tag, count=1)
         else:
@@ -1442,6 +1869,86 @@ def inject_runtime_video_state(
         out = re.sub(r'(<div class="hf-video-wrap"[^>]*data-start=")[^"]*(")', rf"\g<1>{v_start}\2", out, count=1)
         out = re.sub(r'(<div class="hf-video-wrap"[^>]*data-duration=")[^"]*(")', rf"\g<1>{v_dur}\2", out, count=1)
         out = re.sub(r'(<div class="hf-video-wrap"[^>]*data-trim=")[^"]*(")', rf"\g<1>{v_trim}\2", out, count=1)
+
+    # Patch or inject 3D object slot state on custom HyperFrame HTML.
+    if (has_model3d and model3d_url) or (isinstance(model3d, dict) and model3d.get("enabled")):
+        if "/page-common/glb_viewer.js" not in out and "glb_viewer.js" not in out:
+            out = re.sub(
+                r"(</head>)",
+                r'<script src="/page-common/glb_viewer.js"></script>\1',
+                out,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+    if "hf-model3d-wrap" in out:
+        if has_model3d and model3d_url:
+            escaped_m3d = _esc(model3d_url)
+            if re.search(r'<canvas[^>]*class="hf-model3d-canvas"[^>]*\bdata-src="[^"]*"', out):
+                out = re.sub(
+                    r'(<canvas[^>]*class="hf-model3d-canvas"[^>]*\bdata-src=")[^"]*(")',
+                    rf"\g<1>{escaped_m3d}\2",
+                    out,
+                    count=1,
+                )
+            else:
+                out = re.sub(
+                    r'(<canvas[^>]*class="hf-model3d-canvas")',
+                    rf'\1 data-src="{escaped_m3d}"',
+                    out,
+                    count=1,
+                )
+        else:
+            out = re.sub(r'(<canvas[^>]*class="hf-model3d-canvas"[^>]*)\s+data-src="[^"]*"', r"\1", out)
+        if isinstance(model3d, dict):
+            m_rect = normalize_video_rect(model3d.get("rect"))
+            m_win = normalize_video_window(model3d.get("window"), shot_duration=duration)
+            m_motion = normalize_model3d_motion(model3d.get("motion"))
+            m_start = float(m_win["start"])
+            m_end = float(m_win["end"]) if m_win.get("end") is not None else float(duration)
+            m_dur = max(0.1, round(m_end - m_start, 3))
+            m_style = (
+                f"left:{m_rect['x']}%;top:{m_rect['y']}%;width:{m_rect['w']}%;height:{m_rect['h']}%;"
+                f"border-radius:{m_rect['radius']}px;"
+            )
+            m_full = "true" if (m_rect["w"] >= 90.0 and m_rect["h"] >= 90.0) else "false"
+            m_trans = "true" if m_motion.get("transparent_bg", True) else "false"
+            m_motion_esc = _esc(json.dumps(m_motion, separators=(",", ":")))
+            out = re.sub(
+                r'(<div class="hf-model3d-wrap"[^>]*style=")[^"]*(")',
+                rf"\g<1>{m_style}\2",
+                out,
+                count=1,
+            )
+            out = re.sub(
+                r'(<div class="hf-model3d-wrap"[^>]*data-full=")(?:true|false)(")',
+                rf"\g<1>{m_full}\2",
+                out,
+                count=1,
+            )
+            out = re.sub(
+                r'(<div class="hf-model3d-wrap"[^>]*data-transparent=")(?:true|false)(")',
+                rf"\g<1>{m_trans}\2",
+                out,
+                count=1,
+            )
+            out = re.sub(
+                r'(<div class="hf-model3d-wrap"[^>]*data-start=")[^"]*(")',
+                rf"\g<1>{m_start}\2",
+                out,
+                count=1,
+            )
+            out = re.sub(
+                r'(<div class="hf-model3d-wrap"[^>]*data-duration=")[^"]*(")',
+                rf"\g<1>{m_dur}\2",
+                out,
+                count=1,
+            )
+            out = re.sub(
+                r'(<div class="hf-model3d-wrap"[^>]*data-motion=")[^"]*(")',
+                rf"\g<1>{m_motion_esc}\2",
+                out,
+                count=1,
+            )
     return out
 
 
@@ -1453,12 +1960,15 @@ def resolve_hyperframe_html(
     duration: float = 4.0,
     video: dict[str, Any] | None = None,
     video_url: str = "",
+    model3d: dict[str, Any] | None = None,
+    model3d_url: str = "",
     authoring: bool = False,
     revision: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return executable HyperFrame HTML for a shot (saved custom bundle if present, else template)."""
     hf = normalize_hyperframe(hyperframe, mode="motion")
     has_video = bool(video_slot_is_ready(video) and video_url)
+    has_model3d = bool(model3d_slot_is_ready(model3d) and model3d_url)
     saved_html = None
     manifest: dict[str, Any] = {}
     if stills_folder is not None and shot_id and (hf.get("custom") or revision is not None):
@@ -1470,6 +1980,9 @@ def resolve_hyperframe_html(
             has_video=has_video,
             video_url=video_url,
             video=video,
+            has_model3d=has_model3d,
+            model3d_url=model3d_url,
+            model3d=model3d,
             authoring=authoring,
         )
         return patched, manifest
@@ -1481,6 +1994,9 @@ def resolve_hyperframe_html(
         video=video,
         video_url=video_url,
         has_video=has_video,
+        model3d=model3d,
+        model3d_url=model3d_url,
+        has_model3d=has_model3d,
         authoring=authoring,
     )
     return rendered, manifest
@@ -1506,6 +2022,7 @@ def hyperframe_ai_prompt(
     duration: float,
     alpha: bool,
     video: dict[str, Any] | None = None,
+    model3d: dict[str, Any] | None = None,
     existing_html: str | None = None,
     orientation: str = "landscape",
     story_profile: str = "",
@@ -1527,6 +2044,21 @@ def hyperframe_ai_prompt(
             f'radius={rect["radius"]}px, fit={rect["fit"]}). '
             f'Video description: {video.get("description") or "B-roll footage"}.'
         )
+    model3d_note = "No optional 3D object slot."
+    if isinstance(model3d, dict) and model3d.get("enabled"):
+        m_rect = normalize_video_rect(model3d.get("rect"))
+        m_win = normalize_video_window(model3d.get("window"), shot_duration=dur)
+        m_motion = normalize_model3d_motion(model3d.get("motion"))
+        m_end = float(m_win["end"]) if m_win.get("end") is not None else dur
+        m_dur = max(0.1, round(m_end - float(m_win["start"]), 3))
+        model3d_note = (
+            f'Attach optional 3D object slot (`class="hf-model3d-wrap"`, `<canvas class="hf-model3d-canvas">`, '
+            f'include `<script src="/page-common/glb_viewer.js"></script>`, '
+            f'data-start="{m_win["start"]}", data-duration="{m_dur:.2f}", '
+            f'rect: left={m_rect["x"]}%, top={m_rect["y"]}%, width={m_rect["w"]}%, height={m_rect["h"]}%, '
+            f'motion={m_motion["preset"]}, transparent={m_motion["transparent_bg"]}). '
+            f'3D object description: {model3d.get("description") or "3D artifact"}.'
+        )
     parts = [
         f'Target shot: shot_id="{shot_id}", duration={dur:.2f}s, mode="{"hybrid" if alpha else "motion"}", '
         f'alpha={"true" if alpha else "false"}, orientation="{orientation}"'
@@ -1535,6 +2067,7 @@ def hyperframe_ai_prompt(
         f"Shot beat: {beat or '(none)'}",
         f"Creative direction: {brief or beat or 'Clean animated storytelling card'}",
         f"Video slot: {video_note}",
+        f"3D object slot: {model3d_note}",
     ]
     if speech:
         cue_lines = [

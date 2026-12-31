@@ -146,6 +146,7 @@ _FAMILY_ORDER = (
     "Nemotron-Labs-Image 30B",
     "Ideogram 4.6 Dev",
     "Unlimited-SVG",
+    "Kandinsky3D",
     "Music 3",
     "YuE2",
     "ACE Music V1 Flash",
@@ -224,6 +225,7 @@ _UNIFIED_FAMILIES = frozenset({
     "Dubbing",
     "Unlimited-SVG",
     "Kandinsky ImageSR 2.0",
+    "Kandinsky3D",
 })
 _SELFHOST_FAMILIES = frozenset({
     "Local LLM (Basalt)",
@@ -293,6 +295,8 @@ _SERVE_RUNNER_CATALOG: tuple[dict[str, str], ...] = (
     {"kind": "minicpm_o", "label": "MiniCPM-o 5.5", "group": "Duplex & Podcast", "detail": "NVFP4 omni full-duplex vision + audio + zero-ONNX Token2wav"},
     # Vision, Geometry & Vector
     {"kind": "kandinsky_imagesr", "label": "Kandinsky ImageSR 2.0", "group": "Vision & Geometry", "detail": "4B & Flash super-resolution"},
+    {"kind": "kandinsky3d_geo", "label": "Kandinsky3D Geometry", "group": "Vision & Geometry", "detail": "Two-stage Image-to-3D watertight GLB mesh"},
+    {"kind": "kandinsky3d_tex", "label": "Kandinsky3D PBR Texture", "group": "Vision & Geometry", "detail": "Six-view CogView4 PBR albedo & metallic-roughness baking"},
     {"kind": "sam31", "label": "SAM 3.1", "group": "Vision & Geometry", "detail": "Multiplex segmentation & mask regions"},
     {"kind": "depth_pro2", "label": "Depth Pro 2", "group": "Vision & Geometry", "detail": "Metric depth & focal estimation"},
     {"kind": "moge3", "label": "MoGe-3", "group": "Vision & Geometry", "detail": "Surface normal & 3D geometry"},

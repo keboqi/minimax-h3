@@ -24,8 +24,11 @@ from h3_app.soundstage.hyperframes import (
     extract_html_document,
     hyperframe_ai_prompt,
     hyperframe_prompt_path,
+    model3d_slot_is_planned,
+    model3d_slot_is_ready,
     normalize_hyperframe,
     normalize_mode,
+    normalize_model3d_slot,
     normalize_video_slot,
     read_hyperframe_manifest,
     render_hyperframe_template,
@@ -44,6 +47,8 @@ from .project_visuals import save_project_plan
 from . import visuals
 
 VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mov", ".m4v"})
+MODEL3D_EXTENSIONS = frozenset({".glb"})
+IMAGE_SOURCE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 VIDEO_MIME = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
@@ -51,9 +56,11 @@ VIDEO_MIME = {
     ".mov": "video/quicktime",
 }
 VIDEO_SLOT_RUN = "video_slot"
+MODEL3D_SLOT_RUN = "model3d_slot"
 HYPERFRAME_RUN = "hyperframe"
 SLOT_VIDEO_UPLOAD_CHUNK_BYTES = 256 * 1024
 SLOT_VIDEO_UPLOAD_MAX_BYTES = 250 * 1024 * 1024
+SLOT_MODEL3D_UPLOAD_MAX_BYTES = 150 * 1024 * 1024
 
 
 def hyperframe_url(
@@ -77,6 +84,197 @@ def shot_video_url(name: str, media_file: str, origin: str = "project") -> str:
         f"/soundstage/api/video/clip?name={quote(name)}"
         f"&file={quote(media_file)}&origin={quote(origin or 'project')}"
     )
+
+
+def shot_model3d_url(name: str, media_file: str, origin: str = "project") -> str:
+    return (
+        f"/soundstage/api/video/model3d?name={quote(name)}"
+        f"&file={quote(media_file)}&origin={quote(origin or 'project')}"
+    )
+
+
+def shot_model3d_concept_url(name: str, media_file: str) -> str:
+    return f"/soundstage/api/video/model3d-concept?name={quote(name)}&file={quote(media_file)}"
+
+
+def resolve_shot_model3d_concept_path(media_file: str, *, stills_folder: Path) -> Path | None:
+    """Resolve a generated clean-background 3D concept image inside ``stills_folder/models3d``."""
+    raw = str(media_file or "").strip()
+    if not raw or ".." in Path(raw).parts:
+        return None
+    base = (Path(stills_folder) / "models3d").resolve()
+    candidate = (base / Path(raw).name).resolve()
+    if not candidate.is_relative_to(base):
+        return None
+    if candidate.suffix.lower() not in IMAGE_SOURCE_EXTENSIONS or not candidate.is_file():
+        return None
+    return candidate
+
+
+def resolve_model3d_image_engine(
+    slot: dict[str, Any] | None,
+    settings: dict[str, Any],
+    engines: list[tuple[str, str]],
+    *,
+    requested: str = "",
+) -> tuple[str, str]:
+    """Resolve the image generation engine for text-to-3D.
+
+    Priority: explicit request override -> per-shot ``model3d.image_engine`` ->
+    project ``video_model3d_engine`` -> project ``video_engine`` (draw shots default).
+    Returns ``(engine_id, engine_label)``.
+    """
+    label_by_id = {engine_id: label for label, engine_id in (engines or ())}
+    for raw in (
+        requested,
+        (slot or {}).get("image_engine") if isinstance(slot, dict) else "",
+        settings.get("model3d_engine"),
+        settings.get("engine"),
+    ):
+        cand = str(raw or "").strip()
+        if not cand:
+            continue
+        if not label_by_id or cand in label_by_id:
+            return cand, label_by_id.get(cand, cand)
+        if cand == str(requested or "").strip():
+            raise H3Error(f"Unknown 3D image generation model: {cand}")
+    if engines:
+        first_label, first_id = engines[0]
+        return first_id, first_label
+    raise H3Error("No image generation model is available to create the 3D concept image.")
+
+
+def compose_model3d_concept_prompt(
+    slot: dict[str, Any] | None,
+    row: dict[str, Any],
+    settings: dict[str, Any],
+    target_idx: int,
+    *,
+    prompt_override: str = "",
+) -> str:
+    """Turn a 3D object text prompt into a clean-background isolated reference image prompt."""
+    base = str(
+        prompt_override
+        or (slot.get("description") if isinstance(slot, dict) else "")
+        or row.get("beat")
+        or row.get("prompt")
+        or ""
+    ).strip()
+    if not base:
+        base = f"Hero 3D prop object for shot {target_idx + 1}"
+    clean_frame = (
+        f"Single isolated 3D object reference of {base}. "
+        "Centered full-object view at a slight three-quarter angle, entire object completely visible "
+        "with generous margin around all edges, resting on a completely clean solid uniform neutral "
+        "light-grey studio background, even soft diffused studio lighting, sharp crisp silhouette, "
+        "no background scenery, no extra props, no people holding it, no text, labels or watermarks."
+    )
+    match_style = True if not isinstance(slot, dict) or slot.get("match_style") is None else bool(slot.get("match_style"))
+    style_text = str(settings.get("style") or "").strip() if match_style else ""
+    if style_text and style_text.casefold() not in base.casefold():
+        return f"{clean_frame}\nRendering style (keep the clean uniform neutral studio background): {style_text}"
+    return clean_frame
+
+
+def _prepare_model3d_image_options(export, owner: str, engine: str) -> dict[str, Any]:
+    """Build single-image 1:1 square options for the chosen image engine on clean/transparent studio output."""
+    from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS, is_nano_banana_3
+
+    controller = export.controller
+    captured = dict(zip(controller.fields, export.values(owner), strict=True))
+    captured.update(
+        qwen__batch_count=1,
+        qwen__batch_edit_inputs=False,
+        moss_image__layout="",
+        flux3__layout="",
+        qwen__output_resolution_1k=None,
+        qwen__output_resolution_2k=None,
+        gpt_image__batch_count=1,
+        ideogram46__batch_count=1,
+        **{f"{name}__batch_count": 1 for name in HOSTED_IMAGE_PROVIDERS},
+    )
+    visuals._size(engine, captured, visuals.PORTRAIT_SIZE, visuals.PORTRAIT_SIZE)
+    if engine == "nano_banana":
+        captured["nano_banana__task"] = "standard"
+        nb_model = str(captured.get("nano_banana__model") or "")
+        captured["nano_banana__background"] = "transparent" if (not nb_model or is_nano_banana_3(nb_model)) else "auto"
+    return captured
+
+
+def resolve_shot_model3d_path(
+    media_file: str,
+    origin: str,
+    *,
+    stills_folder: Path,
+    output_dir: Path,
+) -> Path | None:
+    """Resolve an attached shot 3D GLB file safely within the project's models3d dir or Media output_dir."""
+    raw = str(media_file or "").strip()
+    if not raw or ".." in Path(raw).parts:
+        return None
+    if origin == "media":
+        base = Path(output_dir).resolve()
+        candidate = (base / raw).resolve()
+    else:
+        base = (Path(stills_folder) / "models3d").resolve()
+        candidate = (base / Path(raw).name).resolve()
+    if not candidate.is_relative_to(base):
+        return None
+    if candidate.suffix.lower() not in MODEL3D_EXTENSIONS or not candidate.is_file():
+        return None
+    return candidate
+
+
+def _walk_media_files(output_dir: Path, extensions: frozenset[str], *, query: str = "", limit: int = 80) -> list[dict[str, Any]]:
+    root = Path(output_dir).resolve()
+    if not root.is_dir():
+        return []
+    needle = query.strip().casefold()
+    found_files: list[tuple[float, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and d not in ("soundstage_takes", "ming_layer_staging")
+        ]
+        for fname in filenames:
+            ext = Path(fname).suffix.lower()
+            if ext not in extensions:
+                continue
+            path = Path(dirpath) / fname
+            rel = path.relative_to(root).as_posix()
+            if needle and needle not in rel.casefold():
+                continue
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            found_files.append((mtime, path))
+    found_files.sort(key=lambda item: item[0], reverse=True)
+    items = []
+    for mtime, path in found_files[:max(1, min(limit, 200))]:
+        rel = path.relative_to(root).as_posix()
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        items.append({
+            "name": path.name,
+            "rel_path": rel,
+            "size": size,
+            "mtime": mtime,
+            "ext": path.suffix.lower().lstrip("."),
+        })
+    return items
+
+
+def list_media_models3d(output_dir: Path, *, query: str = "", limit: int = 80) -> list[dict[str, Any]]:
+    """List 3D GLB assets available in Media (``output_dir``) newest-first."""
+    return _walk_media_files(output_dir, MODEL3D_EXTENSIONS, query=query, limit=limit)
+
+
+def list_media_images(output_dir: Path, *, query: str = "", limit: int = 80) -> list[dict[str, Any]]:
+    """List raster images in Media (``output_dir``) newest-first for image-to-3D generation."""
+    return _walk_media_files(output_dir, IMAGE_SOURCE_EXTENSIONS, query=query, limit=limit)
 
 
 def resolve_shot_video_path(
@@ -457,6 +655,17 @@ def install_hyperframe_routes(
             )
             if resolved is not None:
                 video_url = shot_video_url(name, video["media_file"], video.get("origin") or "project")
+        model3d = normalize_model3d_slot(row.get("model3d"), shot_duration=dur)
+        model3d_url = ""
+        if model3d_slot_is_ready(model3d):
+            resolved_m3d = resolve_shot_model3d_path(
+                model3d["media_file"],
+                model3d.get("origin") or "project",
+                stills_folder=folder,
+                output_dir=root,
+            )
+            if resolved_m3d is not None:
+                model3d_url = shot_model3d_url(name, model3d["media_file"], model3d.get("origin") or "project")
         html_doc, _manifest = resolve_hyperframe_html(
             shot_id,
             hf,
@@ -464,6 +673,8 @@ def install_hyperframe_routes(
             duration=dur,
             video=video,
             video_url=video_url,
+            model3d=model3d,
+            model3d_url=model3d_url,
             authoring=authoring,
             revision=rev,
         )
@@ -492,6 +703,7 @@ def install_hyperframe_routes(
             prompt=str(row.get("prompt") or ""),
         )
         video = normalize_video_slot(row.get("video"), shot_duration=dur)
+        model3d = normalize_model3d_slot(row.get("model3d"), shot_duration=dur)
         html_doc, manifest = resolve_hyperframe_html(
             shot_id,
             hf,
@@ -499,6 +711,8 @@ def install_hyperframe_routes(
             duration=dur,
             video=video,
             video_url="",
+            model3d=model3d,
+            model3d_url="",
             authoring=False,
             revision=rev,
         )
@@ -614,10 +828,11 @@ def install_hyperframe_routes(
             if not brief:
                 raise H3Error("Describe the motion graphic or animation change first.")
             video = normalize_video_slot(row.get("video"), shot_duration=dur)
+            model3d = normalize_model3d_slot(row.get("model3d"), shot_duration=dur)
             existing_html = None
             if body.get("revise"):
                 existing_html, _ = resolve_hyperframe_html(
-                    shot_id, hf, stills_folder=folder, duration=dur, video=video, video_url="", authoring=False,
+                    shot_id, hf, stills_folder=folder, duration=dur, video=video, video_url="", model3d=model3d, model3d_url="", authoring=False,
                 )
             shot_speech: list[dict[str, Any]] = []
             try:
@@ -649,6 +864,7 @@ def install_hyperframe_routes(
                 duration=dur,
                 alpha=(target_mode == "hybrid" or bool(hf.get("alpha"))),
                 video=video,
+                model3d=model3d,
                 existing_html=existing_html,
                 orientation=str(settings.get("orientation") or "landscape"),
                 story_profile=str(settings.get("story_profile") or ""),
@@ -1003,5 +1219,506 @@ def install_hyperframe_routes(
 
             run = PageRun(owner, name, VIDEO_SLOT_RUN)
             run.status = f"Preparing to generate {len(targets)} video clip{'s' if len(targets) != 1 else ''}…"
+            runs.start(run, work)
+        return {"video_run": run.public(None)}
+
+    # -- Optional 3D Object (.glb) slot routes (mirrors optional video slot) --
+    @app.get(f"{api}/video/media-models3d", include_in_schema=False)
+    @guarded
+    def media_library_models3d(name: str, request: Request, q: str = "", limit: int = 80):
+        """List 3D .glb objects from Media so users can attach one directly into a shot/HyperFrame."""
+        owner_of(request)
+        root = export.deps.runtime_config().output_dir
+        items = list_media_models3d(root, query=q, limit=limit)
+        for item in items:
+            item["url"] = shot_model3d_url(name, item["rel_path"], "media")
+        return {"items": items}
+
+    @app.get(f"{api}/video/media-images", include_in_schema=False)
+    @guarded
+    def media_library_images(name: str, request: Request, q: str = "", limit: int = 80):
+        """List raster images from Media so users can convert an existing image into a 3D object for a shot."""
+        owner_of(request)
+        root = export.deps.runtime_config().output_dir
+        items = list_media_images(root, query=q, limit=limit)
+        for item in items:
+            item["url"] = f"/soundstage/api/video/media-image?name={quote(name)}&file={quote(item['rel_path'])}"
+        return {"items": items}
+
+    @app.get(f"{api}/video/media-image", include_in_schema=False)
+    def serve_media_image(name: str, file: str, request: Request):
+        with found():
+            owner_of(request)
+        raw = str(file or "").strip()
+        if not raw or ".." in Path(raw).parts:
+            raise not_found()
+        root = Path(export.deps.runtime_config().output_dir).resolve()
+        candidate = (root / raw).resolve()
+        if not candidate.is_relative_to(root) or candidate.suffix.lower() not in IMAGE_SOURCE_EXTENSIONS or not candidate.is_file():
+            raise not_found()
+        return file_response(candidate, request=request)
+
+    @app.get(f"{api}/video/model3d", include_in_schema=False)
+    def serve_shot_model3d(name: str, file: str, request: Request, origin: str = "project"):
+        """Serve an attached project 3D GLB file or Media Library 3D GLB file."""
+        with found():
+            owner_of(request)
+            _, result = project(name)
+            audio = Path(result) if result else planning_audio(name, export.deps.runtime_config().output_dir)
+        root = export.deps.runtime_config().output_dir
+        folder = visuals.stills_dir(audio, root)
+        resolved = resolve_shot_model3d_path(file, origin, stills_folder=folder, output_dir=root)
+        if resolved is None:
+            raise not_found()
+        return file_response(
+            resolved,
+            request=request,
+            media_type="model/gltf-binary",
+            immutable=(origin == "project"),
+        )
+
+    @app.get(f"{api}/video/model3d-concept", include_in_schema=False)
+    def serve_shot_model3d_concept(name: str, file: str, request: Request):
+        """Serve a shot's generated clean-background 3D concept image preview."""
+        with found():
+            owner_of(request)
+            _, result = project(name)
+            audio = Path(result) if result else planning_audio(name, export.deps.runtime_config().output_dir)
+        root = export.deps.runtime_config().output_dir
+        folder = visuals.stills_dir(audio, root)
+        resolved = resolve_shot_model3d_concept_path(file, stills_folder=folder)
+        if resolved is None:
+            raise not_found()
+        return file_response(resolved, request=request, immutable=True)
+
+    @app.post(f"{api}/project/video/slot-model3d/upload", include_in_schema=False)
+    @guarded
+    async def upload_slot_model3d(
+        name: str,
+        request: Request,
+        index: int = Form(...),
+        file: UploadFile = File(...),
+    ):
+        """Upload a local .glb file and attach it to a shot's optional 3D object slot."""
+        owner = owner_of(request)
+        filename = Path(file.filename or "object.glb").name
+        ext = Path(filename).suffix.lower()
+        if ext not in MODEL3D_EXTENSIONS:
+            raise H3Error("Upload a binary glTF 2.0 (.glb) 3D model file.")
+        _, result = project(name)
+        root = export.deps.runtime_config().output_dir
+        initial_audio = Path(result) if result else planning_audio(name, root)
+        staging_dir = visuals.stills_dir(initial_audio, root) / "models3d"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = staging_dir / f".upload-{uuid.uuid4().hex}{ext}.part"
+        total_bytes = 0
+        try:
+            with tmp_path.open("wb") as out:
+                while True:
+                    chunk = await file.read(SLOT_VIDEO_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > SLOT_MODEL3D_UPLOAD_MAX_BYTES:
+                        raise H3Error(
+                            f"Uploaded 3D file exceeds the {SLOT_MODEL3D_UPLOAD_MAX_BYTES // (1024 * 1024)} MB limit."
+                        )
+                    out.write(chunk)
+            if total_bytes < 20:
+                raise H3Error("The uploaded .glb file is empty or invalid.")
+            with tmp_path.open("rb") as fh:
+                if fh.read(4) != b"glTF":
+                    raise H3Error("Invalid binary glTF (.glb) header.")
+            with runs.lock:
+                check_available(owner, name)
+            with project_lock(name):
+                _, audio, _mix_settings, settings = mix_of(name, strict=True)
+                saved = visuals.read_plan(audio, settings["limit"])
+                if saved is None:
+                    raise H3Error("Plan shots first.")
+                idx, row = _find_shot_in_plan(saved["plan"], index=index)
+                shot_id = row.get("id") or f"shot_{idx + 1}"
+                models_dir = visuals.stills_dir(audio, root) / "models3d"
+                models_dir.mkdir(parents=True, exist_ok=True)
+                safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{idx + 1}"
+                stored_name = f"{safe_id}-{uuid.uuid4().hex[:8]}.glb"
+                os.replace(tmp_path, models_dir / stored_name)
+                plan = edit_shot(
+                    saved["plan"],
+                    idx,
+                    model3d={
+                        "enabled": True,
+                        "state": "ready",
+                        "source": "upload",
+                        "media_file": stored_name,
+                        "origin": "project",
+                    },
+                )
+                save_project_plan(store, name, audio, saved["style"], saved["limit"], plan, runtime=export.deps.runtime_config)
+            return {**payload(owner, name), "message": f"Attached 3D model {filename} to Shot {idx + 1}."}
+        finally:
+            await file.close()
+            tmp_path.unlink(missing_ok=True)
+
+    @app.post(f"{api}/project/video/slot-model3d/generate", include_in_schema=False)
+    @guarded
+    def generate_slot_model3d(name: str, request: Request, body: dict = Body(default={})):
+        """Generate a 3D GLB object via Kandinsky3D.
+
+        Supported ``source_kind`` modes:
+        - ``"text"`` (default): Generates a clean-background isolated reference image first using the
+          selected 3D image model (defaults to Soundstage's draw-shots image model when unset), then
+          converts that clean image into a 3D GLB with Kandinsky3D.
+        - ``"shot_still"``: Reuses the shot's illustrated still (optionally masked by a SAM 3.1 region).
+        - ``"media_image"``: Reuses an existing raster image from Media Library.
+        """
+        owner = owner_of(request)
+        if not has_gpu():
+            raise H3Error(
+                "3D generation needs the GPU in Studio. You can still Select a .glb from Media or Upload one, "
+                "or leave the slot planned (it will hide cleanly in playback and export)."
+            )
+        which = str(body.get("which") or "").strip().lower()
+        all_planned = bool(body.get("all_planned")) or which == "missing"
+        all_enabled = bool(body.get("all_enabled")) or which == "all"
+        only = body.get("only")
+        with runs.lock:
+            check_available(owner, name)
+            _, audio, mix_settings, settings = mix_of(name, strict=True)
+            saved = visuals.read_plan(audio, settings["limit"])
+            if saved is None:
+                raise H3Error("Plan shots first.")
+            rows = saved["plan"].get("shots") or []
+            if all_enabled:
+                targets = [
+                    i for i, r in enumerate(rows)
+                    if isinstance(r.get("model3d"), dict) and r["model3d"].get("enabled")
+                ]
+                if not targets:
+                    raise H3Error("Enable at least one shot 3D object slot before generating 3D objects.")
+            elif all_planned:
+                targets = [i for i, r in enumerate(rows) if model3d_slot_is_planned(r.get("model3d"))]
+                if not targets:
+                    raise H3Error("Every enabled 3D object slot already has a .glb attached.")
+            elif isinstance(only, list) and only:
+                targets = [_find_shot_in_plan(saved["plan"], index=int(item))[0] for item in only]
+            else:
+                idx, _row = _find_shot_in_plan(
+                    saved["plan"],
+                    shot_id=body.get("shot_id"),
+                    index=body.get("index"),
+                )
+                targets = [idx]
+            from .production_tools import unlocked
+            targets = unlocked(rows, project(name)[0], targets, body.get("shot_ids"))
+            if not targets:
+                raise H3Error("The selected 3D object slots are protected. Unlock them before generating.")
+
+            runtime = export.deps.runtime_config()
+            root = Path(runtime.output_dir).resolve()
+            folder = visuals.stills_dir(audio, root)
+            source_kind = str(body.get("source_kind") or "text").strip().lower()
+            if source_kind not in ("text", "shot_still", "media_image"):
+                raise H3Error("Choose a valid 3D generation source (text, shot_still, or media_image).")
+            with_texture_override = body.get("with_texture")
+            max_faces = max(2000, min(250000, int(body.get("max_faces") or 50000)))
+            bg_mode = str(body.get("background_mode") or "auto").strip().lower()
+            if bg_mode not in ("auto", "sam31", "alpha", "rmbg"):
+                bg_mode = "auto"
+            seed = int(body.get("seed") if body.get("seed") not in (None, "") else -1)
+            region_id = str(body.get("region_id") or "").strip()
+            requested_engine = str(body.get("image_engine") or "").strip()
+            prompt_override = str(body.get("prompt") or body.get("description") or "").strip()
+            match_style_override = body.get("match_style")
+
+            # Validate upfront before claiming background run
+            validated_media_image: Path | None = None
+            if source_kind == "media_image":
+                rel = str(body.get("media_image") or "").strip()
+                if not rel or ".." in Path(rel).parts:
+                    raise H3Error("Choose an image from Media Library first.")
+                cand = (root / rel).resolve()
+                if not cand.is_relative_to(root) or cand.suffix.lower() not in IMAGE_SOURCE_EXTENSIONS or not cand.is_file():
+                    raise H3Error("The chosen Media image could not be found.")
+                validated_media_image = cand
+            elif source_kind == "text":
+                if not hasattr(export.controller, "generate") or not callable(export.controller.generate):
+                    raise H3Error(
+                        "Text-to-3D image generation isn't configured here. Select a .glb from Media, upload one, "
+                        "or convert an existing image."
+                    )
+                # Validate engine choice for the first target now so unknown engines fail synchronously.
+                first_row = rows[targets[0]]
+                first_slot = normalize_model3d_slot(first_row.get("model3d"))
+                resolve_model3d_image_engine(first_slot, settings, export.engines, requested=requested_engine)
+            elif source_kind == "shot_still":
+                record = visuals.read_stills(audio, root)
+                first_row = rows[targets[0]]
+                first_id = first_row.get("id") or f"shot_{targets[0] + 1}"
+                matched = None
+                if record:
+                    for item in record.get("shots") or []:
+                        if item.get("shot_id") == first_id:
+                            matched = item
+                            break
+                    if matched is None and 0 <= targets[0] < len(record.get("shots") or []):
+                        matched = record["shots"][targets[0]]
+                if not matched or not matched.get("image") or not (folder / str(matched["image"])).is_file():
+                    raise H3Error(
+                        "This shot has no illustrated still yet. Generate from text, draw the shot first, or pick an image from Media Library."
+                    )
+
+            session = session_of(request)
+            models_dir = folder / "models3d"
+            models_dir.mkdir(parents=True, exist_ok=True)
+
+            def work(run: PageRun):
+                import base64
+                from h3_app import kandinsky3d
+                from h3_app.hosted_image import API_IMAGE_ENGINES
+                from h3_app.provenance import write_snapshot
+                from h3_models import resolve_hf_token
+
+                done = 0
+                for pos, target_idx in enumerate(targets, 1):
+                    if run.stop_requested:
+                        return
+                    cur_saved = visuals.read_plan(audio, settings["limit"]) or saved
+                    cur_rows = cur_saved["plan"].get("shots") or []
+                    if target_idx >= len(cur_rows):
+                        continue
+                    row = cur_rows[target_idx]
+                    shot_id = row.get("id") or f"shot_{target_idx + 1}"
+                    dur = _shot_duration(cur_saved, mix_settings, settings, target_idx)
+                    m_slot = normalize_model3d_slot(row.get("model3d"), shot_duration=dur) or {}
+                    if match_style_override is not None:
+                        m_slot = {**m_slot, "match_style": bool(match_style_override)}
+                    with_texture = (
+                        bool(with_texture_override)
+                        if with_texture_override is not None
+                        else bool(m_slot.get("with_texture", True))
+                    )
+                    guard = PublicationGuard.capture(store.soundstage_project(name)[0], shot_row=row, shot_id=shot_id)
+                    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{target_idx + 1}"
+                    token = uuid.uuid4().hex[:8]
+                    step_prefix = f"3D {pos}/{len(targets)} · Shot {target_idx + 1}"
+
+                    source_image: Path | None = None
+                    mask_path: Path | None = None
+                    source_label = ""
+                    concept_name = ""
+                    used_img_engine = ""
+                    need_offload = False
+
+                    if source_kind == "text":
+                        img_engine, img_engine_label = resolve_model3d_image_engine(
+                            m_slot, settings, export.engines, requested=requested_engine,
+                        )
+                        used_img_engine = img_engine
+                        concept_prompt = compose_model3d_concept_prompt(
+                            m_slot,
+                            row,
+                            settings,
+                            target_idx,
+                            prompt_override=prompt_override if len(targets) == 1 else "",
+                        )
+                        img_options = _prepare_model3d_image_options(export, owner, img_engine)
+                        run.status = f"{step_prefix} (1/2) · Generating clean concept image with {img_engine_label}…"
+                        run.revision += 1
+                        generated_image_path: list[Path | None] = [None]
+
+                        def run_concept_image():
+                            last_msg = "No image returned."
+                            for img_result, img_msg in export.controller.generate(
+                                img_engine, "Text to image", concept_prompt, [], img_options
+                            ):
+                                if run.stop_requested:
+                                    return
+                                msg_text = str(img_msg or "")
+                                if msg_text.startswith("Error:"):
+                                    raise H3Error(f"3D concept image generation failed ({img_engine_label}): {msg_text}")
+                                if msg_text:
+                                    last_msg = msg_text
+                                    run.status = f"{step_prefix} (1/2 · {img_engine_label}) · {msg_text.splitlines()[0]}"
+                                    run.revision += 1
+                                if img_result:
+                                    picked_out = img_result[0] if isinstance(img_result, list) else img_result
+                                    if picked_out:
+                                        generated_image_path[0] = Path(str(picked_out))
+                                yield run.status
+                            if generated_image_path[0] is None or not generated_image_path[0].is_file():
+                                raise H3Error(f"3D concept image generation failed ({img_engine_label}): {last_msg}")
+
+                        img_callback = owned_generation(run_concept_image, "drama3_visuals")
+                        try:
+                            for _ in run_job(run, owner, session, "drama3_visuals", [], img_callback):
+                                if run.stop_requested:
+                                    return
+                        finally:
+                            run.job_id = None
+                        if run.stop_requested or generated_image_path[0] is None:
+                            return
+                        raw_concept = generated_image_path[0]
+                        concept_ext = raw_concept.suffix.lower() if raw_concept.suffix.lower() in IMAGE_SOURCE_EXTENSIONS else ".png"
+                        concept_name = f"{safe_id}-{token}-concept{concept_ext}"
+                        concept_copy = models_dir / concept_name
+                        copyfile(raw_concept, concept_copy)
+                        source_image = concept_copy
+                        source_label = concept_name
+                        need_offload = img_engine not in API_IMAGE_ENGINES
+                    elif source_kind == "media_image":
+                        source_image = validated_media_image
+                        source_label = validated_media_image.name if validated_media_image is not None else ""
+                    else:
+                        record = visuals.read_stills(audio, root)
+                        matched = None
+                        if record:
+                            for item in record.get("shots") or []:
+                                if item.get("shot_id") == shot_id:
+                                    matched = item
+                                    break
+                            if matched is None and 0 <= target_idx < len(record.get("shots") or []):
+                                matched = record["shots"][target_idx]
+                        if not matched or not matched.get("image"):
+                            raise H3Error(f"Shot {target_idx + 1} has no illustrated still yet.")
+                        cand = (folder / str(matched["image"])).resolve()
+                        if not cand.is_file():
+                            raise H3Error(f"Shot {target_idx + 1}'s still image is missing on disk.")
+                        source_image = cand
+                        source_label = cand.name
+                        if region_id:
+                            from . import effects_pass
+
+                            reg_file = folder / "masks" / f"{Path(matched['image']).stem}_{region_id}.png"
+                            if reg_file.is_file():
+                                mask_path = reg_file
+                            else:
+                                try:
+                                    inv = effects_pass.inventory(
+                                        audio, root, [{"index": target_idx, "shot_id": shot_id, "image_file": matched["image"], "beat": row.get("beat", "")}],
+                                        [], project(name)[0], read_only=True,
+                                    )
+                                    for entry in inv:
+                                        for reg in entry.get("regions") or []:
+                                            if str(reg.get("id") or "") == region_id:
+                                                mname = str(reg.get("mask_file") or reg.get("file") or "")
+                                                if mname and (folder / "masks" / mname).is_file():
+                                                    mask_path = folder / "masks" / mname
+                                                    break
+                                except Exception:
+                                    pass
+
+                    if run.stop_requested or source_image is None:
+                        return
+                    stored_name = f"{safe_id}-{token}.glb"
+                    target_glb = models_dir / stored_name
+                    reply_holder: dict[str, Any] = {}
+                    stage_tag = "(2/2) · " if source_kind == "text" else ""
+
+                    def run_k3d():
+                        def on_progress(msg: str):
+                            run.status = f"{step_prefix} {stage_tag}{msg}"
+                            run.revision += 1
+
+                        res = kandinsky3d.image_to_3d(
+                            input_path=source_image,
+                            output_path=target_glb,
+                            with_texture=with_texture,
+                            max_faces=max_faces,
+                            mask_path=mask_path,
+                            remove_background=(bg_mode == "rmbg"),
+                            background_mode=bg_mode,
+                            seed=seed,
+                            render_preview=True,
+                            force_offload=need_offload,
+                            runtime=runtime,
+                            hf_token=resolve_hf_token(),
+                            report=on_progress,
+                        )
+                        reply_holder["reply"] = res
+                        yield f"Generated 3D model for Shot {target_idx + 1}"
+
+                    callback = owned_generation(run_k3d, "drama3_visuals")
+                    try:
+                        for _ in run_job(run, owner, session, "drama3_visuals", [], callback):
+                            if run.stop_requested:
+                                return
+                    finally:
+                        run.job_id = None
+                    if not target_glb.is_file():
+                        raise H3Error(f"3D generation did not produce a GLB for Shot {target_idx + 1}.")
+
+                    # Also publish a managed copy into Media Library so the user can view/interact/reuse it everywhere.
+                    media_dir = (root / "h3" / "kandinsky3d").resolve()
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    media_copy = media_dir / f"kandinsky3d_{safe_id}_{token}.glb"
+                    copyfile(target_glb, media_copy)
+                    reply = reply_holder.get("reply") or {}
+                    preview_b64 = str(reply.get("preview_png_base64") or "").strip()
+                    if preview_b64:
+                        try:
+                            media_copy.with_name(f"{media_copy.name}.preview").write_bytes(base64.b64decode(preview_b64))
+                        except (OSError, ValueError):
+                            pass
+                    try:
+                        write_snapshot(media_copy, {
+                            "family": "Kandinsky3D",
+                            "source_asset_ids": [uuid.uuid5(uuid.NAMESPACE_URL, source_image.resolve().as_uri()).hex],
+                            "settings": {
+                                "source": source_label,
+                                "project": name,
+                                "shot_id": shot_id,
+                                "source_kind": source_kind,
+                                **({"image_engine": used_img_engine} if used_img_engine else {}),
+                                "with_texture": with_texture,
+                                "max_faces": max_faces,
+                                "background_mode": bg_mode,
+                                "vertices": int(reply.get("vertices") or 0),
+                                "faces": int(reply.get("faces") or 0),
+                            },
+                        })
+                    except Exception:
+                        pass
+
+                    with project_lock(name):
+                        latest_saved = visuals.read_plan(audio, settings["limit"]) or cur_saved
+                        m3d_patch: dict[str, Any] = {
+                            "enabled": True,
+                            "state": "ready",
+                            "source": "shot_still" if source_kind == "shot_still" else "generate",
+                            "media_file": stored_name,
+                            "origin": "project",
+                            "source_image": source_label,
+                            "with_texture": with_texture,
+                        }
+                        if concept_name:
+                            m3d_patch["concept_image"] = concept_name
+                        if requested_engine:
+                            m3d_patch["image_engine"] = requested_engine
+                        if prompt_override and len(targets) == 1:
+                            m3d_patch["description"] = prompt_override
+                        if match_style_override is not None:
+                            m3d_patch["match_style"] = bool(match_style_override)
+                        ok, cur_idx, _reason = guard.can_publish_shot(latest_saved["plan"], fallback_index=target_idx)
+                        if not ok or cur_idx is None:
+                            with editing(store, name, bump=None) as cur_data:
+                                stage_unapplied_output(cur_data, shot_id, "model3d", m3d_patch)
+                            run.message = f"Shot {target_idx + 1} changed while generating 3D model; saved as staged candidate."
+                            run.revision += 1
+                            continue
+                        new_plan = edit_shot(latest_saved["plan"], cur_idx, model3d=m3d_patch)
+                        save_project_plan(store, name, audio, latest_saved["style"], latest_saved["limit"], new_plan, runtime=export.deps.runtime_config)
+                    done += 1
+                    run.revision += 1
+                run.message = f"Generated {done} 3D object{'s' if done != 1 else ''} (also saved to Media)."
+                run.status = run.message
+                run.revision += 1
+
+            run = PageRun(owner, name, MODEL3D_SLOT_RUN)
+            run.status = (
+                f"Preparing to generate {len(targets)} 3D object{'s' if len(targets) != 1 else ''}…"
+                if len(targets) > 1
+                else f"Generating 3D object for Shot {targets[0] + 1}…"
+            )
             runs.start(run, work)
         return {"video_run": run.public(None)}

@@ -1643,6 +1643,25 @@ label.batch-row:hover { background: var(--raised); }
   width: 100%;
   height: 100%;
 }
+.still-model3d-wrap {
+  position: absolute;
+  overflow: hidden;
+  z-index: 5;
+  pointer-events: none;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  background: radial-gradient(circle at 50% 38%, rgba(22, 33, 50, 0.86) 0%, rgba(8, 12, 20, 0.92) 100%);
+}
+.still-model3d-wrap[data-transparent="true"] {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+.still-model3d {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
 
 .shot-pill {
   display: inline-flex;
@@ -1680,10 +1699,22 @@ label.batch-row:hover { background: var(--raised); }
   background: rgba(245, 158, 11, 0.12);
   border: 1px dashed rgba(217, 119, 6, 0.65);
 }
+.shot-pill.is-model3d-ready {
+  color: #0284c7;
+  background: rgba(14, 165, 233, 0.15);
+  border-color: rgba(14, 165, 233, 0.38);
+}
+.shot-pill.is-model3d-planned {
+  color: #0369a1;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px dashed rgba(14, 165, 233, 0.65);
+}
 :root[data-theme="dark"] .shot-pill.is-mode-motion { color: #67e8f9; background: rgba(34, 211, 238, 0.14); border-color: rgba(34, 211, 238, 0.32); }
 :root[data-theme="dark"] .shot-pill.is-mode-hybrid { color: #c4b5fd; background: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.34); }
 :root[data-theme="dark"] .shot-pill.is-video-ready { color: #6ee7b7; background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.36); }
 :root[data-theme="dark"] .shot-pill.is-video-planned { color: #fcd34d; background: rgba(245, 158, 11, 0.14); border-color: rgba(251, 191, 36, 0.55); }
+:root[data-theme="dark"] .shot-pill.is-model3d-ready { color: #7dd3fc; background: rgba(14, 165, 233, 0.18); border-color: rgba(56, 189, 248, 0.42); }
+:root[data-theme="dark"] .shot-pill.is-model3d-planned { color: #38bdf8; background: rgba(14, 165, 233, 0.14); border-color: rgba(56, 189, 248, 0.55); }
 
 .shot-thumb-motion {
   background: radial-gradient(circle at 22% 24%, color-mix(in srgb, var(--hf-accent, #2d6a78) 45%, #0c131d), #0c131d);
@@ -1817,6 +1848,21 @@ label.batch-row:hover { background: var(--raised); }
 .shot-slot-banner.is-ready {
   background: rgba(16, 185, 129, 0.1);
   border: 1px solid rgba(16, 185, 129, 0.4);
+}
+.ms-concept-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ms-concept-thumb {
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  background: #141923;
+  display: block;
 }
 .shot-slot-actions {
   display: flex;

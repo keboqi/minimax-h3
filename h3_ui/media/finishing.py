@@ -25,6 +25,12 @@ from h3_app.catalog import (
     INPUT_IMAGE_KANDINSKY_OPTIONS,
     INPUT_IMAGE_KANDINSKY_SCALES,
     INPUT_IMAGE_UPSCALE_SLOTS,
+    KANDINSKY3D_3D,
+    KANDINSKY3D_BACKGROUND_MODES,
+    KANDINSKY3D_DEFAULT_BACKGROUND_MODE,
+    KANDINSKY3D_DEFAULT_MAX_FACES,
+    KANDINSKY3D_MAX_FACES,
+    KANDINSKY3D_MIN_FACES,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     KANDINSKY_IMAGESR_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
@@ -45,7 +51,7 @@ from h3_app.catalog import (
 )
 from h3_app.errors import H3Error
 from h3_app.jobs import CURRENT_JOB, check_cancelled, record_failure
-from h3_app.layered_images import create_layer_project
+from h3_app.layered_images import create_layer_project, layer_project_path, project_lock, read_layer_png
 from h3_app.media import history_output_candidates
 from h3_app.policy import normalize_paths
 from h3_app.provenance import copy_media
@@ -471,6 +477,156 @@ class MediaFinishingMixin:
             if option == LAYER_DECOMPOSITION:
                 yield from self._decompose_gallery_image(
                     source, layer_settings, seed, force_offload, request, progress,
+                )
+                return
+            if option == KANDINSKY3D_3D:
+                import base64
+                import tempfile
+
+                if self.services.run_kandinsky3d is None:
+                    raise H3Error("Kandinsky3D worker is not configured.")
+                cfg: dict[str, Any] = {}
+                if str(layer_settings or "").strip().startswith("{"):
+                    try:
+                        parsed_cfg = json.loads(layer_settings)
+                        if isinstance(parsed_cfg, dict):
+                            cfg = parsed_cfg
+                    except (TypeError, ValueError):
+                        cfg = {}
+                with_texture = bool(cfg.get("with_texture", True))
+                try:
+                    max_faces = int(cfg.get("max_faces", KANDINSKY3D_DEFAULT_MAX_FACES))
+                except (TypeError, ValueError):
+                    max_faces = KANDINSKY3D_DEFAULT_MAX_FACES
+                max_faces = max(KANDINSKY3D_MIN_FACES, min(KANDINSKY3D_MAX_FACES, max_faces))
+                bg_mode = str(cfg.get("background_mode") or KANDINSKY3D_DEFAULT_BACKGROUND_MODE).strip().lower()
+                if bg_mode not in KANDINSKY3D_BACKGROUND_MODES:
+                    bg_mode = KANDINSKY3D_DEFAULT_BACKGROUND_MODE
+                raw_layer_id = cfg.get("layer_id")
+                layer_id = int(raw_layer_id) if raw_layer_id not in (None, "") else None
+                actual_seed = int(seed)
+                if actual_seed < 0:
+                    actual_seed = random.randrange(0, 2**31 - 1)
+
+                effective_source = source
+                temp_layer_file: Path | None = None
+                source_label = source.name
+                if layer_id is not None:
+                    proj = layer_project_path(source.resolve())
+                    if not proj.is_file() or proj.is_symlink():
+                        raise H3Error("This image has no layer project.")
+                    with project_lock:
+                        layer_bytes = read_layer_png(proj, layer_id)
+                    tmp = tempfile.NamedTemporaryFile(prefix="h3-k3d-layer-", suffix=".png", delete=False)
+                    temp_layer_file = Path(tmp.name)
+                    tmp.write(layer_bytes)
+                    tmp.close()
+                    effective_source = temp_layer_file
+                    bg_mode = "alpha"
+                    source_label = f"{source.name} (layer #{layer_id})"
+
+                mode_note = "PBR textured GLB" if with_texture else "untextured mesh GLB"
+                yield self.gallery_media_progress_result(
+                    f"Generating 3D object from `{source_label}` with Kandinsky3D ({mode_note})"
+                )
+                output_token = uuid.uuid4().hex
+                output_dir = (self._runtime().output_dir / "h3" / "kandinsky3d").resolve()
+                output_dir.mkdir(parents=True, exist_ok=True)
+                result = output_dir / f"kandinsky3d_{output_token}.glb"
+
+                runner = self.services.run_kandinsky3d
+                target_fn = getattr(runner, "side_effect", None)
+                inspect_target = target_fn if callable(target_fn) else runner
+                try:
+                    params = inspect.signature(inspect_target).parameters
+                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                except (TypeError, ValueError):
+                    params, has_varkw = {}, False
+
+                run_kwargs: dict[str, Any] = {
+                    "input_path": effective_source,
+                    "output_path": result,
+                    "with_texture": with_texture,
+                    "max_faces": max_faces,
+                    "remove_background": (bg_mode == "rmbg"),
+                    "background_mode": bg_mode,
+                    "seed": actual_seed,
+                    "render_preview": True,
+                    "force_offload": bool(force_offload),
+                }
+                progress_queue: queue.Queue[str] = queue.Queue()
+                if has_varkw or "report" in params:
+                    run_kwargs["report"] = lambda msg: progress_queue.put(str(msg))
+
+                outcome: dict[str, Any] = {}
+                ctx = contextvars.copy_context()
+
+                def _run_k3d():
+                    try:
+                        outcome["reply"] = runner(**run_kwargs)
+                    except BaseException as exc:
+                        outcome["error"] = exc
+
+                thread = threading.Thread(
+                    target=lambda: ctx.run(_run_k3d),
+                    name="kandinsky3d-run",
+                    daemon=True,
+                )
+                thread.start()
+                try:
+                    while thread.is_alive() or not progress_queue.empty():
+                        latest_msg: str | None = None
+                        try:
+                            latest_msg = progress_queue.get(timeout=0.25)
+                            while True:
+                                latest_msg = progress_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        if latest_msg:
+                            yield self.gallery_media_progress_result(latest_msg)
+                    thread.join()
+                    if "error" in outcome:
+                        raise outcome["error"]
+                    reply = outcome.get("reply") or {}
+                finally:
+                    if temp_layer_file is not None:
+                        temp_layer_file.unlink(missing_ok=True)
+
+                preview_b64 = str((reply or {}).get("preview_png_base64") or "").strip()
+                if preview_b64:
+                    try:
+                        result.with_name(f"{result.name}.preview").write_bytes(base64.b64decode(preview_b64))
+                    except (OSError, ValueError):
+                        pass
+
+                settings_meta: dict[str, Any] = {
+                    "source": source_label,
+                    "method": KANDINSKY3D_3D,
+                    "model": "ai-forever/Kandinsky3D-geo + tex" if with_texture else "ai-forever/Kandinsky3D-geo",
+                    "with_texture": with_texture,
+                    "max_faces": max_faces,
+                    "background_mode": bg_mode,
+                    "seed": actual_seed,
+                    "vertices": int(reply.get("vertices") or 0),
+                    "faces": int(reply.get("faces") or 0),
+                }
+                if layer_id is not None:
+                    settings_meta["layer_id"] = layer_id
+                self.services.write_snapshot(
+                    result,
+                    {
+                        "source_asset_ids": [uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex],
+                        "family": "Kandinsky3D",
+                        "settings": settings_meta,
+                    },
+                )
+                progress(1, desc="Complete")
+                yield self.gallery_media_processed_result(
+                    "Image",
+                    result,
+                    KANDINSKY3D_3D,
+                    time.monotonic() - started,
+                    request,
                 )
                 return
             if option == UNLIMITED_SVG:
@@ -959,7 +1115,7 @@ class MediaFinishingMixin:
                 creativity=creativity,
                 kandinsky_model=kandinsky_model,
                 temperature=temperature,
-                layer_settings=ltx25_prompt if option == LAYER_DECOMPOSITION else "",
+                layer_settings=ltx25_prompt if option in (LAYER_DECOMPOSITION, KANDINSKY3D_3D) else "",
             )
             return
         yield from self._postprocess_selected_video(

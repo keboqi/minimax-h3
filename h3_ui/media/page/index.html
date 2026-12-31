@@ -303,6 +303,7 @@
               </div>
               <button type="button" class="btn compact accent-tint" id="stage-open-layers" hidden>Layers</button>
               <button type="button" class="btn compact accent-tint" id="stage-open-svg" hidden>Zoom viewer</button>
+              <button type="button" class="btn compact accent-tint" id="stage-open-glb" hidden>3D Inspector</button>
               <button type="button" class="btn compact" id="stage-open-compare" title="Open A/B split compare" hidden>A/B Compare</button>
               <button type="button" class="btn compact icon" id="stage-fullscreen" aria-label="Fullscreen stage" title="Fullscreen stage (F)">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
@@ -500,6 +501,10 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
                 <span>Fullscreen &amp; zoom</span>
               </button>
+              <button type="button" class="btn compact accent-tint" id="glb-fullscreen" aria-haspopup="dialog" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"></path><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"></path></svg>
+                <span>3D Inspector &amp; export</span>
+              </button>
               <button type="button" class="btn compact" id="add-a" hidden>Add to compare A</button>
               <button type="button" class="btn compact" id="add-b" hidden>Add to compare B</button>
               <button type="button" class="btn compact quiet ink-btn" id="open-on-stage" title="Inspect full-size in Stage layout">Stage ↗</button>
@@ -657,6 +662,23 @@
                   <input class="field num" type="number" id="temperature" value="0" min="0" max="1" step="0.1">
                   <span>0 uses greedy decoding (best for CAD, charts, and diagrams); 0.5–0.8 adds stroke variety for photos.</span>
                 </label>
+                <div class="stack small muted" id="kandinsky3d-box" hidden>
+                  <label class="inline small"><input type="checkbox" id="k3d-texture" checked> Generate PBR texture (Kandinsky3D-tex)</label>
+                  <div class="pair">
+                    <label class="stack small muted">Max faces
+                      <input class="field num" type="number" id="k3d-faces" value="50000" min="2000" max="250000" step="5000">
+                    </label>
+                    <label class="stack small muted">Foreground masking
+                      <select class="field" id="k3d-bg-mode">
+                        <option value="auto" selected>Auto (alpha if transparent, else SAM 3.1)</option>
+                        <option value="sam31">SAM 3.1 foreground extraction</option>
+                        <option value="alpha">Use existing alpha channel directly</option>
+                        <option value="rmbg">RMBG-2.0 background removal</option>
+                      </select>
+                    </label>
+                  </div>
+                  <span>Works with transparent PNGs, Ming-Image layers, or normal RGB images via automatic foreground masking.</span>
+                </div>
               </div>
               <details id="seed-box">
                 <summary>Seed and memory</summary>
@@ -737,8 +759,8 @@
       <label class="drop" id="drop">
         <span class="drop-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"></path></svg></span>
         <strong>Drop files here, or choose them</strong>
-        <span class="small muted">Videos, images and audio, up to 100 at a time. Each joins the library under its own type next to generated outputs.</span>
-        <input type="file" id="import-file" accept="video/*,image/*,audio/*" multiple>
+        <span class="small muted">Videos, images, audio, and 3D .glb models, up to 100 at a time. Each joins the library under its own type next to generated outputs.</span>
+        <input type="file" id="import-file" accept="video/*,image/*,audio/*,.glb,model/gltf-binary" multiple>
       </label>
       <ul class="picked" id="picked" aria-label="Files to add" hidden></ul>
       <label class="stack small muted" id="import-tags-box" hidden>Apply tags to imported batch (optional)
@@ -945,6 +967,9 @@
           <label class="stack small muted">X offset (px) <input class="field" id="layer-x" type="number" step="1"></label>
           <label class="stack small muted">Y offset (px) <input class="field" id="layer-y" type="number" step="1"></label>
         </div>
+        <div class="row tight line-above" id="layer-to-3d-row" hidden>
+          <button type="button" class="btn compact primary grow" id="layer-to-3d" title="Send this transparent RGBA layer directly to Kandinsky3D to create a textured 3D GLB model">Convert selected layer to 3D (GLB)</button>
+        </div>
       </fieldset>
     </div>
   </div>
@@ -1006,6 +1031,53 @@
   <footer class="svg-viewer-foot small muted">
     <span id="svg-viewer-status">Scroll to zoom · Drag to pan · Double-click to toggle 200%</span>
     <span class="mono" id="svg-viewer-dims"></span>
+  </footer>
+</dialog>
+
+<!-- ======================================================================= -->
+<!-- FULLSCREEN INTERACTIVE 3D OBJECT INSPECTOR & EXPORT                     -->
+<!-- ======================================================================= -->
+<dialog id="glb-viewer-dialog" class="svg-viewer glb-viewer" aria-labelledby="glb-viewer-title">
+  <header class="svg-viewer-bar">
+    <div class="row tight grow min-zero">
+      <h2 class="mono name svg-viewer-name" id="glb-viewer-title">3D Object Inspector</h2>
+      <span class="pill" id="glb-viewer-badge">GLB</span>
+    </div>
+    <div class="row tight svg-viewer-controls">
+      <button type="button" class="btn compact" id="glb-reset-view" title="Reset orbit &amp; zoom (R)">Reset view</button>
+      <button type="button" class="btn compact" id="glb-autorotate" aria-pressed="false" title="Toggle turntable spin">Spin</button>
+      <button type="button" class="btn compact" id="glb-wireframe" aria-pressed="false" title="Toggle wireframe overlay">Wireframe</button>
+      <div class="seg compact-seg" role="group" aria-label="3D lighting preset" id="glb-light-switch">
+        <button type="button" data-light="studio" aria-pressed="true">Studio</button>
+        <button type="button" data-light="warm" aria-pressed="false">Warm</button>
+        <button type="button" data-light="dramatic" aria-pressed="false">Dramatic</button>
+        <button type="button" data-light="clay" aria-pressed="false">Clay</button>
+      </div>
+      <div class="seg compact-seg" role="group" aria-label="3D backdrop" id="glb-bg-switch">
+        <button type="button" data-bg="dark" aria-pressed="true">Dark</button>
+        <button type="button" data-bg="grid" aria-pressed="false">Grid</button>
+        <button type="button" data-bg="light" aria-pressed="false">Light</button>
+      </div>
+      <button type="button" class="btn compact" id="glb-native-fullscreen" aria-pressed="false">Fullscreen</button>
+      <button type="button" class="btn compact" id="glb-viewer-close">Close</button>
+    </div>
+  </header>
+  <div class="glb-viewer-viewport" id="glb-viewer-viewport" data-bg="dark">
+    <canvas id="glb-viewer-canvas" class="glb-viewer-canvas" aria-label="Interactive 3D viewport"></canvas>
+    <div class="glb-viewer-overlay small" id="glb-viewer-loading" hidden>Loading 3D mesh…</div>
+  </div>
+  <footer class="svg-viewer-foot glb-viewer-foot small">
+    <div class="row tight muted">
+      <span id="glb-viewer-status">Drag to orbit · Right/Shift-drag to pan · Scroll to zoom · Double-click to reset</span>
+      <span class="mono" id="glb-viewer-stats"></span>
+    </div>
+    <div class="row tight glb-viewer-actions">
+      <a class="btn compact" id="glb-download" download>Download .glb</a>
+      <button type="button" class="btn compact" id="glb-export-png" title="Download current camera angle as a high-res PNG">Export View PNG</button>
+      <button type="button" class="btn compact primary" id="glb-save-view" title="Save current camera angle into Media so you can use it in Create or Soundstage">Save View to Media</button>
+      <button type="button" class="btn compact" id="glb-export-sheet" title="Download a 6-view turnaround contact sheet PNG">6-View Sheet PNG</button>
+      <button type="button" class="btn compact" id="glb-save-sheet" title="Save a 6-view turnaround contact sheet into Media">Save 6-View to Media</button>
+    </div>
   </footer>
 </dialog>
 
@@ -1085,6 +1157,7 @@
     <button type="button" class="btn" id="remote-done">Done</button>
   </footer>
 </dialog>
+<script src="/page-common/glb_viewer.js"></script>
 <script src="common.js"></script>
 <script src="compare.js"></script>
 <script src="layers.js"></script>

@@ -206,6 +206,53 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 240px; overflow: auto; border-
   padding: 7px 16px; border-top: 1px solid var(--line); background: var(--bg); flex: none;
 }
 
+/* Interactive 3D GLB inline stage & fullscreen inspector */
+.glb-inline-stage {
+  position: relative; width: 100%; height: 100%; min-height: 260px;
+  background: radial-gradient(circle at 50% 38%, #1a2434 0%, #0b1018 100%);
+  border-radius: 10px; overflow: hidden;
+  display: flex; flex-direction: column;
+}
+.glb-inline-canvas {
+  display: block; width: 100%; height: 100%; min-height: 260px; flex: 1 1 auto;
+}
+.glb-inline-hud {
+  position: absolute; left: 8px; right: 8px; bottom: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 8px; border-radius: 8px;
+  background: rgba(10, 15, 24, 0.78); backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.12); color: #e2e8f0;
+}
+.glb-inline-status { color: rgba(226, 232, 240, 0.84); }
+.glb-viewer-viewport {
+  flex: 1 1 auto; min-height: 0; position: relative; overflow: hidden;
+}
+.glb-viewer-viewport[data-bg="dark"] {
+  background: radial-gradient(circle at 50% 36%, #1a2434 0%, #0a0f17 100%);
+}
+.glb-viewer-viewport[data-bg="light"] {
+  background: linear-gradient(180deg, #f3f5f8 0%, #e4e9f0 100%);
+}
+.glb-viewer-viewport[data-bg="grid"] {
+  background: repeating-conic-gradient(#c6ceca 0 25%, #e8ecea 0 50%) 0 0 / 20px 20px;
+}
+:root[data-theme="dark"] .glb-viewer-viewport[data-bg="grid"] {
+  background: repeating-conic-gradient(#1f2d28 0 25%, #2b3d37 0 50%) 0 0 / 20px 20px;
+}
+.glb-viewer-canvas {
+  display: block; width: 100%; height: 100%;
+}
+.glb-viewer-overlay {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  color: #e2e8f0; background: rgba(8, 12, 18, 0.45); pointer-events: none;
+}
+.glb-viewer-foot { gap: 10px; }
+.glb-viewer-actions { flex-wrap: wrap; }
+.feature-pill.is-3d {
+  background: rgba(14, 165, 233, 0.88);
+  color: #fff;
+}
+
 /* Viewport-Locked Split Workarea + Storyboard/Soundstage Resizer + Independent Panes */
 .topbar, .filterbar, .remote-banner, .batch-bar, .transfer-card, .run-banner { flex: 0 0 auto; }
 @media (min-width: 821px) {

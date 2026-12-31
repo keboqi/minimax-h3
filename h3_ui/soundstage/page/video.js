@@ -94,12 +94,23 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   const isVideoPlanned = (row) => Boolean(row?.video?.enabled && !isVideoReady(row));
   const plannedVideoCount = (rows) => rows.filter(isVideoPlanned).length;
   const enabledVideoCount = (rows) => rows.filter((row) => Boolean(row?.video?.enabled)).length;
+  const isModel3dReadyRow = (row) => Boolean(row?.model3d?.enabled && row.model3d.state === "ready" && row.model3d_url);
+  const isModel3dPlannedRow = (row) => Boolean(row?.model3d?.enabled && !isModel3dReadyRow(row));
+  const plannedModel3dCount = (rows) => rows.filter(isModel3dPlannedRow).length;
+  const enabledModel3dCount = (rows) => rows.filter((row) => Boolean(row?.model3d?.enabled)).length;
 
   function generateVideos(which = "missing") {
     return effectCall("/project/video/slot-video/generate", {
       which,
       enhance_prompt: state.project.video?.enhance_video_prompt !== false,
       ...(typeof writerService === "function" ? writerService() : {}),
+    });
+  }
+
+  function generateModels3d(which = "missing") {
+    return effectCall("/project/video/slot-model3d/generate", {
+      which,
+      source_kind: "text",
     });
   }
 
@@ -536,7 +547,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     updateShotHighlights(row?.index ?? -1);
     updateStudioPlayButton();
     const back = $("still-back"), front = $("still-front"), overlay = $("still-effects");
-    const hyperframe = $("still-hyperframe"), videoWrap = $("still-video-wrap");
+    const hyperframe = $("still-hyperframe"), videoWrap = $("still-video-wrap"), model3dWrap = $("still-model3d-wrap");
     if (observedOverlay !== overlay) {
       stageResize?.disconnect();
       if (overlay) stageResize?.observe(overlay);
@@ -548,7 +559,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const shots = playbackShots(stills, state.project.result?.sounds);
     const enabled = effectsEnabled(video, reducedMotion?.matches);
     const engine = $("effects-engine");
-    const layers = {back, front, overlay, hyperframe, videoWrap};
+    const layers = {back, front, overlay, hyperframe, videoWrap, model3dWrap};
     const frame = stageFrame(shots, time, {playing: Boolean(isPlaying || playback?.requested?.())});
     showStageStills(layers, frame);
     currentFrame = frame;
@@ -691,6 +702,10 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     return h("span", {class: `shot-pill ${cls}`}, label);
   }
 
+  function isModel3dReady(row) {
+    return Boolean(row?.model3d?.enabled && row.model3d.state === "ready" && row.model3d_url);
+  }
+
   function videoSlotChip(row) {
     if (!row.video?.enabled) return null;
     const ready = isVideoReady(row);
@@ -698,6 +713,15 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       class: `shot-pill ${ready ? "is-video-ready" : "is-video-planned"}`,
       title: ready ? `Attached video: ${row.video.media_file}` : "Planned video slot (hidden at runtime & export until filled)",
     }, ready ? "Video ✓" : "Video slot");
+  }
+
+  function model3dSlotChip(row) {
+    if (!row.model3d?.enabled) return null;
+    const ready = isModel3dReady(row);
+    return h("span", {
+      class: `shot-pill ${ready ? "is-model3d-ready" : "is-model3d-planned"}`,
+      title: ready ? `Attached 3D model: ${row.model3d.media_file}` : "Planned 3D object slot (hidden at runtime & export until filled)",
+    }, ready ? "3D ✓" : "3D slot");
   }
 
   // -- The Speech tracks pointer ---------------------------------------------
@@ -813,6 +837,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
             h("span", {class: "num shot-time"}, video.timing_pending ? "Timing after speech" : `${clock(row.start)}–${clock(row.end)}`),
             modeChip(row),
             videoSlotChip(row),
+            model3dSlotChip(row),
             h("span", {class: `kind ${row.transition === "Cut" ? "kind-shot" : "kind-loop"}`}, row.transition),
             row.mode === "motion" ? null : statusChip(row.status)),
           h("span", {class: "shot-beat"}, row.beat),
@@ -1122,6 +1147,245 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                   }))))]);
   }
 
+  function renderModel3dSlotCard(row, busy, enhancement) {
+    const dur = Math.max(0.4, (Number(row.end) || 4) - (Number(row.start) || 0));
+    const m = row.model3d;
+    const enabled = Boolean(m?.enabled);
+    const ready = isModel3dReady(row);
+    const rect = m?.rect || {preset: "split", x: 50, y: 10, w: 46, h: 54, radius: 14, fit: "cover"};
+    const win = m?.window || {start: 0, end: dur};
+    const motion = m?.motion || {preset: "turntable", speed: 1.0, azimuth: 25, elevation: 16, zoom: 1.0, lighting: "studio", wireframe: false, transparent_bg: true};
+    const presets = state.boot.video?.video_layout_presets || [
+      {id: "full", label: "Full frame", x: 0, y: 0, w: 100, h: 100, radius: 0, fit: "cover"},
+      {id: "split", label: "Split right", x: 50, y: 10, w: 46, h: 54, radius: 14, fit: "cover"},
+      {id: "pip", label: "Corner PiP", x: 66, y: 32, w: 30, h: 32, radius: 14, fit: "cover"},
+      {id: "inset", label: "Upper inset", x: 54, y: 10, w: 40, h: 34, radius: 14, fit: "cover"},
+    ];
+    const motionPresets = state.boot.video?.model3d_motion_presets || [
+      {id: "turntable", label: "360° Turntable"},
+      {id: "hero_arc", label: "Hero Orbit Arc"},
+      {id: "float_inspect", label: "Floating Inspect"},
+      {id: "reveal_zoom", label: "Reveal Dolly Zoom"},
+      {id: "static", label: "Static Pose"},
+    ];
+    const regions = enhancement?.regions || [];
+    const regionPick = regions.length
+      ? h("select", {disabled: busy, "aria-label": "SAM region source"},
+          h("option", {value: ""}, "Whole shot still"),
+          regions.map((r) => h("option", {value: r.id}, `Region: ${r.label || r.id}`)))
+      : null;
+    const videoCfg = state.project?.video || {};
+    const engines = state.boot.video?.engines || [];
+    const engineLabelOf = (id) => engines.find((eng) => eng.id === id)?.label || id || "Image model";
+    const drawEngineId = videoCfg.engine || "";
+    const drawEngineLabel = engineLabelOf(drawEngineId);
+    const project3dEngineId = videoCfg.model3d_engine || "";
+    const defaultOptionLabel = project3dEngineId
+      ? `Project 3D model (${engineLabelOf(project3dEngineId)})`
+      : `Same as draw shots (${drawEngineLabel})`;
+    const effectiveEngineLabel = engineLabelOf(m?.image_engine || project3dEngineId || drawEngineId);
+    const promptInput = h("textarea", {
+      rows: 2,
+      value: m?.description || "",
+      disabled: busy,
+      placeholder: "Describe the 3D object to generate on a clean studio background…",
+      onchange: (e) => editShot({index: row.index, model3d: {description: e.target.value}}),
+    });
+    const engineSelect = h("select", {
+      disabled: busy,
+      value: m?.image_engine || "",
+      "aria-label": "3D concept image model",
+      onchange: (e) => editShot({index: row.index, model3d: {image_engine: e.target.value}}),
+    },
+      h("option", {value: "", selected: !m?.image_engine}, defaultOptionLabel),
+      engines.map((eng) => h("option", {value: eng.id, selected: eng.id === m?.image_engine}, eng.label)));
+    const matchStyleCheck = h("input", {
+      type: "checkbox",
+      checked: m?.match_style !== false,
+      disabled: busy,
+      onchange: (e) => editShot({index: row.index, model3d: {match_style: e.target.checked}}),
+    });
+    const textureCheck = h("input", {
+      type: "checkbox",
+      checked: m?.with_texture !== false,
+      disabled: busy,
+      onchange: (e) => editShot({index: row.index, model3d: {with_texture: e.target.checked}}),
+    });
+    const uploadInput = h("input", {
+      type: "file",
+      accept: ".glb,model/gltf-binary",
+      hidden: true,
+      onchange: (e) => {
+        const f = e.target.files?.[0];
+        if (f) motionStudio.uploadLocalModel3d(row.index, f);
+        e.target.value = "";
+      },
+    });
+    const mStart = Math.max(0, Math.min(dur, Number(win.start) || 0));
+    const mEnd = Math.max(mStart + 0.1, Math.min(dur, win.end != null ? Number(win.end) : dur));
+    return h("div", {class: "shot-slot-card"},
+      uploadInput,
+      h("div", {class: "shot-slot-head"},
+        h("label", {class: "check"},
+          h("input", {
+            type: "checkbox",
+            checked: enabled,
+            disabled: busy,
+            onchange: (e) => {
+              if (e.target.checked) {
+                editShot({
+                  index: row.index,
+                  model3d: {
+                    enabled: true,
+                    state: ready ? "ready" : "planned",
+                    description: m?.description || row.beat || "",
+                    rect,
+                    window: {start: 0, end: dur},
+                    motion,
+                  },
+                });
+              } else {
+                editShot({index: row.index, model3d: {enabled: false}});
+              }
+            },
+          }),
+          h("strong", {}, "Optional 3D object slot (.glb)")),
+        model3dSlotChip(row)),
+      !enabled
+        ? h("p", {class: "muted small"}, "Embed a time-synced 3D GLB object (acts like an embedded video slot). Generate from text (clean-background image → 3D) or pick a .glb from Media.")
+        : [
+            h("div", {class: `shot-slot-banner ${ready ? "is-ready" : "is-planned"}`},
+              h("div", {class: "ms-concept-row"},
+                row.model3d_concept_url ? h("a", {
+                  href: row.model3d_concept_url,
+                  target: "_blank",
+                  rel: "noopener",
+                  title: "Open generated clean-background concept image",
+                }, h("img", {class: "ms-concept-thumb", src: row.model3d_concept_url, alt: "3D concept image"})) : null,
+                h("span", {class: "small"}, ready
+                  ? `Attached 3D: ${m.media_file} (${m.source || "media"})`
+                  : `Planned 3D placeholder · generates a clean-background image with ${effectiveEngineLabel}, then 3D GLB. Hides cleanly until filled.`)),
+              h("div", {class: "shot-slot-actions"},
+                h("button", {
+                  type: "button", class: "btn btn-small btn-primary",
+                  disabled: busy || !state.boot?.gpu,
+                  title: state.boot?.gpu
+                    ? `Generate clean-background image with ${effectiveEngineLabel}, then convert to 3D GLB via Kandinsky3D`
+                    : "3D generation needs Studio GPU",
+                  onclick: () => motionStudio.generateShotModel3d(row.index, {
+                    sourceKind: "text",
+                    prompt: promptInput.value.trim(),
+                    imageEngine: engineSelect.value,
+                    matchStyle: matchStyleCheck.checked,
+                    withTexture: textureCheck.checked,
+                  }),
+                }, ready ? "Regenerate" : "Generate now"),
+                h("button", {
+                  type: "button", class: "btn btn-small", disabled: busy,
+                  onclick: () => motionStudio.openMediaModel3dPicker(row.index, {tab: "models"}),
+                }, "Select from Media"),
+                h("button", {
+                  type: "button", class: "btn btn-small", disabled: busy,
+                  onclick: () => uploadInput.click(),
+                }, "Upload .glb"),
+                ready ? h("a", {
+                  class: "btn btn-small",
+                  href: row.model3d_url,
+                  download: m.media_file || "model3d.glb",
+                }, "Export .glb") : null,
+                ready ? h("button", {
+                  type: "button", class: "btn btn-small", disabled: busy,
+                  onclick: () => editShot({index: row.index, model3d: {state: "planned", media_file: "", origin: ""}}),
+                }, "Unassign") : null)),
+            h("label", {class: "field"},
+              h("span", {class: "label"}, "3D object prompt (clean-background image first)"),
+              promptInput),
+            h("label", {class: "field"},
+              h("span", {class: "label"}, "3D image model"),
+              engineSelect),
+            h("div", {class: "field"},
+              h("label", {class: "check"},
+                matchStyleCheck,
+                `Match project image style (${videoCfg.preset || "current"})`),
+              h("label", {class: "check"},
+                textureCheck,
+                "Generate PBR texture (Kandinsky3D-tex)")),
+            h("details", {class: "more"},
+              h("summary", {class: "small"}, "Or build 3D from an existing image"),
+              h("div", {class: "more-body"},
+                regionPick ? h("label", {class: "field"},
+                  h("span", {class: "label"}, "Source still region (SAM 3.1)"),
+                  regionPick) : null,
+                h("div", {class: "shot-slot-actions"},
+                  row.image ? h("button", {
+                    type: "button", class: "btn btn-small",
+                    disabled: busy || !state.boot?.gpu,
+                    title: state.boot?.gpu ? "Generate 3D GLB from this shot's illustrated still via Kandinsky3D" : "3D generation needs Studio GPU",
+                    onclick: () => motionStudio.generateShotModel3d(row.index, {
+                      sourceKind: "shot_still",
+                      regionId: regionPick?.value || "",
+                      withTexture: textureCheck.checked,
+                    }),
+                  }, "3D from Shot Still") : null,
+                  h("button", {
+                    type: "button", class: "btn btn-small",
+                    disabled: busy || !state.boot?.gpu,
+                    title: state.boot?.gpu ? "Pick an existing image from Media Library and convert it to 3D" : "3D generation needs Studio GPU",
+                    onclick: () => motionStudio.openMediaModel3dPicker(row.index, {tab: "images"}),
+                  }, "3D from Media Image…")))),
+            h("div", {class: "shot-slot-placement"},
+              h("div", {class: "mini-stage-box", title: `x:${Math.round(rect.x)}% y:${Math.round(rect.y)}% w:${Math.round(rect.w)}% h:${Math.round(rect.h)}%`},
+                h("div", {
+                  class: `mini-stage-rect ${ready ? "is-ready" : "is-planned"}`,
+                  style: {left: `${rect.x}%`, top: `${rect.y}%`, width: `${rect.w}%`, height: `${rect.h}%`, borderRadius: `${Math.min(8, Math.round((rect.radius || 0) / 3))}px`},
+                }, ready ? "3D" : "3D?")),
+              h("div", {class: "shot-slot-presets"},
+                h("span", {class: "label"}, "Position & size"),
+                h("div", {class: "seg"}, presets.map((p) => h("button", {
+                  type: "button", disabled: busy, "aria-pressed": String(rect.preset === p.id),
+                  onclick: () => editShot({index: row.index, model3d: {rect: {preset: p.id, x: p.x, y: p.y, w: p.w, h: p.h, radius: p.radius, fit: p.fit}}}),
+                }, p.label.split(" ")[0]))),
+                h("div", {class: "shot-slot-xywh"},
+                  [["X", "x"], ["Y", "y"], ["W", "w"], ["H", "h"]].map(([lbl, k]) => h("label", {class: "small muted"},
+                    lbl,
+                    h("input", {
+                      type: "number", min: "0", max: "100", step: "2", value: String(Math.round(rect[k] ?? 0)), disabled: busy,
+                      onchange: (e) => editShot({index: row.index, model3d: {rect: {...rect, preset: "custom", [k]: Number(e.target.value)}}}),
+                    })))))),
+            h("label", {class: "field"},
+              h("span", {class: "label"}, "3D camera motion"),
+              h("select", {
+                disabled: busy,
+                value: motion.preset || "turntable",
+                onchange: (e) => editShot({index: row.index, model3d: {motion: {...motion, preset: e.target.value}}}),
+              }, motionPresets.map((p) => h("option", {value: p.id, selected: p.id === motion.preset}, p.label)))),
+            h("div", {class: "shot-slot-window"},
+              h("div", {class: "shot-slot-win-head"},
+                h("span", {class: "label"}, "In-shot time frame"),
+                h("span", {class: "num small muted"}, `${mStart.toFixed(1)}s – ${mEnd.toFixed(1)}s of ${dur.toFixed(1)}s`)),
+              h("div", {class: "shot-slot-win-bar"},
+                h("span", {
+                  class: `shot-slot-win-fill ${ready ? "is-ready" : "is-planned"}`,
+                  style: {left: `${(mStart / dur) * 100}%`, width: `${Math.max(4, ((mEnd - mStart) / dur) * 100)}%`},
+                })),
+              h("div", {class: "shot-slot-win-inputs"},
+                h("label", {class: "small muted"}, "In (s)",
+                  h("input", {
+                    type: "number", min: "0", max: String(dur), step: "0.1", value: mStart.toFixed(1), disabled: busy,
+                    onchange: (e) => editShot({index: row.index, model3d: {window: {...win, start: Number(e.target.value)}}}),
+                  })),
+                h("label", {class: "small muted"}, "Out (s)",
+                  h("input", {
+                    type: "number", min: "0.2", max: String(dur), step: "0.1", value: mEnd.toFixed(1), disabled: busy,
+                    onchange: (e) => editShot({index: row.index, model3d: {window: {...win, end: Number(e.target.value)}}}),
+                  })))),
+            (row.mode === "motion" || row.mode === "hybrid") ? h("div", {class: "shot-slot-actions"},
+              h("button", {
+                type: "button", class: "btn btn-small",
+                onclick: () => motionStudio.openMotionStudio(row.index, {tab: "model3d"}),
+              }, "Open 3D in Motion Studio")) : null]);
+  }
+
   let lastInspectorShot = -1;
   function renderInspector(rows) {
     const video = state.project.video;
@@ -1256,7 +1520,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
 
     const tabItems = [
       ["prompt", "Prompt & Story", null],
-      ["video", "Video Slot", row.video?.enabled ? (isVideoReady(row) ? "Ready" : "Planned") : null],
+      ["video", "Video & 3D", (row.video?.enabled || row.model3d?.enabled)
+        ? ((isVideoReady(row) || isModel3dReady(row)) ? "Ready" : "Planned")
+        : null],
       ["vfx", "VFX & Masks", effectChips.length || enhancement?.regions?.length ? `${effectChips.length || enhancement.regions.length}` : null],
     ];
     const tabsBar = h("div", {class: "tabs shot-inspector-tabs", role: "tablist", "aria-label": "Shot inspector sections"},
@@ -1302,7 +1568,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       transitionField,
     ];
 
-    const videoPanel = [renderVideoSlotCard(row, busy)];
+    const videoPanel = [renderVideoSlotCard(row, busy), renderModel3dSlotCard(row, busy, enhancement)];
 
     const regionCount = enhancement?.regions?.length || 0;
     const stillShot = findStillShot(video.stills?.shots, row);
@@ -1574,6 +1840,12 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     }
     const continuity = dialog.querySelector("[data-continuity]");
     if (continuity) continuity.checked = Boolean(video.continuity);
+    const m3dEngine = dialog.querySelector("[data-model3d-engine]");
+    if (m3dEngine && document.activeElement !== m3dEngine) {
+      m3dEngine.value = video.model3d_engine || "";
+      const defaultOpt = m3dEngine.querySelector('option[value=""]');
+      if (defaultOpt) defaultOpt.textContent = `Same as draw shots (${engineLabel(video)})`;
+    }
     const artDetails = dialog.querySelector(".art-direction-more");
     if (artDetails) {
       const custom = video.preset === boot.custom_style;
@@ -1697,6 +1969,18 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           videoField("Image model", h("select", {disabled: busy, onchange: (event) => saveVideo({video_engine: event.target.value})},
             boot.engines.map((engine) => h("option", {value: engine.id, selected: engine.id === video.engine}, engine.label))),
             "Draws with the Image tab's settings for that model."),
+          videoField("3D object image model", h("select", {
+            disabled: busy,
+            "data-model3d-engine": "true",
+            value: video.model3d_engine || "",
+            onchange: (event) => {
+              state.project.video.model3d_engine = event.target.value;
+              saveVideo({video_model3d_engine: event.target.value});
+            },
+          },
+            h("option", {value: "", selected: !video.model3d_engine}, `Same as draw shots (${engineLabel(video)})`),
+            boot.engines.map((engine) => h("option", {value: engine.id, selected: engine.id === video.model3d_engine}, engine.label))),
+            "Image model used to generate the clean-background reference image before 3D conversion. Defaults to Image model above."),
           h("div", {class: "field"}, h("span", {class: "label"}, "Frame"),
             h("div", {class: "seg", role: "group", "aria-label": "Frame"}, Object.entries(FRAMES).map(([id, label]) => h("button", {
               type: "button", "data-orientation": id, "aria-pressed": String(video.orientation === id), disabled: busy,
@@ -1923,6 +2207,22 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                   : "Video generation needs Studio GPU",
                 onclick: () => generateVideos("all"),
               }, "Generate every video again") : null,
+              plannedModel3dCount(rows) ? h("button", {
+                type: "button",
+                disabled: videoRunning() || !state.boot?.gpu,
+                title: state.boot?.gpu
+                  ? "Generate clean-background images and 3D GLBs for planned 3D object slots"
+                  : "3D generation needs Studio GPU",
+                onclick: () => generateModels3d("missing"),
+              }, `Generate ${plural(plannedModel3dCount(rows), "missing 3D object")}`) : null,
+              enabledModel3dCount(rows) ? h("button", {
+                type: "button",
+                disabled: videoRunning() || !state.boot?.gpu,
+                title: state.boot?.gpu
+                  ? "Regenerate every enabled 3D object slot from its text prompt via Kandinsky3D"
+                  : "3D generation needs Studio GPU",
+                onclick: () => generateModels3d("all"),
+              }, "Generate every 3D object again") : null,
               h("button", {type: "button", disabled: videoRunning() || !canDraw() || (!state.project.result && !isApiEngine(video.engine)),
                 title: "Draw every shot from scratch, with new portraits", onclick: () => drawImages("all")}, "Draw every shot again"))) : null)), body);
     const nextScroller = looks ? main.querySelector?.(".looks") : $("shot-list");
@@ -1969,12 +2269,13 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     drawButton.disabled = busy || !canDraw();
     drawButton.title = canDraw() ? "Draw the shots not drawn from their current prompt; the others keep their images" : NO_GPU;
     drawButton.textContent = `Draw ${plural(needs, "shot")}`;
-    stop.hidden = !["draw", "preview", "depth", "normal", "background", "generate_vfx", "segment_effects", "enhance_effects", "refine_effect_mask", "video_slot"].some(videoRunning);
+    stop.hidden = !["draw", "preview", "depth", "normal", "background", "generate_vfx", "segment_effects", "enhance_effects", "refine_effect_mask", "video_slot", "model3d_slot"].some(videoRunning);
     if (busy) {
       title.textContent = {
         plan: "Planning shots…",
         draw: "Drawing…",
         video_slot: "Generating video clips…",
+        model3d_slot: "Generating 3D objects…",
         preview: "Drawing style previews…",
         depth: "Estimating depth…",
         normal: "Estimating surface normals…",
@@ -1990,6 +2291,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         plan: "Planning stopped",
         save: "Saving stopped",
         video_slot: "Video generation stopped",
+        model3d_slot: "3D generation stopped",
         preview: "Style previews stopped",
         depth: "Depth estimation stopped",
         normal: "Normal estimation stopped",

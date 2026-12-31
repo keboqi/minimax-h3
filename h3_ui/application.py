@@ -244,6 +244,7 @@ MEDIA = MediaController(MediaServices(
     probe_video_metadata=lambda *args, **kwargs: probe_video_metadata(*args, **kwargs),
     write_snapshot=lambda *args, **kwargs: write_snapshot(*args, **kwargs),
     run_unlimited_svg=lambda **kwargs: _run_unlimited_svg(**kwargs),
+    run_kandinsky3d=lambda **kwargs: _run_kandinsky3d(**kwargs),
 ))
 
 
@@ -252,6 +253,18 @@ def _run_unlimited_svg(**kwargs):
     from h3_models import resolve_hf_token
 
     return unlimited_svg.run(
+        **kwargs,
+        runtime=_runtime_config(),
+        free_gpu=free_comfy_vram,
+        hf_token=resolve_hf_token(),
+    )
+
+
+def _run_kandinsky3d(**kwargs):
+    from h3_app import kandinsky3d
+    from h3_models import resolve_hf_token
+
+    return kandinsky3d.image_to_3d(
         **kwargs,
         runtime=_runtime_config(),
         free_gpu=free_comfy_vram,

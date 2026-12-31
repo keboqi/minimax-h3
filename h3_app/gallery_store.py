@@ -17,9 +17,11 @@ from urllib.parse import quote
 
 from h3_app.catalog import (
     AUDIO_EXTENSIONS,
+    KANDINSKY3D_3D,
     LAYER_DECOMPOSITION,
     LAYER_STAGING,
     MEDIA_IMAGE_EXTENSIONS,
+    MODEL_3D_EXTENSIONS,
     UNLIMITED_SVG,
     VIDEO_EXTENSIONS,
 )
@@ -332,6 +334,41 @@ def gallery_image_thumbnail(image: Path, *, runtime: RuntimeConfig) -> Path | No
             shutil.copyfile(image, temporary)
             temporary.replace(thumbnail)
             return thumbnail
+        if image.suffix.lower() in MODEL_3D_EXTENSIONS:
+            from PIL import Image, ImageDraw, ImageOps
+
+            temporary = thumbnail.with_name(f"{thumbnail.stem}.{uuid.uuid4().hex}.tmp.jpg")
+            preview_sidecar = image.with_name(f"{image.name}.preview")
+            if preview_sidecar.is_file():
+                with Image.open(preview_sidecar) as opened:
+                    preview = ImageOps.exif_transpose(opened)
+                    preview.thumbnail((480, 480), Image.Resampling.LANCZOS)
+                    if preview.mode != "RGB":
+                        canvas = Image.new("RGB", preview.size, (16, 22, 34))
+                        if "A" in preview.getbands():
+                            canvas.paste(preview, mask=preview.getchannel("A"))
+                        else:
+                            canvas.paste(preview)
+                        preview = canvas
+                    preview.save(temporary, format="JPEG", quality=85)
+                temporary.replace(thumbnail)
+                return thumbnail
+            canvas = Image.new("RGB", (480, 320), (16, 22, 34))
+            draw = ImageDraw.Draw(canvas)
+            # Clean isometric cube emblem for imported GLBs without a rendered preview sidecar.
+            cx, cy, r = 240, 148, 66
+            top = [(cx, cy - r), (cx + int(r * 0.87), cy - r // 2), (cx, cy), (cx - int(r * 0.87), cy - r // 2)]
+            left = [(cx - int(r * 0.87), cy - r // 2), (cx, cy), (cx, cy + r), (cx - int(r * 0.87), cy + r // 2)]
+            right = [(cx + int(r * 0.87), cy - r // 2), (cx + int(r * 0.87), cy + r // 2), (cx, cy + r), (cx, cy)]
+            draw.polygon(top, fill=(72, 168, 224), outline=(148, 214, 248))
+            draw.polygon(left, fill=(38, 102, 152), outline=(112, 184, 226))
+            draw.polygon(right, fill=(52, 134, 192), outline=(128, 200, 238))
+            draw.text((24, 24), "3D GLB", fill=(224, 238, 252))
+            display_name = image.name if len(image.name) <= 48 else f"{image.name[:45]}..."
+            draw.text((24, 282), display_name, fill=(164, 184, 208))
+            canvas.save(temporary, format="JPEG", quality=85)
+            temporary.replace(thumbnail)
+            return thumbnail
         from PIL import Image, ImageOps
 
         temporary = thumbnail.with_name(f"{thumbnail.stem}.{uuid.uuid4().hex}.tmp.jpg")
@@ -549,6 +586,8 @@ def _svg_dimensions(svg_path: Path) -> tuple[int, int] | None:
 
 def gallery_image_resolution(image: Path) -> tuple[int, int] | None:
     """Read an image's display dimensions, honoring EXIF orientation."""
+    if image.suffix.lower() in MODEL_3D_EXTENSIONS:
+        return None
     if image.suffix.lower() == ".svg":
         return _svg_dimensions(image)
     try:
@@ -566,6 +605,13 @@ def gallery_image_resolution(image: Path) -> tuple[int, int] | None:
 
 
 def gallery_image_resolution_text(image: Path) -> str:
+    if image.suffix.lower() in MODEL_3D_EXTENSIONS:
+        snapshot = read_snapshot(image) or {}
+        settings = snapshot.get("settings") if isinstance(snapshot.get("settings"), dict) else {}
+        faces = settings.get("faces")
+        if isinstance(faces, (int, float)) and faces > 0:
+            return f"{int(faces):,} tris · 3D GLB"
+        return "3D GLB"
     resolution = gallery_image_resolution(image)
     return (
         f"{resolution[0]}×{resolution[1]}" if resolution else "resolution unavailable"
@@ -594,6 +640,11 @@ def generated_image_family(image: str | Path, *, runtime: RuntimeConfig) -> str:
             return LAYER_DECOMPOSITION
         if resolved.name.lower().startswith("unlimited_svg_"):
             return UNLIMITED_SVG
+        if resolved.name.lower().startswith("kandinsky3d_") or resolved.suffix.lower() in MODEL_3D_EXTENSIONS:
+            snapshot = read_snapshot(resolved) or {}
+            if snapshot.get("family"):
+                return str(snapshot["family"])
+            return "Kandinsky3D"
         if resolved.name.lower().startswith("nemotron_image_"):
             return "Nemotron-Labs-Image 30B"
         if resolved.name.lower().startswith("ideogram46_"):

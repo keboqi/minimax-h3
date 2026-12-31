@@ -204,6 +204,7 @@
       const m = listed.mode || app.mode;
       if (m === "Video") return "video";
       if (m === "Audio") return "audio";
+      if (listed.model3d) return "model3d";
       if (listed.svg) return "svg";
       if (listed.layered) return "layered";
       return "image";
@@ -213,6 +214,7 @@
     if (views.soundstage || views.stage) return "soundstage";
     if (item.mode === "Video") return "video";
     if (item.mode === "Audio") return "audio";
+    if (item.model3d) return "model3d";
     if (item.svg) return "svg";
     if (item.layered) return "layered";
     return "image";
@@ -222,6 +224,7 @@
     image: "Image",
     layered: "Layered",
     svg: "Vector SVG",
+    model3d: "3D Object",
     video: "Video",
     audio: "Audio",
     dub: "Dubbing",
@@ -275,18 +278,21 @@
     }
     if ($("stage-open-layers")) $("stage-open-layers").hidden = !(kind === "layered" && !isRemote() && item?.layered);
     if ($("stage-open-svg")) $("stage-open-svg").hidden = !(kind === "svg" && item?.svg);
+    if ($("stage-open-glb")) $("stage-open-glb").hidden = !(kind === "model3d" && item?.model3d);
     if ($("stage-fullscreen")) $("stage-fullscreen").hidden = kind === "empty" || kind === "audio";
     if ($("stage-audio-deck")) $("stage-audio-deck").hidden = !(kind === "audio" && app.layout === "stage" && item);
 
     const hint = $("stage-keys-hint");
     if (hint) {
-      hint.textContent = isImageLike
-        ? "←/→ Step · Dbl-click Zoom · Drag pan at 200% · S Star · E Enhance · F Fullscreen"
-        : isTimeMedia
-          ? "←/→ Step · Space Play/Pause · S Star · E Enhance · F Fullscreen"
-          : (kind === "dub" || kind === "soundstage")
-            ? "←/→ Step · Click cues or timeline to seek · S Star · F Fullscreen"
-            : "←/→ Step · S Star · E Enhance · F Fullscreen";
+      hint.textContent = kind === "model3d"
+        ? "Drag to orbit · Right/Shift-drag pan · Scroll zoom · Dbl-click reset · ←/→ Step · S Star"
+        : isImageLike
+          ? "←/→ Step · Dbl-click Zoom · Drag pan at 200% · S Star · E Enhance · F Fullscreen"
+          : isTimeMedia
+            ? "←/→ Step · Space Play/Pause · S Star · E Enhance · F Fullscreen"
+            : (kind === "dub" || kind === "soundstage")
+              ? "←/→ Step · Click cues or timeline to seek · S Star · F Fullscreen"
+              : "←/→ Step · S Star · E Enhance · F Fullscreen";
     }
     syncStagePlaybackProps();
   };
@@ -545,6 +551,7 @@
       thumb.append(h("span", {class: "kind-badge", "data-kind": itemMode, text: itemMode}));
     }
     if (item.layered) thumb.append(h("span", {class: "feature-pill", text: "Layered"}));
+    if (item.model3d) thumb.append(h("span", {class: "feature-pill is-3d", text: "3D GLB"}));
     if (inBatch) {
       thumb.append(h("span", {
         class: "batch-check", "aria-hidden": "true",
@@ -589,7 +596,7 @@
     };
     setFavorite(item.favorite);
 
-    const canCompare = !inBatch && itemMode !== "Audio";
+    const canCompare = !inBatch && itemMode !== "Audio" && !item.model3d;
     const footer = !inBatch && h("div", {class: "card-foot"},
       h("span", {class: "engine-chip", text: engine, title: engine}),
       canCompare && h("div", {class: "card-ab"},
@@ -708,7 +715,7 @@
             : h("span", {class: "strip-wav", text: itemMode}));
       const thumbWrap = h("div", {class: "strip-thumb"}, thumbNode);
       const shortKind = {Image: "IMG", Video: "VID", Audio: "AUD"}[itemMode] || itemMode.slice(0, 3).toUpperCase();
-      const kindTag = item.svg ? "SVG" : item.layered ? "LAY" : (app.mode === "All" ? shortKind : "");
+      const kindTag = item.model3d ? "3D" : item.svg ? "SVG" : item.layered ? "LAY" : (app.mode === "All" ? shortKind : "");
       if (kindTag) {
         thumbWrap.append(h("span", {class: "strip-kind", text: kindTag}));
       }
@@ -751,7 +758,7 @@
       const isChecked = Boolean(app.batch?.has(item.path));
       const isA = app.pair.a?.path === item.path;
       const isB = app.pair.b?.path === item.path;
-      const canCompare = itemMode !== "Audio";
+      const canCompare = itemMode !== "Audio" && !item.model3d;
       const specsText = [item.specs, item.seed ? `Seed ${item.seed}` : ""].filter(Boolean).join(" · ") || meta;
       const tags = Array.isArray(item.tags) ? item.tags : [];
 
@@ -774,6 +781,7 @@
       const badges = h("div", {class: "table-badges"});
       if (item.layered) badges.append(h("span", {class: "table-badge accent", text: "Layered"}));
       if (item.svg) badges.append(h("span", {class: "table-badge accent", text: "SVG"}));
+      if (item.model3d) badges.append(h("span", {class: "table-badge accent", text: "3D GLB"}));
       if (item.protected) badges.append(h("span", {class: "table-badge accent", text: "Job Lock"}));
       if (isA) badges.append(h("span", {class: "table-badge accent", text: "Slot A"}));
       if (isB) badges.append(h("span", {class: "table-badge slot-b", text: "Slot B"}));
@@ -1116,6 +1124,124 @@
     for (const media of document.querySelectorAll(".inspector video, .inspector audio, #stage-hero-mount video, #stage-hero-mount audio")) media.pause();
   };
 
+  let inlineGlbViewer = null;
+  const disposeInlineGlb = () => {
+    if (inlineGlbViewer) {
+      try { inlineGlbViewer.dispose(); } catch { /* ignore */ }
+      inlineGlbViewer = null;
+    }
+  };
+
+  const triggerBlobDownload = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+
+  const saveGlbSnapshotToMedia = async (blob, item, kind) => {
+    const stem = (item?.name || "model3d").replace(/\.[^.]+$/, "");
+    const form = new FormData();
+    form.append("file", blob, `${stem}-${kind}.png`);
+    form.append("source_path", item?.path || "");
+    form.append("kind", kind);
+    const answer = await request("POST", "/model3d/snapshot", form, {form: true});
+    toast(answer.message || "Saved 3D snapshot to Media.");
+    await loadItems();
+    return answer;
+  };
+
+  const mountInlineGlbPreview = (preview, item, metaPill) => {
+    disposeInlineGlb();
+    const canvas = h("canvas", {class: "glb-inline-canvas", "aria-label": `Interactive 3D view of ${item.name}`});
+    const status = h("span", {class: "glb-inline-status mono small"}, "Loading 3D mesh…");
+    let spinning = true;
+    let wireframe = false;
+    let lighting = "studio";
+    const lights = ["studio", "warm", "dramatic", "clay"];
+
+    const spinBtn = h("button", {type: "button", class: "btn compact", "aria-pressed": "true", title: "Toggle auto-rotate"}, "Spin");
+    const wireBtn = h("button", {type: "button", class: "btn compact", "aria-pressed": "false", title: "Toggle wireframe"}, "Wire");
+    const lightBtn = h("button", {type: "button", class: "btn compact", title: "Cycle lighting preset"}, "Studio");
+    const resetBtn = h("button", {type: "button", class: "btn compact", title: "Reset camera"}, "Reset");
+    const snapBtn = h("button", {type: "button", class: "btn compact", title: "Save current 3D view as a PNG image in Media"}, "Save View");
+    const expandBtn = h("button", {type: "button", class: "btn compact primary", title: "Open Fullscreen 3D Inspector & Export"}, "Inspector");
+
+    const wrap = h("div", {class: "glb-inline-stage"},
+      canvas,
+      h("div", {class: "glb-inline-hud"},
+        status,
+        h("div", {class: "row tight"},
+          spinBtn, wireBtn, lightBtn, resetBtn,
+          !isRemote() ? snapBtn : null,
+          expandBtn)));
+    preview.append(wrap);
+
+    if (!globalThis.H3GlbViewer) {
+      status.textContent = "3D viewer script unavailable.";
+      return;
+    }
+    try {
+      const viewer = globalThis.H3GlbViewer.createViewer(canvas, {
+        interactive: true,
+        autoRotate: true,
+        autoRotateSpeed: 22,
+        lighting: "studio",
+        background: "dark",
+      });
+      inlineGlbViewer = viewer;
+      spinBtn.addEventListener("click", () => {
+        spinning = !spinning;
+        spinBtn.setAttribute("aria-pressed", String(spinning));
+        viewer.setOptions({autoRotate: spinning});
+      });
+      wireBtn.addEventListener("click", () => {
+        wireframe = !wireframe;
+        wireBtn.setAttribute("aria-pressed", String(wireframe));
+        viewer.setOptions({wireframe});
+      });
+      lightBtn.addEventListener("click", () => {
+        lighting = lights[(lights.indexOf(lighting) + 1) % lights.length];
+        lightBtn.textContent = lighting[0].toUpperCase() + lighting.slice(1);
+        viewer.setOptions({lighting});
+      });
+      resetBtn.addEventListener("click", () => viewer.resetView());
+      snapBtn.addEventListener("click", guard(async () => {
+        snapBtn.disabled = true;
+        try {
+          const blob = await viewer.captureSnapshotBlob({width: 1280, height: 1280, background: "dark"});
+          await saveGlbSnapshotToMedia(blob, item, "view");
+        } finally {
+          snapBtn.disabled = false;
+        }
+      }));
+      expandBtn.addEventListener("click", () => openGlbViewer(item));
+      viewer.loadUrl(item.url).then((info) => {
+        if (inlineGlbViewer !== viewer || app.item?.path !== item.path) return;
+        const stats = info?.stats;
+        if (stats) {
+          const text = `${stats.triangles.toLocaleString("en")} tris · ${stats.hasTextures ? "PBR" : "Mesh"}`;
+          status.textContent = `Drag to orbit · ${text}`;
+          if (metaPill) {
+            metaPill.dataset.liveFor = item.path;
+            metaPill.textContent = text;
+            metaPill.hidden = false;
+          }
+        } else {
+          status.textContent = "Drag to orbit · Scroll to zoom";
+        }
+      }).catch((err) => {
+        if (inlineGlbViewer === viewer) status.textContent = err?.message || "Could not load 3D model.";
+      });
+    } catch (err) {
+      status.textContent = err?.message || "WebGL2 3D preview unavailable.";
+    }
+  };
+
   const renderPreview = () => {
     const item = app.item, views = item.views;
     const dub = Boolean(views.dub), switchable = views.switch && Boolean(views.stage);
@@ -1126,6 +1252,7 @@
       button.setAttribute("aria-pressed", String(button.dataset.stage === app.stage));
     }
     const preview = $("preview");
+    disposeInlineGlb();
     preview.replaceChildren();
     resetStagePan();
     const metaPill = $("stage-meta-pill");
@@ -1133,6 +1260,9 @@
       metaPill.dataset.liveFor = "";
     }
     if (!dub && !showStage) {
+      if (item.model3d) {
+        mountInlineGlbPreview(preview, item, metaPill);
+      } else {
       const node = item.mode === "Image" ? h("img", {alt: item.name})
         : item.mode === "Audio" ? h("audio", {controls: true, preload: "metadata"})
           : h("video", {controls: true, preload: "metadata", playsInline: true});
@@ -1178,6 +1308,7 @@
         }
       }
       preview.append(node);
+      }
     }
     const holder = $("views");
     holder.replaceChildren();
@@ -1258,6 +1389,7 @@
     $("download").href = item.download;
     $("download").setAttribute("download", item.name);
     $("download-label").textContent = item.layered ? "Download composite PNG"
+      : item.model3d ? "Download 3D (.glb)"
       : item.svg ? "Download SVG"
       : item.mode === "Image" ? "Download original image"
         : item.mode === "Audio" ? "Download audio" : "Download video";
@@ -1277,10 +1409,11 @@
 
     $("layers-open").hidden = remote || !item.layered;
     $("svg-fullscreen").hidden = !item.svg;
-    const comparable = item.mode !== "Audio" && Boolean(item.asset_id);
-    $("add-a").hidden = $("add-b").hidden = item.mode === "Audio";
+    $("glb-fullscreen").hidden = !item.model3d;
+    const comparable = item.mode !== "Audio" && !item.model3d && Boolean(item.asset_id);
+    $("add-a").hidden = $("add-b").hidden = item.mode === "Audio" || Boolean(item.model3d);
     $("add-a").disabled = $("add-b").disabled = !comparable;
-    $("set-as").hidden = remote || item.mode !== "Image" || Boolean(item.svg) || !app.boot.set_as.length;
+    $("set-as").hidden = remote || item.mode !== "Image" || Boolean(item.svg) || Boolean(item.model3d) || !app.boot.set_as.length;
 
     // Structured Overview: Prompt, Parameters, Tag Chips, Lineage & Collapsible Raw JSON
     const promptText = String(item.prompt || "").trim();
@@ -1310,7 +1443,7 @@
       : "Media used by queued or active jobs stays protected.";
 
     // Enhance tab
-    const enhance = !remote && app.boot.enhance.on && item.mode !== "Audio";
+    const enhance = !remote && app.boot.enhance.on && item.mode !== "Audio" && !item.model3d;
     $("tab-enhance").hidden = !enhance;
     $("tab-enhance").textContent = item.mode === "Image" ? "Process image" : "Enhance selected media";
     if (!enhance && app.tab === "enhance") app.tab = "details";
@@ -1517,12 +1650,15 @@
       ? "Ming-Image 0.2 Design-Layer creates editable transparent layers. Model weights download on first use."
       : fields.svg
         ? "Baidu Unlimited-SVG redraws the selected image into an editable SVG vector file. Model weights download on first use."
-        : fields.kandinsky_model
-          ? "Kandinsky ImageSR 2.0 prompt-free image enhancement — choose 4B or Flash 2B model below."
-          : app.boot.enhance.method_help;
+        : fields.kandinsky3d
+          ? "Kandinsky3D generates an interactive 3D mesh + PBR textured .glb object from this image via unified h3-serve."
+          : fields.kandinsky_model
+            ? "Kandinsky ImageSR 2.0 prompt-free image enhancement — choose 4B or Flash 2B model below."
+            : app.boot.enhance.method_help;
     const targetMode = app.batch ? (batchEnhanceMode() || app.mode) : (app.item?.mode || app.mode);
     $("enhance-run").textContent = fields.layers ? "Configure layers"
       : fields.svg ? (app.batch ? `Convert ${app.batch.size} images to SVG` : "Convert selected image to SVG")
+      : fields.kandinsky3d ? (app.batch ? `Generate 3D for ${app.batch.size} images` : "Generate 3D object (.glb)")
       : app.batch ? `Enhance ${app.batch.size} ${NOUN[targetMode]}s`
         : targetMode === "Image" ? "Enhance selected image" : "Enhance selected media";
     $("enhance-copy").textContent = app.batch ? "Each processed copy joins the library linked to its source."
@@ -1533,6 +1669,7 @@
     $("kandinsky-box").hidden = !fields.kandinsky_model;
     $("creativity-box").hidden = !fields.creativity;
     $("temperature-box").hidden = !fields.temperature;
+    if ($("kandinsky3d-box")) $("kandinsky3d-box").hidden = !fields.kandinsky3d;
     $("prompt-box").hidden = !fields.prompt;
     $("prompt-help").textContent = fields.prompt_hint || "";
     $("seed-box").hidden = !fields.seed || fields.layers;
@@ -1560,6 +1697,9 @@
         kandinsky_model: $("kandinsky")?.value,
         creativity: Number($("creativity").value ?? 4),
         temperature: Number($("temperature").value || 0),
+        with_texture: Boolean($("k3d-texture")?.checked ?? true),
+        max_faces: Number($("k3d-faces")?.value || 50000),
+        background_mode: $("k3d-bg-mode")?.value || "auto",
         prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
       });
       takeRuns(answer.runs);
@@ -2024,6 +2164,172 @@
     });
   };
 
+  // Fullscreen Interactive 3D Object Inspector & Export ----------------------
+  let modalGlbViewer = null;
+  let modalGlbItem = null;
+  const disposeModalGlb = () => {
+    if (modalGlbViewer) {
+      try { modalGlbViewer.dispose(); } catch { /* ignore */ }
+      modalGlbViewer = null;
+    }
+    modalGlbItem = null;
+  };
+
+  const openGlbViewer = (item) => {
+    if (!item?.model3d) return;
+    const dialog = $("glb-viewer-dialog");
+    const canvas = $("glb-viewer-canvas");
+    const vp = $("glb-viewer-viewport");
+    if (!dialog || !canvas || !globalThis.H3GlbViewer) return;
+    disposeModalGlb();
+    modalGlbItem = item;
+    $("glb-viewer-title").textContent = item.name || "3D Object Inspector";
+    $("glb-download").href = item.download;
+    $("glb-download").setAttribute("download", item.name);
+    $("glb-save-view").hidden = isRemote();
+    $("glb-save-sheet").hidden = isRemote();
+    $("glb-viewer-stats").textContent = "";
+    $("glb-viewer-loading").hidden = false;
+    $("glb-viewer-loading").textContent = "Loading 3D mesh…";
+    $("glb-autorotate").setAttribute("aria-pressed", "false");
+    $("glb-wireframe").setAttribute("aria-pressed", "false");
+    for (const btn of $("glb-light-switch").querySelectorAll("button")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.light === "studio"));
+    }
+    for (const btn of $("glb-bg-switch").querySelectorAll("button")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.bg === "dark"));
+    }
+    vp.dataset.bg = "dark";
+    if (!dialog.open) dialog.showModal();
+    try {
+      const viewer = globalThis.H3GlbViewer.createViewer(canvas, {
+        interactive: true,
+        autoRotate: false,
+        lighting: "studio",
+        background: "dark",
+        wireframe: false,
+      });
+      modalGlbViewer = viewer;
+      viewer.loadUrl(item.url).then((info) => {
+        if (modalGlbViewer !== viewer) return;
+        $("glb-viewer-loading").hidden = true;
+        const stats = info?.stats;
+        if (stats) {
+          $("glb-viewer-stats").textContent =
+            `${stats.vertices.toLocaleString("en")} verts · ${stats.triangles.toLocaleString("en")} tris · ${stats.hasTextures ? `${stats.textures} tex (PBR)` : "Untextured mesh"}`;
+        }
+      }).catch((err) => {
+        if (modalGlbViewer === viewer) {
+          $("glb-viewer-loading").hidden = false;
+          $("glb-viewer-loading").textContent = err?.message || "Could not load 3D model.";
+        }
+      });
+    } catch (err) {
+      $("glb-viewer-loading").hidden = false;
+      $("glb-viewer-loading").textContent = err?.message || "WebGL2 unavailable.";
+    }
+  };
+
+  const bindGlbViewer = () => {
+    const dialog = $("glb-viewer-dialog");
+    if (!dialog) return;
+    const vp = $("glb-viewer-viewport");
+    const fsBtn = $("glb-native-fullscreen");
+
+    $("glb-fullscreen")?.addEventListener("click", () => {
+      if (app.item?.model3d) openGlbViewer(app.item);
+    });
+    $("stage-open-glb")?.addEventListener("click", () => {
+      if (app.item?.model3d) openGlbViewer(app.item);
+    });
+    $("glb-viewer-close")?.addEventListener("click", () => dialog.close());
+    $("glb-reset-view")?.addEventListener("click", () => modalGlbViewer?.resetView());
+    $("glb-autorotate")?.addEventListener("click", (event) => {
+      const next = event.currentTarget.getAttribute("aria-pressed") !== "true";
+      event.currentTarget.setAttribute("aria-pressed", String(next));
+      modalGlbViewer?.setOptions({autoRotate: next});
+    });
+    $("glb-wireframe")?.addEventListener("click", (event) => {
+      const next = event.currentTarget.getAttribute("aria-pressed") !== "true";
+      event.currentTarget.setAttribute("aria-pressed", String(next));
+      modalGlbViewer?.setOptions({wireframe: next});
+    });
+    $("glb-light-switch")?.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-light]");
+      if (!button) return;
+      for (const other of $("glb-light-switch").querySelectorAll("button")) {
+        other.setAttribute("aria-pressed", String(other === button));
+      }
+      modalGlbViewer?.setOptions({lighting: button.dataset.light});
+    });
+    $("glb-bg-switch")?.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-bg]");
+      if (!button) return;
+      for (const other of $("glb-bg-switch").querySelectorAll("button")) {
+        other.setAttribute("aria-pressed", String(other === button));
+      }
+      const bg = button.dataset.bg;
+      vp.dataset.bg = bg;
+      modalGlbViewer?.setOptions({background: bg === "grid" ? "transparent" : bg});
+    });
+
+    const exportView = guard(async (saveToMedia) => {
+      if (!modalGlbViewer || !modalGlbItem) return;
+      const bg = vp.dataset.bg === "grid" ? "transparent" : vp.dataset.bg;
+      const blob = await modalGlbViewer.captureSnapshotBlob({width: 1280, height: 1280, background: bg});
+      if (saveToMedia) {
+        await saveGlbSnapshotToMedia(blob, modalGlbItem, "view");
+      } else {
+        const stem = modalGlbItem.name.replace(/\.[^.]+$/, "");
+        triggerBlobDownload(blob, `${stem}-view.png`);
+        toast("Downloaded 3D view PNG.");
+      }
+    });
+    const exportSheet = guard(async (saveToMedia) => {
+      if (!modalGlbViewer || !modalGlbItem) return;
+      const bg = vp.dataset.bg === "light" ? "light" : "dark";
+      const blob = await modalGlbViewer.captureTurnaroundBlob({cellSize: 512, background: bg});
+      if (saveToMedia) {
+        await saveGlbSnapshotToMedia(blob, modalGlbItem, "turnaround");
+      } else {
+        const stem = modalGlbItem.name.replace(/\.[^.]+$/, "");
+        triggerBlobDownload(blob, `${stem}-turnaround.png`);
+        toast("Downloaded 6-view turnaround sheet PNG.");
+      }
+    });
+    $("glb-export-png")?.addEventListener("click", () => exportView(false));
+    $("glb-save-view")?.addEventListener("click", () => exportView(true));
+    $("glb-export-sheet")?.addEventListener("click", () => exportSheet(false));
+    $("glb-save-sheet")?.addEventListener("click", () => exportSheet(true));
+
+    fsBtn.hidden = typeof dialog.requestFullscreen !== "function";
+    fsBtn.addEventListener("click", async () => {
+      try {
+        if (document.fullscreenElement === dialog) await document.exitFullscreen();
+        else await dialog.requestFullscreen();
+      } catch { /* ignore */ }
+    });
+    document.addEventListener("fullscreenchange", () => {
+      const active = document.fullscreenElement === dialog;
+      fsBtn.setAttribute("aria-pressed", String(active));
+      fsBtn.textContent = active ? "Exit fullscreen" : "Fullscreen";
+      if (dialog.open) requestAnimationFrame(() => modalGlbViewer?.render());
+    });
+    dialog.addEventListener("close", () => {
+      disposeModalGlb();
+      if (document.fullscreenElement === dialog) document.exitFullscreen().catch(() => {});
+    });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key.toLowerCase() === "r") {
+        event.preventDefault();
+        modalGlbViewer?.resetView();
+      } else if (event.key.toLowerCase() === "f" && !fsBtn.hidden) {
+        event.preventDefault();
+        fsBtn.click();
+      }
+    });
+  };
+
   // Add media & Upkeep Sheet --------------------------------------------------
   const showAddTab = (name) => {
     for (const button of $("add-tabs").querySelectorAll("button")) {
@@ -2042,7 +2348,10 @@
 
   const IMPORT_IDLE = "The library switches to the last file's type and selects it.";
   let picked = [];
-  const kindOf = (file) => ({video: "Video", image: "Image", audio: "Audio"})[file.type.split("/")[0]] || null;
+  const kindOf = (file) => {
+    if (String(file.name || "").toLowerCase().endsWith(".glb")) return "3D";
+    return ({video: "Video", image: "Image", audio: "Audio"})[file.type.split("/")[0]] || null;
+  };
   const size = (bytes) => bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB`
     : bytes >= 1 << 20 ? `${(bytes / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
@@ -2163,6 +2472,7 @@
   const {openDecomposition, bindLayers} = globalThis.createMediaLayers({
     API, guard, request, post, query, takeRuns,
     getItem: () => app.item,
+    canEnhance: () => !isRemote() && Boolean(app.boot?.enhance?.on),
     onLayerSaved: (path, url) => {
       if (app.item?.path === path) {
         app.item.url = url;
@@ -2570,6 +2880,7 @@
     bindCompare();
     bindLayers();
     bindSvgViewer();
+    bindGlbViewer();
 
     // Set as & Inspector Tabs
     $("set-as-apply").addEventListener("click", guard(async () => {
