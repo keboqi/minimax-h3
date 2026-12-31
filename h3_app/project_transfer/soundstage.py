@@ -53,13 +53,17 @@ def _iter_plan_shots(plan_container: Any):
             yield shot
 
 
-def _collect_media_shot_videos(
+def _collect_media_slot_assets(
     plan_out: _ExportPlan,
     payload: dict[str, Any],
     plan_file: Path | None,
     output_dir: Path,
+    *,
+    slot_key: str,
+    extensions: frozenset[str],
+    arc_prefix: str,
 ) -> dict[str, str]:
-    """Bundle any shot video slots referencing Media Library clips (origin='media')."""
+    """Bundle any shot media slots (`video` or `model3d`) referencing Media Library assets (origin='media')."""
     base = output_dir.resolve()
     plan_sources: list[Any] = [payload.get("visual_plan")]
     if plan_file is not None and plan_file.is_file():
@@ -72,10 +76,10 @@ def _collect_media_shot_videos(
     used_names: set[str] = set()
     for source in plan_sources:
         for shot in _iter_plan_shots(source):
-            video = shot.get("video")
-            if not isinstance(video, dict) or video.get("origin") != "media":
+            slot = shot.get(slot_key)
+            if not isinstance(slot, dict) or slot.get("origin") != "media":
                 continue
-            raw_rel = str(video.get("media_file") or "").strip()
+            raw_rel = str(slot.get("media_file") or "").strip()
             if not raw_rel or raw_rel in media_map or ".." in Path(raw_rel).parts:
                 continue
             try:
@@ -84,7 +88,7 @@ def _collect_media_shot_videos(
                 continue
             if not candidate.is_relative_to(base):
                 continue
-            if candidate.suffix.lower() not in _SHOT_VIDEO_EXTENSIONS or not candidate.is_file():
+            if candidate.suffix.lower() not in extensions or not candidate.is_file():
                 continue
             stored = candidate.name
             idx = 2
@@ -92,89 +96,49 @@ def _collect_media_shot_videos(
                 stored = f"{candidate.stem}_{idx}{candidate.suffix.lower()}"
                 idx += 1
             used_names.add(stored)
-            plan_out.add_file(candidate, f"media_clips/{stored}")
+            plan_out.add_file(candidate, f"{arc_prefix}/{stored}")
             media_map[raw_rel] = stored
     return media_map
+
+
+def _rewrite_media_slot_assets(plan_container: Any, promoted: dict[str, str], *, slot_key: str) -> bool:
+    """Rewrite bundled origin='media' slots to project-owned assets so imported projects are self-contained."""
+    if not promoted:
+        return False
+    changed = False
+    for shot in _iter_plan_shots(plan_container):
+        slot = shot.get(slot_key)
+        if not isinstance(slot, dict) or slot.get("origin") != "media":
+            continue
+        raw_rel = str(slot.get("media_file") or "").strip()
+        if raw_rel in promoted:
+            slot["origin"] = "project"
+            slot["media_file"] = promoted[raw_rel]
+            slot["state"] = "ready"
+            changed = True
+    return changed
+
+
+def _collect_media_shot_videos(plan_out: _ExportPlan, payload: dict[str, Any], plan_file: Path | None, output_dir: Path) -> dict[str, str]:
+    return _collect_media_slot_assets(
+        plan_out, payload, plan_file, output_dir,
+        slot_key="video", extensions=_SHOT_VIDEO_EXTENSIONS, arc_prefix="media_clips",
+    )
 
 
 def _rewrite_media_video_slots(plan_container: Any, promoted: dict[str, str]) -> bool:
-    """Rewrite bundled origin='media' slots to project-owned clips so imported projects are self-contained."""
-    if not promoted:
-        return False
-    changed = False
-    for shot in _iter_plan_shots(plan_container):
-        video = shot.get("video")
-        if not isinstance(video, dict) or video.get("origin") != "media":
-            continue
-        raw_rel = str(video.get("media_file") or "").strip()
-        if raw_rel in promoted:
-            video["origin"] = "project"
-            video["media_file"] = promoted[raw_rel]
-            video["state"] = "ready"
-            changed = True
-    return changed
+    return _rewrite_media_slot_assets(plan_container, promoted, slot_key="video")
 
 
-def _collect_media_shot_models3d(
-    plan_out: _ExportPlan,
-    payload: dict[str, Any],
-    plan_file: Path | None,
-    output_dir: Path,
-) -> dict[str, str]:
-    """Bundle any shot 3D object slots referencing Media Library .glb assets (origin='media')."""
-    base = output_dir.resolve()
-    plan_sources: list[Any] = [payload.get("visual_plan")]
-    if plan_file is not None and plan_file.is_file():
-        try:
-            plan_sources.append(json.loads(plan_file.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            pass
-
-    media_map: dict[str, str] = {}
-    used_names: set[str] = set()
-    for source in plan_sources:
-        for shot in _iter_plan_shots(source):
-            m3d = shot.get("model3d")
-            if not isinstance(m3d, dict) or m3d.get("origin") != "media":
-                continue
-            raw_rel = str(m3d.get("media_file") or "").strip()
-            if not raw_rel or raw_rel in media_map or ".." in Path(raw_rel).parts:
-                continue
-            try:
-                candidate = (base / raw_rel).resolve()
-            except OSError:
-                continue
-            if not candidate.is_relative_to(base):
-                continue
-            if candidate.suffix.lower() not in _SHOT_MODEL3D_EXTENSIONS or not candidate.is_file():
-                continue
-            stored = candidate.name
-            idx = 2
-            while stored in used_names:
-                stored = f"{candidate.stem}_{idx}{candidate.suffix.lower()}"
-                idx += 1
-            used_names.add(stored)
-            plan_out.add_file(candidate, f"media_models3d/{stored}")
-            media_map[raw_rel] = stored
-    return media_map
+def _collect_media_shot_models3d(plan_out: _ExportPlan, payload: dict[str, Any], plan_file: Path | None, output_dir: Path) -> dict[str, str]:
+    return _collect_media_slot_assets(
+        plan_out, payload, plan_file, output_dir,
+        slot_key="model3d", extensions=_SHOT_MODEL3D_EXTENSIONS, arc_prefix="media_models3d",
+    )
 
 
 def _rewrite_media_model3d_slots(plan_container: Any, promoted: dict[str, str]) -> bool:
-    """Rewrite bundled origin='media' 3D slots to project-owned GLBs so imported projects are self-contained."""
-    if not promoted:
-        return False
-    changed = False
-    for shot in _iter_plan_shots(plan_container):
-        m3d = shot.get("model3d")
-        if not isinstance(m3d, dict) or m3d.get("origin") != "media":
-            continue
-        raw_rel = str(m3d.get("media_file") or "").strip()
-        if raw_rel in promoted:
-            m3d["origin"] = "project"
-            m3d["media_file"] = promoted[raw_rel]
-            m3d["state"] = "ready"
-            changed = True
-    return changed
+    return _rewrite_media_slot_assets(plan_container, promoted, slot_key="model3d")
 
 
 def _collect_referenced_virtual_hosts(

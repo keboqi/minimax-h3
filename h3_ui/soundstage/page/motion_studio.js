@@ -670,6 +670,7 @@ export function createMotionStudio({
     regionId = "",
     withTexture = true,
     backgroundMode = "auto",
+    sam31Prompt = "",
   } = {}) {
     const body = {
       index,
@@ -682,18 +683,68 @@ export function createMotionStudio({
     if (matchStyle !== undefined) body.match_style = Boolean(matchStyle);
     if (mediaImage) body.media_image = mediaImage;
     if (regionId) body.region_id = regionId;
+    if (sam31Prompt) body.sam31_prompt = sam31Prompt;
     await videoCall("/project/video/slot-model3d/generate", body);
     onUpdated?.();
   }
 
-  function renderModel3dTab(row) {
+  async function generateShotModel3dConcept(index, {
+    prompt = "",
+    imageEngine = "",
+    matchStyle = undefined,
+  } = {}) {
+    const body = {index};
+    if (prompt) body.prompt = prompt;
+    if (imageEngine) body.image_engine = imageEngine;
+    if (matchStyle !== undefined) body.match_style = Boolean(matchStyle);
+    await videoCall("/project/video/slot-model3d/concept", body);
+    onUpdated?.();
+  }
+
+  async function prepareShotModel3dCutout(index, {
+    sourceKind = "concept",
+    mediaImage = "",
+    backgroundMode = "auto",
+    sam31Prompt = "",
+    applyToConcept = true,
+  } = {}) {
+    try {
+      const data = await api(named("/project/video/slot-model3d/prepare"), {
+        method: "POST",
+        body: {
+          index,
+          source_kind: sourceKind,
+          ...(mediaImage ? {media_image: mediaImage} : {}),
+          background_mode: backgroundMode,
+          ...(sam31Prompt ? {sam31_prompt: sam31Prompt} : {}),
+          apply_to_concept: applyToConcept,
+        },
+      });
+      if (data?.video) state.project.video = data.video;
+      if (data?.message) toast(data.message);
+      if (data?.warning) toast(data.warning);
+      if ($("motion-studio-dialog")?.open) renderStudio();
+      onUpdated?.();
+      return data;
+    } catch (error) {
+      toast(error.message);
+      return null;
+    }
+  }
+
+  const MODEL3D_BG_MODES = [
+    ["auto", "Auto (RGBA → Clean/Checkerboard BG → SAM 3.1)"],
+    ["clean_bg", "Clean solid / checkerboard BG → RGBA (instant CPU)"],
+    ["alpha", "Use existing transparent alpha directly (RGBA)"],
+    ["sam31", "SAM 3.1 guided subject cutout"],
+    ["rmbg", "RMBG-2.0 background removal"],
+  ];
+
+  function buildModel3dSourceUi(row, {busy = false, enhancement = null, compact = false, onPatch = saveModel3dSlotPatch} = {}) {
     const dur = shotDuration(row);
     const m = row.model3d;
-    const enabled = Boolean(m?.enabled);
-    const ready = Boolean(enabled && m.state === "ready" && row.model3d_url);
-    const rect = m?.rect || {preset: "split", x: 50, y: 10, w: 46, h: 54, radius: 14, fit: "cover"};
+    const ready = Boolean(m?.enabled && m.state === "ready" && row.model3d_url);
     const win = m?.window || {start: 0, end: dur};
-    const motion = m?.motion || {preset: "turntable", speed: 1.0, azimuth: 25, elevation: 16, zoom: 1.0, lighting: "studio", wireframe: false, transparent_bg: true};
     const videoCfg = state.project?.video || {};
     const engines = state.boot?.video?.engines || [];
     const engineLabelOf = (id) => engines.find((eng) => eng.id === id)?.label || id || "Image model";
@@ -703,38 +754,60 @@ export function createMotionStudio({
     const defaultOptionLabel = project3dEngineId
       ? `Project 3D model (${engineLabelOf(project3dEngineId)})`
       : `Same as draw shots (${drawEngineLabel})`;
-    const effectiveEngineId = m?.image_engine || project3dEngineId || drawEngineId;
-    const effectiveEngineLabel = engineLabelOf(effectiveEngineId);
-    const enhancement = state.project?.video?.effect_enhancement?.shots?.find((s) => s.index === row.index);
+    const effectiveEngineLabel = engineLabelOf(m?.image_engine || project3dEngineId || drawEngineId);
     const regions = enhancement?.regions || [];
+    const fieldCls = compact ? "field" : "ms-field";
+    const lblCls = compact ? "label" : "small muted";
+    const btnRowCls = compact ? "shot-slot-actions" : "ms-btn-row";
+    const checkCls = compact ? "check" : "check small";
+    const hasConcept = Boolean(row.model3d_concept_url);
+
     const regionSelect = regions.length
-      ? h("select", {id: "ms-m3d-region", "aria-label": "SAM 3.1 region source"},
-          h("option", {value: ""}, "Whole shot still (auto foreground)"),
+      ? h("select", {disabled: busy, "aria-label": "SAM 3.1 region source"},
+          h("option", {value: ""}, compact ? "Whole shot still" : "Whole shot still (auto foreground)"),
           regions.map((r) => h("option", {value: r.id}, `Region: ${r.label || r.id}`)))
       : null;
     const promptInput = h("textarea", {
       rows: 2,
       value: m?.description || "",
+      disabled: busy,
       placeholder: "Describe the 3D object to generate on a clean studio background…",
-      onchange: (e) => saveModel3dSlotPatch({description: e.target.value}),
+      onchange: (e) => onPatch({description: e.target.value}),
     });
     const engineSelect = h("select", {
+      disabled: busy,
       value: m?.image_engine || "",
       "aria-label": "3D concept image model",
-      onchange: (e) => saveModel3dSlotPatch({image_engine: e.target.value}),
+      onchange: (e) => onPatch({image_engine: e.target.value}),
     },
       h("option", {value: "", selected: !m?.image_engine}, defaultOptionLabel),
       engines.map((eng) => h("option", {value: eng.id, selected: eng.id === m?.image_engine}, eng.label)));
     const matchStyleCheck = h("input", {
       type: "checkbox",
       checked: m?.match_style !== false,
-      onchange: (e) => saveModel3dSlotPatch({match_style: e.target.checked}),
+      disabled: busy,
+      onchange: (e) => onPatch({match_style: e.target.checked}),
     });
     const textureCheck = h("input", {
       type: "checkbox",
       checked: m?.with_texture !== false,
-      onchange: (e) => saveModel3dSlotPatch({with_texture: e.target.checked}),
+      disabled: busy,
+      onchange: (e) => onPatch({with_texture: e.target.checked}),
     });
+    const samPromptInput = h("input", {
+      type: "text",
+      disabled: busy,
+      placeholder: "Subject to keep (e.g. anime girl, brass astrolabe; blank = full subject)",
+      value: "",
+    });
+    const samPromptWrap = h("label", {class: fieldCls, hidden: true},
+      h("span", {class: lblCls}, compact ? "SAM 3.1 subject prompt" : "SAM 3.1 subject prompt (confirm what to isolate)"),
+      samPromptInput);
+    const bgModeSelect = h("select", {
+      disabled: busy,
+      "aria-label": "3D foreground masking mode",
+      onchange: () => { samPromptWrap.hidden = bgModeSelect.value !== "sam31"; },
+    }, MODEL3D_BG_MODES.map(([val, text]) => h("option", {value: val, selected: val === "auto"}, text)));
     const fileInput = h("input", {
       type: "file",
       accept: ".glb,model/gltf-binary",
@@ -745,8 +818,147 @@ export function createMotionStudio({
         e.target.value = "";
       },
     });
+
+    const summaryNode = compact
+      ? h("span", {class: "small"}, ready
+          ? `Attached 3D: ${m.media_file} (${m.source || "media"})`
+          : hasConcept
+            ? "Concept image ready · confirm clean RGBA above, then click Build 3D (.glb)."
+            : `Planned 3D placeholder · Step 1 generates a clean/transparent image with ${effectiveEngineLabel}, Step 2 builds the 3D GLB.`)
+      : h("div", {},
+          h("strong", {}, ready ? `3D model attached: ${m.media_file}` : "Pre-planned 3D placeholder (no .glb yet)"),
+          h("p", {class: "muted small"}, ready
+            ? `Source: ${m.source || "media"} · Animates deterministically during ${Number(win.start).toFixed(1)}s–${Number(win.end ?? dur).toFixed(1)}s.`
+            : `Step 1 generates a clean/transparent image with ${effectiveEngineLabel}; Step 2 builds a 3D GLB via Kandinsky3D. Empty slots hide cleanly at runtime & export.`));
+
+    const nodes = [
+      h("div", {class: `${compact ? "shot-slot-banner" : "ms-slot-banner"} ${ready ? "is-ready" : "is-planned"}`},
+        h("div", {class: "ms-concept-row"},
+          hasConcept ? h("a", {
+            href: row.model3d_concept_url,
+            target: "_blank",
+            rel: "noopener",
+            title: "Open generated concept image (checkerboard shows real transparency)",
+          }, h("img", {class: "ms-concept-thumb", src: row.model3d_concept_url, alt: "3D concept image"})) : null,
+          summaryNode),
+        h("div", {class: btnRowCls},
+          h("button", {
+            type: "button", class: `btn btn-small${hasConcept ? "" : " btn-primary"}`,
+            disabled: busy,
+            title: `Step 1: Generate clean/transparent concept image with ${effectiveEngineLabel} so you can confirm before building 3D`,
+            onclick: () => generateShotModel3dConcept(row.index, {
+              prompt: promptInput.value.trim(),
+              imageEngine: engineSelect.value,
+              matchStyle: matchStyleCheck.checked,
+            }),
+          }, hasConcept ? "1. Regen image" : "1. Generate image"),
+          hasConcept ? h("button", {
+            type: "button", class: "btn btn-small",
+            disabled: busy,
+            title: "Convert clean studio or baked checkerboard background to real transparent RGBA PNG (instant CPU)",
+            onclick: () => prepareShotModel3dCutout(row.index, {
+              sourceKind: "concept",
+              backgroundMode: bgModeSelect.value === "rmbg" ? "auto" : bgModeSelect.value,
+              sam31Prompt: samPromptInput.value.trim(),
+              applyToConcept: true,
+            }),
+          }, "Make clean RGBA") : null,
+          hasConcept ? h("button", {
+            type: "button", class: "btn btn-small btn-primary",
+            disabled: busy || !state.boot?.gpu,
+            title: state.boot?.gpu ? "Step 2: Build 3D GLB directly from the confirmed concept image" : "3D generation needs Studio GPU",
+            onclick: () => generateShotModel3d(row.index, {
+              sourceKind: "concept",
+              withTexture: textureCheck.checked,
+              backgroundMode: bgModeSelect.value,
+              sam31Prompt: samPromptInput.value.trim(),
+            }),
+          }, ready ? "2. Rebuild 3D" : "2. Build 3D (.glb)") : h("button", {
+            type: "button", class: "btn btn-small",
+            disabled: busy || !state.boot?.gpu,
+            title: state.boot?.gpu ? `1-click: Generate concept image with ${effectiveEngineLabel}, then build 3D GLB` : "3D generation needs Studio GPU",
+            onclick: () => generateShotModel3d(row.index, {
+              sourceKind: "text",
+              prompt: promptInput.value.trim(),
+              imageEngine: engineSelect.value,
+              matchStyle: matchStyleCheck.checked,
+              withTexture: textureCheck.checked,
+              backgroundMode: bgModeSelect.value,
+              sam31Prompt: samPromptInput.value.trim(),
+            }),
+          }, ready ? "Regenerate all" : "Generate Image + 3D"),
+          h("button", {
+            type: "button", class: "btn btn-small", disabled: busy,
+            onclick: () => openMediaModel3dPicker(row.index, {tab: "models"}),
+          }, "Select from Media"),
+          h("button", {
+            type: "button", class: "btn btn-small", disabled: busy,
+            onclick: () => fileInput.click(),
+          }, "Upload .glb"),
+          ready ? h("a", {
+            class: "btn btn-small",
+            href: row.model3d_url,
+            download: m.media_file || "model3d.glb",
+          }, "Export .glb") : null,
+          ready ? h("button", {
+            type: "button", class: "btn btn-small", disabled: busy,
+            onclick: () => onPatch({state: "planned", media_file: "", origin: ""}),
+          }, "Unassign") : null)),
+      h("label", {class: fieldCls},
+        h("span", {class: lblCls}, compact ? "3D object prompt (clean-background image first)" : "3D object prompt (generates clean-background image first)"),
+        promptInput),
+      h("label", {class: fieldCls},
+        h("span", {class: lblCls}, compact ? "3D image model" : "Image model for 3D concept"),
+        engineSelect,
+        !compact ? h("span", {class: "muted small"}, `Tip: Choose Nano Banana 3 for direct transparent RGBA, or any model with clean solid background (confirm with "Make clean RGBA" before Step 2). Defaults to ${drawEngineLabel}.`) : null),
+      h("label", {class: fieldCls},
+        h("span", {class: lblCls}, compact ? "Foreground isolation" : "Foreground isolation mode"),
+        bgModeSelect),
+      samPromptWrap,
+      h("div", {class: fieldCls},
+        h("label", {class: checkCls}, matchStyleCheck, `Match project image style (${videoCfg.preset || "current"})`),
+        h("label", {class: checkCls}, textureCheck, "Generate PBR texture (Kandinsky3D-tex)")),
+      h("details", {class: compact ? "more" : "more ms-m3d-reuse"},
+        h("summary", {class: "small"}, "Or build 3D from an existing image"),
+        h("div", {class: "more-body"},
+          regionSelect ? h("label", {class: fieldCls},
+            h("span", {class: lblCls}, compact ? "Source still region (SAM 3.1)" : "Shot still source region (optional SAM 3.1 mask)"),
+            regionSelect) : null,
+          h("div", {class: btnRowCls},
+            row.image ? h("button", {
+              type: "button", class: "btn btn-small",
+              disabled: busy || !state.boot?.gpu,
+              title: state.boot?.gpu ? "Convert this shot's illustrated still (or chosen SAM region) to 3D via Kandinsky3D" : "3D generation needs Studio GPU",
+              onclick: () => generateShotModel3d(row.index, {
+                sourceKind: "shot_still",
+                regionId: regionSelect?.value || "",
+                withTexture: textureCheck.checked,
+                backgroundMode: bgModeSelect.value,
+                sam31Prompt: samPromptInput.value.trim(),
+              }),
+            }, "3D from Shot Still") : null,
+            h("button", {
+              type: "button", class: "btn btn-small",
+              disabled: busy || !state.boot?.gpu,
+              title: state.boot?.gpu ? "Pick an existing image from Media Library and convert it to 3D" : "3D generation needs Studio GPU",
+              onclick: () => openMediaModel3dPicker(row.index, {tab: "images"}),
+            }, "3D from Media Image…")))),
+    ];
+    return {fileInput, nodes};
+  }
+
+  function renderModel3dTab(row) {
+    const dur = shotDuration(row);
+    const m = row.model3d;
+    const enabled = Boolean(m?.enabled);
+    const ready = Boolean(enabled && m.state === "ready" && row.model3d_url);
+    const rect = m?.rect || {preset: "split", x: 50, y: 10, w: 46, h: 54, radius: 14, fit: "cover"};
+    const win = m?.window || {start: 0, end: dur};
+    const motion = m?.motion || {preset: "turntable", speed: 1.0, azimuth: 25, elevation: 16, zoom: 1.0, lighting: "studio", wireframe: false, transparent_bg: true};
+    const enhancement = state.project?.video?.effect_enhancement?.shots?.find((s) => s.index === row.index);
+    const sourceUi = enabled ? buildModel3dSourceUi(row, {enhancement, compact: false}) : null;
     return h("div", {class: "ms-tab-body"},
-      fileInput,
+      sourceUi?.fileInput,
       h("div", {class: "ms-card"},
         h("div", {class: "ms-row-between"},
           h("label", {class: "check"},
@@ -774,88 +986,7 @@ export function createMotionStudio({
         !enabled
           ? h("p", {class: "muted small"}, "Embed a time-synced 3D GLB object inside this HyperFrame — generate from a text prompt (clean-background image → 3D) or pick a .glb from Media.")
           : [
-              h("div", {class: `ms-slot-banner ${ready ? "is-ready" : "is-planned"}`},
-                h("div", {class: "ms-concept-row"},
-                  row.model3d_concept_url ? h("a", {
-                    href: row.model3d_concept_url,
-                    target: "_blank",
-                    rel: "noopener",
-                    title: "Open generated clean-background concept image",
-                  }, h("img", {class: "ms-concept-thumb", src: row.model3d_concept_url, alt: "3D concept image"})) : null,
-                  h("div", {},
-                    h("strong", {}, ready ? `3D model attached: ${m.media_file}` : "Pre-planned 3D placeholder (no .glb yet)"),
-                    h("p", {class: "muted small"}, ready
-                      ? `Source: ${m.source || "media"} · Animates deterministically during ${Number(win.start).toFixed(1)}s–${Number(win.end ?? dur).toFixed(1)}s.`
-                      : `Generates a clean-background image with ${effectiveEngineLabel}, then builds a 3D GLB via Kandinsky3D. Empty slots hide cleanly at runtime & export.`))),
-                h("div", {class: "ms-btn-row"},
-                  h("button", {
-                    type: "button", class: "btn btn-small btn-primary",
-                    disabled: !state.boot?.gpu,
-                    title: state.boot?.gpu
-                      ? `Generate a clean-background concept image with ${effectiveEngineLabel}, then convert it to 3D GLB via Kandinsky3D`
-                      : "3D generation needs Studio GPU",
-                    onclick: () => generateShotModel3d(row.index, {
-                      sourceKind: "text",
-                      prompt: promptInput.value.trim(),
-                      imageEngine: engineSelect.value,
-                      matchStyle: matchStyleCheck.checked,
-                      withTexture: textureCheck.checked,
-                    }),
-                  }, ready ? "Regenerate" : "Generate now"),
-                  h("button", {
-                    type: "button", class: "btn btn-small",
-                    onclick: () => openMediaModel3dPicker(row.index, {tab: "models"}),
-                  }, "Select from Media"),
-                  h("button", {
-                    type: "button", class: "btn btn-small",
-                    onclick: () => fileInput.click(),
-                  }, "Upload .glb"),
-                  ready ? h("a", {
-                    class: "btn btn-small",
-                    href: row.model3d_url,
-                    download: m.media_file || "model3d.glb",
-                  }, "Export .glb") : null,
-                  ready ? h("button", {
-                    type: "button", class: "btn btn-small",
-                    onclick: () => saveModel3dSlotPatch({state: "planned", media_file: "", origin: ""}),
-                  }, "Unassign") : null)),
-              h("label", {class: "ms-field"},
-                h("span", {class: "small muted"}, "3D object prompt (generates clean-background image first)"),
-                promptInput),
-              h("label", {class: "ms-field"},
-                h("span", {class: "small muted"}, "Image model for 3D concept"),
-                engineSelect,
-                h("span", {class: "muted small"}, `Defaults to your draw-shots model (${drawEngineLabel}) unless a separate 3D model is chosen here or in How it's drawn.`)),
-              h("div", {class: "ms-field"},
-                h("label", {class: "check small"},
-                  matchStyleCheck,
-                  `Match project image style (${videoCfg.preset || "current"})`),
-                h("label", {class: "check small"},
-                  textureCheck,
-                  "Generate PBR texture (Kandinsky3D-tex)")),
-              h("details", {class: "more ms-m3d-reuse"},
-                h("summary", {class: "small"}, "Or build 3D from an existing image"),
-                h("div", {class: "more-body"},
-                  regionSelect ? h("label", {class: "ms-field"},
-                    h("span", {class: "small muted"}, "Shot still source region (optional SAM 3.1 mask)"),
-                    regionSelect) : null,
-                  h("div", {class: "ms-btn-row"},
-                    row.image ? h("button", {
-                      type: "button", class: "btn btn-small",
-                      disabled: !state.boot?.gpu,
-                      title: state.boot?.gpu ? "Convert this shot's illustrated still (or chosen SAM region) to 3D via Kandinsky3D" : "3D generation needs Studio GPU",
-                      onclick: () => generateShotModel3d(row.index, {
-                        sourceKind: "shot_still",
-                        regionId: regionSelect?.value || "",
-                        withTexture: textureCheck.checked,
-                      }),
-                    }, "3D from Shot Still") : null,
-                    h("button", {
-                      type: "button", class: "btn btn-small",
-                      disabled: !state.boot?.gpu,
-                      title: state.boot?.gpu ? "Pick any existing image from Media Library and convert it to 3D via Kandinsky3D" : "3D generation needs Studio GPU",
-                      onclick: () => openMediaModel3dPicker(row.index, {tab: "images"}),
-                    }, "3D from Media Image…")))),
+              ...sourceUi.nodes,
               h("div", {class: "ms-field"},
                 h("span", {class: "small muted"}, "Screen placement & size"),
                 h("div", {class: "ms-preset-row"},
@@ -1234,18 +1365,32 @@ export function createMotionStudio({
               h("div", {class: "media-video-meta"},
                 h("strong", {title: item.rel_path}, item.name),
                 h("span", {class: "muted small"}, `${(item.size / 1024).toFixed(0)} KB · ${item.ext.toUpperCase()}`)),
-              h("button", {
-                type: "button", class: "btn btn-small btn-primary",
-                disabled: !state.boot?.gpu,
-                onclick: async () => {
-                  $("media-model3d-dialog")?.close();
-                  await generateShotModel3d(m3dPickerShotIndex, {
-                    sourceKind: "media_image",
-                    mediaImage: item.rel_path,
-                    withTexture: true,
-                  });
-                },
-              }, `Generate 3D for Shot ${m3dPickerShotIndex + 1}`));
+              h("div", {class: "ms-btn-row"},
+                h("button", {
+                  type: "button", class: "btn btn-small",
+                  title: "Convert this image into a clean transparent RGBA concept so you can verify the cutout before building 3D",
+                  onclick: async () => {
+                    $("media-model3d-dialog")?.close();
+                    await prepareShotModel3dCutout(m3dPickerShotIndex, {
+                      sourceKind: "media_image",
+                      mediaImage: item.rel_path,
+                      backgroundMode: "auto",
+                      applyToConcept: true,
+                    });
+                  },
+                }, "Clean RGBA concept"),
+                h("button", {
+                  type: "button", class: "btn btn-small btn-primary",
+                  disabled: !state.boot?.gpu,
+                  onclick: async () => {
+                    $("media-model3d-dialog")?.close();
+                    await generateShotModel3d(m3dPickerShotIndex, {
+                      sourceKind: "media_image",
+                      mediaImage: item.rel_path,
+                      withTexture: true,
+                    });
+                  },
+                }, `Generate 3D for Shot ${m3dPickerShotIndex + 1}`)));
           }
           const badge = h("div", {
             class: "media-glb-thumb",
@@ -1335,6 +1480,9 @@ export function createMotionStudio({
     openMediaModel3dPicker,
     uploadLocalModel3d,
     generateShotModel3d,
+    generateShotModel3dConcept,
+    prepareShotModel3dCutout,
+    buildModel3dSourceUi,
     syncFromState,
   };
 }

@@ -1855,13 +1855,20 @@ label.batch-row:hover { background: var(--raised); }
   gap: 10px;
 }
 .ms-concept-thumb {
-  width: 52px;
-  height: 52px;
+  width: 56px;
+  height: 56px;
   flex-shrink: 0;
   border-radius: 6px;
-  object-fit: cover;
+  object-fit: contain;
   border: 1px solid var(--line);
-  background: #141923;
+  background-color: #1c222d;
+  background-image:
+    linear-gradient(45deg, #2b3344 25%, transparent 25%),
+    linear-gradient(-45deg, #2b3344 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #2b3344 75%),
+    linear-gradient(-45deg, transparent 75%, #2b3344 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
   display: block;
 }
 .shot-slot-actions {

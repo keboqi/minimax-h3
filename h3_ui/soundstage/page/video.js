@@ -1168,63 +1168,18 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       {id: "reveal_zoom", label: "Reveal Dolly Zoom"},
       {id: "static", label: "Static Pose"},
     ];
-    const regions = enhancement?.regions || [];
-    const regionPick = regions.length
-      ? h("select", {disabled: busy, "aria-label": "SAM region source"},
-          h("option", {value: ""}, "Whole shot still"),
-          regions.map((r) => h("option", {value: r.id}, `Region: ${r.label || r.id}`)))
-      : null;
-    const videoCfg = state.project?.video || {};
-    const engines = state.boot.video?.engines || [];
-    const engineLabelOf = (id) => engines.find((eng) => eng.id === id)?.label || id || "Image model";
-    const drawEngineId = videoCfg.engine || "";
-    const drawEngineLabel = engineLabelOf(drawEngineId);
-    const project3dEngineId = videoCfg.model3d_engine || "";
-    const defaultOptionLabel = project3dEngineId
-      ? `Project 3D model (${engineLabelOf(project3dEngineId)})`
-      : `Same as draw shots (${drawEngineLabel})`;
-    const effectiveEngineLabel = engineLabelOf(m?.image_engine || project3dEngineId || drawEngineId);
-    const promptInput = h("textarea", {
-      rows: 2,
-      value: m?.description || "",
-      disabled: busy,
-      placeholder: "Describe the 3D object to generate on a clean studio background…",
-      onchange: (e) => editShot({index: row.index, model3d: {description: e.target.value}}),
-    });
-    const engineSelect = h("select", {
-      disabled: busy,
-      value: m?.image_engine || "",
-      "aria-label": "3D concept image model",
-      onchange: (e) => editShot({index: row.index, model3d: {image_engine: e.target.value}}),
-    },
-      h("option", {value: "", selected: !m?.image_engine}, defaultOptionLabel),
-      engines.map((eng) => h("option", {value: eng.id, selected: eng.id === m?.image_engine}, eng.label)));
-    const matchStyleCheck = h("input", {
-      type: "checkbox",
-      checked: m?.match_style !== false,
-      disabled: busy,
-      onchange: (e) => editShot({index: row.index, model3d: {match_style: e.target.checked}}),
-    });
-    const textureCheck = h("input", {
-      type: "checkbox",
-      checked: m?.with_texture !== false,
-      disabled: busy,
-      onchange: (e) => editShot({index: row.index, model3d: {with_texture: e.target.checked}}),
-    });
-    const uploadInput = h("input", {
-      type: "file",
-      accept: ".glb,model/gltf-binary",
-      hidden: true,
-      onchange: (e) => {
-        const f = e.target.files?.[0];
-        if (f) motionStudio.uploadLocalModel3d(row.index, f);
-        e.target.value = "";
-      },
-    });
     const mStart = Math.max(0, Math.min(dur, Number(win.start) || 0));
     const mEnd = Math.max(mStart + 0.1, Math.min(dur, win.end != null ? Number(win.end) : dur));
+    const sourceUi = enabled
+      ? motionStudio.buildModel3dSourceUi(row, {
+          busy,
+          enhancement,
+          compact: true,
+          onPatch: (patch) => editShot({index: row.index, model3d: patch}),
+        })
+      : null;
     return h("div", {class: "shot-slot-card"},
-      uploadInput,
+      sourceUi?.fileInput,
       h("div", {class: "shot-slot-head"},
         h("label", {class: "check"},
           h("input", {
@@ -1252,87 +1207,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           h("strong", {}, "Optional 3D object slot (.glb)")),
         model3dSlotChip(row)),
       !enabled
-        ? h("p", {class: "muted small"}, "Embed a time-synced 3D GLB object (acts like an embedded video slot). Generate from text (clean-background image → 3D) or pick a .glb from Media.")
+        ? h("p", {class: "muted small"}, "Embed a time-synced 3D GLB object (acts like an embedded video slot). Generate & confirm a clean/transparent concept image → 3D, or pick a .glb from Media.")
         : [
-            h("div", {class: `shot-slot-banner ${ready ? "is-ready" : "is-planned"}`},
-              h("div", {class: "ms-concept-row"},
-                row.model3d_concept_url ? h("a", {
-                  href: row.model3d_concept_url,
-                  target: "_blank",
-                  rel: "noopener",
-                  title: "Open generated clean-background concept image",
-                }, h("img", {class: "ms-concept-thumb", src: row.model3d_concept_url, alt: "3D concept image"})) : null,
-                h("span", {class: "small"}, ready
-                  ? `Attached 3D: ${m.media_file} (${m.source || "media"})`
-                  : `Planned 3D placeholder · generates a clean-background image with ${effectiveEngineLabel}, then 3D GLB. Hides cleanly until filled.`)),
-              h("div", {class: "shot-slot-actions"},
-                h("button", {
-                  type: "button", class: "btn btn-small btn-primary",
-                  disabled: busy || !state.boot?.gpu,
-                  title: state.boot?.gpu
-                    ? `Generate clean-background image with ${effectiveEngineLabel}, then convert to 3D GLB via Kandinsky3D`
-                    : "3D generation needs Studio GPU",
-                  onclick: () => motionStudio.generateShotModel3d(row.index, {
-                    sourceKind: "text",
-                    prompt: promptInput.value.trim(),
-                    imageEngine: engineSelect.value,
-                    matchStyle: matchStyleCheck.checked,
-                    withTexture: textureCheck.checked,
-                  }),
-                }, ready ? "Regenerate" : "Generate now"),
-                h("button", {
-                  type: "button", class: "btn btn-small", disabled: busy,
-                  onclick: () => motionStudio.openMediaModel3dPicker(row.index, {tab: "models"}),
-                }, "Select from Media"),
-                h("button", {
-                  type: "button", class: "btn btn-small", disabled: busy,
-                  onclick: () => uploadInput.click(),
-                }, "Upload .glb"),
-                ready ? h("a", {
-                  class: "btn btn-small",
-                  href: row.model3d_url,
-                  download: m.media_file || "model3d.glb",
-                }, "Export .glb") : null,
-                ready ? h("button", {
-                  type: "button", class: "btn btn-small", disabled: busy,
-                  onclick: () => editShot({index: row.index, model3d: {state: "planned", media_file: "", origin: ""}}),
-                }, "Unassign") : null)),
-            h("label", {class: "field"},
-              h("span", {class: "label"}, "3D object prompt (clean-background image first)"),
-              promptInput),
-            h("label", {class: "field"},
-              h("span", {class: "label"}, "3D image model"),
-              engineSelect),
-            h("div", {class: "field"},
-              h("label", {class: "check"},
-                matchStyleCheck,
-                `Match project image style (${videoCfg.preset || "current"})`),
-              h("label", {class: "check"},
-                textureCheck,
-                "Generate PBR texture (Kandinsky3D-tex)")),
-            h("details", {class: "more"},
-              h("summary", {class: "small"}, "Or build 3D from an existing image"),
-              h("div", {class: "more-body"},
-                regionPick ? h("label", {class: "field"},
-                  h("span", {class: "label"}, "Source still region (SAM 3.1)"),
-                  regionPick) : null,
-                h("div", {class: "shot-slot-actions"},
-                  row.image ? h("button", {
-                    type: "button", class: "btn btn-small",
-                    disabled: busy || !state.boot?.gpu,
-                    title: state.boot?.gpu ? "Generate 3D GLB from this shot's illustrated still via Kandinsky3D" : "3D generation needs Studio GPU",
-                    onclick: () => motionStudio.generateShotModel3d(row.index, {
-                      sourceKind: "shot_still",
-                      regionId: regionPick?.value || "",
-                      withTexture: textureCheck.checked,
-                    }),
-                  }, "3D from Shot Still") : null,
-                  h("button", {
-                    type: "button", class: "btn btn-small",
-                    disabled: busy || !state.boot?.gpu,
-                    title: state.boot?.gpu ? "Pick an existing image from Media Library and convert it to 3D" : "3D generation needs Studio GPU",
-                    onclick: () => motionStudio.openMediaModel3dPicker(row.index, {tab: "images"}),
-                  }, "3D from Media Image…")))),
+            ...sourceUi.nodes,
             h("div", {class: "shot-slot-placement"},
               h("div", {class: "mini-stage-box", title: `x:${Math.round(rect.x)}% y:${Math.round(rect.y)}% w:${Math.round(rect.w)}% h:${Math.round(rect.h)}%`},
                 h("div", {

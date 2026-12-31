@@ -876,7 +876,7 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             mock_fb2.assert_not_called()
             self.assertTrue(k3d_client.dino_weights_ready(root / "models_approved"))
 
-    def test_sam31_mask_extraction_uses_folder_and_masks_png_base64_and_auto_mode_never_drops_mask(self):
+    def test_clean_bg_solid_and_checkerboard_and_sam31_scene_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             comfy_dir = root / "ComfyUI"
@@ -905,14 +905,19 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             (dino_dir / "preprocessor_config.json").write_text("{}", encoding="utf-8")
             (dino_dir / "model.safetensors").write_bytes(b"w")
 
-            # Create an opaque RGB image with a centered red square on a solid neutral-grey studio backdrop
-            src_rgb = root / "studio_prop.png"
-            arr = np.full((64, 64, 3), 210, dtype=np.uint8)
-            arr[16:48, 16:48] = (200, 40, 30)
-            Image.fromarray(arr, mode="RGB").save(src_rgb)
+            # A) Opaque RGB on a clean solid neutral-grey studio backdrop
+            src_solid = root / "studio_prop.png"
+            arr_solid = np.full((64, 64, 3), 210, dtype=np.uint8)
+            arr_solid[16:48, 16:48] = (200, 40, 30)
+            Image.fromarray(arr_solid, mode="RGB").save(src_solid)
 
-            # 1) Verify uniform-background CPU matte works on clean studio backdrops
-            studio_mask_png = k3d_client.extract_uniform_background_mask(src_rgb)
+            info_solid = k3d_client.inspect_conditioning_source(src_solid)
+            self.assertEqual(info_solid["background_kind"], "solid")
+            self.assertEqual(info_solid["recommended_mode"], "clean_bg")
+            self.assertFalse(info_solid["needs_confirmation"])
+
+            studio_mask_png, studio_kind = k3d_client.extract_clean_background_mask(src_solid)
+            self.assertEqual(studio_kind, "solid")
             self.assertIsNotNone(studio_mask_png)
             with Image.open(io.BytesIO(studio_mask_png)) as m_im:
                 m_arr = np.asarray(m_im.convert("L"))
@@ -920,24 +925,79 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
                 self.assertEqual(int(m_arr[0, 0]), 0)      # corner background = 0
                 self.assertEqual(int(m_arr[32, 32]), 255)  # center object = 255
 
-            # 2) Verify image_to_3d(background_mode="auto", remove_background=False) invokes SAM 3.1
-            #    and decodes SAM31Runner's canonical `masks_png_base64` field!
+            # B) Opaque RGB with a baked 2-tone grey checkerboard AND an interior trapped checkerboard hole!
+            src_check = root / "baked_checkerboard.jpg"
+            yy, xx = np.mgrid[0:128, 0:128]
+            tiles = ((yy // 8) + (xx // 8)) % 2
+            arr_check = np.where(tiles[..., None] == 0, 192, 214).astype(np.uint8)
+            arr_check = np.broadcast_to(arr_check, (128, 128, 3)).copy()
+            # Draw an O-shaped colorful subject (ring) with trapped checkerboard hole in the middle
+            arr_check[24:104, 24:104] = (220, 140, 95)
+            arr_check[44:84, 44:84] = np.where(tiles[44:84, 44:84, None] == 0, 192, 214).astype(np.uint8)
+            Image.fromarray(arr_check, mode="RGB").save(src_check, quality=92)
+
+            info_check = k3d_client.inspect_conditioning_source(src_check)
+            self.assertEqual(info_check["background_kind"], "checkerboard")
+            self.assertEqual(info_check["recommended_mode"], "clean_bg")
+            self.assertFalse(info_check["needs_confirmation"])
+
+            prev_check = k3d_client.preview_conditioning_cutout(input_path=src_check, background_mode="auto")
+            self.assertEqual(prev_check["method_used"], "checkerboard")
+            with Image.open(io.BytesIO(prev_check["rgba_png_bytes"])) as out_im:
+                self.assertEqual(out_im.mode, "RGBA")
+                out_alpha = np.asarray(out_im.getchannel("A"))
+                self.assertEqual(int(out_alpha[0, 0]), 0)      # outer checkerboard transparent
+                self.assertEqual(int(out_alpha[30, 64]), 255)  # subject opaque
+                self.assertEqual(int(out_alpha[64, 64]), 0)    # trapped interior checkerboard hole removed!
+
+            # C) Real transparent RGBA PNG -> detected as alpha with zero removal
+            src_rgba = root / "ready_rgba.png"
+            src_rgba.write_bytes(_make_png_bytes(48, 48, mode="RGBA", transparent_border=True))
+            info_rgba = k3d_client.inspect_conditioning_source(src_rgba)
+            self.assertEqual(info_rgba["background_kind"], "alpha")
+            self.assertEqual(info_rgba["recommended_mode"], "alpha")
+            self.assertTrue(info_rgba["has_alpha"])
+
+            # D) Complex textured RGB scene (multi-color border gradient + stripes) -> requires SAM 3.1
+            src_scene = root / "complex_scene.png"
+            sy, sx = np.mgrid[0:64, 0:64]
+            arr_scene = np.stack(
+                [
+                    (sx * 4).astype(np.uint8),
+                    (sy * 4).astype(np.uint8),
+                    (((sx + sy) * 2) % 256).astype(np.uint8),
+                ],
+                axis=-1,
+            )
+            arr_scene[16:48, 16:48] = (230, 60, 40)
+            Image.fromarray(arr_scene, mode="RGB").save(src_scene)
+            info_scene = k3d_client.inspect_conditioning_source(src_scene)
+            self.assertEqual(info_scene["background_kind"], "scene")
+            self.assertEqual(info_scene["recommended_mode"], "sam31")
+            self.assertTrue(info_scene["needs_confirmation"])
+
             runtime = SimpleNamespace(comfy_dir=comfy_dir, output_dir=root / "out", generation_timeout=60.0)
             fake_mgr = MagicMock()
             fake_mgr.settings = SimpleNamespace(endpoint_url="")
             sam_mask_b64 = base64.b64encode(studio_mask_png).decode("ascii")
             geo_glb_b64 = base64.b64encode(b"glTF\x02\x00\x00\x00GEO").decode("ascii")
+            segment_calls: list[dict] = []
 
             def _fake_post(path: str, payload: dict, timeout: float = 600.0):
                 resp = MagicMock()
                 resp.status_code = 200
                 if path == "/v1/vision/segment":
+                    segment_calls.append(payload)
                     resp.json.return_value = {
-                        "results": [{"masks_png_base64": [sam_mask_b64], "bboxes": [], "width": 64, "height": 64}]
+                        "results": [
+                            {"masks_png_base64": [sam_mask_b64], "bboxes": [], "width": 64, "height": 64},
+                            {"masks_png_base64": [], "bboxes": [], "width": 64, "height": 64},
+                            {"masks_png_base64": [], "bboxes": [], "width": 64, "height": 64},
+                        ]
                     }
                 elif path == "/v1/vision/mesh3d":
-                    # Must have received the SAM 3.1 mask even though remove_background=False!
-                    self.assertEqual(payload.get("mask"), sam_mask_b64)
+                    # Must always supply a valid foreground mask for opaque inputs even when remove_background=False
+                    self.assertTrue(payload.get("mask"))
                     self.assertFalse(payload.get("remove_background"))
                     resp.json.return_value = {
                         "type": "done",
@@ -952,44 +1012,74 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
                 return resp
 
             fake_mgr.post_json.side_effect = _fake_post
-            out_glb = root / "out" / "prop.glb"
             with (
                 patch("h3_app.kandinsky3d.supports_local_gpu", return_value=True),
                 patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr),
                 patch("h3_app.gpu_runtime.persist_caches"),
             ):
-                res = k3d_client.image_to_3d(
-                    input_path=src_rgb,
-                    output_path=out_glb,
-                    with_texture=False,
-                    remove_background=False,  # exact args sent by Media Finishing & Soundstage in auto mode!
-                    background_mode="auto",
-                    runtime=runtime,
-                    report=None,
-                )
-            self.assertTrue(out_glb.is_file())
-            self.assertEqual(res["vertices"], 100)
-            fake_mgr.sleep_model.assert_any_call("Comfy-Org/sam3.1")
-
-            # 3) If SAM 3.1 is absent on disk, auto mode still isolates clean studio backgrounds via CPU matte!
-            sam_ckpt.unlink()
-            out_glb2 = root / "out" / "prop2.glb"
-            with (
-                patch("h3_app.kandinsky3d.supports_local_gpu", return_value=True),
-                patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr),
-                patch("h3_app.gpu_runtime.persist_caches"),
-            ):
-                res2 = k3d_client.image_to_3d(
-                    input_path=src_rgb,
-                    output_path=out_glb2,
+                # 1) Baked checkerboard in auto mode uses CPU clean_bg directly — ZERO SAM 3.1 calls!
+                out_glb_check = root / "out" / "check.glb"
+                res_check = k3d_client.image_to_3d(
+                    input_path=src_check,
+                    output_path=out_glb_check,
                     with_texture=False,
                     remove_background=False,
                     background_mode="auto",
                     runtime=runtime,
                     report=None,
                 )
-            self.assertTrue(out_glb2.is_file())
-            self.assertEqual(res2["faces"], 200)
+                self.assertTrue(out_glb_check.is_file())
+                self.assertEqual(res_check["vertices"], 100)
+                self.assertEqual(len(segment_calls), 0)
+
+                # 2) Clean solid studio image in auto mode ALSO uses CPU clean_bg — ZERO SAM 3.1 calls!
+                out_glb_solid = root / "out" / "solid.glb"
+                k3d_client.image_to_3d(
+                    input_path=src_solid,
+                    output_path=out_glb_solid,
+                    with_texture=False,
+                    remove_background=False,
+                    background_mode="auto",
+                    runtime=runtime,
+                    report=None,
+                )
+                self.assertTrue(out_glb_solid.is_file())
+                self.assertEqual(len(segment_calls), 0)
+
+                # 3) Complex textured RGB scene in auto mode invokes SAM 3.1 with multi-category queries!
+                out_glb_scene = root / "out" / "scene.glb"
+                res_scene = k3d_client.image_to_3d(
+                    input_path=src_scene,
+                    output_path=out_glb_scene,
+                    with_texture=False,
+                    remove_background=False,
+                    background_mode="auto",
+                    runtime=runtime,
+                    report=None,
+                )
+                self.assertTrue(out_glb_scene.is_file())
+                self.assertEqual(res_scene["faces"], 200)
+                self.assertEqual(len(segment_calls), 1)
+                queries = segment_calls[0].get("queries") or []
+                self.assertGreaterEqual(len(queries), 2)
+                self.assertIn("person", queries[0]["text"])
+                self.assertIn("anime character", queries[0]["text"])
+                fake_mgr.sleep_model.assert_any_call("Comfy-Org/sam3.1")
+
+                # 4) Explicit sam31_prompt overrides the default multi-category queries
+                out_glb_custom = root / "out" / "scene_custom.glb"
+                k3d_client.image_to_3d(
+                    input_path=src_scene,
+                    output_path=out_glb_custom,
+                    with_texture=False,
+                    remove_background=False,
+                    background_mode="sam31",
+                    sam31_prompt="anime girl",
+                    runtime=runtime,
+                    report=None,
+                )
+                self.assertEqual(len(segment_calls), 2)
+                self.assertEqual(segment_calls[1]["queries"][0]["text"], "anime girl")
 
     def test_sam31_resolve_clip_bpe_path_handles_symlinked_modal_models_volume(self):
         import os
@@ -1022,6 +1112,25 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             with patch.dict(os.environ, {"COMFY_DIR": str(comfy_dir)}, clear=False):
                 resolved2 = _resolve_clip_bpe_path(explicit=None, model_dir=vol_ckpt_dir)
             self.assertEqual(resolved2.resolve(), legacy_file.resolve())
+
+    def test_sam31_multi_query_merge_keeps_full_character_plus_clothing_and_drops_bg_mask(self):
+        # Slot 0 = full character (head y=4..20, body y=20..44, legs y=44..60)
+        # Slot 1 = dress/object only (y=20..44)
+        # Slot 2 = degenerate whole-frame background mask (>96% coverage) -> must be ignored!
+        char_arr = np.zeros((64, 64), dtype=np.uint8)
+        char_arr[4:60, 20:44] = 255
+        dress_arr = np.zeros((64, 64), dtype=np.uint8)
+        dress_arr[20:44, 16:48] = 255  # wider skirt overlapping character body
+        bg_arr = np.full((64, 64), 255, dtype=np.uint8)
+
+        merged_png = k3d_client._merge_sam31_subject_masks([char_arr, dress_arr, bg_arr])
+        self.assertIsNotNone(merged_png)
+        with Image.open(io.BytesIO(merged_png)) as im:
+            m = np.asarray(im.convert("L"))
+        self.assertEqual(int(m[10, 32]), 255)  # head kept!
+        self.assertEqual(int(m[52, 32]), 255)  # legs kept!
+        self.assertEqual(int(m[30, 18]), 255)  # wider overlapping dress kept!
+        self.assertEqual(int(m[0, 0]), 0)      # corner stays background (degenerate bg_arr ignored!)
 
 
 if __name__ == "__main__":

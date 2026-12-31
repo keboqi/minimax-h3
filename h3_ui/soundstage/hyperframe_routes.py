@@ -151,8 +151,9 @@ def compose_model3d_concept_prompt(
     target_idx: int,
     *,
     prompt_override: str = "",
+    image_engine: str = "",
 ) -> str:
-    """Turn a 3D object text prompt into a clean-background isolated reference image prompt."""
+    """Turn a 3D object text prompt into a clean-background or transparent isolated reference prompt."""
     base = str(
         prompt_override
         or (slot.get("description") if isinstance(slot, dict) else "")
@@ -162,17 +163,29 @@ def compose_model3d_concept_prompt(
     ).strip()
     if not base:
         base = f"Hero 3D prop object for shot {target_idx + 1}"
-    clean_frame = (
-        f"Single isolated 3D object reference of {base}. "
-        "Centered full-object view at a slight three-quarter angle, entire object completely visible "
-        "with generous margin around all edges, resting on a completely clean solid uniform neutral "
-        "light-grey studio background, even soft diffused studio lighting, sharp crisp silhouette, "
-        "no background scenery, no extra props, no people holding it, no text, labels or watermarks."
-    )
+    if str(image_engine or "").strip() == "nano_banana":
+        clean_frame = (
+            f"Single isolated 3D subject reference of {base}. "
+            "Centered full-subject view at a slight three-quarter angle, entire subject completely visible "
+            "with generous margin around all edges, isolated on a true empty transparent background "
+            "(do not paint any checkerboard pattern, grid, ground shadow, or backdrop), even soft diffused "
+            "studio lighting, sharp crisp silhouette, no background scenery, no extra props, no text, "
+            "labels or watermarks."
+        )
+    else:
+        clean_frame = (
+            f"Single isolated 3D object reference of {base}. "
+            "Centered full-object view at a slight three-quarter angle, entire object completely visible "
+            "with generous margin around all edges, resting on a completely clean solid uniform neutral "
+            "light-grey studio background, even soft diffused studio lighting, sharp crisp silhouette, "
+            "no checkerboard pattern, no grid, no background scenery, no extra props, no people holding it, "
+            "no text, labels or watermarks."
+        )
     match_style = True if not isinstance(slot, dict) or slot.get("match_style") is None else bool(slot.get("match_style"))
     style_text = str(settings.get("style") or "").strip() if match_style else ""
     if style_text and style_text.casefold() not in base.casefold():
-        return f"{clean_frame}\nRendering style (keep the clean uniform neutral studio background): {style_text}"
+        bg_note = "pure transparent background" if str(image_engine or "").strip() == "nano_banana" else "clean uniform neutral studio background"
+        return f"{clean_frame}\nRendering style (keep the {bg_note}): {style_text}"
     return clean_frame
 
 
@@ -201,6 +214,31 @@ def _prepare_model3d_image_options(export, owner: str, engine: str) -> dict[str,
     return captured
 
 
+def _resolve_shot_media_path(
+    media_file: str,
+    origin: str,
+    *,
+    subdir: str,
+    extensions: frozenset[str],
+    stills_folder: Path,
+    output_dir: Path,
+) -> Path | None:
+    raw = str(media_file or "").strip()
+    if not raw or ".." in Path(raw).parts:
+        return None
+    if origin == "media":
+        base = Path(output_dir).resolve()
+        candidate = (base / raw).resolve()
+    else:
+        base = (Path(stills_folder) / subdir).resolve()
+        candidate = (base / Path(raw).name).resolve()
+    if not candidate.is_relative_to(base):
+        return None
+    if candidate.suffix.lower() not in extensions or not candidate.is_file():
+        return None
+    return candidate
+
+
 def resolve_shot_model3d_path(
     media_file: str,
     origin: str,
@@ -209,20 +247,10 @@ def resolve_shot_model3d_path(
     output_dir: Path,
 ) -> Path | None:
     """Resolve an attached shot 3D GLB file safely within the project's models3d dir or Media output_dir."""
-    raw = str(media_file or "").strip()
-    if not raw or ".." in Path(raw).parts:
-        return None
-    if origin == "media":
-        base = Path(output_dir).resolve()
-        candidate = (base / raw).resolve()
-    else:
-        base = (Path(stills_folder) / "models3d").resolve()
-        candidate = (base / Path(raw).name).resolve()
-    if not candidate.is_relative_to(base):
-        return None
-    if candidate.suffix.lower() not in MODEL3D_EXTENSIONS or not candidate.is_file():
-        return None
-    return candidate
+    return _resolve_shot_media_path(
+        media_file, origin, subdir="models3d", extensions=MODEL3D_EXTENSIONS,
+        stills_folder=stills_folder, output_dir=output_dir,
+    )
 
 
 def _walk_media_files(output_dir: Path, extensions: frozenset[str], *, query: str = "", limit: int = 80) -> list[dict[str, Any]]:
@@ -285,60 +313,15 @@ def resolve_shot_video_path(
     output_dir: Path,
 ) -> Path | None:
     """Resolve an attached shot video file safely within the project's videos dir or Media output_dir."""
-    raw = str(media_file or "").strip()
-    if not raw or ".." in Path(raw).parts:
-        return None
-    if origin == "media":
-        base = Path(output_dir).resolve()
-        candidate = (base / raw).resolve()
-    else:
-        base = (Path(stills_folder) / "videos").resolve()
-        candidate = (base / Path(raw).name).resolve()
-    if not candidate.is_relative_to(base):
-        return None
-    if candidate.suffix.lower() not in VIDEO_EXTENSIONS or not candidate.is_file():
-        return None
-    return candidate
+    return _resolve_shot_media_path(
+        media_file, origin, subdir="videos", extensions=VIDEO_EXTENSIONS,
+        stills_folder=stills_folder, output_dir=output_dir,
+    )
 
 
 def list_media_videos(output_dir: Path, *, query: str = "", limit: int = 80) -> list[dict[str, Any]]:
     """List video clips available in Media (``output_dir``) newest-first."""
-    root = Path(output_dir).resolve()
-    if not root.is_dir():
-        return []
-    needle = query.strip().casefold()
-    found_files: list[tuple[float, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "soundstage_takes"]
-        for fname in filenames:
-            ext = Path(fname).suffix.lower()
-            if ext not in VIDEO_EXTENSIONS:
-                continue
-            path = Path(dirpath) / fname
-            rel = path.relative_to(root).as_posix()
-            if needle and needle not in rel.casefold():
-                continue
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
-                continue
-            found_files.append((mtime, path))
-    found_files.sort(key=lambda item: item[0], reverse=True)
-    items = []
-    for mtime, path in found_files[:max(1, min(limit, 200))]:
-        rel = path.relative_to(root).as_posix()
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = 0
-        items.append({
-            "name": path.name,
-            "rel_path": rel,
-            "size": size,
-            "mtime": mtime,
-            "ext": path.suffix.lower().lstrip("."),
-        })
-    return items
+    return _walk_media_files(output_dir, VIDEO_EXTENSIONS, query=query, limit=limit)
 
 
 def _find_shot_in_plan(plan: dict, shot_id: str | None = None, index: int | None = None) -> tuple[int, dict]:
@@ -1360,18 +1343,119 @@ def install_hyperframe_routes(
             await file.close()
             tmp_path.unlink(missing_ok=True)
 
+    def _resolve_model3d_source_image(
+        source_kind: str,
+        *,
+        m_slot: dict[str, Any],
+        row: dict[str, Any],
+        idx: int,
+        media_rel: str,
+        audio: Path,
+        root: Path,
+        folder: Path,
+    ) -> tuple[Path, dict[str, Any] | None]:
+        """Resolve an existing `concept`, `media_image`, or `shot_still` image for 3D generation/prep."""
+        if source_kind == "concept":
+            c_path = resolve_shot_model3d_concept_path(m_slot.get("concept_image") or "", stills_folder=folder)
+            if c_path is None:
+                raise H3Error("Generate a concept image first (Step 1) before building 3D or converting to RGBA.")
+            return c_path, None
+        if source_kind == "media_image":
+            rel = str(media_rel or "").strip()
+            if not rel or ".." in Path(rel).parts:
+                raise H3Error("Choose an image from Media Library first.")
+            cand = (root / rel).resolve()
+            if not cand.is_relative_to(root) or cand.suffix.lower() not in IMAGE_SOURCE_EXTENSIONS or not cand.is_file():
+                raise H3Error("The chosen Media image could not be found.")
+            return cand, None
+        if source_kind == "shot_still":
+            record = visuals.read_stills(audio, root)
+            shot_id = row.get("id") or f"shot_{idx + 1}"
+            matched = None
+            if record:
+                matched = next((item for item in (record.get("shots") or []) if item.get("shot_id") == shot_id), None)
+                if matched is None and 0 <= idx < len(record.get("shots") or []):
+                    matched = record["shots"][idx]
+            if not matched or not matched.get("image"):
+                raise H3Error(
+                    f"Shot {idx + 1} has no illustrated still yet. Generate from text, draw the shot first, or pick an image from Media Library."
+                )
+            cand = (folder / str(matched["image"])).resolve()
+            if not cand.is_file():
+                raise H3Error(f"Shot {idx + 1}'s still image is missing on disk.")
+            return cand, matched
+        raise H3Error("Choose a valid 3D source (concept, shot_still, or media_image).")
+
+    def _run_model3d_concept_image(
+        run: PageRun,
+        *,
+        owner: str,
+        session,
+        idx: int,
+        row: dict[str, Any],
+        m_slot: dict[str, Any],
+        settings: dict[str, Any],
+        img_engine: str,
+        img_engine_label: str,
+        prompt_override: str,
+        models_dir: Path,
+        safe_id: str,
+        token: str,
+        status_prefix: str,
+    ) -> tuple[Path | None, str]:
+        """Generate a clean/transparent concept image and copy it into `models_dir`."""
+        concept_prompt = compose_model3d_concept_prompt(
+            m_slot, row, settings, idx, prompt_override=prompt_override, image_engine=img_engine,
+        )
+        img_options = _prepare_model3d_image_options(export, owner, img_engine)
+        run.status = f"{status_prefix} · Generating clean concept image with {img_engine_label}…"
+        run.revision += 1
+        generated_path: list[Path | None] = [None]
+
+        def run_img():
+            last_msg = "No image returned."
+            for img_result, img_msg in export.controller.generate(
+                img_engine, "Text to image", concept_prompt, [], img_options
+            ):
+                if run.stop_requested:
+                    return
+                msg_text = str(img_msg or "")
+                if msg_text.startswith("Error:"):
+                    raise H3Error(f"3D concept image failed ({img_engine_label}): {msg_text}")
+                if msg_text:
+                    last_msg = msg_text
+                    run.status = f"{status_prefix} ({img_engine_label}) · {msg_text.splitlines()[0]}"
+                    run.revision += 1
+                if img_result:
+                    picked_out = img_result[0] if isinstance(img_result, list) else img_result
+                    if picked_out:
+                        generated_path[0] = Path(str(picked_out))
+                yield run.status
+            if generated_path[0] is None or not generated_path[0].is_file():
+                raise H3Error(f"3D concept image failed ({img_engine_label}): {last_msg}")
+
+        cb = owned_generation(run_img, "drama3_visuals")
+        try:
+            for _ in run_job(run, owner, session, "drama3_visuals", [], cb):
+                if run.stop_requested:
+                    return None, ""
+        finally:
+            run.job_id = None
+        if run.stop_requested or generated_path[0] is None:
+            return None, ""
+        raw_concept = generated_path[0]
+        concept_ext = raw_concept.suffix.lower() if raw_concept.suffix.lower() in IMAGE_SOURCE_EXTENSIONS else ".png"
+        concept_name = f"{safe_id}-{token}-concept{concept_ext}"
+        concept_copy = models_dir / concept_name
+        copyfile(raw_concept, concept_copy)
+        return concept_copy, concept_name
+
     @app.post(f"{api}/project/video/slot-model3d/generate", include_in_schema=False)
     @guarded
     def generate_slot_model3d(name: str, request: Request, body: dict = Body(default={})):
-        """Generate a 3D GLB object via Kandinsky3D.
+        """Generate a 3D GLB object via Kandinsky3D (`text`, `concept`, `shot_still`, or `media_image`)."""
+        from h3_app import kandinsky3d
 
-        Supported ``source_kind`` modes:
-        - ``"text"`` (default): Generates a clean-background isolated reference image first using the
-          selected 3D image model (defaults to Soundstage's draw-shots image model when unset), then
-          converts that clean image into a 3D GLB with Kandinsky3D.
-        - ``"shot_still"``: Reuses the shot's illustrated still (optionally masked by a SAM 3.1 region).
-        - ``"media_image"``: Reuses an existing raster image from Media Library.
-        """
         owner = owner_of(request)
         if not has_gpu():
             raise H3Error(
@@ -1390,10 +1474,7 @@ def install_hyperframe_routes(
                 raise H3Error("Plan shots first.")
             rows = saved["plan"].get("shots") or []
             if all_enabled:
-                targets = [
-                    i for i, r in enumerate(rows)
-                    if isinstance(r.get("model3d"), dict) and r["model3d"].get("enabled")
-                ]
+                targets = [i for i, r in enumerate(rows) if isinstance(r.get("model3d"), dict) and r["model3d"].get("enabled")]
                 if not targets:
                     raise H3Error("Enable at least one shot 3D object slot before generating 3D objects.")
             elif all_planned:
@@ -1403,12 +1484,7 @@ def install_hyperframe_routes(
             elif isinstance(only, list) and only:
                 targets = [_find_shot_in_plan(saved["plan"], index=int(item))[0] for item in only]
             else:
-                idx, _row = _find_shot_in_plan(
-                    saved["plan"],
-                    shot_id=body.get("shot_id"),
-                    index=body.get("index"),
-                )
-                targets = [idx]
+                targets = [_find_shot_in_plan(saved["plan"], shot_id=body.get("shot_id"), index=body.get("index"))[0]]
             from .production_tools import unlocked
             targets = unlocked(rows, project(name)[0], targets, body.get("shot_ids"))
             if not targets:
@@ -1418,63 +1494,43 @@ def install_hyperframe_routes(
             root = Path(runtime.output_dir).resolve()
             folder = visuals.stills_dir(audio, root)
             source_kind = str(body.get("source_kind") or "text").strip().lower()
-            if source_kind not in ("text", "shot_still", "media_image"):
-                raise H3Error("Choose a valid 3D generation source (text, shot_still, or media_image).")
+            if source_kind not in ("text", "concept", "shot_still", "media_image"):
+                raise H3Error("Choose a valid 3D generation source (text, concept, shot_still, or media_image).")
+            k3d_opts = kandinsky3d.parse_kandinsky3d_options(body, strict=False)
             with_texture_override = body.get("with_texture")
-            max_faces = max(2000, min(250000, int(body.get("max_faces") or 50000)))
-            bg_mode = str(body.get("background_mode") or "auto").strip().lower()
-            if bg_mode not in ("auto", "sam31", "alpha", "rmbg"):
-                bg_mode = "auto"
+            max_faces = k3d_opts["max_faces"]
+            bg_mode = k3d_opts["background_mode"]
+            sam31_prompt_override = k3d_opts["sam31_prompt"]
+            bg_tolerance = k3d_opts["bg_tolerance"]
             seed = int(body.get("seed") if body.get("seed") not in (None, "") else -1)
             region_id = str(body.get("region_id") or "").strip()
             requested_engine = str(body.get("image_engine") or "").strip()
             prompt_override = str(body.get("prompt") or body.get("description") or "").strip()
             match_style_override = body.get("match_style")
+            media_rel = str(body.get("media_image") or "").strip()
 
             # Validate upfront before claiming background run
-            validated_media_image: Path | None = None
-            if source_kind == "media_image":
-                rel = str(body.get("media_image") or "").strip()
-                if not rel or ".." in Path(rel).parts:
-                    raise H3Error("Choose an image from Media Library first.")
-                cand = (root / rel).resolve()
-                if not cand.is_relative_to(root) or cand.suffix.lower() not in IMAGE_SOURCE_EXTENSIONS or not cand.is_file():
-                    raise H3Error("The chosen Media image could not be found.")
-                validated_media_image = cand
-            elif source_kind == "text":
+            first_idx = targets[0]
+            first_row = rows[first_idx]
+            first_slot = normalize_model3d_slot(first_row.get("model3d")) or {}
+            if source_kind == "text":
                 if not hasattr(export.controller, "generate") or not callable(export.controller.generate):
                     raise H3Error(
                         "Text-to-3D image generation isn't configured here. Select a .glb from Media, upload one, "
                         "or convert an existing image."
                     )
-                # Validate engine choice for the first target now so unknown engines fail synchronously.
-                first_row = rows[targets[0]]
-                first_slot = normalize_model3d_slot(first_row.get("model3d"))
                 resolve_model3d_image_engine(first_slot, settings, export.engines, requested=requested_engine)
-            elif source_kind == "shot_still":
-                record = visuals.read_stills(audio, root)
-                first_row = rows[targets[0]]
-                first_id = first_row.get("id") or f"shot_{targets[0] + 1}"
-                matched = None
-                if record:
-                    for item in record.get("shots") or []:
-                        if item.get("shot_id") == first_id:
-                            matched = item
-                            break
-                    if matched is None and 0 <= targets[0] < len(record.get("shots") or []):
-                        matched = record["shots"][targets[0]]
-                if not matched or not matched.get("image") or not (folder / str(matched["image"])).is_file():
-                    raise H3Error(
-                        "This shot has no illustrated still yet. Generate from text, draw the shot first, or pick an image from Media Library."
-                    )
+            else:
+                _resolve_model3d_source_image(
+                    source_kind, m_slot=first_slot, row=first_row, idx=first_idx,
+                    media_rel=media_rel, audio=audio, root=root, folder=folder,
+                )
 
             session = session_of(request)
             models_dir = folder / "models3d"
             models_dir.mkdir(parents=True, exist_ok=True)
 
             def work(run: PageRun):
-                import base64
-                from h3_app import kandinsky3d
                 from h3_app.hosted_image import API_IMAGE_ENGINES
                 from h3_app.provenance import write_snapshot
                 from h3_models import resolve_hf_token
@@ -1503,9 +1559,7 @@ def install_hyperframe_routes(
                     token = uuid.uuid4().hex[:8]
                     step_prefix = f"3D {pos}/{len(targets)} · Shot {target_idx + 1}"
 
-                    source_image: Path | None = None
                     mask_path: Path | None = None
-                    source_label = ""
                     concept_name = ""
                     used_img_engine = ""
                     need_offload = False
@@ -1515,87 +1569,32 @@ def install_hyperframe_routes(
                             m_slot, settings, export.engines, requested=requested_engine,
                         )
                         used_img_engine = img_engine
-                        concept_prompt = compose_model3d_concept_prompt(
-                            m_slot,
-                            row,
-                            settings,
-                            target_idx,
+                        source_image, concept_name = _run_model3d_concept_image(
+                            run, owner=owner, session=session, idx=target_idx, row=row, m_slot=m_slot,
+                            settings=settings, img_engine=img_engine, img_engine_label=img_engine_label,
                             prompt_override=prompt_override if len(targets) == 1 else "",
+                            models_dir=models_dir, safe_id=safe_id, token=token, status_prefix=f"{step_prefix} (1/2)",
                         )
-                        img_options = _prepare_model3d_image_options(export, owner, img_engine)
-                        run.status = f"{step_prefix} (1/2) · Generating clean concept image with {img_engine_label}…"
-                        run.revision += 1
-                        generated_image_path: list[Path | None] = [None]
-
-                        def run_concept_image():
-                            last_msg = "No image returned."
-                            for img_result, img_msg in export.controller.generate(
-                                img_engine, "Text to image", concept_prompt, [], img_options
-                            ):
-                                if run.stop_requested:
-                                    return
-                                msg_text = str(img_msg or "")
-                                if msg_text.startswith("Error:"):
-                                    raise H3Error(f"3D concept image generation failed ({img_engine_label}): {msg_text}")
-                                if msg_text:
-                                    last_msg = msg_text
-                                    run.status = f"{step_prefix} (1/2 · {img_engine_label}) · {msg_text.splitlines()[0]}"
-                                    run.revision += 1
-                                if img_result:
-                                    picked_out = img_result[0] if isinstance(img_result, list) else img_result
-                                    if picked_out:
-                                        generated_image_path[0] = Path(str(picked_out))
-                                yield run.status
-                            if generated_image_path[0] is None or not generated_image_path[0].is_file():
-                                raise H3Error(f"3D concept image generation failed ({img_engine_label}): {last_msg}")
-
-                        img_callback = owned_generation(run_concept_image, "drama3_visuals")
-                        try:
-                            for _ in run_job(run, owner, session, "drama3_visuals", [], img_callback):
-                                if run.stop_requested:
-                                    return
-                        finally:
-                            run.job_id = None
-                        if run.stop_requested or generated_image_path[0] is None:
+                        if source_image is None:
                             return
-                        raw_concept = generated_image_path[0]
-                        concept_ext = raw_concept.suffix.lower() if raw_concept.suffix.lower() in IMAGE_SOURCE_EXTENSIONS else ".png"
-                        concept_name = f"{safe_id}-{token}-concept{concept_ext}"
-                        concept_copy = models_dir / concept_name
-                        copyfile(raw_concept, concept_copy)
-                        source_image = concept_copy
-                        source_label = concept_name
                         need_offload = img_engine not in API_IMAGE_ENGINES
-                    elif source_kind == "media_image":
-                        source_image = validated_media_image
-                        source_label = validated_media_image.name if validated_media_image is not None else ""
                     else:
-                        record = visuals.read_stills(audio, root)
-                        matched = None
-                        if record:
-                            for item in record.get("shots") or []:
-                                if item.get("shot_id") == shot_id:
-                                    matched = item
-                                    break
-                            if matched is None and 0 <= target_idx < len(record.get("shots") or []):
-                                matched = record["shots"][target_idx]
-                        if not matched or not matched.get("image"):
-                            raise H3Error(f"Shot {target_idx + 1} has no illustrated still yet.")
-                        cand = (folder / str(matched["image"])).resolve()
-                        if not cand.is_file():
-                            raise H3Error(f"Shot {target_idx + 1}'s still image is missing on disk.")
-                        source_image = cand
-                        source_label = cand.name
-                        if region_id:
+                        source_image, matched_still = _resolve_model3d_source_image(
+                            source_kind, m_slot=m_slot, row=row, idx=target_idx,
+                            media_rel=media_rel, audio=audio, root=root, folder=folder,
+                        )
+                        if source_kind == "concept":
+                            concept_name = source_image.name
+                        elif source_kind == "shot_still" and region_id and matched_still:
                             from . import effects_pass
 
-                            reg_file = folder / "masks" / f"{Path(matched['image']).stem}_{region_id}.png"
+                            reg_file = folder / "masks" / f"{Path(matched_still['image']).stem}_{region_id}.png"
                             if reg_file.is_file():
                                 mask_path = reg_file
                             else:
                                 try:
                                     inv = effects_pass.inventory(
-                                        audio, root, [{"index": target_idx, "shot_id": shot_id, "image_file": matched["image"], "beat": row.get("beat", "")}],
+                                        audio, root, [{"index": target_idx, "shot_id": shot_id, "image_file": matched_still["image"], "beat": row.get("beat", "")}],
                                         [], project(name)[0], read_only=True,
                                     )
                                     for entry in inv:
@@ -1608,8 +1607,9 @@ def install_hyperframe_routes(
                                 except Exception:
                                     pass
 
-                    if run.stop_requested or source_image is None:
+                    if run.stop_requested:
                         return
+                    source_label = source_image.name
                     stored_name = f"{safe_id}-{token}.glb"
                     target_glb = models_dir / stored_name
                     reply_holder: dict[str, Any] = {}
@@ -1620,7 +1620,7 @@ def install_hyperframe_routes(
                             run.status = f"{step_prefix} {stage_tag}{msg}"
                             run.revision += 1
 
-                        res = kandinsky3d.image_to_3d(
+                        reply_holder["reply"] = kandinsky3d.image_to_3d(
                             input_path=source_image,
                             output_path=target_glb,
                             with_texture=with_texture,
@@ -1628,6 +1628,8 @@ def install_hyperframe_routes(
                             mask_path=mask_path,
                             remove_background=(bg_mode == "rmbg"),
                             background_mode=bg_mode,
+                            sam31_prompt=sam31_prompt_override,
+                            bg_tolerance=bg_tolerance,
                             seed=seed,
                             render_preview=True,
                             force_offload=need_offload,
@@ -1635,7 +1637,6 @@ def install_hyperframe_routes(
                             hf_token=resolve_hf_token(),
                             report=on_progress,
                         )
-                        reply_holder["reply"] = res
                         yield f"Generated 3D model for Shot {target_idx + 1}"
 
                     callback = owned_generation(run_k3d, "drama3_visuals")
@@ -1654,12 +1655,7 @@ def install_hyperframe_routes(
                     media_copy = media_dir / f"kandinsky3d_{safe_id}_{token}.glb"
                     copyfile(target_glb, media_copy)
                     reply = reply_holder.get("reply") or {}
-                    preview_b64 = str(reply.get("preview_png_base64") or "").strip()
-                    if preview_b64:
-                        try:
-                            media_copy.with_name(f"{media_copy.name}.preview").write_bytes(base64.b64decode(preview_b64))
-                        except (OSError, ValueError):
-                            pass
+                    kandinsky3d.write_preview_sidecar(media_copy, reply.get("preview_png_base64"))
                     try:
                         write_snapshot(media_copy, {
                             "family": "Kandinsky3D",
@@ -1722,3 +1718,135 @@ def install_hyperframe_routes(
             )
             runs.start(run, work)
         return {"video_run": run.public(None)}
+
+    @app.post(f"{api}/project/video/slot-model3d/concept", include_in_schema=False)
+    @guarded
+    def generate_slot_model3d_concept(name: str, request: Request, body: dict = Body(default={})):
+        """Step 1 of guided Text-to-3D: generate and inspect the clean concept image before running Kandinsky3D."""
+        from h3_app.hosted_image import API_IMAGE_ENGINES
+
+        owner = owner_of(request)
+        with runs.lock:
+            check_available(owner, name)
+            _, audio, mix_settings, settings = mix_of(name, strict=True)
+            saved = visuals.read_plan(audio, settings["limit"])
+            if saved is None:
+                raise H3Error("Plan shots first.")
+            idx, row = _find_shot_in_plan(saved["plan"], shot_id=body.get("shot_id"), index=body.get("index"))
+            if not hasattr(export.controller, "generate") or not callable(export.controller.generate):
+                raise H3Error("Image generation isn't configured here.")
+            dur = _shot_duration(saved, mix_settings, settings, idx)
+            m_slot = normalize_model3d_slot(row.get("model3d"), shot_duration=dur) or {}
+            requested_engine = str(body.get("image_engine") or "").strip()
+            img_engine, img_engine_label = resolve_model3d_image_engine(
+                m_slot, settings, export.engines, requested=requested_engine,
+            )
+            if not has_gpu() and img_engine not in API_IMAGE_ENGINES:
+                raise H3Error(
+                    f"Generating a concept image with {img_engine_label} needs the GPU in Studio. "
+                    "Switch to an API image model (e.g. Nano Banana / GPT Image) or select an existing image."
+                )
+            prompt_override = str(body.get("prompt") or body.get("description") or "").strip()
+            match_style_override = body.get("match_style")
+            if match_style_override is not None:
+                m_slot = {**m_slot, "match_style": bool(match_style_override)}
+            runtime = export.deps.runtime_config()
+            models_dir = visuals.stills_dir(audio, Path(runtime.output_dir).resolve()) / "models3d"
+            models_dir.mkdir(parents=True, exist_ok=True)
+            shot_id = row.get("id") or f"shot_{idx + 1}"
+            safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{idx + 1}"
+            session = session_of(request)
+            guard = PublicationGuard.capture(store.soundstage_project(name)[0], shot_row=row, shot_id=shot_id)
+
+            def work(run: PageRun):
+                from h3_app import kandinsky3d
+
+                concept_copy, concept_name = _run_model3d_concept_image(
+                    run, owner=owner, session=session, idx=idx, row=row, m_slot=m_slot,
+                    settings=settings, img_engine=img_engine, img_engine_label=img_engine_label,
+                    prompt_override=prompt_override, models_dir=models_dir, safe_id=safe_id,
+                    token=uuid.uuid4().hex[:8], status_prefix=f"Shot {idx + 1}",
+                )
+                if concept_copy is None:
+                    return
+                info = kandinsky3d.inspect_conditioning_source(concept_copy)
+                with project_lock(name):
+                    latest_saved = visuals.read_plan(audio, settings["limit"]) or saved
+                    m3d_patch: dict[str, Any] = {"enabled": True, "concept_image": concept_name}
+                    if requested_engine:
+                        m3d_patch["image_engine"] = requested_engine
+                    if prompt_override:
+                        m3d_patch["description"] = prompt_override
+                    if match_style_override is not None:
+                        m3d_patch["match_style"] = bool(match_style_override)
+                    ok, cur_idx, _reason = guard.can_publish_shot(latest_saved["plan"], fallback_index=idx)
+                    if ok and cur_idx is not None:
+                        new_plan = edit_shot(latest_saved["plan"], cur_idx, model3d=m3d_patch)
+                        save_project_plan(store, name, audio, latest_saved["style"], latest_saved["limit"], new_plan, runtime=export.deps.runtime_config)
+                run.message = f"Concept image ready for Shot {idx + 1}: {info['summary']}"
+                run.status = run.message
+                run.revision += 1
+
+            run = PageRun(owner, name, MODEL3D_SLOT_RUN)
+            run.status = f"Generating 3D concept image for Shot {idx + 1} with {img_engine_label}…"
+            runs.start(run, work)
+        return {"video_run": run.public(None)}
+
+    @app.post(f"{api}/project/video/slot-model3d/prepare", include_in_schema=False)
+    @guarded
+    def prepare_slot_model3d_cutout(name: str, request: Request, body: dict = Body(default={})):
+        """Inspect, preview, or convert a shot's 3D source image into a clean transparent RGBA PNG."""
+        import base64
+        from h3_app import kandinsky3d
+
+        owner = owner_of(request)
+        _, audio, mix_settings, settings = mix_of(name, strict=True)
+        saved = visuals.read_plan(audio, settings["limit"])
+        if saved is None:
+            raise H3Error("Plan shots first.")
+        idx, row = _find_shot_in_plan(saved["plan"], shot_id=body.get("shot_id"), index=body.get("index"))
+        runtime = export.deps.runtime_config()
+        root = Path(runtime.output_dir).resolve()
+        folder = visuals.stills_dir(audio, root)
+        dur = _shot_duration(saved, mix_settings, settings, idx)
+        m_slot = normalize_model3d_slot(row.get("model3d"), shot_duration=dur) or {}
+        source_kind = str(body.get("source_kind") or "concept").strip().lower()
+        source_image, _ = _resolve_model3d_source_image(
+            source_kind, m_slot=m_slot, row=row, idx=idx,
+            media_rel=str(body.get("media_image") or ""), audio=audio, root=root, folder=folder,
+        )
+        if bool(body.get("inspect_only")):
+            return kandinsky3d.inspect_conditioning_source(source_image)
+
+        opts = kandinsky3d.parse_kandinsky3d_options(body, strict=False)
+        res = kandinsky3d.preview_conditioning_cutout(
+            input_path=source_image,
+            background_mode=opts["background_mode"],
+            sam31_prompt=opts["sam31_prompt"],
+            bg_tolerance=opts["bg_tolerance"],
+            runtime=runtime,
+        )
+        rgba_bytes = res["rgba_png_bytes"]
+        out: dict[str, Any] = {
+            "method_used": res["method_used"],
+            "fg_coverage": res["fg_coverage"],
+            "warning": res["warning"],
+            "preview_data_url": "data:image/png;base64," + base64.b64encode(rgba_bytes).decode("ascii"),
+        }
+        if bool(body.get("apply_to_concept")):
+            shot_id = row.get("id") or f"shot_{idx + 1}"
+            safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{idx + 1}"
+            models_dir = folder / "models3d"
+            models_dir.mkdir(parents=True, exist_ok=True)
+            rgba_name = f"{safe_id}-{uuid.uuid4().hex[:8]}-concept.png"
+            (models_dir / rgba_name).write_bytes(rgba_bytes)
+            with project_lock(name):
+                latest_saved = visuals.read_plan(audio, settings["limit"]) or saved
+                new_plan = edit_shot(latest_saved["plan"], idx, model3d={"enabled": True, "concept_image": rgba_name})
+                save_project_plan(store, name, audio, latest_saved["style"], latest_saved["limit"], new_plan, runtime=export.deps.runtime_config)
+            out.update(payload(owner, name))
+            out["message"] = (
+                f"Converted Shot {idx + 1} concept image to clean transparent RGBA "
+                f"({res['method_used']}, {int(round(res['fg_coverage'] * 100))}% foreground)."
+            )
+        return out

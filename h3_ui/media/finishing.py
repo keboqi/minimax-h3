@@ -26,11 +26,6 @@ from h3_app.catalog import (
     INPUT_IMAGE_KANDINSKY_SCALES,
     INPUT_IMAGE_UPSCALE_SLOTS,
     KANDINSKY3D_3D,
-    KANDINSKY3D_BACKGROUND_MODES,
-    KANDINSKY3D_DEFAULT_BACKGROUND_MODE,
-    KANDINSKY3D_DEFAULT_MAX_FACES,
-    KANDINSKY3D_MAX_FACES,
-    KANDINSKY3D_MIN_FACES,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     KANDINSKY_IMAGESR_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
@@ -480,30 +475,26 @@ class MediaFinishingMixin:
                 )
                 return
             if option == KANDINSKY3D_3D:
-                import base64
                 import tempfile
+                from h3_app import kandinsky3d
 
                 if self.services.run_kandinsky3d is None:
                     raise H3Error("Kandinsky3D worker is not configured.")
-                cfg: dict[str, Any] = {}
+                raw_cfg: dict[str, Any] = {}
                 if str(layer_settings or "").strip().startswith("{"):
                     try:
                         parsed_cfg = json.loads(layer_settings)
                         if isinstance(parsed_cfg, dict):
-                            cfg = parsed_cfg
+                            raw_cfg = parsed_cfg
                     except (TypeError, ValueError):
-                        cfg = {}
-                with_texture = bool(cfg.get("with_texture", True))
-                try:
-                    max_faces = int(cfg.get("max_faces", KANDINSKY3D_DEFAULT_MAX_FACES))
-                except (TypeError, ValueError):
-                    max_faces = KANDINSKY3D_DEFAULT_MAX_FACES
-                max_faces = max(KANDINSKY3D_MIN_FACES, min(KANDINSKY3D_MAX_FACES, max_faces))
-                bg_mode = str(cfg.get("background_mode") or KANDINSKY3D_DEFAULT_BACKGROUND_MODE).strip().lower()
-                if bg_mode not in KANDINSKY3D_BACKGROUND_MODES:
-                    bg_mode = KANDINSKY3D_DEFAULT_BACKGROUND_MODE
-                raw_layer_id = cfg.get("layer_id")
-                layer_id = int(raw_layer_id) if raw_layer_id not in (None, "") else None
+                        pass
+                opts = kandinsky3d.parse_kandinsky3d_options(raw_cfg, strict=False)
+                with_texture = opts["with_texture"]
+                max_faces = opts["max_faces"]
+                bg_mode = opts["background_mode"]
+                sam31_prompt = opts["sam31_prompt"]
+                bg_tolerance = opts["bg_tolerance"]
+                layer_id = opts["layer_id"]
                 actual_seed = int(seed)
                 if actual_seed < 0:
                     actual_seed = random.randrange(0, 2**31 - 1)
@@ -535,14 +526,7 @@ class MediaFinishingMixin:
                 result = output_dir / f"kandinsky3d_{output_token}.glb"
 
                 runner = self.services.run_kandinsky3d
-                target_fn = getattr(runner, "side_effect", None)
-                inspect_target = target_fn if callable(target_fn) else runner
-                try:
-                    params = inspect.signature(inspect_target).parameters
-                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                except (TypeError, ValueError):
-                    params, has_varkw = {}, False
-
+                progress_queue: queue.Queue[str] = queue.Queue()
                 run_kwargs: dict[str, Any] = {
                     "input_path": effective_source,
                     "output_path": result,
@@ -553,10 +537,12 @@ class MediaFinishingMixin:
                     "seed": actual_seed,
                     "render_preview": True,
                     "force_offload": bool(force_offload),
+                    "report": lambda msg: progress_queue.put(str(msg)),
                 }
-                progress_queue: queue.Queue[str] = queue.Queue()
-                if has_varkw or "report" in params:
-                    run_kwargs["report"] = lambda msg: progress_queue.put(str(msg))
+                if sam31_prompt:
+                    run_kwargs["sam31_prompt"] = sam31_prompt
+                if bg_tolerance is not None:
+                    run_kwargs["bg_tolerance"] = bg_tolerance
 
                 outcome: dict[str, Any] = {}
                 ctx = contextvars.copy_context()
@@ -592,12 +578,7 @@ class MediaFinishingMixin:
                     if temp_layer_file is not None:
                         temp_layer_file.unlink(missing_ok=True)
 
-                preview_b64 = str((reply or {}).get("preview_png_base64") or "").strip()
-                if preview_b64:
-                    try:
-                        result.with_name(f"{result.name}.preview").write_bytes(base64.b64decode(preview_b64))
-                    except (OSError, ValueError):
-                        pass
+                kandinsky3d.write_preview_sidecar(result, (reply or {}).get("preview_png_base64"))
 
                 settings_meta: dict[str, Any] = {
                     "source": source_label,

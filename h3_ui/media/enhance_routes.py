@@ -15,14 +15,9 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import Response
 
 import h3_models as models
-from h3_app import catalog, media_review
+from h3_app import catalog, kandinsky3d, media_review
 from h3_app.catalog import (
     KANDINSKY3D_3D,
-    KANDINSKY3D_BACKGROUND_MODES,
-    KANDINSKY3D_DEFAULT_BACKGROUND_MODE,
-    KANDINSKY3D_DEFAULT_MAX_FACES,
-    KANDINSKY3D_MAX_FACES,
-    KANDINSKY3D_MIN_FACES,
     LAYER_DECOMPOSITION,
     UNLIMITED_SVG,
 )
@@ -305,30 +300,15 @@ def install_media_work_routes(
             )
             prompt_value = f"{temperature:g}"
         if method == KANDINSKY3D_3D:
-            with_texture = bool(body.get("with_texture", True))
-            try:
-                max_faces = int(body.get("max_faces", KANDINSKY3D_DEFAULT_MAX_FACES))
-            except (TypeError, ValueError) as exc:
-                raise H3Error("Max faces must be a whole number.") from exc
-            if not KANDINSKY3D_MIN_FACES <= max_faces <= KANDINSKY3D_MAX_FACES:
-                raise H3Error(f"Max faces must be between {KANDINSKY3D_MIN_FACES:,} and {KANDINSKY3D_MAX_FACES:,}.")
-            bg_mode = str(body.get("background_mode") or KANDINSKY3D_DEFAULT_BACKGROUND_MODE).strip().lower()
-            if bg_mode not in KANDINSKY3D_BACKGROUND_MODES:
-                raise H3Error("Choose a valid foreground masking mode (auto, sam31, alpha, or rmbg).")
+            opts = kandinsky3d.parse_kandinsky3d_options(body, strict=True)
             k3d_payload: dict[str, Any] = {
-                "with_texture": with_texture,
-                "max_faces": max_faces,
-                "background_mode": bg_mode,
+                "with_texture": opts["with_texture"],
+                "max_faces": opts["max_faces"],
+                "background_mode": opts["background_mode"],
             }
-            raw_layer_id = body.get("layer_id")
-            if raw_layer_id not in (None, ""):
-                try:
-                    layer_id = int(raw_layer_id)
-                except (TypeError, ValueError) as exc:
-                    raise H3Error("Layer ID must be a whole number.") from exc
-                if layer_id < 0:
-                    raise H3Error("Layer ID must be non-negative.")
-                k3d_payload["layer_id"] = layer_id
+            for opt_key in ("sam31_prompt", "bg_tolerance", "layer_id"):
+                if opts[opt_key] not in (None, ""):
+                    k3d_payload[opt_key] = opts[opt_key]
             prompt_value = json.dumps(k3d_payload)
         settings = [method, seed,
                   choice(body.get("seedvr2_model"), models.SEEDVR2_MODEL_CHOICES, "SeedVR2 model",
@@ -533,6 +513,87 @@ def install_media_work_routes(
                 key=str(body.get("gemini_api_key") or ""),
             )
         return {"comparison": comparison, "path_a": str(file_a), "path_b": str(file_b)}
+
+    @app.get(f"{API}/kandinsky3d/inspect", include_in_schema=False)
+    @guarded
+    def inspect_kandinsky3d_source(request: Request, path: str):
+        """Inspect whether an image is RGBA-ready, has a clean/checkerboard backdrop, or needs SAM 3.1."""
+        owner_of(request)
+        image = pages.managed(str(path or ""), "Image").resolve()
+        if image.suffix.lower() in catalog.MODEL_3D_EXTENSIONS:
+            raise H3Error("Selected item is already a 3D GLB model.")
+        return {"path": str(image), **kandinsky3d.inspect_conditioning_source(image)}
+
+    @app.post(f"{API}/kandinsky3d/prepare", include_in_schema=False)
+    @guarded
+    def prepare_kandinsky3d_cutout(request: Request, body: dict = Body(...)):
+        """Preview or save the exact isolated transparent RGBA cutout before running Kandinsky3D."""
+        import base64
+        from h3_app.media_catalog import get_media_catalog
+        from h3_app.provenance import write_snapshot
+
+        owner_of(request)
+        image = pages.managed(str(body.get("path") or ""), "Image").resolve()
+        if image.suffix.lower() in catalog.MODEL_3D_EXTENSIONS:
+            raise H3Error("Selected item is already a 3D GLB model.")
+        opts = kandinsky3d.parse_kandinsky3d_options(body, strict=True)
+        bg_mode, sam31_prompt, bg_tol = opts["background_mode"], opts["sam31_prompt"], opts["bg_tolerance"]
+
+        media_catalog = getattr(services.index(), "catalog", None) or get_media_catalog()
+        runtime = media_catalog.runtime() if media_catalog is not None else None
+        result = kandinsky3d.preview_conditioning_cutout(
+            input_path=image,
+            background_mode=bg_mode,
+            sam31_prompt=sam31_prompt,
+            bg_tolerance=bg_tol,
+            runtime=runtime,
+        )
+        rgba_bytes = result["rgba_png_bytes"]
+        payload: dict[str, Any] = {
+            "path": str(image),
+            "method_used": result["method_used"],
+            "fg_coverage": result["fg_coverage"],
+            "warning": result["warning"],
+            "preview_data_url": "data:image/png;base64," + base64.b64encode(rgba_bytes).decode("ascii"),
+        }
+        if bool(body.get("save_to_media")):
+            filename = f"{image.stem}_rgba_{uuid.uuid4().hex[:8]}.png"
+            if runtime is not None:
+                out_dir = (Path(runtime.output_dir) / "h3" / "kandinsky3d_cutouts").resolve()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                saved_path = out_dir / filename
+                saved_path.write_bytes(rgba_bytes)
+                write_snapshot(saved_path, {
+                    "family": "Kandinsky3D Cutout",
+                    "source_asset_ids": [uuid.uuid5(uuid.NAMESPACE_URL, image.as_uri()).hex],
+                    "settings": {
+                        "source": image.name,
+                        "method": f"Clean RGBA Cutout ({result['method_used']})",
+                        "background_mode": bg_mode,
+                        **({"sam31_prompt": sam31_prompt} if sam31_prompt else {}),
+                        **({"bg_tolerance": bg_tol} if bg_tol is not None else {}),
+                        "fg_coverage": result["fg_coverage"],
+                    },
+                })
+                payload.update({
+                    "saved_path": str(saved_path),
+                    "saved_name": saved_path.name,
+                    "message": f"Saved clean RGBA cutout as {saved_path.name} in Media (ready for direct 3D).",
+                })
+            else:
+                folder = Path(tempfile.mkdtemp(prefix="h3-k3d-rgba-"))
+                try:
+                    tmp_file = folder / filename
+                    tmp_file.write_bytes(rgba_bytes)
+                    entry = pages.import_file(tmp_file, filename)
+                    payload.update({
+                        "saved_path": entry["selected"],
+                        "saved_name": Path(entry["selected"]).name,
+                        "message": "Saved clean RGBA cutout to Media (ready for direct 3D).",
+                    })
+                finally:
+                    shutil.rmtree(folder, ignore_errors=True)
+        return payload
 
     @app.get(f"{API}/run", include_in_schema=False)
     @guarded

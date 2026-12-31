@@ -780,11 +780,139 @@ def _import_kandinsky3d_error_message(exc: Exception) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Shared Kandinsky3D Runner Base (`ManagedModelRunner`)
+# ---------------------------------------------------------------------------
+
+
+class _Kandinsky3DRunnerBase:
+    """Shared lock, sleep/stop state, streaming thread harness, and GLB export for Kandinsky3D runners."""
+
+    model_id: str = ""
+
+    def __init__(
+        self,
+        pipe: Any,
+        *,
+        model_id: str,
+        device: torch.device | str = "cuda:0",
+        rmbg_path: str | Path | None = None,
+    ) -> None:
+        self.pipe = pipe
+        self.model_id = model_id
+        self.device = torch.device(device)
+        self.rmbg_path = Path(rmbg_path).expanduser().resolve() if rmbg_path else None
+        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._sleeping = False
+        self._active_requests = 0
+
+    @property
+    def is_sleeping(self) -> bool:
+        with self._state_lock:
+            return self._sleeping
+
+    @property
+    def active_requests(self) -> int:
+        with self._state_lock:
+            return self._active_requests
+
+    def stop(self) -> None:
+        with self._lock:
+            self.pipe = None
+            if hasattr(self, "_rmbg_remover"):
+                self._rmbg_remover = None
+            with self._state_lock:
+                self._sleeping = True
+            cuda_sync_and_empty_cache(self.device)
+
+    def _run_stream(
+        self,
+        thread_name: str,
+        worker_fn: Callable[[queue.Queue[dict[str, Any] | BaseException | None]], None],
+    ) -> Iterator[dict[str, Any]]:
+        with self._state_lock:
+            self._active_requests += 1
+
+        event_q: queue.Queue[dict[str, Any] | BaseException | None] = queue.Queue()
+
+        def _entry() -> None:
+            try:
+                worker_fn(event_q)
+            except BaseException as exc:
+                event_q.put(exc)
+            finally:
+                event_q.put(None)
+
+        thread = threading.Thread(target=_entry, daemon=True, name=thread_name)
+        thread.start()
+        try:
+            while True:
+                item = event_q.get()
+                if item is None:
+                    break
+                if isinstance(item, _RequestCancelledError):
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            thread.join(timeout=5.0)
+            with self._state_lock:
+                self._active_requests = max(0, self._active_requests - 1)
+
+    @staticmethod
+    def _collect_http(stream: Iterator[dict[str, Any]], label: str) -> dict[str, Any]:
+        final: dict[str, Any] | None = None
+        for ev in stream:
+            if ev.get("type") == "done":
+                final = ev
+        if final is None:
+            raise RuntimeError(f"Kandinsky3D {label} request did not produce a completed mesh")
+        return final
+
+    def _finalize_glb_payload(
+        self,
+        mesh: Any,
+        *,
+        elapsed_s: float,
+        output_path: Path | None,
+        render_preview: bool,
+        preview_resolution: int,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        glb_bytes = _export_mesh_glb_bytes(mesh)
+        if output_path is not None:
+            _write_bytes_atomic(output_path, glb_bytes)
+        payload: dict[str, Any] = {
+            "type": "done",
+            "model": self.model_id,
+            "bytes": len(glb_bytes),
+            "elapsed_s": round(elapsed_s, 2),
+            **_mesh_metadata(mesh),
+            **(extra or {}),
+        }
+        if output_path is not None:
+            payload["output_path"] = str(output_path)
+        else:
+            payload["glb_base64"] = base64.b64encode(glb_bytes).decode("ascii")
+        if render_preview:
+            rendered = render_mesh_views(
+                mesh,
+                angles=(("hero", 35.0, 15.0),),
+                resolution=int(preview_resolution),
+                include_contact_sheet=False,
+            )
+            if rendered["views"]:
+                payload["preview_png_base64"] = rendered["views"][0]["png_base64"]
+        return payload
+
+
+# ---------------------------------------------------------------------------
 # Kandinsky3D Geometry Runner (`ManagedModelRunner`)
 # ---------------------------------------------------------------------------
 
 
-class Kandinsky3DGeometryRunner:
+class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
     """Unified `h3-serve` runner for `ai-forever/Kandinsky3D-geo` (Image -> 3D Triangle Mesh GLB)."""
 
     model_id: str = DEFAULT_KANDINSKY3D_GEO_MODEL_ID
@@ -805,28 +933,10 @@ class Kandinsky3DGeometryRunner:
         placement: str = "staged",
         rmbg_path: str | Path | None = None,
     ) -> None:
-        self.pipe = pipe
-        self.model_id = model_id
-        self.device = torch.device(device)
-        self.placement = str(placement or "staged").strip().lower()
-        if self.placement not in {"staged", "resident"}:
-            self.placement = "staged"
-        self.rmbg_path = Path(rmbg_path).expanduser().resolve() if rmbg_path else None
-        self._lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._sleeping = False
-        self._active_requests = 0
+        super().__init__(pipe, model_id=model_id, device=device, rmbg_path=rmbg_path)
+        eff = str(placement or "staged").strip().lower()
+        self.placement = eff if eff in {"staged", "resident"} else "staged"
         self._generated_meshes = 0
-
-    @property
-    def is_sleeping(self) -> bool:
-        with self._state_lock:
-            return self._sleeping
-
-    @property
-    def active_requests(self) -> int:
-        with self._state_lock:
-            return self._active_requests
 
     def footprint_mib(self) -> float:
         # Staged pinned-CPU offload peaks at ~14-18 GiB (one component resident on GPU at a time);
@@ -941,13 +1051,6 @@ class Kandinsky3DGeometryRunner:
             with self._state_lock:
                 self._sleeping = False
 
-    def stop(self) -> None:
-        with self._lock:
-            self.pipe = None
-            with self._state_lock:
-                self._sleeping = True
-            cuda_sync_and_empty_cache(self.device)
-
     @torch.inference_mode()
     def generate_mesh_stream(
         self,
@@ -971,159 +1074,97 @@ class Kandinsky3DGeometryRunner:
         cancel_event: threading.Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Run two-stage Kandinsky3D geometry generation while yielding structured SSE progress events."""
-        with self._state_lock:
-            self._active_requests += 1
 
-        event_q: queue.Queue[dict[str, Any] | BaseException | None] = queue.Queue()
-
-        def _worker() -> None:
+        def _worker(event_q: queue.Queue[dict[str, Any] | BaseException | None]) -> None:
             t0 = time.monotonic()
-            try:
-                with self._lock:
-                    if self._sleeping:
-                        raise RuntimeError("Kandinsky3DGeometryRunner is sleeping; wake_up() before inference")
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise _RequestCancelledError("Cancelled before starting geometry generation")
+            with self._lock:
+                if self._sleeping:
+                    raise RuntimeError("Kandinsky3DGeometryRunner is sleeping; wake_up() before inference")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _RequestCancelledError("Cancelled before starting geometry generation")
 
-                    event_q.put({"type": "progress", "stage": "prepare", "progress": 0.02, "elapsed_s": 0.0})
-                    pil_img, has_alpha = prepare_conditioning_rgba(
-                        image_source,
-                        mask_source=mask_source,
-                        invert_mask=invert_mask,
+                event_q.put({"type": "progress", "stage": "prepare", "progress": 0.02, "elapsed_s": 0.0})
+                pil_img, has_alpha = prepare_conditioning_rgba(
+                    image_source,
+                    mask_source=mask_source,
+                    invert_mask=invert_mask,
+                )
+                effective_rmbg = bool(remove_background) and not has_alpha
+                if not has_alpha and not effective_rmbg:
+                    raise ValueError(
+                        "Kandinsky3D geometry requires an RGBA image with foreground alpha, a `mask` / "
+                        "`mask_path`, or `remove_background: true`."
                     )
-                    effective_rmbg = bool(remove_background) and not has_alpha
-                    if not has_alpha and not effective_rmbg:
-                        raise ValueError(
-                            "Kandinsky3D geometry requires an RGBA image with foreground alpha, a `mask` / "
-                            "`mask_path`, or `remove_background: true`."
-                        )
-                    if effective_rmbg:
-                        self._ensure_local_rmbg()
+                if effective_rmbg:
+                    self._ensure_local_rmbg()
 
-                    coarse_total = int(coarse_steps or 50)
-                    detail_total = int(detail_steps or 30)
+                coarse_total = int(coarse_steps or 50)
+                detail_total = int(detail_steps or 30)
 
-                    def _on_step(_pipe: Any, index: int, _timestep: Any, info: dict[str, Any]) -> None:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise _RequestCancelledError("Geometry generation cancelled")
-                        stage = str((info or {}).get("stage") or "coarse")
-                        step_num = int(index) + 1
-                        if stage == "coarse":
-                            frac = 0.05 + 0.35 * min(1.0, step_num / max(1, coarse_total))
-                            total = coarse_total
-                        else:
-                            frac = 0.45 + 0.35 * min(1.0, step_num / max(1, detail_total))
-                            total = detail_total
-                        event_q.put(
-                            {
-                                "type": "progress",
-                                "stage": stage,
-                                "step": step_num,
-                                "total_steps": total,
-                                "progress": round(frac, 4),
-                                "elapsed_s": round(time.monotonic() - t0, 2),
-                            }
-                        )
-
-                    call_kwargs: dict[str, Any] = {
-                        "seed": int(seed),
-                        "anchor_voxel_seed": int(anchor_voxel_seed),
-                        "remove_background": effective_rmbg,
-                        "callback_on_step_end": _on_step,
-                        "return_intermediates": bool(return_coarse_mesh),
-                    }
-                    if coarse_steps is not None:
-                        call_kwargs["coarse_num_inference_steps"] = int(coarse_steps)
-                    if detail_steps is not None:
-                        call_kwargs["num_inference_steps"] = int(detail_steps)
-                    if guidance_scale is not None:
-                        call_kwargs["guidance_scale"] = float(guidance_scale)
-                    if coarse_guidance_scale is not None:
-                        call_kwargs["coarse_guidance_scale"] = float(coarse_guidance_scale)
-                    if decode_budget_seconds is not None:
-                        call_kwargs["decode_budget_seconds"] = float(decode_budget_seconds)
-
-                    with _preserve_postprocess_faces(self.pipe, max_faces):
-                        out = self.pipe(pil_img, **call_kwargs)
-
+                def _on_step(_pipe: Any, index: int, _timestep: Any, info: dict[str, Any]) -> None:
                     if cancel_event is not None and cancel_event.is_set():
                         raise _RequestCancelledError("Geometry generation cancelled")
-
-                    mesh = out.meshes[0]
+                    stage = str((info or {}).get("stage") or "coarse")
+                    step_num = int(index) + 1
+                    total = coarse_total if stage == "coarse" else detail_total
+                    base = 0.05 if stage == "coarse" else 0.45
+                    frac = base + 0.35 * min(1.0, step_num / max(1, total))
                     event_q.put(
                         {
                             "type": "progress",
-                            "stage": "export",
-                            "progress": 0.92,
+                            "stage": stage,
+                            "step": step_num,
+                            "total_steps": total,
+                            "progress": round(frac, 4),
                             "elapsed_s": round(time.monotonic() - t0, 2),
                         }
                     )
-                    glb_bytes = _export_mesh_glb_bytes(mesh)
-                    if output_path is not None:
-                        _write_bytes_atomic(output_path, glb_bytes)
 
-                    meta = _mesh_metadata(mesh)
-                    done_payload: dict[str, Any] = {
-                        "type": "done",
-                        "model": self.model_id,
-                        "bytes": len(glb_bytes),
-                        "elapsed_s": round(time.monotonic() - t0, 2),
-                        "seed": int(seed),
-                        **meta,
-                    }
-                    if output_path is not None:
-                        done_payload["output_path"] = str(output_path)
-                    else:
-                        done_payload["glb_base64"] = base64.b64encode(glb_bytes).decode("ascii")
+                call_kwargs: dict[str, Any] = {
+                    "seed": int(seed),
+                    "anchor_voxel_seed": int(anchor_voxel_seed),
+                    "remove_background": effective_rmbg,
+                    "callback_on_step_end": _on_step,
+                    "return_intermediates": bool(return_coarse_mesh),
+                }
+                for key, val, cast in (
+                    ("coarse_num_inference_steps", coarse_steps, int),
+                    ("num_inference_steps", detail_steps, int),
+                    ("guidance_scale", guidance_scale, float),
+                    ("coarse_guidance_scale", coarse_guidance_scale, float),
+                    ("decode_budget_seconds", decode_budget_seconds, float),
+                ):
+                    if val is not None:
+                        call_kwargs[key] = cast(val)
 
-                    if return_coarse_mesh and getattr(out, "coarse_meshes", None):
-                        coarse_bytes = _export_mesh_glb_bytes(out.coarse_meshes[0])
-                        done_payload["coarse_glb_base64"] = base64.b64encode(coarse_bytes).decode("ascii")
+                with _preserve_postprocess_faces(self.pipe, max_faces):
+                    out = self.pipe(pil_img, **call_kwargs)
 
-                    if render_preview:
-                        rendered = render_mesh_views(
-                            mesh,
-                            angles=(("hero", 35.0, 15.0),),
-                            resolution=int(preview_resolution),
-                            include_contact_sheet=False,
-                        )
-                        if rendered["views"]:
-                            done_payload["preview_png_base64"] = rendered["views"][0]["png_base64"]
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _RequestCancelledError("Geometry generation cancelled")
 
-                    with self._state_lock:
-                        self._generated_meshes += 1
-                    cuda_sync_and_empty_cache(self.device)
-                    event_q.put(done_payload)
-            except BaseException as exc:
-                event_q.put(exc)
-            finally:
-                event_q.put(None)
+                mesh = out.meshes[0]
+                event_q.put({"type": "progress", "stage": "export", "progress": 0.92, "elapsed_s": round(time.monotonic() - t0, 2)})
+                extra: dict[str, Any] = {"seed": int(seed)}
+                if return_coarse_mesh and getattr(out, "coarse_meshes", None):
+                    extra["coarse_glb_base64"] = base64.b64encode(_export_mesh_glb_bytes(out.coarse_meshes[0])).decode("ascii")
+                done_payload = self._finalize_glb_payload(
+                    mesh,
+                    elapsed_s=time.monotonic() - t0,
+                    output_path=output_path,
+                    render_preview=render_preview,
+                    preview_resolution=preview_resolution,
+                    extra=extra,
+                )
+                with self._state_lock:
+                    self._generated_meshes += 1
+                cuda_sync_and_empty_cache(self.device)
+                event_q.put(done_payload)
 
-        thread = threading.Thread(target=_worker, daemon=True, name="h3-kandinsky3d-geo")
-        thread.start()
-        try:
-            while True:
-                item = event_q.get()
-                if item is None:
-                    break
-                if isinstance(item, _RequestCancelledError):
-                    return
-                if isinstance(item, BaseException):
-                    raise item
-                yield item
-        finally:
-            thread.join(timeout=5.0)
-            with self._state_lock:
-                self._active_requests = max(0, self._active_requests - 1)
+        return self._run_stream("h3-kandinsky3d-geo", _worker)
 
     def generate_mesh_http(self, **kwargs: Any) -> dict[str, Any]:
-        final: dict[str, Any] | None = None
-        for ev in self.generate_mesh_stream(**kwargs):
-            if ev.get("type") == "done":
-                final = ev
-        if final is None:
-            raise RuntimeError("Kandinsky3D geometry request did not produce a completed mesh")
-        return final
+        return self._collect_http(self.generate_mesh_stream(**kwargs), "geometry")
 
 
 # ---------------------------------------------------------------------------
@@ -1131,7 +1172,7 @@ class Kandinsky3DGeometryRunner:
 # ---------------------------------------------------------------------------
 
 
-class Kandinsky3DTextureRunner:
+class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
     """Unified `h3-serve` runner for `ai-forever/Kandinsky3D-tex` (Image + Mesh -> PBR Textured GLB)."""
 
     model_id: str = DEFAULT_KANDINSKY3D_TEX_MODEL_ID
@@ -1148,38 +1189,17 @@ class Kandinsky3DTextureRunner:
         renderer: str = "auto",
         rmbg_path: str | Path | None = None,
     ) -> None:
-        self.pipe = pipe
-        self.model_id = model_id
-        self.device = torch.device(device)
-        self.offload = str(offload or "model").strip().lower()
-        if self.offload not in {"model", "sequential", "none"}:
-            self.offload = "model"
+        super().__init__(pipe, model_id=model_id, device=device, rmbg_path=rmbg_path)
+        eff_offload = str(offload or "model").strip().lower()
+        self.offload = eff_offload if eff_offload in {"model", "sequential", "none"} else "model"
         self.blender_path = str(Path(blender_path).expanduser().resolve()) if blender_path else None
-        self.renderer = str(renderer or "auto").strip().lower()
-        if self.renderer not in {"auto", "blender", "native"}:
-            self.renderer = "auto"
-        self.rmbg_path = Path(rmbg_path).expanduser().resolve() if rmbg_path else None
+        eff_renderer = str(renderer or "auto").strip().lower()
+        self.renderer = eff_renderer if eff_renderer in {"auto", "blender", "native"} else "auto"
         self._rmbg_remover: Any = None
-        self._lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._sleeping = False
-        self._active_requests = 0
         self._textured_meshes = 0
 
-    @property
-    def is_sleeping(self) -> bool:
-        with self._state_lock:
-            return self._sleeping
-
-    @property
-    def active_requests(self) -> int:
-        with self._state_lock:
-            return self._active_requests
-
     def footprint_mib(self) -> float:
-        if self.offload == "sequential":
-            return 12.0 * 1024.0
-        return 24.0 * 1024.0
+        return (12.0 if self.offload == "sequential" else 24.0) * 1024.0
 
     def stats(self) -> dict[str, Any]:
         with self._state_lock:
@@ -1261,10 +1281,6 @@ class Kandinsky3DTextureRunner:
             from kandinsky3d.rendering.blender import resolve_blender
 
             return resolve_blender(self.blender_path)
-        except FileNotFoundError:
-            if requested_renderer == "blender":
-                raise
-            return None
         except Exception:
             if requested_renderer == "blender":
                 raise
@@ -1325,14 +1341,6 @@ class Kandinsky3DTextureRunner:
                 self._apply_placement()
             with self._state_lock:
                 self._sleeping = False
-
-    def stop(self) -> None:
-        with self._lock:
-            self.pipe = None
-            self._rmbg_remover = None
-            with self._state_lock:
-                self._sleeping = True
-            cuda_sync_and_empty_cache(self.device)
 
     @torch.inference_mode()
     def _run_native_texture_pipeline(
@@ -1454,12 +1462,8 @@ class Kandinsky3DTextureRunner:
         cancel_event: threading.Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Generate six-view PBR albedo + metallic-roughness maps and bake them onto a mesh."""
-        with self._state_lock:
-            self._active_requests += 1
 
-        event_q: queue.Queue[dict[str, Any] | BaseException | None] = queue.Queue()
-
-        def _worker() -> None:
+        def _worker(event_q: queue.Queue[dict[str, Any] | BaseException | None]) -> None:
             t0 = time.monotonic()
 
             def _emit(stage: str, frac: float) -> None:
@@ -1474,144 +1478,97 @@ class Kandinsky3DTextureRunner:
                     }
                 )
 
-            try:
-                with self._lock:
-                    if self._sleeping:
-                        raise RuntimeError("Kandinsky3DTextureRunner is sleeping; wake_up() before inference")
-                    _emit("prepare", 0.04)
-                    pil_img, has_alpha = prepare_conditioning_rgba(
-                        image_source,
-                        mask_source=mask_source,
-                        invert_mask=invert_mask,
+            with self._lock:
+                if self._sleeping:
+                    raise RuntimeError("Kandinsky3DTextureRunner is sleeping; wake_up() before inference")
+                _emit("prepare", 0.04)
+                pil_img, has_alpha = prepare_conditioning_rgba(
+                    image_source,
+                    mask_source=mask_source,
+                    invert_mask=invert_mask,
+                )
+                effective_rmbg = bool(remove_background) and not has_alpha
+                if not has_alpha and not effective_rmbg:
+                    raise ValueError(
+                        "Kandinsky3D texturing requires an RGBA image with foreground alpha, a `mask` / "
+                        "`mask_path`, or `remove_background: true`."
                     )
-                    effective_rmbg = bool(remove_background) and not has_alpha
-                    if not has_alpha and not effective_rmbg:
-                        raise ValueError(
-                            "Kandinsky3D texturing requires an RGBA image with foreground alpha, a `mask` / "
-                            "`mask_path`, or `remove_background: true`."
-                        )
-                    bg_remover = None
-                    if effective_rmbg:
-                        bg_remover = self._get_rmbg_remover()
-                        pil_img = bg_remover(pil_img.convert("RGB")).convert("RGBA")
-                        if isinstance(getattr(bg_remover, "model", None), torch.nn.Module):
-                            offload_module_to_pinned_cpu(bg_remover.model, self.device)
-                            cuda_sync_and_empty_cache(self.device)
+                if effective_rmbg:
+                    bg_remover = self._get_rmbg_remover()
+                    pil_img = bg_remover(pil_img.convert("RGB")).convert("RGBA")
+                    if isinstance(getattr(bg_remover, "model", None), torch.nn.Module):
+                        offload_module_to_pinned_cpu(bg_remover.model, self.device)
+                        cuda_sync_and_empty_cache(self.device)
 
-                    mesh = _load_trimesh_from_source(mesh_source, file_type=mesh_file_type)
-                    eff_renderer = str(renderer or self.renderer or "auto").strip().lower()
-                    if eff_renderer not in {"auto", "blender", "native"}:
-                        raise ValueError(f"Unsupported Kandinsky3D texture renderer: {eff_renderer!r}")
+                mesh = _load_trimesh_from_source(mesh_source, file_type=mesh_file_type)
+                eff_renderer = str(renderer or self.renderer or "auto").strip().lower()
+                if eff_renderer not in {"auto", "blender", "native"}:
+                    raise ValueError(f"Unsupported Kandinsky3D texture renderer: {eff_renderer!r}")
 
-                    gen: torch.Generator | None = None
-                    if seed is not None and int(seed) >= 0:
-                        gen_dev = self.device if self.device.type == "cuda" else torch.device("cpu")
-                        gen = torch.Generator(device=gen_dev).manual_seed(int(seed))
+                gen: torch.Generator | None = None
+                if seed is not None and int(seed) >= 0:
+                    gen_dev = self.device if self.device.type == "cuda" else torch.device("cpu")
+                    gen = torch.Generator(device=gen_dev).manual_seed(int(seed))
 
-                    blender_exe = self._resolve_blender_executable(eff_renderer)
-                    used_renderer = "blender" if blender_exe else "native"
+                blender_exe = self._resolve_blender_executable(eff_renderer)
+                used_renderer = "blender" if blender_exe else "native"
 
-                    if blender_exe is not None or not hasattr(self.pipe, "generate_texture_maps"):
-                        _emit("texture_pipeline", 0.20)
-                        call_kwargs: dict[str, Any] = {
-                            "generator": gen,
-                            "remove_background": False,
-                            "render_timeout_seconds": float(render_timeout_seconds),
-                            "xatlas_timeout_seconds": float(xatlas_timeout_seconds),
-                        }
-                        if blender_exe is not None:
-                            call_kwargs["blender_path"] = blender_exe
-                        if num_inference_steps is not None:
-                            call_kwargs["num_inference_steps"] = int(num_inference_steps)
-                        if guidance_scale is not None:
-                            call_kwargs["guidance_scale"] = float(guidance_scale)
-                        if material_guidance_scale is not None:
-                            call_kwargs["material_guidance_scale"] = float(material_guidance_scale)
-                        textured = self.pipe(pil_img, mesh, **call_kwargs)
-                    else:
-                        textured = self._run_native_texture_pipeline(
-                            pil_img,
-                            mesh,
-                            generator=gen,
-                            num_inference_steps=num_inference_steps,
-                            guidance_scale=guidance_scale,
-                            material_guidance_scale=material_guidance_scale,
-                            xatlas_timeout_seconds=float(xatlas_timeout_seconds),
-                            emit=_emit,
-                        )
-
-                    _emit("export", 0.94)
-                    out_mesh = textured.mesh
-                    glb_bytes = _export_mesh_glb_bytes(out_mesh)
-                    if output_path is not None:
-                        _write_bytes_atomic(output_path, glb_bytes)
-
-                    meta = _mesh_metadata(out_mesh)
-                    done_payload: dict[str, Any] = {
-                        "type": "done",
-                        "model": self.model_id,
-                        "renderer": used_renderer,
-                        "bytes": len(glb_bytes),
-                        "elapsed_s": round(time.monotonic() - t0, 2),
-                        **meta,
+                if blender_exe is not None or not hasattr(self.pipe, "generate_texture_maps"):
+                    _emit("texture_pipeline", 0.20)
+                    call_kwargs: dict[str, Any] = {
+                        "generator": gen,
+                        "remove_background": False,
+                        "render_timeout_seconds": float(render_timeout_seconds),
+                        "xatlas_timeout_seconds": float(xatlas_timeout_seconds),
                     }
-                    if output_path is not None:
-                        done_payload["output_path"] = str(output_path)
-                    else:
-                        done_payload["glb_base64"] = base64.b64encode(glb_bytes).decode("ascii")
+                    if blender_exe is not None:
+                        call_kwargs["blender_path"] = blender_exe
+                    for key, val, cast in (
+                        ("num_inference_steps", num_inference_steps, int),
+                        ("guidance_scale", guidance_scale, float),
+                        ("material_guidance_scale", material_guidance_scale, float),
+                    ):
+                        if val is not None:
+                            call_kwargs[key] = cast(val)
+                    textured = self.pipe(pil_img, mesh, **call_kwargs)
+                else:
+                    textured = self._run_native_texture_pipeline(
+                        pil_img,
+                        mesh,
+                        generator=gen,
+                        num_inference_steps=num_inference_steps,
+                        guidance_scale=guidance_scale,
+                        material_guidance_scale=material_guidance_scale,
+                        xatlas_timeout_seconds=float(xatlas_timeout_seconds),
+                        emit=_emit,
+                    )
 
-                    if return_textures:
-                        albedo_im = getattr(textured, "albedo_texture", None)
-                        mr_im = getattr(textured, "metallic_roughness_texture", None)
-                        if isinstance(albedo_im, Image.Image):
-                            done_payload["albedo_png_base64"] = _image_to_png_b64(albedo_im)
-                        if isinstance(mr_im, Image.Image):
-                            done_payload["metallic_roughness_png_base64"] = _image_to_png_b64(mr_im)
+                _emit("export", 0.94)
+                extra: dict[str, Any] = {"renderer": used_renderer}
+                if return_textures:
+                    albedo_im = getattr(textured, "albedo_texture", None)
+                    mr_im = getattr(textured, "metallic_roughness_texture", None)
+                    if isinstance(albedo_im, Image.Image):
+                        extra["albedo_png_base64"] = _image_to_png_b64(albedo_im)
+                    if isinstance(mr_im, Image.Image):
+                        extra["metallic_roughness_png_base64"] = _image_to_png_b64(mr_im)
+                done_payload = self._finalize_glb_payload(
+                    textured.mesh,
+                    elapsed_s=time.monotonic() - t0,
+                    output_path=output_path,
+                    render_preview=render_preview,
+                    preview_resolution=preview_resolution,
+                    extra=extra,
+                )
+                with self._state_lock:
+                    self._textured_meshes += 1
+                cuda_sync_and_empty_cache(self.device)
+                event_q.put(done_payload)
 
-                    if render_preview:
-                        rendered = render_mesh_views(
-                            out_mesh,
-                            angles=(("hero", 35.0, 15.0),),
-                            resolution=int(preview_resolution),
-                            include_contact_sheet=False,
-                        )
-                        if rendered["views"]:
-                            done_payload["preview_png_base64"] = rendered["views"][0]["png_base64"]
-
-                    with self._state_lock:
-                        self._textured_meshes += 1
-                    cuda_sync_and_empty_cache(self.device)
-                    event_q.put(done_payload)
-            except BaseException as exc:
-                event_q.put(exc)
-            finally:
-                event_q.put(None)
-
-        thread = threading.Thread(target=_worker, daemon=True, name="h3-kandinsky3d-tex")
-        thread.start()
-        try:
-            while True:
-                item = event_q.get()
-                if item is None:
-                    break
-                if isinstance(item, _RequestCancelledError):
-                    return
-                if isinstance(item, BaseException):
-                    raise item
-                yield item
-        finally:
-            thread.join(timeout=5.0)
-            with self._state_lock:
-                self._active_requests = max(0, self._active_requests - 1)
+        return self._run_stream("h3-kandinsky3d-tex", _worker)
 
     def texture_mesh_http(self, **kwargs: Any) -> dict[str, Any]:
-        final: dict[str, Any] | None = None
-        for ev in self.texture_mesh_stream(**kwargs):
-            if ev.get("type") == "done":
-                final = ev
-        if final is None:
-            raise RuntimeError("Kandinsky3D texture request did not produce a completed mesh")
-        return final
+        return self._collect_http(self.texture_mesh_stream(**kwargs), "texture")
 
 
 def render_mesh_http(

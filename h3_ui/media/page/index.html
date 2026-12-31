@@ -663,6 +663,13 @@
                   <span>0 uses greedy decoding (best for CAD, charts, and diagrams); 0.5–0.8 adds stroke variety for photos.</span>
                 </label>
                 <div class="stack small muted" id="kandinsky3d-box" hidden>
+                  <div class="k3d-guide" id="k3d-guide" hidden>
+                    <div class="row between tight">
+                      <strong class="k3d-guide-badge" id="k3d-guide-badge">Checking image…</strong>
+                      <span class="mono small muted" id="k3d-guide-meta"></span>
+                    </div>
+                    <p class="small" id="k3d-guide-text"></p>
+                  </div>
                   <label class="inline small"><input type="checkbox" id="k3d-texture" checked> Generate PBR texture (Kandinsky3D-tex)</label>
                   <div class="pair">
                     <label class="stack small muted">Max faces
@@ -670,14 +677,35 @@
                     </label>
                     <label class="stack small muted">Foreground masking
                       <select class="field" id="k3d-bg-mode">
-                        <option value="auto" selected>Auto (alpha if transparent, else SAM 3.1)</option>
-                        <option value="sam31">SAM 3.1 foreground extraction</option>
-                        <option value="alpha">Use existing alpha channel directly</option>
+                        <option value="auto" selected>Auto (RGBA → Clean/Checkerboard BG → SAM 3.1)</option>
+                        <option value="clean_bg">Clean solid / checkerboard BG → RGBA (instant CPU)</option>
+                        <option value="alpha">Use existing transparent alpha directly (RGBA)</option>
+                        <option value="sam31">SAM 3.1 guided subject cutout</option>
                         <option value="rmbg">RMBG-2.0 background removal</option>
                       </select>
                     </label>
                   </div>
-                  <span>Works with transparent PNGs, Ming-Image layers, or normal RGB images via automatic foreground masking.</span>
+                  <label class="stack small muted" id="k3d-sam-prompt-box" hidden>SAM 3.1 subject to keep (confirm or edit)
+                    <input class="field" type="text" id="k3d-sam-prompt" maxlength="240" placeholder="e.g. anime girl, knight with sword, brass astrolabe (blank = full subject)">
+                  </label>
+                  <label class="stack small muted" id="k3d-tol-box" hidden>
+                    <span>Clean BG / Checkerboard tolerance: <strong class="mono" id="k3d-tol-val">26</strong></span>
+                    <input type="range" id="k3d-tol" min="10" max="60" step="2" value="26">
+                  </label>
+                  <div class="row tight" id="k3d-cutout-actions">
+                    <button type="button" class="btn compact" id="k3d-preview-btn" title="Preview the exact isolated RGBA cutout Kandinsky3D will see before generating 3D">Preview cutout</button>
+                    <button type="button" class="btn compact" id="k3d-save-rgba-btn" title="Convert this image to a clean transparent RGBA PNG and save it to Media">Save clean RGBA to Media</button>
+                  </div>
+                  <div class="k3d-cutout-preview" id="k3d-cutout-preview" hidden>
+                    <div class="k3d-cutout-stage">
+                      <img id="k3d-cutout-img" alt="Isolated RGBA cutout preview">
+                    </div>
+                    <div class="stack tight min-zero grow">
+                      <strong class="small" id="k3d-cutout-meta">Cutout ready</strong>
+                      <span class="small muted" id="k3d-cutout-note">Checkerboard shows transparent pixels that Kandinsky3D will ignore.</span>
+                    </div>
+                  </div>
+                  <span>Tip: Best 3D inputs are transparent RGBA PNGs (Nano Banana 3 Transparent, Ming-Image layers) or clean solid studio backgrounds. Preview the cutout first to confirm the full subject is kept.</span>
                 </div>
               </div>
               <details id="seed-box">

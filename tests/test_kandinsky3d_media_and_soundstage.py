@@ -364,7 +364,60 @@ class Media3DIntegrationTests(unittest.TestCase):
         self.assertEqual(ok_set.status_code, 200, ok_set.text)
         self.assertEqual(queued, [("H3 · First frame", snap_path)])
 
-        # Enhance a raster image with Kandinsky3D Image to 3D (GLB)
+        # Inspect & prepare a baked-checkerboard opaque RGB image into clean transparent RGBA in Media
+        import numpy as np
+
+        yy, xx = np.mgrid[0:64, 0:64]
+        tiles = ((yy // 8) + (xx // 8)) % 2
+        cb_arr = np.broadcast_to(np.where(tiles[..., None] == 0, 192, 214).astype(np.uint8), (64, 64, 3)).copy()
+        cb_arr[16:48, 16:48] = (210, 90, 60)
+        cb_buf = BytesIO()
+        Image.fromarray(cb_arr, mode="RGB").save(cb_buf, format="PNG")
+        imp_cb = client.post(
+            "/media/api/import",
+            files=[("files", ("anime_checkerboard.png", cb_buf.getvalue(), "image/png"))],
+        )
+        self.assertEqual(imp_cb.status_code, 200, imp_cb.text)
+        cb_path = imp_cb.json()["selected"]
+
+        insp = client.get("/media/api/kandinsky3d/inspect", params={"path": cb_path})
+        self.assertEqual(insp.status_code, 200, insp.text)
+        self.assertEqual(insp.json()["background_kind"], "checkerboard")
+        self.assertEqual(insp.json()["recommended_mode"], "clean_bg")
+
+        # Preview cutout without saving
+        prev = client.post("/media/api/kandinsky3d/prepare", json={
+            "path": cb_path,
+            "background_mode": "auto",
+            "save_to_media": False,
+        })
+        self.assertEqual(prev.status_code, 200, prev.text)
+        prev_data = prev.json()
+        self.assertEqual(prev_data["method_used"], "checkerboard")
+        self.assertTrue(prev_data["preview_data_url"].startswith("data:image/png;base64,"))
+        self.assertNotIn("saved_path", prev_data)
+
+        # Save clean RGBA cutout to Media (and inspect the saved RGBA PNG -> background_kind="alpha")
+        saved_rgba = client.post("/media/api/kandinsky3d/prepare", json={
+            "path": cb_path,
+            "background_mode": "clean_bg",
+            "bg_tolerance": 26,
+            "save_to_media": True,
+        })
+        self.assertEqual(saved_rgba.status_code, 200, saved_rgba.text)
+        saved_path = Path(saved_rgba.json()["saved_path"])
+        self.assertTrue(saved_path.is_file())
+        with Image.open(saved_path) as rgba_im:
+            self.assertEqual(rgba_im.mode, "RGBA")
+            alpha_arr = np.asarray(rgba_im.getchannel("A"))
+            self.assertEqual(int(alpha_arr[0, 0]), 0)
+            self.assertEqual(int(alpha_arr[32, 32]), 255)
+        insp_saved = client.get("/media/api/kandinsky3d/inspect", params={"path": str(saved_path)})
+        self.assertEqual(insp_saved.status_code, 200, insp_saved.text)
+        self.assertEqual(insp_saved.json()["background_kind"], "alpha")
+        self.assertEqual(insp_saved.json()["recommended_mode"], "alpha")
+
+        # Enhance a raster image with Kandinsky3D Image to 3D (GLB) including sam31_prompt & bg_tolerance
         enh_res = client.post("/media/api/enhance", json={
             "mode": "Image",
             "path": snap_path,
@@ -372,6 +425,8 @@ class Media3DIntegrationTests(unittest.TestCase):
             "with_texture": False,
             "max_faces": 15000,
             "background_mode": "sam31",
+            "sam31_prompt": "anime girl",
+            "bg_tolerance": 28,
             "seed": 7,
         })
         self.assertEqual(enh_res.status_code, 200, enh_res.text)
@@ -383,7 +438,13 @@ class Media3DIntegrationTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(captured_enhance)
         sent_cfg = json.loads(captured_enhance[0][6])
-        self.assertEqual(sent_cfg, {"with_texture": False, "max_faces": 15000, "background_mode": "sam31"})
+        self.assertEqual(sent_cfg, {
+            "with_texture": False,
+            "max_faces": 15000,
+            "background_mode": "sam31",
+            "sam31_prompt": "anime girl",
+            "bg_tolerance": 28.0,
+        })
 
 
 class SoundstageHyperFrame3DTests(unittest.TestCase):
@@ -612,6 +673,7 @@ class SoundstageModel3DRouteTests(unittest.TestCase):
             },
             generate=fake_image_generate,
         )
+        self.controller = controller
         export = VideoExport(
             controller,
             deps,
@@ -897,6 +959,116 @@ class SoundstageModel3DRouteTests(unittest.TestCase):
             self.assertEqual(len(self.image_gen_calls), 3)
             self.assertEqual(self.image_gen_calls[2]["engine"], "flux3")
             self.assertEqual(proj3["video"]["plan"]["rows"][1]["model3d"]["image_engine"], "flux3")
+
+    def test_soundstage_guided_two_step_concept_prepare_rgba_and_build_from_concept(self):
+        import numpy as np
+
+        name_q = {"name": "3D Episode"}
+        # Nano Banana prompt requests native transparent RGBA and forbids painted checkerboards
+        nb_prompt = compose_model3d_concept_prompt(
+            {"description": "Anime mage figurine", "match_style": False},
+            {"beat": "Hero figurine"},
+            {"style": "Cinematic"},
+            0,
+            image_engine="nano_banana",
+        )
+        self.assertIn("true empty transparent background", nb_prompt)
+        self.assertIn("checkerboard", nb_prompt)
+
+        def wait_until_idle():
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                p = self.client.get("/soundstage/api/project", params=name_q).json()
+                vr = p.get("video_run")
+                if not vr or not vr.get("active"):
+                    return p
+                time.sleep(0.05)
+            self.fail("Soundstage 3D job did not finish in time")
+
+        # Make our fake concept generator return a baked-checkerboard opaque RGB image
+        yy, xx = np.mgrid[0:64, 0:64]
+        tiles = ((yy // 8) + (xx // 8)) % 2
+        cb_arr = np.broadcast_to(np.where(tiles[..., None] == 0, 192, 214).astype(np.uint8), (64, 64, 3)).copy()
+        cb_arr[14:50, 18:46] = (230, 175, 130)
+
+        def fake_cb_generate(engine, mode, prompt, references, options):
+            out_png = self.root / f"cb_concept_{len(self.image_gen_calls)}_{engine}.png"
+            Image.fromarray(cb_arr, mode="RGB").save(out_png)
+            self.image_gen_calls.append({"engine": engine, "mode": mode, "prompt": prompt})
+            yield ([str(out_png)], f"Generated checkerboard concept with {engine}")
+
+        preview_b64 = base64.b64encode(make_png_bytes()).decode("ascii")
+
+        def fake_image_to_3d(**kwargs):
+            out = Path(kwargs["output_path"])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(make_minimal_glb())
+            return {"output_path": str(out), "vertices": 90, "faces": 180, "preview_png_base64": preview_b64}
+
+        # Step 1: Generate concept image ONLY (does not call Kandinsky3D yet)
+        with patch.object(self.controller, "generate", fake_cb_generate), \
+             patch("h3_app.kandinsky3d.image_to_3d", side_effect=fake_image_to_3d) as mock_k3d, \
+             patch("h3_gpu.is_cpu_only", return_value=False):
+            step1 = self.client.post("/soundstage/api/project/video/slot-model3d/concept", params=name_q, json={
+                "index": 0,
+                "prompt": "Anime mage figurine",
+                "match_style": False,
+            })
+            self.assertEqual(step1.status_code, 200, step1.text)
+            proj1 = wait_until_idle()
+            self.assertFalse(proj1.get("video_run", {}).get("error"), proj1.get("video_run"))
+            self.assertEqual(len(self.image_gen_calls), 1)
+            self.assertFalse(mock_k3d.called)
+            row0 = proj1["video"]["plan"]["rows"][0]
+            self.assertTrue(row0["model3d"]["concept_image"].endswith("-concept.png"))
+            self.assertEqual(row0["model3d"]["state"], "planned")
+
+            # Step 1b: Inspect concept -> detects baked checkerboard, then convert to clean RGBA!
+            insp = self.client.post("/soundstage/api/project/video/slot-model3d/prepare", params=name_q, json={
+                "index": 0,
+                "source_kind": "concept",
+                "inspect_only": True,
+            })
+            self.assertEqual(insp.status_code, 200, insp.text)
+            self.assertEqual(insp.json()["background_kind"], "checkerboard")
+
+            prep = self.client.post("/soundstage/api/project/video/slot-model3d/prepare", params=name_q, json={
+                "index": 0,
+                "source_kind": "concept",
+                "background_mode": "auto",
+                "apply_to_concept": True,
+            })
+            self.assertEqual(prep.status_code, 200, prep.text)
+            prep_data = prep.json()
+            self.assertEqual(prep_data["method_used"], "checkerboard")
+            self.assertIn("clean transparent RGBA", prep_data["message"])
+
+            # Re-inspecting Shot 1's concept now reports true transparent RGBA!
+            insp2 = self.client.post("/soundstage/api/project/video/slot-model3d/prepare", params=name_q, json={
+                "index": 0,
+                "source_kind": "concept",
+                "inspect_only": True,
+            })
+            self.assertEqual(insp2.status_code, 200, insp2.text)
+            self.assertEqual(insp2.json()["background_kind"], "alpha")
+            self.assertTrue(insp2.json()["has_alpha"])
+
+            # Step 2: Build 3D directly from the confirmed RGBA concept image (NO second image generation!)
+            step2 = self.client.post("/soundstage/api/project/video/slot-model3d/generate", params=name_q, json={
+                "index": 0,
+                "source_kind": "concept",
+                "background_mode": "alpha",
+                "sam31_prompt": "anime mage",
+                "with_texture": True,
+            })
+            self.assertEqual(step2.status_code, 200, step2.text)
+            proj2 = wait_until_idle()
+            self.assertFalse(proj2.get("video_run", {}).get("error"), proj2.get("video_run"))
+            self.assertEqual(len(self.image_gen_calls), 1)  # Did NOT re-generate image!
+            self.assertTrue(mock_k3d.called)
+            self.assertEqual(mock_k3d.call_args.kwargs["background_mode"], "alpha")
+            self.assertEqual(mock_k3d.call_args.kwargs["sam31_prompt"], "anime mage")
+            self.assertEqual(proj2["video"]["plan"]["rows"][0]["model3d"]["state"], "ready")
 
 
 class SoundstageWorkshop3DIntegrationTests(unittest.TestCase):

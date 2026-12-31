@@ -1644,6 +1644,120 @@
     $("enhance-status").hidden = Boolean(app.batch || run?.batch);
   };
 
+  let k3dInspectPath = "";
+  let k3dInspectInfo = null;
+  let k3dUserPickedMode = false;
+
+  const syncK3dControls = () => {
+    const mode = $("k3d-bg-mode")?.value || "auto";
+    const bgKind = k3dInspectInfo?.background_kind || "";
+    const showPrompt = mode === "sam31" || (mode === "auto" && bgKind === "scene");
+    const showTol = mode === "clean_bg" || (mode === "auto" && (bgKind === "checkerboard" || bgKind === "solid"));
+    if ($("k3d-sam-prompt-box")) $("k3d-sam-prompt-box").hidden = !showPrompt;
+    if ($("k3d-tol-box")) $("k3d-tol-box").hidden = !showTol;
+    if ($("k3d-tol-val") && $("k3d-tol")) $("k3d-tol-val").textContent = $("k3d-tol").value;
+    if ($("k3d-cutout-actions")) $("k3d-cutout-actions").hidden = Boolean(app.batch) || mode === "rmbg";
+  };
+
+  const resetK3dPreview = () => {
+    if ($("k3d-cutout-preview")) $("k3d-cutout-preview").hidden = true;
+    if ($("k3d-cutout-img")) $("k3d-cutout-img").removeAttribute("src");
+  };
+
+  const inspectK3dSource = async () => {
+    const guide = $("k3d-guide");
+    if (!guide) return;
+    const item = !app.batch ? app.item : null;
+    if (!item || item.mode !== "Image" || item.model3d || isRemote()) {
+      k3dInspectPath = "";
+      k3dInspectInfo = null;
+      guide.hidden = true;
+      resetK3dPreview();
+      syncK3dControls();
+      return;
+    }
+    if (k3dInspectPath === item.path && k3dInspectInfo) {
+      guide.hidden = false;
+      syncK3dControls();
+      return;
+    }
+    const targetPath = item.path;
+    k3dInspectPath = targetPath;
+    k3dUserPickedMode = false;
+    resetK3dPreview();
+    guide.hidden = false;
+    guide.dataset.kind = "checking";
+    $("k3d-guide-badge").textContent = "Checking source image…";
+    $("k3d-guide-meta").textContent = "";
+    $("k3d-guide-text").textContent = "";
+    try {
+      const info = await request("GET", `/kandinsky3d/inspect?path=${encodeURIComponent(targetPath)}`);
+      if (app.item?.path !== targetPath) return;
+      k3dInspectInfo = info;
+      const badges = {
+        alpha: "✓ Transparent RGBA ready",
+        checkerboard: "Checkerboard BG → Clean RGBA",
+        solid: "Clean studio BG → Clean RGBA",
+        scene: "Complex scene · Confirm cutout",
+      };
+      guide.dataset.kind = info.background_kind || "scene";
+      $("k3d-guide-badge").textContent = badges[info.background_kind] || "Source checked";
+      $("k3d-guide-meta").textContent = `${info.width}×${info.height} · ${info.mode}`;
+      $("k3d-guide-text").textContent = info.summary || "";
+      if (!k3dUserPickedMode && $("k3d-bg-mode") && info.recommended_mode) {
+        $("k3d-bg-mode").value = info.recommended_mode;
+      }
+      syncK3dControls();
+      queueFit();
+    } catch {
+      if (app.item?.path !== targetPath) return;
+      guide.hidden = true;
+      syncK3dControls();
+    }
+  };
+
+  const k3dCutoutParams = () => ({
+    background_mode: $("k3d-bg-mode")?.value || "auto",
+    sam31_prompt: ($("k3d-sam-prompt")?.value || "").trim(),
+    bg_tolerance: ($("k3d-tol-box") && !$("k3d-tol-box").hidden && $("k3d-tol")) ? Number($("k3d-tol").value) : null,
+  });
+
+  const prepareK3dCutout = guard(async ({saveToMedia = false} = {}) => {
+    const item = app.item;
+    if (!item || item.mode !== "Image" || item.model3d) return;
+    const btn = saveToMedia ? $("k3d-save-rgba-btn") : $("k3d-preview-btn");
+    const prevText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = saveToMedia ? "Saving RGBA…" : "Extracting cutout…";
+    }
+    try {
+      const res = await post("/kandinsky3d/prepare", {
+        path: item.path,
+        ...k3dCutoutParams(),
+        save_to_media: saveToMedia,
+      });
+      if ($("k3d-cutout-img")) $("k3d-cutout-img").src = res.preview_data_url;
+      if ($("k3d-cutout-preview")) $("k3d-cutout-preview").hidden = false;
+      const pct = Math.round((Number(res.fg_coverage) || 0) * 100);
+      if ($("k3d-cutout-meta")) $("k3d-cutout-meta").textContent = `Method: ${res.method_used} · Foreground: ${pct}%`;
+      if ($("k3d-cutout-note")) {
+        $("k3d-cutout-note").textContent = res.warning || "Confirmed transparent RGBA cutout — this is exactly what Kandinsky3D will see.";
+        $("k3d-cutout-note").className = res.warning ? "small warn-text" : "small muted";
+      }
+      if (saveToMedia && res.saved_path) {
+        toast(res.message || "Saved clean RGBA cutout to Media.");
+        await loadItems({reset: true, select: res.saved_path});
+      }
+      queueFit();
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+    }
+  });
+
   const renderMethod = () => {
     const method = $("method").value, fields = app.boot.enhance.fields[method] || {};
     $("method-help").textContent = fields.layers
@@ -1670,6 +1784,7 @@
     $("creativity-box").hidden = !fields.creativity;
     $("temperature-box").hidden = !fields.temperature;
     if ($("kandinsky3d-box")) $("kandinsky3d-box").hidden = !fields.kandinsky3d;
+    if (fields.kandinsky3d) inspectK3dSource();
     $("prompt-box").hidden = !fields.prompt;
     $("prompt-help").textContent = fields.prompt_hint || "";
     $("seed-box").hidden = !fields.seed || fields.layers;
@@ -1699,7 +1814,7 @@
         temperature: Number($("temperature").value || 0),
         with_texture: Boolean($("k3d-texture")?.checked ?? true),
         max_faces: Number($("k3d-faces")?.value || 50000),
-        background_mode: $("k3d-bg-mode")?.value || "auto",
+        ...k3dCutoutParams(),
         prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
       });
       takeRuns(answer.runs);
@@ -2920,6 +3035,10 @@
 
     // Batch & Enhance
     $("method").addEventListener("change", renderMethod);
+    $("k3d-bg-mode")?.addEventListener("change", () => { k3dUserPickedMode = true; resetK3dPreview(); syncK3dControls(); });
+    $("k3d-tol")?.addEventListener("input", () => { if ($("k3d-tol-val")) $("k3d-tol-val").textContent = $("k3d-tol").value; });
+    $("k3d-preview-btn")?.addEventListener("click", () => prepareK3dCutout({saveToMedia: false}));
+    $("k3d-save-rgba-btn")?.addEventListener("click", () => prepareK3dCutout({saveToMedia: true}));
     $("batch-toggle").addEventListener("click", () => setWorkspaceView(app.batch ? "browse" : "batch"));
     $("batch-exit")?.addEventListener("click", () => setWorkspaceView("browse"));
     $("batch-select-all").addEventListener("click", () => {
