@@ -39,8 +39,10 @@ from h3_app.serve.models.kandinsky3d import (
     DEFAULT_KANDINSKY3D_TEX_MODEL_ID,
     Kandinsky3DGeometryRunner,
     Kandinsky3DTextureRunner,
+    build_box_island_uv_atlas,
     patch_flex_gemm_triton_kernels,
     prepare_conditioning_rgba,
+    prepare_mesh_uv_fast,
     render_mesh_views,
     render_six_view_native,
 )
@@ -402,6 +404,55 @@ class TestKandinsky3DNativeRasterizerAndPrep(unittest.TestCase):
             self.assertNotIn("0xffffffff", sp_txt)
             self.assertIn("!= -1", sp_txt)
             self.assertIn("other=-1", sp_txt)
+
+    def test_fast_uv_unwrap_fallback_box_island_atlas_and_cancel(self) -> None:
+        import threading
+
+        # Build a multi-component mesh (two separated cubes + 2 degenerate zero-area faces)
+        c1 = _make_unit_cube_mesh(textured=False)
+        c2_verts = c1.vertices * np.array([0.5, 1.5, 0.4], dtype=np.float32) + np.array([2.0, 0.0, 0.0], dtype=np.float32)
+        verts = np.vstack([c1.vertices, c2_verts])
+        faces = np.vstack([c1.faces, c1.faces + len(c1.vertices), [[0, 0, 1], [1, 2, 2]]])
+        mesh = SimpleNamespace(vertices=verts, faces=faces, visual=None)
+
+        # 1) When xatlas times out or fails, prepare_mesh_uv_fast cleans degenerate faces and falls back cleanly
+        emitted: list[tuple[str, float]] = []
+        with patch(
+            "h3_app.serve.models.kandinsky3d._run_xatlas_tuned_subprocess",
+            side_effect=TimeoutError("xatlas timed out"),
+        ):
+            uv_mesh, method = prepare_mesh_uv_fast(
+                mesh,
+                uv_resolution=512,
+                xatlas_timeout_seconds=10.0,
+                emit=lambda st, fr: emitted.append((st, fr)),
+            )
+        self.assertEqual(method, "box_island")
+        self.assertEqual(len(uv_mesh.faces), len(c1.faces) * 2)  # degenerate faces stripped
+        uv = np.asarray(uv_mesh.visual.uv, dtype=np.float32)
+        self.assertEqual(uv.shape, (len(uv_mesh.vertices), 2))
+        self.assertTrue(np.isfinite(uv).all())
+        self.assertGreaterEqual(float(uv.min()), 0.0)
+        self.assertLessEqual(float(uv.max()), 1.0)
+        # Every face must have positive UV area
+        tri_uv = uv[uv_mesh.faces]
+        e1 = tri_uv[:, 1] - tri_uv[:, 0]
+        e2 = tri_uv[:, 2] - tri_uv[:, 0]
+        self.assertTrue(np.all(np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]) > 1e-9))
+        self.assertTrue(any("box-atlas" in st for st, _ in emitted))
+
+        # 2) Direct build_box_island_uv_atlas works cleanly on single meshes too
+        single_uv = build_box_island_uv_atlas(c1, uv_resolution=512)
+        self.assertEqual(len(single_uv.faces), len(c1.faces))
+        self.assertEqual(np.asarray(single_uv.visual.uv).shape, (len(single_uv.vertices), 2))
+
+        # 3) Cancellation aborts UV unwrap immediately without waiting for fallback
+        cancel = threading.Event()
+        cancel.set()
+        from h3_app.serve.models.kandinsky3d import _RequestCancelledError
+
+        with self.assertRaises(_RequestCancelledError):
+            prepare_mesh_uv_fast(c1, uv_resolution=512, cancel_event=cancel)
 
 
 class TestKandinsky3DHttpAndLifecycle(unittest.TestCase):
@@ -1131,6 +1182,55 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
         self.assertEqual(int(m[52, 32]), 255)  # legs kept!
         self.assertEqual(int(m[30, 18]), 255)  # wider overlapping dress kept!
         self.assertEqual(int(m[0, 0]), 0)      # corner stays background (degenerate bg_arr ignored!)
+
+    def test_phase_aware_checkerboard_preserves_white_and_grey_dress_interior(self):
+        # Create a 128x128 baked grey/white checkerboard (8px tiles) containing a figure wearing
+        # a solid white dress with soft grey shading matching both checkerboard tile colors.
+        h, w, tile = 128, 128, 8
+        yy, xx = np.mgrid[0:h, 0:w]
+        phase = ((yy // tile) + (xx // tile)) & 1
+        arr = np.where(phase[..., None] == 0, 192, 214).astype(np.uint8)
+        arr = np.repeat(arr, 3, axis=-1)
+        # Draw a solid dark outline around a white+grey-shaded dress interior (32..96, 40..88)
+        arr[30:98, 38:90] = (70, 50, 110)  # colored border/outfit outline
+        arr[34:94, 42:86] = (214, 214, 214)  # white dress matching c2
+        arr[52:74, 52:76] = (192, 192, 192)  # grey shading matching c1 (non-alternating!)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "white_dress_cb.png"
+            Image.fromarray(arr, mode="RGB").save(p)
+            mask_bytes, bg_kind = k3d_client.extract_clean_background_mask(p)
+        self.assertEqual(bg_kind, "checkerboard")
+        self.assertIsNotNone(mask_bytes)
+        with Image.open(io.BytesIO(mask_bytes)) as im:
+            m = np.asarray(im.convert("L"))
+        self.assertEqual(int(m[4, 4]), 0)       # checkerboard background removed
+        self.assertEqual(int(m[40, 60]), 255)   # white dress kept intact (no hole!)
+        self.assertEqual(int(m[60, 64]), 255)   # grey-shaded dress interior kept intact (no hole!)
+
+    def test_blender_pole_camera_parity_and_auto_placement(self):
+        import math
+        from h3_app.serve.models.kandinsky3d import (
+            _ortho_world_to_camera,
+            _resolve_geo_placement,
+            _resolve_tex_offload,
+        )
+
+        # Top (elev=+pi/2) and bottom (elev=3pi/2) pole matrices must match Blender 4.1.1 exactly
+        w2c_top, _ = _ortho_world_to_camera(math.pi / 2.0, 0.0, 1.5)
+        w2c_bot, _ = _ortho_world_to_camera(3.0 * math.pi / 2.0, 0.0, 1.5)
+        np.testing.assert_allclose(w2c_top[:, :3], np.diag([-1.0, -1.0, 1.0]), atol=1e-6)
+        np.testing.assert_allclose(w2c_bot[:, :3], np.diag([-1.0, 1.0, -1.0]), atol=1e-6)
+        self.assertAlmostEqual(float(w2c_top[2, 3]), -1.5, places=6)
+        self.assertAlmostEqual(float(w2c_bot[2, 3]), -1.5, places=6)
+
+        with patch("h3_app.serve.models.kandinsky3d._gpu_total_gib", return_value=96.0):
+            self.assertEqual(_resolve_geo_placement("auto", torch.device("cuda:0")), "resident")
+            self.assertEqual(_resolve_tex_offload("auto", torch.device("cuda:0")), "none")
+        with patch("h3_app.serve.models.kandinsky3d._gpu_total_gib", return_value=24.0):
+            self.assertEqual(_resolve_geo_placement("auto", torch.device("cuda:0")), "staged")
+            self.assertEqual(_resolve_tex_offload("auto", torch.device("cuda:0")), "model")
+        with patch("h3_app.serve.models.kandinsky3d._gpu_total_gib", return_value=16.0):
+            self.assertEqual(_resolve_tex_offload("auto", torch.device("cuda:0")), "sequential")
 
 
 if __name__ == "__main__":

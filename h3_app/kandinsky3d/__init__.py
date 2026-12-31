@@ -591,7 +591,7 @@ def generate_mesh(
     coarse_steps: int | None = None,
     detail_steps: int | None = None,
     max_faces: int | None = None,
-    placement: str = "staged",
+    placement: str = "auto",
     render_preview: bool = False,
     runtime,
     free_gpu=None,
@@ -650,7 +650,7 @@ def generate_mesh(
         model_id=GEO_MODEL_ID,
         kind="kandinsky3d_geo",
         model_path=geo_dir,
-        estimated_footprint_mib=(32.0 if placement == "resident" else 18.0) * 1024.0,
+        estimated_footprint_mib=(32.0 if placement in {"resident", "auto"} else 18.0) * 1024.0,
         options=opts,
         endpoint="/v1/vision/mesh3d",
         req_body=req_body,
@@ -675,7 +675,8 @@ def texture_mesh(
     num_inference_steps: int | None = None,
     guidance_scale: float | None = None,
     material_guidance_scale: float | None = None,
-    offload: str = "model",
+    max_uv_faces: int | None = KANDINSKY3D_DEFAULT_MAX_FACES,
+    offload: str = "auto",
     renderer: str = "auto",
     blender_path: Path | str | None = None,
     return_textures: bool = False,
@@ -728,6 +729,7 @@ def texture_mesh(
         ("num_inference_steps", num_inference_steps, int),
         ("guidance_scale", guidance_scale, float),
         ("material_guidance_scale", material_guidance_scale, float),
+        ("max_uv_faces", max_uv_faces, int),
     ):
         if val is not None:
             req_body[key] = cast(val)
@@ -757,7 +759,7 @@ def image_to_3d(
     input_path: Path | str,
     output_path: Path | str,
     with_texture: bool = True,
-    max_faces: int | None = 100_000,
+    max_faces: int | None = KANDINSKY3D_DEFAULT_MAX_FACES,
     mask_path: Path | str | None = None,
     remove_background: bool = True,
     background_mode: str = "auto",
@@ -765,7 +767,7 @@ def image_to_3d(
     bg_tolerance: float | None = None,
     seed: int = 42,
     renderer: str = "auto",
-    offload: str = "model",
+    offload: str = "auto",
     render_preview: bool = True,
     runtime,
     free_gpu=None,
@@ -815,7 +817,20 @@ def image_to_3d(
     if not with_texture:
         return {**geo_res, "textured": False, "cutout_method": cutout_method}
 
-    shared_h3_serve(runtime).sleep_model(GEO_MODEL_ID)
+    # On hosts with <96 GiB RAM, unload Geometry (~17.5 GiB) instead of sleeping it in pinned RAM
+    # so Geometry + Texture never stack to ~40 GiB host RAM; SSD reload takes only ~4.5s.
+    mgr = shared_h3_serve(runtime)
+    host_ram_gib = 0.0
+    try:
+        import psutil
+
+        host_ram_gib = psutil.virtual_memory().total / (1024.0 ** 3)
+    except Exception:
+        pass
+    if host_ram_gib and host_ram_gib < 96.0:
+        mgr.unload_model(GEO_MODEL_ID)
+    else:
+        mgr.sleep_model(GEO_MODEL_ID)
     tex_res = texture_mesh(
         input_path=src_path,
         mesh_path=geo_target,
@@ -823,6 +838,7 @@ def image_to_3d(
         mask_bytes=resolved_mask,
         remove_background=use_rmbg,
         seed=seed,
+        max_uv_faces=max_faces,
         offload=offload,
         renderer=renderer,
         render_preview=render_preview,

@@ -493,7 +493,7 @@ def _load_kandinsky3d_geo(
         spec.model_path,
         dino_path=opts.get("dino_path"),
         rmbg_path=opts.get("rmbg_path"),
-        placement=str(opts.get("placement", "staged")),
+        placement=str(opts.get("placement", "auto")),
         dtype=str(opts.get("dtype", "float16")),
         dit_flash_backend=opts.get("dit_flash_backend"),
         vae_flash_backend=opts.get("vae_flash_backend"),
@@ -515,7 +515,7 @@ def _load_kandinsky3d_tex(
     opts = spec.options
     return Kandinsky3DTextureRunner.load(
         spec.model_path,
-        offload=str(opts.get("offload", "model")),
+        offload=str(opts.get("offload", "auto")),
         blender_path=opts.get("blender_path"),
         renderer=str(opts.get("renderer", "auto")),
         rmbg_path=opts.get("rmbg_path"),
@@ -819,7 +819,7 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
         signature_options=lambda opts: {
             "dino_path": _opt_path_str(opts.get("dino_path")),
             "rmbg_path": _opt_path_str(opts.get("rmbg_path")),
-            "placement": str(opts.get("placement", "staged")).lower(),
+            "placement": str(opts.get("placement", "auto")).lower(),
             "dtype": str(opts.get("dtype", "float16")).lower(),
             "dit_flash_backend": str(opts.get("dit_flash_backend") or "").lower(),
             "vae_flash_backend": str(opts.get("vae_flash_backend") or "").lower(),
@@ -843,7 +843,7 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
         ),
         estimate_footprint_mib=lambda _dir: 24.0 * 1024.0,
         signature_options=lambda opts: {
-            "offload": str(opts.get("offload", "model")).lower(),
+            "offload": str(opts.get("offload", "auto")).lower(),
             "blender_path": _opt_path_str(opts.get("blender_path")),
             "renderer": str(opts.get("renderer", "auto")).lower(),
             "rmbg_path": _opt_path_str(opts.get("rmbg_path")),

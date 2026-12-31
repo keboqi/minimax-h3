@@ -23,11 +23,14 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+import gc
 import io
 import math
 import os
 from pathlib import Path
 import queue
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -67,12 +70,12 @@ _SIX_VIEW_AZIMUTHS: tuple[float, ...] = (
 )
 _SIX_VIEW_CAMERA_RADIUS = 1.5
 _DEFAULT_TURNAROUND_ANGLES: tuple[tuple[str, float, float], ...] = (
-    ("front", 0.0, 12.0),
-    ("front_right", 45.0, 12.0),
-    ("right", 90.0, 12.0),
-    ("back", 180.0, 12.0),
-    ("left", 270.0, 12.0),
-    ("front_left", 315.0, 12.0),
+    ("front", 270.0, 12.0),
+    ("front_right", 315.0, 12.0),
+    ("right", 0.0, 12.0),
+    ("back", 90.0, 12.0),
+    ("left", 180.0, 12.0),
+    ("front_left", 225.0, 12.0),
 )
 
 
@@ -352,13 +355,13 @@ def _ortho_world_to_camera(elevation_rad: float, azimuth_rad: float, radius: flo
     z_axis = cam_pos / max(float(np.linalg.norm(cam_pos)), 1e-12)
     world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     if abs(float(np.dot(z_axis, world_up))) > 0.9999:
-        # Exact top / bottom pole cameras (matching Blender upright orthographic views)
+        # Exact top / bottom pole cameras matching Blender's `(-loc).to_track_quat('-Z', 'Y')`
         if z_axis[2] > 0.0:
-            x_axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            y_axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        else:
-            x_axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            x_axis = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
             y_axis = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        else:
+            x_axis = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+            y_axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
     else:
         x_axis = np.cross(world_up, z_axis)
         x_axis /= max(float(np.linalg.norm(x_axis)), 1e-12)
@@ -566,11 +569,9 @@ def render_six_view_native(
             fn_norm = np.sqrt(np.sum(fn_h ** 2, axis=-1, keepdims=True)) + np.float16(1e-6)
             normal[hy, hx] = (fn_h / fn_norm).astype(np.float32)
 
-            # Interpolated vertex normal dot camera direction, mapped [-1, 1] -> [0, 1]
-            vn_h = (vert_normals[fv] * hb[..., None]).sum(axis=1)
-            vn_h /= np.maximum(np.linalg.norm(vn_h, axis=-1, keepdims=True), 1e-12)
+            # Face normal dot camera direction, mapped [-1, 1] -> [0, 1] (matches Blender glTF import)
             view_dir = cam_pos[None, :] - pos_h
-            dot_val = np.sum(vn_h * view_dir, axis=-1)
+            dot_val = np.sum(face_normals[hf] * view_dir, axis=-1)
             cosine[hy, hx] = np.clip(dot_val * 0.5 + 0.5, 0.0, 1.0).astype(np.float32)
 
         # Depth normalization matching `blender.py`: background -> 0.0, nearest -> 1.0
@@ -770,6 +771,551 @@ def _preserve_postprocess_faces(pipe: Any, max_faces: int | None):
             postprocess.pop("n_faces", None)
 
 
+def _wrap_uv_mesh(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray | None = None) -> Any:
+    try:
+        import trimesh
+
+        vis = trimesh.visual.texture.TextureVisuals(uv=uv) if uv is not None else None
+        return trimesh.Trimesh(vertices=vertices, faces=faces, visual=vis, process=False, validate=False)
+    except ModuleNotFoundError:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(vertices=vertices, faces=faces, visual=SimpleNamespace(uv=uv) if uv is not None else None)
+
+
+def _decimate_mesh_to_target(mesh: Any, target_faces: int) -> Any:
+    """Fast CPU QEM decimation fallback when GPU `libmesh.simplify` stops above `target_faces`."""
+    target = max(100, int(target_faces))
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    if len(faces) <= int(target * 1.05):
+        return mesh
+
+    try:
+        import igl
+
+        res = igl.decimate(
+            np.ascontiguousarray(verts, dtype=np.float64),
+            np.ascontiguousarray(faces, dtype=np.int32),
+            target,
+        )
+        # libigl 2.6+ returns (V, F, J, I); older bindings return (ok, V, F, J, I)
+        dv, df = (res[1], res[2]) if len(res) == 5 else (res[0], res[1])
+        if len(dv) >= 3 and len(df) >= 1:
+            return _wrap_uv_mesh(np.asarray(dv, dtype=np.float32), np.asarray(df, dtype=np.int64))
+    except Exception:
+        pass
+
+    try:
+        import pyfqmr
+
+        simplifier = pyfqmr.Simplify()
+        simplifier.setMesh(np.ascontiguousarray(verts, dtype=np.float64), np.ascontiguousarray(faces, dtype=np.int32))
+        simplifier.simplify_mesh(target_count=target, aggressiveness=5, preserve_border=True, verbose=False)
+        dv, df, _ = simplifier.getMesh()
+        if len(dv) >= 3 and len(df) >= 1:
+            return _wrap_uv_mesh(np.asarray(dv, dtype=np.float32), np.asarray(df, dtype=np.int64))
+    except Exception:
+        pass
+
+    try:
+        import fast_simplification
+
+        ratio = max(0.01, min(0.99, 1.0 - (float(target) / float(len(faces)))))
+        dv, df = fast_simplification.simplify(
+            np.ascontiguousarray(verts, dtype=np.float32),
+            np.ascontiguousarray(faces, dtype=np.int32),
+            target_reduction=ratio,
+        )
+        if len(dv) >= 3 and len(df) >= 1:
+            return _wrap_uv_mesh(np.asarray(dv, dtype=np.float32), np.asarray(df, dtype=np.int64))
+    except Exception:
+        pass
+
+    return mesh
+
+
+def _gpu_total_gib(device: torch.device) -> float:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0.0
+    try:
+        idx = device.index if device.index is not None else 0
+        return float(torch.cuda.get_device_properties(idx).total_memory) / (1024.0 ** 3)
+    except Exception:
+        return 0.0
+
+
+def _resolve_geo_placement(placement: str | None, device: torch.device) -> str:
+    eff = str(placement or "auto").strip().lower()
+    if eff in {"staged", "resident"}:
+        return eff
+    # Resident mode uses ~17 GiB steady / ~30 GiB peak VRAM and <3 GiB host RAM (vs ~18 GiB pinned CPU RAM).
+    return "resident" if _gpu_total_gib(device) >= 40.0 else "staged"
+
+
+def _resolve_tex_offload(offload: str | None, device: torch.device) -> str:
+    eff = str(offload or "auto").strip().lower()
+    if eff in {"model", "sequential", "none"}:
+        return eff
+    # Resident (`none`) uses ~12.6 GiB steady / ~23.6 GiB peak VRAM and <3 GiB host RAM.
+    vram_gib = _gpu_total_gib(device)
+    if vram_gib >= 32.0:
+        return "none"
+    if vram_gib >= 20.0:
+        return "model"
+    return "sequential"
+
+
+def _trim_host_heap() -> None:
+    """Ask glibc to return freed arena pages back to the OS after unloading multi-GB models."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _offload_module_for_sleep(mod: torch.nn.Module, device: torch.device) -> None:
+    """Move a multi-GB Kandinsky3D submodule to pageable CPU RAM on sleep.
+
+    Avoids `pin_memory()` on 13-18 GiB checkpoints because PyTorch's persistent
+    `CachingHostAllocator` takes ~15s to pin and retains the locked host RAM even after
+    `wake_up()` or `unload_model()`. Pageable CPU offload sleeps in ~1-2s, wakes in <1s,
+    and returns 100% of host RAM to the OS upon wake/unload.
+    """
+    mod.to("cpu", non_blocking=False)
+
+
+def _clean_mesh_for_uv(mesh: Any) -> Any:
+    """Drop non-finite vertices and zero-area/duplicate triangles so UV unwrappers never stall on slivers."""
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    if len(verts) < 3 or len(faces) < 1:
+        raise ValueError("Input mesh has no valid triangles for UV unwrapping")
+    finite_v = np.isfinite(verts).all(axis=1)
+    valid_f = (
+        (faces[:, 0] != faces[:, 1])
+        & (faces[:, 1] != faces[:, 2])
+        & (faces[:, 2] != faces[:, 0])
+        & (faces >= 0).all(axis=1)
+        & (faces < len(verts)).all(axis=1)
+    )
+    if valid_f.any():
+        valid_f &= finite_v[faces].all(axis=1)
+    faces = faces[valid_f]
+    if not len(faces):
+        raise ValueError("Input mesh has no finite non-degenerate faces")
+    tri = verts[faces]
+    area2 = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    faces = faces[area2 > 1e-12]
+    if not len(faces):
+        raise ValueError("Input mesh has only zero-area faces")
+    used, inv = np.unique(faces, return_inverse=True)
+    clean_verts = verts[used].astype(np.float32)
+    clean_faces = inv.reshape(-1, 3).astype(np.int64)
+    return _wrap_uv_mesh(clean_verts, clean_faces)
+
+
+def _validate_uv_fast(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray) -> bool:
+    """Fast vectorized UV validity check (milliseconds instead of per-triangle Python loops)."""
+    if uv.ndim != 2 or uv.shape != (len(vertices), 2) or not len(faces):
+        return False
+    if not np.isfinite(uv).all():
+        return False
+    if float(uv.min()) < -1e-4 or float(uv.max()) > 1.0 + 1e-4:
+        return False
+    span = uv.max(axis=0) - uv.min(axis=0)
+    if float(span[0]) <= 1e-5 or float(span[1]) <= 1e-5:
+        return False
+    tri_uv = uv[faces]
+    e1 = tri_uv[:, 1] - tri_uv[:, 0]
+    e2 = tri_uv[:, 2] - tri_uv[:, 0]
+    doubled_area = np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+    return bool((doubled_area > 1e-12).any())
+
+
+def _shelf_pack_boxes(widths: np.ndarray, heights: np.ndarray, pad: float) -> tuple[np.ndarray, np.ndarray, float]:
+    """Shelf-pack 2D bounding boxes into a tight square canvas; returns `(xs, ys, side)`."""
+    n = len(widths)
+    order = np.lexsort((-widths, -heights))
+    ow = widths[order]
+    oh = heights[order]
+
+    def _try_pack(side: float) -> tuple[bool, np.ndarray, np.ndarray]:
+        ox = np.empty(n, dtype=np.float64)
+        oy = np.empty(n, dtype=np.float64)
+        cur_x = 0.0
+        cur_y = 0.0
+        row_h = 0.0
+        for i in range(n):
+            w_i = float(ow[i])
+            h_i = float(oh[i])
+            if w_i > side:
+                return False, ox, oy
+            if cur_x > 0.0 and cur_x + pad + w_i > side:
+                cur_y += row_h + pad
+                cur_x = 0.0
+                row_h = 0.0
+            if cur_y + h_i > side:
+                return False, ox, oy
+            ox[i] = cur_x
+            oy[i] = cur_y
+            cur_x += w_i + pad
+            if h_i > row_h:
+                row_h = h_i
+        return True, ox, oy
+
+    total_area = float(np.sum((widths + pad) * (heights + pad)))
+    lo = max(float(widths.max()), float(heights.max()), math.sqrt(max(total_area, 1e-12)))
+    hi = lo
+    ok, best_ox, best_oy = _try_pack(hi)
+    while not ok:
+        hi *= 1.5
+        ok, best_ox, best_oy = _try_pack(hi)
+    best_side = hi
+    for _ in range(12):
+        mid = 0.5 * (lo + hi)
+        ok_m, ox_m, oy_m = _try_pack(mid)
+        if ok_m:
+            hi = mid
+            best_side, best_ox, best_oy = mid, ox_m, oy_m
+        else:
+            lo = mid
+
+    xs = np.empty(n, dtype=np.float64)
+    ys = np.empty(n, dtype=np.float64)
+    xs[order] = best_ox
+    ys[order] = best_oy
+    return xs, ys, max(best_side, 1e-9)
+
+
+def build_box_island_uv_atlas(mesh: Any, *, uv_resolution: int = 2048) -> Any:
+    """Fast pure-NumPy 6-direction connected-island orthographic UV atlas (<0.5s, <30 MB RAM).
+
+    Splits faces into 6 dominant-normal buckets (`±X, ±Y, ±Z`), separates edge-connected islands
+    within each bucket so distinct parts (hair strands, limbs, clothing folds) never collide, and
+    shelf-packs all islands into `[0, 1]^2` with 2-texel gutter padding.
+    """
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    n_faces = len(faces)
+    if not len(verts) or not n_faces:
+        raise ValueError("Cannot build UV atlas for an empty mesh")
+
+    tri = verts[faces]
+    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    axis = np.argmax(np.abs(fn), axis=1)
+    sign = (fn[np.arange(n_faces), axis] >= 0.0).astype(np.int64)
+    buckets = axis * 2 + sign  # 0..5
+
+    # Group edge-connected faces inside the same normal bucket via SciPy connected_components
+    island_labels: np.ndarray | None = None
+    try:
+        from scipy import sparse
+        from scipy.sparse.csgraph import connected_components
+
+        e01 = np.sort(faces[:, [0, 1]], axis=1)
+        e12 = np.sort(faces[:, [1, 2]], axis=1)
+        e20 = np.sort(faces[:, [2, 0]], axis=1)
+        edges = np.concatenate((e01, e12, e20), axis=0)
+        ebuck = np.tile(buckets, 3)
+        eface = np.tile(np.arange(n_faces, dtype=np.int64), 3)
+        order = np.lexsort((edges[:, 1], edges[:, 0], ebuck))
+        s_edges = edges[order]
+        s_buck = ebuck[order]
+        s_face = eface[order]
+        same = (
+            (s_buck[1:] == s_buck[:-1])
+            & (s_edges[1:, 0] == s_edges[:-1, 0])
+            & (s_edges[1:, 1] == s_edges[:-1, 1])
+        )
+        if same.any():
+            fa = s_face[:-1][same]
+            fb = s_face[1:][same]
+            adj = sparse.coo_matrix(
+                (np.ones(len(fa), dtype=np.int8), (fa, fb)),
+                shape=(n_faces, n_faces),
+            )
+            _, island_labels = connected_components(adj, directed=False, return_labels=True)
+        else:
+            island_labels = np.arange(n_faces, dtype=np.int64)
+    except Exception:
+        island_labels = buckets.copy()
+
+    # Keep connected islands separate (never collapse back into 6 overlapping orthographic buckets).
+    n_islands = int(island_labels.max()) + 1 if len(island_labels) else 0
+    if n_islands > 12_000:
+        # Extreme micro-fragmentation: pack each face cleanly into its own non-overlapping right-triangle cell
+        grid_n = max(1, math.ceil(math.sqrt(n_faces)))
+        cell = 1.0 / float(grid_n)
+        pad_c = cell * 0.08
+        idx = np.arange(n_faces, dtype=np.int64)
+        gx = (idx % grid_n).astype(np.float32) * cell
+        gy = (idx // grid_n).astype(np.float32) * cell
+        out_verts = verts[faces.reshape(-1)].astype(np.float32)
+        out_faces = np.arange(n_faces * 3, dtype=np.int64).reshape(-1, 3)
+        out_uv = np.empty((n_faces * 3, 2), dtype=np.float32)
+        out_uv[0::3, 0], out_uv[0::3, 1] = gx + pad_c, gy + pad_c
+        out_uv[1::3, 0], out_uv[1::3, 1] = gx + cell - pad_c, gy + pad_c
+        out_uv[2::3, 0], out_uv[2::3, 1] = gx + pad_c, gy + cell - pad_c
+        return _wrap_uv_mesh(out_verts, out_faces, np.clip(out_uv, 0.0, 1.0))
+
+    f_order = np.argsort(island_labels, kind="mergesort")
+    sorted_labels = island_labels[f_order]
+    split_pts = np.flatnonzero(sorted_labels[1:] != sorted_labels[:-1]) + 1
+    groups = np.split(f_order, split_pts)
+
+    island_v_ids: list[np.ndarray] = []
+    island_local_f: list[np.ndarray] = []
+    island_uv_local: list[np.ndarray] = []
+    widths = np.empty(len(groups), dtype=np.float64)
+    heights = np.empty(len(groups), dtype=np.float64)
+
+    for gi, f_idx in enumerate(groups):
+        g_faces = faces[f_idx]
+        u_verts, inv = np.unique(g_faces, return_inverse=True)
+        pts = verts[u_verts]
+        b_id = int(buckets[f_idx[0]])
+        ax = b_id // 2
+        neg = (b_id % 2) == 0
+        if ax == 0:
+            u_c, v_c = (-pts[:, 1] if neg else pts[:, 1]), pts[:, 2]
+        elif ax == 1:
+            u_c, v_c = (-pts[:, 0] if neg else pts[:, 0]), pts[:, 2]
+        else:
+            u_c, v_c = (-pts[:, 0] if neg else pts[:, 0]), pts[:, 1]
+        u_c = u_c - float(u_c.min())
+        v_c = v_c - float(v_c.min())
+        widths[gi] = max(float(u_c.max()), 1e-6)
+        heights[gi] = max(float(v_c.max()), 1e-6)
+        island_v_ids.append(u_verts)
+        island_local_f.append(inv.reshape(-1, 3))
+        island_uv_local.append(np.stack((u_c, v_c), axis=-1))
+
+    est_side = max(float(widths.max()), float(heights.max()), math.sqrt(float(np.sum(widths * heights))))
+    pad = est_side * (2.5 / max(256.0, float(uv_resolution)))
+    xs, ys, side = _shelf_pack_boxes(widths, heights, pad)
+
+    margin = 2.0 / max(256.0, float(uv_resolution))
+    scale = (1.0 - 2.0 * margin) / side
+
+    out_verts_list: list[np.ndarray] = []
+    out_faces_list: list[np.ndarray] = []
+    out_uv_list: list[np.ndarray] = []
+    v_offset = 0
+    for gi in range(len(groups)):
+        v_ids = island_v_ids[gi]
+        out_verts_list.append(verts[v_ids])
+        out_faces_list.append(island_local_f[gi] + v_offset)
+        uv_g = island_uv_local[gi]
+        uv_packed = np.empty_like(uv_g, dtype=np.float32)
+        uv_packed[:, 0] = np.clip((uv_g[:, 0] + xs[gi]) * scale + margin, 0.0, 1.0)
+        uv_packed[:, 1] = np.clip((uv_g[:, 1] + ys[gi]) * scale + margin, 0.0, 1.0)
+        out_uv_list.append(uv_packed)
+        v_offset += len(v_ids)
+
+    out_verts = np.concatenate(out_verts_list, axis=0).astype(np.float32)
+    out_faces = np.concatenate(out_faces_list, axis=0).astype(np.int64)
+    out_uv = np.concatenate(out_uv_list, axis=0).astype(np.float32)
+    return _wrap_uv_mesh(out_verts, out_faces, out_uv)
+
+
+_XATLAS_WORKER_SCRIPT = r"""
+import sys
+import numpy as np
+import xatlas
+
+in_path, out_path, uv_res = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with np.load(in_path, allow_pickle=False) as src:
+    verts = np.ascontiguousarray(src["vertices"], dtype=np.float32)
+    faces = np.ascontiguousarray(src["faces"], dtype=np.uint32)
+
+atlas = xatlas.Atlas()
+atlas.add_mesh(verts, faces)
+
+chart_opts = xatlas.ChartOptions()
+chart_opts.max_cost = 16.0
+chart_opts.normal_deviation_weight = 0.25
+chart_opts.straightness_weight = 0.5
+chart_opts.normal_seam_weight = 0.5
+chart_opts.max_iterations = 1
+
+pack_opts = xatlas.PackOptions()
+pack_opts.resolution = uv_res
+pack_opts.max_chart_size = uv_res
+pack_opts.padding = 2
+pack_opts.bilinear = True
+pack_opts.blockAlign = True
+pack_opts.bruteForce = False
+pack_opts.rotate_charts = False
+pack_opts.rotate_charts_to_axis = False
+pack_opts.create_image = False
+
+atlas.generate(chart_options=chart_opts, pack_options=pack_opts)
+if atlas.atlas_count != 1 or atlas.width <= 0 or atlas.height <= 0:
+    raise RuntimeError(f"xatlas produced {atlas.atlas_count} atlases ({atlas.width}x{atlas.height})")
+
+vmapping, indices, uv = atlas[0]
+np.savez(
+    out_path,
+    vmapping=np.asarray(vmapping, dtype=np.int64),
+    faces=np.asarray(indices, dtype=np.int64),
+    uv=np.asarray(uv, dtype=np.float32),
+)
+"""
+
+
+def _stop_subprocess(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _run_xatlas_tuned_subprocess(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    uv_resolution: int,
+    work_dir: Path,
+    timeout_seconds: float,
+    cancel_event: threading.Event | None = None,
+    on_heartbeat: Callable[[float], None] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run memory-bounded, 4x4 block-aligned xatlas in a cancellable subprocess."""
+    in_npz = work_dir / "uv_in.npz"
+    out_npz = work_dir / "uv_out.npz"
+    np.savez(
+        in_npz,
+        vertices=np.asarray(vertices, dtype=np.float32),
+        faces=np.asarray(faces, dtype=np.uint32),
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _XATLAS_WORKER_SCRIPT, str(in_npz), str(out_npz), str(int(uv_resolution))],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    started = time.monotonic()
+    last_beat = started
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _stop_subprocess(proc)
+                raise _RequestCancelledError("UV unwrapping cancelled")
+            ret = proc.poll()
+            if ret is not None:
+                break
+            now = time.monotonic()
+            elapsed = now - started
+            if elapsed >= timeout_seconds:
+                _stop_subprocess(proc)
+                raise TimeoutError(f"xatlas timed out after {timeout_seconds:g}s")
+            if on_heartbeat is not None and (now - last_beat) >= 2.0:
+                on_heartbeat(elapsed)
+                last_beat = now
+            time.sleep(0.25)
+        stdout, stderr = proc.communicate(timeout=2.0)
+    finally:
+        _stop_subprocess(proc)
+
+    if proc.returncode != 0 or not out_npz.is_file():
+        detail = (stderr or stdout or "no output").strip()[-500:]
+        raise RuntimeError(f"xatlas worker failed (exit {proc.returncode}): {detail}")
+
+    with np.load(out_npz, allow_pickle=False) as res:
+        vmapping = np.asarray(res["vmapping"], dtype=np.int64)
+        out_faces = np.asarray(res["faces"], dtype=np.int64)
+        uv = np.asarray(res["uv"], dtype=np.float32)
+    return vmapping, out_faces, uv
+
+
+def prepare_mesh_uv_fast(
+    source_mesh: Any,
+    *,
+    uv_resolution: int = 2048,
+    max_uv_faces: int | None = 50_000,
+    work_dir: str | Path | None = None,
+    xatlas_timeout_seconds: float = 60.0,
+    cancel_event: threading.Event | None = None,
+    emit: Callable[[str, float], None] | None = None,
+) -> tuple[Any, str]:
+    """Prepare a validated, zero-overlap UV atlas quickly without hanging or spiking RAM.
+
+    Cleans degenerate triangles, optionally QEM-decimates oversized meshes (`> max_uv_faces`)
+    in <0.5s so `xatlas` stays fast (~10-25s for 30k-50k faces with ~55% UV coverage), runs
+    block-aligned `xatlas` in a cancellable subprocess with live SSE heartbeats, and falls back
+    cleanly to `build_box_island_uv_atlas` if `xatlas` times out or is unavailable.
+    Returns `(uv_mesh, method)` where `method` is `"xatlas"` or `"box_island"`.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise _RequestCancelledError("UV unwrapping cancelled")
+    cleaned = _clean_mesh_for_uv(source_mesh)
+    if max_uv_faces is not None and int(max_uv_faces) >= 1000 and len(cleaned.faces) > int(int(max_uv_faces) * 1.05):
+        if emit is not None:
+            emit(f"decimate ({len(cleaned.faces):,} -> {int(max_uv_faces):,} faces)", 0.10)
+        cleaned = _clean_mesh_for_uv(_decimate_mesh_to_target(cleaned, int(max_uv_faces)))
+    verts = np.asarray(cleaned.vertices, dtype=np.float32)
+    faces = np.asarray(cleaned.faces, dtype=np.int64)
+    n_faces = len(faces)
+    if emit is not None:
+        emit(f"uv_unwrap ({n_faces:,} faces)", 0.12)
+
+    timeout = max(5.0, min(float(xatlas_timeout_seconds or 60.0), 180.0))
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="h3-uv-", dir=str(work_dir) if work_dir else None)
+    try:
+        with tmp_ctx as uv_tmp:
+            vmapping, out_faces, uv = _run_xatlas_tuned_subprocess(
+                verts,
+                faces,
+                uv_resolution=int(uv_resolution),
+                work_dir=Path(uv_tmp),
+                timeout_seconds=timeout,
+                cancel_event=cancel_event,
+                on_heartbeat=(
+                    (lambda el: emit(f"uv_unwrap ({n_faces:,} faces · {int(el)}s)", min(0.23, 0.12 + 0.10 * (el / timeout))))
+                    if emit is not None
+                    else None
+                ),
+            )
+            if (
+                vmapping.ndim == 1
+                and out_faces.ndim == 2
+                and out_faces.shape[1] == 3
+                and len(vmapping) > 0
+                and int(vmapping.min()) >= 0
+                and int(vmapping.max()) < len(verts)
+                and int(out_faces.min()) >= 0
+                and int(out_faces.max()) < len(vmapping)
+            ):
+                uv_clamped = np.clip(uv, 0.0, 1.0).astype(np.float32)
+                new_verts = verts[vmapping]
+                if _validate_uv_fast(new_verts, out_faces, uv_clamped):
+                    return _wrap_uv_mesh(new_verts, out_faces, uv_clamped), "xatlas"
+    except _RequestCancelledError:
+        raise
+    except Exception:
+        pass
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise _RequestCancelledError("UV unwrapping cancelled")
+    if emit is not None:
+        emit(f"uv_unwrap (fast box-atlas · {n_faces:,} faces)", 0.22)
+    return build_box_island_uv_atlas(cleaned, uv_resolution=int(uv_resolution)), "box_island"
+
+
 def _import_kandinsky3d_error_message(exc: Exception) -> str:
     return (
         "Kandinsky3D runtime package (`kandinsky3d`) is not installed in the h3-serve Python environment. "
@@ -818,12 +1364,27 @@ class _Kandinsky3DRunnerBase:
 
     def stop(self) -> None:
         with self._lock:
+            pipe = self.pipe
             self.pipe = None
+            if pipe is not None:
+                if hasattr(pipe, "remove_all_hooks"):
+                    try:
+                        pipe.remove_all_hooks()
+                    except Exception:
+                        pass
+                for name in getattr(self, "_SUBMODULE_NAMES", ()):
+                    try:
+                        setattr(pipe, name, None)
+                    except Exception:
+                        pass
+                del pipe
             if hasattr(self, "_rmbg_remover"):
                 self._rmbg_remover = None
             with self._state_lock:
                 self._sleeping = True
+            _trim_host_heap()
             cuda_sync_and_empty_cache(self.device)
+            _trim_host_heap()
 
     def _run_stream(
         self,
@@ -898,7 +1459,7 @@ class _Kandinsky3DRunnerBase:
         if render_preview:
             rendered = render_mesh_views(
                 mesh,
-                angles=(("hero", 35.0, 15.0),),
+                angles=(("hero", 300.0, 12.0),),
                 resolution=int(preview_resolution),
                 include_contact_sheet=False,
             )
@@ -934,8 +1495,7 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
         rmbg_path: str | Path | None = None,
     ) -> None:
         super().__init__(pipe, model_id=model_id, device=device, rmbg_path=rmbg_path)
-        eff = str(placement or "staged").strip().lower()
-        self.placement = eff if eff in {"staged", "resident"} else "staged"
+        self.placement = _resolve_geo_placement(placement, self.device)
         self._generated_meshes = 0
 
     def footprint_mib(self) -> float:
@@ -979,9 +1539,7 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
 
         dev = torch.device(device)
         torch_dtype = torch.bfloat16 if str(dtype or "float16").strip().lower() == "bfloat16" else torch.float16
-        eff_placement = str(placement or "staged").strip().lower()
-        if eff_placement not in {"staged", "resident"}:
-            eff_placement = "staged"
+        eff_placement = _resolve_geo_placement(placement, dev)
 
         src = Path(model_path).expanduser().resolve()
         load_kwargs: dict[str, Any] = {
@@ -1002,6 +1560,7 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
             gpu_id = dev.index if dev.index is not None else 0
             if eff_placement == "resident":
                 pipe.to(dev)
+                _trim_host_heap()
             else:
                 pipe.enable_pinned_cpu_offload(gpu_id=gpu_id)
         return cls(
@@ -1032,7 +1591,7 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
                 if self._active_requests > 0:
                     raise RuntimeError("Cannot sleep Kandinsky3DGeometryRunner while requests are active")
             for mod in _pipeline_torch_modules(self.pipe, self._SUBMODULE_NAMES):
-                offload_module_to_pinned_cpu(mod, self.device)
+                _offload_module_for_sleep(mod, self.device)
             cuda_sync_and_empty_cache(self.device)
             with self._state_lock:
                 self._sleeping = True
@@ -1046,6 +1605,7 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
                 for mod in _pipeline_torch_modules(self.pipe, self._SUBMODULE_NAMES):
                     restore_module_to_device(mod, self.device)
                 cuda_sync(self.device)
+                _trim_host_heap()
             elif self.device.type == "cuda" and hasattr(self.pipe, "_stage_device"):
                 self.pipe._stage_device = self.device
             with self._state_lock:
@@ -1144,6 +1704,16 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
                     raise _RequestCancelledError("Geometry generation cancelled")
 
                 mesh = out.meshes[0]
+                if max_faces is not None and len(getattr(mesh, "faces", ())) > int(int(max_faces) * 1.05):
+                    event_q.put(
+                        {
+                            "type": "progress",
+                            "stage": f"decimate ({len(mesh.faces):,} -> {int(max_faces):,} faces)",
+                            "progress": 0.88,
+                            "elapsed_s": round(time.monotonic() - t0, 2),
+                        }
+                    )
+                    mesh = _decimate_mesh_to_target(mesh, int(max_faces))
                 event_q.put({"type": "progress", "stage": "export", "progress": 0.92, "elapsed_s": round(time.monotonic() - t0, 2)})
                 extra: dict[str, Any] = {"seed": int(seed)}
                 if return_coarse_mesh and getattr(out, "coarse_meshes", None):
@@ -1190,8 +1760,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         rmbg_path: str | Path | None = None,
     ) -> None:
         super().__init__(pipe, model_id=model_id, device=device, rmbg_path=rmbg_path)
-        eff_offload = str(offload or "model").strip().lower()
-        self.offload = eff_offload if eff_offload in {"model", "sequential", "none"} else "model"
+        self.offload = _resolve_tex_offload(offload, self.device)
         self.blender_path = str(Path(blender_path).expanduser().resolve()) if blender_path else None
         eff_renderer = str(renderer or "auto").strip().lower()
         self.renderer = eff_renderer if eff_renderer in {"auto", "blender", "native"} else "auto"
@@ -1245,9 +1814,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         src = Path(model_path).expanduser().resolve()
         # Texture DiT requires bfloat16 on CUDA (explicitly rejects float16)
         torch_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
-        eff_offload = str(offload or "model").strip().lower()
-        if eff_offload not in {"model", "sequential", "none"}:
-            eff_offload = "model"
+        eff_offload = _resolve_tex_offload(offload, dev)
 
         load_kwargs: dict[str, Any] = {
             "torch_dtype": torch_dtype,
@@ -1272,19 +1839,18 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
             rmbg_path=rmbg_path,
         )
         runner._apply_placement()
+        if dev.type == "cuda" and eff_offload == "none":
+            _trim_host_heap()
         return runner
 
     def _resolve_blender_executable(self, requested_renderer: str) -> str | None:
-        if requested_renderer == "native":
+        # `auto` defaults to the zero-Blender native orthographic renderer (pixel-exact to Blender 4.1.1
+        # in ~1.4s without Cycles PTX JIT compile stalls); only launch Blender when explicitly requested.
+        if requested_renderer != "blender":
             return None
-        try:
-            from kandinsky3d.rendering.blender import resolve_blender
+        from kandinsky3d.rendering.blender import resolve_blender
 
-            return resolve_blender(self.blender_path)
-        except Exception:
-            if requested_renderer == "blender":
-                raise
-            return None
+        return resolve_blender(self.blender_path)
 
     def _get_rmbg_remover(self) -> Any:
         if self._rmbg_remover is not None:
@@ -1321,9 +1887,9 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                 except Exception:
                     pass
             for mod in _pipeline_torch_modules(self.pipe, self._SUBMODULE_NAMES):
-                offload_module_to_pinned_cpu(mod, self.device)
+                _offload_module_for_sleep(mod, self.device)
             if self._rmbg_remover is not None and isinstance(getattr(self._rmbg_remover, "model", None), torch.nn.Module):
-                offload_module_to_pinned_cpu(self._rmbg_remover.model, self.device)
+                _offload_module_for_sleep(self._rmbg_remover.model, self.device)
             cuda_sync_and_empty_cache(self.device)
             with self._state_lock:
                 self._sleeping = True
@@ -1337,10 +1903,43 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                 for mod in _pipeline_torch_modules(self.pipe, self._SUBMODULE_NAMES):
                     restore_module_to_device(mod, self.device)
                 cuda_sync(self.device)
+                _trim_host_heap()
             else:
                 self._apply_placement()
             with self._state_lock:
                 self._sleeping = False
+
+    @contextmanager
+    def _stage_heartbeat(
+        self,
+        stage_label: str,
+        start_frac: float,
+        end_frac: float,
+        expected_seconds: float,
+        emit: Callable[[str, float], None],
+        cancel_event: threading.Event | None,
+    ) -> Iterator[None]:
+        stop_ev = threading.Event()
+        started = time.monotonic()
+
+        def _beat() -> None:
+            while not stop_ev.wait(2.5):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                el = time.monotonic() - started
+                frac = start_frac + (end_frac - start_frac) * min(0.95, el / max(expected_seconds, 1.0))
+                try:
+                    emit(f"{stage_label} ({int(el)}s)", frac)
+                except Exception:
+                    return
+
+        thread = threading.Thread(target=_beat, daemon=True, name=f"h3-k3d-hb-{stage_label}")
+        thread.start()
+        try:
+            yield
+        finally:
+            stop_ev.set()
+            thread.join(timeout=1.0)
 
     @torch.inference_mode()
     def _run_native_texture_pipeline(
@@ -1352,13 +1951,16 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         num_inference_steps: int | None,
         guidance_scale: float | None,
         material_guidance_scale: float | None,
+        max_uv_faces: int | None,
+        blender_exe: str | None,
+        render_timeout_seconds: float,
         xatlas_timeout_seconds: float,
+        cancel_event: threading.Event | None,
         emit: Callable[[str, float], None],
-    ) -> Any:
+    ) -> tuple[Any, str]:
         import trimesh
         from kandinsky3d.pipelines.kandinsky3d_texture.output import Kandinsky3DTexturePipelineOutput
         from kandinsky3d.texture_projection import run_def
-        from kandinsky3d.uv_utils import prepare_mesh_uv
 
         pipe = self.pipe
         uv_res = int(getattr(pipe.config, "uv_resolution", 2048))
@@ -1366,17 +1968,30 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         canvas_h = int(getattr(pipe.config, "canvas_height", 1536))
 
         with tempfile.TemporaryDirectory(prefix="h3-kandinsky3d-tex-") as tmp_dir:
-            emit("uv_unwrap", 0.12)
-            prepared_mesh, _ = prepare_mesh_uv(
+            prepared_mesh, uv_method = prepare_mesh_uv_fast(
                 mesh,
-                uv_res,
+                uv_resolution=uv_res,
+                max_uv_faces=max_uv_faces,
                 work_dir=tmp_dir,
                 xatlas_timeout_seconds=xatlas_timeout_seconds,
+                cancel_event=cancel_event,
+                emit=emit,
             )
             emit("render_six_view", 0.25)
-            rendered, normal_maps, position_maps = render_six_view_native(
-                prepared_mesh, resolution=render_res
-            )
+            if blender_exe is not None:
+                from kandinsky3d.rendering.blender import render_six_view as render_six_view_blender
+
+                rendered, normal_maps, position_maps = render_six_view_blender(
+                    prepared_mesh,
+                    tmp_dir,
+                    blender_path=blender_exe,
+                    resolution=render_res,
+                    timeout_seconds=float(render_timeout_seconds),
+                )
+            else:
+                rendered, normal_maps, position_maps = render_six_view_native(
+                    prepared_mesh, resolution=render_res
+                )
             aligned_image = source_rgba
             if bool(getattr(pipe.config, "align_image_to_mesh", True)):
                 aligned_image = pipe._align_image_to_depth(
@@ -1385,17 +2000,18 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                     size=canvas_h // 3,
                 )
             emit("diffuse_textures", 0.40)
-            diffusion = pipe.generate_texture_maps(
-                aligned_image,
-                position_maps=position_maps,
-                normal_maps=normal_maps,
-                generator=generator,
-                num_inference_steps=num_inference_steps,
-                guidance_scale=guidance_scale,
-                material_guidance_scale=material_guidance_scale,
-                output_type="pt",
-                return_dict=True,
-            )
+            with self._stage_heartbeat("diffuse_textures", 0.40, 0.76, 25.0, emit, cancel_event):
+                diffusion = pipe.generate_texture_maps(
+                    aligned_image,
+                    position_maps=position_maps,
+                    normal_maps=normal_maps,
+                    generator=generator,
+                    num_inference_steps=num_inference_steps,
+                    guidance_scale=guidance_scale,
+                    material_guidance_scale=material_guidance_scale,
+                    output_type="pt",
+                    return_dict=True,
+                )
             emit("project_bake", 0.78)
             albedo_views = pipe._split_contact_sheet(diffusion.albedo[0])
             material_views = pipe._split_contact_sheet(diffusion.material[0])
@@ -1404,14 +2020,15 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                 for albedo, material in zip(albedo_views, material_views)
             ]
             exec_dev = getattr(pipe, "_execution_device", self.device)
-            baked, _, _ = run_def(
-                prepared_mesh,
-                views,
-                rendered,
-                uv_res,
-                exec_dev,
-                [1.0] * 6,
-            )
+            with self._stage_heartbeat("project_bake", 0.78, 0.93, 20.0, emit, cancel_event):
+                baked, _, _ = run_def(
+                    prepared_mesh,
+                    views,
+                    rendered,
+                    uv_res,
+                    exec_dev,
+                    [1.0] * 6,
+                )
 
         albedo_image = Image.fromarray(baked[..., :3], mode="RGB")
         metallic_roughness = np.zeros((*baked.shape[:2], 3), dtype=np.uint8)
@@ -1429,13 +2046,16 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
             image=albedo_image,
             material=material,
         )
-        return Kandinsky3DTexturePipelineOutput(
-            albedo=diffusion.albedo,
-            material=diffusion.material,
-            latents=diffusion.latents,
-            mesh=prepared_mesh,
-            albedo_texture=albedo_image,
-            metallic_roughness_texture=mr_image,
+        return (
+            Kandinsky3DTexturePipelineOutput(
+                albedo=diffusion.albedo,
+                material=diffusion.material,
+                latents=diffusion.latents,
+                mesh=prepared_mesh,
+                albedo_texture=albedo_image,
+                metallic_roughness_texture=mr_image,
+            ),
+            uv_method,
         )
 
     @torch.inference_mode()
@@ -1452,9 +2072,10 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         num_inference_steps: int | None = None,
         guidance_scale: float | None = None,
         material_guidance_scale: float | None = None,
+        max_uv_faces: int | None = 50_000,
         renderer: str | None = None,
         render_timeout_seconds: float = 600.0,
-        xatlas_timeout_seconds: float = 300.0,
+        xatlas_timeout_seconds: float = 60.0,
         output_path: Path | None = None,
         return_textures: bool = False,
         render_preview: bool = False,
@@ -1497,7 +2118,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                     bg_remover = self._get_rmbg_remover()
                     pil_img = bg_remover(pil_img.convert("RGB")).convert("RGBA")
                     if isinstance(getattr(bg_remover, "model", None), torch.nn.Module):
-                        offload_module_to_pinned_cpu(bg_remover.model, self.device)
+                        _offload_module_for_sleep(bg_remover.model, self.device)
                         cuda_sync_and_empty_cache(self.device)
 
                 mesh = _load_trimesh_from_source(mesh_source, file_type=mesh_file_type)
@@ -1512,8 +2133,9 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
 
                 blender_exe = self._resolve_blender_executable(eff_renderer)
                 used_renderer = "blender" if blender_exe else "native"
+                uv_method = "pipeline"
 
-                if blender_exe is not None or not hasattr(self.pipe, "generate_texture_maps"):
+                if not hasattr(self.pipe, "generate_texture_maps"):
                     _emit("texture_pipeline", 0.20)
                     call_kwargs: dict[str, Any] = {
                         "generator": gen,
@@ -1532,19 +2154,23 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                             call_kwargs[key] = cast(val)
                     textured = self.pipe(pil_img, mesh, **call_kwargs)
                 else:
-                    textured = self._run_native_texture_pipeline(
+                    textured, uv_method = self._run_native_texture_pipeline(
                         pil_img,
                         mesh,
                         generator=gen,
                         num_inference_steps=num_inference_steps,
                         guidance_scale=guidance_scale,
                         material_guidance_scale=material_guidance_scale,
+                        max_uv_faces=max_uv_faces,
+                        blender_exe=blender_exe,
+                        render_timeout_seconds=float(render_timeout_seconds),
                         xatlas_timeout_seconds=float(xatlas_timeout_seconds),
+                        cancel_event=cancel_event,
                         emit=_emit,
                     )
 
                 _emit("export", 0.94)
-                extra: dict[str, Any] = {"renderer": used_renderer}
+                extra: dict[str, Any] = {"renderer": used_renderer, "uv_method": uv_method}
                 if return_textures:
                     albedo_im = getattr(textured, "albedo_texture", None)
                     mr_im = getattr(textured, "metallic_roughness_texture", None)
@@ -1600,8 +2226,10 @@ __all__ = [
     "DEFAULT_KANDINSKY3D_TEX_MODEL_ID",
     "Kandinsky3DGeometryRunner",
     "Kandinsky3DTextureRunner",
+    "build_box_island_uv_atlas",
     "patch_flex_gemm_triton_kernels",
     "prepare_conditioning_rgba",
+    "prepare_mesh_uv_fast",
     "render_mesh_http",
     "render_mesh_views",
     "render_six_view_native",

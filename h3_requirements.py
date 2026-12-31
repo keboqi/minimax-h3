@@ -45,7 +45,7 @@ PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 # Kandinsky3D (Image-to-3D geometry + PBR texture) lightweight runtime extras compatible with NumPy 1.26.4.
-KANDINSKY3D_EXTRA_REQUIREMENTS = ("trimesh>=4.6,<5", "mapbox-earcut>=1.0", "xatlas>=0.0.9")
+KANDINSKY3D_EXTRA_REQUIREMENTS = ("trimesh>=4.6,<5", "mapbox-earcut>=1.0", "xatlas>=0.0.9", "libigl>=2.5,<3")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
 H3_AUDIO_T8_REF = "59a6082e72bdf1bebf2a5a8b2d6fb5a44e90462a"  # v1.119.0
 

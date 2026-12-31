@@ -123,8 +123,9 @@ _TEXTURE3D_NUM_SPECS = (
     ("num_inference_steps", "num_inference_steps", int, "an integer", None, 1),
     ("guidance_scale", "guidance_scale", float, "a number", None, 0.0),
     ("material_guidance_scale", "material_guidance_scale", float, "a number", None, 0.0),
+    ("max_uv_faces", "max_uv_faces", int, "an integer", 50_000, 1000),
     ("render_timeout_seconds", "render_timeout_seconds", float, "a number", 600.0, 5.0),
-    ("xatlas_timeout_seconds", "xatlas_timeout_seconds", float, "a number", 300.0, 5.0),
+    ("xatlas_timeout_seconds", "xatlas_timeout_seconds", float, "a number", 60.0, 5.0),
     ("preview_resolution", "preview_resolution", int, "an integer", 512, 64),
 )
 

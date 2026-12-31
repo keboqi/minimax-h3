@@ -69,8 +69,92 @@ def _flood_fill_border(bg_cand) -> Any:
     return bg_conn
 
 
-def _remove_trapped_checkerboard_pockets(bg_conn, bg_cand, closer_to_c1) -> Any:
-    """Also mark enclosed pockets between hair/limbs that contain the 2-tone checkerboard pattern."""
+def _fit_checkerboard_axis(strips_is_c1) -> tuple[float, float, float] | None:
+    """Fit `(accuracy, tile_period, phase_offset)` for a 1D checkerboard border strip."""
+    import numpy as np
+
+    runs: list[int] = []
+    for strip in strips_is_c1:
+        changes = np.flatnonzero(strip[1:] != strip[:-1]) + 1
+        pts = np.concatenate(([0], changes, [len(strip)]))
+        lengths = np.diff(pts)
+        if len(lengths) > 2:
+            runs.extend(int(x) for x in lengths[1:-1])
+    if not runs:
+        return None
+    med_tile = float(np.median(runs))
+    if med_tile < 2.0 or med_tile > 96.0:
+        return None
+
+    ref = strips_is_c1[0]
+    coords = np.arange(len(ref), dtype=np.float32)
+    best = (-1.0, med_tile, 0.0)
+    for period in np.linspace(max(2.0, med_tile - 1.5), med_tile + 1.5, 49):
+        for off in np.linspace(0.0, 2.0 * period, 32, endpoint=False):
+            pred = (np.floor((coords + off) / period).astype(np.int64) & 1) == 0
+            acc = float((pred == ref).mean())
+            if acc > best[0]:
+                best = (acc, float(period), float(off))
+    _, bp, bo = best
+    for period in np.linspace(max(2.0, bp - 0.16), bp + 0.16, 49):
+        for off in np.linspace(bo - 0.5, bo + 0.5, 33):
+            pred = (np.floor((coords + off) / period).astype(np.int64) & 1) == 0
+            acc = float((pred == ref).mean())
+            if acc > best[0]:
+                best = (acc, float(period), float(off))
+    return best
+
+
+def _build_checkerboard_phase_map(is_c1) -> tuple[Any, Any, float] | None:
+    """Fit the 2D checkerboard lattice `(phase_map, on_seam_mask, border_accuracy)` from borders."""
+    import numpy as np
+
+    h, w = is_c1.shape
+    fx = _fit_checkerboard_axis([is_c1[0], is_c1[-1]])
+    fy = _fit_checkerboard_axis([is_c1[:, 0], is_c1[:, -1]])
+    if fx is None or fy is None or fx[0] < 0.80 or fy[0] < 0.80:
+        return None
+    _, px, ox = fx
+    _, py, oy = fy
+    xs = np.arange(w, dtype=np.float32) + ox
+    ys = np.arange(h, dtype=np.float32) + oy
+    gx = np.floor(xs / px).astype(np.int64)
+    gy = np.floor(ys / py).astype(np.int64)
+    phase = (gy[:, None] + gx[None, :]) & 1
+    b_match = (
+        float((is_c1[0] == (phase[0] == 0)).mean())
+        + float((is_c1[-1] == (phase[-1] == 0)).mean())
+        + float((is_c1[:, 0] == (phase[:, 0] == 0)).mean())
+        + float((is_c1[:, -1] == (phase[:, -1] == 0)).mean())
+    ) * 0.25
+    if b_match < 0.5:
+        phase = 1 - phase
+        b_match = 1.0 - b_match
+    if b_match < 0.82:
+        return None
+    rem_x = np.mod(xs, px)
+    rem_y = np.mod(ys, py)
+    seam_wx = min(0.85, px * 0.15)
+    seam_wy = min(0.85, py * 0.15)
+    seam_x = np.minimum(rem_x, px - rem_x) <= seam_wx
+    seam_y = np.minimum(rem_y, py - rem_y) <= seam_wy
+    on_seam = seam_x[None, :] | seam_y[:, None]
+    return phase, on_seam, b_match
+
+
+def _remove_trapped_checkerboard_pockets(
+    bg_conn,
+    bg_cand,
+    closer_to_c1,
+    *,
+    phase_map=None,
+    on_seam=None,
+    d1_full=None,
+    d2_full=None,
+    expected_dist=None,
+    phase_tol: float | None = None,
+) -> Any:
+    """Also mark enclosed pockets between hair/limbs that genuinely match the 2-tone checkerboard."""
     enclosed = bg_cand & (~bg_conn)
     if not bool(enclosed.any()):
         return bg_conn
@@ -88,7 +172,34 @@ def _remove_trapped_checkerboard_pockets(bg_conn, bg_cand, closer_to_c1) -> Any:
             continue
         comp = labeled[slc] == idx
         area = int(comp.sum())
-        if area < 24:
+        if area < 20:
+            continue
+        if (
+            phase_map is not None
+            and on_seam is not None
+            and d1_full is not None
+            and d2_full is not None
+            and expected_dist is not None
+            and phase_tol is not None
+        ):
+            # A real checkerboard pocket fills BOTH tile phases contiguously without swiss-cheese
+            # gaps (a solid white or shaded garment leaves opposite-phase tiles unmatched).
+            filled_comp = ndimage.binary_fill_holes(comp)
+            sub_nseam_filled = filled_comp & (~on_seam[slc])
+            if not bool(sub_nseam_filled.any()):
+                continue
+            if float((expected_dist[slc][sub_nseam_filled] <= phase_tol).mean()) < 0.80:
+                continue
+            sub_p = phase_map[slc]
+            sub_nseam = (~on_seam[slc]) & comp
+            p0 = sub_nseam & (sub_p == 0)
+            p1 = sub_nseam & (sub_p == 1)
+            n0, n1 = int(p0.sum()), int(p1.sum())
+            if n0 >= 6 and n1 >= 6 and 0.15 <= (n0 / float(n0 + n1)) <= 0.85:
+                acc0 = float((d1_full[slc][p0] < d2_full[slc][p0]).mean())
+                acc1 = float((d2_full[slc][p1] < d1_full[slc][p1]).mean())
+                if acc0 >= 0.85 and acc1 >= 0.85:
+                    out[slc] |= comp
             continue
         sub_c1 = closer_to_c1[slc]
         if not (0.18 <= float((sub_c1 & comp).sum()) / float(area) <= 0.82):
@@ -99,6 +210,37 @@ def _remove_trapped_checkerboard_pockets(bg_conn, bg_cand, closer_to_c1) -> Any:
             (v_pairs & (sub_c1[1:, :] != sub_c1[:-1, :])).sum()
         )
         if transitions >= 4:
+            out[slc] |= comp
+    return out
+
+
+def _drop_checkerboard_dust_specks(bg_conn, arr, c1, c2) -> Any:
+    """Absorb tiny isolated JPEG ringing specks (`<= 24 px`) floating in removed checkerboard background."""
+    import numpy as np
+
+    try:
+        from scipy import ndimage
+
+        fg = ~bg_conn
+        labeled, count = ndimage.label(fg)
+    except Exception:
+        return bg_conn
+    if count <= 1:
+        return bg_conn
+    out = bg_conn.copy()
+    seg = c2 - c1
+    seg_len2 = float(np.dot(seg, seg)) + 1e-6
+    for idx, slc in enumerate(ndimage.find_objects(labeled), start=1):
+        if slc is None:
+            continue
+        comp = labeled[slc] == idx
+        area = int(comp.sum())
+        if area > 24:
+            continue
+        px = arr[slc][comp]
+        t_proj = np.clip(np.sum((px - c1[None, :]) * seg[None, :], axis=-1) / seg_len2, 0.0, 1.0)
+        seg_dist = np.linalg.norm(px - (c1[None, :] + t_proj[:, None] * seg[None, :]), axis=-1)
+        if area <= 4 or float(seg_dist.mean()) <= 38.0:
             out[slc] |= comp
     return out
 
@@ -169,9 +311,37 @@ def extract_clean_background_mask(
         ):
             d1_full = np.linalg.norm(arr - c1[None, None, :], axis=-1)
             d2_full = np.linalg.norm(arr - c2[None, None, :], axis=-1)
-            dist_map = np.minimum(d1_full, d2_full)
-            bg_cand = dist_map <= tol_cb
-            bg_conn = _remove_trapped_checkerboard_pockets(_flood_fill_border(bg_cand), bg_cand, d1_full <= d2_full)
+            is_c1 = d1_full <= d2_full
+            grid = _build_checkerboard_phase_map(is_c1)
+            if grid is not None:
+                phase_map, on_seam, _ = grid
+                expected_dist = np.where(phase_map == 0, d1_full, d2_full)
+                seg = c2 - c1
+                seg_len2 = float(np.dot(seg, seg)) + 1e-6
+                t_proj = np.clip(
+                    np.sum((arr - c1[None, None, :]) * seg[None, None, :], axis=-1) / seg_len2, 0.0, 1.0
+                )
+                seam_dist = np.linalg.norm(arr - (c1[None, None, :] + t_proj[..., None] * seg[None, None, :]), axis=-1)
+                dist_map = np.where(on_seam, np.minimum(expected_dist, seam_dist), expected_dist)
+                phase_tol = max(8.0, min(60.0, float(tolerance) if tolerance is not None else min(24.0, max(16.0, pair_dist * 0.50))))
+                bg_cand = dist_map <= phase_tol
+                bg_conn = _remove_trapped_checkerboard_pockets(
+                    _flood_fill_border(bg_cand),
+                    bg_cand,
+                    is_c1,
+                    phase_map=phase_map,
+                    on_seam=on_seam,
+                    d1_full=d1_full,
+                    d2_full=d2_full,
+                    expected_dist=expected_dist,
+                    phase_tol=phase_tol,
+                )
+                bg_conn = _drop_checkerboard_dust_specks(bg_conn, arr, c1, c2)
+                tol_cb = phase_tol
+            else:
+                dist_map = np.minimum(d1_full, d2_full)
+                bg_cand = dist_map <= tol_cb
+                bg_conn = _remove_trapped_checkerboard_pockets(_flood_fill_border(bg_cand), bg_cand, is_c1)
             kind = "checkerboard"
             fringe_lo = max(8.0, tol_cb * 0.75)
             fringe_span = max(12.0, tol_cb * 0.75)
