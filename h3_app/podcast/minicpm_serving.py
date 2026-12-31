@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
@@ -512,7 +513,8 @@ class MiniCPMDuplexPair:
         self._bc_a = str(backchannel_a or "mid").strip().lower()
         self._bc_b = str(backchannel_b or "mid").strip().lower()
         self._pace_realtime = bool(pace_realtime)
-        self._step_pace_s = float(step_pace_s) if step_pace_s is not None else (FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE) if pace_realtime else 0.0)
+        # LiveSimulatorRunner paces its own 7.5 Hz loop; only sleep inside step() when explicitly requested.
+        self._step_pace_s = max(0.0, float(step_pace_s)) if step_pace_s is not None else 0.0
         self._next_wall = time.monotonic()
 
         self._in_a_16k = np.zeros(0, dtype=np.float32)
@@ -527,6 +529,15 @@ class MiniCPMDuplexPair:
         self._silent_units = 0
         self._last_a_speaking = False
         self._last_b_speaking = False
+        self._last_unit_wav_a = np.zeros(MINICPM_OUTPUT_SR, dtype=np.float32)
+        self._last_unit_wav_b = np.zeros(MINICPM_OUTPUT_SR, dtype=np.float32)
+        self._io_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="minicpm-io")
+        self._prefetch_pool = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpm-prefetch")
+            if self._pace_realtime
+            else None
+        )
+        self._prefetch_fut: Future[tuple[np.ndarray, str, dict[str, Any], np.ndarray, str, dict[str, Any]]] | None = None
 
     @staticmethod
     def _overlap_threshold(bc_level: str) -> float:
@@ -613,34 +624,55 @@ class MiniCPMDuplexPair:
             np.zeros(MINICPM_FIRST_UNIT_SAMPLES_16K, dtype=np.float32),
             np.zeros(MINICPM_FIRST_UNIT_SAMPLES_16K, dtype=np.float32),
         )
+        if pace_realtime:
+            pair._schedule_prefetch()
         silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
         tick0 = pair.step(silence, silence, tick_label="frame 0")
         if not isinstance(tick0, DuplexTick):
             tick0 = DuplexTick(*tick0)
         return pair, tick0
 
-    def _run_duplex_unit(self, in_a_16k: np.ndarray, in_b_16k: np.ndarray) -> None:
-        assert self._stream_a is not None and self._stream_b is not None
-        is_first = self._unit_count == 0
-        if is_first:
+    def _next_unit_controls(self) -> tuple[bool | None, float, bool | None, float]:
+        if self._unit_count == 0:
             th_a = 0.05 if self._speak_first_a else 0.90
             th_b = 0.90 if self._speak_first_a else 0.05
-            fl_a = (not self._speak_first_a)
-            fl_b = self._speak_first_a
-        else:
-            # Anti-overlap / anti-dead-air dynamic speak threshold modulation
-            if self._silent_units >= 1:
-                th_a = 0.14
-                th_b = 0.14
-            else:
-                th_a = self._overlap_threshold(self._bc_a) if self._last_b_speaking else 0.28
-                th_b = self._overlap_threshold(self._bc_b) if self._last_a_speaking else 0.28
-            fl_a = None
-            fl_b = None
+            return (not self._speak_first_a), th_a, self._speak_first_a, th_b
+        if self._silent_units >= 1:
+            return None, 0.14, None, 0.14
+        th_a = self._overlap_threshold(self._bc_a) if self._last_b_speaking else 0.28
+        th_b = self._overlap_threshold(self._bc_b) if self._last_a_speaking else 0.28
+        return None, th_a, None, th_b
 
-        wav_a, txt_a, meta_a = self._stream_a.step_unit(in_a_16k, force_listen=fl_a, speak_threshold=th_a)
-        wav_b, txt_b, meta_b = self._stream_b.step_unit(in_b_16k, force_listen=fl_b, speak_threshold=th_b)
+    def _dispatch_unit(
+        self,
+        in_a_16k: np.ndarray,
+        in_b_16k: np.ndarray,
+        *,
+        fl_a: bool | None,
+        th_a: float,
+        fl_b: bool | None,
+        th_b: float,
+    ) -> tuple[np.ndarray, str, dict[str, Any], np.ndarray, str, dict[str, Any]]:
+        stream_a = self._stream_a
+        stream_b = self._stream_b
+        if stream_a is None or stream_b is None:
+            raise H3Error("MiniCPM-o duplex pair is closed.")
+        # Dispatch both WebSocket requests concurrently so JSON/base64/STFT CPU work overlaps across hosts.
+        fut_a = self._io_pool.submit(stream_a.step_unit, in_a_16k, force_listen=fl_a, speak_threshold=th_a)
+        fut_b = self._io_pool.submit(stream_b.step_unit, in_b_16k, force_listen=fl_b, speak_threshold=th_b)
+        wav_a, txt_a, meta_a = fut_a.result()
+        wav_b, txt_b, meta_b = fut_b.result()
+        return wav_a, txt_a, meta_a, wav_b, txt_b, meta_b
 
+    def _commit_unit(
+        self,
+        wav_a: np.ndarray,
+        txt_a: str,
+        meta_a: dict[str, Any],
+        wav_b: np.ndarray,
+        txt_b: str,
+        meta_b: dict[str, Any],
+    ) -> None:
         a_spoken = not bool(meta_a.get("is_listen", True))
         b_spoken = not bool(meta_b.get("is_listen", True))
         self._last_a_speaking = a_spoken and not bool(meta_a.get("end_of_turn", False))
@@ -655,6 +687,8 @@ class MiniCPMDuplexPair:
             wav_a = np.zeros(MINICPM_OUTPUT_SR, dtype=np.float32)
         if wav_b.size == 0:
             wav_b = np.zeros(MINICPM_OUTPUT_SR, dtype=np.float32)
+        self._last_unit_wav_a = wav_a
+        self._last_unit_wav_b = wav_b
         self._out_a = np.concatenate([self._out_a, wav_a]) if self._out_a.size else wav_a.copy()
         self._out_b = np.concatenate([self._out_b, wav_b]) if self._out_b.size else wav_b.copy()
         if txt_a:
@@ -683,6 +717,30 @@ class MiniCPMDuplexPair:
             self._text_q_b.append(txt_b)
         self._unit_count += 1
 
+    def _run_duplex_unit(self, in_a_16k: np.ndarray, in_b_16k: np.ndarray) -> None:
+        fl_a, th_a, fl_b, th_b = self._next_unit_controls()
+        res = self._dispatch_unit(in_a_16k, in_b_16k, fl_a=fl_a, th_a=th_a, fl_b=fl_b, th_b=th_b)
+        self._commit_unit(*res)
+
+    def _schedule_prefetch(self) -> None:
+        """Prefetch the next 1 s duplex unit in the background while the current 1 s streams out at 7.5 Hz."""
+        if self._prefetch_pool is None or self._prefetch_fut is not None:
+            return
+        if self._stream_a is None or self._stream_b is None:
+            return
+        need = MINICPM_UNIT_SAMPLES_16K
+        # Cross-wire: Host A hears Host B's last unit output; Host B hears Host A's last unit output.
+        in_a = resample_audio_np(self._last_unit_wav_b, SAMPLE_RATE_NATIVE, MINICPM_INPUT_SR)[:need]
+        in_b = resample_audio_np(self._last_unit_wav_a, SAMPLE_RATE_NATIVE, MINICPM_INPUT_SR)[:need]
+        if in_a.size < need:
+            in_a = np.pad(in_a, (0, need - in_a.size))
+        if in_b.size < need:
+            in_b = np.pad(in_b, (0, need - in_b.size))
+        fl_a, th_a, fl_b, th_b = self._next_unit_controls()
+        self._prefetch_fut = self._prefetch_pool.submit(
+            self._dispatch_unit, in_a, in_b, fl_a=fl_a, th_a=th_a, fl_b=fl_b, th_b=th_b
+        )
+
     def step(
         self,
         in_a_24k: np.ndarray,
@@ -700,27 +758,40 @@ class MiniCPMDuplexPair:
             now = time.monotonic()
             if now < self._next_wall:
                 time.sleep(self._next_wall - now)
-            self._next_wall = max(time.monotonic(), self._next_wall) + self._step_pace_s
+            self._next_wall += self._step_pace_s
+            if time.monotonic() - self._next_wall > 1.0:
+                self._next_wall = time.monotonic()
 
-        # Resample 24 kHz partner frames to 16 kHz and accumulate until 1 unit (1000 ms) is ready
-        a16 = resample_audio_np(np.asarray(in_a_24k, dtype=np.float32), SAMPLE_RATE_NATIVE, MINICPM_INPUT_SR)
-        b16 = resample_audio_np(np.asarray(in_b_24k, dtype=np.float32), SAMPLE_RATE_NATIVE, MINICPM_INPUT_SR)
-        self._in_a_16k = np.concatenate([self._in_a_16k, a16]) if self._in_a_16k.size else a16
-        self._in_b_16k = np.concatenate([self._in_b_16k, b16]) if self._in_b_16k.size else b16
+        if self._prefetch_pool is not None:
+            # In real-time mode, consume the background-prefetched unit only when the output buffer is low.
+            if self._out_a.size < FRAME_SAMPLES or self._out_b.size < FRAME_SAMPLES:
+                if self._prefetch_fut is None:
+                    self._schedule_prefetch()
+                fut = self._prefetch_fut
+                self._prefetch_fut = None
+                assert fut is not None
+                self._commit_unit(*fut.result())
+                self._schedule_prefetch()
+        else:
+            # Resample 24 kHz partner frames to 16 kHz and accumulate until 1 unit (1000 ms) is ready
+            a16 = resample_audio_np(np.asarray(in_a_24k, dtype=np.float32), SAMPLE_RATE_NATIVE, MINICPM_INPUT_SR)
+            b16 = resample_audio_np(np.asarray(in_b_24k, dtype=np.float32), SAMPLE_RATE_NATIVE, MINICPM_INPUT_SR)
+            self._in_a_16k = np.concatenate([self._in_a_16k, a16]) if self._in_a_16k.size else a16
+            self._in_b_16k = np.concatenate([self._in_b_16k, b16]) if self._in_b_16k.size else b16
 
-        need = MINICPM_FIRST_UNIT_SAMPLES_16K if self._unit_count == 0 else MINICPM_UNIT_SAMPLES_16K
-        if self._out_a.size < FRAME_SAMPLES or self._out_b.size < FRAME_SAMPLES or (
-            self._in_a_16k.size >= need and self._in_b_16k.size >= need
-        ):
-            chunk_a = self._in_a_16k[:need]
-            chunk_b = self._in_b_16k[:need]
-            self._in_a_16k = self._in_a_16k[len(chunk_a):]
-            self._in_b_16k = self._in_b_16k[len(chunk_b):]
-            if chunk_a.size < need:
-                chunk_a = np.pad(chunk_a, (0, need - chunk_a.size))
-            if chunk_b.size < need:
-                chunk_b = np.pad(chunk_b, (0, need - chunk_b.size))
-            self._run_duplex_unit(chunk_a, chunk_b)
+            need = MINICPM_FIRST_UNIT_SAMPLES_16K if self._unit_count == 0 else MINICPM_UNIT_SAMPLES_16K
+            if self._out_a.size < FRAME_SAMPLES or self._out_b.size < FRAME_SAMPLES or (
+                self._in_a_16k.size >= need and self._in_b_16k.size >= need
+            ):
+                chunk_a = self._in_a_16k[:need]
+                chunk_b = self._in_b_16k[:need]
+                self._in_a_16k = self._in_a_16k[len(chunk_a):]
+                self._in_b_16k = self._in_b_16k[len(chunk_b):]
+                if chunk_a.size < need:
+                    chunk_a = np.pad(chunk_a, (0, need - chunk_a.size))
+                if chunk_b.size < need:
+                    chunk_b = np.pad(chunk_b, (0, need - chunk_b.size))
+                self._run_duplex_unit(chunk_a, chunk_b)
 
         def _pop_frame(buf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if buf.size >= FRAME_SAMPLES:
@@ -762,11 +833,19 @@ class MiniCPMDuplexPair:
         return bool(target is not None and target.in_reply)
 
     def close(self) -> None:
+        fut = self._prefetch_fut
+        self._prefetch_fut = None
+        if fut is not None:
+            fut.cancel()
         for attr in ("_stream_a", "_stream_b"):
             st = getattr(self, attr, None)
             setattr(self, attr, None)
             if st is not None:
                 st.close()
+        if self._prefetch_pool is not None:
+            self._prefetch_pool.shutdown(wait=False, cancel_futures=True)
+            self._prefetch_pool = None
+        self._io_pool.shutdown(wait=False, cancel_futures=True)
 
     def __enter__(self) -> "MiniCPMDuplexPair":
         return self

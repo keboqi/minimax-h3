@@ -57,6 +57,7 @@ from ..codecs.token2wav import (
     resample_audio_np,
     slaney_mel_filterbank,
 )
+from ..cuda_graphs import DecodeGraphs
 from ..io import PinnedBulkLoader
 from ..kernels.moe import (
     dequantize_nvfp4_reference,
@@ -72,7 +73,14 @@ from ..kernels.norm_rope import (
     gemma_rms_norm,
     qwen3_rms_norm,
 )
-from ..kernels.paged_attn import gather_paged_kv, paged_gqa_decode, paged_kv_write_decode, paged_kv_write_prefill
+from ..kernels.paged_attn import (
+    PAGE_SIZE,
+    gather_paged_kv,
+    paged_gqa_decode,
+    paged_kv_write_decode,
+    paged_kv_write_prefill,
+    supports_paged_decode_graph,
+)
 from ..memory import (
     EngineOverloadedError,
     HybridRecurrentPool,
@@ -579,6 +587,53 @@ class MiniCPMWhisperAudioTower(nn.Module):
 # =============================================================================
 
 
+class _TTSKVCache:
+    """Pre-allocated per-turn KV cache for `MiniCPMTTSDecoder` (eliminates per-token `torch.cat` churn)."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        n_kv_heads: int,
+        head_dim: int,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        initial_capacity: int = 256,
+    ) -> None:
+        self.num_layers = int(num_layers)
+        self.n_kv_heads = int(n_kv_heads)
+        self.head_dim = int(head_dim)
+        self.device = device
+        self.dtype = dtype
+        self.capacity = max(64, int(initial_capacity))
+        self.seq_len = 0
+        self.k_buf = torch.empty(
+            (self.num_layers, 1, self.n_kv_heads, self.capacity, self.head_dim), dtype=dtype, device=device
+        )
+        self.v_buf = torch.empty(
+            (self.num_layers, 1, self.n_kv_heads, self.capacity, self.head_dim), dtype=dtype, device=device
+        )
+
+    def ensure_capacity(self, needed: int) -> None:
+        if needed <= self.capacity:
+            return
+        new_cap = self.capacity
+        while new_cap < needed:
+            new_cap *= 2
+        new_k = torch.empty(
+            (self.num_layers, 1, self.n_kv_heads, new_cap, self.head_dim), dtype=self.dtype, device=self.device
+        )
+        new_v = torch.empty(
+            (self.num_layers, 1, self.n_kv_heads, new_cap, self.head_dim), dtype=self.dtype, device=self.device
+        )
+        if self.seq_len > 0:
+            new_k[:, :, :, : self.seq_len, :].copy_(self.k_buf[:, :, :, : self.seq_len, :])
+            new_v[:, :, :, : self.seq_len, :].copy_(self.v_buf[:, :, :, : self.seq_len, :])
+        self.k_buf = new_k
+        self.v_buf = new_v
+        self.capacity = new_cap
+
+
 class _LlamaTTSLayer(nn.Module):
     def __init__(self, hidden_size: int, intermediate_size: int, n_heads: int, n_kv_heads: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -595,6 +650,47 @@ class _LlamaTTSLayer(nn.Module):
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        positions: torch.Tensor,
+        k_layer: torch.Tensor,
+        v_layer: torch.Tensor,
+        past_len: int,
+    ) -> torch.Tensor:
+        t = int(x.shape[0])
+        u = qwen3_rms_norm(x, self.input_layernorm, eps=self.eps)
+        q = self.q_proj(u).view(t, self.n_heads, self.head_dim)
+        k = self.k_proj(u).view(t, self.n_kv_heads, self.head_dim)
+        v = self.v_proj(u).view(t, self.n_kv_heads, self.head_dim)
+        q, k = apply_neox_rope(q, k, cos, sin, positions)
+        q = q.transpose(0, 1).unsqueeze(0)
+        k_in = k.transpose(0, 1).unsqueeze(0)
+        v_in = v.transpose(0, 1).unsqueeze(0)
+        tot = past_len + t
+        k_layer[:, :, past_len:tot, :].copy_(k_in)
+        v_layer[:, :, past_len:tot, :].copy_(v_in)
+        k_all = k_layer[:, :, :tot, :]
+        v_all = v_layer[:, :, :tot, :]
+        k_rep = k_all if self.n_heads == self.n_kv_heads else k_all.repeat_interleave(self.n_heads // self.n_kv_heads, dim=1)
+        v_rep = v_all if self.n_heads == self.n_kv_heads else v_all.repeat_interleave(self.n_heads // self.n_kv_heads, dim=1)
+        if t == 1:
+            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=False)
+        elif past_len == 0:
+            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True)
+        else:
+            row = torch.arange(past_len, tot, device=x.device)[:, None]
+            col = torch.arange(tot, device=x.device)[None, :]
+            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=(col <= row))
+        attn_out = attn_out.squeeze(0).transpose(0, 1).reshape(t, -1).contiguous()
+        x = (x.float() + self.o_proj(attn_out).float()).to(x.dtype)
+
+        u = qwen3_rms_norm(x, self.post_attention_layernorm, eps=self.eps)
+        mlp_out = self.down_proj(F.silu(self.gate_proj(u)) * self.up_proj(u))
+        return (x.float() + mlp_out.float()).to(x.dtype)
 
     def forward(
         self,
@@ -652,31 +748,47 @@ def _sample_tts_token(
     forbid_eos_id: int | None = None,
 ) -> int:
     scores = logits_1d.float().clone()
+    n_vocab = scores.numel()
     if temperature > 0 and temperature != 1.0:
         scores = scores / float(temperature)
     if repetition_penalty != 1.0 and prev_tokens:
         window = prev_tokens[-past_window:]
         counts: dict[int, int] = {}
         for tid in window:
-            if 0 <= tid < scores.numel():
+            if 0 <= tid < n_vocab:
                 counts[tid] = counts.get(tid, 0) + 1
-        for tid, cnt in counts.items():
-            alpha = float(repetition_penalty) ** cnt
-            val = float(scores[tid].item())
-            scores[tid] = val * alpha if val < 0 else val / alpha
-    if forbid_eos_id is not None and 0 <= forbid_eos_id < scores.numel():
+        if counts:
+            idx = torch.tensor(list(counts.keys()), dtype=torch.long, device=scores.device)
+            alphas = torch.tensor(
+                [float(repetition_penalty) ** c for c in counts.values()],
+                dtype=torch.float32,
+                device=scores.device,
+            )
+            vals = scores.index_select(0, idx)
+            scores.index_copy_(0, idx, torch.where(vals < 0.0, vals * alphas, vals / alphas))
+    if forbid_eos_id is not None and 0 <= forbid_eos_id < n_vocab:
         scores[forbid_eos_id] = float("-inf")
-    if top_k > 0 and top_k < scores.numel():
-        kth = torch.topk(scores, max(top_k, 3)).values[-1]
-        scores = torch.where(scores < kth, torch.full_like(scores, float("-inf")), scores)
+    if top_k > 0 and top_k < n_vocab:
+        k = min(max(top_k, 3), n_vocab)
+        top_vals, top_idx = torch.topk(scores, k)
+        if 0.0 < top_p < 1.0:
+            probs_k = F.softmax(top_vals, dim=-1)
+            cum = torch.cumsum(probs_k, dim=-1)
+            remove = cum > top_p
+            remove[1:] = remove[:-1].clone()
+            remove[:3] = False
+            top_vals = top_vals.masked_fill(remove, float("-inf"))
+        probs = F.softmax(top_vals, dim=-1)
+        if not torch.isfinite(probs).all() or float(probs.sum().item()) <= 0.0:
+            return int(torch.argmax(logits_1d).item())
+        chosen = int(torch.multinomial(probs, num_samples=1).item())
+        return int(top_idx[chosen].item())
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(scores, descending=True)
         probs = F.softmax(sorted_logits, dim=-1)
         cum = torch.cumsum(probs, dim=-1)
         remove = cum > top_p
         remove[1:] = remove[:-1].clone()
-        remove[0] = False
-        # keep at least 3 tokens (matching OpenBMB min_tokens_to_keep=3)
         remove[:3] = False
         scores[sorted_idx[remove]] = float("-inf")
     probs = F.softmax(scores, dim=-1)
@@ -887,26 +999,40 @@ class MiniCPMTTSDecoder(nn.Module):
         self,
         x: torch.Tensor,
         positions: torch.Tensor,
-        kv_cache: list[tuple[torch.Tensor, torch.Tensor]] | None,
-    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
-        max_pos = int(positions.max().item()) + 1 if positions.numel() > 0 else 1
+        kv_cache: _TTSKVCache | None,
+        *,
+        max_pos: int,
+    ) -> tuple[torch.Tensor, _TTSKVCache]:
         if max_pos > self.rope_cos.shape[0]:
             self.rebuild_rope(max_pos + 256)
-        next_cache: list[tuple[torch.Tensor, torch.Tensor]] = []
+        if kv_cache is None:
+            n_kv = self.layers[0].n_kv_heads if self.layers else 12
+            kv_cache = _TTSKVCache(
+                len(self.layers),
+                n_kv,
+                self.head_dim,
+                device=x.device,
+                dtype=x.dtype,
+                initial_capacity=max(256, int(x.shape[0]) + 64),
+            )
+        t = int(x.shape[0])
+        past_len = kv_cache.seq_len
+        kv_cache.ensure_capacity(past_len + t)
         h = x
         for idx, layer in enumerate(self.layers):
-            prev = kv_cache[idx] if kv_cache is not None else None
-            h, nkv = layer(h, self.rope_cos, self.rope_sin, positions, prev)
-            next_cache.append(nkv)
+            h = layer.forward_cached(
+                h, self.rope_cos, self.rope_sin, positions, kv_cache.k_buf[idx], kv_cache.v_buf[idx], past_len
+            )
+        kv_cache.seq_len = past_len + t
         h = qwen3_rms_norm(h, self.norm_w, eps=self.rms_norm_eps)
-        return h, next_cache
+        return h, kv_cache
 
     @torch.inference_mode()
     def generate_chunk(
         self,
         condition: torch.Tensor,
         *,
-        kv_cache: list[tuple[torch.Tensor, torch.Tensor]] | None,
+        kv_cache: _TTSKVCache | None,
         text_start_pos: int,
         end_of_turn: bool,
         max_new_token: int = MINICPM_DEFAULT_TTS_MAX_TOKENS,
@@ -914,24 +1040,30 @@ class MiniCPMTTSDecoder(nn.Module):
         repetition_penalty: float = 1.05,
         top_k: int = 20,
         top_p: float = 0.7,
-    ) -> tuple[list[int], list[tuple[torch.Tensor, torch.Tensor]] | None, int]:
+    ) -> tuple[list[int], _TTSKVCache | None, int]:
         """Generate up to ``max_new_token`` 25 Hz codec tokens for one unit."""
         dev = self.emb_text.weight.device
         cond_len = int(condition.shape[0])
         min_new = 0 if (end_of_turn or text_start_pos == 0) else int(max_new_token)
         generated: list[int] = []
         cur_cache = kv_cache
+        step_tok = torch.empty((1,), dtype=torch.long, device=dev)
+        step_pos = torch.empty((1,), dtype=torch.int32, device=dev)
 
         for t in range(int(max_new_token)):
             if t == 0:
                 x_in = condition
                 pos = torch.arange(text_start_pos, text_start_pos + cond_len, dtype=torch.int32, device=dev)
+                max_pos = text_start_pos + cond_len
             else:
-                prev_tok = torch.tensor([generated[-1]], dtype=torch.long, device=dev)
-                x_in = self.emb_code(prev_tok)
-                pos = torch.tensor([text_start_pos + cond_len + t - 1], dtype=torch.int32, device=dev)
+                step_tok.fill_(generated[-1])
+                x_in = self.emb_code(step_tok)
+                p_val = text_start_pos + cond_len + t - 1
+                step_pos.fill_(p_val)
+                pos = step_pos
+                max_pos = p_val + 1
 
-            hid, cur_cache = self._forward_backbone(x_in, pos, cur_cache)
+            hid, cur_cache = self._forward_backbone(x_in, pos, cur_cache, max_pos=max_pos)
             logits = F.linear(hid[-1:], self.head_code_w)[0]  # [num_audio_tokens]
             next_id = _sample_tts_token(
                 logits,
@@ -1122,6 +1254,7 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         moe_topk: int,
         max_streams: int,
         max_seq_len: int,
+        capture_graphs: bool = True,
     ) -> None:
         self.device = device
         self.dtype = dtype
@@ -1147,13 +1280,102 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         self.moe_topk = int(moe_topk)
         self.max_streams = int(max_streams)
         self.max_seq_len = int(max_seq_len)
+        self._capture_graphs_enabled = bool(capture_graphs)
 
         self._active_rope_pos_3d: torch.Tensor | None = None
         self._gdn_mixed_buf: torch.Tensor | None = None
         self._gdn_raw_out_buf: torch.Tensor | None = None
         self._moe_act_buf: torch.Tensor | None = None
         self._moe_yr_buf: torch.Tensor | None = None
+        self._dec_x: torch.Tensor | None = None
+        self._dec_slot: torch.Tensor | None = None
+        self._dec_pos: torch.Tensor | None = None
+        self._dec_seq: torch.Tensor | None = None
+        self._dec_rope: torch.Tensor | None = None
+        self._decode_graphs = DecodeGraphs(self.kv_pool, self.recurrent_pool)
         self._init_attention(self.max_streams)
+        self._alloc_decode_buffers()
+
+    def _alloc_decode_buffers(self) -> None:
+        dev = self.device
+        dt = self.dtype
+        conv_dim = 2 * self.lin_key_heads * self.lin_head_dim + self.lin_val_heads * self.lin_head_dim
+        self._gdn_mixed_buf = torch.empty((1, conv_dim), dtype=dt, device=dev)
+        self._gdn_raw_out_buf = torch.empty((1, self.lin_val_heads, self.lin_head_dim), dtype=torch.float32, device=dev)
+        first_moe = next((lw for lw in self.layers if lw.is_moe and lw.experts_w13_packed is not None), None)
+        if first_moe is not None and first_moe.experts_w13_packed is not None:
+            moe_inter = int(first_moe.experts_w13_packed.shape[1]) // 2
+            self._moe_act_buf = torch.empty((self.moe_topk, moe_inter), dtype=torch.float32, device=dev)
+            self._moe_yr_buf = torch.empty((self.moe_topk, self.hidden_size), dtype=torch.float32, device=dev)
+        else:
+            self._moe_act_buf = None
+            self._moe_yr_buf = None
+        self._dec_x = torch.empty((1, self.hidden_size), dtype=dt, device=dev)
+        self._dec_slot = torch.empty((1,), dtype=torch.int32, device=dev)
+        self._dec_pos = torch.empty((1,), dtype=torch.int32, device=dev)
+        self._dec_seq = torch.empty((1,), dtype=torch.int32, device=dev)
+        self._dec_rope = torch.empty((1,), dtype=torch.int32, device=dev)
+
+    def _can_capture_graphs(self) -> bool:
+        return bool(
+            self._capture_graphs_enabled
+            and self.device.type == "cuda"
+            and self._dec_x is not None
+            and self.kv_pool.scratch_slot == self.max_streams
+            and supports_paged_decode_graph(self.device, self.head_dim, self.num_heads, self.num_kv_heads)
+        )
+
+    @torch.inference_mode()
+    def _decode_one_body(self) -> torch.Tensor:
+        assert self._dec_x is not None and self._dec_slot is not None
+        assert self._dec_pos is not None and self._dec_seq is not None and self._dec_rope is not None
+        self._active_rope_pos_3d = self._dec_rope
+        try:
+            return self._forward_layers(self._dec_x, self._dec_slot, self._dec_pos, seq_lens=self._dec_seq)
+        finally:
+            self._active_rope_pos_3d = None
+
+    @torch.inference_mode()
+    def _maybe_capture_decode_graph(self) -> None:
+        if not self._can_capture_graphs():
+            return
+        assert self._dec_x is not None and self._dec_slot is not None
+        assert self._dec_pos is not None and self._dec_seq is not None and self._dec_rope is not None
+        scratch_kv = self.kv_pool.scratch_slot
+        scratch_rec = self.recurrent_pool.scratch_slot
+        if not self.kv_pool.ensure_slot_tokens(scratch_kv, PAGE_SIZE):
+            return
+        try:
+            self._dec_x.zero_()
+            self._dec_slot.fill_(scratch_kv)
+            self._dec_pos.fill_(-1)
+            self._dec_seq.zero_()
+            self._dec_rope.fill_(-1)
+            self.recurrent_pool.reset_slot(scratch_rec)
+            self._decode_graphs.capture((1,), lambda _sz: {"decode": self._decode_one_body})
+        except Exception:
+            logger.warning("MiniCPM-o CUDA decode graph capture failed; falling back to eager decode", exc_info=True)
+            self._decode_graphs.clear()
+            self._capture_graphs_enabled = False
+        finally:
+            self.kv_pool.free_slot(scratch_kv)
+            self.recurrent_pool.reset_slot(scratch_rec)
+
+    def on_sleep(self) -> None:
+        self._decode_graphs.clear()
+        self._gdn_mixed_buf = None
+        self._gdn_raw_out_buf = None
+        self._moe_act_buf = None
+        self._moe_yr_buf = None
+        self._dec_x = None
+        self._dec_slot = None
+        self._dec_pos = None
+        self._dec_seq = None
+        self._dec_rope = None
+
+    def on_wake_up(self) -> None:
+        self._decode_graphs.clear()
+        self._alloc_decode_buffers()
 
     def _attention(self, lw, u, slots, positions, start, seq_lens) -> torch.Tensor:
         n = len(u)
@@ -1221,6 +1443,7 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         router_logits = F.linear(u, lw.router_w)
         topk_ids, topk_weights = route_topk_renorm(router_logits, self.moe_topk)
         if lw.experts_w13_packed is not None:
+            use_ws = self._moe_act_buf is not None and int(u.shape[0]) == 1
             routed = nvfp4_moe_forward(
                 u,
                 topk_ids,
@@ -1232,8 +1455,8 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
                 lw.experts_w2_scale,
                 lw.experts_w2_global,
                 gate_first=True,
-                act_buf=None,
-                yr_buf=None,
+                act_buf=(self._moe_act_buf if use_ws else None),
+                yr_buf=(self._moe_yr_buf if use_ws else None),
             )
         else:
             assert lw.experts_gate_up is not None and lw.experts_down is not None
@@ -1258,6 +1481,38 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         sh_gate = torch.sigmoid(F.linear(u, lw.sh_gate_scalar_w).float())
         return (routed.float() + sh_gate * sh_out.float()).to(u.dtype)
 
+    def decode_one(
+        self,
+        slot: int,
+        x_in: torch.Tensor,
+        *,
+        kv_pos: int,
+        rope_pos: int,
+    ) -> torch.Tensor:
+        """Fast single-token decode for text/audio tokens using pre-allocated scratch buffers & CUDA graphs."""
+        kv_end = kv_pos + 1
+        self.kv_pool.require_slot_tokens(slot, kv_end)
+        need_rope = max(kv_end, rope_pos + 1)
+        if need_rope > self.rope_cos.shape[0]:
+            self.rebuild_rope(need_rope + 256)
+            self._decode_graphs.clear()
+        if self._dec_x is None:
+            self._alloc_decode_buffers()
+        assert self._dec_x is not None and self._dec_slot is not None
+        assert self._dec_pos is not None and self._dec_seq is not None and self._dec_rope is not None
+
+        if self._can_capture_graphs() and (not self._decode_graphs.captured or self._decode_graphs.stale):
+            self._maybe_capture_decode_graph()
+
+        self._dec_x.copy_(x_in.to(device=self.device, dtype=self.dtype))
+        self._dec_slot.fill_(slot)
+        self._dec_pos.fill_(kv_pos)
+        self._dec_seq.fill_(kv_end)
+        self._dec_rope.fill_(rope_pos)
+        if self._decode_graphs.select(1) == 1:
+            return self._decode_graphs.replay(1)
+        return self._decode_one_body()
+
     def feed_mrope(
         self,
         slot: int,
@@ -1265,17 +1520,27 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         *,
         kv_start_pos: int,
         rope_pos_3d: torch.Tensor,
+        max_rope_pos: int | None = None,
     ) -> torch.Tensor:
-        """Prefill or decode ``x_in [L, H]`` into ``slot`` at ``kv_start_pos`` using 3D RoPE ``[3, L]``."""
+        """Prefill or decode ``x_in [L, H]`` into ``slot`` at ``kv_start_pos`` using 1D `[L]` or 3D `[3, L]` RoPE."""
         length = int(x_in.shape[0])
         if length == 0:
             return torch.empty((0, self.hidden_size), dtype=self.dtype, device=self.device)
+        if length == 1 and rope_pos_3d.ndim == 1:
+            rp = int(max_rope_pos) if max_rope_pos is not None else int(rope_pos_3d[0].item())
+            return self.decode_one(slot, x_in, kv_pos=kv_start_pos, rope_pos=rp)
+
         kv_end = kv_start_pos + length
         self.kv_pool.require_slot_tokens(slot, kv_end)
-        max_rope = int(rope_pos_3d.max().item()) + 1 if rope_pos_3d.numel() > 0 else kv_end
+        max_rope = (
+            int(max_rope_pos) + 1
+            if max_rope_pos is not None
+            else (int(rope_pos_3d.max().item()) + 1 if rope_pos_3d.numel() > 0 else kv_end)
+        )
         need_rope = max(kv_end, max_rope)
         if need_rope > self.rope_cos.shape[0]:
             self.rebuild_rope(need_rope + 256)
+            self._decode_graphs.clear()
 
         self._active_rope_pos_3d = rope_pos_3d.to(device=self.device, dtype=torch.int32)
         try:
@@ -1357,6 +1622,7 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         dtype: torch.dtype,
         max_streams: int,
         max_seq_len: int,
+        capture_graphs: bool = True,
     ) -> "_MiniCPMQwen35Backbone":
         prefix = "llm.model." if "llm.model.embed_tokens.weight" in raw else "model."
         head_key = "llm.lm_head.weight" if "llm.lm_head.weight" in raw else "lm_head.weight"
@@ -1486,14 +1752,11 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
                     lw.experts_gate_up = torch.stack(gu_list, dim=0).contiguous()
                     lw.experts_down = torch.stack(dn_list, dim=0).contiguous()
 
-                wsg, lw.sh_gate_nvfp4 = _pop_proj(raw, f"{lp}.mlp.shared_expert.gate_proj", dtype)
-                wsu, lw.sh_up_nvfp4 = _pop_proj(raw, f"{lp}.mlp.shared_expert.up_proj", dtype)
-                if wsg is not None and wsu is not None:
-                    lw.sh_gate_up_w = torch.cat((wsg, wsu), dim=0).contiguous()
-                    del wsg, wsu
-                else:
-                    lw.sh_gate_w, lw.sh_up_w = wsg, wsu
-                lw.sh_down_w, lw.sh_down_nvfp4 = _pop_proj(raw, f"{lp}.mlp.shared_expert.down_proj", dtype)
+                wsg = _pop_dense_proj(raw, f"{lp}.mlp.shared_expert.gate_proj", dtype)
+                wsu = _pop_dense_proj(raw, f"{lp}.mlp.shared_expert.up_proj", dtype)
+                lw.sh_gate_up_w = torch.cat((wsg, wsu), dim=0).contiguous()
+                del wsg, wsu
+                lw.sh_down_w = _pop_dense_proj(raw, f"{lp}.mlp.shared_expert.down_proj", dtype)
                 lw.sh_gate_scalar_w = raw.pop(f"{lp}.mlp.shared_expert_gate.weight").to(device=device, dtype=dtype)
             else:
                 wg = _pop_dense_proj(raw, f"{lp}.mlp.gate_proj", dtype)
@@ -1514,6 +1777,7 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
             initial_pages=max(8, min(128, eff_streams * 16)),
             dtype=dtype,
             device=device,
+            reserve_scratch_slot=True,
         )
         conv_dim = 2 * lin_kh * lin_hd + lin_vh * lin_hd
         rec_pool = HybridRecurrentPool(
@@ -1551,6 +1815,7 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
             moe_topk=moe_topk,
             max_streams=eff_streams,
             max_seq_len=max_seq_len,
+            capture_graphs=capture_graphs,
         )
 
 
@@ -1567,7 +1832,7 @@ class MiniCPMDuplexSession:
     canvas_pos: CanvasStreamPositions = field(default_factory=CanvasStreamPositions)
     audio_buffer: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     audio_kv_cache: list[tuple[torch.Tensor, torch.Tensor]] | None = None
-    tts_kv_cache: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    tts_kv_cache: _TTSKVCache | None = None
     tts_text_start_pos: int = 0
     t2w_state: Token2WavStreamState | None = None
     pending_first_flush: bool = False
@@ -1610,34 +1875,49 @@ def _sample_llm_token(
     greedy: bool = False,
 ) -> int:
     scores = logits_1d.float().clone()
+    n_vocab = scores.numel()
     if forbidden_ids:
-        valid_f = [tid for tid in forbidden_ids if 0 <= tid < scores.numel()]
+        valid_f = [tid for tid in forbidden_ids if 0 <= tid < n_vocab]
         if valid_f:
             scores[valid_f] = float("-inf")
 
-    if allow_chunk_eos_presample and chunk_eos_id is not None and 0 <= chunk_eos_id < scores.numel():
+    if allow_chunk_eos_presample and chunk_eos_id is not None and 0 <= chunk_eos_id < n_vocab:
         if greedy:
-            presampled = int(torch.argmax(scores).item())
+            if int(torch.argmax(scores).item()) == chunk_eos_id:
+                return chunk_eos_id
         else:
-            p0 = F.softmax(scores, dim=-1)
-            presampled = int(torch.multinomial(p0, num_samples=1).item()) if torch.isfinite(p0).all() else int(torch.argmax(scores).item())
-        if presampled == chunk_eos_id:
-            return chunk_eos_id
+            lse = torch.logsumexp(scores, dim=-1)
+            p_eos = torch.exp(scores[chunk_eos_id] - lse)
+            if bool(torch.isfinite(p_eos).item()) and float(torch.rand((), device=scores.device).item()) < float(p_eos.item()):
+                return chunk_eos_id
         scores[chunk_eos_id] = float("-inf")
 
     if repetition_penalty != 1.0 and generated_tokens:
-        recent = set(generated_tokens[-repetition_window:])
-        for tid in recent:
-            if 0 <= tid < scores.numel():
-                val = float(scores[tid].item())
-                scores[tid] = val / repetition_penalty if val > 0 else val * repetition_penalty
+        recent = [tid for tid in set(generated_tokens[-repetition_window:]) if 0 <= tid < n_vocab]
+        if recent:
+            idx = torch.tensor(recent, dtype=torch.long, device=scores.device)
+            vals = scores.index_select(0, idx)
+            scores.index_copy_(
+                0, idx, torch.where(vals > 0.0, vals / repetition_penalty, vals * repetition_penalty)
+            )
 
     if greedy or temperature <= 0.0:
         return int(torch.argmax(scores).item())
     scores = scores / float(temperature)
-    if top_k > 0 and top_k < scores.numel():
-        kth = torch.topk(scores, top_k).values[-1]
-        scores = torch.where(scores < kth, torch.full_like(scores, float("-inf")), scores)
+    if top_k > 0 and top_k < n_vocab:
+        top_vals, top_idx = torch.topk(scores, top_k)
+        if 0.0 < top_p < 1.0:
+            probs_k = F.softmax(top_vals, dim=-1)
+            cum = torch.cumsum(probs_k, dim=-1)
+            remove = cum > top_p
+            remove[1:] = remove[:-1].clone()
+            remove[0] = False
+            top_vals = top_vals.masked_fill(remove, float("-inf"))
+        probs = F.softmax(top_vals, dim=-1)
+        if not torch.isfinite(probs).all() or float(probs.sum().item()) <= 0.0:
+            return int(torch.argmax(scores).item())
+        chosen = int(torch.multinomial(probs, num_samples=1).item())
+        return int(top_idx[chosen].item())
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(scores, descending=True)
         probs = F.softmax(sorted_logits, dim=-1)
@@ -1806,6 +2086,7 @@ class MiniCPMOmniRunner:
                 raise RuntimeError("Cannot sleep MiniCPMOmniRunner while duplex sessions are active.")
             if self.token2wav is not None:
                 self.token2wav.clear_prompt_cache()
+            self.backbone.on_sleep()
             self.backbone.kv_pool.drop_all()
             self.backbone.recurrent_pool.drop_all()
             offload_tensor_refs_to_cpu(self.backbone.weight_refs(), self.device, pin=True, sync_and_empty_cache=False)
@@ -1830,6 +2111,7 @@ class MiniCPMOmniRunner:
             self.backbone.kv_pool.restore_initial(self.device)
             self.backbone.recurrent_pool.restore_initial(self.device)
             self.backbone.rebuild_rope()
+            self.backbone.on_wake_up()
             if self.tts_decoder is not None:
                 self.tts_decoder.rebuild_rope()
             if self.token2wav is not None:
@@ -1854,6 +2136,7 @@ class MiniCPMOmniRunner:
         load_tts: bool = True,
         load_token2wav: bool = True,
         n_timesteps: int = 10,
+        capture_graphs: bool = True,
     ) -> "MiniCPMOmniRunner":
         root = Path(model_dir)
         dev = torch.device(device)
@@ -1884,7 +2167,13 @@ class MiniCPMOmniRunner:
 
         is_nvfp4 = any(k.endswith(".weight_scale_2") or k.endswith(".weight_packed") for k in raw)
         backbone = _MiniCPMQwen35Backbone.from_weights(
-            raw, cfg, device=dev, dtype=dt, max_streams=max_sessions, max_seq_len=max_seq_len
+            raw,
+            cfg,
+            device=dev,
+            dtype=dt,
+            max_streams=max_sessions,
+            max_seq_len=max_seq_len,
+            capture_graphs=capture_graphs,
         )
         vision_tower = (
             MiniCPMVisionTower.from_weights(raw, cfg, device=dev, dtype=dt, preprocessor_cfg=preproc_cfg)
@@ -1902,7 +2191,7 @@ class MiniCPMOmniRunner:
             token2wav = Token2WavCodec.from_model_dir(
                 root,
                 device=dev,
-                flow_dtype=torch.float32,
+                flow_dtype=(torch.bfloat16 if dev.type == "cuda" else torch.float32),
                 n_timesteps=n_timesteps,
             )
 
@@ -1944,8 +2233,16 @@ class MiniCPMOmniRunner:
             return None, None
         kv_start = sess.canvas_pos.text_pos
         pos_4d = sess.canvas_pos.text(length)
-        rope_3d = pos_4d[1:] if self.canvas_enabled else pos_4d[0].unsqueeze(0).expand(3, -1)
-        hidden = self.backbone.feed_mrope(sess.slot, embeds, kv_start_pos=kv_start, rope_pos_3d=rope_3d)
+        # For text/audio tokens, Canvas M-RoPE has identical (T, H, W) = pos_4d[1] (or pos_4d[0] if non-canvas),
+        # so passing 1D positions hits the fused Triton apply_partial_rope kernel and batch=1 CUDA decode graph.
+        rope_1d = pos_4d[1] if self.canvas_enabled else pos_4d[0]
+        max_rp = int(rope_1d[-1].item())
+        if length == 1:
+            hidden = self.backbone.decode_one(sess.slot, embeds, kv_pos=kv_start, rope_pos=max_rp)
+        else:
+            hidden = self.backbone.feed_mrope(
+                sess.slot, embeds, kv_start_pos=kv_start, rope_pos_3d=rope_1d, max_rope_pos=max_rp
+            )
         if not return_logits:
             return None, hidden
         logits = F.linear(hidden[-1:], self.backbone.lm_head_w)[0]
@@ -2080,16 +2377,19 @@ class MiniCPMOmniRunner:
                 prefix += "\n<|audio_start|>"
                 suffix = "<|audio_end|>" + suffix
 
+            sys_parts: list[torch.Tensor] = []
             pre_ids = self.tokenizer.encode(prefix)
             if pre_ids:
-                self._feed_text_embeds(sess, self._embed_ids(pre_ids))
+                sys_parts.append(self._embed_ids(pre_ids))
             if ref_wav_16k is not None and ref_wav_16k.size > 0:
                 ref_mel = sess.mel_proc.extract_offline(ref_wav_16k)
                 ref_embeds = self.audio_tower.encode_offline_mel(ref_mel, chunk_length_s=1.0)
-                self._feed_text_embeds(sess, ref_embeds)
+                sys_parts.append(ref_embeds)
             suf_ids = self.tokenizer.encode(suffix)
             if suf_ids:
-                self._feed_text_embeds(sess, self._embed_ids(suf_ids))
+                sys_parts.append(self._embed_ids(suf_ids))
+            if sys_parts:
+                self._feed_text_embeds(sess, torch.cat(sys_parts, dim=0) if len(sys_parts) > 1 else sys_parts[0])
             sess.prepared = True
 
         return {
@@ -2203,17 +2503,20 @@ class MiniCPMOmniRunner:
 
         with self._gpu_lock:
             pending_logits: torch.Tensor | None = None
-            # 1. <unit>
-            if toks.unit_start is not None:
-                self._feed_text_embeds(sess, self._embed_ids([toks.unit_start]))
+            pre_parts: list[torch.Tensor] = []
 
-            # 2. Optional Vision frames
+            # 1. <unit> (+ optional Vision frames which need 3D Canvas M-RoPE)
             if has_frames:
+                if toks.unit_start is not None:
+                    self._feed_text_embeds(sess, self._embed_ids([toks.unit_start]))
                 lg = self._prefill_frames_in_unit(sess, use_frames, need_logits=(not has_audio and not has_text))
                 if lg is not None:
                     pending_logits = lg
+            elif toks.unit_start is not None:
+                pre_parts.append(self._embed_ids([toks.unit_start]))
 
             # 3. Optional 16 kHz Audio chunk (1030 ms first chunk, 1000 ms subsequent chunks)
+            has_audio_embeds = False
             if has_audio:
                 assert audio_16k is not None
                 wav = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
@@ -2239,35 +2542,61 @@ class MiniCPMOmniRunner:
                         suffix_extra_frames=suffix_extra,
                         expected_core_mel_frames=core_frames,
                     )
+                    has_audio_embeds = True
                     if self.slot_protocol and toks.user_audio_slot_start is not None:
-                        self._feed_text_embeds(sess, self._embed_ids([toks.user_audio_slot_start]))
-                    lg, _ = self._feed_text_embeds(sess, audio_embeds, return_logits=(not self.slot_protocol))
-                    if lg is not None:
-                        pending_logits = lg
-                    if self.slot_protocol and toks.user_audio_slot_end is not None:
-                        self._feed_text_embeds(sess, self._embed_ids([toks.user_audio_slot_end]))
+                        pre_parts.append(self._embed_ids([toks.user_audio_slot_start]))
+                    pre_parts.append(audio_embeds)
+                    if not self.slot_protocol:
+                        # Non-slot protocol: logits come directly from the end of audio_embeds
+                        lg, _ = self._feed_text_embeds(
+                            sess, torch.cat(pre_parts, dim=0) if len(pre_parts) > 1 else pre_parts[0], return_logits=True
+                        )
+                        pre_parts.clear()
+                        if lg is not None:
+                            pending_logits = lg
+                    elif toks.user_audio_slot_end is not None:
+                        pre_parts.append(self._embed_ids([toks.user_audio_slot_end]))
 
             # 4. Optional injected text (timed director beat / user chat)
             if has_text:
                 txt_ids = self.tokenizer.encode("".join(use_texts))
                 if txt_ids:
-                    want_lg = (not self.slot_protocol) and (not has_audio)
-                    lg, _ = self._feed_text_embeds(sess, self._embed_ids(txt_ids), return_logits=want_lg)
-                    if lg is not None:
-                        pending_logits = lg
+                    pre_parts.append(self._embed_ids(txt_ids))
+                    if not self.slot_protocol:
+                        want_lg = not has_audio_embeds
+                        lg, _ = self._feed_text_embeds(
+                            sess,
+                            torch.cat(pre_parts, dim=0) if len(pre_parts) > 1 else pre_parts[0],
+                            return_logits=want_lg,
+                        )
+                        pre_parts.clear()
+                        if lg is not None:
+                            pending_logits = lg
 
-            # 5. <ai_spoken_slot> produces listen/speak decision logits under slot_protocol
+            # 5. <ai_spoken_slot> produces listen/speak decision logits under slot_protocol.
+            #    Fuse all contiguous unit-start tokens into ONE prefill pass instead of 5 separate passes.
             if self.slot_protocol and toks.ai_spoken_slot_start is not None:
+                pre_parts.append(self._embed_ids([toks.ai_spoken_slot_start]))
                 pending_logits, _ = self._feed_text_embeds(
-                    sess, self._embed_ids([toks.ai_spoken_slot_start]), return_logits=True
+                    sess, torch.cat(pre_parts, dim=0) if len(pre_parts) > 1 else pre_parts[0], return_logits=True
                 )
+                pre_parts.clear()
+            elif pre_parts:
+                self._feed_text_embeds(sess, torch.cat(pre_parts, dim=0) if len(pre_parts) > 1 else pre_parts[0])
+                pre_parts.clear()
 
             sess.unit_index += 1
             if pending_logits is None:
-                if self.slot_protocol and toks.ai_spoken_slot_end is not None:
-                    self._feed_text_embeds(sess, self._embed_ids([toks.ai_spoken_slot_end]))
-                if toks.unit_end is not None:
-                    self._feed_text_embeds(sess, self._embed_ids([toks.unit_end]))
+                close_ids = [
+                    tid
+                    for tid in (
+                        toks.ai_spoken_slot_end if self.slot_protocol else None,
+                        toks.unit_end,
+                    )
+                    if tid is not None
+                ]
+                if close_ids:
+                    self._feed_text_embeds(sess, self._embed_ids(close_ids))
                 return {
                     "unit_index": sess.unit_index,
                     "is_listen": True,
@@ -2304,11 +2633,12 @@ class MiniCPMOmniRunner:
             ls_decision = "binary_listen"
             token_hidden_pairs: list[tuple[int, torch.Tensor]] = []
             unit_token_ids: list[int] = []
+            closing_ids: list[int] = []
 
             for step_i in range(sess.max_new_speak_tokens):
                 if step_i == sess.max_new_speak_tokens - 1:
                     if toks.chunk_eos is not None:
-                        self._feed_text_embeds(sess, self._embed_ids([toks.chunk_eos]))
+                        closing_ids.append(toks.chunk_eos)
                     break
 
                 if step_i == 0:
@@ -2361,9 +2691,7 @@ class MiniCPMOmniRunner:
                 if next_id == toks.listen:
                     is_listen = True
                 if next_id in terminators:
-                    logits_next, _ = self._feed_text_embeds(sess, self._embed_ids([next_id]), return_logits=True)
-                    if logits_next is not None:
-                        logits = logits_next
+                    closing_ids.append(next_id)
                     break
 
                 sess.current_turn_ended = False
@@ -2377,11 +2705,13 @@ class MiniCPMOmniRunner:
                     token_hidden_pairs.append((next_id, hid_next[0]))
                     unit_token_ids.append(next_id)
 
-            # Close </ai_spoken_slot></unit>
+            # Close [terminator?]</ai_spoken_slot></unit> in ONE single prefill pass instead of 3
             if self.slot_protocol and toks.ai_spoken_slot_end is not None:
-                self._feed_text_embeds(sess, self._embed_ids([toks.ai_spoken_slot_end]))
+                closing_ids.append(toks.ai_spoken_slot_end)
             if toks.unit_end is not None:
-                self._feed_text_embeds(sess, self._embed_ids([toks.unit_end]))
+                closing_ids.append(toks.unit_end)
+            if closing_ids:
+                self._feed_text_embeds(sess, self._embed_ids(closing_ids))
 
             if is_listen:
                 return {

@@ -146,6 +146,33 @@ def test_minicpm_duplex_pair_cross_wire_and_timed_beats():
     assert fake_a.closed and fake_b.closed
 
 
+def test_minicpm_duplex_pair_realtime_prefetch_and_no_double_pacing():
+    fake_a = _FakeMiniCPMStream(label="a", reply_amp=0.09, reply_text="Host A line")
+    fake_b = _FakeMiniCPMStream(label="b", reply_amp=0.07, reply_text="Host B line")
+
+    opened = iter([fake_a, fake_b])
+    cfg = haru_serving.HaruServerConfig.from_project({"serving": {"backend": "minicpm_o"}})
+    with patch.object(minicpm_serving.MiniCPMSessionStream, "open", side_effect=lambda *_a, **_kw: next(opened)):
+        pair, tick0 = haru_serving.open_duplex_pair(
+            cfg,
+            card_a={"name": "Alex", "partner": "Maya"},
+            card_b={"name": "Maya", "partner": "Alex"},
+            speak_first_a=True,
+            pace_realtime=True,
+        )
+
+    assert pair._step_pace_s == 0.0
+    assert pair._prefetch_pool is not None
+    # Advance 16 ticks (> 2 seconds) and verify background-prefetched units advance cleanly without stalling
+    last_tick = tick0
+    for _ in range(16):
+        last_tick = pair.step(last_tick.frame_b, last_tick.frame_a)
+    assert len(fake_a.calls) >= 3
+    assert len(fake_b.calls) >= 3
+    pair.close()
+    assert fake_a.closed and fake_b.closed
+
+
 def test_virtual_host_minicpm_single_session_vision_and_beats():
     meta = next(b for b in vh_live.VIRTUAL_HOST_LIVE_BACKENDS if b["id"] == "minicpm_o")
     assert meta["supports_vision"] is True

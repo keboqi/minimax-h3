@@ -724,7 +724,7 @@ def _load_minicpm_o(
     supervisor: ModelSupervisor,
     spec: ModelSpec,
     _cache_dir: Path | None,
-    _capture_graphs: bool,
+    capture_graphs: bool,
     stamp: Callable[[str], None],
 ) -> ManagedModelRunner:
     from .models.minicpm_o import MiniCPMOmniRunner
@@ -740,6 +740,7 @@ def _load_minicpm_o(
         load_vision=bool(opts.get("load_vision", True)),
         load_tts=bool(opts.get("load_tts", True)),
         n_timesteps=int(opts.get("n_timesteps", 10)),
+        capture_graphs=capture_graphs,
     )
 
 
