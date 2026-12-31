@@ -743,6 +743,139 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             # Geometry runner must have been slept before waking texture runner
             fake_mgr.sleep_model.assert_any_call(k3d_client.GEO_MODEL_ID)
 
+    def _make_synthetic_dinov3_pth(self, path: Path) -> dict[str, torch.Tensor]:
+        dim = 4
+        inter = 8
+        sd: dict[str, torch.Tensor] = {
+            "cls_token": torch.ones(1, 1, dim),
+            "mask_token": torch.full((1, dim), 2.0),  # 2D in upstream Meta .pth -> unsqueezed to (1, 1, dim)
+            "storage_tokens": torch.full((1, 4, dim), 3.0),
+            "patch_embed.proj.weight": torch.randn(dim, 3, 2, 2),
+            "patch_embed.proj.bias": torch.randn(dim),
+            "rope_embed.periods": torch.arange(2, dtype=torch.float32),
+            "norm.weight": torch.ones(dim),
+            "norm.bias": torch.zeros(dim),
+            "local_cls_norm.weight": torch.ones(dim),
+            "projectors.0.weight": torch.ones(dim, dim),
+        }
+        for i in range(32):
+            sd[f"blocks.{i}.norm1.weight"] = torch.ones(dim)
+            sd[f"blocks.{i}.norm1.bias"] = torch.zeros(dim)
+            sd[f"blocks.{i}.attn.qkv.weight"] = torch.cat(
+                [torch.full((dim, dim), 1.0), torch.full((dim, dim), 2.0), torch.full((dim, dim), 3.0)], dim=0
+            )
+            sd[f"blocks.{i}.attn.qkv.bias"] = torch.cat(
+                [torch.full((dim,), 0.1), torch.full((dim,), 0.2), torch.full((dim,), 0.3)], dim=0
+            )
+            sd[f"blocks.{i}.attn.qkv.bias_mask"] = torch.ones(dim * 3)
+            sd[f"blocks.{i}.attn.proj.weight"] = torch.ones(dim, dim)
+            sd[f"blocks.{i}.attn.proj.bias"] = torch.zeros(dim)
+            sd[f"blocks.{i}.ls1.gamma"] = torch.full((dim,), 0.5)
+            sd[f"blocks.{i}.norm2.weight"] = torch.ones(dim)
+            sd[f"blocks.{i}.norm2.bias"] = torch.zeros(dim)
+            sd[f"blocks.{i}.mlp.w1.weight"] = torch.ones(inter, dim)
+            sd[f"blocks.{i}.mlp.w1.bias"] = torch.zeros(inter)
+            sd[f"blocks.{i}.mlp.w2.weight"] = torch.ones(inter, dim)
+            sd[f"blocks.{i}.mlp.w2.bias"] = torch.zeros(inter)
+            sd[f"blocks.{i}.mlp.w3.weight"] = torch.ones(dim, inter)
+            sd[f"blocks.{i}.mlp.w3.bias"] = torch.zeros(dim)
+            sd[f"blocks.{i}.ls2.gamma"] = torch.full((dim,), 0.25)
+        torch.save(sd, str(path))
+        return sd
+
+    def test_convert_dinov3_pth_to_hf_dir_maps_all_vith16plus_keys(self):
+        from safetensors import safe_open
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pth = root / "dinov3_vith16plus_pretrain_lvd1689m-7c1da9a5.pth"
+            self._make_synthetic_dinov3_pth(pth)
+            out_dir = k3d_client.dino_bundle_dir(root)
+            k3d_client.convert_dinov3_pth_to_hf_dir(pth, out_dir)
+
+            self.assertTrue(k3d_client.dino_weights_ready(root))
+            cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["model_type"], "dinov3_vit")
+            self.assertEqual(cfg["hidden_size"], 1280)
+            self.assertEqual(cfg["num_hidden_layers"], 32)
+            self.assertTrue(cfg["use_gated_mlp"])
+            self.assertFalse(cfg["key_bias"])
+
+            pre = json.loads((out_dir / "preprocessor_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(pre["image_processor_type"], "DINOv3ViTImageProcessorFast")
+            self.assertEqual(pre["size"], {"height": 224, "width": 224})
+
+            with safe_open(str(out_dir / "model.safetensors"), framework="pt", device="cpu") as f:
+                self.assertEqual(f.metadata().get("format"), "pt")
+                keys = set(f.keys())
+                self.assertIn("embeddings.cls_token", keys)
+                self.assertIn("embeddings.register_tokens", keys)
+                self.assertIn("embeddings.patch_embeddings.weight", keys)
+                self.assertEqual(tuple(f.get_tensor("embeddings.mask_token").shape), (1, 1, 4))
+                self.assertTrue(torch.allclose(f.get_tensor("layer.0.attention.q_proj.weight"), torch.full((4, 4), 1.0)))
+                self.assertTrue(torch.allclose(f.get_tensor("layer.0.attention.k_proj.weight"), torch.full((4, 4), 2.0)))
+                self.assertTrue(torch.allclose(f.get_tensor("layer.0.attention.v_proj.weight"), torch.full((4, 4), 3.0)))
+                self.assertIn("layer.0.attention.q_proj.bias", keys)
+                self.assertIn("layer.0.attention.v_proj.bias", keys)
+                self.assertNotIn("layer.0.attention.k_proj.bias", keys)
+                self.assertNotIn("layer.0.attention.qkv.bias_mask", keys)
+                self.assertNotIn("rope_embeddings.inv_freq", keys)
+                self.assertNotIn("local_cls_norm.weight", keys)
+                self.assertNotIn("projectors.0.weight", keys)
+                self.assertIn("layer.31.mlp.gate_proj.weight", keys)
+                self.assertIn("layer.31.mlp.up_proj.weight", keys)
+                self.assertIn("layer.31.mlp.down_proj.weight", keys)
+                self.assertIn("layer.31.layer_scale1.lambda1", keys)
+                self.assertIn("layer.31.layer_scale2.lambda1", keys)
+                self.assertIn("norm.weight", keys)
+
+    def test_download_dino_falls_back_to_jaychempan_when_primary_gated_and_prefers_primary_when_approved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_pth = root / "mirror.pth"
+            self._make_synthetic_dinov3_pth(src_pth)
+
+            gated_exc = RuntimeError(
+                "403 Client Error: Cannot access gated repo for url https://huggingface.co/facebook/dinov3-vith16plus-pretrain-lvd1689m"
+            )
+            reports: list[str] = []
+
+            def fake_hf_hub_download(repo_id, *, filename, revision, local_dir, token=None):
+                self.assertEqual(repo_id, k3d_client.DINO_FALLBACK_MODEL_ID)
+                self.assertEqual(filename, k3d_client.DINO_FALLBACK_FILENAME)
+                self.assertEqual(revision, k3d_client.DINO_FALLBACK_REVISION)
+                dst = Path(local_dir) / filename
+                dst.write_bytes(src_pth.read_bytes())
+                return str(dst)
+
+            with (
+                patch("huggingface_hub.snapshot_download", side_effect=gated_exc) as mock_snap,
+                patch("huggingface_hub.hf_hub_download", side_effect=fake_hf_hub_download) as mock_fb,
+            ):
+                k3d_client.download_dino(root / "models_gated", token="hf_pending", report=reports.append)
+
+            self.assertEqual(mock_snap.call_count, 1)
+            self.assertEqual(mock_fb.call_count, 1)
+            self.assertTrue(k3d_client.dino_weights_ready(root / "models_gated"))
+            self.assertTrue(any("jaychempan/dinov3" in msg for msg in reports))
+
+            # When primary repo is approved/accessible, fallback is NOT invoked
+            def fake_approved_snapshot(repo_id, *, revision, ignore_patterns, local_dir, token=None):
+                self.assertEqual(repo_id, k3d_client.DINO_MODEL_ID)
+                d = Path(local_dir)
+                (d / "config.json").write_text("{}", encoding="utf-8")
+                (d / "preprocessor_config.json").write_text("{}", encoding="utf-8")
+                (d / "model.safetensors").write_bytes(b"ok")
+
+            with (
+                patch("huggingface_hub.snapshot_download", side_effect=fake_approved_snapshot),
+                patch("huggingface_hub.hf_hub_download") as mock_fb2,
+            ):
+                k3d_client.download_dino(root / "models_approved", token="hf_approved")
+
+            mock_fb2.assert_not_called()
+            self.assertTrue(k3d_client.dino_weights_ready(root / "models_approved"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -860,7 +860,7 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
         "kandinsky3d_dino": SnapshotSpec(
             "Kandinsky3D",
             KANDINSKY3D_DINO_HF_REPO,
-            "DINOv3 ViT-H+/16 image encoder required by Kandinsky3D Geometry (gated)",
+            "DINOv3 ViT-H+/16 image encoder required by Kandinsky3D Geometry (gated; falls back to jaychempan/dinov3 while unapproved)",
             _kandinsky3d_dino_path,
             _kandinsky3d_dino_ready,
             _kandinsky3d_dino_download,
