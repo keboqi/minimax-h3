@@ -324,9 +324,11 @@ def _try_execute_mask_graph_h3_serve(
     mgr = shared_h3_serve(runtime)
     sam_opts: dict[str, str] = {}
     if getattr(runtime, "comfy_dir", None):
-        bpe_cand = Path(runtime.comfy_dir) / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz"
-        if bpe_cand.is_file():
-            sam_opts["bpe_path"] = str(bpe_cand)
+        for fname in ("merges.txt", "bpe_simple_vocab_16e6.txt.gz"):
+            bpe_cand = Path(runtime.comfy_dir) / "comfy" / "sd1_tokenizer" / fname
+            if bpe_cand.is_file():
+                sam_opts["bpe_path"] = str(bpe_cand)
+                break
     mgr.ensure_model_ready(
         model_id="Comfy-Org/sam3.1",
         kind="sam31",

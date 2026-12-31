@@ -888,6 +888,9 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             sam_ckpt = models_root / sam_spec.folder / sam_spec.local_name
             sam_ckpt.parent.mkdir(parents=True, exist_ok=True)
             sam_ckpt.write_bytes(b"sam31")
+            bpe_merges = comfy_dir / "comfy" / "sd1_tokenizer" / "merges.txt"
+            bpe_merges.parent.mkdir(parents=True, exist_ok=True)
+            bpe_merges.write_text("#version: 0.2\ni n\nt h\n", encoding="utf-8")
 
             # Seed dummy Kandinsky3D geo + dino weights
             geo_dir = k3d_client.geo_bundle_dir(models_root)
@@ -990,22 +993,35 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
 
     def test_sam31_resolve_clip_bpe_path_handles_symlinked_modal_models_volume(self):
         import os
-        from h3_app.serve.models.sam31 import _resolve_clip_bpe_path
+        from h3_app.serve.models.sam31 import SimpleCLIPTokenizer, _resolve_clip_bpe_path
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Simulate Modal layout: ComfyUI at /opt/h3/ComfyUI, models on separate /data/models volume
+            # Simulate Modal layout: ComfyUI at /opt/h3/ComfyUI (with current merges.txt),
+            # models on separate /data/models volume
             comfy_dir = root / "opt" / "h3" / "ComfyUI"
-            bpe_file = comfy_dir / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz"
-            bpe_file.parent.mkdir(parents=True, exist_ok=True)
-            bpe_file.write_bytes(b"fake-bpe")
+            merges_file = comfy_dir / "comfy" / "sd1_tokenizer" / "merges.txt"
+            merges_file.parent.mkdir(parents=True, exist_ok=True)
+            merges_file.write_text("#version: 0.2\ni n\nt h\na n\nr e\n", encoding="utf-8")
 
             vol_ckpt_dir = root / "data" / "models" / "checkpoints"
             vol_ckpt_dir.mkdir(parents=True, exist_ok=True)
 
             with patch.dict(os.environ, {"COMFY_DIR": str(comfy_dir)}, clear=False):
                 resolved = _resolve_clip_bpe_path(explicit=None, model_dir=vol_ckpt_dir)
-            self.assertEqual(resolved.resolve(), bpe_file.resolve())
+            self.assertEqual(resolved.resolve(), merges_file.resolve())
+            tok = SimpleCLIPTokenizer(resolved)
+            token_ids = tok.encode("main foreground object")[0]
+            self.assertEqual(token_ids[0], SimpleCLIPTokenizer.START_TOKEN)
+            self.assertEqual(len(token_ids), SimpleCLIPTokenizer.MAX_LENGTH)
+
+            # Also verify legacy bpe_simple_vocab_16e6.txt.gz still resolves when merges.txt is absent
+            merges_file.unlink()
+            legacy_file = comfy_dir / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz"
+            legacy_file.write_bytes(b"fake-bpe")
+            with patch.dict(os.environ, {"COMFY_DIR": str(comfy_dir)}, clear=False):
+                resolved2 = _resolve_clip_bpe_path(explicit=None, model_dir=vol_ckpt_dir)
+            self.assertEqual(resolved2.resolve(), legacy_file.resolve())
 
 
 if __name__ == "__main__":

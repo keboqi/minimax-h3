@@ -844,10 +844,38 @@ def extract_foreground_mask_via_sam31(
             report("Extracting foreground silhouette with SAM 3.1…")
         sam_opts: dict[str, Any] = {}
         comfy_dir = getattr(runtime, "comfy_dir", None)
+        bpe_found: Path | None = None
         if comfy_dir:
-            bpe_cand = Path(comfy_dir) / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz"
-            if bpe_cand.is_file():
-                sam_opts["bpe_path"] = str(bpe_cand)
+            for fname in ("merges.txt", "bpe_simple_vocab_16e6.txt.gz"):
+                bpe_cand = Path(comfy_dir) / "comfy" / "sd1_tokenizer" / fname
+                if bpe_cand.is_file():
+                    bpe_found = bpe_cand
+                    break
+        if bpe_found is None:
+            for fname in ("merges.txt", "bpe_simple_vocab_16e6.txt.gz"):
+                local_cand = sam_path.parent / fname
+                if local_cand.is_file():
+                    bpe_found = local_cand
+                    break
+        if bpe_found is None:
+            # Ensure merges.txt is cached beside the checkpoint while online (h3-serve runs HF_HUB_OFFLINE=1).
+            try:
+                from huggingface_hub import hf_hub_download
+
+                def _fetch_merges() -> None:
+                    hf_hub_download(
+                        repo_id="openai/clip-vit-large-patch14",
+                        filename="merges.txt",
+                        local_dir=str(sam_path.parent),
+                    )
+
+                _with_online_hf_env(None, _fetch_merges)
+                if (sam_path.parent / "merges.txt").is_file():
+                    bpe_found = sam_path.parent / "merges.txt"
+            except Exception:
+                pass
+        if bpe_found is not None:
+            sam_opts["bpe_path"] = str(bpe_found)
         mgr.ensure_model_ready(
             model_id="Comfy-Org/sam3.1",
             kind="sam31",

@@ -77,19 +77,18 @@ def _get_pairs(word: tuple[str, ...]) -> set[tuple[str, str]]:
 
 
 def _resolve_clip_bpe_path(explicit: Path | None = None, model_dir: Path | None = None) -> Path:
+    bpe_names = ("merges.txt", "bpe_simple_vocab_16e6.txt.gz")
     candidates: list[Path] = []
     if explicit is not None:
         candidates.append(Path(explicit))
     if model_dir is not None:
-        candidates.extend([
-            model_dir / "bpe_simple_vocab_16e6.txt.gz",
-            model_dir / "merges.txt",
-            model_dir.parent / "bpe_simple_vocab_16e6.txt.gz",
-            model_dir.parent / "merges.txt",
-        ])
+        for base in (model_dir, model_dir.parent):
+            for fname in bpe_names:
+                candidates.append(base / fname)
         # ComfyUI install alongside models/checkpoints/sam3.1_multiplex_fp16.safetensors
         for ancestor in (model_dir.parent, model_dir.parent.parent, model_dir.parent.parent.parent):
-            candidates.append(ancestor / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz")
+            for fname in bpe_names:
+                candidates.append(ancestor / "comfy" / "sd1_tokenizer" / fname)
     # Environment-configured or repo-relative ComfyUI roots (e.g. Modal /opt/h3/ComfyUI when
     # models/ is symlinked to a separate persistent volume like /data/models).
     comfy_roots: list[Path] = []
@@ -103,12 +102,14 @@ def _resolve_clip_bpe_path(explicit: Path | None = None, model_dir: Path | None 
         repo_root / "h3" / "ComfyUI",
     ])
     for root in comfy_roots:
-        candidates.append(root / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz")
+        for fname in bpe_names:
+            candidates.append(root / "comfy" / "sd1_tokenizer" / fname)
     for pkg in ("open_clip", "clip"):
         try:
             mod = __import__(pkg)
             pkg_root = Path(getattr(mod, "__file__", "")).resolve().parent
-            candidates.append(pkg_root / "bpe_simple_vocab_16e6.txt.gz")
+            for fname in bpe_names:
+                candidates.append(pkg_root / fname)
         except Exception:
             pass
     for cand in candidates:
