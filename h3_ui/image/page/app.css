@@ -257,3 +257,5 @@ textarea.field.area { min-height: 72px; resize: vertical; }
 .summary-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .review-line { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+.backend-box { display: flex; flex-direction: column; gap: 7px; padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 10px; }
+.backend-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }

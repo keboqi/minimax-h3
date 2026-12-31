@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 import uuid
 
@@ -34,6 +35,12 @@ from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_app.provenance import render_snapshot
 from h3_app.reference_metadata import describe_reference
+from h3_app.tela_sidecar import (
+    H3_BACKEND_CHOICES,
+    describe_h3_image_backend_routing,
+    describe_ideogram46_backend_routing,
+    set_h3_backend_mode,
+)
 from h3_app.workflows.flux3 import flux3_sampling_defaults
 from h3_app.workflows.moss_image_prompt import is_layout_prompt
 from h3_gpu import supports_nvfp4
@@ -185,6 +192,7 @@ class ImagePageServices:
     library: Callable[[], Any] = lambda: None
     followers: tuple = ()
     engines: tuple = IMAGE_MODELS
+    runtime: Callable[[], Any] | None = None
 
 
 @dataclass
@@ -295,6 +303,7 @@ class ImagePageState(OwnerPageState):
                 interrupt=services.interrupt,
                 library=library,
                 followers=followers,
+                runtime=services.engine_deps.runtime_config,
             )
         )
 
@@ -629,6 +638,18 @@ class ImagePageState(OwnerPageState):
             note += f" {count} saved image{'s are' if count > 1 else ' is'} inactive in Generate."
         return note.strip()
 
+    def backend_routing(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        engine = state["engine"]
+        options = state["options"]
+        rt = self.services.runtime() if callable(self.services.runtime) else None
+        if engine == "ideogram46":
+            req = SimpleNamespace(magic_prompt=bool(options.get("ideogram46__magic_prompt", True)))
+            return describe_ideogram46_backend_routing(req, rt)
+        if engine == "h3" and options.get("image__backend", H3_IMAGE_OFFICIAL) == H3_IMAGE_OFFICIAL:
+            req = SimpleNamespace(expand_prompt=bool(options.get("image__expand_prompt", True)))
+            return describe_h3_image_backend_routing(req, rt)
+        return None
+
     def describe(self, owner: str, state: dict[str, Any]) -> dict[str, Any]:
         engine, options = state["engine"], state["options"]
         mode = image_mode(engine, state["mode"])
@@ -636,6 +657,7 @@ class ImagePageState(OwnerPageState):
         separate = bool(options.get("qwen__batch_edit_inputs"))
         count = len(state["references"])
         issue = self.issue(state)
+        routing = self.backend_routing(state)
         rows = self.fine(engine, options, editing)
         if engine in WRITER_ENGINES:
             rows += writer_rows(state["writer"], group=4)
@@ -728,12 +750,23 @@ class ImagePageState(OwnerPageState):
             "gpt_models": compose("models"), "gpt_endpoints": compose("endpoints"), "gpt_price_hint": gpt_price,
             "edit_size": compose("edit_size", editing), "separate": compose("batch_edit_inputs", editing),
             "magic_prompt": compose("magic_prompt"), "snapback": compose("snapback", editing),
+            "expand_prompt": compose(
+                "expand_prompt",
+                engine == "h3" and options.get("image__backend", H3_IMAGE_OFFICIAL) == H3_IMAGE_OFFICIAL,
+            ),
+            "backend_routing": routing,
             "layout": compose("layout"),
             "width": width, "height": height,
             "seed": options.get(key_of(engine, "seed")),
             "guidance": self.guidance(state, editing),
-            "readiness": {"ready": not issue,
-                          "message": issue or f"Ready to {'edit' if editing else 'generate'} with {self.labels[engine]}."},
+            "readiness": {
+                "ready": not issue and not bool(routing and routing.get("blocked")),
+                "message": (
+                    issue
+                    or (routing["reason"] if routing and routing.get("blocked") else "")
+                    or f"Ready to {'edit' if editing else 'generate'} with {self.labels[engine]}."
+                ),
+            },
             "can_enhance": engine in WRITER_ENGINES,
             "writer": state["writer"]["backend"],
             "global_llm": global_llm_summary(owner),
@@ -804,7 +837,18 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
             ],
             "groups": [list(group) for group in GROUPS], "sizes": sizes,
             "modes": [["Generate", GENERATE_MODE], ["Edit", EDIT_MODE]],
+            "h3_backend": [[label, val] for label, val in H3_BACKEND_CHOICES],
         }
+
+    @app.post(f"{API}/backend", include_in_schema=False)
+    @guarded
+    def set_backend(request: Request, body: dict = Body(...)):
+        rt = services.runtime() if callable(services.runtime) else None
+        set_h3_backend_mode(str((body or {}).get("mode") or ""), runtime=rt)
+        owner = owner_of(request)
+        with pages.lock:
+            state = pages.load(owner)
+            return answer(owner, state)
 
     # Draft and options -------------------------------------------------------
     @app.post(f"{API}/settings", include_in_schema=False)

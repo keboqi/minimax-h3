@@ -334,7 +334,7 @@ def can_route_ideogram46_to_tela(
     if not enabled:
         return False, reason
     if bool(getattr(request, "magic_prompt", False)):
-        return False, "Ideogram 4.6 Magic Prompt uses ComfyUI"
+        return False, "Ideogram 4.6 Magic Prompt uses ComfyUI (turn Magic Prompt Off to use Tela)"
     return True, "Eligible for Tela sidecar"
 
 
@@ -349,7 +349,7 @@ def can_route_h3_image_to_tela(
     if not enabled:
         return False, reason
     if bool(getattr(request, "expand_prompt", False)):
-        return False, "MiniMax H3 Image prompt expansion uses ComfyUI"
+        return False, "MiniMax H3 Image prompt expansion uses ComfyUI (turn Expand Prompt Off to use Tela)"
     return True, "Eligible for Tela sidecar"
 
 
@@ -372,6 +372,135 @@ def can_route_upscaler_to_tela(
             return True, f"Eligible for Tela SeedVR2 ({choice})"
         return False, f"SeedVR2 {choice or 'model'} quantization uses ComfyUI"
     return False, f"{option} uses ComfyUI"
+
+
+def _describe_simple_backend_routing(
+    runtime: RuntimeConfig | None,
+    *,
+    compatible: tuple[bool, str],
+    eligible_reason: str = "Native sm_120 C++/CUDA execution",
+    env: Mapping[str, str] | None = None,
+    context: BackendRoutingContext | None = None,
+) -> dict[str, Any]:
+    """Describe Tela vs ComfyUI routing for single-check models (Ideogram 4.6, H3-Image, Upscalers)."""
+    if context is None:
+        if runtime is None:
+            mode = get_h3_backend_mode(None, env=env)
+            hw_ok, hw_reason = False, "Tela sidecar unavailable"
+            enabled, en_reason = False, hw_reason
+        else:
+            context = backend_routing_context(runtime, env=env)
+            mode = context.mode
+            hw_ok, hw_reason = context.hardware
+            enabled, en_reason = context.enabled
+    else:
+        mode = context.mode
+        hw_ok, hw_reason = context.hardware
+        enabled, en_reason = context.enabled
+
+    eligible = enabled
+    reason = en_reason
+    if eligible:
+        eligible, reason = compatible
+    blocked = mode == H3_BACKEND_TELA and not eligible
+    if mode == H3_BACKEND_COMFYUI:
+        headline = "ComfyUI (selected)"
+        reason = "Backend manually set to ComfyUI."
+    elif eligible:
+        headline = "Tela C++ sidecar"
+        reason = eligible_reason
+    elif blocked:
+        headline = "Incompatible with Tela-only mode"
+        reason = f"{reason}. Switch Backend to Auto or ComfyUI, or change that setting."
+    else:
+        headline = "ComfyUI (auto fallback)" if hw_ok else "ComfyUI"
+        if not hw_ok:
+            reason = hw_reason
+    active_backend = H3_BACKEND_TELA if eligible or blocked else H3_BACKEND_COMFYUI
+    return {
+        "mode": mode,
+        "active_backend": active_backend,
+        "blocked": blocked,
+        "tela_available": hw_ok or eligible,
+        "headline": headline,
+        "reason": reason,
+    }
+
+
+def describe_ideogram46_backend_routing(
+    request: Any,
+    runtime: RuntimeConfig | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    context: BackendRoutingContext | None = None,
+) -> dict[str, Any]:
+    """Describe the execution backend for an Ideogram 4.6 Dev request."""
+    compat = (
+        (False, "Ideogram 4.6 Magic Prompt uses ComfyUI (turn Magic Prompt Off to use Tela)")
+        if bool(getattr(request, "magic_prompt", False))
+        else (True, "Eligible for Tela sidecar")
+    )
+    return _describe_simple_backend_routing(
+        runtime,
+        compatible=compat,
+        eligible_reason="Native sm_120 C++/CUDA execution (Ideogram 4.6)",
+        env=env,
+        context=context,
+    )
+
+
+def describe_h3_image_backend_routing(
+    request: Any,
+    runtime: RuntimeConfig | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    context: BackendRoutingContext | None = None,
+) -> dict[str, Any]:
+    """Describe the execution backend for a MiniMax-H3-Image request."""
+    compat = (
+        (False, "MiniMax H3 Image prompt expansion uses ComfyUI (turn Expand Prompt Off to use Tela)")
+        if bool(getattr(request, "expand_prompt", False))
+        else (True, "Eligible for Tela sidecar")
+    )
+    return _describe_simple_backend_routing(
+        runtime,
+        compatible=compat,
+        eligible_reason="Native sm_120 C++/CUDA execution (MiniMax H3 Image)",
+        env=env,
+        context=context,
+    )
+
+
+def describe_upscaler_backend_routing(
+    option: str,
+    runtime: RuntimeConfig | None,
+    *,
+    seedvr2_model: str | None = None,
+    env: Mapping[str, str] | None = None,
+    context: BackendRoutingContext | None = None,
+) -> dict[str, Any]:
+    """Describe the execution backend for RelayVSR or SeedVR2 upscaling."""
+    if option in RELAYVSR_OPTIONS:
+        compat = (True, "Eligible for Tela RelayVSR")
+        ok_reason = f"Native sm_120 C++/CUDA execution ({option})"
+    elif option == SEEDVR2_UPSCALE:
+        choice = str(seedvr2_model or "").strip()
+        if choice in TELA_SEEDVR2_QUANT_MAP:
+            compat = (True, f"Eligible for Tela SeedVR2 ({choice})")
+            ok_reason = f"Native sm_120 C++/CUDA execution (SeedVR2 {choice})"
+        else:
+            compat = (False, f"SeedVR2 {choice or 'model'} quantization uses ComfyUI")
+            ok_reason = ""
+    else:
+        compat = (False, f"{option} uses ComfyUI")
+        ok_reason = ""
+    return _describe_simple_backend_routing(
+        runtime,
+        compatible=compat,
+        eligible_reason=ok_reason or "Native sm_120 C++/CUDA execution",
+        env=env,
+        context=context,
+    )
 
 
 def describe_h3_backend_routing(

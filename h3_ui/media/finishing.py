@@ -1311,43 +1311,96 @@ class MediaFinishingMixin:
                     )
             elif staged:
                 actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
+                runtime = self._runtime() if hasattr(self.services, "_runtime_config") else None
+                use_tela_input = (
+                    runtime is not None
+                    and can_route_upscaler_to_tela(SEEDVR2_UPSCALE, runtime, seedvr2_model=model_choice)[0]
+                )
                 progress(0, desc="Checking SeedVR2 input upscaler")
-                available = set(self.services.object_info())
-                missing = required_seedvr2_image_upscale_nodes() - available
-                if missing:
-                    raise H3Error(
-                        "SeedVR2 input upscaling requires current ComfyUI nodes: "
-                        + ", ".join(sorted(missing))
-                    )
+                if not use_tela_input:
+                    available = set(self.services.object_info())
+                    missing = required_seedvr2_image_upscale_nodes() - available
+                    if missing:
+                        raise H3Error(
+                            "SeedVR2 input upscaling requires current ComfyUI nodes: "
+                            + ", ".join(sorted(missing))
+                        )
                 models = self.services.load_model_config()
                 self.services.ensure_seedvr2_upscale_models(models, model_choice)
-                if force_offload:
+                if force_offload and not use_tela_input:
                     progress(0, desc="Unloading resident models")
                     self.services.unload_comfy_models()
                 output_token = uuid.uuid4().hex
-                graph = self.services.build_seedvr2_image_upscale_graph(
-                    source_images=staged,
-                    seed=actual_seed,
-                    models=models,
-                    model_choice=model_choice,
-                    output_token=output_token,
-                )
-                client_id = str(uuid.uuid4())
-                queued_at = time.time()
-                prompt_id = self.services.submit_prompt(graph, client_id)
-                for stage, completed, total, step, step_total in self.services.poll_comfy_progress(
-                    prompt_id, graph
-                ):
-                    if step is not None and step_total:
-                        progress((step, step_total), desc=f"Upscaling inputs: {stage}")
-                    elif total:
-                        progress((completed, total), desc=f"Upscaling inputs: {stage}")
-                history = self.services.wait_for_history(prompt_id)
-                results.update(
-                    self.services.resolve_seedvr2_input_upscale_outputs(
-                        history, queued_at, output_token, generated_keys
+                if use_tela_input:
+                    from h3_app.status import StageTimings
+
+                    total_items = len(staged)
+                    for idx, (slot_key, staged_path, scale_by) in enumerate(staged, 1):
+                        src_path = (
+                            Path(staged_path)
+                            if Path(staged_path).is_file()
+                            else (Path(runtime.input_dir) / staged_path)
+                        )
+                        target_png = (
+                            Path(runtime.output_dir)
+                            / "h3"
+                            / "input_upscale"
+                            / f"{output_token}_{slot_key}.png"
+                        ).resolve()
+                        timings = StageTimings(
+                            f"SeedVR2 {model_choice}",
+                            time.monotonic(),
+                            f"Upscaling input {idx}/{total_items} (Tela)",
+                        )
+                        gen = shared_tela_server(runtime).run_cli_render(
+                            lambda binary, pending, src=src_path, sc=scale_by: build_upscaler_tela_command(
+                                binary,
+                                runtime,
+                                option=SEEDVR2_UPSCALE,
+                                source_path=src,
+                                output_path=pending,
+                                seed=actual_seed,
+                                scale=sc,
+                                seedvr2_model=model_choice,
+                                is_image=True,
+                            ),
+                            target_png,
+                            stage_label=f"Upscaling input {idx}/{total_items} with SeedVR2 {model_choice} (Tela)",
+                            started=time.monotonic(),
+                            timings=timings,
+                            progress=progress,
+                        )
+                        try:
+                            while True:
+                                next(gen)
+                        except StopIteration as stop:
+                            results[slot_key] = str(stop.value)
+                        finally:
+                            timings.finish()
+                else:
+                    graph = self.services.build_seedvr2_image_upscale_graph(
+                        source_images=staged,
+                        seed=actual_seed,
+                        models=models,
+                        model_choice=model_choice,
+                        output_token=output_token,
                     )
-                )
+                    client_id = str(uuid.uuid4())
+                    queued_at = time.time()
+                    prompt_id = self.services.submit_prompt(graph, client_id)
+                    for stage, completed, total, step, step_total in self.services.poll_comfy_progress(
+                        prompt_id, graph
+                    ):
+                        if step is not None and step_total:
+                            progress((step, step_total), desc=f"Upscaling inputs: {stage}")
+                        elif total:
+                            progress((completed, total), desc=f"Upscaling inputs: {stage}")
+                    history = self.services.wait_for_history(prompt_id)
+                    results.update(
+                        self.services.resolve_seedvr2_input_upscale_outputs(
+                            history, queued_at, output_token, generated_keys
+                        )
+                    )
         except gr.Error:
             raise
         except Exception as exc:

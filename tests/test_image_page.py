@@ -760,6 +760,48 @@ class ImagePageTests(unittest.TestCase):
         self.assertTrue(restored["magic_prompt"]["value"])
         self.assertTrue(restored["snapback"]["value"])
 
+    def test_image_page_exposes_execution_backend_for_ideogram46_and_h3(self):
+        from h3_app import tela_sidecar
+
+        self.addCleanup(tela_sidecar.reset_h3_backend_mode_for_tests)
+        tela_sidecar.reset_h3_backend_mode_for_tests()
+        self.assertEqual([c[1] for c in self.boot["h3_backend"]], ["auto", "tela", "comfyui"])
+
+        # Non-Tela engine (qwen) does not show Tela execution backend routing
+        self.assertIsNone(self.boot["state"]["backend_routing"])
+
+        fake_bin = self.root / "tela"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        with patch.dict(os.environ, {"H3_GPU_PROFILE": "default", "H3_TELA_ENABLED": "1", "H3_TELA_BIN": str(fake_bin)}):
+            # Ideogram 4.6 defaults to Magic Prompt On -> ComfyUI in Auto mode with clear reason
+            state = self.change("engine", engine="ideogram46")
+            routing = state["backend_routing"]
+            self.assertEqual(routing["mode"], "auto")
+            self.assertEqual(routing["active_backend"], "comfyui")
+            self.assertFalse(routing["blocked"])
+            self.assertIn("Magic Prompt", routing["reason"])
+
+            # Turning Magic Prompt Off routes Ideogram 4.6 to Tela
+            state = self.change(ideogram46__magic_prompt=False)
+            self.assertEqual(state["backend_routing"]["active_backend"], "tela")
+            self.assertFalse(state["backend_routing"]["blocked"])
+
+            # Strict Tela mode with Magic Prompt On blocks readiness
+            self.ok(self.client.post(f"{API}/prompt", json={"prompt": "Swiss poster"}))
+            state = self.change(ideogram46__magic_prompt=True)
+            switched = self.ok(self.client.post(f"{API}/backend", json={"mode": "tela"}))["state"]
+            self.assertTrue(switched["backend_routing"]["blocked"])
+            self.assertFalse(switched["readiness"]["ready"])
+            self.assertIn("Magic Prompt", switched["readiness"]["message"])
+
+            # Switching back to Auto and checking MiniMax H3 Image Official
+            self.ok(self.client.post(f"{API}/backend", json={"mode": "auto"}))
+            h3_state = self.change("engine", engine="h3")
+            self.assertIsNotNone(h3_state["expand_prompt"])
+            self.assertEqual(h3_state["backend_routing"]["active_backend"], "comfyui")
+            h3_direct = self.change(image__expand_prompt=False)
+            self.assertEqual(h3_direct["backend_routing"]["active_backend"], "tela")
+
     def page_state(self):
         return self.export.settings.load.__self__
 

@@ -14,7 +14,7 @@ from h3_app.provenance import write_snapshot
 from h3_app.status import StageTimings
 from h3_app.tela_sidecar import (
     build_ideogram46_tela_command,
-    can_route_ideogram46_to_tela,
+    describe_ideogram46_backend_routing,
     shared_tela_server,
 )
 from h3_app.workflows.ideogram46 import (
@@ -218,7 +218,16 @@ def _generate_ideogram46_tela(request, services, runtime, *, progress=no_progres
         timings.finish()
 
 
+def _blocked_ideogram46(reason: str):
+    exc = H3Error(reason)
+    record_failure(exc)
+    yield GenerationUpdate(None, f"Error: {exc}")
+
+
 def generate_ideogram46(request, services, runtime, *, progress=no_progress):
-    if can_route_ideogram46_to_tela(request, runtime)[0]:
+    routing = describe_ideogram46_backend_routing(request, runtime)
+    if routing["blocked"]:
+        return _blocked_ideogram46(routing["reason"])
+    if routing["active_backend"] == "tela":
         return _generate_ideogram46_tela(request, services, runtime, progress=progress)
     return run_image_job(ENGINE, request, services, runtime, progress=progress)

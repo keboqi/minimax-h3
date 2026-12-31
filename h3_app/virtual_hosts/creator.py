@@ -1577,69 +1577,130 @@ def upscale_avatar_sources_and_rebundle(
             )
             resolved = {key: str(path) for key, path in resolved_paths.items()}
         else:
-            report(f"Checking {model_choice} nodes…")
-            available_nodes = set(services.execution.object_info())
-            required_nodes = (
-                required_kandinsky_imagesr_nodes(comfy_model_label or comfy_option)
-                if is_kandinsky
-                else required_seedvr2_image_upscale_nodes()
+            from h3_app.catalog import SEEDVR2_UPSCALE
+            from h3_app.progress import no_progress
+            from h3_app.status import StageTimings
+            from h3_app.tela_sidecar import (
+                build_upscaler_tela_command,
+                can_route_upscaler_to_tela,
+                shared_tela_server,
             )
-            missing = required_nodes - available_nodes
-            if missing:
-                raise H3Error(
-                    f"{model_choice} requires current ComfyUI nodes: " + ", ".join(sorted(missing))
-                )
 
-            report(f"Preparing {model_choice} weights…")
-            if is_kandinsky:
-                services.models.ensure_model_keys(kandinsky_imagesr_model_keys(comfy_option, comfy_model_label))
-                models_cfg = None
-            else:
+            use_tela_seedvr2 = (
+                not is_kandinsky
+                and runtime is not None
+                and can_route_upscaler_to_tela(SEEDVR2_UPSCALE, runtime, seedvr2_model=model_choice)[0]
+            )
+            if use_tela_seedvr2:
+                report(f"Preparing {model_choice} weights for Tela…")
                 models_cfg = services.models.load_model_config()
                 services.models.ensure_seedvr2_upscale_models(models_cfg, model_choice)
-
-            if force_offload:
-                report("Unloading resident GPU models…")
-                services.models.unload_comfy_models()
-
-            staged_rgb: list[tuple[str, str]] = [
-                (key, services.media.stage_file(str(sdir / f"{key}.png"), "avatar_upscale"))
-                for key in rgb_keys
-            ]
-            output_token = uuid.uuid4().hex
-            if is_kandinsky:
-                graph = build_kandinsky_imagesr_graph(
-                    option=comfy_option,
-                    source_images=staged_rgb,
-                    creativity=creativity_val,
-                    model_choice=comfy_model_label,
-                    output_token=output_token,
-                )
-            else:
                 actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
-                graph = build_seedvr2_image_upscale_graph(
-                    source_images=[(key, staged_path, float(scale)) for key, staged_path in staged_rgb],
-                    seed=actual_seed,
-                    models=models_cfg,
-                    model_choice=model_choice,
-                    output_token=output_token,
+                output_token = uuid.uuid4().hex
+                resolved = {}
+                for idx, key in enumerate(rgb_keys, 1):
+                    report(f"Upscaling {key} ({idx}/{len(rgb_keys)}) with {model_choice} (Tela)…")
+                    src_path = sdir / f"{key}.png"
+                    target_png = (
+                        Path(runtime.output_dir)
+                        / "h3"
+                        / "input_upscale"
+                        / f"avatar_{output_token}_{key}.png"
+                    ).resolve()
+                    timings = StageTimings(
+                        f"SeedVR2 {model_choice}",
+                        time.monotonic(),
+                        f"Upscaling {key} (Tela)",
+                    )
+                    gen = shared_tela_server(runtime).run_cli_render(
+                        lambda binary, pending, src=src_path: build_upscaler_tela_command(
+                            binary,
+                            runtime,
+                            option=SEEDVR2_UPSCALE,
+                            source_path=src,
+                            output_path=pending,
+                            seed=actual_seed,
+                            scale=float(scale),
+                            seedvr2_model=model_choice,
+                            is_image=True,
+                        ),
+                        target_png,
+                        stage_label=f"Upscaling {key} with SeedVR2 {model_choice} (Tela)",
+                        started=time.monotonic(),
+                        timings=timings,
+                        progress=no_progress,
+                    )
+                    try:
+                        while True:
+                            next(gen)
+                    except StopIteration as stop:
+                        resolved[key] = str(stop.value)
+                    finally:
+                        timings.finish()
+            else:
+                report(f"Checking {model_choice} nodes…")
+                available_nodes = set(services.execution.object_info())
+                required_nodes = (
+                    required_kandinsky_imagesr_nodes(comfy_model_label or comfy_option)
+                    if is_kandinsky
+                    else required_seedvr2_image_upscale_nodes()
                 )
+                missing = required_nodes - available_nodes
+                if missing:
+                    raise H3Error(
+                        f"{model_choice} requires current ComfyUI nodes: " + ", ".join(sorted(missing))
+                    )
 
-            report(f"Upscaling {len(rgb_keys)} source images with {model_choice}…")
-            client_id = str(uuid.uuid4())
-            queued_at = time.time()
-            prompt_id = services.execution.submit_prompt(graph, client_id)
-            for stage, _completed, _total, _step, _step_total in services.execution.poll_comfy_progress(prompt_id, graph):
-                if stage:
-                    report(f"Upscaling ({model_choice}): {stage}")
-            history = services.execution.wait_for_history(prompt_id)
-            resolved = resolve_seedvr2_input_upscale_outputs(
-                history,
-                queued_at,
-                output_token,
-                rgb_keys,
-                context=OutputContext(runtime),
-            )
+                report(f"Preparing {model_choice} weights…")
+                if is_kandinsky:
+                    services.models.ensure_model_keys(kandinsky_imagesr_model_keys(comfy_option, comfy_model_label))
+                    models_cfg = None
+                else:
+                    models_cfg = services.models.load_model_config()
+                    services.models.ensure_seedvr2_upscale_models(models_cfg, model_choice)
+
+                if force_offload:
+                    report("Unloading resident GPU models…")
+                    services.models.unload_comfy_models()
+
+                staged_rgb: list[tuple[str, str]] = [
+                    (key, services.media.stage_file(str(sdir / f"{key}.png"), "avatar_upscale"))
+                    for key in rgb_keys
+                ]
+                output_token = uuid.uuid4().hex
+                if is_kandinsky:
+                    graph = build_kandinsky_imagesr_graph(
+                        option=comfy_option,
+                        source_images=staged_rgb,
+                        creativity=creativity_val,
+                        model_choice=comfy_model_label,
+                        output_token=output_token,
+                    )
+                else:
+                    actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
+                    graph = build_seedvr2_image_upscale_graph(
+                        source_images=[(key, staged_path, float(scale)) for key, staged_path in staged_rgb],
+                        seed=actual_seed,
+                        models=models_cfg,
+                        model_choice=model_choice,
+                        output_token=output_token,
+                    )
+
+                report(f"Upscaling {len(rgb_keys)} source images with {model_choice}…")
+                client_id = str(uuid.uuid4())
+                queued_at = time.time()
+                prompt_id = services.execution.submit_prompt(graph, client_id)
+                for stage, _completed, _total, _step, _step_total in services.execution.poll_comfy_progress(prompt_id, graph):
+                    if stage:
+                        report(f"Upscaling ({model_choice}): {stage}")
+                history = services.execution.wait_for_history(prompt_id)
+                resolved = resolve_seedvr2_input_upscale_outputs(
+                    history,
+                    queued_at,
+                    output_token,
+                    rgb_keys,
+                    context=OutputContext(runtime),
+                )
 
         report("Aligning upscaled layers & categorical partmap…")
         with TemporaryDirectory(dir=sdir, prefix=".upscale-") as temp:

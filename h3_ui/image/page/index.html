@@ -137,6 +137,13 @@
       </section>
 
       <section class="block last" aria-label="Output">
+        <div class="backend-box" id="backend-box" hidden>
+          <div class="row between">
+            <span class="strong">Execution backend</span>
+            <div class="seg" role="group" aria-label="Execution backend" id="image-backend"></div>
+          </div>
+          <div class="backend-status" id="backend-routing" role="status"></div>
+        </div>
         <div id="preset-box" hidden>
           <div class="row between">
             <h3>Preset</h3>
@@ -168,6 +175,9 @@
         <div class="row setting" id="magic-prompt-row" hidden><span class="small muted name">Magic Prompt</span>
           <div class="seg" role="group" aria-label="Magic Prompt" id="magic-prompt"></div>
           <span class="small muted" id="magic-prompt-note"></span></div>
+        <div class="row setting" id="expand-prompt-row" hidden><span class="small muted name">Expand Prompt</span>
+          <div class="seg" role="group" aria-label="Expand Prompt" id="expand-prompt"></div>
+          <span class="small muted" id="expand-prompt-note"></span></div>
         <div class="row setting" id="snapback-row" hidden><span class="small muted name">Snapback</span>
           <div class="seg" role="group" aria-label="Snapback" id="snapback"></div>
           <span class="small muted" id="snapback-note"></span></div>

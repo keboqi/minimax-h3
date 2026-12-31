@@ -413,11 +413,35 @@
     if (!size) return toast(`${ratio} has no ${tiers[tier].label} size.`, true);
     return change("resolution", {}, size.name);
   };
+  const changeBackend = guard(async (mode) => take(await post("/backend", {mode})));
+
+  const renderBackendRouting = (busy = false) => {
+    const box = $("backend-box");
+    if (!box) return;
+    const routing = app.s.backend_routing;
+    box.hidden = !routing;
+    if (!routing) return;
+    const choices = app.boot.h3_backend || [["Auto", "auto"], ["Tela", "tela"], ["ComfyUI", "comfyui"]];
+    seg($("image-backend"), choices, routing.mode || "auto", (chosen) => changeBackend(chosen), {disabled: busy});
+    const isTela = routing.active_backend === "tela" && !routing.blocked;
+    const pillClass = routing.blocked ? "chip warn" : isTela ? "chip good" : "chip";
+    const pillText = routing.blocked
+      ? "⚠ Tela blocked"
+      : isTela
+        ? "⚡ Tela sidecar"
+        : "🧩 ComfyUI";
+    $("backend-routing").replaceChildren(
+      h("span", {class: pillClass, text: pillText}),
+      h("span", {class: "small muted", text: routing.reason || routing.headline || ""}),
+    );
+  };
+
   const renderOutput = () => {
     const {preset, batch, edit_size: editSize, gpt_models: gptModels, gpt_endpoints: endpoints,
       hosted_model: hostedModel, hosted_resolution: hostedSize, hosted_aspect_ratio: hostedRatio,
       hosted_task: hostedTask, hosted_background: hostedBg, hosted_thinking: hostedThinking,
-      hosted_grounding: hostedGrounding, magic_prompt: magicPrompt, snapback} = app.s;
+      hosted_grounding: hostedGrounding, magic_prompt: magicPrompt, expand_prompt: expandPrompt, snapback} = app.s;
+    renderBackendRouting(Boolean(app.runs.generate?.active));
     $("preset-box").hidden = !preset;
     $("no-preset").hidden = Boolean(preset || hostedModel);
     if (preset) {
@@ -461,8 +485,17 @@
         (value) => change("edit", {[magicPrompt.name]: value}));
       $("magic-prompt").title = magicPrompt.hint || "";
       $("magic-prompt-note").textContent = magicPrompt.value
-        ? "Expands short prompts into JSON locally"
-        : "Verbatim prompt & exact quoted text";
+        ? "Expands short prompts into JSON locally (uses ComfyUI)"
+        : "Verbatim prompt & exact quoted text (eligible for Tela)";
+    }
+    $("expand-prompt-row").hidden = !expandPrompt;
+    if (expandPrompt) {
+      seg($("expand-prompt"), [["Off", false], ["On", true]], Boolean(expandPrompt.value),
+        (value) => change("edit", {[expandPrompt.name]: value}));
+      $("expand-prompt").title = expandPrompt.hint || "";
+      $("expand-prompt-note").textContent = expandPrompt.value
+        ? "Expands short prompts locally (uses ComfyUI)"
+        : "Direct prompt without local expansion (eligible for Tela)";
     }
     $("snapback-row").hidden = !snapback;
     if (snapback) {
@@ -726,10 +759,22 @@
       chips.push(app.s.seed === -1 ? "Random seed" : `Seed ${app.s.seed}`);
     }
     if (app.s.magic_prompt) chips.push(app.s.magic_prompt.value ? "Magic Prompt On" : "Magic Prompt Off");
+    if (app.s.expand_prompt) chips.push(app.s.expand_prompt.value ? "Expand Prompt On" : "Expand Prompt Off");
     if (app.s.snapback?.value) chips.push("Snapback");
     if (app.s.separate?.value) chips.push("Each image separately");
     if (app.s.layout?.value?.trim()) chips.push("Layout boxes");
-    $("summary-chips").replaceChildren(...chips.map((text) => h("span", {class: "chip", text})));
+    const chipNodes = [];
+    const routing = app.s.backend_routing;
+    if (routing) {
+      const isTela = routing.active_backend === "tela" && !routing.blocked;
+      chipNodes.push(h("span", {
+        class: routing.blocked ? "chip warn" : isTela ? "chip good" : "chip",
+        title: routing.reason || routing.headline || "",
+        text: routing.blocked ? "⚠ Tela blocked" : isTela ? "⚡ Tela" : "🧩 ComfyUI",
+      }));
+    }
+    chipNodes.push(...chips.map((text) => h("span", {class: "chip", text})));
+    $("summary-chips").replaceChildren(...chipNodes);
   };
 
   const render = () => {

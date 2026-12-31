@@ -12,7 +12,7 @@ from h3_app.provenance import write_snapshot
 from h3_app.status import StageTimings
 from h3_app.tela_sidecar import (
     build_h3_image_tela_command,
-    can_route_h3_image_to_tela,
+    describe_h3_image_backend_routing,
     shared_tela_server,
 )
 from h3_app.workflows.h3_image import H3_IMAGE_KEYS, build_h3_image_graph
@@ -111,7 +111,13 @@ def _generate_h3_image_tela(request, services, runtime, *, progress=no_progress)
 
 
 def generate_h3_image(request, services, runtime, *, progress=no_progress):
-    if can_route_h3_image_to_tela(request, runtime)[0]:
+    routing = describe_h3_image_backend_routing(request, runtime)
+    if routing["blocked"]:
+        exc = H3Error(routing["reason"])
+        record_failure(exc)
+        yield GenerationUpdate(None, f"Error: {exc}")
+        return
+    if routing["active_backend"] == "tela":
         yield from _generate_h3_image_tela(request, services, runtime, progress=progress)
         return
 

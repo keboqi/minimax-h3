@@ -1449,3 +1449,70 @@ def test_ideogram46_h3_image_upscalers_and_remake_tela_routing_and_commands(
     assert not any("ref-tokens=codec" in opt for opt in long_plan.options)
     assert not any("codecopsd" in lora for lora in long_plan.loras)
 
+
+def test_ideogram46_h3_image_and_upscaler_backend_routing_descriptors_and_strict_block(
+    tmp_path: Path, monkeypatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from h3_app.generation.h3_image import H3ImageRequest, generate_h3_image
+    from h3_app.generation.ideogram46 import generate_ideogram46
+    from h3_app.generation.requests import Ideogram46Request
+
+    tela_sidecar.reset_h3_backend_mode_for_tests()
+    runtime = _make_runtime(tmp_path)
+    fake_bin = tmp_path / "h3" / "tela" / "bin" / ("tela.exe" if tela_sidecar.os.name == "nt" else "tela")
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setenv("H3_GPU_PROFILE", "default")
+    monkeypatch.setenv("H3_TELA_ENABLED", "1")
+    monkeypatch.setenv("H3_TELA_BIN", str(fake_bin))
+
+    # Auto mode: magic_prompt=True / expand_prompt=True clearly explain ComfyUI fallback
+    ideo_magic = Ideogram46Request(prompt="Poster", magic_prompt=True)
+    ideo_direct = Ideogram46Request(prompt="Poster", magic_prompt=False)
+    r_magic = tela_sidecar.describe_ideogram46_backend_routing(ideo_magic, runtime)
+    assert r_magic["active_backend"] == "comfyui"
+    assert r_magic["blocked"] is False
+    assert "Magic Prompt" in r_magic["reason"]
+
+    r_direct = tela_sidecar.describe_ideogram46_backend_routing(ideo_direct, runtime)
+    assert r_direct["active_backend"] == "tela"
+    assert r_direct["blocked"] is False
+
+    h3_exp = H3ImageRequest(prompt="City", expand_prompt=True)
+    h3_direct = H3ImageRequest(prompt="City", expand_prompt=False)
+    assert tela_sidecar.describe_h3_image_backend_routing(h3_exp, runtime)["active_backend"] == "comfyui"
+    assert tela_sidecar.describe_h3_image_backend_routing(h3_direct, runtime)["active_backend"] == "tela"
+
+    # Upscaler routing descriptor
+    up_ok = tela_sidecar.describe_upscaler_backend_routing(
+        catalog.SEEDVR2_UPSCALE, runtime, seedvr2_model="7B INT8"
+    )
+    assert up_ok["active_backend"] == "tela"
+    assert up_ok["blocked"] is False
+    up_comfy = tela_sidecar.describe_upscaler_backend_routing(
+        catalog.SEEDVR2_UPSCALE, runtime, seedvr2_model="7B NVFP4"
+    )
+    assert up_comfy["active_backend"] == "comfyui"
+
+    # Strict Tela mode: incompatible requests are blocked instead of silently falling back to ComfyUI
+    tela_sidecar.set_h3_backend_mode("tela", runtime=runtime)
+    r_blocked = tela_sidecar.describe_ideogram46_backend_routing(ideo_magic, runtime)
+    assert r_blocked["blocked"] is True
+    assert r_blocked["mode"] == "tela"
+
+    fake_services = SimpleNamespace(
+        models=SimpleNamespace(unload_prompt_rewriter=lambda: None, ensure_model_keys=lambda keys: False),
+        execution=SimpleNamespace(submit_prompt=MagicMock(side_effect=AssertionError("ComfyUI should not run"))),
+    )
+    ideo_updates = list(generate_ideogram46(ideo_magic, fake_services, runtime))
+    assert ideo_updates[-1].output is None
+    assert "Magic Prompt" in ideo_updates[-1].status
+
+    h3_updates = list(generate_h3_image(h3_exp, fake_services, runtime))
+    assert h3_updates[-1].output is None
+    assert "Expand Prompt" in h3_updates[-1].status
+
+
