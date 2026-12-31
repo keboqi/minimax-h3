@@ -20,6 +20,7 @@ import html
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import threading
@@ -82,11 +83,27 @@ def _resolve_clip_bpe_path(explicit: Path | None = None, model_dir: Path | None 
     if model_dir is not None:
         candidates.extend([
             model_dir / "bpe_simple_vocab_16e6.txt.gz",
+            model_dir / "merges.txt",
             model_dir.parent / "bpe_simple_vocab_16e6.txt.gz",
+            model_dir.parent / "merges.txt",
         ])
         # ComfyUI install alongside models/checkpoints/sam3.1_multiplex_fp16.safetensors
         for ancestor in (model_dir.parent, model_dir.parent.parent, model_dir.parent.parent.parent):
             candidates.append(ancestor / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz")
+    # Environment-configured or repo-relative ComfyUI roots (e.g. Modal /opt/h3/ComfyUI when
+    # models/ is symlinked to a separate persistent volume like /data/models).
+    comfy_roots: list[Path] = []
+    for env_key in ("COMFY_DIR", "H3_COMFY_DIR", "COMFYUI_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            comfy_roots.append(Path(raw))
+    repo_root = Path(__file__).resolve().parents[3]
+    comfy_roots.extend([
+        repo_root / "ComfyUI",
+        repo_root / "h3" / "ComfyUI",
+    ])
+    for root in comfy_roots:
+        candidates.append(root / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz")
     for pkg in ("open_clip", "clip"):
         try:
             mod = __import__(pkg)

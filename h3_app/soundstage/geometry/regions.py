@@ -322,12 +322,18 @@ def _try_execute_mask_graph_h3_serve(
 
     free_gpu = getattr(getattr(services, "execution", None), "free_memory", None)
     mgr = shared_h3_serve(runtime)
+    sam_opts: dict[str, str] = {}
+    if getattr(runtime, "comfy_dir", None):
+        bpe_cand = Path(runtime.comfy_dir) / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz"
+        if bpe_cand.is_file():
+            sam_opts["bpe_path"] = str(bpe_cand)
     mgr.ensure_model_ready(
         model_id="Comfy-Org/sam3.1",
         kind="sam31",
         model_path=ckpt_path,
         estimated_footprint_mib=1.8 * 1024.0,
         free_gpu=free_gpu,
+        options=sam_opts or None,
         require_triton=False,
     )
 

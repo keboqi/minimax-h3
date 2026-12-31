@@ -842,6 +842,12 @@ def extract_foreground_mask_via_sam31(
             return None
         if report is not None:
             report("Extracting foreground silhouette with SAM 3.1…")
+        sam_opts: dict[str, Any] = {}
+        comfy_dir = getattr(runtime, "comfy_dir", None)
+        if comfy_dir:
+            bpe_cand = Path(comfy_dir) / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz"
+            if bpe_cand.is_file():
+                sam_opts["bpe_path"] = str(bpe_cand)
         mgr.ensure_model_ready(
             model_id="Comfy-Org/sam3.1",
             kind="sam31",
@@ -849,6 +855,7 @@ def extract_foreground_mask_via_sam31(
             estimated_footprint_mib=1.8 * 1024.0,
             free_gpu=free_gpu,
             progress=report or (lambda _m: None),
+            options=sam_opts or None,
             require_triton=False,
         )
         sam_loaded_here = True

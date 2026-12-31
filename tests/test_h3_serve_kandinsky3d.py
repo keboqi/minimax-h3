@@ -988,6 +988,25 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             self.assertTrue(out_glb2.is_file())
             self.assertEqual(res2["faces"], 200)
 
+    def test_sam31_resolve_clip_bpe_path_handles_symlinked_modal_models_volume(self):
+        import os
+        from h3_app.serve.models.sam31 import _resolve_clip_bpe_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Simulate Modal layout: ComfyUI at /opt/h3/ComfyUI, models on separate /data/models volume
+            comfy_dir = root / "opt" / "h3" / "ComfyUI"
+            bpe_file = comfy_dir / "comfy" / "sd1_tokenizer" / "bpe_simple_vocab_16e6.txt.gz"
+            bpe_file.parent.mkdir(parents=True, exist_ok=True)
+            bpe_file.write_bytes(b"fake-bpe")
+
+            vol_ckpt_dir = root / "data" / "models" / "checkpoints"
+            vol_ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+            with patch.dict(os.environ, {"COMFY_DIR": str(comfy_dir)}, clear=False):
+                resolved = _resolve_clip_bpe_path(explicit=None, model_dir=vol_ckpt_dir)
+            self.assertEqual(resolved.resolve(), bpe_file.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
