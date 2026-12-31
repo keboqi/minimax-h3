@@ -16,6 +16,7 @@ import base64
 from collections import deque
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -29,7 +30,6 @@ import requests
 from h3_app import gpu_runtime
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
-from h3_app.serve.codecs.token2wav import TOKEN2WAV_SAMPLE_RATE, resample_audio_np
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 from .schema import (
     FRAME_SAMPLES,
@@ -45,9 +45,25 @@ from .schema import (
 
 MINICPM_BACKEND = "minicpm_o"
 MINICPM_INPUT_SR = 16000
-MINICPM_OUTPUT_SR = TOKEN2WAV_SAMPLE_RATE  # 24000
+MINICPM_OUTPUT_SR = 24000
 MINICPM_FIRST_UNIT_SAMPLES_16K = 16480     # 1030 ms aligned to hop=160
 MINICPM_UNIT_SAMPLES_16K = 16000           # 1000 ms
+
+
+def resample_audio_np(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Resample 1-D or 2-D ``(C, T)`` float32 audio without requiring PyTorch."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if src_sr == dst_sr or arr.size == 0:
+        return arr
+    from scipy.signal import resample_poly
+
+    g = math.gcd(int(src_sr), int(dst_sr))
+    up = int(dst_sr) // g
+    down = int(src_sr) // g
+    if arr.ndim == 1:
+        return resample_poly(arr, up, down).astype(np.float32, copy=False)
+    channels = [resample_poly(arr[c], up, down).astype(np.float32, copy=False) for c in range(arr.shape[0])]
+    return np.stack(channels, axis=0)
 
 MINICPM_NVFP4_XYLOLABS_REPO = "Xylolabs/MiniCPM-o-5_5-NVFP4"
 MINICPM_NVFP4_PRITHIV_REPO = "prithivMLmods/MiniCPM-o-5_5-NVFP4"

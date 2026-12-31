@@ -1277,9 +1277,9 @@ class MiniCPMSingleSession:
         del tick_label
         if self._stream is None:
             raise H3Error("MiniCPM-o virtual host WebSocket session is closed.")
-        from h3_app.serve.codecs.token2wav import resample_audio_np
-
-        u16 = resample_audio_np(np.asarray(user_frame_24k, dtype=np.float32), SAMPLE_RATE_NATIVE, minicpm_serving.MINICPM_INPUT_SR)
+        u16 = minicpm_serving.resample_audio_np(
+            np.asarray(user_frame_24k, dtype=np.float32), SAMPLE_RATE_NATIVE, minicpm_serving.MINICPM_INPUT_SR
+        )
         self._in_16k = np.concatenate([self._in_16k, u16]) if self._in_16k.size else u16
 
         need = (
