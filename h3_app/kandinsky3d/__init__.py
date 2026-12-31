@@ -502,6 +502,21 @@ def _consume_sse_or_json(
         return done_ev
 
 
+def _release_after_inference(mgr, model_id: str) -> None:
+    # Avoid copying ~17.5 GiB back to host memory just to discard it.
+    if model_id == GEO_MODEL_ID and not mgr.settings.endpoint_url:
+        try:
+            import psutil
+
+            total = psutil.virtual_memory().total
+        except Exception:
+            total = 0
+        if 0 < total < 96 * 1024**3:
+            mgr.unload_model(model_id)
+            return
+    mgr.sleep_model(model_id)
+
+
 def _invoke_serve_glb(
     *,
     runtime,
@@ -569,7 +584,7 @@ def _invoke_serve_glb(
         return result
     finally:
         if force_offload:
-            mgr.sleep_model(model_id)
+            _release_after_inference(mgr, model_id)
 
 
 def _require_gpu_or_remote() -> None:
@@ -748,7 +763,7 @@ def texture_mesh(
         free_gpu=free_gpu,
         force_offload=force_offload,
         report=report,
-        extra_keys=("renderer", "albedo_png_base64", "metallic_roughness_png_base64", "preview_png_base64"),
+        extra_keys=("renderer", "uv_method", "albedo_png_base64", "metallic_roughness_png_base64", "preview_png_base64"),
     )
     res.setdefault("renderer", renderer)
     return res
@@ -776,8 +791,6 @@ def image_to_3d(
     report: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """End-to-end Image -> 3D Mesh -> (optional) PBR Textured GLB via unified `h3-serve`."""
-    from h3_app.serve.client import shared_h3_serve
-
     out_file = Path(output_path)
     src_path = Path(input_path).resolve()
     if not src_path.is_file():
@@ -817,20 +830,6 @@ def image_to_3d(
     if not with_texture:
         return {**geo_res, "textured": False, "cutout_method": cutout_method}
 
-    # On hosts with <96 GiB RAM, unload Geometry (~17.5 GiB) instead of sleeping it in pinned RAM
-    # so Geometry + Texture never stack to ~40 GiB host RAM; SSD reload takes only ~4.5s.
-    mgr = shared_h3_serve(runtime)
-    host_ram_gib = 0.0
-    try:
-        import psutil
-
-        host_ram_gib = psutil.virtual_memory().total / (1024.0 ** 3)
-    except Exception:
-        pass
-    if host_ram_gib and host_ram_gib < 96.0:
-        mgr.unload_model(GEO_MODEL_ID)
-    else:
-        mgr.sleep_model(GEO_MODEL_ID)
     tex_res = texture_mesh(
         input_path=src_path,
         mesh_path=geo_target,

@@ -591,6 +591,9 @@ class MediaFinishingMixin:
                     "vertices": int(reply.get("vertices") or 0),
                     "faces": int(reply.get("faces") or 0),
                 }
+                for key in ("renderer", "uv_method"):
+                    if reply.get(key):
+                        settings_meta[key] = reply[key]
                 if layer_id is not None:
                     settings_meta["layer_id"] = layer_id
                 self.services.write_snapshot(

@@ -1668,6 +1668,7 @@ def install_hyperframe_routes(
                                 **({"image_engine": used_img_engine} if used_img_engine else {}),
                                 "with_texture": with_texture,
                                 "max_faces": max_faces,
+                                **{k: reply[k] for k in ("renderer", "uv_method") if reply.get(k)},
                                 "background_mode": bg_mode,
                                 "vertices": int(reply.get("vertices") or 0),
                                 "faces": int(reply.get("faces") or 0),

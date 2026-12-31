@@ -22,7 +22,9 @@ models:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import FunctionType
 import gc
 import io
 import math
@@ -427,18 +429,18 @@ def _rasterize_ortho_zbuffer(
     bh = ymax[tri_ids] - ymin[tri_ids] + 1
     areas = bw.astype(np.int64) * bh.astype(np.int64)
 
-    # Split into small triangles (batched vectorized evaluation) and large triangles (per-triangle grid)
-    small_mask = areas <= 64
-    small_ids = tri_ids[small_mask]
-    large_ids = tri_ids[~small_mask]
-
-    # Process small triangles in memory-bounded batches (~500k candidate pixels per chunk)
-    if len(small_ids) > 0:
-        s_areas = areas[small_mask]
-        s_bw = bw[small_mask]
+    # Keep the original small-fragment sort and chunk boundaries for shared-edge ties.
+    # Medium triangles used to run individually in face order (first fragment wins).
+    large_ids = tri_ids[areas > 8192]
+    for mask, budget, sort_depth in (
+        (areas <= 64, 500_000, True),
+        ((areas > 64) & (areas <= 8192), 65_536, False),
+    ):
+        small_ids = tri_ids[mask]
+        s_areas = areas[mask]
+        s_bw = bw[mask]
         s_xmin = xmin[small_ids]
         s_ymin = ymin[small_ids]
-        # Process in slices whose total candidate pixels stay <= 500_000
         cum = np.cumsum(s_areas)
         start = 0
         n_small = len(small_ids)
@@ -448,7 +450,7 @@ def _rasterize_ortho_zbuffer(
 
         while start < n_small:
             base = int(cum[start - 1]) if start > 0 else 0
-            end = int(np.searchsorted(cum, base + 500_000, side="right"))
+            end = int(np.searchsorted(cum, base + budget, side="right"))
             if end <= start:
                 end = start + 1
             end = min(end, n_small)
@@ -459,14 +461,13 @@ def _rasterize_ortho_zbuffer(
             total_cands = int(chunk_areas.sum())
             if total_cands > 0:
                 # Expand each triangle's bounding box into flat (tri_local, px, py)
-                tri_local = np.repeat(np.arange(len(chunk_tids), dtype=np.int32), chunk_areas)
                 offsets = np.cumsum(chunk_areas) - chunk_areas
-                local_idx = np.arange(total_cands, dtype=np.int64) - np.repeat(offsets, chunk_areas)
+                local_idx = np.arange(total_cands, dtype=np.int32) - np.repeat(offsets.astype(np.int32), chunk_areas)
                 w_rep = np.repeat(s_bw[sl], chunk_areas)
                 cx = np.repeat(s_xmin[sl], chunk_areas) + (local_idx % w_rep)
                 cy = np.repeat(s_ymin[sl], chunk_areas) + (local_idx // w_rep)
 
-                t_idx = chunk_tids[tri_local]
+                t_idx = np.repeat(chunk_tids, chunk_areas)
                 d_val = denom[t_idx]
                 w0 = ((y1[t_idx] - y2[t_idx]) * (cx - x2[t_idx]) + (x2[t_idx] - x1[t_idx]) * (cy - y2[t_idx])) / d_val
                 w1 = ((y2[t_idx] - y0[t_idx]) * (cx - x2[t_idx]) + (x0[t_idx] - x2[t_idx]) * (cy - y2[t_idx])) / d_val
@@ -481,21 +482,19 @@ def _rasterize_ortho_zbuffer(
                     it = t_idx[inside]
                     iz = iw0 * z0[it] + iw1 * z1[it] + iw2 * z2[it]
                     pix = iy * res + ix
-                    # Sort farthest-to-nearest so nearest overwrites cleanly in one pass
-                    order = np.argsort(-iz)
-                    pix_s = pix[order]
-                    iz_s = iz[order]
-                    # Keep only fragments strictly closer than current zbuf
-                    closer = iz_s < zbuf_flat[pix_s]
-                    if np.any(closer):
-                        pix_c = pix_s[closer]
-                        iz_c = iz_s[closer]
-                        ord_c = order[closer]
-                        zbuf_flat[pix_c] = iz_c
-                        fid_flat[pix_c] = it[ord_c].astype(np.int32)
-                        bary_flat[pix_c, 0] = iw0[ord_c]
-                        bary_flat[pix_c, 1] = iw1[ord_c]
-                        bary_flat[pix_c, 2] = iw2[ord_c]
+                    if sort_depth:
+                        order = np.argsort(-iz)
+                        visible = order[iz[order] < zbuf_flat[pix[order]]]
+                        zbuf_flat[pix[visible]] = iz[visible]
+                    else:
+                        closer = iz < zbuf_flat[pix]
+                        np.minimum.at(zbuf_flat, pix, iz)
+                        visible = np.flatnonzero(closer & (iz == zbuf_flat[pix]))[::-1]
+                    pix_c = pix[visible]
+                    fid_flat[pix_c] = it[visible]
+                    bary_flat[pix_c, 0] = iw0[visible]
+                    bary_flat[pix_c, 1] = iw1[visible]
+                    bary_flat[pix_c, 2] = iw2[visible]
             start = end
 
     # Large triangles (typically very few)
@@ -536,17 +535,19 @@ def render_six_view_native(
     """
     verts_in = np.asarray(mesh.vertices, dtype=np.float64)
     faces = np.asarray(mesh.faces, dtype=np.int64)
-    v_normals_in = getattr(mesh, "vertex_normals", None)
-    verts_world, vert_normals, face_normals = _blender_normalized_vertices_and_normals(
-        verts_in, faces, v_normals_in
-    )
+    verts_world, _, face_normals = _blender_normalized_vertices_and_normals(verts_in, faces)
 
     res = int(resolution)
     rendered: list[dict[str, np.ndarray]] = []
     normal_maps: list[np.ndarray] = []
     position_maps: list[np.ndarray] = []
 
-    for elev, azim in zip(_SIX_VIEW_ELEVATIONS, _SIX_VIEW_AZIMUTHS):
+    # The face-normal AOV is view-independent. Preserve Blender's fp16 rounding.
+    fn = np.clip(face_normals * 0.5 + 0.5, 0.0, 1.0).astype(np.float16)
+    fn_norm = np.sqrt(np.sum(fn ** 2, axis=-1, keepdims=True)) + np.float16(1e-6)
+    normal_lut = (fn / fn_norm).astype(np.float32)
+
+    def render_view(elev: float, azim: float):
         w2c, cam_pos = _ortho_world_to_camera(elev, azim, _SIX_VIEW_CAMERA_RADIUS)
         fid, bary, raw_depth = _rasterize_ortho_zbuffer(verts_world, faces, w2c, res, ortho_scale=1.0)
         hit = fid >= 0
@@ -561,13 +562,13 @@ def render_six_view_native(
             hb = bary[hy, hx]
             fv = faces[hf]
 
-            pos_h = (verts_world[fv] * hb[..., None]).sum(axis=1)
+            pos_h = (verts_world[fv[:, 0]] * hb[:, 0:1]
+                     + verts_world[fv[:, 1]] * hb[:, 1:2]
+                     + verts_world[fv[:, 2]] * hb[:, 2:3])
             position[hy, hx] = pos_h.astype(np.float16).astype(np.float32)
 
             # Face-normal AOV mapped [-1, 1] -> [0, 1] and fp16-normalized as in `blender.py`
-            fn_h = np.clip(face_normals[hf] * 0.5 + 0.5, 0.0, 1.0).astype(np.float16)
-            fn_norm = np.sqrt(np.sum(fn_h ** 2, axis=-1, keepdims=True)) + np.float16(1e-6)
-            normal[hy, hx] = (fn_h / fn_norm).astype(np.float32)
+            normal[hy, hx] = normal_lut[hf]
 
             # Face normal dot camera direction, mapped [-1, 1] -> [0, 1] (matches Blender glTF import)
             view_dir = cam_pos[None, :] - pos_h
@@ -587,16 +588,15 @@ def render_six_view_native(
             depth_norm = (1.0 - (depth_clamped - depth_clamped.min()) / d_span).astype(np.float32)
             depth_norm[~hit] = 0.0
 
-        rendered.append(
-            {
-                "position": position,
-                "depth": depth_norm,
-                "cosine": cosine,
-                "world_to_camera": w2c,
-            }
-        )
-        normal_maps.append(normal)
-        position_maps.append(position)
+        return {"position": position, "depth": depth_norm, "cosine": cosine, "world_to_camera": w2c}, normal
+
+    # map preserves the pipeline's camera order. Limit parallel scratch buffers at high resolution.
+    workers = min(os.cpu_count() or 1, 3 if res <= 512 and len(faces) <= 100_000 else 1)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="k3d-view") as pool:
+        for view, normal in pool.map(render_view, _SIX_VIEW_ELEVATIONS, _SIX_VIEW_AZIMUTHS):
+            rendered.append(view)
+            normal_maps.append(normal)
+            position_maps.append(view["position"])
 
     return rendered, normal_maps, position_maps
 
@@ -783,6 +783,24 @@ def _wrap_uv_mesh(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray | None
         return SimpleNamespace(vertices=vertices, faces=faces, visual=SimpleNamespace(uv=uv) if uv is not None else None)
 
 
+def _remap_uv_mesh(source: Any, mapping: np.ndarray, faces: np.ndarray, uv: np.ndarray) -> Any:
+    """Split UV seams without turning them into shading discontinuities."""
+    vertices = np.asarray(source.vertices, dtype=np.float32)
+    result = _wrap_uv_mesh(vertices[mapping], faces, uv)
+    normals = getattr(source, "vertex_normals", None)
+    if normals is None:
+        # Array-only mesh inputs do not have trimesh's lazy normal computation.
+        triangles = np.asarray(source.faces, dtype=np.int64)
+        a, b, c = vertices[triangles].transpose(1, 0, 2)
+        face_normals = np.cross(b - a, c - a)
+        normals = np.zeros_like(vertices)
+        for corner in triangles.T:
+            np.add.at(normals, corner, face_normals)
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    result.vertex_normals = np.asarray(normals)[mapping]
+    return result
+
+
 def _decimate_mesh_to_target(mesh: Any, target_faces: int) -> Any:
     """Fast CPU QEM decimation fallback when GPU `libmesh.simplify` stops above `target_faces`."""
     target = max(100, int(target_faces))
@@ -919,6 +937,37 @@ def _clean_mesh_for_uv(mesh: Any) -> Any:
     return _wrap_uv_mesh(clean_verts, clean_faces)
 
 
+def _uv_interiors_overlap(tri: np.ndarray) -> bool:
+    """Sweep U bounds, then test separating edges on candidate CCW triangles."""
+    lo, hi = tri.min(axis=1), tri.max(axis=1)
+    order = np.argsort(lo[:, 0])
+    lo, hi, tri = lo[order], hi[order], tri[order]
+    ends = np.searchsorted(lo[:, 0], hi[:, 0])
+
+    def separated(a, b):
+        # A shared edge or vertex has no positive-area intersection.
+        edge = np.roll(a, -1, axis=1) - a
+        delta = b[:, None, :, :] - a[:, :, None, :]
+        cross = edge[:, :, None, 0] * delta[..., 1] - edge[:, :, None, 1] * delta[..., 0]
+        return (cross <= 0).all(axis=2).any(axis=1)
+
+    for start in range(0, len(tri), 128):
+        rows = np.arange(start, min(start + 128, len(tri)))[:, None]
+        # Bound temporary arrays even for long, thin or coincident triangles.
+        stop = int(ends[rows].max())
+        for left in range(start + 1, stop, 1024):
+            cols = np.arange(left, min(left + 1024, stop))
+            candidates = ((rows < cols) & (cols < ends[rows])
+                          & (lo[rows, 1] < hi[cols, 1]) & (hi[rows, 1] > lo[cols, 1]))
+            i, j = np.nonzero(candidates)
+            for offset in range(0, len(i), 8192):
+                chunk = slice(offset, offset + 8192)
+                a, b = tri[start + i[chunk]], tri[left + j[chunk]]
+                if (~(separated(a, b) | separated(b, a))).any():
+                    return True
+    return False
+
+
 def _validate_uv_fast(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray) -> bool:
     """Fast vectorized UV validity check (milliseconds instead of per-triangle Python loops)."""
     if uv.ndim != 2 or uv.shape != (len(vertices), 2) or not len(faces):
@@ -930,11 +979,15 @@ def _validate_uv_fast(vertices: np.ndarray, faces: np.ndarray, uv: np.ndarray) -
     span = uv.max(axis=0) - uv.min(axis=0)
     if float(span[0]) <= 1e-5 or float(span[1]) <= 1e-5:
         return False
-    tri_uv = uv[faces]
+    tri_uv = uv[faces].astype(np.float64)
     e1 = tri_uv[:, 1] - tri_uv[:, 0]
     e2 = tri_uv[:, 2] - tri_uv[:, 0]
-    doubled_area = np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
-    return bool((doubled_area > 1e-12).any())
+    doubled_area = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    if (np.abs(doubled_area) <= 1e-12).any():
+        return False
+    clockwise = doubled_area < 0
+    tri_uv[clockwise] = tri_uv[clockwise, ::-1]
+    return not _uv_interiors_overlap(tri_uv)
 
 
 def _shelf_pack_boxes(widths: np.ndarray, heights: np.ndarray, pad: float) -> tuple[np.ndarray, np.ndarray, float]:
@@ -1047,21 +1100,23 @@ def build_box_island_uv_atlas(mesh: Any, *, uv_resolution: int = 2048) -> Any:
 
     # Keep connected islands separate (never collapse back into 6 overlapping orthographic buckets).
     n_islands = int(island_labels.max()) + 1 if len(island_labels) else 0
-    if n_islands > 12_000:
-        # Extreme micro-fragmentation: pack each face cleanly into its own non-overlapping right-triangle cell
+    def face_grid():
+        # Guaranteed disjoint cells for fragmented meshes or self-overlapping projections.
         grid_n = max(1, math.ceil(math.sqrt(n_faces)))
         cell = 1.0 / float(grid_n)
         pad_c = cell * 0.08
         idx = np.arange(n_faces, dtype=np.int64)
         gx = (idx % grid_n).astype(np.float32) * cell
         gy = (idx // grid_n).astype(np.float32) * cell
-        out_verts = verts[faces.reshape(-1)].astype(np.float32)
         out_faces = np.arange(n_faces * 3, dtype=np.int64).reshape(-1, 3)
         out_uv = np.empty((n_faces * 3, 2), dtype=np.float32)
         out_uv[0::3, 0], out_uv[0::3, 1] = gx + pad_c, gy + pad_c
         out_uv[1::3, 0], out_uv[1::3, 1] = gx + cell - pad_c, gy + pad_c
         out_uv[2::3, 0], out_uv[2::3, 1] = gx + pad_c, gy + cell - pad_c
-        return _wrap_uv_mesh(out_verts, out_faces, np.clip(out_uv, 0.0, 1.0))
+        return _remap_uv_mesh(mesh, faces.reshape(-1), out_faces, np.clip(out_uv, 0.0, 1.0))
+
+    if n_islands > 12_000:
+        return face_grid()
 
     f_order = np.argsort(island_labels, kind="mergesort")
     sorted_labels = island_labels[f_order]
@@ -1102,13 +1157,11 @@ def build_box_island_uv_atlas(mesh: Any, *, uv_resolution: int = 2048) -> Any:
     margin = 2.0 / max(256.0, float(uv_resolution))
     scale = (1.0 - 2.0 * margin) / side
 
-    out_verts_list: list[np.ndarray] = []
     out_faces_list: list[np.ndarray] = []
     out_uv_list: list[np.ndarray] = []
     v_offset = 0
     for gi in range(len(groups)):
         v_ids = island_v_ids[gi]
-        out_verts_list.append(verts[v_ids])
         out_faces_list.append(island_local_f[gi] + v_offset)
         uv_g = island_uv_local[gi]
         uv_packed = np.empty_like(uv_g, dtype=np.float32)
@@ -1117,10 +1170,12 @@ def build_box_island_uv_atlas(mesh: Any, *, uv_resolution: int = 2048) -> Any:
         out_uv_list.append(uv_packed)
         v_offset += len(v_ids)
 
-    out_verts = np.concatenate(out_verts_list, axis=0).astype(np.float32)
+    mapping = np.concatenate(island_v_ids)
     out_faces = np.concatenate(out_faces_list, axis=0).astype(np.int64)
     out_uv = np.concatenate(out_uv_list, axis=0).astype(np.float32)
-    return _wrap_uv_mesh(out_verts, out_faces, out_uv)
+    if not _validate_uv_fast(verts[mapping], out_faces, out_uv):
+        return face_grid()
+    return _remap_uv_mesh(mesh, mapping, out_faces, out_uv)
 
 
 _XATLAS_WORKER_SCRIPT = r"""
@@ -1263,7 +1318,7 @@ def prepare_mesh_uv_fast(
     if cancel_event is not None and cancel_event.is_set():
         raise _RequestCancelledError("UV unwrapping cancelled")
     cleaned = _clean_mesh_for_uv(source_mesh)
-    if max_uv_faces is not None and int(max_uv_faces) >= 1000 and len(cleaned.faces) > int(int(max_uv_faces) * 1.05):
+    if max_uv_faces is not None and int(max_uv_faces) >= 100 and len(cleaned.faces) > int(int(max_uv_faces) * 1.05):
         if emit is not None:
             emit(f"decimate ({len(cleaned.faces):,} -> {int(max_uv_faces):,} faces)", 0.10)
         cleaned = _clean_mesh_for_uv(_decimate_mesh_to_target(cleaned, int(max_uv_faces)))
@@ -1293,6 +1348,7 @@ def prepare_mesh_uv_fast(
             if (
                 vmapping.ndim == 1
                 and out_faces.ndim == 2
+                and len(out_faces) == n_faces
                 and out_faces.shape[1] == 3
                 and len(vmapping) > 0
                 and int(vmapping.min()) >= 0
@@ -1300,10 +1356,12 @@ def prepare_mesh_uv_fast(
                 and int(out_faces.min()) >= 0
                 and int(out_faces.max()) < len(vmapping)
             ):
+                if not np.isfinite(uv).all() or uv.min() < -1e-4 or uv.max() > 1.0001:
+                    raise ValueError("Invalid xatlas UV coordinates")
                 uv_clamped = np.clip(uv, 0.0, 1.0).astype(np.float32)
                 new_verts = verts[vmapping]
                 if _validate_uv_fast(new_verts, out_faces, uv_clamped):
-                    return _wrap_uv_mesh(new_verts, out_faces, uv_clamped), "xatlas"
+                    return _remap_uv_mesh(cleaned, vmapping, out_faces, uv_clamped), "xatlas"
     except _RequestCancelledError:
         raise
     except Exception:
@@ -1390,6 +1448,7 @@ class _Kandinsky3DRunnerBase:
         self,
         thread_name: str,
         worker_fn: Callable[[queue.Queue[dict[str, Any] | BaseException | None]], None],
+        cancel_event: threading.Event,
     ) -> Iterator[dict[str, Any]]:
         with self._state_lock:
             self._active_requests += 1
@@ -1398,14 +1457,22 @@ class _Kandinsky3DRunnerBase:
 
         def _entry() -> None:
             try:
-                worker_fn(event_q)
+                with torch.inference_mode():
+                    worker_fn(event_q)
             except BaseException as exc:
                 event_q.put(exc)
             finally:
+                with self._state_lock:
+                    self._active_requests -= 1
                 event_q.put(None)
 
         thread = threading.Thread(target=_entry, daemon=True, name=thread_name)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            with self._state_lock:
+                self._active_requests -= 1
+            raise
         try:
             while True:
                 item = event_q.get()
@@ -1415,11 +1482,14 @@ class _Kandinsky3DRunnerBase:
                     return
                 if isinstance(item, BaseException):
                     raise item
-                yield item
+                try:
+                    yield item
+                except GeneratorExit:
+                    if item.get("type") != "done":
+                        cancel_event.set()
+                    raise
         finally:
             thread.join(timeout=5.0)
-            with self._state_lock:
-                self._active_requests = max(0, self._active_requests - 1)
 
     @staticmethod
     def _collect_http(stream: Iterator[dict[str, Any]], label: str) -> dict[str, Any]:
@@ -1611,7 +1681,6 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
             with self._state_lock:
                 self._sleeping = False
 
-    @torch.inference_mode()
     def generate_mesh_stream(
         self,
         *,
@@ -1634,6 +1703,7 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
         cancel_event: threading.Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Run two-stage Kandinsky3D geometry generation while yielding structured SSE progress events."""
+        cancel_event = cancel_event or threading.Event()
 
         def _worker(event_q: queue.Queue[dict[str, Any] | BaseException | None]) -> None:
             t0 = time.monotonic()
@@ -1731,7 +1801,7 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
                 cuda_sync_and_empty_cache(self.device)
                 event_q.put(done_payload)
 
-        return self._run_stream("h3-kandinsky3d-geo", _worker)
+        return self._run_stream("h3-kandinsky3d-geo", _worker, cancel_event)
 
     def generate_mesh_http(self, **kwargs: Any) -> dict[str, Any]:
         return self._collect_http(self.generate_mesh_stream(**kwargs), "geometry")
@@ -1740,6 +1810,53 @@ class Kandinsky3DGeometryRunner(_Kandinsky3DRunnerBase):
 # ---------------------------------------------------------------------------
 # Kandinsky3D Texture Runner (`ManagedModelRunner`)
 # ---------------------------------------------------------------------------
+
+
+def _check_texture_cancel(event: threading.Event | None) -> None:
+    if event is not None and event.is_set():
+        raise _RequestCancelledError("Texture generation cancelled")
+
+
+@contextmanager
+def _cancel_between_forwards(pipe: Any, event: threading.Event | None):
+    # The pinned pipeline has no step callback. Each denoising step calls
+    # the transformer once or twice, followed by VAE decoding.
+    handles = []
+    try:
+        if event is not None:
+            for module in _pipeline_torch_modules(pipe, ("transformer", "vae")):
+                handles.append(module.register_forward_pre_hook(lambda *_: _check_texture_cancel(event)))
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def _cancellable_bake(run_def: Callable, event: threading.Event | None, *args: Any):
+    """Check cancellation between upstream projection stages and each F2 channel."""
+    _check_texture_cancel(event)
+    if event is not None and isinstance(run_def, FunctionType):
+        # run_def has no callback. Bind its stage calls in a private namespace
+        # so concurrent runners never see another request's cancellation token.
+        namespace = run_def.__globals__.copy()
+
+        def checked(stage):
+            def invoke(*a, **kw):
+                _check_texture_cancel(event)
+                return stage(*a, **kw)
+            return invoke
+
+        for name in ("rasterize_uv_surface", "inverse_projection", "conflict_ownership",
+                     "build_f2_context", "f2_fill"):
+            if name in namespace:
+                namespace[name] = checked(namespace[name])
+        local = FunctionType(run_def.__code__, namespace, run_def.__name__,
+                             run_def.__defaults__, run_def.__closure__)
+        local.__kwdefaults__ = run_def.__kwdefaults__
+        run_def = local
+    result = run_def(*args)
+    _check_texture_cancel(event)
+    return result
 
 
 class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
@@ -2021,7 +2138,9 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
             ]
             exec_dev = getattr(pipe, "_execution_device", self.device)
             with self._stage_heartbeat("project_bake", 0.78, 0.93, 20.0, emit, cancel_event):
-                baked, _, _ = run_def(
+                baked, _, _ = _cancellable_bake(
+                    run_def,
+                    cancel_event,
                     prepared_mesh,
                     views,
                     rendered,
@@ -2058,7 +2177,6 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
             uv_method,
         )
 
-    @torch.inference_mode()
     def texture_mesh_stream(
         self,
         *,
@@ -2083,13 +2201,13 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
         cancel_event: threading.Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Generate six-view PBR albedo + metallic-roughness maps and bake them onto a mesh."""
+        cancel_event = cancel_event or threading.Event()
 
         def _worker(event_q: queue.Queue[dict[str, Any] | BaseException | None]) -> None:
             t0 = time.monotonic()
 
             def _emit(stage: str, frac: float) -> None:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise _RequestCancelledError("Texture generation cancelled")
+                _check_texture_cancel(cancel_event)
                 event_q.put(
                     {
                         "type": "progress",
@@ -2099,7 +2217,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                     }
                 )
 
-            with self._lock:
+            with self._lock, _cancel_between_forwards(self.pipe, cancel_event):
                 if self._sleeping:
                     raise RuntimeError("Kandinsky3DTextureRunner is sleeping; wake_up() before inference")
                 _emit("prepare", 0.04)
@@ -2191,7 +2309,7 @@ class Kandinsky3DTextureRunner(_Kandinsky3DRunnerBase):
                 cuda_sync_and_empty_cache(self.device)
                 event_q.put(done_payload)
 
-        return self._run_stream("h3-kandinsky3d-tex", _worker)
+        return self._run_stream("h3-kandinsky3d-tex", _worker, cancel_event)
 
     def texture_mesh_http(self, **kwargs: Any) -> dict[str, Any]:
         return self._collect_http(self.texture_mesh_stream(**kwargs), "texture")

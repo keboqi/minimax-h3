@@ -106,12 +106,13 @@ def _parse_numeric_fields(
     return parsed, None
 
 
+_MIN_FACES = 100
 _MESH3D_NUM_SPECS = (
     ("seed", "seed", int, "an integer", 42, None),
     ("anchor_voxel_seed", "anchor_voxel_seed", int, "an integer", 42, None),
     ("coarse_steps", "coarse_steps", int, "an integer", None, 1),
     ("detail_steps", "detail_steps", int, "an integer", None, 1),
-    ("max_faces", "max_faces", int, "an integer", None, 100),
+    ("max_faces", "max_faces", int, "an integer", None, _MIN_FACES),
     ("guidance_scale", "guidance_scale", float, "a number", None, 0.0),
     ("coarse_guidance_scale", "coarse_guidance_scale", float, "a number", None, 0.0),
     ("decode_budget_seconds", "decode_budget_seconds", float, "a number", None, 1.0),
@@ -123,7 +124,7 @@ _TEXTURE3D_NUM_SPECS = (
     ("num_inference_steps", "num_inference_steps", int, "an integer", None, 1),
     ("guidance_scale", "guidance_scale", float, "a number", None, 0.0),
     ("material_guidance_scale", "material_guidance_scale", float, "a number", None, 0.0),
-    ("max_uv_faces", "max_uv_faces", int, "an integer", 50_000, 1000),
+    ("max_uv_faces", "max_uv_faces", int, "an integer", 50_000, _MIN_FACES),
     ("render_timeout_seconds", "render_timeout_seconds", float, "a number", 600.0, 5.0),
     ("xatlas_timeout_seconds", "xatlas_timeout_seconds", float, "a number", 60.0, 5.0),
     ("preview_resolution", "preview_resolution", int, "an integer", 512, 64),

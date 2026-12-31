@@ -12,7 +12,7 @@ Covers:
    `/v1/vision/texture3d`, `/v1/vision/mesh3d/render`), 400/403 media path & extension guards,
    `max_faces` restoration, step-level cancellation, and pinned-RAM `/sleep` -> `/wake_up` parity.
 5. High-level Studio client (`h3_app.kandinsky3d`): weight layout, SAM 3.1 auto-masking,
-   two-stage `image_to_3d` geo->sleep->tex VRAM handoff, and `release_for_job`.
+   two-stage `image_to_3d` geometry release before texturing, and `release_for_job`.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -34,6 +35,8 @@ import torch
 from h3_app import kandinsky3d as k3d_client
 from h3_app.serve.app import build_h3_serve_app
 from h3_app.serve.memory import ModelSupervisor
+from h3_app.serve.models import kandinsky3d as k3d
+from h3_app.serve.routes import mesh3d
 from h3_app.serve.models.kandinsky3d import (
     DEFAULT_KANDINSKY3D_GEO_MODEL_ID,
     DEFAULT_KANDINSKY3D_TEX_MODEL_ID,
@@ -54,6 +57,11 @@ from h3_app.serve.registry import (
     is_complete_checkpoint_dir,
     kind_aliases,
 )
+
+
+# Mirrors the module-level stage lookup used by upstream run_def.
+def f2_fill():
+    raise AssertionError("Expected a mocked texture fill stage")
 
 
 def _make_png_bytes(
@@ -405,9 +413,68 @@ class TestKandinsky3DNativeRasterizerAndPrep(unittest.TestCase):
             self.assertIn("!= -1", sp_txt)
             self.assertIn("other=-1", sp_txt)
 
-    def test_fast_uv_unwrap_fallback_box_island_atlas_and_cancel(self) -> None:
-        import threading
+    def test_medium_triangle_batch_uses_nearest_depth_and_first_tie(self):
+        tri = np.array([[-.3, -.3, 0], [.3, -.3, 0], [0, .3, 0]])
+        vertices = np.vstack([tri, tri + [0, 0, .25], tri + [0, 0, .25]])
+        camera = np.eye(3, 4)
+        camera[2, 3] = -1
+        fid, bary, depth = k3d._rasterize_ortho_zbuffer(vertices, np.arange(9).reshape(3, 3), camera, 64)
+        self.assertEqual(fid[32, 32], 1)
+        self.assertTrue(np.all(fid[fid >= 0] == 1))
+        np.testing.assert_allclose(depth[fid >= 0], .75)
+        np.testing.assert_allclose(bary[fid >= 0].sum(axis=1), 1.0, atol=1e-6)
 
+    def test_uv_seams_keep_original_normals_including_glb_export(self):
+        mesh = _make_unit_cube_mesh()
+        split = build_box_island_uv_atlas(mesh)
+        self.assertGreater(len(split.vertices), len(mesh.vertices))
+        expected = split.vertices / np.linalg.norm(split.vertices, axis=1, keepdims=True)
+        np.testing.assert_allclose(split.vertex_normals, expected, atol=1e-6)
+        if hasattr(split, "export"):
+            import trimesh
+
+            scene = trimesh.load(io.BytesIO(k3d._export_mesh_glb_bytes(split)), file_type="glb", process=False)
+            loaded = next(iter(scene.geometry.values()))
+            np.testing.assert_allclose(loaded.vertex_normals, expected, atol=1e-6)
+
+    def test_uv_rejects_partial_collapse_and_overlap_but_allows_shared_edges(self):
+        faces = np.arange(6).reshape(2, 3)
+        vertices = np.zeros((6, 3))
+        for second, valid in (
+            ([(1, 0), (0, 1), (1, 1)], True),
+            ([(1, 0), (0, 1), (0.5, 0.5)], False),
+            ([(0.1, 0.1), (0.2, 0.1), (0.1, 0.2)], False),
+            ([(1, 0), (0, 1), (0, 0)], False),
+            ([(0.9, 0.9), (0.2, 0.7), (0.7, 0.2)], False),
+        ):
+            uv = np.array([(0, 0), (1, 0), (0, 1)] + second, dtype=np.float32)
+            with self.subTest(second=second):
+                self.assertEqual(k3d._validate_uv_fast(vertices, faces, uv), valid)
+
+    def test_uv_overlap_falls_back_to_disjoint_cells(self):
+        mesh = _make_unit_cube_mesh()
+        mesh.faces = np.repeat(mesh.faces[:1], 2, axis=0)
+        uv = np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32)
+        with patch.object(k3d, "_run_xatlas_tuned_subprocess", return_value=(np.arange(3), mesh.faces, uv)):
+            result, method = prepare_mesh_uv_fast(mesh)
+        self.assertEqual(method, "box_island")
+        self.assertTrue(k3d._validate_uv_fast(result.vertices, result.faces, result.visual.uv))
+
+    def test_small_face_budgets_match_and_trigger_uv_decimation(self):
+        for key, specs in (("max_faces", mesh3d._MESH3D_NUM_SPECS),
+                           ("max_uv_faces", mesh3d._TEXTURE3D_NUM_SPECS)):
+            self.assertIsNotNone(mesh3d._parse_numeric_fields({key: 99}, specs)[1])
+            self.assertEqual(mesh3d._parse_numeric_fields({key: 100}, specs)[0][key], 100)
+        mesh = _make_unit_cube_mesh()
+        mesh.faces = np.tile(mesh.faces, (10, 1))
+        with (
+            patch.object(k3d, "_decimate_mesh_to_target", return_value=_make_unit_cube_mesh()) as decimate,
+            patch.object(k3d, "_run_xatlas_tuned_subprocess", side_effect=TimeoutError),
+        ):
+            prepare_mesh_uv_fast(mesh, max_uv_faces=100)
+        self.assertEqual(decimate.call_args.args[1], 100)
+
+    def test_fast_uv_unwrap_fallback_box_island_atlas_and_cancel(self) -> None:
         # Build a multi-component mesh (two separated cubes + 2 degenerate zero-area faces)
         c1 = _make_unit_cube_mesh(textured=False)
         c2_verts = c1.vertices * np.array([0.5, 1.5, 0.4], dtype=np.float32) + np.array([2.0, 0.0, 0.0], dtype=np.float32)
@@ -456,6 +523,77 @@ class TestKandinsky3DNativeRasterizerAndPrep(unittest.TestCase):
 
 
 class TestKandinsky3DHttpAndLifecycle(unittest.TestCase):
+    def test_geometry_inference_mode_is_enabled_inside_worker(self):
+        modes = []
+
+        class Pipeline(_FakeGeometryPipeline):
+            def __call__(self, image, **kwargs):
+                modes.append((torch.is_inference_mode_enabled(), torch.is_grad_enabled()))
+                return super().__call__(image, **kwargs)
+
+        runner = Kandinsky3DGeometryRunner(Pipeline(), device="cpu")
+        runner.generate_mesh_http(image_source=_make_png_bytes())
+        self.assertEqual(modes, [(True, False)])
+
+    def test_texture_cancel_stops_next_forward_and_removes_hook(self):
+        cancel = threading.Event()
+        steps = []
+
+        class Pipeline(_FakeTexturePipeline):
+            def __call__(self, image, mesh, **kwargs):
+                for step in range(3):
+                    self.transformer(torch.ones(1))
+                    steps.append(step)
+                    cancel.set()
+                raise AssertionError("diffusion continued")
+
+        pipe = Pipeline()
+        pipe.transformer = torch.nn.Identity()
+        runner = Kandinsky3DTextureRunner(pipe, device="cpu")
+        with patch.object(k3d, "_load_trimesh_from_source", return_value=_make_unit_cube_mesh()):
+            events = list(runner.texture_mesh_stream(
+                image_source=_make_png_bytes(), mesh_source=b"mesh", cancel_event=cancel))
+        self.assertEqual(steps, [0])
+        self.assertFalse(any(e["type"] == "done" for e in events))
+        self.assertEqual(runner.active_requests, 0)
+        pipe.transformer(torch.ones(1))  # cancelled request's hook must be gone
+
+    def test_bake_cancel_between_channels_is_request_local(self):
+        cancel = threading.Event()
+        fill = MagicMock(side_effect=cancel.set)
+
+        def bake():
+            f2_fill()
+            f2_fill()
+
+        with patch(__name__ + ".f2_fill", fill):
+            with self.assertRaises(k3d._RequestCancelledError):
+                k3d._cancellable_bake(bake, cancel)
+            fill.assert_called_once()
+            self.assertIs(bake.__globals__["f2_fill"], fill)
+
+    def test_closed_stream_keeps_worker_active_until_exit(self):
+        runner = Kandinsky3DTextureRunner(_FakeTexturePipeline(), device="cpu")
+        cancel, release = threading.Event(), threading.Event()
+        workers = []
+
+        def worker(events):
+            workers.append(threading.current_thread())
+            events.put({"type": "progress"})
+            release.wait(10)
+
+        stream = runner._run_stream("blocked", worker, cancel)
+        next(stream)
+        try:
+            with patch.object(workers[0], "join"):  # simulate timed-out join
+                stream.close()
+            self.assertTrue(cancel.is_set())
+            self.assertEqual(runner.active_requests, 1)
+        finally:
+            release.set()
+            workers[0].join(2)
+        self.assertEqual(runner.active_requests, 0)
+
     def test_mesh3d_and_texture3d_http_sse_policy_and_sleep_wake(self) -> None:
         with tempfile.TemporaryDirectory(prefix="h3-k3d-http-") as td:
             root = Path(td)
@@ -654,8 +792,6 @@ class TestKandinsky3DHttpAndLifecycle(unittest.TestCase):
             self.assertEqual(r_geo_after.json()["glb_base64"], d_geo["glb_base64"])
 
     def test_geometry_step_cancellation_stops_cleanly(self) -> None:
-        import threading
-
         cancel = threading.Event()
         steps_seen: list[str] = []
 
@@ -711,7 +847,7 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             k3d_client.release_for_job("comfy")
             mock_stop.assert_called_once()
 
-    def test_image_to_3d_orchestrates_sam31_geo_sleep_tex(self) -> None:
+    def test_image_to_3d_orchestrates_sam31_geo_release_tex(self) -> None:
         with tempfile.TemporaryDirectory(prefix="h3-k3d-orch-") as td:
             root = Path(td)
             comfy_dir = root / "ComfyUI"
@@ -760,6 +896,7 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
                         "type": "done",
                         "glb_base64": tex_glb_b64,
                         "renderer": "native",
+                        "uv_method": "xatlas",
                         "vertices": 120,
                         "faces": 200,
                         "watertight": True,
@@ -770,11 +907,14 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
                 return resp
 
             fake_mgr.post_json.side_effect = _fake_post
+            psutil = MagicMock()
+            psutil.virtual_memory.return_value.total = 64 * 1024**3
             mask_png = _make_png_bytes(32, 32, mode="L", color=(255,), transparent_border=False)
 
             with (
                 patch("h3_app.kandinsky3d.supports_local_gpu", return_value=True),
                 patch("h3_app.kandinsky3d.extract_foreground_mask_via_sam31", return_value=mask_png),
+                patch.dict("sys.modules", psutil=psutil),
                 patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr),
                 patch("h3_app.gpu_runtime.persist_caches"),
             ):
@@ -788,11 +928,17 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
 
             self.assertTrue(res["textured"])
             self.assertEqual(res["renderer"], "native")
+            self.assertEqual(res["uv_method"], "xatlas")
             self.assertTrue(out_glb.is_file())
             self.assertEqual(out_glb.read_bytes(), b"glTF\x02\x00\x00\x00TEX")
             self.assertTrue(Path(res["geometry_output"]).is_file())
-            # Geometry runner must have been slept before waking texture runner
-            fake_mgr.sleep_model.assert_any_call(k3d_client.GEO_MODEL_ID)
+            fake_mgr.unload_model.assert_called_once_with(k3d_client.GEO_MODEL_ID)
+            fake_mgr.sleep_model.assert_not_called()
+            psutil.virtual_memory.return_value.total = 96 * 1024**3
+            with patch.dict("sys.modules", psutil=psutil):
+                k3d_client._release_after_inference(fake_mgr, k3d_client.GEO_MODEL_ID)
+            fake_mgr.sleep_model.assert_called_once_with(k3d_client.GEO_MODEL_ID)
+            fake_mgr.unload_model.assert_called_once()
 
     def _make_synthetic_dinov3_pth(self, path: Path) -> dict[str, torch.Tensor]:
         dim = 4
