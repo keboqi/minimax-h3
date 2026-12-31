@@ -135,6 +135,29 @@ def verify_h3(browser) -> None:
         page.reload()
         expect(page.locator("#inspector-width-readout")).to_have_text("660px")
 
+        # Opening Fine-tune must keep its full height (not flex-shrink to 0) and allow .main to scroll down
+        page.locator("#fine-toggle").click()
+        expect(page.locator("#fine")).to_be_visible()
+        fine_metrics = page.evaluate("""() => {
+            const main = document.querySelector('.main');
+            const fine = document.getElementById('fine');
+            main.scrollTop = main.scrollHeight;
+            return {
+                mainClientH: main.clientHeight,
+                mainScrollH: main.scrollHeight,
+                mainScrollTop: main.scrollTop,
+                fineClientH: fine.clientHeight,
+                fineScrollH: fine.scrollHeight,
+            };
+        }""")
+        assert fine_metrics["fineClientH"] >= 300, fine_metrics
+        assert fine_metrics["fineClientH"] >= fine_metrics["fineScrollH"] - 2, fine_metrics
+        assert fine_metrics["mainScrollH"] > fine_metrics["mainClientH"], fine_metrics
+        assert fine_metrics["mainScrollTop"] > 0, fine_metrics
+        expect(page.locator("#fine-rows .fine-row").last).to_be_in_viewport()
+        page.locator("#fine-close").click()
+        expect(page.locator("#fine")).to_be_hidden()
+
         # Mobile stack <= 920px hides resizer and presets cleanly
         page.set_viewport_size({"width": 820, "height": 900})
         expect(page.locator("#workarea-resizer")).to_be_hidden()

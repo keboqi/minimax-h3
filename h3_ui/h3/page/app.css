@@ -288,6 +288,7 @@ input[type="range"] { accent-color: var(--accent); }
     flex: 1 1 0%; min-width: 380px; min-height: 0;
     overflow-y: auto; padding-right: 4px; scrollbar-gutter: stable;
   }
+  .main > * { flex-shrink: 0; }
   .inspector {
     flex: 0 0 var(--inspector-width, 480px); width: var(--inspector-width, 480px); max-width: none;
     min-height: 0; display: flex; flex-direction: column; overflow: hidden;
@@ -295,6 +296,7 @@ input[type="range"] { accent-color: var(--accent); }
   .inspector-scroll {
     flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable;
   }
+  .inspector-scroll > * { flex-shrink: 0; }
   .main, .inspector-scroll { scrollbar-width: thin; scrollbar-color: var(--dash) transparent; }
 }
 

@@ -1151,7 +1151,12 @@
       openStudio("Storyboard", "", () => window.location.assign(url), url);
     }));
     $("restore").addEventListener("click", () => change("restore"));
-    $("fine-toggle").addEventListener("click", () => { saveUi({fine: !app.s.ui.fine}); render(); });
+    $("fine-toggle").addEventListener("click", () => {
+      const opening = !app.s.ui.fine;
+      saveUi({fine: opening});
+      render();
+      if (opening) $("fine").scrollIntoView({block: "nearest", behavior: "smooth"});
+    });
     $("fine-close").addEventListener("click", () => { saveUi({fine: false}); render(); });
     $("open-writer").addEventListener("click", () => openGroup(2));
     $("open-model").addEventListener("click", () => openGroup(0));
