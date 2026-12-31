@@ -2690,7 +2690,7 @@ export function startWorkspace() {
   });
   const {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
          renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction,
-         openDrawing, openEffectsPass, generateSegments, generateAllVfx, generateVideos} = createVideo({
+         openDrawing, openEffectsPass, generateSegments, generateAllVfx, generateVideos, generateModels3d} = createVideo({
     state,
     $: (...args) => $(...args),
     h,
@@ -2778,6 +2778,7 @@ export function startWorkspace() {
     generateAllVfx,
     generateLayers: (mode = "missing_and_outdated") => videoCall("/project/video/effects/layers", {mode}),
     generateVideos,
+    generateModels3d,
     saveVideoToMedia,
     openDrawing,
     openEffectsPass,

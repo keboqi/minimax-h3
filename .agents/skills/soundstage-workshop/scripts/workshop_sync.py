@@ -3,7 +3,7 @@
 Subcommands:
   list      List projects and custom virtual hosts on a remote Workshop/Studio.
   checkpoint  List, create or restore local project archives as separate copies.
-  impact    Preview selective redraw and video regeneration targets.
+  impact    Preview selective redraw, video and 3D object regeneration targets.
   preflight  Report saved production readiness with the editor rules (requires Node.js).
   review    Produce a shared timestamped review, mask/effect audit, notes & export preflight report.
   validate  Run Soundstage's real script/cast/plan/HyperFrame/mask/VFX validators.
@@ -283,10 +283,10 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             import {readFileSync} from "node:fs";
             import {impact} from "./h3_ui/soundstage/page/production.js";
             const p = JSON.parse(readFileSync(0, "utf8"));
-            const {locked,images,videos,dependents} = impact(p,new Set(p.selection),p.onlyChanges);
+            const {locked,images,videos,models3d,dependents} = impact(p,new Set(p.selection),p.onlyChanges);
             const ids = rows => rows.map(row=>row.shot_id);
             console.log(JSON.stringify({project:p.name,selection:p.selection,locked,
-                draw:ids(images),generateVideo:ids(videos),reviewMasksAndDepth:ids(dependents)}));
+                draw:ids(images),generateVideo:ids(videos),generateModel3d:ids(models3d || []),reviewMasksAndDepth:ids(dependents)}));
         """
     process = subprocess.run([node, "--input-type=module", "-e", program], cwd=_REPO_ROOT,
                              input=json.dumps(project), encoding="utf-8", stdout=subprocess.PIPE, check=True)
@@ -414,6 +414,8 @@ def cmd_push(args: argparse.Namespace) -> int:
             applied = [s for s in enh_shots if s.get("effects")]
             hf_ok = 0
             vid_ok = 0
+            m3d_ok = 0
+            concept_ok = 0
             for row in rows:
                 if row.get("hyperframe_url"):
                     rh = client.get(f"{base}{row['hyperframe_url']}")
@@ -425,6 +427,19 @@ def cmd_push(args: argparse.Namespace) -> int:
                     if rv.status_code not in (200, 206):
                         raise SystemExit(f"Video HTTP {rv.status_code}: {row['video_url']}")
                     vid_ok += 1
+                if isinstance(row.get("model3d"), dict) and row["model3d"].get("enabled") and row["model3d"].get("state") == "ready":
+                    m3d_url = row.get("model3d_url") or ""
+                    if not m3d_url:
+                        raise SystemExit(f"Ready 3D object slot on {row.get('shot_id')} is missing model3d_url")
+                    rm3 = client.get(f"{base}{m3d_url}", headers={"Range": "bytes=0-15"})
+                    if rm3.status_code not in (200, 206) or not rm3.content.startswith(b"glTF"):
+                        raise SystemExit(f"3D GLB invalid ({rm3.status_code}): {m3d_url}")
+                    m3d_ok += 1
+                if row.get("model3d_concept_url"):
+                    rc = client.get(f"{base}{row['model3d_concept_url']}")
+                    if rc.status_code != 200:
+                        raise SystemExit(f"3D concept image HTTP {rc.status_code}: {row['model3d_concept_url']}")
+                    concept_ok += 1
             mask_urls = [rg["url"] for s in applied for rg in (s.get("regions") or []) if rg.get("url")]
             sample_masks = mask_urls[: min(len(mask_urls), 12)]
             for m_url in sample_masks:
@@ -445,8 +460,9 @@ def cmd_push(args: argparse.Namespace) -> int:
             print(
                 f"VERIFIED LIVE: {len(rows)} shots | drawn={counts.get('drawn', 0)} | "
                 f"WebGPU stacks={len(applied)}/{len(enh_shots)} | "
-                f"HyperFrames={hf_ok} | ready videos={vid_ok} | "
-                f"masks={len(mask_urls)} (sampled {len(sample_masks)} HTTP 200)"
+                f"HyperFrames={hf_ok} | ready videos={vid_ok} | ready 3D={m3d_ok}"
+                + (f" (concepts={concept_ok})" if concept_ok else "")
+                + f" | masks={len(mask_urls)} (sampled {len(sample_masks)} HTTP 200)"
                 + (f" | avatars={av_checked} verified" if av_checked else "")
             )
     return 0
@@ -570,6 +586,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if sub_lang or ref_rec:
         ref_cnt = len(ref_rec.get("lines") or []) if ref_rec else 0
         print(f"  Translation: lang={sub_lang or 'none'} display={sub_disp} refined_lines={ref_cnt}")
+    draw_eng = str(data.get("video_engine") or "default").strip()
+    m3d_eng = str(data.get("video_model3d_engine") or "").strip()
+    m3d_eng_label = m3d_eng if m3d_eng else f"same as draw shots ({draw_eng})"
+    print(f"  Image model: {draw_eng} | 3D object image model: {m3d_eng_label}")
     print(f"  Bound custom avatars: {_bound_avatar_ids(data)}")
     print(f"  Inventory: {len(items)} drawn stills | {sum(1 for it in items if it.get('applied'))} with WebGPU stacks")
     print("\nShots:")
@@ -591,9 +611,28 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             mf_str = f" file={mf}" if mf else ""
             pr_str = "" if str(vid.get("description") or "").strip() else " [NO-PROMPT]"
             vid_str = f" | video={vid.get('state')} {rc.get('preset')} y={y0:.0f}..{y1:.0f}% win={wn.get('start')}..{wn.get('end')}s{mf_str}{pr_str}{warn}"
+        m3d = row.get("model3d") if isinstance(row.get("model3d"), dict) and row["model3d"].get("enabled") else None
+        m3d_str = ""
+        if m3d:
+            rc = m3d.get("rect") or {}
+            wn = m3d.get("window") or {}
+            mot = m3d.get("motion") or {}
+            y0 = float(rc.get("y") or 0)
+            y1 = y0 + float(rc.get("h") or 0)
+            warn = " [BELOW-SAFE-ZONE!]" if (rc.get("preset") != "full" and (y0 < 9.5 or y1 > 65.0)) else ""
+            mf = str(m3d.get("media_file") or "").strip()
+            mf_str = f" file={mf}" if mf else ""
+            eng_str = f" img={m3d.get('image_engine')}" if str(m3d.get("image_engine") or "").strip() else ""
+            con_str = " +concept" if str(m3d.get("concept_image") or "").strip() else ""
+            pr_str = "" if str(m3d.get("description") or "").strip() else " [NO-PROMPT]"
+            m3d_str = (
+                f" | 3d={m3d.get('state')} {rc.get('preset')} y={y0:.0f}..{y1:.0f}% "
+                f"win={wn.get('start')}..{wn.get('end')}s motion={mot.get('preset') or 'turntable'}"
+                f"{eng_str}{mf_str}{con_str}{pr_str}{warn}"
+            )
         hf = row.get("hyperframe") if mode in ("motion", "hybrid") else None
         hf_str = f" | hf=rev{hf.get('revision') or 0}" if isinstance(hf, dict) else ""
-        print(f"  #{i + 1:02d} {sid:8s} {mode:6s} {dur_str}  {reg_str:16s}{hf_str}{vid_str}")
+        print(f"  #{i + 1:02d} {sid:8s} {mode:6s} {dur_str}  {reg_str:16s}{hf_str}{vid_str}{m3d_str}")
 
     if args.sheets:
         out_dir = Path(args.sheets)

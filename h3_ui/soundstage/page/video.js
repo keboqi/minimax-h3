@@ -2344,5 +2344,5 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   return {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
           renderIllustrateActions, illustrateSummary, shotLanes, pickShot, scrollShotIntoView, stageInteraction,
           openDrawing, openEffectsPass: () => effectPass.open(), generateSegments: effectPass.generateSegments,
-          generateAllVfx: effectPass.generateAllVfx, generateVideos};
+          generateAllVfx: effectPass.generateAllVfx, generateVideos, generateModels3d};
 }

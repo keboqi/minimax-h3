@@ -22,12 +22,12 @@ Never invent custom syntax or ad-hoc schemas when creating a Soundstage project.
   3. Run `workshop_sync.py validate` and resolve all errors before pushing to Workshop.
 - **Exact persistence API & unspoken plan schema**:
   - Workspace directory layout expected by `workshop_sync.py` and Soundstage runtime: `outputs/h3/`, `state/`, `input/` (all created via `mkdir(parents=True, exist_ok=True)`).
-  - `h3_app.workspace_store.WorkspaceStore(state_dir).save_soundstage_project(project_name, data)` stores project fields (`title`, `text`, `script_mode=DRAMA3_SCRIPT_ADVANCED`, `shown_slots`, `voice_<i>_preset`, `voice_<i>_save_name`, `voice_<i>_description`, `voice_<i>_preview_text`, `video_style`, `video_orientation`, `video_engine="gpt_image"`, `video_limit`, `video_story_profile`, `video_planned_video_policy`, `video_enhance_prompt=True`, `video_subtitle_style="rpg"` or `"cinema"`, `video_avatar_size=50`, `video_dialogue_opacity=30`).
+  - `h3_app.workspace_store.WorkspaceStore(state_dir).save_soundstage_project(project_name, data)` stores project fields (`title`, `text`, `script_mode=DRAMA3_SCRIPT_ADVANCED`, `shown_slots`, `voice_<i>_preset`, `voice_<i>_save_name`, `voice_<i>_description`, `voice_<i>_preview_text`, `video_style`, `video_orientation`, `video_engine="gpt_image"`, `video_model3d_engine=""` *(empty inherits `video_engine`)*, `video_limit`, `video_story_profile`, `video_planned_video_policy`, `video_enhance_prompt=True`, `video_subtitle_style="rpg"` or `"cinema"`, `video_avatar_size=50`, `video_dialogue_opacity=30`).
   - Obtain `audio = Path(result_path) if result_path else planning_audio(project_name, runtime.output_dir)` (from `h3_app.soundstage.results`) and **always call `audio.parent.mkdir(parents=True, exist_ok=True)`** before saving an unspoken plan.
   - Visual plan schema (`plan` dict):
     - `characters`, `locations`, `props`: **dicts** mapping lowercase key → visual description string (e.g. `{"elena": "Woman in 30s..."}`), NOT lists.
-    - `shots`: list of dicts, each with `id`, `mode` (`"image"` | `"motion"` | `"hybrid"`), `cue` (0-based spoken cue index; shot 0 must have `cue=0, offset=0.0`), `offset` (`0.0 <= offset < 1.0`), `beat` (concise beat title — required on every shot, including `motion`), `prompt` (image prompt using `@key` references; required on `image`/`hybrid` shots), `transition`, optional `hyperframe`, and optional `video` (`{"enabled": True, "state": "planned"|"ready", "description": "<bespoke H3 video prompt>", "match_style": True, "rect": {"preset": "split", "x": 50, "y": 10, "w": 46, "h": 54, "radius": 14}, "window": {"start": 0.5, "end": 5.5, "muted": True}}`; note Soundstage reads `video["description"]`, NOT `video["prompt"]`). **Unspoken plans must use `cue` + `offset` anchors** (never `start` timestamps).
-  - Render/save HyperFrames into `visuals.stills_dir(audio, runtime.output_dir)` via `hyperframes.render_hyperframe_template(template_id, comp_id=..., duration=..., params=..., video=...)` and `hyperframes.save_hyperframe_bundle(stills_dir, shot_id, html_source, meta=...)`.
+    - `shots`: list of dicts, each with `id`, `mode` (`"image"` | `"motion"` | `"hybrid"`), `cue` (0-based spoken cue index; shot 0 must have `cue=0, offset=0.0`), `offset` (`0.0 <= offset < 1.0`), `beat` (concise beat title — required on every shot, including `motion`), `prompt` (image prompt using `@key` references; required on `image`/`hybrid` shots), `transition`, optional `hyperframe`, optional `video` (`{"enabled": True, "state": "planned"|"ready", "description": "<bespoke H3 video prompt>", "match_style": True, "rect": {"preset": "split", "x": 50, "y": 10, "w": 46, "h": 54, "radius": 14}, "window": {"start": 0.5, "end": 5.5, "muted": True}}`; note Soundstage reads `video["description"]`, NOT `video["prompt"]`), and optional `model3d` (`{"enabled": True, "state": "planned"|"ready", "description": "<isolated 3D object visual prompt>", "match_style": True, "image_engine": "", "with_texture": True, "media_file": "", "origin": "project"|"media", "concept_image": "", "rect": {"preset": "split", "x": 50, "y": 10, "w": 46, "h": 54, "radius": 14}, "window": {"start": 0.0, "end": 5.5}, "motion": {"preset": "turntable"|"hero_arc"|"float_inspect"|"reveal_zoom"|"static", "speed": 1.0, "azimuth": 25, "elevation": 16, "zoom": 1.0, "lighting": "studio"|"warm"|"dramatic"|"cool", "wireframe": False, "transparent_bg": True}}`). **Unspoken plans must use `cue` + `offset` anchors** (never `start` timestamps).
+  - Render/save HyperFrames into `visuals.stills_dir(audio, runtime.output_dir)` via `hyperframes.render_hyperframe_template(template_id, comp_id=..., duration=..., params=..., video=..., model3d=..., model3d_url=..., has_model3d=...)` (use `"3d_artifact_showcase"` for dedicated 3D showcases) and `hyperframes.save_hyperframe_bundle(stills_dir, shot_id, html_source, meta=...)`.
   - Publish the shot plan via `h3_ui.soundstage.project_visuals.save_project_plan(store, project_name, audio, style, limit, plan, runtime=lambda: runtime)` — this atomically writes both the sidecar plan file and `data["visual_plan"]` (`{"style": ..., "limit": ..., "plan": ...}`).
   - When updating an existing project, **read `data, result_path = store.soundstage_project(name)` first** and merge updates so user-configured avatar bindings (`voice_<i>_avatar_id`, `voice_<i>_avatar_enabled`) and subtitle preferences are preserved.
 
@@ -39,8 +39,8 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
 
 - **Top exclusion zone (`y = 0%..9%`)**: Cinematic top letterbox bar covers `0%..8.25%`. Keep top HUDs, alert pills, quote bars, split panels, and inset videos at **`top >= 10%`**.
 - **Bottom exclusion zone (`y = 68%..100%`)**: RPG Box avatar heads reach `y = 68%` (`bottom: 5%` + `27%` height); Cinematic avatar heads reach `y = 74%`; Classic 2-line captions occupy `y = 78%..95%`.
-- **Safe foreground band**: Keep all HyperFrame titles, callout cards, lower-thirds, timelines, route waypoints, diagrams, and non-full video slots inside **`y = 10%..64%`** (`top >= 10%`, `bottom >= 36%` for `split`/`pip` videos and `bottom >= 36%` for HyperFrame graphics).
-- **Standard video layout presets**:
+- **Safe foreground band**: Keep all HyperFrame titles, callout cards, lower-thirds, timelines, route waypoints, diagrams, non-full video slots, and non-full 3D object slots (`model3d.rect`) inside **`y = 10%..64%`** (`top >= 10%`, `bottom >= 36%`).
+- **Standard video & 3D layout presets**:
   - `full`: `x=0, y=0, w=100, h=100, radius=0` (background video behind a scrim)
   - `split`: `x=50, y=10, w=46, h=54, radius=14` (pair left panel at `top: 10%; bottom: 36%`)
   - `pip`: `x=66, y=32, w=30, h=32, radius=14` (leaves `4%` clearance above RPG Box avatar heads)
@@ -58,12 +58,18 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
    - Never overlap foreground text/charts with `.hf-video-wrap` when `data-has-video="true"` or `data-authoring="true"` (unless `data-full="true"` behind a scrim). Only expand panels into the video region under `#stage[data-has-video="false"][data-authoring="false"]`.
    - Wrap seek timestamps with `% duration` when `video.loop` is true so shots longer than a generated MiniMax H3 clip keep playing smoothly.
    - For `exact: true` export seeking, always await `video.readyState >= 2` (`loadeddata`/`canplay`) before setting `video.currentTime`.
-5. **Validation**: Always run `h3_app.soundstage.hyperframes.validate_hyperframe_html(html)` — require `ok == True` and `warnings == []`.
-6. **Speech-synced keyframes (timelines, milestones, steps, charts, callouts)**:
+5. **Native 3D object slot rules (`.glb` / WebGL2 PBR)**:
+   - Built-in templates (including `"3d_artifact_showcase"`) and `inject_runtime_video_state()` inject `<div class="hf-model3d-wrap" data-optional="true" data-transparent="true|false" data-start="..." data-end="..." data-src="..." data-motion='...'>` with `<canvas class="hf-model3d-canvas">` and the offline viewer script `<script src="/page-common/glb_viewer.js"></script>` (zero external CDNs).
+   - Emit `data-has-model3d="true"` on `#stage` **only** when a ready `.glb` is attached; keep `#stage` attributes untouched when no 3D model is ready so `#stage[data-has-video="false"][data-authoring="false"] .panel` expansion and offline CSS contracts stay intact.
+   - Unfilled `planned` 3D slots hide cleanly in runtime and export (`#stage:not([data-has-model3d="true"])`) and render a dashed cyan placement guide only in `data-authoring="true"` mode.
+   - Camera animation must be 100% deterministic from `(localTime, shotDuration, motion)` via `window.H3GlbViewer.computeMotionPose(...)` so live Stage, Motion Studio scrubbing, WebCodecs MP4 export, Playwright export, and static-site ZIP export produce frame-exact poses.
+   - For `image`-mode shots with an enabled ready `model3d`, Soundstage mounts `.still-model3d-wrap` directly on the Stage at `z-index: 5` (above HyperFrames `3` and PiP videos `4`, below subtitles/avatars `6`).
+6. **Validation**: Always run `h3_app.soundstage.hyperframes.validate_hyperframe_html(html)` — require `ok == True` and `warnings == []`.
+7. **Speech-synced keyframes (timelines, milestones, steps, charts, callouts)**:
    - Never leave a stock `easeOutCubic(t / (dur * 0.78))` curve on a shot where the narrator names specific years, eras, milestones, or bullet points at known spoken timestamps — it will fire 5–10s ahead of speech during intro clauses.
    - Read exact word-level timestamps from the live project (`GET /soundstage/api/project?name=...` → `result.lines[].words.items`) or audio sidecar, convert to shot-local time (`local_t = word_start - shot.start`), and author **piecewise keyframed segments directly inside `window.__hfRenderFrame(t, dur, api)`** (keeping upcoming nodes dimmed during intro lines and sweeping rails/highlights across the exact spoken phrases).
    - **Never** append a second `<script>` that monkey-patches `tl.seek` or `window.renderHyperframe` to remap time: live preview uses `postMessage({ type: "hf:seek", time })`, which calls `applyTime()` directly and **bypasses `tl.seek`**, causing live playback and offline export to diverge. Keeping keyframes inside `window.__hfRenderFrame` ensures identical timing in live preview, scrubbing, and export, and keeps optional `<video class="hf-video">` sync on real `localTime`.
-7. **Saving & activating custom revisions (critical)**:
+8. **Saving & activating custom revisions (critical)**:
    - `resolve_hyperframe_html()` ignores saved revisions on disk and renders the stock template whenever `shot["hyperframe"]["custom"]` is `False` (writing `bundle_rev` alone does NOT activate a custom HTML bundle!).
    - When a local Workshop is running, prefer `POST /soundstage/api/project/video/hyperframe/save?name=<PROJECT>` with `{"shot_id": ..., "html": ...}` — it saves the immutable revision bundle, sets `custom: True`, `revision`, and `content_hash`, and persists the plan atomically to the exact workspace the server is serving.
    - If editing offline via Python, call `save_hyperframe_bundle(...)`, set `shot["hyperframe"].update({"custom": True, "revision": bundle["revision"], "content_hash": bundle["content_hash"]})`, and publish via `save_project_plan(...)`.
@@ -86,9 +92,14 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
 
 ---
 
-## 4. Video Generation & Custom Character Avatars (when requested)
+## 4. Video Generation, 3D Object Generation & Custom Character Avatars (when requested)
 
 - **Shot videos**: Use MiniMax H3 (`h3_generation.generate(..., run_context={})`) with live H3 tab settings, slot target resolution (`video_size_for`), `enhance_prompt=True`, and per-video `match_style=True` so B-roll matches drawn stills.
+- **Shot 3D objects (`.glb` via Kandinsky3D)**:
+  - **Primary flow (`source_kind="text"`, default)**: `POST /soundstage/api/project/video/slot-model3d/generate?name=<PROJECT>` (single shot via `index`/`shot_id`, or batch via `which="missing"|"all"` / `only=[...]`). Stage 1 generates an isolated, full-object, clean solid neutral-grey studio background reference image (or native `"transparent"` RGBA when `nano_banana` is selected) via `compose_model3d_concept_prompt(...)` and saves it under `<stills_dir>/models3d/<safe_id>-<token>-concept.<ext>` (served on `GET /soundstage/api/video/model3d-concept`). Local image models auto-offload before Stage 2 runs `kandinsky3d.image_to_3d(...)`, attaches `<stills_dir>/models3d/<safe_id>-<token>.glb` (served on `GET /soundstage/api/video/model3d`), and publishes a reusable `.glb` + `.preview` copy into Media Library (`h3/kandinsky3d/`).
+  - **Image model fallback order**: explicit `image_engine` in request → per-shot `shot.model3d.image_engine` → project `video_model3d_engine` (*How it's drawn → 3D object image model*) → project `video_engine` (*Image model* used for drawing shots). Leaving `video_model3d_engine` empty always inherits the draw-shots model.
+  - **Reuse alternatives**: Pick an existing `.glb` from Media (`GET /soundstage/api/video/media-models3d`, attached with `origin="media"`), upload a local `.glb` (`POST /soundstage/api/project/video/slot-model3d/upload`), or convert an existing image (`source_kind="shot_still"` with optional SAM 3.1 `region_id`, or `source_kind="media_image"` from `GET /soundstage/api/video/media-images`).
+  - **Project transfer**: `h3_app/project_transfer/soundstage.py` transfers project-owned `models3d/*` (`.glb` + concept images) inside `stills/` and automatically bundles/promotes any `origin="media"` `.glb` slots into project-owned `stills/models3d/` so pushed/pulled projects stay self-contained.
 - **Custom virtual-host avatars (`.bcpuppet`)**:
   - `partmap` generation is unconditionally routed to **Nano Banana 3** (`DEFAULT_PARTMAP_MODEL = "nano_banana"`).
   - Local CPU Workshop auto-loads `.env` keys (including lowercase `gemini_api_key` via case-insensitive fallback in `gpt_image_env`).
@@ -99,11 +110,11 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
 ## 5. Playback & Browser MP4 Export Checklist
 
 When verifying locally on `http://127.0.0.1:<port>/soundstage/`:
-1. **Layer stacking**: `.stills` is isolated (`z-index: 1; isolation: isolate`); both Classic `.video-caption` and `.gd-overlay` sit at `z-index: 6` above HyperFrames (`3`) and PiP videos (`4`).
+1. **Layer stacking**: `.stills` is isolated (`z-index: 1; isolation: isolate`); both Classic `.video-caption` and `.gd-overlay` sit at `z-index: 6` above HyperFrames (`3`), PiP videos (`4`), and image-shot 3D object slots (`.still-model3d-wrap`, `z-index: 5`).
 2. **WebGPU eager warm-up**: `renderVideo()` triggers `prepareStageEffects()` on project open so WebGPU compiles in the background before Play is pressed.
 3. **Browser MP4 export when requested**:
-   - All async HyperFrame/video readiness (`syncStageHyperframe(..., {exact: true})`) and `<svg><foreignObject>` rasterization (`vw`/`vh` → `px`) complete **before** `paintStage()` so the WebGPU swap-chain texture never expires before `VideoFrame` capture.
-   - Still-to-still dissolves are skipped across `motion` shots.
+   - All async HyperFrame/video/3D GLB readiness (`syncStageHyperframe(..., {exact: true})`, WebGL2 `.glb` deterministic render) and `<svg><foreignObject>` rasterization (`vw`/`vh` → `px`) complete **before** `paintStage()` so the WebGPU swap-chain texture never expires before `VideoFrame` capture.
+   - Still-to-still dissolves are skipped across `motion` shots, and shots with a ready `model3d` slot are never collapsed as static frames in `effects_export.py`.
    - RPG Box / Visual Novel / Cinematic exports include word-boundary wrapping and live-matching per-word karaoke highlighting (`#8ee6cf` spoken + `rgba(142, 230, 207, 0.26)` active-word pill).
 
 ---

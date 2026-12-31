@@ -899,5 +899,330 @@ class SoundstageModel3DRouteTests(unittest.TestCase):
             self.assertEqual(proj3["video"]["plan"]["rows"][1]["model3d"]["image_engine"], "flux3")
 
 
+class SoundstageWorkshop3DIntegrationTests(unittest.TestCase):
+    """Verify Soundstage review/validate, project transfer, and soundstage-workshop CLI for 3D objects."""
+
+    def _make_runtime(self, workspace: Path):
+        from dataclasses import replace
+        from h3_app.config import RuntimeConfig
+
+        outputs_dir = workspace / "outputs"
+        output_dir = outputs_dir / "h3"
+        state_dir = workspace / "state"
+        input_dir = workspace / "input"
+        for d in (outputs_dir, output_dir, state_dir, input_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        store = WorkspaceStore(state_dir)
+        runtime = replace(
+            RuntimeConfig.from_environment(Path.cwd()),
+            input_root=input_dir,
+            output_root=output_dir,
+            outputs_dir=outputs_dir,
+            thumbnail_root=outputs_dir / ".thumbnails",
+        )
+        return store, runtime
+
+    def _seed_project(self, workspace: Path, *, name: str = "Workshop 3D Demo", shots: list[dict] | None = None):
+        from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
+        from h3_app.provenance import write_snapshot
+        from h3_app.soundstage import visuals
+        from h3_app.soundstage.results import SOUNDSTAGE_FAMILY
+        from h3_ui.soundstage.project_visuals import save_project_plan
+
+        store, runtime = self._make_runtime(workspace)
+        drama3 = runtime.output_dir / "drama3"
+        drama3.mkdir(parents=True, exist_ok=True)
+        mix = drama3 / f"demo_20261231-100000_{uuid.uuid4().hex}.mp3"
+        mix.write_bytes(b"ID3")
+        write_snapshot(mix, {
+            "family": SOUNDSTAGE_FAMILY,
+            "settings": {
+                "duration": 8.0,
+                "chunks": [{
+                    "name": "Host",
+                    "text": "Inspect the antique astrolabe and recovered beacon.",
+                    "take": "a" * 32,
+                    "start": 0.0,
+                    "end": 8.0,
+                    "lines": [{"text": "Inspect the antique astrolabe and recovered beacon.", "start": 0.0, "end": 8.0}],
+                }],
+                "sounds": [],
+            },
+        })
+        stills_folder = visuals.stills_dir(mix, runtime.output_dir)
+        models_dir = stills_folder / "models3d"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        (models_dir / "shot_1-demo.glb").write_bytes(make_minimal_glb())
+        (models_dir / "shot_1-demo-concept.png").write_bytes(make_png_bytes((225, 225, 225, 255), (64, 64)))
+
+        lib_m3d = runtime.output_dir / "kandinsky3d" / "library_artifact.glb"
+        lib_m3d.parent.mkdir(parents=True, exist_ok=True)
+        lib_m3d.write_bytes(make_minimal_glb())
+
+        data = {
+            "text": "Host: [warm, steady] Inspect the antique astrolabe and recovered beacon.",
+            "script_mode": DRAMA3_SCRIPT_ADVANCED,
+            "shown_slots": 1,
+            "voice_0_save_name": "Host",
+            "voice_0_preset": "Upload voice",
+            "voice_0_description": "Male documentary narrator in his 40s, warm baritone, measured pace. Clean dry studio speech, no music or noise.",
+            "voice_0_preview_text": "Good evening. Tonight we examine two remarkable instruments recovered from the archive.",
+            "video_engine": "qwen",
+            "video_model3d_engine": "flux3",
+            "video_limit": 2,
+            "video_style": visuals.STYLE_PRESETS[visuals.DEFAULT_STYLE],
+            "video_orientation": "landscape",
+        }
+        store.save_soundstage_project(name, data)
+        store.mark_soundstage_generated(name, str(mix))
+
+        plan = {
+            "characters": {},
+            "locations": {},
+            "props": {"astrolabe": "Engraved brass astrolabe"},
+            "shots": shots if shots is not None else [
+                {
+                    "id": "shot_1",
+                    "cue": 0,
+                    "offset": 0.0,
+                    "start": 0.0,
+                    "transition": "cut",
+                    "mode": "motion",
+                    "beat": "Astrolabe 3D showcase",
+                    "prompt": "Clean studio display of @astrolabe",
+                    "effects": [],
+                    "hyperframe": {"template_id": "3d_artifact_showcase"},
+                    "model3d": {
+                        "enabled": True,
+                        "state": "ready",
+                        "source": "generate",
+                        "description": "Engraved brass antique astrolabe",
+                        "media_file": "shot_1-demo.glb",
+                        "origin": "project",
+                        "concept_image": "shot_1-demo-concept.png",
+                        "rect": {"preset": "split", "x": 50, "y": 10, "w": 46, "h": 54, "radius": 14, "fit": "cover"},
+                        "window": {"start": 0.2, "end": 3.8},
+                        "motion": {"preset": "turntable", "lighting": "studio"},
+                    },
+                },
+                {
+                    "id": "shot_2",
+                    "cue": 0,
+                    "offset": 0.5,
+                    "start": 4.0,
+                    "transition": "cut",
+                    "mode": "motion",
+                    "beat": "Planned beacon 3D",
+                    "prompt": "Beacon close-up",
+                    "effects": [],
+                    "hyperframe": {"template_id": "3d_artifact_showcase"},
+                    "model3d": {
+                        "enabled": True,
+                        "state": "planned",
+                        "description": "Brass harbor beacon housing",
+                        "rect": {"preset": "pip", "x": 66, "y": 32, "w": 30, "h": 32, "radius": 14, "fit": "cover"},
+                        "window": {"start": 0.0, "end": 3.6},
+                        "motion": {"preset": "hero_arc", "lighting": "warm"},
+                    },
+                },
+            ],
+        }
+        save_project_plan(store, name, mix, data["video_style"], 2, plan, runtime=lambda: runtime)
+        return store, runtime, mix, stills_folder
+
+    def test_review_validates_model3d_slots_safe_band_windows_and_glb_integrity(self):
+        from h3_app.soundstage.review import review_project
+
+        with TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws_ok"
+            store, runtime, _mix, stills_folder = self._seed_project(ws)
+            report = review_project(store, runtime, "Workshop 3D Demo")
+            m3d_errors = [i for i in report["issues"] if i["severity"] == "error" and "model3d" in i["id"]]
+            self.assertEqual(m3d_errors, [], f"Unexpected 3D errors: {m3d_errors}")
+            # Planned 3D slot appears as a review warning but does NOT fail CLI validate (--strict)
+            self.assertTrue(any(i["id"].endswith(":planned_model3d") for i in report["issues"]))
+            self.assertFalse(any("3D" in e for e in report["errors"]))
+
+            # Now seed broken 3D slots: outside safe band, invalid window, corrupt GLB, missing GLB
+            (stills_folder / "models3d" / "corrupt.glb").write_bytes(b"NOT_GLTF_HEADER_DATA")
+            bad_shots = [
+                {
+                    "id": "shot_1",
+                    "cue": 0,
+                    "offset": 0.0,
+                    "start": 0.0,
+                    "transition": "cut",
+                    "mode": "motion",
+                    "beat": "Bad 3D bounds & corrupt file",
+                    "prompt": "Astrolabe",
+                    "effects": [],
+                    "model3d": {
+                        "enabled": True,
+                        "state": "ready",
+                        "description": "",
+                        "media_file": "corrupt.glb",
+                        "origin": "project",
+                        "rect": {"preset": "custom", "x": 50, "y": 40, "w": 40, "h": 40},
+                        "window": {"start": 3.0, "end": 1.0},
+                    },
+                },
+                {
+                    "id": "shot_2",
+                    "cue": 0,
+                    "offset": 0.5,
+                    "start": 4.0,
+                    "transition": "cut",
+                    "mode": "motion",
+                    "beat": "Missing ready GLB",
+                    "prompt": "Beacon",
+                    "effects": [],
+                    "model3d": {
+                        "enabled": True,
+                        "state": "ready",
+                        "description": "Beacon",
+                        "media_file": "does_not_exist.glb",
+                        "origin": "project",
+                        "rect": {"preset": "split", "x": 50, "y": 10, "w": 46, "h": 54},
+                        "window": {"start": 0.0, "end": 3.5},
+                    },
+                },
+            ]
+            ws_bad = Path(tmp) / "ws_bad"
+            store_b, runtime_b, _mix_b, stills_b = self._seed_project(ws_bad, shots=bad_shots)
+            (stills_b / "models3d" / "corrupt.glb").write_bytes(b"NOT_GLTF_HEADER_DATA")
+            rep_bad = review_project(store_b, runtime_b, "Workshop 3D Demo")
+            ids = {i["id"] for i in rep_bad["issues"]}
+            self.assertIn("composition:shot_1:model3d_safe_band", ids)
+            safe_issue = next(i for i in rep_bad["issues"] if i["id"] == "composition:shot_1:model3d_safe_band")
+            self.assertEqual(safe_issue["action"], "fit_safe_area")
+            self.assertEqual(safe_issue.get("slot_kind"), "model3d")
+            self.assertIn("video:shot_1:model3d_invalid_window", ids)
+            self.assertIn("video:shot_1:invalid_model3d_glb", ids)
+            self.assertIn("video:shot_1:missing_model3d_prompt", ids)
+            self.assertIn("video:shot_2:missing_model3d_disk", ids)
+
+    def test_project_transfer_bundles_project_and_media_model3d_assets(self):
+        from h3_app.project_transfer.service import export_project_archive, import_project_archive
+        from h3_app.soundstage import visuals
+        from h3_app.soundstage.review import review_project
+
+        with TemporaryDirectory() as tmp:
+            src_ws = Path(tmp) / "src"
+            dst_ws = Path(tmp) / "dst"
+            media_shots = [
+                {
+                    "id": "shot_1",
+                    "cue": 0,
+                    "offset": 0.0,
+                    "start": 0.0,
+                    "transition": "cut",
+                    "mode": "motion",
+                    "beat": "Project-owned 3D",
+                    "prompt": "Astrolabe",
+                    "effects": [],
+                    "model3d": {
+                        "enabled": True,
+                        "state": "ready",
+                        "description": "Brass astrolabe",
+                        "media_file": "shot_1-demo.glb",
+                        "origin": "project",
+                        "concept_image": "shot_1-demo-concept.png",
+                        "rect": {"preset": "split", "x": 50, "y": 10, "w": 46, "h": 54},
+                        "window": {"start": 0.0, "end": 3.5},
+                    },
+                },
+                {
+                    "id": "shot_2",
+                    "cue": 0,
+                    "offset": 0.5,
+                    "start": 4.0,
+                    "transition": "cut",
+                    "mode": "motion",
+                    "beat": "Media-picked 3D",
+                    "prompt": "Library artifact",
+                    "effects": [],
+                    "model3d": {
+                        "enabled": True,
+                        "state": "ready",
+                        "description": "Recovered library artifact",
+                        "media_file": "kandinsky3d/library_artifact.glb",
+                        "origin": "media",
+                        "rect": {"preset": "pip", "x": 66, "y": 32, "w": 30, "h": 32},
+                        "window": {"start": 0.0, "end": 3.5},
+                    },
+                },
+            ]
+            src_store, src_rt, _mix, _stills = self._seed_project(src_ws, shots=media_shots)
+            dst_store, dst_rt = self._make_runtime(dst_ws)
+
+            archive_path = Path(tmp) / "export.zip"
+            export_project_archive("soundstage", "Workshop 3D Demo", archive_path, store=src_store, runtime=src_rt)
+            import_project_archive(archive_path, store=dst_store, runtime=dst_rt, conflict="overwrite")
+
+            dst_data, dst_result = dst_store.soundstage_project("Workshop 3D Demo")
+            self.assertIsNotNone(dst_result)
+            dst_stills = visuals.stills_dir(Path(dst_result), dst_rt.output_dir)
+            self.assertTrue((dst_stills / "models3d" / "shot_1-demo.glb").is_file())
+            self.assertTrue((dst_stills / "models3d" / "shot_1-demo-concept.png").is_file())
+            # Media-picked .glb was bundled and promoted to project-owned models3d/
+            dst_shot2_m3d = dst_data["visual_plan"]["plan"]["shots"][1]["model3d"]
+            self.assertEqual(dst_shot2_m3d["origin"], "project")
+            self.assertTrue((dst_stills / "models3d" / dst_shot2_m3d["media_file"]).is_file())
+            # Destination project passes review with zero 3D errors even though dst Media Library is empty!
+            dst_rep = review_project(dst_store, dst_rt, "Workshop 3D Demo")
+            self.assertFalse(any("model3d" in i["id"] and i["severity"] == "error" for i in dst_rep["issues"]), dst_rep["issues"])
+
+    def test_workshop_sync_cli_inspect_validate_preflight_and_impact_for_3d_slots(self):
+        import shutil
+        import subprocess
+        import sys
+
+        cli = Path(".agents/skills/soundstage-workshop/scripts/workshop_sync.py").resolve()
+        self.assertTrue(cli.is_file())
+
+        with TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws_cli"
+            self._seed_project(ws)
+
+            def run_cli(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, str(cli), *args],
+                    cwd=Path.cwd(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            ins = run_cli("inspect", "--workspace", str(ws), "--project", "Workshop 3D Demo")
+            self.assertEqual(ins.returncode, 0, ins.stderr)
+            self.assertIn("3D object image model: flux3", ins.stdout)
+            self.assertIn("3d=ready split", ins.stdout)
+            self.assertIn("+concept", ins.stdout)
+            self.assertIn("3d=planned pip", ins.stdout)
+            self.assertIn("motion=hero_arc", ins.stdout)
+
+            val = run_cli("validate", "--workspace", str(ws), "--project", "Workshop 3D Demo")
+            self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
+            self.assertIn("VALIDATION PASSED!", val.stdout)
+
+            if shutil.which("node"):
+                imp = run_cli("impact", "--workspace", str(ws), "--project", "Workshop 3D Demo")
+                self.assertEqual(imp.returncode, 0, imp.stderr)
+                imp_data = json.loads(imp.stdout)
+                self.assertEqual(imp_data["generateModel3d"], ["shot_2"])
+
+                imp_all = run_cli("impact", "--workspace", str(ws), "--project", "Workshop 3D Demo", "--all")
+                self.assertEqual(imp_all.returncode, 0, imp_all.stderr)
+                self.assertEqual(json.loads(imp_all.stdout)["generateModel3d"], ["shot_1", "shot_2"])
+
+                pf = run_cli("preflight", "--workspace", str(ws), "--project", "Workshop 3D Demo", "--json")
+                self.assertEqual(pf.returncode, 0, pf.stderr)
+                pf_data = json.loads(pf.stdout)
+                self.assertTrue(
+                    any("Shot 2 · Missing 3D object" in it.get("label", "") for it in pf_data["issues"]),
+                    pf_data["issues"],
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

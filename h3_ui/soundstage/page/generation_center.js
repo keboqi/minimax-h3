@@ -14,6 +14,7 @@ const VIDEO_KIND_LABELS = {
   plan: "Planning shots",
   draw: "Drawing shots",
   video_slot: "Generating video clips",
+  model3d_slot: "Generating 3D objects",
   preview: "Drawing style previews",
   depth: "Estimating depth maps",
   normal: "Estimating surface normals",
@@ -46,6 +47,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false,
         layersReady: 0, layersOutdated: 0, layersMissing: 0, layersTotal: 0},
       videoSlots: {enabled: 0, ready: 0, planned: 0, allReady: false},
+      model3dSlots: {enabled: 0, ready: 0, planned: 0, allReady: false},
       exportInfo: {hasLatest: false, current: false, resolution: "720p"},
       settings: null,
     };
@@ -145,6 +147,9 @@ export function computeGenerationOverview(project, boot, runs = {}) {
   const enabledSlots = rows.filter((r) => Boolean(r.video?.enabled));
   const readySlots = enabledSlots.filter((r) => r.video?.state === "ready" && Boolean(r.video_url));
   const plannedSlots = enabledSlots.length - readySlots.length;
+  const enabled3dSlots = rows.filter((r) => Boolean(r.model3d?.enabled));
+  const ready3dSlots = enabled3dSlots.filter((r) => r.model3d?.state === "ready" && Boolean(r.model3d_url));
+  const planned3dSlots = enabled3dSlots.length - ready3dSlots.length;
 
   const hasLatest = Boolean(video.latest);
   const exportCurrent = Boolean(video.latest?.current);
@@ -202,9 +207,12 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       if (row.video?.enabled && !(row.video.state === "ready" && row.video_url)) {
         add("illustrate", `Shot ${shot + 1} · Missing video`, {shot});
       }
+      if (row.model3d?.enabled && !(row.model3d.state === "ready" && row.model3d_url)) {
+        add("illustrate", `Shot ${shot + 1} · Missing 3D object`, {shot});
+      }
     });
   }
-  const visualsReady = videoAvailable && rows.length > 0 && !needsDraw && !plannedSlots && !rows.some(r=>r.video_outdated) && !video.timing_pending && !video.plan?.stale;
+  const visualsReady = videoAvailable && rows.length > 0 && !needsDraw && !plannedSlots && !planned3dSlots && !rows.some(r=>r.video_outdated) && !video.timing_pending && !video.plan?.stale;
   const hasSources = drawnStills > 0 || motion > 0;
   if (visualsReady && !hasSources) add("illustrate", "Check missing still files");
   const canRender = mixReady && visualsReady && hasSources;
@@ -296,6 +304,12 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       planned: plannedSlots,
       allReady: enabledSlots.length > 0 && plannedSlots === 0,
     },
+    model3dSlots: {
+      enabled: enabled3dSlots.length,
+      ready: ready3dSlots.length,
+      planned: planned3dSlots,
+      allReady: enabled3dSlots.length > 0 && planned3dSlots === 0,
+    },
     exportInfo: {
       hasLatest,
       current: exportCurrent,
@@ -322,7 +336,7 @@ export function createGenerationCenter({
   api = null, onSubtitleUpdate = null,
   isRunning, castRunning, videoRunning,
   rewrite, setScriptPrepared = null, make, generateBackgroundMusic, speak, repairWords,
-  planShots, drawImages, generateDepth, generateNormal, generateSegments, generateAllVfx, generateLayers, generateVideos, saveVideoToMedia,
+  planShots, drawImages, generateDepth, generateNormal, generateSegments, generateAllVfx, generateLayers, generateVideos, generateModels3d = null, saveVideoToMedia,
   openDrawing, openEffectsPass, startAuto, openBatch,
   interruptRun, interruptCast, interruptVideo,
   show, openCastMusic, navigateIssue,
@@ -942,12 +956,13 @@ export function createGenerationCenter({
         }),
         stageRow({
           num: "5",
-          title: "MiniMax H3 Video Slots & Final Render",
-          statusLabel: info.videoSlots.planned ? `${info.videoSlots.planned} slots pending`
+          title: "Video & 3D Object Slots · Final Render",
+          statusLabel: (info.videoSlots.planned + info.model3dSlots.planned)
+            ? `${info.videoSlots.planned + info.model3dSlots.planned} slots pending`
             : !info.mixReady ? "Waiting for mix" : !info.canRender ? "Waiting for visuals"
             : info.exportInfo.current ? "Media up to date" : "Ready to render",
           stateClass: info.canRender && info.exportInfo.current ? "ready" : "needs",
-          detail: `${info.videoSlots.enabled ? `${info.videoSlots.ready}/${info.videoSlots.enabled} shot video slots filled. ` : "No shot video slots enabled. "}${info.exportInfo.hasLatest ? (info.exportInfo.current ? `Latest ${info.exportInfo.resolution} video in Media is up to date.` : "Project changed since last Media render.") : `Render final ${info.exportInfo.resolution} video to Media or export MP4 in browser.`}`,
+          detail: `${info.videoSlots.enabled ? `${info.videoSlots.ready}/${info.videoSlots.enabled} shot video slots filled. ` : "No shot video slots enabled. "}${info.model3dSlots.enabled ? `${info.model3dSlots.ready}/${info.model3dSlots.enabled} 3D object slots filled. ` : ""}${info.exportInfo.hasLatest ? (info.exportInfo.current ? `Latest ${info.exportInfo.resolution} video in Media is up to date.` : "Project changed since last Media render.") : `Render final ${info.exportInfo.resolution} video to Media or export MP4 in browser.`}`,
           actions: [
             info.videoSlots.planned > 0 ? h("button", {
               type: "button", class: "btn btn-small btn-primary",
@@ -955,6 +970,12 @@ export function createGenerationCenter({
               title: hasGpu ? "Generate all missing shot video slots with MiniMax H3" : NO_GPU,
               onclick: runAndKeep(() => generateVideos("missing")),
             }, `Generate ${plural(info.videoSlots.planned, "video")}`) : null,
+            info.model3dSlots.planned > 0 && generateModels3d ? h("button", {
+              type: "button", class: "btn btn-small btn-primary",
+              disabled: audioBusy || !hasGpu,
+              title: hasGpu ? "Generate clean-background images and 3D GLBs for all planned 3D object slots" : NO_GPU,
+              onclick: runAndKeep(() => generateModels3d("missing")),
+            }, `Generate ${plural(info.model3dSlots.planned, "3D object")}`) : null,
             info.canRender ? h("button", {
               type: "button", class: "btn btn-small",
               disabled: audioBusy,

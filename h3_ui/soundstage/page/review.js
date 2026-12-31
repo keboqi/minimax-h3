@@ -220,14 +220,17 @@ export function createReviewMode({
 
   async function fitSafeArea(issue) {
     const row = Number.isInteger(issue?.shot) ? rows()[issue.shot] : null;
-    if (!row?.video?.rect) {
-      toast("No video inset found on that shot.");
+    const isModel3d = issue?.slot_kind === "model3d" || (!row?.video?.rect && Boolean(row?.model3d?.rect));
+    const slotKey = isModel3d ? "model3d" : "video";
+    const slotRect = row?.[slotKey]?.rect;
+    if (!slotRect) {
+      toast(isModel3d ? "No 3D object inset found on that shot." : "No video inset found on that shot.");
       return;
     }
-    const fitted = fitRect(row.video.rect);
-    const ok = await editShot({index: row.index, video: {rect: fitted}});
+    const fitted = fitRect(slotRect);
+    const ok = await editShot({index: row.index, [slotKey]: {rect: fitted}});
     if (ok) {
-      toast(`Shot ${row.index + 1} fitted inside the safe band.`);
+      toast(`Shot ${row.index + 1} ${isModel3d ? "3D object" : "video"} fitted inside the safe band.`);
       await refresh();
     } else {
       toast("Could not save safe-area update.");

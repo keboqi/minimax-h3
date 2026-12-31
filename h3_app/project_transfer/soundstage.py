@@ -37,6 +37,7 @@ from .archive import (
 
 
 _SHOT_VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mov", ".m4v"})
+_SHOT_MODEL3D_EXTENSIONS = frozenset({".glb"})
 _VIRTUAL_HOST_THUMB_EXTS = (".webp", ".png", ".jpg")
 
 
@@ -110,6 +111,68 @@ def _rewrite_media_video_slots(plan_container: Any, promoted: dict[str, str]) ->
             video["origin"] = "project"
             video["media_file"] = promoted[raw_rel]
             video["state"] = "ready"
+            changed = True
+    return changed
+
+
+def _collect_media_shot_models3d(
+    plan_out: _ExportPlan,
+    payload: dict[str, Any],
+    plan_file: Path | None,
+    output_dir: Path,
+) -> dict[str, str]:
+    """Bundle any shot 3D object slots referencing Media Library .glb assets (origin='media')."""
+    base = output_dir.resolve()
+    plan_sources: list[Any] = [payload.get("visual_plan")]
+    if plan_file is not None and plan_file.is_file():
+        try:
+            plan_sources.append(json.loads(plan_file.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+
+    media_map: dict[str, str] = {}
+    used_names: set[str] = set()
+    for source in plan_sources:
+        for shot in _iter_plan_shots(source):
+            m3d = shot.get("model3d")
+            if not isinstance(m3d, dict) or m3d.get("origin") != "media":
+                continue
+            raw_rel = str(m3d.get("media_file") or "").strip()
+            if not raw_rel or raw_rel in media_map or ".." in Path(raw_rel).parts:
+                continue
+            try:
+                candidate = (base / raw_rel).resolve()
+            except OSError:
+                continue
+            if not candidate.is_relative_to(base):
+                continue
+            if candidate.suffix.lower() not in _SHOT_MODEL3D_EXTENSIONS or not candidate.is_file():
+                continue
+            stored = candidate.name
+            idx = 2
+            while stored in used_names:
+                stored = f"{candidate.stem}_{idx}{candidate.suffix.lower()}"
+                idx += 1
+            used_names.add(stored)
+            plan_out.add_file(candidate, f"media_models3d/{stored}")
+            media_map[raw_rel] = stored
+    return media_map
+
+
+def _rewrite_media_model3d_slots(plan_container: Any, promoted: dict[str, str]) -> bool:
+    """Rewrite bundled origin='media' 3D slots to project-owned GLBs so imported projects are self-contained."""
+    if not promoted:
+        return False
+    changed = False
+    for shot in _iter_plan_shots(plan_container):
+        m3d = shot.get("model3d")
+        if not isinstance(m3d, dict) or m3d.get("origin") != "media":
+            continue
+        raw_rel = str(m3d.get("media_file") or "").strip()
+        if raw_rel in promoted:
+            m3d["origin"] = "project"
+            m3d["media_file"] = promoted[raw_rel]
+            m3d["state"] = "ready"
             changed = True
     return changed
 
@@ -439,6 +502,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
         plan_out.add_dir(visuals.stills_dir(plan_audio, runtime.output_dir), "plan_stills")
 
     referenced_media_clips = _collect_media_shot_videos(plan_out, payload, active_plan_file, Path(runtime.output_dir))
+    referenced_media_models3d = _collect_media_shot_models3d(plan_out, payload, active_plan_file, Path(runtime.output_dir))
     referenced_virtual_hosts = _collect_referenced_virtual_hosts(
         plan_out, payload, runtime=runtime, voice_slots=SOUNDSTAGE_VOICE_SLOTS
     )
@@ -452,6 +516,8 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
     }
     if referenced_media_clips:
         project_record["referenced_media_clips"] = referenced_media_clips
+    if referenced_media_models3d:
+        project_record["referenced_media_models3d"] = referenced_media_models3d
     if referenced_virtual_hosts:
         project_record["referenced_virtual_hosts"] = referenced_virtual_hosts
     if illustrated_video_name is not None:
@@ -772,6 +838,42 @@ def _import_soundstage(
                     try:
                         plan_json = json.loads(staged_plan_file.read_text(encoding="utf-8"))
                         if _rewrite_media_video_slots(plan_json, promoted_clips):
+                            write_json_atomic(staged_plan_file, plan_json)
+                    except (OSError, ValueError):
+                        pass
+
+        media_models3d_manifest = data.get("referenced_media_models3d")
+        if isinstance(media_models3d_manifest, dict) and media_models3d_manifest and active_stills_dir is not None:
+            models_dir = _contained_path(output_dir, active_stills_dir / "models3d")
+            used_m3d_names = (
+                {p.name for p in models_dir.iterdir() if not _is_transient_fs_name(p.name)}
+                if models_dir.is_dir()
+                else set()
+            )
+            promoted_m3d: dict[str, str] = {}
+            for orig_rel, stored_name in media_models3d_manifest.items():
+                arc_entry = f"media_models3d/{stored_name}"
+                if not src.has_entry(arc_entry):
+                    continue
+                safe_name = _archive_filename(str(stored_name))
+                final_name = safe_name
+                if final_name in used_m3d_names:
+                    stem = Path(safe_name).stem
+                    suffix = Path(safe_name).suffix
+                    new_stem = _unique_name(
+                        stem, {Path(n).stem for n in used_m3d_names if Path(n).suffix == suffix}, style="stem"
+                    )
+                    final_name = f"{new_stem}{suffix}"
+                used_m3d_names.add(final_name)
+                target_glb = _contained_path(models_dir, models_dir / final_name)
+                src.stage_entry(tx, arc_entry, target_glb, allow_in_place=False)
+                promoted_m3d[str(orig_rel)] = final_name
+            if promoted_m3d:
+                _rewrite_media_model3d_slots(payload.get("visual_plan"), promoted_m3d)
+                if staged_plan_file is not None and staged_plan_file.is_file():
+                    try:
+                        plan_json = json.loads(staged_plan_file.read_text(encoding="utf-8"))
+                        if _rewrite_media_model3d_slots(plan_json, promoted_m3d):
                             write_json_atomic(staged_plan_file, plan_json)
                     except (OSError, ValueError):
                         pass

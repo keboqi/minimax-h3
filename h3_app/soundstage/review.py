@@ -877,6 +877,139 @@ def review_project(store: Any, runtime: Any, project_name: str) -> dict[str, Any
                         record_validate=False,
                     )
 
+            m3d = row.get("model3d")
+            if isinstance(m3d, dict) and m3d.get("enabled"):
+                rc = m3d.get("rect") or {}
+                wn = m3d.get("window") or {}
+                preset = str(rc.get("preset") or "")
+                y0 = float(rc.get("y") or 0.0)
+                y1 = y0 + float(rc.get("h") or 0.0)
+                is_full = preset == "full" or (float(rc.get("w") or 0.0) >= 90.0 and float(rc.get("h") or 0.0) >= 90.0)
+                if not is_full and (y0 < 9.5 or y1 > 65.0):
+                    add_issue(
+                        category="composition",
+                        severity="error",
+                        screen="illustrate",
+                        label=f"Shot {idx + 1} 3D object outside safe band",
+                        detail=(
+                            f"Shot {sid} non-full 3D object slot ({preset or 'custom'}) spans y={y0:.1f}..{y1:.1f}%, "
+                            f"violating the y=10%..64% Cinematic/RPG Box safe band."
+                        ),
+                        code="model3d_safe_band",
+                        shot=idx,
+                        shot_id=sid,
+                        time=shot_start,
+                        action="fit_safe_area",
+                        extra={"slot_kind": "model3d"},
+                    )
+                m_start = float(wn.get("start") or 0.0)
+                m_end = float(wn["end"]) if wn.get("end") is not None else shot_dur
+                if m_end is not None and m_end <= m_start:
+                    add_issue(
+                        category="video",
+                        severity="error",
+                        screen="illustrate",
+                        label=f"Shot {idx + 1} invalid 3D object window",
+                        detail=f"Shot {sid} 3D object window is invalid: start={m_start} >= end={m_end}.",
+                        code="model3d_invalid_window",
+                        shot=idx,
+                        shot_id=sid,
+                        time=shot_start,
+                        action="open_shot",
+                    )
+                if spoken_audio is not None and shot_dur is not None and m_end is not None and m_end > shot_dur + 0.25:
+                    add_issue(
+                        category="video",
+                        severity="warning",
+                        screen="illustrate",
+                        label=f"Shot {idx + 1} 3D object exceeds shot duration",
+                        detail=f"Shot {sid} 3D object window end ({m_end:.2f}s) exceeds spoken shot duration ({shot_dur:.2f}s).",
+                        code="model3d_window_exceeds_shot",
+                        shot=idx,
+                        shot_id=sid,
+                        time=shot_start,
+                        action="open_shot",
+                    )
+                if not str(m3d.get("description") or "").strip():
+                    add_issue(
+                        category="video",
+                        severity="warning",
+                        screen="illustrate",
+                        label=f"Shot {idx + 1} 3D object missing prompt",
+                        detail=(
+                            f"Shot {sid} enabled 3D object slot is missing a `description` prompt "
+                            "(used to generate its clean-background reference image before Kandinsky3D)."
+                        ),
+                        code="missing_model3d_prompt",
+                        shot=idx,
+                        shot_id=sid,
+                        time=shot_start,
+                        action="open_shot",
+                    )
+                if str(m3d.get("state") or "").strip().lower() == "ready":
+                    mf = str(m3d.get("media_file") or "").strip()
+                    origin = str(m3d.get("origin") or "project").strip().lower()
+                    if not mf:
+                        add_issue(
+                            category="video",
+                            severity="error",
+                            screen="illustrate",
+                            label=f"Shot {idx + 1} ready 3D object missing file",
+                            detail=f"Shot {sid} 3D object slot is state='ready' but has no media_file.",
+                            code="missing_model3d_media_file",
+                            shot=idx,
+                            shot_id=sid,
+                            time=shot_start,
+                            action="open_shot",
+                        )
+                    else:
+                        m_path = (runtime.output_dir / mf) if origin == "media" else (stills_folder / "models3d" / Path(mf).name)
+                        if not m_path.is_file() or m_path.stat().st_size == 0:
+                            add_issue(
+                                category="video",
+                                severity="error",
+                                screen="illustrate",
+                                label=f"Shot {idx + 1} 3D GLB file missing on disk",
+                                detail=f"Shot {sid} ready 3D GLB file is missing or empty on disk: {m_path}",
+                                code="missing_model3d_disk",
+                                shot=idx,
+                                shot_id=sid,
+                                time=shot_start,
+                                action="open_shot",
+                            )
+                        else:
+                            try:
+                                head = m_path.read_bytes()[:4]
+                            except OSError:
+                                head = b""
+                            if head != b"glTF":
+                                add_issue(
+                                    category="video",
+                                    severity="error",
+                                    screen="illustrate",
+                                    label=f"Shot {idx + 1} 3D file is not a valid GLB",
+                                    detail=f"Shot {sid} ready 3D file does not start with glTF binary header: {m_path}",
+                                    code="invalid_model3d_glb",
+                                    shot=idx,
+                                    shot_id=sid,
+                                    time=shot_start,
+                                    action="open_shot",
+                                )
+                else:
+                    add_issue(
+                        category="video",
+                        severity="warning",
+                        screen="illustrate",
+                        label=f"Shot {idx + 1} 3D object slot not generated",
+                        detail=f"Shot {sid} has an enabled 3D object slot that is still planned.",
+                        code="planned_model3d",
+                        shot=idx,
+                        shot_id=sid,
+                        time=shot_start,
+                        action="open_shot",
+                        record_validate=False,
+                    )
+
             if mode in ("motion", "hybrid"):
                 hf = row.get("hyperframe") or {}
                 if hf.get("custom") or hf.get("revision"):

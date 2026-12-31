@@ -24,6 +24,7 @@ export function impact(project, selected, onlyChanges) {
     locked: rows.length - mutable.length,
     images: mutable.filter(r => r.mode !== "motion" && (!onlyChanges || r.status !== "drawn")),
     videos: mutable.filter(r => r.video?.enabled && (!onlyChanges || r.video.state !== "ready" || !r.video_url || r.video_outdated)),
+    models3d: mutable.filter(r => r.model3d?.enabled && (!onlyChanges || r.model3d.state !== "ready" || !r.model3d_url)),
     dependents: mutable.filter(r => r.image && (!onlyChanges || r.status !== "drawn")),
   };
 }
@@ -258,6 +259,7 @@ export function createProduction({state, h, $, api, named, seek, player, playbac
     const locks = new Set(project().video.protected_shots);
     const changed = h("input",{type:"checkbox",checked:true,onchange:refresh});
     const isMissing = r=>r.video?.enabled && (r.video.state!=="ready" || !r.video_url || r.video_outdated);
+    const isMissing3d = r=>r.model3d?.enabled && (r.model3d.state!=="ready" || !r.model3d_url);
     const protect = async locked=>{
       const response = await videoCall("/project/video/protect",{ids:[...selected],locked});
       if (response) open("Assets");
@@ -265,20 +267,24 @@ export function createProduction({state, h, $, api, named, seek, player, playbac
     };
     function refresh() {
       const plan = impact(project(),selected,changed.checked);
-      summary.textContent = selected.size+" selected · "+plan.locked+" protected · "+plan.images.length+" stills · "+plan.videos.length+" videos. "+
+      summary.textContent = selected.size+" selected · "+plan.locked+" protected · "+plan.images.length+" stills · "+plan.videos.length+" videos"+
+        (plan.models3d.length ? " · "+plan.models3d.length+" 3D objects" : "")+". "+
         (plan.dependents.length ? "Recheck masks, depth and effects for shots "+plan.dependents.map(r=>r.index+1).join(", ")+" after drawing." : "Other shots stay unchanged.");
       const run = async kind=>{
         const targets=plan[kind].map(r=>r.index);
-        if (!confirm("Generate "+kind+" for shots "+targets.map(i=>i+1).join(", ")+"? Existing outputs for these slots may be replaced.")) return;
+        const label = kind === "models3d" ? "3D objects" : kind;
+        if (!confirm("Generate "+label+" for shots "+targets.map(i=>i+1).join(", ")+"? Existing outputs for these slots may be replaced.")) return;
         dialog.close();
         if (kind==="images") await drawImages(targets, plan.images.map(r=>r.shot_id));
+        else if (kind==="models3d") await videoCall("/project/video/slot-model3d/generate",{only:targets,shot_ids:plan.models3d.map(r=>r.shot_id),source_kind:"text"});
         else await videoCall("/project/video/slot-video/generate",{only:targets,shot_ids:plan.videos.map(r=>r.shot_id),enhance_prompt:project().video.enhance_video_prompt!==false,...writerService()});
       };
       const canDraw = state.boot.gpu || state.boot.video?.engines?.some(e=>e.id===project().video.engine && e.api) || project().video.engine==="gpt_image";
       actions.replaceChildren(group(button("Protect",()=>protect(true),busy() || !selected.size),
         button("Unlock",()=>protect(false),busy() || !selected.size),
         button("Draw selected",()=>run("images"),busy() || !plan.images.length || !canDraw,true),
-        button("Generate videos",()=>run("videos"),busy() || !plan.videos.length || !state.boot.gpu,true)));
+        button("Generate videos",()=>run("videos"),busy() || !plan.videos.length || !state.boot.gpu,true),
+        plan.models3d.length ? button("Generate 3D",()=>run("models3d"),busy() || !state.boot.gpu,true) : null));
     }
     const choose = predicate=>{
       selected = new Set(rows().filter(predicate).map(r=>r.shot_id));
@@ -292,11 +298,11 @@ export function createProduction({state, h, $, api, named, seek, player, playbac
       list.append(group(check,button("Shot "+(row.index+1),()=>go(row.index)),
         row.image?h("img",{src:row.image,loading:"lazy",alt:""}):null,
         h("span",{class:"pt-beat"},row.beat || row.prompt || id),
-        h("small",{},[locks.has(id)?"Protected":"",row.mode==="motion"?"HyperFrame":row.status,row.video_outdated?"Video outdated":isMissing(row)?"Video missing":row.video?.enabled?"Video ready":""].filter(Boolean).join(" · ")),
+        h("small",{},[locks.has(id)?"Protected":"",row.mode==="motion"?"HyperFrame":row.status,row.video_outdated?"Video outdated":isMissing(row)?"Video missing":row.video?.enabled?"Video ready":"",isMissing3d(row)?"3D missing":row.model3d?.enabled?"3D ready":""].filter(Boolean).join(" · ")),
         button("Stock",()=>open("Stock",row.index)),row.video?.enabled?button("Position",()=>open("Position",row.index)):null));
     }
     body.append(group(button("All",()=>choose(()=>true)),button("None",()=>choose(()=>false)),
-      button("Needs work",()=>choose(r=>r.status!=="drawn" || isMissing(r))),
+      button("Needs work",()=>choose(r=>r.status!=="drawn" || isMissing(r) || isMissing3d(r))),
       button("In range",()=>choose(r=>r.start<range().end && r.end>range().start),!project().result),
       label("Only missing or changed",changed)),summary,actions,list,
       hint("Protection skips still and video regeneration, including batch redraws. It does not block manual edits or replanning. Video generation requires GPU Studio."));
