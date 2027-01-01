@@ -1012,14 +1012,10 @@ class QwenForcedAlignerRunner:
             q_t = q_flat.view(bsz, max_len, cfg.num_attention_heads, cfg.head_dim).transpose(1, 2)
             k_t = k_flat.view(bsz, max_len, cfg.num_key_value_heads, cfg.head_dim).transpose(1, 2)
             v_t = v.view(bsz, max_len, cfg.num_key_value_heads, cfg.head_dim).transpose(1, 2)
-            if n_rep > 1:
-                k_t = k_t.repeat_interleave(n_rep, dim=1)
-                v_t = v_t.repeat_interleave(n_rep, dim=1)
-
-            if use_causal_flag:
-                attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, is_causal=True)
-            else:
-                attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=attn_mask, is_causal=False)
+            attn_out = F.scaled_dot_product_attention(
+                q_t, k_t, v_t, attn_mask=None if use_causal_flag else attn_mask,
+                is_causal=use_causal_flag, enable_gqa=n_rep > 1,
+            )
             attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, max_len, q_dim)
             hidden = residual + F.linear(attn_out, layer.o_w)
 

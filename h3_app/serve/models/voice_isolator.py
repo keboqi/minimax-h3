@@ -3,7 +3,7 @@
 Implements the 48 kHz band-split DualPathAttention + DualPathMamba voice isolator natively on PyTorch:
 - Reads embedded JSON architecture config from `.safetensors` metadata (exact upstream format)
   and streams weights via `PinnedBulkLoader`.
-- Plain-PyTorch selective state-space scan (with automatic `mamba_ssm` CUDA fast-path when present).
+- Float32 selective state-space scan with a Triton CUDA path and PyTorch fallback.
 - Exact complex mask + bounded residual per-band decoder and overlapping crossfade `enhance()`.
 - Serves `POST /v1/audio/separate` (`vocals` + optional `backing` residual WAV, or batched `clips`).
 - `<0.15s` pinned-RAM `/sleep` & `/wake_up`.
@@ -26,6 +26,7 @@ import torch.nn.functional as F
 
 from h3_app.serve.audio_io import decode_audio_bytes_mono, encode_pcm16_wav
 from h3_app.serve.io import PinnedBulkLoader
+from h3_app.serve.kernels.norm_rope import HAS_TRITON, can_use_triton, tl, triton
 from h3_app.serve.models._common import (
     offload_module_to_pinned_cpu as _offload_module_to_pinned_cpu,
     restore_module_to_device as _restore_module_to_device,
@@ -120,6 +121,67 @@ def _band_edges(cfg: VoiceIsolatorConfig) -> list[tuple[int, int]]:
     return edges
 
 
+if HAS_TRITON:
+    @triton.jit
+    def _fused_selective_scan_kernel(
+        u_ptr,
+        dt_ptr,
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        d_ptr,
+        z_ptr,
+        y_ptr,
+        su0,
+        su1,
+        sdt0,
+        sdt1,
+        sb0,
+        sb1,
+        sc0,
+        sc1,
+        sz0,
+        sz1,
+        sy0,
+        sy1,
+        frames,
+        channels,
+        HAS_Z: tl.constexpr,
+        D_STATE: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Register-resident float32 selective scan across all time steps without 4D intermediates."""
+        batch = tl.program_id(1)
+        c_offs = tl.program_id(0) * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c_offs < channels
+        n_offs = tl.arange(0, D_STATE)
+
+        a_cn = tl.load(a_ptr + c_offs[:, None] * D_STATE + n_offs[None, :], mask=c_mask[:, None], other=0.0).to(tl.float32)
+        d_c = tl.load(d_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        h = tl.zeros((BLOCK_C, D_STATE), dtype=tl.float32)
+
+        u_base = u_ptr + batch * su0
+        dt_base = dt_ptr + batch * sdt0
+        b_base = b_ptr + batch * sb0
+        c_base = c_ptr + batch * sc0
+        y_base = y_ptr + batch * sy0
+        z_base = z_ptr + batch * sz0
+
+        for t in range(frames):
+            u_t = tl.load(u_base + t * su1 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+            dt_t = tl.load(dt_base + t * sdt1 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+            b_t = tl.load(b_base + t * sb1 + n_offs).to(tl.float32)
+            c_t = tl.load(c_base + t * sc1 + n_offs).to(tl.float32)
+            decay = tl.math.exp(dt_t[:, None] * a_cn)
+            driven = (dt_t * u_t)[:, None] * b_t[None, :]
+            h = decay * h + driven
+            y_t = tl.sum(h * c_t[None, :], axis=1) + u_t * d_c
+            if HAS_Z:
+                z_t = tl.load(z_base + t * sz1 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                y_t = y_t * (z_t * tl.sigmoid(z_t))
+            tl.store(y_base + t * sy1 + c_offs, y_t, mask=c_mask)
+
+
 def _selective_scan(
     u: torch.Tensor,
     delta: torch.Tensor,
@@ -129,10 +191,59 @@ def _selective_scan(
     d: torch.Tensor,
     z: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    batch, frames, channels = u.shape
+    d_state = int(a.shape[-1])
+    if (
+        can_use_triton(u)
+        and not torch.is_grad_enabled()
+        and frames > 0
+        and channels > 0
+        and d_state in (1, 2, 4, 8, 16, 32, 64)
+    ):
+        u_in = u if u.stride(-1) == 1 else u.contiguous()
+        dt_in = delta if delta.stride(-1) == 1 else delta.contiguous()
+        a_in = a.float().contiguous()
+        b_in = b if b.stride(-1) == 1 else b.contiguous()
+        c_in = c if c.stride(-1) == 1 else c.contiguous()
+        d_in = d.float().contiguous()
+        has_z = z is not None
+        z_in = (z if z.stride(-1) == 1 else z.contiguous()) if z is not None else u_in
+        y = torch.empty((batch, frames, channels), dtype=torch.float32, device=u.device)
+        block_c = 32 if d_state >= 16 else 64
+        with torch.cuda.device(u.device):
+            _fused_selective_scan_kernel[(triton.cdiv(channels, block_c), batch)](
+                u_in,
+                dt_in,
+                a_in,
+                b_in,
+                c_in,
+                d_in,
+                z_in,
+                y,
+                u_in.stride(0),
+                u_in.stride(1),
+                dt_in.stride(0),
+                dt_in.stride(1),
+                b_in.stride(0),
+                b_in.stride(1),
+                c_in.stride(0),
+                c_in.stride(1),
+                z_in.stride(0),
+                z_in.stride(1),
+                y.stride(0),
+                y.stride(1),
+                frames,
+                channels,
+                HAS_Z=has_z,
+                D_STATE=d_state,
+                BLOCK_C=block_c,
+                enable_fp_fusion=False,
+            )
+        return y
+
     u, delta, b, c = u.float(), delta.float(), b.float(), c.float()
     a, d = a.float(), d.float()
-    batch, frames, channels = u.shape
-    h = u.new_zeros(batch, channels, a.shape[-1])
+    h = u.new_zeros(batch, channels, d_state)
     outputs: list[torch.Tensor] = []
     for start in range(0, frames, 64):
         stop = min(start + 64, frames)

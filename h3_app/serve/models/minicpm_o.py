@@ -60,12 +60,14 @@ from ..codecs.token2wav import (
 from ..cuda_graphs import DecodeGraphs
 from ..io import PinnedBulkLoader
 from ..kernels.moe import (
+    bf16_moe_forward,
     dequantize_nvfp4_reference,
     nvfp4_linear_forward,
     nvfp4_moe_forward,
     route_topk_renorm,
 )
 from ..kernels.norm_rope import (
+    HAS_TRITON,
     apply_mrope_3d,
     apply_neox_rope,
     build_rope_cache,
@@ -1302,9 +1304,14 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         conv_dim = 2 * self.lin_key_heads * self.lin_head_dim + self.lin_val_heads * self.lin_head_dim
         self._gdn_mixed_buf = torch.empty((1, conv_dim), dtype=dt, device=dev)
         self._gdn_raw_out_buf = torch.empty((1, self.lin_val_heads, self.lin_head_dim), dtype=torch.float32, device=dev)
-        first_moe = next((lw for lw in self.layers if lw.is_moe and lw.experts_w13_packed is not None), None)
-        if first_moe is not None and first_moe.experts_w13_packed is not None:
-            moe_inter = int(first_moe.experts_w13_packed.shape[1]) // 2
+        first_moe = next(
+            (lw for lw in self.layers if lw.is_moe and (lw.experts_w13_packed is not None or lw.experts_gate_up is not None)),
+            None,
+        )
+        if first_moe is not None:
+            w13 = first_moe.experts_w13_packed if first_moe.experts_w13_packed is not None else first_moe.experts_gate_up
+            assert w13 is not None
+            moe_inter = int(w13.shape[1]) // 2
             self._moe_act_buf = torch.empty((self.moe_topk, moe_inter), dtype=torch.float32, device=dev)
             self._moe_yr_buf = torch.empty((self.moe_topk, self.hidden_size), dtype=torch.float32, device=dev)
         else:
@@ -1316,6 +1323,24 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
         self._dec_seq = torch.empty((1,), dtype=torch.int32, device=dev)
         self._dec_rope = torch.empty((1,), dtype=torch.int32, device=dev)
 
+    def _moe_graph_safe(self) -> bool:
+        for lw in self.layers:
+            if not lw.is_moe:
+                continue
+            if not HAS_TRITON:
+                return False
+            if lw.experts_w13_packed is not None:
+                inter = int(lw.experts_w13_packed.shape[1]) // 2
+                if self.hidden_size % 128 != 0 or inter % 128 != 0:
+                    return False
+            elif lw.experts_gate_up is not None:
+                inter = int(lw.experts_gate_up.shape[1]) // 2
+                if self.hidden_size % 64 != 0 or inter % 64 != 0:
+                    return False
+            else:
+                return False
+        return True
+
     def _can_capture_graphs(self) -> bool:
         return bool(
             self._capture_graphs_enabled
@@ -1323,6 +1348,7 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
             and self._dec_x is not None
             and self.kv_pool.scratch_slot == self.max_streams
             and supports_paged_decode_graph(self.device, self.head_dim, self.num_heads, self.num_kv_heads)
+            and self._moe_graph_safe()
         )
 
     @torch.inference_mode()
@@ -1407,15 +1433,12 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
             if start:
                 k, v = gather_paged_kv(kp, vp, pages, start + n)
                 mask = torch.arange(start + n, device=self.device)[None, :] <= positions[:, None]
-            if self.num_heads != self.num_kv_heads:
-                repeats = self.num_heads // self.num_kv_heads
-                k = k.repeat_interleave(repeats, dim=1)
-                v = v.repeat_interleave(repeats, dim=1)
             out = (
                 F.scaled_dot_product_attention(
                     *(t.transpose(0, 1).unsqueeze(0) for t in (q, k, v)),
                     attn_mask=mask,
                     is_causal=(start == 0),
+                    enable_gqa=(self.num_heads != self.num_kv_heads),
                 )
                 .squeeze(0)
                 .transpose(0, 1)
@@ -1460,15 +1483,19 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
             )
         else:
             assert lw.experts_gate_up is not None and lw.experts_down is not None
-            rows, hidden = u.shape
-            out = torch.zeros((rows, hidden), dtype=torch.float32, device=u.device)
-            for e in torch.unique(topk_ids).tolist():
-                mask = topk_ids == int(e)
-                tok_idx, k_idx = mask.nonzero(as_tuple=True)
-                gu = F.linear(u[tok_idx], lw.experts_gate_up[e])
-                y = F.linear(fused_silu_mul(gu), lw.experts_down[e]).float()
-                out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
-            routed = out.to(u.dtype)
+            use_ws = self._moe_act_buf is not None and int(u.shape[0]) == 1
+            routed = bf16_moe_forward(
+                u,
+                topk_ids,
+                topk_weights,
+                lw.experts_gate_up,
+                lw.experts_down,
+                interleaved=False,
+                gate_first=True,
+                round_act_dtype=torch.bfloat16,
+                act_buf=(self._moe_act_buf if use_ws else None),
+                yr_buf=(self._moe_yr_buf if use_ws else None),
+            )
 
         if lw.sh_gate_up_w is not None:
             sh_act = fused_silu_mul(F.linear(u, lw.sh_gate_up_w))
@@ -1739,8 +1766,8 @@ class _MiniCPMQwen35Backbone(Qwen35Backbone):
                     lw.experts_w2_scale = torch.stack(d_s, dim=0).contiguous()
                     lw.experts_w2_global = torch.stack(d_g, dim=0).contiguous()
                 elif f"{lp}.mlp.experts.gate_up_proj" in raw:
-                    lw.experts_gate_up = raw.pop(f"{lp}.mlp.experts.gate_up_proj").to(device=device, dtype=dtype)
-                    lw.experts_down = raw.pop(f"{lp}.mlp.experts.down_proj").to(device=device, dtype=dtype)
+                    lw.experts_gate_up = raw.pop(f"{lp}.mlp.experts.gate_up_proj").to(device=device, dtype=dtype).contiguous()
+                    lw.experts_down = raw.pop(f"{lp}.mlp.experts.down_proj").to(device=device, dtype=dtype).contiguous()
                 else:
                     gu_list, dn_list = [], []
                     for ei in range(num_ex):

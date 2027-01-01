@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -33,12 +34,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from h3_app.serve.audio_io import decode_audio_to_mono_16k
+from h3_app.serve.cuda_graphs import TokenGraphs
+from h3_app.serve.kernels.moe import unpack_nvfp4_matrix
+from h3_app.serve.kernels.paged_attn import supports_paged_decode_graph
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
     apply_neox_rope,
     apply_partial_rope,
     build_rope_cache,
-    dequantize_nvfp4_reference,
     mamba2_ssd_prefill,
     mamba2_ssm_decode_step,
     nvfp4_relu2_moe_forward,
@@ -295,7 +298,7 @@ class _QuantLinear:
             return F.linear(x, w, self.bias.to(x.dtype) if self.bias is not None else None)
         # NVFP4 W4A16 unpack on the fly
         assert self.weight_scale is not None and self.weight_scale_2 is not None
-        w = dequantize_nvfp4_reference(
+        w = unpack_nvfp4_matrix(
             self.weight,
             self.weight_scale,
             self.weight_scale_2,
@@ -1019,7 +1022,9 @@ class NemotronTranscribeRunner:
         dtype: torch.dtype,
         ctc_head: Optional[_CTCATimestampHead] = None,
         model_id: str = DEFAULT_NEMOTRON_TRANSCRIBE_MODEL_ID,
+        capture_graphs: bool = True,
     ) -> None:
+        self._capture_graphs_enabled = capture_graphs
         self.cfg = cfg
         self.model_id = model_id
         self.device = device
@@ -1067,6 +1072,25 @@ class NemotronTranscribeRunner:
         self._sleeping = False
         self._active_requests = 0
         self._total_transcriptions = 0
+        self._graphs = TokenGraphs(self.kv_pool, position_dtype=torch.int32)
+
+    def _capture_decoder(self) -> None:
+        if not self._capture_graphs_enabled:
+            return
+        cfg = self.cfg
+        if not supports_paged_decode_graph(self.device, cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads):
+            return
+        # The unpacked expert path iterates over data-dependent host indices.
+        if any(isinstance(layer, _MoELayerWeights) and layer.up_packed is None for layer in self.layers):
+            return
+        try:
+            self._graphs.capture_tokens((1,), lambda _: self._decode_forward)
+        except RuntimeError:
+            logging.getLogger(__name__).warning("Using eager Nemotron transcription", exc_info=True)
+        finally:
+            # Graph warmups must not become part of the first transcript.
+            for state in self._mamba_conv_states + self._mamba_ssm_states:
+                state.zero_()
 
     def _alloc_mamba_states(self, device: torch.device) -> None:
         self._mamba_conv_states = [
@@ -1161,6 +1185,7 @@ class NemotronTranscribeRunner:
         with self._lock:
             if self._sleeping:
                 return
+            self._graphs.clear()
             offload_tensor_refs_to_pinned_cpu(self.weight_refs(), self.device)
             self.kv_pool.drop_all()
             self._mamba_conv_states.clear()
@@ -1176,12 +1201,14 @@ class NemotronTranscribeRunner:
             restore_tensor_refs_to_device(self.weight_refs(), self.device)
             self.kv_pool.restore_initial(self.device)
             self._alloc_mamba_states(self.device)
+            self._capture_decoder()
             cuda_sync(self.device)
             with self._state_lock:
                 self._sleeping = False
 
     def stop(self) -> None:
         with self._lock:
+            self._graphs.clear()
             self.kv_pool.drop_all()
             self._mamba_conv_states.clear()
             self._mamba_ssm_states.clear()
@@ -1199,6 +1226,7 @@ class NemotronTranscribeRunner:
         model_id: str = DEFAULT_NEMOTRON_TRANSCRIBE_MODEL_ID,
         device: torch.device | str = "cuda:0",
         dtype: torch.dtype | None = None,
+        capture_graphs: bool = True,
         stamp: Callable[[str], None] = lambda _m: None,
     ) -> "NemotronTranscribeRunner":
         dev = torch.device(device)
@@ -1518,7 +1546,7 @@ class NemotronTranscribeRunner:
                 raise ValueError(f"Unsupported Nemotron-H layer block type: {btype!r}")
         tensors.clear()
 
-        return cls(
+        runner = cls(
             cfg,
             perception=perception,
             embed_tokens_w=embed_tokens_w,
@@ -1531,7 +1559,10 @@ class NemotronTranscribeRunner:
             dtype=dt,
             ctc_head=ctc_head,
             model_id=model_id,
+            capture_graphs=capture_graphs,
         )
+        runner._capture_decoder()
+        return runner
 
     # ------------------------------------------------------------------
     # Backbone Forward (Prefill + Decode)
@@ -1669,20 +1700,20 @@ class NemotronTranscribeRunner:
 
     @torch.inference_mode()
     def _decode_step(self, token_id: int, pos: int, slot: int = 0) -> torch.Tensor:
+        if self.num_attn_layers > 0:
+            self.kv_pool.require_slot_tokens(slot, pos + 1)
+        return self._graphs.run([token_id], [slot], [pos], [pos + 1], self._decode_forward)[0]
+
+    def _decode_forward(
+        self, tok_t: torch.Tensor, active_slots: torch.Tensor, positions: torch.Tensor, seq_lens: torch.Tensor,
+    ) -> torch.Tensor:
         hq = self.cfg.num_attention_heads
         hk = self.cfg.num_key_value_heads
         hd = self.cfg.head_dim
         d_inner = self.cfg.mamba_d_inner
         conv_dim = self._conv_dim
 
-        if self.num_attn_layers > 0:
-            self.kv_pool.require_slot_tokens(slot, pos + 1)
-        tok_t = torch.tensor([token_id], dtype=torch.long, device=self.device)
         h = F.embedding(tok_t, self.embed_tokens_w)  # [1, H]
-        active_slots = torch.tensor([slot], dtype=torch.int32, device=self.device)
-        positions = torch.tensor([pos], dtype=torch.int32, device=self.device)
-        pos_long = torch.tensor([pos], dtype=torch.long, device=self.device)
-        seq_lens = torch.tensor([pos + 1], dtype=torch.int32, device=self.device)
 
         for layer in self.layers:
             normed = qwen3_rms_norm(h, layer.norm_w, self.cfg.norm_eps)
@@ -1740,7 +1771,7 @@ class NemotronTranscribeRunner:
                 h = h + layer.o_proj.forward(attn)
 
         last_h = qwen3_rms_norm(h, self.final_norm_w, self.cfg.norm_eps)
-        return F.linear(last_h, self.lm_head_w).squeeze(0).float()
+        return F.linear(last_h, self.lm_head_w).float()
 
     # ------------------------------------------------------------------
     # Transcription API

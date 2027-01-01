@@ -3,7 +3,7 @@
 import asyncio
 import threading
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from h3_app.serve.execution import run_leased_call, sse_from_sync_iter, stream_response
 from h3_app.serve.memory import ModelSupervisor
@@ -17,6 +17,50 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def wait_for_event(self, event):
         self.assertTrue(await asyncio.to_thread(event.wait, 3))
+
+    async def test_nonstream_load_and_generation_share_one_executor_turn(self):
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "run_in_executor", wraps=loop.run_in_executor) as submit:
+            response = await run_leased_call(self.supervisor, None, "model", lambda *_: {"text": "ok"})
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(response.body, b'{"text":"ok"}')
+        self.assertFalse(self.supervisor.is_model_busy("model"))
+
+    async def test_stream_fallback_and_nonstream_preserve_binary_and_errors(self):
+        for stream in (None, lambda lease: None):
+            response = await run_leased_call(
+                self.supervisor, None, "model", lambda *_: bytearray(b"pcm"),
+                binary_media_type="audio/pcm", stream=stream,
+            )
+            self.assertEqual((response.body, response.media_type), (b"pcm", "audio/pcm"))
+            missing = await run_leased_call(self.supervisor, None, "missing", Mock(), stream=stream)
+            self.assertEqual(missing.status_code, 404)
+            failed = await run_leased_call(
+                self.supervisor, None, "model", Mock(side_effect=KeyError("output")), stream=stream,
+            )
+            self.assertEqual(failed.status_code, 500)
+            self.assertFalse(self.supervisor.is_model_busy("model"))
+
+    async def test_disconnect_during_load_skips_generation(self):
+        entered = threading.Event()
+        disconnected = threading.Event()
+
+        def load():
+            entered.set()
+            self.assertTrue(disconnected.wait(3))
+            return self.runner
+
+        async def disconnect():
+            await self.wait_for_event(entered)
+            disconnected.set()
+            return True
+
+        self.supervisor.register_factory("cold", load)
+        invoke = Mock()
+        response = await run_leased_call(self.supervisor, Mock(is_disconnected=disconnect), "cold", invoke)
+        self.assertEqual(response.status_code, 499)
+        invoke.assert_not_called()
+        self.assertFalse(self.supervisor.is_model_busy("cold"))
 
     async def test_disconnect_signals_worker_and_returns_499(self):
         request = Mock(is_disconnected=AsyncMock(return_value=True))

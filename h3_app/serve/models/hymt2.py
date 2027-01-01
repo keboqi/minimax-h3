@@ -38,10 +38,10 @@ from h3_app.serve.kernels import (
     fused_silu_mul,
     paged_gqa_decode,
     paged_kv_write_decode,
-    paged_kv_write_prefill,
     qwen3_rms_norm,
     sample_top_k_top_p_gpu,
 )
+from h3_app.serve.kernels.paged_attn import prefill_indices
 from h3_app.serve.cuda_graphs import TokenForward, TokenGraphs, bucket_sizes
 from h3_app.serve.sched.continuous import ContinuousBatchScheduler
 from h3_app.serve.memory import (
@@ -483,7 +483,7 @@ class HyMT2ModelRunner:
         id_t = torch.tensor(token_ids, dtype=torch.long, device=self.device)
         hidden = F.embedding(id_t, self.embed_tokens_w)  # `[L, H]`
         positions = torch.arange(seq_len, dtype=torch.long, device=self.device)
-        slot_pages = self.kv_pool.block_table[slot]
+        indices = prefill_indices(self.kv_pool.block_table[slot], positions)
 
         q_dim = cfg.num_attention_heads * cfg.head_dim
         kv_dim = cfg.num_key_value_heads * cfg.head_dim
@@ -505,22 +505,15 @@ class HyMT2ModelRunner:
             if layer.k_norm_w is not None:
                 k = qwen3_rms_norm(k, layer.k_norm_w, cfg.rms_norm_eps)
 
-            paged_kv_write_prefill(
-                self.kv_pool.k_pool[layer_idx],
-                self.kv_pool.v_pool[layer_idx],
-                k,
-                v,
-                slot_pages,
-                start_pos=0,
-            )
+            self.kv_pool.k_pool[layer_idx][indices] = k
+            self.kv_pool.v_pool[layer_idx][indices] = v
 
             q_t = q.transpose(0, 1).unsqueeze(0)  # `[1, Hq, L, D]`
             k_t = k.transpose(0, 1).unsqueeze(0)
             v_t = v.transpose(0, 1).unsqueeze(0)
-            if n_rep > 1:
-                k_t = k_t.repeat_interleave(n_rep, dim=1)
-                v_t = v_t.repeat_interleave(n_rep, dim=1)
-            attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, is_causal=True)
+            attn_out = F.scaled_dot_product_attention(
+                q_t, k_t, v_t, is_causal=True, enable_gqa=n_rep > 1,
+            )
             attn_out = attn_out.squeeze(0).transpose(0, 1).contiguous().view(seq_len, q_dim)
             hidden = residual + F.linear(attn_out, layer.o_w)
 
@@ -629,11 +622,12 @@ class HyMT2ModelRunner:
         has_rep = any(s.req.repetition_penalty > 1.0 and s.seen_tokens for s in streams)
         if has_rep:
             max_seen = max(len(s.seen_tokens) for s in streams)
-            rec = torch.full((bsz, max_seen), -1, dtype=torch.long, device=self.device)
-            pens = torch.tensor([float(s.req.repetition_penalty) for s in streams], dtype=torch.float32, device=self.device)
-            for bi, st in enumerate(streams):
-                if st.seen_tokens:
-                    rec[bi, : len(st.seen_tokens)] = torch.tensor(st.seen_tokens, dtype=torch.long, device=self.device)
+            # Transfer all histories together instead of synchronizing CUDA per row.
+            rows = [s.seen_tokens + [-1] * (max_seen - len(s.seen_tokens)) for s in streams]
+            rec = torch.tensor(rows, dtype=torch.long, device="cpu").to(self.device, non_blocking=True)
+            pens = torch.tensor(
+                [s.req.repetition_penalty for s in streams], dtype=torch.float32, device="cpu",
+            ).to(self.device, non_blocking=True)
             logits = apply_audio_codebook_rep_penalty(logits, rec, pens)
 
         if all(s.req.temperature <= 0.0 for s in streams):

@@ -804,8 +804,13 @@ class S2ProModelRunner:
         cfg = self.cfg
 
         head_w = self.embed_tokens_w if self.lm_head_w is None else self.lm_head_w
-        logits = F.linear(last_hidden, head_w)
-        biased_logits = (logits + self.semantic_bias).to(torch.bfloat16).to(torch.float32)
+        # Only EOS and semantic rows have finite bias. Keep the original vocabulary
+        # layout for history indexing and topk tie breaking, but skip the text GEMV
+        # and run top-k only over the [start:end] active span.
+        start = min(cfg.eos_token_id, cfg.semantic_start_token_id)
+        end = max(cfg.eos_token_id, cfg.semantic_end_token_id) + 1
+        span = end - start
+        logits = F.linear(last_hidden, head_w[start:end])
 
         count = ws.prev_token_count[rows]
         idx_base = (count.unsqueeze(1) - self.ras_range.unsqueeze(0)).clamp(min=0)
@@ -818,14 +823,29 @@ class S2ProModelRunner:
         top_p = torch.where(use_ras, ws.ras_top_p[rows], ws.top_p[rows]).unsqueeze(1)
 
         prev = ws.prev_tokens[rows]
-        scores = torch.gather(biased_logits, dim=-1, index=prev)
         rep_pen = ws.rep_penalty[rows].unsqueeze(1)
-        penalized = torch.where(scores < 0.0, scores * rep_pen, scores / rep_pen)
         valid_mask = self.rep_positions.unsqueeze(0) < count.unsqueeze(1)
-        scores = torch.where(valid_mask, penalized, scores)
-        biased_logits.scatter_(dim=-1, index=prev, src=scores)
-
-        top_k_logits, top_k_indices = torch.topk(biased_logits, S2PRO_GRAPH_TOP_K, dim=-1)
+        if span >= S2PRO_GRAPH_TOP_K:
+            # Extra sentinel column absorbs out-of-range / inactive history indices
+            # so scatter_ never collides with valid indices inside [0, span).
+            sub_logits = torch.full((bsz, span + 1), -float("inf"), dtype=torch.float32, device=last_hidden.device)
+            sub_logits[:, :span] = (logits + self.semantic_bias[start:end]).to(torch.bfloat16)
+            in_span = valid_mask & (prev >= start) & (prev < end)
+            prev_rel = torch.where(in_span, prev - start, span)
+            scores = torch.gather(sub_logits, dim=-1, index=prev_rel)
+            penalized = torch.where(scores < 0.0, scores * rep_pen, scores / rep_pen)
+            scores = torch.where(in_span, penalized, scores)
+            sub_logits.scatter_(dim=-1, index=prev_rel, src=scores)
+            top_k_logits, top_k_indices = torch.topk(sub_logits[:, :span], S2PRO_GRAPH_TOP_K, dim=-1)
+            top_k_indices = top_k_indices + start
+        else:
+            biased_logits = self.semantic_bias.expand(bsz, -1).float()
+            biased_logits[:, start:end] = (logits + self.semantic_bias[start:end]).to(torch.bfloat16)
+            scores = torch.gather(biased_logits, dim=-1, index=prev)
+            penalized = torch.where(scores < 0.0, scores * rep_pen, scores / rep_pen)
+            scores = torch.where(valid_mask, penalized, scores)
+            biased_logits.scatter_(dim=-1, index=prev, src=scores)
+            top_k_logits, top_k_indices = torch.topk(biased_logits, S2PRO_GRAPH_TOP_K, dim=-1)
         effective_k = torch.where(
             ws.top_k[rows] > 0,
             ws.top_k[rows].clamp(max=S2PRO_GRAPH_TOP_K),

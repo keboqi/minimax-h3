@@ -22,6 +22,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+import weakref
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -47,6 +48,7 @@ from h3_app.serve.models.qwen_asr import (
     split_audio_into_chunks,
 )
 from h3_app.serve.registry import (
+    MODEL_KINDS,
     ModelSpec,
     default_estimated_footprint_mib,
     effective_spec_signature,
@@ -327,6 +329,27 @@ def _build_synthetic_qwen_asr_checkpoint(root: Path, *, seed: int = 11) -> Path:
 
 
 class TestQwenASRH3Serve(unittest.TestCase):
+    def test_asr_decoder_preserves_added_language_separator(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = _build_synthetic_qwen_asr_checkpoint(Path(td) / "asr")
+            (folder / "vocab.json").write_text('{"a": 0}', encoding="utf-8")
+            (folder / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+            (folder / "tokenizer_config.json").write_text(json.dumps({
+                "added_tokens_decoder": {
+                    "2": {"content": "<|end|>", "special": True},
+                    "1": {"content": "<asr_text>", "special": False},
+                    "3": {"content": "<extra>", "special": False},
+                },
+            }), encoding="utf-8")
+            runner = QwenASRModelRunner.load(
+                folder, device="cpu", max_streams=1, max_context_tokens=512, initial_kv_pages=16,
+                start_worker=False,
+            )
+            self.addCleanup(runner.stop)
+            self.assertEqual(runner.decode_fn([1, 0]), "<asr_text>a")
+            self.assertEqual(runner.encode_fn("<asr_text><|end|><extra>"), [1, 2, 3])
+            self.assertEqual(runner.decode_fn([1, 2, 3]), "<asr_text><extra>")
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_direct_cuda_load_without_triton_uses_eager_decode(self) -> None:
         from unittest.mock import patch
@@ -414,6 +437,20 @@ class TestQwenASRH3Serve(unittest.TestCase):
             self.assertEqual(r_clips.status_code, 200, r_clips.text)
             self.assertEqual(len(r_clips.json()["clips"]), 2)
 
+            with patch.object(runner._scheduler, "submit_many", wraps=runner._scheduler.submit_many) as submit:
+                result = runner.transcribe_http(clips=[
+                    {"audio_bytes": wav_bytes, "prompt": "first", "max_new_tokens": 2},
+                    {"audio_bytes": wav_bytes, "prompt": "second", "max_new_tokens": 3},
+                    {},
+                    {"audio_bytes": wav_bytes, "temperature": 0.7, "max_new_tokens": 1},
+                    {"audio_bytes": wav_bytes, "max_new_tokens": 1},
+                ])
+            groups = [call.args[0] for call in submit.call_args_list]
+            self.assertEqual([len(group) for group in groups], [2, 1, 1])
+            self.assertEqual([(r.context, r.max_new_tokens) for r in groups[0]], [("first", 2), ("second", 3)])
+            self.assertEqual(result["clips"][2], {"text": "", "language": ""})
+            self.assertEqual(result["text"], "\n".join(c["text"] for c in result["clips"] if c["text"]))
+
             # Sleep -> Wake parity
             self.assertEqual(client.post("/sleep").status_code, 200)
             self.assertTrue(runner.is_sleeping)
@@ -497,6 +534,57 @@ def _build_synthetic_cohere_checkpoint(root: Path) -> Path:
 
 
 class TestCohereTranscribeH3Serve(unittest.TestCase):
+    def test_registry_disables_lazy_graph_even_after_wake(self) -> None:
+        from tokenizers import Tokenizer, models
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = _build_synthetic_cohere_checkpoint(Path(td) / "cohere")
+            Tokenizer(models.WordLevel({"a": 0})).save(str(ckpt / "tokenizer.json"))
+            spec = ModelSpec(model_id="cohere", kind="cohere_transcribe", model_path=ckpt)
+            runner = MODEL_KINDS[spec.kind].load_runner(ModelSupervisor("cpu"), spec, None, False, lambda _: None)
+            self.addCleanup(runner.stop)
+            runner.sleep()
+            runner.wake_up()
+            with (
+                patch.object(runner, "device", torch.device("cuda")),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(runner, "_build_decoder_graph") as build,
+            ):
+                self.assertIsNone(runner._ensure_decoder_graph())
+                build.assert_not_called()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_decoder_cache_oom_resumes_eager_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = _build_synthetic_cohere_checkpoint(Path(td) / "cohere")
+            runner = CohereTranscribeRunner.load(
+                ckpt, device="cuda", dtype=torch.float32, capture_graphs=False,
+                encode_fn=lambda _: [5], decode_fn=lambda _: "", token_to_id_fn=lambda _: 5,
+            )
+            self.addCleanup(runner.stop)
+            feats, mask = runner._extract_features([torch.zeros(16000)])
+            expected = runner._generate_batch(feats, mask, [5, 6], max_new_tokens=4, return_alignment=False)
+            runner._capture_graphs_enabled = True
+            zeros = torch.zeros
+            caches = []
+
+            def fail_value_cache(size, *args, **kwargs):
+                if size == (1, 1, 1152, 8):
+                    if len(caches) == runner.cfg.dec_num_layers:
+                        raise torch.cuda.OutOfMemoryError("simulated cache allocation failure")
+                    cache = zeros(size, *args, **kwargs)
+                    caches.append(weakref.ref(cache))
+                    return cache
+                return zeros(size, *args, **kwargs)
+
+            with patch.object(torch, "zeros", fail_value_cache):
+                actual = runner._generate_batch(feats, mask, [5, 6], max_new_tokens=4, return_alignment=False)
+            self.assertEqual(len(caches), runner.cfg.dec_num_layers)
+            self.assertTrue(all(ref() is None for ref in caches))
+            self.assertEqual(actual, expected)
+            self.assertIsNone(runner._dec_graph)
+            self.assertIsNone(runner._dec_graph_state)
+
     def test_word_boundary_dp(self) -> None:
         starts = np.full(100, -2.0, dtype=np.float64)
         ends = np.full(100, -2.0, dtype=np.float64)

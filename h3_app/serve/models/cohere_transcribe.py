@@ -453,9 +453,9 @@ class _DecoderSelfAttention(nn.Module):
             k = torch.cat((past_kv[0], k), dim=2)
             v = torch.cat((past_kv[1], v), dim=2)
         new_kv = (k, v)
-        k_exp = k.repeat_interleave(self.repeat_kv, dim=1) if self.repeat_kv > 1 else k
-        v_exp = v.repeat_interleave(self.repeat_kv, dim=1) if self.repeat_kv > 1 else v
-        out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=(t > 1 and past_kv is None))
+        out = F.scaled_dot_product_attention(
+            q, k, v, is_causal=(t > 1 and past_kv is None), enable_gqa=self.repeat_kv > 1,
+        )
         return self.o_proj(out.transpose(1, 2).contiguous().view(b, t, -1)), new_kv
 
 
@@ -875,7 +875,9 @@ class CohereTranscribeRunner:
         dtype: torch.dtype | None = None,
         model_id: str = DEFAULT_COHERE_TRANSCRIBE_MODEL_ID,
         max_batch_size: int = 8,
+        capture_graphs: bool = True,
     ) -> None:
+        self._capture_graphs_enabled = capture_graphs
         self.cfg = cfg
         self.module = module
         self.encode_fn = encode_fn
@@ -896,6 +898,8 @@ class CohereTranscribeRunner:
         self._mel_filters: torch.Tensor | None = None
         self._hann_window: torch.Tensor | None = None
         self._init_fe_buffers(self.device)
+        self._dec_graph: torch.cuda.CUDAGraph | None = None
+        self._dec_graph_state: dict[str, Any] | None = None
 
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -945,6 +949,7 @@ class CohereTranscribeRunner:
                     raise RuntimeError("Cannot sleep CohereTranscribeRunner while requests are active")
             self._mel_filters = None
             self._hann_window = None
+            self._clear_decoder_graph()
             _offload_module_to_pinned_cpu(self.module, self.device)
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -968,6 +973,7 @@ class CohereTranscribeRunner:
         with self._lock:
             self._mel_filters = None
             self._hann_window = None
+            self._clear_decoder_graph()
             self.module = None  # type: ignore[assignment]
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -981,6 +987,7 @@ class CohereTranscribeRunner:
         device: torch.device | str = "cuda:0",
         dtype: torch.dtype | None = None,
         max_batch_size: int = 8,
+        capture_graphs: bool = True,
         encode_fn: Callable[[str], list[int]] | None = None,
         decode_fn: Callable[[list[int]], str] | None = None,
         token_to_id_fn: Callable[[str], int | None] | None = None,
@@ -1064,6 +1071,7 @@ class CohereTranscribeRunner:
             dtype=prec,
             model_id=model_id,
             max_batch_size=max_batch_size,
+            capture_graphs=capture_graphs,
         )
 
     # ------------------------------------------------------------------
@@ -1261,6 +1269,124 @@ class CohereTranscribeRunner:
                     ]
         return [{"text": w, "timestamp": (round(st, 2), round(en, 2))} for w, st, en in timed]
 
+    def _clear_decoder_graph(self) -> None:
+        self._dec_graph = None
+        self._dec_graph_state = None
+
+    def _ensure_decoder_graph(self, max_dec: int = 1152, max_enc: int = 512) -> dict[str, Any] | None:
+        if not self._capture_graphs_enabled or self.device.type != "cuda" or not torch.cuda.is_available():
+            return None
+        if self._dec_graph is not None and self._dec_graph_state is not None:
+            if self._dec_graph_state["max_dec"] >= max_dec and self._dec_graph_state["max_enc"] >= max_enc:
+                return self._dec_graph_state
+        self._clear_decoder_graph()
+        try:
+            return self._build_decoder_graph(max_dec, max_enc)
+        except torch.cuda.OutOfMemoryError:
+            # Release partially allocated caches before resuming eager decode.
+            self._clear_decoder_graph()
+            return None
+
+    def _build_decoder_graph(self, max_dec: int, max_enc: int) -> dict[str, Any] | None:
+        cfg = self.cfg
+        dec = self.module.model.decoder
+        n_layers = len(dec.layers)
+        dev = self.device
+        dt = self.dtype
+        eff_dec = max(max_dec, 1152)
+        eff_enc = max(max_enc, 512)
+        pos_arange = torch.arange(eff_dec, dtype=torch.long, device=dev)
+        cos_tbl, sin_tbl = _compute_cos_sin(dec._inv_freq, pos_arange.unsqueeze(0), dt)
+        # [eff_dec, D]
+        cos_tbl = cos_tbl[0, 0].contiguous()
+        sin_tbl = sin_tbl[0, 0].contiguous()
+        k_caches = [
+            torch.zeros((1, cfg.dec_num_kv_heads, eff_dec, cfg.dec_head_dim), dtype=dt, device=dev)
+            for _ in range(n_layers)
+        ]
+        v_caches = [
+            torch.zeros((1, cfg.dec_num_kv_heads, eff_dec, cfg.dec_head_dim), dtype=dt, device=dev)
+            for _ in range(n_layers)
+        ]
+        cross_k = [
+            torch.zeros((1, cfg.dec_num_heads, eff_enc, cfg.dec_head_dim), dtype=dt, device=dev)
+            for _ in range(n_layers)
+        ]
+        cross_v = [
+            torch.zeros((1, cfg.dec_num_heads, eff_enc, cfg.dec_head_dim), dtype=dt, device=dev)
+            for _ in range(n_layers)
+        ]
+        enc_mask = torch.zeros((1, 1, 1, eff_enc), dtype=dt, device=dev)
+        tok_in = torch.zeros((1, 1), dtype=torch.long, device=dev)
+        pos_in = torch.zeros((1,), dtype=torch.long, device=dev)
+        zero_val = torch.zeros((), dtype=dt, device=dev)
+        neg_inf_val = torch.tensor(float("-inf"), dtype=dt, device=dev)
+
+        def step_body() -> torch.Tensor:
+            x = dec.embed_tokens(tok_in)
+            cos = cos_tbl.index_select(0, pos_in).view(1, 1, 1, cfg.dec_head_dim)
+            sin = sin_tbl.index_select(0, pos_in).view(1, 1, 1, cfg.dec_head_dim)
+            self_mask = torch.where(pos_arange <= pos_in, zero_val, neg_inf_val).view(1, 1, 1, eff_dec)
+            for idx, layer in enumerate(dec.layers):
+                sa = layer.self_attn
+                xn = layer.input_layernorm(x)
+                q = sa.q_norm(sa.q_proj(xn).view(1, 1, sa.num_heads, sa.head_dim)).transpose(1, 2)
+                k = sa.k_norm(sa.k_proj(xn).view(1, 1, sa.num_kv_heads, sa.head_dim)).transpose(1, 2)
+                v = sa.v_proj(xn).view(1, 1, sa.num_kv_heads, sa.head_dim).transpose(1, 2)
+                q, k = _apply_rope(q, k, cos, sin)
+                k_caches[idx].index_copy_(2, pos_in, k)
+                v_caches[idx].index_copy_(2, pos_in, v)
+                ao = F.scaled_dot_product_attention(
+                    q, k_caches[idx], v_caches[idx], attn_mask=self_mask, is_causal=False,
+                    enable_gqa=sa.repeat_kv > 1,
+                )
+                x = x + sa.o_proj(ao.transpose(1, 2).contiguous().view(1, 1, -1))
+                x = x + layer.encoder_attn(
+                    layer.post_attention_layernorm(x), (cross_k[idx], cross_v[idx]), enc_mask,
+                )
+                x = x + layer.mlp(layer.final_layernorm(x))
+            hid = dec.norm(x)
+            return self.module.proj_out(hid).argmax(dim=-1)
+
+        try:
+            with torch.cuda.device(dev):
+                side = torch.cuda.Stream(device=dev)
+                parent = torch.cuda.current_stream(dev)
+                side.wait_stream(parent)
+                try:
+                    with torch.cuda.stream(side):
+                        for _ in range(2):
+                            step_body()
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=side):
+                            tok_out = step_body()
+                finally:
+                    parent.wait_stream(side)
+            state = {
+                "max_dec": eff_dec,
+                "max_enc": eff_enc,
+                "pos_arange": pos_arange,
+                "cos_tbl": cos_tbl,
+                "sin_tbl": sin_tbl,
+                "zero_val": zero_val,
+                "neg_inf_val": neg_inf_val,
+                "step_body": step_body,
+                "k_caches": k_caches,
+                "v_caches": v_caches,
+                "cross_k": cross_k,
+                "cross_v": cross_v,
+                "enc_mask": enc_mask,
+                "tok_in": tok_in,
+                "pos_in": pos_in,
+                "tok_out": tok_out,
+            }
+            self._dec_graph = graph
+            self._dec_graph_state = state
+            return state
+        except Exception:
+            self._clear_decoder_graph()
+            return None
+
     @torch.inference_mode()
     def _generate_batch(
         self,
@@ -1302,8 +1428,48 @@ class CohereTranscribeRunner:
         generated: list[list[int]] = [[] for _ in range(bsz)]
         finished = [False] * bsz
         pos_offset = dec_ids.shape[1]
+        max_steps = max(1, int(max_new_tokens))
+        enc_len = int(enc_h.shape[1])
 
-        for step in range(max(1, int(max_new_tokens))):
+        if (
+            bsz == 1
+            and self.device.type == "cuda"
+            and enc_len <= 512
+            and pos_offset + max_steps <= 1152
+        ):
+            state = self._ensure_decoder_graph(max_dec=1152, max_enc=512)
+            if state is not None and self._dec_graph is not None:
+                for idx, (pk, pv) in enumerate(past_kvs):
+                    state["k_caches"][idx][:, :, :pos_offset, :].copy_(pk)
+                    state["v_caches"][idx][:, :, :pos_offset, :].copy_(pv)
+                for idx, (ck, cv) in enumerate(cross_kvs):
+                    state["cross_k"][idx][:, :, :enc_len, :].copy_(ck)
+                    state["cross_v"][idx][:, :, :enc_len, :].copy_(cv)
+                state["enc_mask"].fill_(float("-inf"))
+                if enc_attn_mask is not None:
+                    state["enc_mask"][:, :, :, :enc_len].copy_(enc_attn_mask)
+                else:
+                    state["enc_mask"][:, :, :, :enc_len].zero_()
+                pos_arange = state["pos_arange"]
+                tok_in = state["tok_in"]
+                pos_in = state["pos_in"]
+                tok_out = state["tok_out"]
+                cur_tok = next_tok
+                for step in range(max_steps):
+                    tid = int(cur_tok.item())
+                    if tid == cfg.eos_token_id:
+                        break
+                    generated[0].append(tid)
+                    if step + 1 >= max_steps:
+                        break
+                    tok_in.copy_(cur_tok)
+                    pos_in.copy_(pos_arange[pos_offset : pos_offset + 1])
+                    self._dec_graph.replay()
+                    pos_offset += 1
+                    cur_tok = tok_out
+                return generated, align_out
+
+        for step in range(max_steps):
             tok_list = next_tok.squeeze(1).tolist()
             all_done = True
             for i, tid in enumerate(tok_list):
@@ -1314,7 +1480,7 @@ class CohereTranscribeRunner:
                 else:
                     generated[i].append(int(tid))
                     all_done = False
-            if all_done or step + 1 >= max_new_tokens:
+            if all_done or step + 1 >= max_steps:
                 break
             hidden, past_kvs = self.module.model.decoder(
                 next_tok, cross_kvs, enc_attn_mask=enc_attn_mask, past_kvs=past_kvs, pos_offset=pos_offset

@@ -383,7 +383,7 @@ def _load_cohere_transcribe(
     supervisor: ModelSupervisor,
     spec: ModelSpec,
     _cache_dir: Path | None,
-    _capture_graphs: bool,
+    capture_graphs: bool,
     stamp: Callable[[str], None],
 ) -> ManagedModelRunner:
     from .models.cohere_transcribe import CohereTranscribeRunner
@@ -392,6 +392,7 @@ def _load_cohere_transcribe(
         spec.model_path,
         model_id=spec.model_id,
         device=supervisor.device,
+        capture_graphs=capture_graphs,
         max_batch_size=int(spec.options.get("max_batch_size", 8)),
         stamp=stamp,
     )
@@ -564,12 +565,12 @@ def _load_unlimited_svg(
     )
 
 
-def _load_simple_runner(module_name: str, class_name: str) -> RunnerLoader:
+def _load_simple_runner(module_name: str, class_name: str, *, supports_graphs: bool = False) -> RunnerLoader:
     def _loader(
         supervisor: ModelSupervisor,
         spec: ModelSpec,
         _cache_dir: Path | None,
-        _capture_graphs: bool,
+        capture_graphs: bool,
         stamp: Callable[[str], None],
     ) -> ManagedModelRunner:
         import importlib
@@ -581,6 +582,7 @@ def _load_simple_runner(module_name: str, class_name: str) -> RunnerLoader:
             model_id=spec.model_id,
             device=supervisor.device,
             stamp=stamp,
+            **({"capture_graphs": capture_graphs} if supports_graphs else {}),
         )
 
     return _loader
@@ -953,7 +955,7 @@ MODEL_KIND_DESCRIPTORS: tuple[ModelKindDescriptor, ...] = (
             or (mdir / "perception.safetensors").is_file()
         ),
         estimate_footprint_mib=lambda _dir: 24.0 * 1024.0,
-        load_runner=_load_simple_runner("nemotron_transcribe", "NemotronTranscribeRunner"),
+        load_runner=_load_simple_runner("nemotron_transcribe", "NemotronTranscribeRunner", supports_graphs=True),
     ),
     ModelKindDescriptor(
         kind="unlimited_svg",

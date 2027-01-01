@@ -59,48 +59,68 @@ async def run_leased_call(
     """Transfer ownership to a stream or keep the lease until the worker exits."""
     from fastapi.responses import JSONResponse, Response
 
-    try:
-        lease = await acquire_lease(supervisor, mid)
-    except (EngineOverloadedError, ModelBusyError) as exc:
-        return overloaded_response(exc)
-    except KeyError as exc:
-        return JSONResponse(status_code=404, content={"error": {"message": str(exc)}})
-    except Exception as exc:
-        return JSONResponse(status_code=500, content={"error": {"message": str(exc)}})
-
     cancel = threading.Event()
     watcher = None
-    transferred = False
 
-    def invoke() -> Any:
+    def invoke(lease: RunnerLease | None = None) -> Any:
+        # Ordinary calls acquire and release on the same executor turn. Only
+        # streaming setup needs to hand a live lease back to the event loop.
+        if lease is None:
+            if cancel.is_set():
+                return None
+            try:
+                lease = supervisor.acquire_lease(mid)
+            except Exception as exc:
+                return load_error(exc)
         with lease as runner:
-            if not cancel.is_set():
-                return fn(runner, cancel)
-            return None
-
-    try:
-        if stream is not None:
-            response = stream(lease)
-            if response is not None:
-                transferred = True
-                return response
-        if request is not None:
-            watcher = asyncio.create_task(_watch_disconnect(request, cancel))
-        # A cancelled await must not cancel a queued worker before it can release.
-        pending = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke)
-        transferred = True
-        try:
-            result = await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            pending.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            raise
-        if watcher is not None and watcher.done() and watcher.result():
-            return Response(status_code=499)
-        if isinstance(result, Response):
+            if cancel.is_set():
+                return None
+            result = fn(runner, cancel)
+        if cancel.is_set() or isinstance(result, Response):
             return result
         if binary_media_type and isinstance(result, (bytes, bytearray)):
             return Response(content=bytes(result), media_type=binary_media_type)
         return JSONResponse(result)
+
+    def load_error(exc: Exception) -> Response:
+        if isinstance(exc, (EngineOverloadedError, ModelBusyError)):
+            return overloaded_response(exc)
+        status = 404 if isinstance(exc, KeyError) else 500
+        return JSONResponse(status_code=status, content={"error": {"message": str(exc)}})
+
+    try:
+        if request is not None:
+            watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+        if stream is None:
+            result = await asyncio.to_thread(invoke)
+        else:
+            try:
+                lease = await acquire_lease(supervisor, mid)
+            except Exception as exc:
+                return load_error(exc)
+            transferred = False
+            try:
+                if cancel.is_set():
+                    return Response(status_code=499)
+                response = stream(lease)
+                if response is not None:
+                    transferred = True
+                    return response
+                # A stream fallback already owns a lease. Even a queued worker
+                # must run to release it if the awaiting task is cancelled.
+                pending = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke, lease)
+                transferred = True
+            finally:
+                if not transferred:
+                    lease.release()
+            try:
+                result = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                pending.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                raise
+        if watcher is not None and watcher.done() and watcher.result():
+            return Response(status_code=499)
+        return result
     except EngineOverloadedError as exc:
         return overloaded_response(exc)
     except ValueError as exc:
@@ -111,8 +131,6 @@ async def run_leased_call(
         cancel.set()
         if watcher is not None:
             watcher.cancel()
-        if not transferred:
-            lease.release()
 
 
 def stream_response(

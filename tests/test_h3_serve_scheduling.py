@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import threading
 import time
 import unittest
+import weakref
 
 from h3_app.serve.memory import EngineOverloadedError
 from h3_app.serve.sched import (
@@ -271,6 +272,28 @@ class SchedulerTests(unittest.TestCase):
             for request in requests:
                 with self.assertRaisesRegex(RuntimeError, "stopped"):
                     request.result(timeout=3)
+
+    def test_failed_batch_and_singleton_release_workspace_before_retry(self):
+        workspaces = []
+        retained = []
+
+        class Workspace:
+            pass
+
+        def infer(batch):
+            retained.append(sum(ref() is not None for ref in workspaces))
+            if "bad" in batch:
+                workspace = Workspace()
+                workspaces.append(weakref.ref(workspace))
+                raise RuntimeError("out of memory")
+            return batch
+
+        scheduler = CohortScheduler(name="retry", plan_fn=lambda _: ("group", 2, 1), infer_fn=infer)
+        self.addCleanup(scheduler.stop)
+        outputs, errors = scheduler.submit_many(["bad", "good"], keep_going=True)
+        self.assertEqual(outputs, [None, "good"])
+        self.assertIn("out of memory", errors[0])
+        self.assertEqual(retained, [0, 0, 0])
 
     def test_cohort_atomic_planning_limits_order_and_split_recovery(self):
         batches = []

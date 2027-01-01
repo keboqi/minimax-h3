@@ -24,6 +24,11 @@ def supports_paged_decode_graph(device: torch.device, head_dim: int, q_heads: in
 # ---------------------------------------------------------------------------
 
 
+def prefill_indices(slot_pages: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Resolve physical page and offset once for all layers of a prefill."""
+    return slot_pages.index_select(0, positions // PAGE_SIZE).long(), positions % PAGE_SIZE
+
+
 def paged_kv_write_prefill(
     k_pool_layer: torch.Tensor,
     v_pool_layer: torch.Tensor,
@@ -37,9 +42,7 @@ def paged_kv_write_prefill(
     if seq_len <= 0:
         return
     positions = torch.arange(start_pos, start_pos + seq_len, device=k_seq.device, dtype=torch.long)
-    logical_blocks = positions // PAGE_SIZE
-    offsets = positions % PAGE_SIZE
-    phys_pages = slot_pages.index_select(0, logical_blocks).to(torch.long)
+    phys_pages, offsets = prefill_indices(slot_pages, positions)
     k_pool_layer[phys_pages, offsets] = k_seq
     v_pool_layer[phys_pages, offsets] = v_seq
 

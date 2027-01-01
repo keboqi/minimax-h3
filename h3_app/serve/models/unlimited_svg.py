@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from h3_app.serve.cuda_graphs import TokenForward, TokenGraphs
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
+    bf16_moe_forward,
     fused_silu_mul,
     paged_gqa_decode,
     paged_kv_write_decode,
@@ -38,6 +39,7 @@ from h3_app.serve.kernels import (
     qwen3_rms_norm as rms_norm,
 )
 from h3_app.serve.memory import PagedKVPool
+from h3_app.serve.kernels.norm_rope import can_use_triton
 from h3_app.serve.kernels.paged_attn import supports_paged_decode_graph
 from h3_app.serve.models._common import (
     cuda_sync,
@@ -89,6 +91,7 @@ class UnlimitedSVGConfig:
     bos_token_id: int = 0
     eos_token_id: int = 1
     image_token_id: int = IMAGE_TOKEN_ID
+    use_mla: bool = False
     # Vision config
     sam_img_size: int = 1024
     sam_patch_size: int = 16
@@ -138,6 +141,7 @@ class UnlimitedSVGConfig:
             rope_theta=float(lang.get("rope_theta", raw.get("rope_theta", 10000.0))),
             bos_token_id=int(lang.get("bos_token_id", raw.get("bos_token_id", 0))),
             eos_token_id=int(lang.get("eos_token_id", raw.get("eos_token_id", 1))),
+            use_mla=bool(lang.get("use_mla", raw.get("use_mla", False))),
             sam_img_size=int(vis.get("image_size", 1024)),
             sam_embed_dim=int(sam.get("width", 768)),
             sam_depth=int(sam.get("layers", 12)),
@@ -547,20 +551,24 @@ def _apply_deepseek_rope(
     k: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
+    *,
+    use_mla: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact DeepSeek-V2 RoPE: de-interleave `(even, odd)` pairs into `[even..., odd...]` then rotate_half.
+    """DeepSeek-V2 RoPE (`LlamaAttention` NeoX half-split when `use_mla=False`, de-interleaved when `use_mla=True`).
 
     q, k: `[S, H, D]`; cos, sin: `[S, D]`.
     """
     s, hq, d = q.shape
     hk = k.shape[1]
-    q_perm = q.view(s, hq, d // 2, 2).transpose(2, 3).reshape(s, hq, d)
-    k_perm = k.view(s, hk, d // 2, 2).transpose(2, 3).reshape(s, hk, d)
+    if use_mla:
+        q = q.view(s, hq, d // 2, 2).transpose(2, 3).reshape(s, hq, d)
+        k = k.view(s, hk, d // 2, 2).transpose(2, 3).reshape(s, hk, d)
     c = cos.unsqueeze(1)
     sn = sin.unsqueeze(1)
-    q_rot = torch.cat((-q_perm[..., d // 2 :], q_perm[..., : d // 2]), dim=-1)
-    k_rot = torch.cat((-k_perm[..., d // 2 :], k_perm[..., : d // 2]), dim=-1)
-    return (q_perm * c + q_rot * sn), (k_perm * c + k_rot * sn)
+    half = d // 2
+    q_rot = torch.cat((-q[..., half:], q[..., :half]), dim=-1)
+    k_rot = torch.cat((-k[..., half:], k[..., :half]), dim=-1)
+    return (q * c + q_rot * sn), (k * c + k_rot * sn)
 
 
 @dataclass
@@ -927,13 +935,26 @@ class UnlimitedSVGRunner:
         topk_w = (topk_w * self.cfg.routed_scaling_factor).to(x.dtype)
 
         if n_tok == 1:
-            idx = topk_idx[0]  # [K]
-            w = topk_w[0]  # [K]
-            x_exp = x.expand(idx.shape[0], h_dim).unsqueeze(1)  # [K, 1, H]
-            gu = torch.bmm(x_exp, layer.experts_gate_up_w.index_select(0, idx).transpose(1, 2)).squeeze(1)
-            act = fused_silu_mul(gu).unsqueeze(1)  # [K, 1, I]
-            down = torch.bmm(act, layer.experts_down_w.index_select(0, idx).transpose(1, 2)).squeeze(1)  # [K, H]
-            y = (down * w.unsqueeze(-1)).sum(dim=0, keepdim=True)
+            moe_inter = int(layer.experts_gate_up_w.shape[1]) // 2
+            if can_use_triton(x) and h_dim % 64 == 0 and moe_inter % 64 == 0:
+                y = bf16_moe_forward(
+                    x,
+                    topk_idx.to(torch.int32),
+                    topk_w,
+                    layer.experts_gate_up_w,
+                    layer.experts_down_w,
+                    interleaved=False,
+                    gate_first=True,
+                    round_act_dtype=torch.bfloat16 if x.dtype == torch.bfloat16 else None,
+                )
+            else:
+                idx = topk_idx[0]  # [K]
+                w = topk_w[0]  # [K]
+                x_exp = x.expand(idx.shape[0], h_dim).unsqueeze(1)  # [K, 1, H]
+                gu = torch.bmm(x_exp, layer.experts_gate_up_w.index_select(0, idx).transpose(1, 2)).squeeze(1)
+                act = fused_silu_mul(gu).unsqueeze(1)  # [K, 1, I]
+                down = torch.bmm(act, layer.experts_down_w.index_select(0, idx).transpose(1, 2)).squeeze(1)  # [K, H]
+                y = (down * w.unsqueeze(-1)).sum(dim=0, keepdim=True)
         else:
             y = torch.zeros_like(x)
             flat_idx = topk_idx.reshape(-1)
@@ -979,7 +1000,7 @@ class UnlimitedSVGRunner:
             q = q_raw.view(seq_len, hq, hd)
             k = k_raw.view(seq_len, hk, hd)
             v = v_raw.view(seq_len, hk, hd)
-            q, k = _apply_deepseek_rope(q, k, cos, sin)
+            q, k = _apply_deepseek_rope(q, k, cos, sin, use_mla=self.cfg.use_mla)
             paged_kv_write_prefill(self.kv_pool.k_pool[li], self.kv_pool.v_pool[li], k, v, slot_pages, 0)
 
             q_t = q.transpose(0, 1).unsqueeze(0)  # [1, Hq, S, D]
@@ -1032,7 +1053,7 @@ class UnlimitedSVGRunner:
             q = q_raw.view(bsz, hq, hd)
             k = k_raw.view(bsz, hk, hd)
             v = v_raw.view(bsz, hk, hd)
-            q, k = _apply_deepseek_rope(q, k, cos, sin)
+            q, k = _apply_deepseek_rope(q, k, cos, sin, use_mla=self.cfg.use_mla)
             paged_kv_write_decode(
                 self.kv_pool.k_pool[li],
                 self.kv_pool.v_pool[li],

@@ -16,6 +16,7 @@ import base64
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 from pathlib import Path
 import threading
 from typing import Any, Callable
@@ -37,7 +38,7 @@ from h3_app.serve.kernels import (
     paged_kv_write_prefill,
     qwen3_rms_norm,
 )
-from h3_app.serve.cuda_graphs import WorkspaceGraphs
+from h3_app.serve.cuda_graphs import DecodeGraphs, WorkspaceGraphs
 from h3_app.serve.prefix_cache import PrefixCache
 from h3_app.serve.sched import DeferAdmission, SlotScheduler, finish_request
 from h3_app.serve.memory import (
@@ -55,7 +56,7 @@ QWEN2_PRETOKENIZE_REGEX = (
 )
 
 
-def build_qwen3_tts_tokenizer(model_dir: Path) -> Callable[[str], list[int]]:
+def load_qwen_tokenizer(model_dir: Path) -> Any:
     """Construct a bit-exact Qwen2/Qwen3 BPE tokenizer from `vocab.json` + `merges.txt` + `tokenizer_config.json`."""
     from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
 
@@ -63,7 +64,7 @@ def build_qwen3_tts_tokenizer(model_dir: Path) -> Callable[[str], list[int]]:
     tok_json = folder / "tokenizer.json"
     if tok_json.is_file():
         tok = Tokenizer.from_file(str(tok_json))
-        return lambda s: list(tok.encode(s, add_special_tokens=False).ids)
+        return tok
 
     tok = Tokenizer(models.BPE.from_file(str(folder / "vocab.json"), str(folder / "merges.txt")))
     tok.normalizer = normalizers.NFC()  # type: ignore[assignment]
@@ -77,8 +78,8 @@ def build_qwen3_tts_tokenizer(model_dir: Path) -> Callable[[str], list[int]]:
     tc_path = folder / "tokenizer_config.json"
     if tc_path.is_file():
         tc = json.loads(tc_path.read_text(encoding="utf-8"))
-        specials: list[AddedToken] = []
-        regulars: list[AddedToken] = []
+        # IDs are assigned in insertion order, including interleaved special tokens.
+        added: list[AddedToken] = []
         for _tid_str, info in sorted((tc.get("added_tokens_decoder") or {}).items(), key=lambda kv: int(kv[0])):
             at = AddedToken(
                 info["content"],
@@ -88,11 +89,14 @@ def build_qwen3_tts_tokenizer(model_dir: Path) -> Callable[[str], list[int]]:
                 normalized=bool(info.get("normalized", False)),
                 special=bool(info.get("special", False)),
             )
-            (specials if info.get("special") else regulars).append(at)
-        if specials:
-            tok.add_special_tokens(specials)
-        if regulars:
-            tok.add_tokens(regulars)
+            added.append(at)
+        if added:
+            tok.add_tokens(added)
+    return tok
+
+
+def build_qwen3_tts_tokenizer(model_dir: Path) -> Callable[[str], list[int]]:
+    tok = load_qwen_tokenizer(model_dir)
     return lambda s: list(tok.encode(s, add_special_tokens=False).ids)
 
 
@@ -266,42 +270,33 @@ class _QwenVoiceWorkspace:
             device=device,
         )
         self.cp_v_cache = torch.zeros_like(self.cp_k_cache)
+        self.cp_hidden = torch.zeros_like(self.last_hidden)
+        self.cp_first = torch.zeros(max_batch, dtype=torch.long, device=device)
+        self.cp_random = torch.zeros((cfg.num_code_groups - 1, max_batch), dtype=torch.float32, device=device)
 
 
-def _sample_topk_topp_logits(
-    logits: torch.Tensor,
-    *,
-    temperature: float,
-    top_k: int,
-    top_p: float,
-    uniform_u: float,
-) -> int:
-    """Sample 1 token ID from 1D `logits [V]` using exact `(temperature, top_k, top_p)` warpers."""
+def _sample_codes(
+    logits: torch.Tensor, uniform: torch.Tensor, temperature: float, top_k: int, top_p: float,
+) -> torch.Tensor:
+    """Inverse-CDF sample on device. Keep the full sort, including ties at the k-th score."""
     if temperature <= 1e-5:
-        return int(torch.argmax(logits).item())
+        return logits.argmax(dim=-1)
     scores = logits.float() / float(temperature)
     vocab = int(scores.shape[-1])
     if 0 < top_k < vocab:
-        kth = torch.topk(scores, int(top_k), dim=-1).values[-1]
+        kth = torch.topk(scores, int(top_k), dim=-1).values[..., -1:]
         scores = scores.masked_fill(scores < kth, -float("inf"))
+    order = None
     if 0.0 < top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(scores, descending=True, dim=-1)
-        probs_sorted = F.softmax(sorted_logits, dim=-1)
-        cum = torch.cumsum(probs_sorted, dim=-1)
-        mask = cum > float(top_p)
-        mask[0] = False
-        sorted_logits = sorted_logits.masked_fill(mask, -float("inf"))
-        probs = F.softmax(sorted_logits, dim=-1)
-        cdf = torch.cumsum(probs, dim=-1)
-        cdf[-1] = 1.0
-        u = torch.tensor(min(max(uniform_u, 0.0), 0.9999999), dtype=torch.float32, device=scores.device)
-        choice = int(torch.searchsorted(cdf, u, right=False).clamp(max=vocab - 1).item())
-        return int(sorted_idx[choice].item())
-    probs = F.softmax(scores, dim=-1)
-    cdf = torch.cumsum(probs, dim=-1)
-    cdf[-1] = 1.0
-    u = torch.tensor(min(max(uniform_u, 0.0), 0.9999999), dtype=torch.float32, device=scores.device)
-    return int(torch.searchsorted(cdf, u, right=False).clamp(max=vocab - 1).item())
+        scores, order = torch.sort(scores, descending=True, dim=-1)
+        mask = F.softmax(scores, dim=-1).cumsum(dim=-1) > float(top_p)
+        mask[..., 0] = False
+        scores = scores.masked_fill(mask, -float("inf"))
+    cdf = F.softmax(scores, dim=-1).cumsum(dim=-1)
+    cdf[..., -1] = 1.0
+    u = uniform.clamp(0.0, 0.9999999).unsqueeze(-1)
+    choice = torch.searchsorted(cdf, u, right=False).clamp(max=vocab - 1)
+    return (choice if order is None else order.gather(-1, choice)).squeeze(-1)
 
 
 class QwenVoiceDesignRunner:
@@ -389,6 +384,7 @@ class QwenVoiceDesignRunner:
             reserve_scratch_slot=True,
         )
         self.ws: _QwenVoiceWorkspace | None = self._new_workspace()
+        self._cp_graphs = DecodeGraphs(self.kv_pool)
         self._graphs = WorkspaceGraphs(self.kv_pool, self._talker_decode_eager)
         self._prefix_cache = PrefixCache[int](self.prefix_cache_entries, self.kv_pool)
         self._state_lock = threading.Lock()
@@ -403,7 +399,7 @@ class QwenVoiceDesignRunner:
         )
 
         if self._capture_graphs_enabled:
-            self._graphs.capture_workspace(self.ws)
+            self._capture_workspace()
 
     def _project_text_ids(self, ids_1d: torch.Tensor) -> torch.Tensor:
         raw = F.embedding(ids_1d, self.text_embedding_w)
@@ -494,6 +490,7 @@ class QwenVoiceDesignRunner:
         if self.ws is None:
             return False
         self._graphs.clear()
+        self._cp_graphs.clear()
         self.ws = None
         return True
 
@@ -538,7 +535,7 @@ class QwenVoiceDesignRunner:
             self.kv_pool.restore_initial(self.device)
             self.ws = self._new_workspace()
             if self._capture_graphs_enabled:
-                self._graphs.capture_workspace(self.ws)
+                self._capture_workspace()
             self._sleeping = False
 
     # ------------------------------------------------------------------
@@ -851,13 +848,28 @@ class QwenVoiceDesignRunner:
         if step_idx < 2:
             logits[cfg.codec_eos_token_id] = -float("inf")
         # Suppress all control tokens [cp_vocab_size .. talker_vocab_size) except `codec_eos_token_id`
-        eos_val = float(logits[cfg.codec_eos_token_id].item())
-        logits[cfg.cp_vocab_size :] = -float("inf")
-        if step_idx >= 2:
-            logits[cfg.codec_eos_token_id] = eos_val
+        eos = cfg.codec_eos_token_id
+        logits[cfg.cp_vocab_size : eos] = -float("inf")
+        logits[max(cfg.cp_vocab_size, eos + 1) :] = -float("inf")
+        u = torch.rand((), generator=rng, dtype=torch.float32).to(self.device, non_blocking=True)
+        return int(_sample_codes(logits, u, temperature, top_k, top_p).item())
 
-        u = float(torch.rand((1,), generator=rng, dtype=torch.float32).item()) if rng is not None else float(torch.rand((1,)).item())
-        return _sample_topk_topp_logits(logits, temperature=temperature, top_k=top_k, top_p=top_p, uniform_u=u)
+    def _capture_workspace(self) -> None:
+        self._graphs.capture_workspace(self.ws)
+        ws = self.ws
+        if ws is None or not self._graphs.captured:
+            return
+
+        def build(size: int):
+            return {"decode": lambda: self._predict_codes(
+                ws.cp_hidden[:size], ws.cp_first[:size], ws.cp_random[:, :size],
+            )}
+
+        try:
+            self._cp_graphs.capture(tuple(n for n in (1, 2, 4) if n <= self.max_streams), build)
+        except RuntimeError:
+            self._cp_graphs.clear()
+            logging.getLogger(__name__).warning("Using eager Qwen code predictor", exc_info=True)
 
     @torch.inference_mode()
     def _predict_subtalker_15_batched(
@@ -867,6 +879,29 @@ class QwenVoiceDesignRunner:
         rngs: list[torch.Generator | None],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the 15-step `CodePredictor` across `B` active streams; return `(frames [B, 16] CPU, next_embeds [B, 2048] GPU)`."""
+        ws = self.ws
+        assert ws is not None
+        count = len(rngs)
+        # Keep CPU generators and draw order, including shared unseeded requests.
+        draws = torch.stack([
+            torch.rand((), generator=rng, dtype=torch.float32)
+            for _ in range(self.cfg.num_code_groups - 1) for rng in rngs
+        ]).view(-1, count)
+        uniforms = ws.cp_random[:, :count]
+        uniforms.copy_(draws, non_blocking=True)
+        if self._cp_graphs.select(count) == count:
+            ws.cp_hidden[:count].copy_(past_hiddens)
+            ws.cp_first[:count].copy_(c0_tokens)
+            frames, embeds = self._cp_graphs.replay(count)
+            # A new admission may replay this graph before the next talker tick.
+            embeds = embeds.clone()
+        else:
+            frames, embeds = self._predict_codes(past_hiddens, c0_tokens, uniforms)
+        return frames.cpu(), embeds
+
+    def _predict_codes(
+        self, past_hiddens: torch.Tensor, c0_tokens: torch.Tensor, uniforms: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.ws is not None and self.cp_cos is not None and self.cp_sin is not None
         assert self._tts_pad_emb is not None
         ws = self.ws
@@ -882,7 +917,7 @@ class QwenVoiceDesignRunner:
         # Sub-step 0: 2-token prefill `[past_hidden, c0_emb]` at positions `[0, 1]`
         prefill_2 = torch.stack((past_hiddens, c0_emb), dim=1)  # [B, 2, 2048]
         x = F.linear(prefill_2, self.cp_proj_w, self.cp_proj_b)  # [B, 2, 1024]
-        pos_01 = torch.tensor([0, 1], dtype=torch.int32, device=self.device).unsqueeze(0).expand(bsz, 2).reshape(-1)
+        pos_01 = torch.arange(2, dtype=torch.int32, device=self.device).unsqueeze(0).expand(bsz, 2).reshape(-1)
 
         for l_idx, lw in enumerate(self.cp_layers):
             normed = qwen3_rms_norm(x.reshape(bsz * 2, cfg.cp_hidden_size), lw.in_norm_w, cfg.cp_rms_norm_eps)
@@ -909,27 +944,16 @@ class QwenVoiceDesignRunner:
             x = x + F.linear(fused_silu_mul(F.linear(fn, lw.gate_up_w)), lw.down_w)
 
         h_last = qwen3_rms_norm(x[:, -1, :], self.cp_norm_w, cfg.cp_rms_norm_eps)
-        all_codes = [c0_tokens.detach().cpu()]
+        all_codes = [c0_tokens]
 
-        def _sample_cp_step(h_step: torch.Tensor, head_w: torch.Tensor) -> torch.Tensor:
-            logits_b = F.linear(h_step, head_w)  # [B, 2048]
-            picked: list[int] = []
-            for b in range(bsz):
-                g = rngs[b]
-                u = float(torch.rand((1,), generator=g, dtype=torch.float32).item()) if g is not None else float(torch.rand((1,)).item())
-                picked.append(
-                    _sample_topk_topp_logits(
-                        logits_b[b],
-                        temperature=cfg.subtalker_temperature,
-                        top_k=cfg.subtalker_top_k,
-                        top_p=cfg.subtalker_top_p,
-                        uniform_u=u,
-                    )
-                )
-            return torch.tensor(picked, dtype=torch.int64, device=self.device)
+        def _sample_cp_step(h_step: torch.Tensor, step: int) -> torch.Tensor:
+            return _sample_codes(
+                F.linear(h_step, self.cp_lm_heads[step]), uniforms[step],
+                cfg.subtalker_temperature, cfg.subtalker_top_k, cfg.subtalker_top_p,
+            )
 
-        cur_tok = _sample_cp_step(h_last, self.cp_lm_heads[0])
-        all_codes.append(cur_tok.detach().cpu())
+        cur_tok = _sample_cp_step(h_last, 0)
+        all_codes.append(cur_tok)
 
         # Sub-steps `s = 1 .. n_sub - 1`: 1-token decode at position `pos_idx = s + 1`
         for s in range(1, n_sub):
@@ -960,14 +984,13 @@ class QwenVoiceDesignRunner:
                 fn = qwen3_rms_norm(xs, lw.post_norm_w, cfg.cp_rms_norm_eps)
                 xs = xs + F.linear(fused_silu_mul(F.linear(fn, lw.gate_up_w)), lw.down_w)
             hs = qwen3_rms_norm(xs, self.cp_norm_w, cfg.cp_rms_norm_eps)
-            cur_tok = _sample_cp_step(hs, self.cp_lm_heads[s])
-            all_codes.append(cur_tok.detach().cpu())
+            cur_tok = _sample_cp_step(hs, s)
+            all_codes.append(cur_tok)
 
         if n_sub > 0:
             embed_sum = embed_sum + F.embedding(cur_tok, self.cp_codec_embeds[n_sub - 1])
         next_embeds = (embed_sum + self._tts_pad_emb).to(self.dtype).contiguous()
-        frames_cpu = torch.stack(all_codes, dim=1).contiguous()  # [B, 16]
-        return frames_cpu, next_embeds
+        return torch.stack(all_codes, dim=1), next_embeds
 
     # ------------------------------------------------------------------
     # Continuous-Batching Scheduler Loop
@@ -982,7 +1005,7 @@ class QwenVoiceDesignRunner:
         if self.ws is None:
             self.ws = self._new_workspace()
         if not peers and self._graphs.stale:
-            self._graphs.capture_workspace(self.ws)
+            self._capture_workspace()
         slot = slots[0]
         pref_emb = req.prefix_embeds_fn()
         suf_emb = req.suffix_embeds_fn()

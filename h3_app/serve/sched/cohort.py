@@ -7,6 +7,7 @@ import concurrent.futures
 from dataclasses import dataclass, field
 import threading
 import time
+import traceback
 from typing import Any, Callable, Generic, TypeVar
 
 from ..memory import EngineOverloadedError
@@ -161,23 +162,30 @@ class CohortScheduler(SchedulerWorker, Generic[TReq, TRes]):
         live = [ticket for ticket in cohort if ticket.live()]
         if not live:
             return
+        results = None
         try:
             results = self._infer_fn([t.item for t in live])
             if len(results) != len(live):
                 raise RuntimeError(f"Expected {len(live)} results from {self.name}, got {len(results)}")
         except Exception as exc:
+            # Traceback frames can own GPU tensors, even after a failed item
+            # has been published to a future. Keep the stack but drop locals.
+            results = None
+            traceback.clear_frames(exc.__traceback__)
             if len(live) == 1:
                 if not live[0].future.done():
                     live[0].future.set_exception(exc)
                 return
-            mid = len(live) // 2
-            self._execute_recursive(live[:mid])
-            self._execute_recursive(live[mid:])
+        else:
+            for ticket, res in zip(live, results):
+                if not ticket.future.done():
+                    ticket.future.set_result(res)
             return
 
-        for ticket, res in zip(live, results):
-            if not ticket.future.done():
-                ticket.future.set_result(res)
+        # Leave the exception handler before allocating the smaller batches.
+        mid = len(live) // 2
+        self._execute_recursive(live[:mid])
+        self._execute_recursive(live[mid:])
 
     def _loop(self) -> None:
         while True:

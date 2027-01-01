@@ -33,11 +33,10 @@ from h3_app.serve.kernels import (
     fused_silu_mul,
     paged_gqa_decode,
     paged_kv_write_decode,
-    paged_kv_write_prefill,
     qwen3_rms_norm,
     sample_top_k_top_p_gpu,
 )
-from h3_app.serve.kernels.paged_attn import supports_paged_decode_graph
+from h3_app.serve.kernels.paged_attn import prefill_indices, supports_paged_decode_graph
 from h3_app.serve.sched.continuous import ContinuousBatchScheduler
 from h3_app.serve.memory import (
     PagedKVPool,
@@ -50,7 +49,7 @@ from h3_app.serve.models.qwen_aligner import (
     build_sinusoids_pos_emb,
     feat_extract_output_length,
 )
-from h3_app.serve.models.qwen_voice import build_qwen3_tts_tokenizer
+from h3_app.serve.models.qwen_voice import load_qwen_tokenizer
 
 DEFAULT_QWEN_ASR_MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
 DEFAULT_MAX_STREAMS = 16
@@ -630,17 +629,10 @@ class QwenASRModelRunner:
         cfg = QwenASRConfig.from_dir(folder)
 
         if encode_fn is None or decode_fn is None:
-            from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
-
-            tok_json = folder / "tokenizer.json"
-            if tok_json.is_file():
-                tok_obj = Tokenizer.from_file(str(tok_json))
-            else:
-                tok_obj = Tokenizer(models.BPE.from_file(str(folder / "vocab.json"), str(folder / "merges.txt")))
-                tok_obj.normalizer = normalizers.NFC()  # type: ignore[assignment]
-                tok_obj.decoder = decoders.ByteLevel()  # type: ignore[assignment]
+            # The same added-token table must decode the <asr_text> boundary.
+            tok_obj = load_qwen_tokenizer(folder)
             if encode_fn is None:
-                encode_fn = build_qwen3_tts_tokenizer(folder)
+                encode_fn = lambda text: list(tok_obj.encode(text, add_special_tokens=False).ids)
             if decode_fn is None:
                 decode_fn = lambda ids, _t=tok_obj: _t.decode([int(i) for i in ids], skip_special_tokens=True)
 
@@ -869,7 +861,7 @@ class QwenASRModelRunner:
         x[audio_offset : audio_offset + t_audio] = audio_embeds.to(dtype=x.dtype)
 
         pos = torch.arange(seq_len, dtype=torch.long, device=self.device)
-        bt_row = self.kv_pool.block_table[slot]
+        indices = prefill_indices(self.kv_pool.block_table[slot], pos)
 
         hq, hkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
         q_dim, kv_dim = hq * hd, hkv * hd
@@ -886,22 +878,15 @@ class QwenASRModelRunner:
             k = qwen3_rms_norm(k, layer.k_norm_w, cfg.rms_norm_eps)
             q, k = apply_neox_rope(q, k, self._rope_cos, self._rope_sin, pos)
 
-            paged_kv_write_prefill(
-                self.kv_pool.k_pool[li],
-                self.kv_pool.v_pool[li],
-                k,
-                v,
-                bt_row,
-                0,
-            )
+            self.kv_pool.k_pool[li][indices] = k
+            self.kv_pool.v_pool[li][indices] = v
 
             q_sdpa = q.transpose(0, 1).unsqueeze(0)  # [1, Hq, T, D]
             k_sdpa = k.transpose(0, 1).unsqueeze(0)
             v_sdpa = v.transpose(0, 1).unsqueeze(0)
-            if repeat_kv > 1:
-                k_sdpa = k_sdpa.repeat_interleave(repeat_kv, dim=1)
-                v_sdpa = v_sdpa.repeat_interleave(repeat_kv, dim=1)
-            attn = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, is_causal=True)
+            attn = F.scaled_dot_product_attention(
+                q_sdpa, k_sdpa, v_sdpa, is_causal=True, enable_gqa=repeat_kv > 1,
+            )
             attn = attn.squeeze(0).transpose(0, 1).contiguous().view(seq_len, q_dim)
             x = x + F.linear(attn, layer.o_w)
 
@@ -1067,47 +1052,47 @@ class QwenASRModelRunner:
         top_p: float = 0.9,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        forced_lang = asr_language(language) if language else ""
-        force_arg = forced_lang or None
-        chunks = split_audio_into_chunks(samples, sr=self.cfg.sampling_rate)
+        requests = self._chunk_requests(samples, language, context, max_new_tokens, temperature,
+                                        top_k, top_p, cancel_event)
+        return self._transcribe_groups([requests])[0]
 
+    def _chunk_requests(
+        self, samples: np.ndarray, language: str | None, context: str, max_new_tokens: int,
+        temperature: float, top_k: int, top_p: float, cancel_event: threading.Event | None,
+    ) -> list[_AsrRequest]:
+        forced = (asr_language(language) or None) if language else None
+        return [
+            _AsrRequest(
+                samples=chunk, context=context, force_language=forced,
+                max_new_tokens=max(1, int(max_new_tokens)), temperature=float(temperature),
+                top_k=int(top_k), top_p=float(top_p), cancel_event=cancel_event,
+            )
+            for chunk, _ in split_audio_into_chunks(samples, sr=self.cfg.sampling_rate)
+        ]
+
+    def _transcribe_groups(self, groups: list[list[_AsrRequest]]) -> list[dict[str, str]]:
+        requests = [req for group in groups for req in group]
         with self._state_lock:
             self._active_requests += 1
         try:
-            reqs: list[_AsrRequest] = []
-            for c_wav, _off in chunks:
-                req = _AsrRequest(
-                    samples=c_wav,
-                    context=context,
-                    force_language=force_arg,
-                    max_new_tokens=max(1, int(max_new_tokens)),
-                    temperature=float(temperature),
-                    top_k=int(top_k),
-                    top_p=float(top_p),
-                    cancel_event=cancel_event,
-                )
-                reqs.append(req)
-
-            # Long recordings may span more chunks than the queue can hold.
-            for offset in range(0, len(reqs), _MAX_PENDING_CHUNKS):
-                self._scheduler.submit_many(reqs[offset : offset + _MAX_PENDING_CHUNKS])
-            langs: list[str] = []
-            texts: list[str] = []
-            for req in reqs:
-                raw_txt = self.decode_fn(req.output_ids)
-                lang, txt = parse_asr_output(raw_txt, user_language=force_arg)
-                langs.append(lang)
-                texts.append(txt)
-
+            for offset in range(0, len(requests), _MAX_PENDING_CHUNKS):
+                self._scheduler.submit_many(requests[offset : offset + _MAX_PENDING_CHUNKS])
+            results = []
+            for group in groups:
+                parsed = [
+                    parse_asr_output(self.decode_fn(req.output_ids), user_language=req.force_language)
+                    for req in group
+                ]
+                results.append({
+                    "text": "".join(text for _, text in parsed).strip(),
+                    "language": merge_languages([lang for lang, _ in parsed]),
+                })
             with self._state_lock:
-                self._total_transcriptions += 1
-            return {
-                "text": "".join(texts).strip(),
-                "language": merge_languages(langs),
-            }
+                self._total_transcriptions += len(groups)
+            return results
         finally:
             with self._state_lock:
-                self._active_requests = max(0, self._active_requests - 1)
+                self._active_requests -= 1
 
     def transcribe_audio_bytes(
         self,
@@ -1144,25 +1129,37 @@ class QwenASRModelRunner:
         """Handle both single-file OpenAI `/v1/audio/transcriptions` and batched `clips` requests."""
         if clips is not None:
             results: list[dict[str, Any]] = []
+            pending: list[list[_AsrRequest]] = []
+
+            def flush() -> None:
+                if pending:
+                    results.extend(self._transcribe_groups(pending))
+                    pending.clear()
+
             for clip in clips:
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 c_bytes = clip.get("audio_bytes")
-                c_path = clip.get("audio_path")
-                if c_bytes is None and c_path is not None:
-                    c_bytes = Path(c_path).read_bytes()
+                if c_bytes is None and clip.get("audio_path") is not None:
+                    c_bytes = Path(clip["audio_path"]).read_bytes()
                 if not c_bytes:
+                    flush()
                     results.append({"text": "", "language": ""})
                     continue
-                res = self.transcribe_audio_bytes(
-                    c_bytes,
-                    language=clip.get("language", language),
-                    context=str(clip.get("prompt", prompt) or ""),
-                    max_new_tokens=int(clip.get("max_new_tokens", max_new_tokens)),
-                    temperature=float(clip.get("temperature", temperature)),
-                    cancel_event=cancel_event,
-                )
-                results.append(res)
+                samples, _ = decode_audio_to_mono_16k(c_bytes)
+                temp = float(clip.get("temperature", temperature))
+                # Limit simultaneous KV pressure and preserve sampling order for
+                # stochastic requests. Long recordings keep their chunk scheduler.
+                separate = temp > 1e-5 or len(samples) > 30 * self.cfg.sampling_rate
+                if separate:
+                    flush()
+                pending.append(self._chunk_requests(
+                    samples, clip.get("language", language), str(clip.get("prompt", prompt) or ""),
+                    int(clip.get("max_new_tokens", max_new_tokens)), temp, 20, 0.9, cancel_event,
+                ))
+                if separate or len(pending) >= min(self.max_streams, 8):
+                    flush()
+            flush()
             return {"clips": results, "text": "\n".join(r["text"] for r in results if r.get("text"))}
 
         raw = audio_bytes

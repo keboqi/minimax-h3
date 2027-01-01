@@ -6,6 +6,7 @@ import base64
 import io
 import json
 from pathlib import Path
+from unittest.mock import patch
 import wave
 
 from fastapi.testclient import TestClient
@@ -24,7 +25,7 @@ from h3_app.serve.models.nemotron_transcribe import (
     _ctc_viterbi_align_words,
     _extract_diarization_segments,
 )
-from h3_app.serve.registry import ModelSpec, infer_model_kind, register_model_spec
+from h3_app.serve.registry import MODEL_KINDS, ModelSpec, infer_model_kind, register_model_spec
 
 
 def _make_wav_bytes(dur_s: float = 0.5, sr: int = 16000) -> bytes:
@@ -242,6 +243,19 @@ def _build_synthetic_nemotron_transcribe_dir(root: Path) -> Path:
 
     save_file(bb, str(root / "model-00001-of-00001.safetensors"))
     return root
+
+
+def test_registry_disables_nemotron_graph_on_load_and_wake(tmp_path: Path) -> None:
+    model_dir = _build_synthetic_nemotron_transcribe_dir(tmp_path / "nemotron")
+    spec = ModelSpec(model_id="nemotron", kind="nemotron_transcribe", model_path=model_dir)
+    with patch("h3_app.serve.models.nemotron_transcribe.supports_paged_decode_graph") as probe:
+        runner = MODEL_KINDS[spec.kind].load_runner(ModelSupervisor("cpu"), spec, None, False, lambda _: None)
+        try:
+            runner.sleep()
+            runner.wake_up()
+            probe.assert_not_called()
+        finally:
+            runner.stop()
 
 
 def test_nemotron_transcribe_load_sleep_wake_and_http(tmp_path: Path) -> None:

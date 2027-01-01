@@ -62,6 +62,35 @@ def dequantize_nvfp4_reference(
     return out.to(out_dtype)
 
 
+if HAS_TRITON:
+    @triton.jit
+    def _unpack_nvfp4_matrix(packed, scales, global_scale, lut, out, count, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = i < count
+        byte = tl.load(packed + i, valid, other=0).to(tl.int32)
+        scale = tl.load(scales + i // 8, valid, other=0.).to(tl.float32)
+        gs = tl.load(global_scale).to(tl.float32)
+        lo = tl.load(lut + (byte & 15)) * scale * gs
+        hi = tl.load(lut + (byte >> 4)) * scale * gs
+        tl.store(out + 2 * i, lo, valid)
+        tl.store(out + 2 * i + 1, hi, valid)
+
+
+def unpack_nvfp4_matrix(packed, scales, global_scale, *, out_dtype):
+    """Fuse E2M1 lookup and both scales, keeping the dense GEMM's rounding and reduction."""
+    if (can_use_triton(packed) and packed.ndim == 2 and packed.dtype == torch.uint8
+            and packed.is_contiguous() and scales.is_contiguous() and global_scale.numel() == 1
+            and packed.shape[1] % 8 == 0 and scales.shape == (packed.shape[0], packed.shape[1] // 8)
+            and 0 < packed.numel() < 2**30):
+        out = torch.empty((packed.shape[0], packed.shape[1] * 2), device=packed.device, dtype=out_dtype)
+        with torch.cuda.device(packed.device):
+            _unpack_nvfp4_matrix[(triton.cdiv(packed.numel(), 512),)](
+                packed, scales, global_scale, _e2m1_lut(packed.device), out, packed.numel(), 512,
+            )
+        return out
+    return dequantize_nvfp4_reference(packed, scales, global_scale, out_dtype=out_dtype)
+
+
 def dequantize_block_fp8_reference(
     weight: torch.Tensor,
     scale_inv: torch.Tensor,
@@ -307,6 +336,8 @@ def nvfp4_relu2_moe_forward(
                 64,
             )
         else:
+            bk_up = 128 if hidden % 128 == 0 else 64
+            bk_dn = 128 if inter % 128 == 0 else 64
             _nvfp4_relu2_moe_decode_kernel[(inter // 8, pairs)](
                 x,
                 flat_ids,
@@ -319,7 +350,8 @@ def nvfp4_relu2_moe_forward(
                 hidden,
                 True,
                 8,
-                64,
+                bk_up,
+                num_warps=2,
             )
             _nvfp4_relu2_moe_decode_kernel[(hidden // 8, pairs)](
                 act,
@@ -333,7 +365,8 @@ def nvfp4_relu2_moe_forward(
                 inter,
                 False,
                 8,
-                64,
+                bk_dn,
+                num_warps=2,
             )
         weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
         return weighted.sum(dim=1).to(x.dtype)
@@ -482,6 +515,8 @@ def bf16_moe_forward(
         flat_ids = topk_ids.reshape(-1)
         act = act_buf[:pairs] if act_buf is not None else torch.empty((pairs, inter), dtype=torch.float32, device=x.device)
         yr = yr_buf[:pairs] if yr_buf is not None else torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
+        bk_up = 128 if hidden % 128 == 0 else 64
+        bk_dn = 128 if inter % 128 == 0 else 64
         _bf16_moe_up_decode_kernel[(inter // 8, pairs)](
             x_c,
             flat_ids,
@@ -494,7 +529,8 @@ def bf16_moe_forward(
             gate_first,
             round_act_dtype == torch.bfloat16,
             8,
-            64,
+            bk_up,
+            num_warps=2,
         )
         _bf16_moe_down_decode_kernel[(hidden // 8, pairs)](
             act,
@@ -504,7 +540,8 @@ def bf16_moe_forward(
             hidden,
             inter,
             8,
-            64,
+            bk_dn,
+            num_warps=2,
         )
         weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
         return weighted.sum(dim=1).to(x.dtype)

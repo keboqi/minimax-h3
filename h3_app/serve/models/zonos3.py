@@ -24,6 +24,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -47,6 +48,8 @@ from ..codecs.zac1 import (
     build_interleaved_rope_cos_sin,
 )
 from ..io import PinnedBulkLoader
+from ..cuda_graphs import DecodeGraphs
+from ..kernels.norm_rope import HAS_TRITON
 from ..kernels.linear_attn import gdn_decode_step, gdn_prefill_slot
 from ..kernels.moe import bf16_moe_forward, nvfp4_moe_forward, q8_moe_forward
 from ..kernels.paged_attn import (
@@ -55,6 +58,7 @@ from ..kernels.paged_attn import (
     paged_gqa_decode,
     paged_kv_write_decode,
     paged_kv_write_prefill,
+    supports_paged_decode_graph,
 )
 from ._chat_stream import ChatTokenStream
 from ..prefix_cache import PrefixCache
@@ -559,6 +563,9 @@ class Zonos3SmallRunner:
         self._prefix_cache = PrefixCache[_Zonos3PrefixSnapshot](self.prefix_cache_entries, self.kv_pool)
 
         self._gpu_lock = threading.RLock()
+        self._graphs = DecodeGraphs(self.kv_pool, self.recurrent_pool)
+        self._capture_enabled = False
+        self._decode_inputs: tuple[torch.Tensor, ...] | None = None
         self._scheduler = SlotScheduler[_Zonos3ActiveJob, _Zonos3ActiveJob](
             name="h3-zonos3", slots=self.max_streams, max_pending=64,
             runner_lock=self._gpu_lock, admit=self._admit, step=self._step_active_batch,
@@ -606,6 +613,8 @@ class Zonos3SmallRunner:
 
     def stop(self) -> None:
         self._scheduler.stop()
+        self._graphs.clear()
+        self._decode_inputs = None
         self._prefix_cache.clear()
 
     def weight_refs(self) -> list[tuple[Any, str]]:
@@ -666,6 +675,8 @@ class Zonos3SmallRunner:
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep Zonos3SmallRunner while requests are active.")
             self._prefix_cache.clear()
+            self._graphs.clear()
+            self._decode_inputs = None
             self.kv_pool.drop_all()
             self.recurrent_pool.drop_all()
             offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
@@ -681,6 +692,7 @@ class Zonos3SmallRunner:
             self.codec_decoder.device = self.device
             self.kv_pool.restore_initial(self.device)
             self.recurrent_pool.restore_initial(self.device)
+            self._capture_single_decode()
             self._sleeping = False
 
     # ------------------------------------------------------------------
@@ -708,7 +720,6 @@ class Zonos3SmallRunner:
         encode_bpe_fn: Callable[[str], list[int]] | None = None,
         decode_bpe_fn: Callable[[list[int]], str] | None = None,
     ) -> "Zonos3SmallRunner":
-        del capture_graphs  # dynamic multi-twin + MoE dispatch
         raw_folder = Path(model_dir).resolve()
         folder = raw_folder / "zonos3" if (raw_folder / "zonos3" / "config.json").is_file() else raw_folder
         dev = torch.device(device)
@@ -946,6 +957,11 @@ class Zonos3SmallRunner:
             prefix_cache_entries=prefix_cache_entries,
             voices_dir=eff_voices_dir,
         )
+        runner._capture_enabled = (
+            capture_graphs and HAS_TRITON and exp_fmt == "nvfp4"
+            and supports_paged_decode_graph(dev, head_dim, n_heads, n_kv)
+        )
+        runner._capture_single_decode()
         if start_worker:
             runner.start_worker()
         return runner
@@ -1090,10 +1106,7 @@ class Zonos3SmallRunner:
         if seq_len == 0:
             return torch.empty((0, self.dim), dtype=self.dtype, device=self.device)
         end_pos = start_pos + seq_len
-        if end_pos > self.rope_cos.shape[0]:
-            self.rope_cos, self.rope_sin = build_interleaved_rope_cos_sin(
-                end_pos + 256, self.head_dim, theta=self.rope_theta, device=self.device
-            )
+        self._ensure_rope(end_pos)
 
         if not self.kv_pool.ensure_slot_tokens(slot, end_pos):
             raise EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during prefill")
@@ -1239,6 +1252,36 @@ class Zonos3SmallRunner:
         )
         return hidden
 
+    def _ensure_rope(self, length: int) -> None:
+        if length > self.rope_cos.shape[0]:
+            # A captured graph holds the addresses of both tables.
+            self._graphs.clear()
+            self._decode_inputs = None
+            self.rope_cos, self.rope_sin = build_interleaved_rope_cos_sin(
+                length + 256, self.head_dim, theta=self.rope_theta, device=self.device
+            )
+
+    def _capture_single_decode(self) -> None:
+        """Capture before admission, when slot zero is unused. CFG twins stay eager."""
+        if not self._capture_enabled or not self.kv_pool.ensure_slot_tokens(0, 1):
+            return
+        try:
+            with torch.inference_mode(False):
+                inputs = (
+                    torch.zeros((1, self.dim), device=self.device, dtype=self.dtype),
+                    torch.zeros(1, device=self.device, dtype=torch.int32),
+                    torch.zeros(1, device=self.device, dtype=torch.int32),
+                )
+            self._graphs.capture((1,), lambda _: {"decode": lambda: self._decode_body(*inputs)})
+            self._decode_inputs = inputs
+        except RuntimeError:
+            self._graphs.clear()
+            self._decode_inputs = None
+            logging.getLogger(__name__).warning("Using eager ZONOS3 decode", exc_info=True)
+        finally:
+            self.recurrent_pool.reset_slot(0)
+            self.kv_pool.free_slot(0)
+
     def decode_step_batch(
         self,
         x_in: torch.Tensor,
@@ -1247,16 +1290,16 @@ class Zonos3SmallRunner:
         positions: torch.Tensor,
     ) -> torch.Tensor:
         """Single-step batched decode for `B` streams (`[B, dim]` -> `[B, dim]`)."""
-        bsz = int(x_in.shape[0])
         max_pos = int(positions.max().item()) + 1
-        if max_pos > self.rope_cos.shape[0]:
-            self.rope_cos, self.rope_sin = build_interleaved_rope_cos_sin(
-                max_pos + 256, self.head_dim, theta=self.rope_theta, device=self.device
-            )
+        self._ensure_rope(max_pos)
         for s_val, p_val in zip(slot_ids.tolist(), positions.tolist()):
             if not self.kv_pool.ensure_slot_tokens(int(s_val), int(p_val) + 1):
                 raise EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during decode")
 
+        return self._decode_body(x_in, slot_ids, positions)
+
+    def _decode_body(self, x_in: torch.Tensor, slot_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        bsz = int(x_in.shape[0])
         cos = self.rope_cos.index_select(0, positions.long())  # [B, head_dim // 2]
         sin = self.rope_sin.index_select(0, positions.long())
         seq_lens = (positions + 1).to(torch.int32)
@@ -1425,18 +1468,16 @@ class Zonos3SmallRunner:
             probs = torch.where(excl > float(top_p), torch.zeros_like(probs), probs)
         row_sums = probs.sum(dim=-1, keepdim=True)
         zero_rows = row_sums.squeeze(-1) <= 0.0
-        if bool(zero_rows.any()):
-            probs[zero_rows, 0] = 1.0
-            row_sums = probs.sum(dim=-1, keepdim=True)
+        probs[:, 0] = torch.where(zero_rows, 1.0, probs[:, 0])
+        row_sums = torch.where(zero_rows[:, None], 1.0, row_sums)
         csum_final = torch.cumsum(probs, dim=-1)
         targets = uniforms.to(device=x_rows.device, dtype=torch.float32).unsqueeze(-1) * row_sums
         hit = (csum_final > targets) & (probs > 0.0)
         # First True index per row (fallback to last positive prob index)
         pos_any = hit.any(dim=-1)
         first_idx = torch.argmax(hit.to(torch.int32), dim=-1)
-        if not bool(pos_any.all()):
-            last_pos = max_cand - 1 - torch.argmax(torch.flip((probs > 0.0).to(torch.int32), dims=[-1]), dim=-1)
-            first_idx = torch.where(pos_any, first_idx, last_pos)
+        last_pos = max_cand - 1 - torch.argmax(torch.flip((probs > 0.0).to(torch.int32), dims=[-1]), dim=-1)
+        first_idx = torch.where(pos_any, first_idx, last_pos)
         return idxs.gather(-1, first_idx.unsqueeze(-1)).squeeze(-1)
 
     def _sample_audio_step(self, job: _Zonos3ActiveJob, guided_10_v: torch.Tensor) -> list[int]:
@@ -1448,23 +1489,21 @@ class Zonos3SmallRunner:
 
         # Never sample AUDIO_PAD
         x[:, self.audio_pad_id :] = float("-inf")
-        for c in range(self.n_codebooks):
-            allow_eoa = (j - c) >= 1
-            if not allow_eoa:
-                x[c, self.eoa_id] = float("-inf")
+        x[j:, self.eoa_id] = float("-inf")
 
         # 96-row x 6-codebook distinct-code repetition penalty (`0 <= tok < eoa_id`)
         pen_cbs = min(6, self.n_codebooks)
         pen = float(job.repetition_penalty)
         if abs(pen - 1.0) > 1e-6 and pen > 0.0:
-            rec_dev = job.recent_audio[:, :pen_cbs].to(device=x.device)  # [96, pen_cbs]
-            for c in range(pen_cbs):
-                col = rec_dev[:, c]
-                valid = col[(col >= 0) & (col < self.eoa_id)]
-                if valid.numel() > 0:
-                    uniq = torch.unique(valid)
-                    cur = x[c, uniq]
-                    x[c, uniq] = torch.where(cur > 0.0, cur / pen, cur * pen)
+            recent = job.recent_audio[:, :pen_cbs].T.to(device=x.device, dtype=torch.long)
+            # Invalid history goes into a separate sentinel column. Each distinct
+            # code gets the penalty just once, even when repeated across frames.
+            indices = torch.where((recent >= 0) & (recent < self.eoa_id), recent, self.eoa_id)
+            seen = torch.zeros_like(x[:pen_cbs], dtype=torch.bool)
+            seen.scatter_(1, indices, True)
+            seen[:, self.eoa_id] = False
+            cur = x[:pen_cbs]
+            cur.copy_(torch.where(seen, torch.where(cur > 0.0, cur / pen, cur * pen), cur))
 
         picked = self._sample_from_capped_rows(
             x,
@@ -1669,11 +1708,15 @@ class Zonos3SmallRunner:
         slot_tensor = torch.tensor(slots_list, dtype=torch.int32, device=self.device)
         pos_tensor = torch.tensor(pos_list, dtype=torch.int32, device=self.device)
 
-        hidden_batch = self.decode_step_batch(
-            x_batch,
-            slot_ids=slot_tensor,
-            positions=pos_tensor,
-        )
+        # Slots were reserved above. Re-reading positions from CUDA here would
+        # synchronize the host three times per audio frame.
+        self._ensure_rope(max(pos_list) + 1)
+        if self._decode_inputs is not None and self._graphs.select(len(stream_map)) == 1:
+            for dest, value in zip(self._decode_inputs, (x_batch, slot_tensor, pos_tensor)):
+                dest.copy_(value)
+            hidden_batch = self._graphs.replay(1)
+        else:
+            hidden_batch = self._decode_body(x_batch, slot_tensor, pos_tensor)
 
         for idx, (job, tw) in enumerate(stream_map):
             if tw is None:

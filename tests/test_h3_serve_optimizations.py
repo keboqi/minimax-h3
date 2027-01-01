@@ -66,6 +66,123 @@ class HostRamProbeTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "PyTorch required")
 class SamplingAndRunnerOptimizationTests(unittest.TestCase):
+    def test_nvfp4_matrix_unpack_matches_reference_including_tail(self):
+        from h3_app.serve.kernels.moe import dequantize_nvfp4_reference, unpack_nvfp4_matrix
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        packed = torch.arange(17 * 40, device=device).to(torch.uint8).view(17, 40)
+        scales = torch.linspace(0, 2, 85, device=device).view(17, 5).to(torch.float8_e4m3fn)
+        gs = torch.tensor([0.0123], device=device)
+        for dtype in (torch.bfloat16, torch.float32):
+            expected = dequantize_nvfp4_reference(packed, scales, gs, out_dtype=dtype)
+            self.assertTrue(torch.equal(unpack_nvfp4_matrix(packed, scales, gs, out_dtype=dtype), expected))
+
+    def test_zonos_delayed_end_and_distinct_history_penalty(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from h3_app.serve.models.zonos3 import Zonos3SmallRunner
+
+        sample = Mock(return_value=torch.zeros(10, dtype=torch.long))
+        runner = SimpleNamespace(n_codebooks=10, eoa_id=4, audio_pad_id=5, _sample_from_capped_rows=sample)
+        job = SimpleNamespace(
+            rng=torch.Generator(), sampled_audio_rows=[[], []], repetition_penalty=2.0,
+            recent_audio=torch.tensor([[0, 1, -1, 4, 5, 2]] * 96),
+            top_k=4, top_p=0.9, temperature=0.7, max_steps=100, audio_end_frame=None,
+        )
+        scores = torch.tensor([[2., -2., 1., 0., 3., 5.]] * 10)
+        Zonos3SmallRunner._sample_audio_step(runner, job, scores)
+        expected = scores.clone()
+        expected[:, 5] = -torch.inf
+        expected[2:, 4] = -torch.inf
+        expected[0, 0], expected[1, 1], expected[5, 2] = 1., -4., 0.5
+        self.assertTrue(torch.equal(sample.call_args.args[0], expected))
+
+    def test_qwen_subtalker_batched_inverse_cdf_matches_scalar(self):
+        from h3_app.serve.models.qwen_voice import _sample_codes
+
+        logits = torch.tensor([[2., 3., 3., 1.], [-3., -2., 2., 4.], [1., 0., 2., 3.]])
+        uniforms = torch.tensor([0.95, 0., 0.5])
+        for temperature, k, p in ((0., 1, 1.), (0.9, 1, 0.99), (1., 0, 1.), (0.7, 3, 0.9)):
+            expected = []
+            for row, draw in zip(logits, uniforms):
+                if not temperature:
+                    expected.append(row.argmax())
+                    continue
+                scores = row / temperature
+                if k:
+                    scores[scores < scores.topk(k).values[-1]] = -torch.inf
+                order = torch.arange(len(row))
+                if p < 1:
+                    scores, order = scores.sort(descending=True)
+                    drop = scores.softmax(0).cumsum(0) > p
+                    drop[0] = False
+                    scores[drop] = -torch.inf
+                cdf = scores.softmax(0).cumsum(0)
+                cdf[-1] = 1.
+                expected.append(order[torch.searchsorted(cdf, draw)])
+            actual = _sample_codes(logits, uniforms, temperature, k, p)
+            torch.testing.assert_close(actual, torch.stack(expected), rtol=0, atol=0)
+
+    def test_voice_scan_crosses_block_boundary(self):
+        from h3_app.serve.models.voice_isolator import _selective_scan
+        from h3_app.serve.kernels.norm_rope import HAS_TRITON
+
+        device = "cuda" if HAS_TRITON and torch.cuda.is_available() else "cpu"
+        gen = torch.Generator(device=device).manual_seed(73)
+
+        def rand(*shape):
+            return torch.rand(shape, generator=gen, device=device)
+
+        inputs = (rand(2, 137, 19), rand(2, 137, 19), -rand(19, 16), rand(2, 137, 16),
+                  rand(2, 137, 16), rand(19), rand(2, 137, 19))
+        with torch.inference_mode():
+            with patch("h3_app.serve.models.voice_isolator.can_use_triton", return_value=False):
+                expected = _selective_scan(*inputs)
+            torch.testing.assert_close(_selective_scan(*inputs), expected, rtol=1e-5, atol=1e-5)
+
+    def test_unlimited_svg_rope_uses_llama_half_split_when_not_mla(self):
+        from h3_app.serve.models.unlimited_svg import _apply_deepseek_rope, _build_deepseek_rope_cache
+
+        torch.manual_seed(11)
+        q = torch.randn(4, 2, 16)
+        k = torch.randn(4, 2, 16)
+        cos, sin = _build_deepseek_rope_cache(4, 16, 10000.0, torch.device("cpu"), torch.float32)
+        q_mha, k_mha = _apply_deepseek_rope(q, k, cos, sin, use_mla=False)
+        q_mla, k_mla = _apply_deepseek_rope(q, k, cos, sin, use_mla=True)
+        # Standard LlamaAction rotate_half without de-interleaving
+        half = 8
+        expected_q = q * cos[:, None] + torch.cat((-q[..., half:], q[..., :half]), dim=-1) * sin[:, None]
+        expected_k = k * cos[:, None] + torch.cat((-k[..., half:], k[..., :half]), dim=-1) * sin[:, None]
+        torch.testing.assert_close(q_mha, expected_q, rtol=0, atol=0)
+        torch.testing.assert_close(k_mha, expected_k, rtol=0, atol=0)
+        self.assertFalse(torch.allclose(q_mha, q_mla))
+
+    def test_fp8_and_bf16_moe_kernels_match_reference(self):
+        from h3_app.serve.kernels.moe import bf16_moe_forward, fp8_moe_forward
+        from h3_app.serve.kernels.norm_rope import HAS_TRITON
+
+        device = "cuda" if HAS_TRITON and torch.cuda.is_available() else "cpu"
+        gen = torch.Generator(device=device).manual_seed(29)
+        x = torch.randn((2, 256), generator=gen, device=device, dtype=torch.bfloat16) * 0.25
+        topk_ids = torch.tensor([[0, 2], [1, 3]], device=device, dtype=torch.int32)
+        topk_w = torch.tensor([[0.6, 0.4], [0.3, 0.7]], device=device, dtype=torch.bfloat16)
+
+        w13_bf = torch.randn((4, 256, 256), generator=gen, device=device, dtype=torch.bfloat16) * 0.1
+        w2_bf = torch.randn((4, 256, 128), generator=gen, device=device, dtype=torch.bfloat16) * 0.1
+        with patch("h3_app.serve.kernels.moe.can_use_triton", return_value=False):
+            ref_bf = bf16_moe_forward(x, topk_ids, topk_w, w13_bf, w2_bf, round_act_dtype=torch.bfloat16)
+        act_bf = bf16_moe_forward(x, topk_ids, topk_w, w13_bf, w2_bf, round_act_dtype=torch.bfloat16)
+        torch.testing.assert_close(act_bf, ref_bf, rtol=2e-2, atol=2e-2)
+
+        w13_f8 = (torch.randn((4, 256, 256), generator=gen, device=device, dtype=torch.float32) * 0.2).to(torch.float8_e4m3fn)
+        s13_f8 = torch.rand((4, 2, 2), generator=gen, device=device, dtype=torch.float32) + 0.2
+        w2_f8 = (torch.randn((4, 256, 128), generator=gen, device=device, dtype=torch.float32) * 0.2).to(torch.float8_e4m3fn)
+        s2_f8 = torch.rand((4, 2, 1), generator=gen, device=device, dtype=torch.float32) + 0.2
+        with patch("h3_app.serve.kernels.moe.can_use_triton", return_value=False):
+            ref_f8 = fp8_moe_forward(x, topk_ids, topk_w, w13_f8, s13_f8, w2_f8, s2_f8)
+        act_f8 = fp8_moe_forward(x, topk_ids, topk_w, w13_f8, s13_f8, w2_f8, s2_f8)
+        torch.testing.assert_close(act_f8, ref_f8, rtol=2e-2, atol=2e-2)
+
     def test_graph_capture_requires_supported_triton_attention(self) -> None:
         from h3_app.serve.kernels import paged_attn
 
