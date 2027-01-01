@@ -77,7 +77,7 @@ def check_system_page(browser):
                     {"label": "Sparse attention", "value": "Sage 2"},
                     {"label": "Dense attention", "value": "Flash 3"},
                 ],
-                "workers": {"vidu_s3": "stopped", "lip_sync": "idle"},
+                "workers": {"dub_tools": "stopped", "lip_sync": "idle"},
             }})
         if path == "models":
             model_reads += 1

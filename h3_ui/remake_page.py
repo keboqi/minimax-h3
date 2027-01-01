@@ -29,29 +29,14 @@ from h3_app.remake.model import SECTIONS
 from h3_app.remake.project import Selection
 from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, WINDOW_CHOICES, needs_windows
 
-from h3_app.vidu_s3 import (
-    ATTRIBUTION_TEXT as VIDU_S3_ATTRIBUTION,
-    DEFAULT_RESOLUTION as VIDU_S3_DEFAULT_RESOLUTION,
-    DEFAULT_VARIANT as VIDU_S3_DEFAULT_VARIANT,
-    EDITING_SECTIONS as VIDU_S3_EDITING_SECTIONS,
-    LICENSE_SUMMARY as VIDU_S3_LICENSE_SUMMARY,
-    MAX_EDITING_REFERENCES as VIDU_S3_MAX_REFERENCES,
-    RESOLUTION_PRESETS as VIDU_S3_RESOLUTION_PRESETS,
-    TASK_EDITING as VIDU_S3_TASK_EDITING,
-    clear_draft_cache as clear_vidu_s3_draft_cache,
-    draft_cache_stats as vidu_s3_draft_cache_stats,
-    stop as stop_vidu_s3,
-    vram_guidance as vidu_s3_vram_guidance,
-)
-
 from .engines.remake import (
-    EDIT_MODELS, READY, VIDU_S3, RemakeHandlers, next_run_details, readiness_message, readiness_step,
+    EDIT_MODELS, READY, RemakeHandlers, next_run_details, readiness_message, readiness_step,
 )
 from .job_bindings import owned_generation
 from .page_fields import global_llm_summary, library_items, library_source, spool_upload as _spool
 from .page_routes import (
-    PageRun, commit_shared_volume, decode_inline_upload, file_response, file_version,
-    install_agent_capabilities, install_static_page, interrupt_active_run, owner_of,
+    PageRun, commit_shared_volume, file_response, file_version,
+    install_static_page, interrupt_active_run, owner_of,
     run_job, session_of,
 )
 from .page_runs import Run, Runs, guarded
@@ -59,20 +44,16 @@ from .player_fullscreen import FULLSCREEN_SCRIPT
 
 
 class RemakeRun(PageRun):
-    """A Remake run that also remembers whether its final video spliced untouched source or cached a Vidu draft."""
+    """A Remake run that also remembers whether its final video spliced untouched source."""
 
     def __init__(self, owner: str, project_id: str, kind: str, *, project: str | None = None):
         super().__init__(owner, project_id, kind, project=project)
         self.spliced = False
-        self.draft = False
-        self.draft_video: str | None = None
 
     def public(self, scene_id=None) -> dict[str, Any]:
         return {
             **super().public(scene_id),
             "spliced": self.spliced,
-            "draft": self.draft,
-            "draft_video": self.draft_video,
         }
 
 
@@ -121,13 +102,9 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
 
     register_project_busy_check(app, "remake", _is_remake_busy)
     callback = owned_generation(handlers.generate_remake, "remake")
-    vidu_callback = owned_generation(handlers.generate_vidu_s3_editing, "remake_vidu_s3")
-    vidu_refine_callback = owned_generation(handlers.refine_vidu_s3_editing, "remake_vidu_s3_refine")
     # The Gradio bridge registers an equal callback; without it, retries still need one.
     if gpu:
         JOBS.callbacks.setdefault("remake", callback)
-        JOBS.register_callback("remake_vidu_s3", vidu_callback)
-        JOBS.register_callback("remake_vidu_s3_refine", vidu_refine_callback)
     edit_callback = owned_generation(handlers.quick_edit, "remake_edit")
     # The Jobs tab retries a quick edit through this.
     JOBS.register_callback("remake_edit", edit_callback)
@@ -186,7 +163,6 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         STATIC_TYPES,
         extra_files={"fullscreen.js": (FULLSCREEN_SCRIPT, "application/javascript")},
     )
-    install_agent_capabilities(app, gpu=gpu)
 
     @app.get(f"{api}/boot", include_in_schema=False)
     @guarded
@@ -207,25 +183,6 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
             "writer": {"gemini_models": list(GEMINI_PROMPT_MODELS), "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
                        "openai_models": list(OPENAI_PROMPT_MODELS), "openai_model": DEFAULT_OPENAI_PROMPT_MODEL},
             "global_llm": global_llm_summary(owner),
-            "vidu_s3": {
-                "default_variant": VIDU_S3_DEFAULT_VARIANT,
-                "default_resolution": VIDU_S3_DEFAULT_RESOLUTION,
-                "max_references": VIDU_S3_MAX_REFERENCES,
-                "sections": list(VIDU_S3_EDITING_SECTIONS),
-                "attribution": VIDU_S3_ATTRIBUTION,
-                "license": VIDU_S3_LICENSE_SUMMARY,
-                "resolutions": [{"id": key, "label": label} for key, label in VIDU_S3_RESOLUTION_PRESETS],
-                "variants": [
-                    {
-                        "id": item.variant,
-                        "label": item.label,
-                        "recommended": item.recommended,
-                        "note": item.note,
-                    }
-                    for item in vidu_s3_vram_guidance(VIDU_S3_TASK_EDITING)
-                ],
-                "cache": vidu_s3_draft_cache_stats(handlers.deps.runtime_config().output_dir),
-            },
         }
 
     @app.get(f"{api}/pulse", include_in_schema=False)
@@ -261,32 +218,6 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     def selection(request: Request, body: dict = Body(...)):
         return handlers.selection_state(owner_of(request), _selection(body))
 
-    def _vidu_segments(owner: str, body: dict[str, Any]) -> list[dict[str, Any]] | None:
-        raw = body.get("vidu_segments")
-        if not raw or not isinstance(raw, list):
-            return None
-        cleaned: list[dict[str, Any]] = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            refs: list[str] = []
-            for p in (item.get("references") or []):
-                if p:
-                    handlers.require_readable(owner, p)
-                    refs.append(str(p))
-            tr = item.get("time_range")
-            if isinstance(tr, (list, tuple)) and len(tr) == 2:
-                start_v, end_v = float(tr[0]), float(tr[1])
-            else:
-                start_v, end_v = float(item.get("start") or 0.0), float(item.get("end") or 0.0)
-            cleaned.append({
-                "time_range": [start_v, end_v],
-                "request": str(item.get("request") or ""),
-                "prompt": str(item.get("prompt") or ""),
-                "references": refs,
-            })
-        return cleaned or None
-
     @app.post(f"{api}/check", include_in_schema=False)
     @guarded
     def check(request: Request, body: dict = Body(...)):
@@ -295,14 +226,13 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         chosen = _selection(body)
         video = body.get("video")
         mode = body.get("mode") or "Swap"
-        vidu_segments = _vidu_segments(owner, body) if mode == VIDU_S3 else None
-        long = False if mode == VIDU_S3 else needs_windows(chosen.start, chosen.end, chosen.max_window)
+        long = needs_windows(chosen.start, chosen.end, chosen.max_window)
         message = readiness_message(
             video, chosen.start, chosen.end, body.get("prompt", ""), bool(body.get("pinned")),
             body.get("originals") or {}, pictures, pins, long=long, window=int(body.get("window") or 0),
             smart=bool(body.get("smart")), request=body.get("request", ""),
             window_frames=chosen.max_window if long else None, auto_prompts=bool(body.get("auto_prompts")),
-            mode=mode, vidu_segments=vidu_segments,
+            mode=mode,
         )
         return {
             "ready": message.startswith(READY), "message": message, "step": readiness_step(video, message),
@@ -311,11 +241,6 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
                 chosen.short_edge, sum(1 for path in pictures if path),
                 bool(body.get("pinned")), chosen.max_window,
                 keep_rest=bool(body.get("keep_rest", False)),
-                vidu_variant=body.get("vidu_variant") or VIDU_S3_DEFAULT_VARIANT,
-                vidu_resolution=body.get("vidu_resolution") or VIDU_S3_DEFAULT_RESOLUTION,
-                vidu_seed=int(body.get("vidu_seed") if body.get("vidu_seed") is not None else 42),
-                vidu_segments=vidu_segments,
-                vidu_draft=bool(body.get("vidu_draft", False)),
             ),
         }
 
@@ -366,11 +291,9 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     @guarded
     def save_project(request: Request, body: dict = Body(...)):
         owner, pictures, pins = editor_of(request, body)
-        vidu_segments = _vidu_segments(owner, body)
-        payload = {**body, "vidu_segments": vidu_segments} if vidu_segments is not None else body
         saved = handlers.save_project(owner, _selection(body), body.get("video"),
                                       int(body.get("window") or 0), body.get("prompt", ""),
-                                      bool(body.get("use_carried")), pictures, pins, payload)
+                                      bool(body.get("use_carried")), pictures, pins, body)
         commit_shared_volume(app)
         return saved
 
@@ -523,171 +446,18 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         return {"ok": True}
 
     # Prompt ----------------------------------------------------------------
-    @app.post(f"{api}/rewrite", include_in_schema=True, tags=["Workshop Agent API"])
+    @app.post(f"{api}/rewrite", include_in_schema=False)
     @guarded
     def rewrite(request: Request, body: dict = Body(...)):
-        """Generate, rewrite, or refine a Vidu S3-Editing segment/timeline or Remake window prompt."""
+        """Generate or rewrite a Remake window prompt."""
         owner, pictures, pins = editor_of(request, body)
         mode = body.get("mode")
-        vidu_segments = _vidu_segments(owner, body) if mode == VIDU_S3 else None
-        prompt_mode = str(body.get("prompt_mode") or body.get("action") or "auto").strip().lower()
-        feedback = str(body.get("feedback") or "").strip()
-        partial_regen = bool(body.get("partial_regen", False))
-        raw_targets = body.get("target_indices")
-        target_indices = [int(i) for i in raw_targets] if isinstance(raw_targets, (list, tuple)) and len(raw_targets) > 0 else None
-
-        if mode == VIDU_S3 and vidu_segments and (body.get("rewrite_all") or target_indices is not None):
-            segments, status = handlers.rewrite_vidu_s3_timeline(
-                owner, _selection(body), body.get("video"), vidu_segments, body.get("writer") or {},
-                target_indices=target_indices,
-                prompt_mode=prompt_mode,
-                feedback=feedback,
-                partial_regen=partial_regen,
-            )
-            return {"segments": segments, "status": status, "target_indices": target_indices}
-        seg_index = body.get("vidu_segment_index")
         suggestion, status = handlers.rewrite_prompt(
             owner, _selection(body), int(body.get("window") or 0), body.get("request", ""),
             mode, body.get("video"), bool(body.get("pinned")), pictures, pins, body.get("writer") or {},
             smart=bool(body.get("smart")), use_carried=body.get("use_carried", True) is not False,
-            vidu_segments=vidu_segments,
-            vidu_segment_index=int(seg_index) if seg_index is not None else None,
-            prompt_mode=prompt_mode,
-            feedback=feedback,
-            partial_regen=partial_regen,
         )
-        return {"suggestion": suggestion, "status": status, "vidu_segment_index": seg_index}
-
-    # Workshop Agent API (Vidu S3-Editing project upsert & read) ------------
-    @app.get(f"{api}/vidu/projects", include_in_schema=True, tags=["Workshop Agent API"])
-    @guarded
-    def list_vidu_projects(request: Request):
-        """List saved Remake projects (including Vidu S3-Editing timed projects)."""
-        return {"projects": handlers.project_rows(owner_of(request))}
-
-    @app.get(f"{api}/vidu/projects/{{key}}", include_in_schema=True, tags=["Workshop Agent API"])
-    @guarded
-    def get_vidu_project(key: str, request: Request):
-        """Read a saved Remake / Vidu S3-Editing project with its persisted timed segments."""
-        return {"project": handlers.load_project(owner_of(request), key)}
-
-    @app.post(f"{api}/vidu/projects", include_in_schema=True, tags=["Workshop Agent API"])
-    @guarded
-    def upsert_vidu_project(request: Request, body: dict = Body(...)):
-        """Single-call agent endpoint to create/update a Vidu S3-Editing timed project, attach inline/path refs, and optionally refine prompts."""
-        owner = owner_of(request)
-        existing_key = str(body.get("project") or body.get("key") or "").strip() or None
-        video = body.get("video")
-        selection_raw = body.get("selection")
-
-        if existing_key:
-            loaded = handlers.load_project(owner, existing_key)
-            video = video or loaded.get("source")
-            if not isinstance(selection_raw, dict):
-                selection_raw = loaded.get("selection") or {}
-        if not video:
-            raise H3Error("Provide 'video' (path from POST /remake/api/source or /source/library) or an existing 'project' key.")
-        handlers.require_readable(owner, video)
-
-        from h3_app.media_tools import probe_video_metadata
-        from h3_app.staging import file_content_sha256
-
-        meta = probe_video_metadata(Path(str(video)))
-        if not isinstance(selection_raw, dict):
-            selection_raw = {}
-        start_s = float(body.get("start") if body.get("start") is not None else selection_raw.get("start") or 0.0)
-        end_s = float(body.get("end") if body.get("end") is not None else selection_raw.get("end") or meta.duration)
-        end_s = max(start_s + 0.5, min(float(meta.duration), end_s))
-        sha = str(selection_raw.get("sha") or file_content_sha256(Path(str(video))))
-        chosen = Selection(
-            sha,
-            start_s,
-            end_s,
-            int(selection_raw.get("short_edge") or DEFAULT_SHORT_EDGE),
-            int(selection_raw.get("mix") or 0),
-            int(selection_raw.get("max_window") or DEFAULT_WINDOW_FRAMES),
-        )
-
-        raw_segments = body.get("vidu_segments")
-        if not isinstance(raw_segments, list) or not raw_segments:
-            raw_segments = [{"time_range": [0.0, round(end_s - start_s, 3)], "request": str(body.get("request") or ""), "prompt": str(body.get("prompt") or ""), "references": []}]
-
-        cleaned_segments: list[dict[str, Any]] = []
-        with TemporaryDirectory(prefix="h3-remake-agent-") as tmp:
-            for seg in raw_segments:
-                if not isinstance(seg, dict):
-                    continue
-                tr = seg.get("time_range")
-                if isinstance(tr, (list, tuple)) and len(tr) == 2:
-                    s_v, e_v = float(tr[0]), float(tr[1])
-                else:
-                    s_v, e_v = float(seg.get("start") or 0.0), float(seg.get("end") or (end_s - start_s))
-                refs: list[str] = []
-                for p in (seg.get("references") or ()):
-                    if p:
-                        handlers.require_readable(owner, p)
-                        refs.append(str(p))
-                for file_obj in (seg.get("inline_references") or ()):
-                    if len(refs) >= VIDU_S3_MAX_REFERENCES:
-                        break
-                    src = decode_inline_upload(file_obj, tmp, IMAGE_EXTENSIONS, default_ext=".png")
-                    refs.append(handlers.adopt_picture(owner, src))
-                cleaned_segments.append({
-                    "time_range": [round(s_v, 3), round(e_v, 3)],
-                    "request": str(seg.get("request") or ""),
-                    "prompt": str(seg.get("prompt") or ""),
-                    "references": refs[:VIDU_S3_MAX_REFERENCES],
-                })
-
-        status = "Vidu S3-Editing project saved."
-        ai_cfg = body.get("ai_rewrite")
-        if isinstance(ai_cfg, dict) and ai_cfg.get("enabled", True):
-            raw_targets = ai_cfg.get("target_indices")
-            t_indices = [int(i) for i in raw_targets] if isinstance(raw_targets, (list, tuple)) and raw_targets else None
-            rewritten, status = handlers.rewrite_vidu_s3_timeline(
-                owner,
-                chosen,
-                str(video),
-                cleaned_segments,
-                ai_cfg.get("writer") or body.get("writer") or {},
-                target_indices=t_indices,
-                prompt_mode=str(ai_cfg.get("mode") or "auto"),
-                feedback=str(ai_cfg.get("feedback") or ""),
-                partial_regen=bool(ai_cfg.get("partial_regen", False)),
-            )
-            if rewritten:
-                cleaned_segments = rewritten
-
-        first_refs = (cleaned_segments[0]["references"] if cleaned_segments else [])[:MAX_PICTURES]
-        pictures = [*first_refs, *([None] * MAX_PICTURES)][:MAX_PICTURES]
-        pins = [None] * MAX_PICTURES
-        save_body = {
-            "project": existing_key,
-            "mode": VIDU_S3,
-            "request": str(body.get("request") or (cleaned_segments[0]["request"] if cleaned_segments else "")),
-            "keep_rest": bool(body.get("keep_rest", False)),
-            "vidu_variant": body.get("vidu_variant") or VIDU_S3_DEFAULT_VARIANT,
-            "vidu_resolution": body.get("vidu_resolution") or VIDU_S3_DEFAULT_RESOLUTION,
-            "vidu_seed": int(body.get("vidu_seed") if body.get("vidu_seed") is not None else 42),
-            "vidu_draft": bool(body.get("vidu_draft", False)),
-            "vidu_segments": cleaned_segments,
-        }
-        saved = handlers.save_project(
-            owner,
-            chosen,
-            str(video),
-            0,
-            cleaned_segments[0]["prompt"] if cleaned_segments else "",
-            False,
-            pictures,
-            pins,
-            save_body,
-        )
-        if body.get("name"):
-            handlers.rename_project(owner, saved["key"], str(body["name"]))
-            saved = handlers.project_data(owner, saved["key"])
-        commit_shared_volume(app)
-        return {"project": saved, "status": status, "url": f"/remake/?project={saved['key']}"}
+        return {"suggestion": suggestion, "status": status}
 
     # Files -----------------------------------------------------------------
     @app.get(f"{api}/file", include_in_schema=False)
@@ -746,51 +516,6 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         writer = body.get("writer") or {}
         handlers.set_writer_keys(owner, writer.get("gemini_key"), writer.get("openai_key"), writer.get("openai_url"))
         session = session_of(request)
-        if body.get("mode") == VIDU_S3:
-            vidu_segments = _vidu_segments(owner, body)
-            first_refs = (vidu_segments[0]["references"] if vidu_segments else [path for path in pictures if path])[:VIDU_S3_MAX_REFERENCES]
-            ref_1 = first_refs[0] if len(first_refs) >= 1 else None
-            ref_2 = first_refs[1] if len(first_refs) >= 2 else None
-            patch_video = str(body.get("vidu_patch_video") or "").strip() or None
-            patch_seg_raw = body.get("vidu_patch_segment_index")
-            patch_seg_index = int(patch_seg_raw) if (patch_video and patch_seg_raw is not None) else None
-            if patch_video:
-                handlers.require_readable(owner, patch_video)
-            vidu_values = [
-                body.get("video"),
-                chosen.start,
-                chosen.end,
-                body.get("prompt", "") or (vidu_segments[0]["prompt"] if vidu_segments else ""),
-                ref_1,
-                ref_2,
-                body.get("vidu_variant") or VIDU_S3_DEFAULT_VARIANT,
-                body.get("vidu_resolution") or VIDU_S3_DEFAULT_RESOLUTION,
-                int(body.get("vidu_seed") if body.get("vidu_seed") is not None else 42),
-                bool(body.get("keep_rest", False)),
-                json.dumps(vidu_segments) if vidu_segments else None,
-                bool(body.get("vidu_draft", False)),
-                patch_video,
-                patch_seg_index,
-            ]
-
-            def work_vidu(run: RemakeRun):
-                for output, status in run_job(
-                    run, owner, session, "remake_vidu_s3", vidu_values, JOBS.callbacks["remake_vidu_s3"],
-                    media_indices=tuple(idx for idx in (0, 4, 5) if vidu_values[idx]),
-                    output_indices=(0,),
-                ):
-                    if status:
-                        run.status = status
-                    if output:
-                        run.result_url = handlers.grant(owner, output)
-                        run.spliced = handlers.is_spliced_output(output)
-                        draft_info = handlers.vidu_draft_info(output)
-                        run.draft = bool(draft_info)
-                        run.draft_video = draft_info["video"] if draft_info else None
-                    run.revision += 1
-
-            runs.start(RemakeRun(owner, RUN_KEY, "generate_vidu_s3", project=body.get("project")), work_vidu)
-            return {"run": run_payload(owner)}
 
         values = [
             body.get("mode"), body.get("video"), chosen.start, chosen.end, chosen.short_edge, body.get("prompt", ""),
@@ -817,67 +542,12 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         runs.start(RemakeRun(owner, RUN_KEY, "generate", project=body.get("project")), work)
         return {"run": run_payload(owner)}
 
-    @app.post(f"{api}/vidu-refine", include_in_schema=False)
-    @guarded
-    def vidu_refine(request: Request, body: dict = Body(...)):
-        """Refine a cached Vidu S3-Editing draft latent bundle to 2× HD without re-running the Backbone."""
-        require_gpu()
-        owner = owner_of(request)
-        draft_video = str(body.get("video") or "").strip()
-        if not draft_video:
-            raise H3Error("Select a Vidu S3 draft result to refine.")
-        handlers.require_readable(owner, draft_video)
-        if not handlers.vidu_draft_info(draft_video):
-            raise H3Error("This video has no cached Vidu S3 draft latent to refine.")
-        session = session_of(request)
-
-        def work_refine(run: RemakeRun):
-            for output, status in run_job(
-                run, owner, session, "remake_vidu_s3_refine", [draft_video], JOBS.callbacks["remake_vidu_s3_refine"],
-                media_indices=(0,),
-                output_indices=(0,),
-            ):
-                if status:
-                    run.status = status
-                if output:
-                    run.result_url = handlers.grant(owner, output)
-                    run.spliced = handlers.is_spliced_output(output)
-                    run.draft = False
-                    run.draft_video = None
-                run.revision += 1
-
-        runs.start(RemakeRun(owner, RUN_KEY, "refine_vidu_s3", project=body.get("project")), work_refine)
-        return {"run": run_payload(owner)}
-
-    @app.get(f"{api}/vidu-cache", include_in_schema=False)
-    @guarded
-    def vidu_cache(request: Request):
-        owner_of(request)
-        return {"cache": vidu_s3_draft_cache_stats(handlers.deps.runtime_config().output_dir)}
-
-    @app.post(f"{api}/vidu-cache/clear", include_in_schema=False)
-    @guarded
-    def vidu_cache_clear(request: Request):
-        owner_of(request)
-        out_dir = handlers.deps.runtime_config().output_dir
-        cleared = clear_vidu_s3_draft_cache(out_dir)
-        return {"cleared": cleared, "cache": vidu_s3_draft_cache_stats(out_dir)}
-
     @app.post(f"{api}/interrupt", include_in_schema=False)
     @guarded
     def stop(request: Request):
         require_gpu()
         owner = owner_of(request)
-        active_vidu = runs.active(owner, RUN_KEY, "generate_vidu_s3")
-        active_refine = runs.active(owner, RUN_KEY, "refine_vidu_s3")
-        if active_vidu is not None:
-            stop_vidu_s3()
-            message = interrupted(request, active_vidu, "remake_vidu_s3")
-        elif active_refine is not None:
-            stop_vidu_s3()
-            message = interrupted(request, active_refine, "remake_vidu_s3_refine")
-        else:
-            message = interrupted(request, runs.active(owner, RUN_KEY, "generate"), "remake")
+        message = interrupted(request, runs.active(owner, RUN_KEY, "generate"), "remake")
         return {"message": message, "run": run_payload(owner)}
 
     # Quick edit ------------------------------------------------------------

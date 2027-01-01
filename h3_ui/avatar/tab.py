@@ -1,4 +1,4 @@
-"""The top-level Avatar tab: hosts the standalone `/avatar/` Vidu S3-Avatar workspace."""
+"""The top-level Avatar tab: hosts the standalone `/avatar/` Virtual Hosts workspace."""
 
 from __future__ import annotations
 

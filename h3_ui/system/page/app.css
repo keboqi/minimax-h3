@@ -1376,7 +1376,7 @@ a:hover { text-decoration: underline; }
 .kind-storyboard { background: var(--kind-storyboard-bg); color: var(--kind-storyboard-ink); }
 .kind-soundstage { background: var(--kind-soundstage-bg); color: var(--kind-soundstage-ink); }
 .kind-dubbing { background: var(--kind-dubbing-bg); color: var(--kind-dubbing-ink); }
-.kind-avatar, .kind-remake { background: var(--kind-remake-bg); color: var(--kind-remake-ink); }
+.kind-remake { background: var(--kind-remake-bg); color: var(--kind-remake-ink); }
 .kind-podcast { background: var(--kind-podcast-bg); color: var(--kind-podcast-ink); }
 .kind-virtual_host { background: var(--kind-virtual_host-bg); color: var(--kind-virtual_host-ink); }
 

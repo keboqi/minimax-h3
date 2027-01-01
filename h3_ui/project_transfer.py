@@ -1432,7 +1432,6 @@ def build_project_import_view(
         gr.Markdown(
             "### Import projects from another server\n"
             "Works with both Prism Studio and Prism Workshop URLs. Imports projects and custom Virtual Hosts. "
-            "Avatar transfers include rendered takes. GPU draft and checkpoint caches stay on the source server. "
             "Choosing **Overwrite existing** syncs incrementally so only changed or newly generated files transfer.",
             elem_classes=["h3-ops-section-title"],
         )

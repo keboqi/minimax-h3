@@ -739,7 +739,7 @@ export function startWorkspace() {
     if (actionButtons) actionButtons.hidden = showTimelineQuickJumps;
     const tlBar = $("timeline-selection-bar");
     if (tlBar && !showTimelineQuickJumps) tlBar.hidden = true;
-    for (const id of ["speak", "remix", "interrupt", "send-to-avatar"]) if (!onMixOrTimeline) $(id).hidden = true;
+    for (const id of ["speak", "remix", "interrupt"]) if (!onMixOrTimeline) $(id).hidden = true;
     for (const id of ["to-script", "cast-interrupt", "make-missing"]) $(id).hidden = !onCast;
     for (const id of ["plan-shots", "draw-shots", "video-interrupt", "drawn-chip", "auto-generate-videos"]) {
       const el = $(id);
@@ -829,8 +829,6 @@ export function startWorkspace() {
     $("remix").disabled = running || savingVideo || !result;
     $("speak").title = state.boot.gpu ? "" : NO_GPU;
     $("remix").hidden = !result;
-    $("send-to-avatar").hidden = !result;
-    $("send-to-avatar").disabled = running || savingVideo || !result;
     $("interrupt").hidden = !running || Boolean(state.run?.starting);
     $("video-interrupt").hidden = !savingVideo;
     const regenerate = $("regenerate");
@@ -2015,20 +2013,6 @@ export function startWorkspace() {
     });
     $("speak").addEventListener("click", () => speak("generate"));
     $("remix").addEventListener("click", () => speak("remix"));
-    $("send-to-avatar")?.addEventListener("click", async () => {
-      if (!state.project?.name) return;
-      try {
-        await post("/project/send-to-avatar", {name: state.project.name});
-        toast("Sent Soundstage mix to Avatar Studio.");
-        try {
-          const pick = [...window.parent.document.querySelectorAll(".h3-task-picker label")]
-            .find((l) => l.textContent.trim() === "Avatar");
-          pick?.querySelector("input")?.click();
-        } catch { window.open("/avatar/", "_blank"); }
-      } catch (err) {
-        toast(err.message || "Could not send Soundstage mix to Avatar.", true);
-      }
-    });
     $("engine-chip")?.addEventListener("click", () => openSpeechSettings());
     $("music-model-link")?.addEventListener("click", () => openCastMusic());
     $("music-enabled").addEventListener("change", (event) => {

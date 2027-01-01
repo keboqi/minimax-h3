@@ -70,7 +70,7 @@ ENGINES += (
     EngineCapability("mai_image", "MAI-Image", ("Image",),
                      "MAI-Image 2.7 and 2.7 Flash generation and editing at native 1K and 2K sizes."),
     EngineCapability("remake", "Remake", ("Remake",),
-                     "Edit existing footage with Viggle Remake (MiniMax H3) or Vidu S3 Editing (Mini / Pro)."),
+                     "Edit existing footage with Viggle Remake (MiniMax H3)."),
     EngineCapability("storyboard", "Storyboard", ("Storyboard",),
                      "Long videos as scenes: each flows on from the last or cuts to a new shot, "
                      "generated with MiniMax H3 and joined into one video."),
@@ -83,9 +83,8 @@ ENGINES += (
     EngineCapability("dub", "Dubbing", ("Dub",),
                      "Translate and dub video speech with cloned voices: Cohere / MOSS / Nemotron / Qwen3-ASR "
                      "transcription, diarization, Drama 3 / S2-Pro / ZONOS3-Small speech, and MuseTalk / LatentSync / TBDub lip-sync."),
-    EngineCapability("avatar", "Vidu S3 Avatar", ("Avatar",),
-                     "Audio-driven talking and acting character video with timed prompts and reference images "
-                     "(Powered by Vidu S3, Mini default / Pro option)."),
+    EngineCapability("avatar", "Virtual Hosts", ("Avatar",),
+                     "Shared 2D .bcpuppet virtual hosts with 30 Hz lip-sync for Podcast Studio, Dubbing, and Soundstage."),
 )
 TASKS = ("Video", "Image", "Audio / Music", "Remake", "Avatar", "Storyboard", "TTS", "Podcast", "Dub")
 # Navigation and preference restoration use the first engine as the default.

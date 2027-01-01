@@ -60,8 +60,6 @@ CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
 CODECOPSD_REF2VA_REVISION = "c2b05dab44d17fa61c2d47e20b8b4490aec1a329"
 SILENT_ACTING_REPO = "garyswansrs/index_tts_2_vllm"
 SILENT_ACTING_REVISION = "246184f126c55c65d86a29fec0e17dcb8a32fbed"
-SENSENOVA_REALITA_REPO = "Comfy-Org/SenseNova-Realita"
-SENSENOVA_REALITA_REVISION = "067a6670a4e3ea461782b2179d29a0601dc6a32c"
 BASALT_UNCENSORED_REPO = "Delamain21/Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4-Basalt"
 BASALT_UNCENSORED_FILE = "Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4.basalt"
 BASALT_OFFICIAL_REPO = "jesdga/Qwen4-35B-A3B-Basalt"
@@ -658,14 +656,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "SOLRICKS Silent Acting v1 · facial motion LoRA (BF16, rank 32)",
         expected_sha256="5a346758af26a08e2146abbc78e69ae37b35f8ef633dccd7b2bdc2768e4fc85c",
         revision=SILENT_ACTING_REVISION,
-    ),
-    "sensenova_realita_int8": ModelSpec(
-        SENSENOVA_REALITA_REPO,
-        "diffusion_models",
-        "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors",
-        "SenseNova-Realita V1.0 · INT8 ConvRot streaming H3 Avatar",
-        expected_sha256="98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7",
-        revision=SENSENOVA_REALITA_REVISION,
     ),
     "speed_fl2va": ModelSpec(
         MODEL_REPO,

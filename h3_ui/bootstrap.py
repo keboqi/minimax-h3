@@ -406,8 +406,6 @@ def build_ui(
                     services=AvatarPageServices.from_bootstrap(
                         services,
                         library=remake_library,
-                        remake=engine_handlers["remake"].receive_source,
-                        storyboard_handlers=services.storyboard_handlers,
                     ),
                 ),
             )

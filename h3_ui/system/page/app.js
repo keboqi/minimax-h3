@@ -14,7 +14,6 @@
     ["storyboard", "Storyboard"],
     ["dubbing", "Dubbing"],
     ["remake", "Remake"],
-    ["avatar", "Avatar"],
     ["podcast", "Podcast"],
     ["virtual_host", "Virtual Host"],
   ];
@@ -508,7 +507,6 @@
     const listEl = $("workers-slots-list");
     if (listEl) {
       const labels = {
-        vidu_s3: ["Vidu S3 Avatar Worker", "Audio-driven character animation (Mini / Pro)"],
         lip_sync: ["Lip-Sync Worker", "MuseTalk / LatentSync / TBDub runtime"],
         dub_tools: ["Dubbing DSP Worker", "Audio separation & forced alignment"],
       };
@@ -529,7 +527,7 @@
         }));
       } else {
         listEl.replaceChildren(
-          h("div", {class: "callout soft small"}, "No dedicated local worker slots reported yet. Workers start on demand for Avatar, Lip-Sync, and Dubbing."));
+          h("div", {class: "callout soft small"}, "No dedicated local worker slots reported yet. Workers start on demand for Lip-Sync and Dubbing."));
       }
     }
 
@@ -749,7 +747,7 @@
       const basaltBit = l.provider === "basalt"
         ? `Basalt :${l.basalt_port || 8095} (${st})`
         : `LLM: ${l.provider_label || "Gemini"}`;
-      const labels = {vidu_s3: "Vidu S3", lip_sync: "Lip-Sync", dub_tools: "Dubbing"};
+      const labels = {lip_sync: "Lip-Sync", dub_tools: "Dubbing"};
       const workers = Object.entries(b.workers || {});
       const active = workers.filter(([, state]) => ["running", "busy"].includes(state));
       if (active.length) setPill(shPill, "", `${active.length} local worker${active.length === 1 ? "" : "s"}`);
@@ -1231,7 +1229,7 @@
     return "project";
   };
   const pluralItems = (items, prefix = "") => plural(items.length, `${prefix}${itemNoun(items)}`);
-  const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM", avatar: "AV", podcast: "PD", virtual_host: "VH"};
+  const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM", podcast: "PD", virtual_host: "VH"};
   const KIND_ORDER = Object.fromEntries(PROJECT_KINDS.map(([kind], index) => [kind, index]));
   const ICONS = {
     pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',

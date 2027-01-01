@@ -167,116 +167,6 @@ def _haru_spec(checkpoint: str, description: str) -> SnapshotSpec:
     )
 
 
-def _vidu_s3_path(task: str, variant: str, root: Path) -> Path:
-    from h3_app import vidu_s3
-
-    return vidu_s3.backbone_dir(root, task, variant)
-
-
-def _vidu_s3_ready(task: str, variant: str, root: Path) -> bool:
-    from h3_app import vidu_s3
-
-    return vidu_s3.weights_ready(root, task, variant)
-
-
-def _vidu_s3_download(task: str, variant: str, root: Path) -> None:
-    from h3_app import vidu_s3
-
-    vidu_s3.ensure_vidu_s3_models_local(
-        root,
-        task,
-        variant,
-        token=os.environ.get("HF_TOKEN"),
-        log=lambda message: print(f"[workshop] {message}", flush=True),
-    )
-
-
-def _vidu_s3_spec(task: str, variant: str, description: str) -> SnapshotSpec:
-    from h3_app import vidu_s3
-
-    gb = vidu_s3.CHECKPOINT_SIZES_GB[(task, variant)]
-    return SnapshotSpec(
-        "Vidu S3",
-        "GensPI/Vidu-S3",
-        f"{description} (~{gb:.0f} GB + shared T5Gemma/VAE)",
-        partial(_vidu_s3_path, task, variant),
-        partial(_vidu_s3_ready, task, variant),
-        partial(_vidu_s3_download, task, variant),
-    )
-
-
-def _vidu_s3_text_encoder_path(root: Path) -> Path:
-    from h3_app.vidu_s3 import policy
-
-    return policy.text_encoder_dir(root)
-
-
-def _vidu_s3_text_encoder_ready(root: Path) -> bool:
-    from h3_app.vidu_s3 import policy
-
-    return policy.has_safetensors_bundle(policy.text_encoder_dir(root))
-
-
-def _vidu_s3_text_encoder_download(root: Path) -> None:
-    from huggingface_hub import snapshot_download
-    from h3_requirements import VIDU_S3_TEXT_ENCODER_REPO
-
-    target = _vidu_s3_text_encoder_path(root)
-    target.mkdir(parents=True, exist_ok=True)
-    snapshot_download(VIDU_S3_TEXT_ENCODER_REPO, local_dir=str(target), token=os.environ.get("HF_TOKEN") or None)
-
-
-def _vidu_s3_video_vae_path(root: Path) -> Path:
-    from h3_app.vidu_s3 import policy
-
-    return policy.video_vae_path(root).parent
-
-
-def _vidu_s3_video_vae_ready(root: Path) -> bool:
-    from h3_app.vidu_s3 import policy
-
-    vae = policy.video_vae_path(root)
-    return vae.is_file() and vae.stat().st_size > 1_000_000
-
-
-def _vidu_s3_video_vae_download(root: Path) -> None:
-    from huggingface_hub import hf_hub_download
-    from h3_requirements import VIDU_S3_VIDEO_VAE_FILE, VIDU_S3_VIDEO_VAE_REPO
-
-    target = _vidu_s3_video_vae_path(root)
-    target.mkdir(parents=True, exist_ok=True)
-    hf_hub_download(
-        VIDU_S3_VIDEO_VAE_REPO,
-        VIDU_S3_VIDEO_VAE_FILE,
-        local_dir=str(target),
-        token=os.environ.get("HF_TOKEN") or None,
-    )
-
-
-def _vidu_s3_wav2vec_path(root: Path) -> Path:
-    from h3_app.vidu_s3 import policy
-
-    return policy.wav2vec_dir(root)
-
-
-def _vidu_s3_wav2vec_ready(root: Path) -> bool:
-    from h3_app.vidu_s3 import policy
-
-    target = policy.wav2vec_dir(root)
-    return (target / "config.json").is_file() and any(
-        (target / name).is_file() for name in ("pytorch_model.bin", "model.safetensors")
-    )
-
-
-def _vidu_s3_wav2vec_download(root: Path) -> None:
-    from huggingface_hub import snapshot_download
-    from h3_requirements import VIDU_S3_WAV2VEC_REPO
-
-    target = _vidu_s3_wav2vec_path(root)
-    target.mkdir(parents=True, exist_ok=True)
-    snapshot_download(VIDU_S3_WAV2VEC_REPO, local_dir=str(target), token=os.environ.get("HF_TOKEN") or None)
-
-
 def _s2pro_settings(root: Path):
     from h3_app.audio.serving.s2pro import S2ProSettings
 
@@ -697,9 +587,6 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
         KANDINSKY3D_TEX_HF_REPO,
         S2_PRO_HF_REPO,
         UNLIMITED_SVG_HF_REPO,
-        VIDU_S3_TEXT_ENCODER_REPO,
-        VIDU_S3_VIDEO_VAE_REPO,
-        VIDU_S3_WAV2VEC_REPO,
         ZONOS3_HF_REPO,
     )
 
@@ -804,34 +691,6 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
             lambda root: __import__(
                 "h3_app.podcast.minicpm_serving", fromlist=["ensure_minicpm_checkpoint_local"]
             ).ensure_minicpm_checkpoint_local("Xylolabs/MiniCPM-o-5_5-NVFP4", root),
-        ),
-        "vidu_s3_editing_mini": _vidu_s3_spec("editing", "mini", "Vidu S3-Editing Mini (INT8, default single-GPU)"),
-        "vidu_s3_editing_pro": _vidu_s3_spec("editing", "pro", "Vidu S3-Editing Pro (W4A8 MoE, H200/B200/B300)"),
-        "vidu_s3_avatar_mini": _vidu_s3_spec("avatar", "mini", "Vidu S3-Avatar Mini (INT8, default single-GPU)"),
-        "vidu_s3_avatar_pro": _vidu_s3_spec("avatar", "pro", "Vidu S3-Avatar Pro (W4A8 MoE, H200/B200/B300)"),
-        "vidu_s3_text_encoder": SnapshotSpec(
-            "Vidu S3",
-            VIDU_S3_TEXT_ENCODER_REPO,
-            "T5Gemma 9B-9B PrefixLM text encoder shared by Vidu S3 (gated)",
-            _vidu_s3_text_encoder_path,
-            _vidu_s3_text_encoder_ready,
-            _vidu_s3_text_encoder_download,
-        ),
-        "vidu_s3_video_vae": SnapshotSpec(
-            "Vidu S3",
-            VIDU_S3_VIDEO_VAE_REPO,
-            "Wan2.2 TI2V-5B Video VAE shared by Vidu S3",
-            _vidu_s3_video_vae_path,
-            _vidu_s3_video_vae_ready,
-            _vidu_s3_video_vae_download,
-        ),
-        "vidu_s3_wav2vec": SnapshotSpec(
-            "Vidu S3",
-            VIDU_S3_WAV2VEC_REPO,
-            "Wav2Vec2 Base 960h audio encoder for Vidu S3 Avatar",
-            _vidu_s3_wav2vec_path,
-            _vidu_s3_wav2vec_ready,
-            _vidu_s3_wav2vec_download,
         ),
         "unlimited_svg": SnapshotSpec(
             "Unlimited-SVG",
@@ -1030,7 +889,6 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
         "Podcast (Haru)": (),
         "Podcast (AmphionLive)": (),
         "Podcast (Fish Realtime1-Mini)": (),
-        "Vidu S3": (),
         "Dubbing": (),
         "Dubbing (Lip-Sync)": (),
         "SeedVR2": ("seedvr2_",),
@@ -1130,10 +988,6 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         "Podcast AmphionLive 4B": ("amphionlive_4b", "amphionlive_talker", "amphionlive_encoder"),
         "Podcast Fish Realtime1-Mini + S2-Pro": ("fish_realtime_thinker", "fish_realtime_atd", "s2pro_sglang_checkpoint"),
         "Podcast MiniCPM-o 5.5 NVFP4": ("minicpm_o_nvfp4",),
-        "Vidu S3 Editing Mini (default)": ("vidu_s3_editing_mini",),
-        "Vidu S3 Avatar Mini (default)": ("vidu_s3_avatar_mini",),
-        "Vidu S3 Editing Pro (H200/B200/B300)": ("vidu_s3_editing_pro",),
-        "Vidu S3 Avatar Pro (H200/B200/B300)": ("vidu_s3_avatar_pro",),
         "Unlimited-SVG": ("unlimited_svg",),
         "Kandinsky3D (Geometry + DINOv3 + PBR Texture)": ("kandinsky3d_geo", "kandinsky3d_dino", "kandinsky3d_tex"),
         "Kandinsky3D Geometry only": ("kandinsky3d_geo", "kandinsky3d_dino"),

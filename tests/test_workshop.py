@@ -131,7 +131,7 @@ class ModelManagerTests(unittest.TestCase):
         self.assertEqual((row[1], row[2], row[3]), ("drama3_serving", drama.name + "/", "Installed"))
 
     def test_snapshot_download_calls_runtime_downloaders(self):
-        from h3_app import audio_tools, vidu_s3
+        from h3_app import audio_tools
         from h3_app.drama3.serving import server
         from h3_app.podcast import haru_serving
 
@@ -142,15 +142,10 @@ class ModelManagerTests(unittest.TestCase):
             "stable_audio3_medium",
             "haru_122b_nvfp4",
             "haru_4b",
-            "vidu_s3_editing_mini",
-            "vidu_s3_editing_pro",
-            "vidu_s3_avatar_mini",
-            "vidu_s3_avatar_pro",
         ]
         with patch.object(audio_tools, "download") as audio, \
                 patch.object(server, "ensure_model") as drama, \
                 patch.object(haru_serving, "ensure_haru_checkpoint_local") as haru, \
-                patch.object(vidu_s3, "ensure_vidu_s3_models_local") as vidu, \
                 patch.object(manager_module, "sync_models") as files, \
                 patch.dict("os.environ", {"HF_TOKEN": "token"}):
             result = self.manager.download(core_snapshots)
@@ -167,13 +162,6 @@ class ModelManagerTests(unittest.TestCase):
             ("nvfp4", self.manager.root), ("4b", self.manager.root),
         ])
         self.assertEqual(haru.call_args.kwargs["token"], "token")
-        self.assertEqual([call.args for call in vidu.call_args_list], [
-            (self.manager.root, "editing", "mini"),
-            (self.manager.root, "editing", "pro"),
-            (self.manager.root, "avatar", "mini"),
-            (self.manager.root, "avatar", "pro"),
-        ])
-        self.assertEqual(vidu.call_args.kwargs["token"], "token")
         self.assertEqual(self.volume.commit.call_count, len(core_snapshots) + 2)
 
     def test_all_snapshot_specs_have_disjoint_paths_under_models_root(self):

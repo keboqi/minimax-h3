@@ -355,7 +355,6 @@ class ModalLifecycleTests(unittest.TestCase):
             "AUDIO_TOOLS_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
             "DUB_TOOLS_VENV": PurePosixPath("/opt/h3/dub-tools-venv"),
             "LIP_SYNC_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
-            "VIDU_S3_VENV": PurePosixPath("/opt/h3/vidu-s3-venv"),
             "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),
             "NEMOTRON_DATA": PurePosixPath("/data/nemotron-serving"),
             "ZONOS3_DATA": PurePosixPath("/data/zonos3-serving"),
@@ -382,7 +381,6 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_ZONOS3_DATA"], "/data/zonos3-serving")
             self.assertEqual(env["H3_PODCAST_HARU_DATA"], "/data/haru-serving")
             self.assertEqual(env["H3_LIP_SYNC_VENV"], "/opt/h3/audio-tools-venv")
-            self.assertEqual(env["H3_VIDU_S3_VENV"], "/opt/h3/vidu-s3-venv")
             self.assertEqual(env["H3_TELA_DIR"], "/opt/h3/tela")
             self.assertEqual(env["H3_TELA_DATA"], "/tmp/tela-serving")
 

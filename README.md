@@ -195,8 +195,7 @@ backends; GPU inference and deployment are validated separately.
   MOSS-Image, Fibo 2.0 and YuE2
 - [Media and finishing](docs/features/media.md): the library, comparison, SeedVR2, LTX
   upscaling, restoration, SDR to HDR and interpolation
-- [Remake](docs/features/remake.md) for editing existing footage with Viggle Remake or Vidu S3-Editing
-- [Vidu S3 (Editing & Avatar)](docs/features/vidu-s3.md) for local single-GPU Vidu S3-Editing and Avatar Studio (Mini default, Pro optional)
+- [Remake](docs/features/remake.md) for editing existing footage with Viggle Remake
 - [Storyboard](docs/features/storyboard.md) for long videos made of H3 scenes
 - [Soundstage](docs/features/soundstage.md) and [Dubbing](docs/features/dubbing.md)
 - [Workspace operating guide](docs/workspace.md): storage, ownership, jobs and backups

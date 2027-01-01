@@ -52,8 +52,6 @@ PROMPT_FILES = (
     "prompt_soundstage_guided_sound.txt",
     "prompt_moss_image.txt",
     "prompt_remake.txt",
-    "prompt_vidu_s3_avatar.txt",
-    "prompt_vidu_s3_editing.txt",
 )
 ACCEL_DEST = COMFY / "custom_nodes" / "H3Acceleration" / "__init__.py"
 
@@ -75,7 +73,6 @@ DRAMA3_SERVING_DATA = DATA / "drama3-serving"
 AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 LIP_SYNC_VENV = AUDIO_TOOLS_VENV
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
-VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron 3.5 Transcribe runs natively in unified `h3-serve`; data/models live on the volume.
 NEMOTRON_DATA = DATA / "nemotron-serving"
 ZONOS3_DATA = DATA / "zonos3-serving"
@@ -176,9 +173,6 @@ from h3_requirements import (  # noqa: E402
     DUB_TOOLS_READY_MARKER,
     dub_tools_fingerprint,
     dub_tools_install_commands,
-    VIDU_S3_READY_MARKER,
-    vidu_s3_fingerprint,
-    vidu_s3_install_commands,
     BASALT_READY_MARKER,
     BASALT_VERSION,
     basalt_fingerprint,
@@ -233,7 +227,6 @@ from h3_node_patches import (  # noqa: E402
     TRT_VAE_NODE_REF,
     TRT_VAE_NODE_REPO,
     patch_comfy_kandinsky_imagesr_flash,
-    patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
     patch_sol_fused_modulation_node,
@@ -318,7 +311,6 @@ def build(revision: str) -> None:
     print("[modal-h3] runtime", revision, flush=True)
     comfy = Path(COMFY)
     checkout(COMFY_REPO, COMFY_REF, comfy)
-    patch_comfy_realita_streaming(comfy)
     patch_comfy_kandinsky_imagesr_flash(comfy)
 
     nodes = comfy / "custom_nodes"
@@ -702,14 +694,6 @@ image = image.run_commands(
     f"{(DUB_TOOLS_VENV / DUB_TOOLS_READY_MARKER).as_posix()}",
 )
 
-# Shengshu Vidu S3 (Avatar + Editing) requires Python 3.14 + cp314 attention wheels,
-# so it runs in its own isolated single-GPU environment beside ComfyUI. Weights download on first use.
-image = image.run_commands(
-    *(shlex.join(command) for command in vidu_s3_install_commands(VIDU_S3_VENV)),
-    f"echo {vidu_s3_fingerprint()} > "
-    f"{(VIDU_S3_VENV / VIDU_S3_READY_MARKER).as_posix()}",
-)
-
 # Preinstall the pinned Basalt local LLM binary + lightweight Python server venv; `.basalt` weights download lazily to the volume.
 _BASALT_ARCHIVE_URL = basalt_release_url("linux-x64", BASALT_VERSION)
 image = image.run_commands(
@@ -888,7 +872,6 @@ def service_env() -> dict[str, str]:
             "H3_AUDIO_TOOLS_VENV": AUDIO_TOOLS_VENV.as_posix(),
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
-            "H3_VIDU_S3_VENV": VIDU_S3_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
             "H3_ZONOS3_DATA": ZONOS3_DATA.as_posix(),
             "H3_ZONOS3_CACHE": (MODELS / "zonos3_cache").as_posix(),

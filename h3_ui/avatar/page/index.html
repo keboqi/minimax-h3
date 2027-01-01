@@ -4,7 +4,7 @@
 <script src="/page-common/theme.js"></script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Avatar Studio — Virtual Hosts, Vidu S3 &amp; SenseNova-Realita</title>
+<title>Avatar Studio — Virtual Hosts</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">
@@ -27,38 +27,10 @@
             <p class="small muted" id="brand-subtitle">Shared .bcpuppet virtual hosts for Podcast Studio, Dubbing &amp; cross-server Workshop sync</p>
           </div>
         </div>
-
-        <span class="topbar-divider" aria-hidden="true"></span>
-
-        <div class="seg" role="group" aria-label="Avatar engine" id="engine-seg">
-          <button type="button" class="seg-btn" data-engine="vidu_s3" aria-pressed="false">Vidu S3</button>
-          <button type="button" class="seg-btn" data-engine="sensenova_realita" aria-pressed="false">SenseNova-Realita</button>
-          <button type="button" class="seg-btn" data-engine="virtual_hosts" aria-pressed="true">Virtual Hosts (2D)</button>
-        </div>
-
-        <span class="topbar-divider" data-video-mode hidden aria-hidden="true"></span>
-
-        <div class="row tight project-bar" data-video-mode hidden>
-          <select id="project-select" class="field tight project-select" aria-label="Avatar project"></select>
-          <button type="button" class="btn quiet compact" id="refresh-projects" title="Reload Avatar projects from this server">Refresh</button>
-          <button type="button" class="btn compact" id="new-project">New</button>
-          <button type="button" class="btn quiet compact" id="rename-project">Rename</button>
-          <button type="button" class="btn quiet compact danger-text" id="delete-project">Delete</button>
-          <button type="button" class="btn compact" id="save-project">Save</button>
-        </div>
-
-        <span id="handoff-pill" class="pill info" hidden></span>
       </div>
 
       <div class="topbar-right">
         <span id="workshop-pill" class="pill warn mono" hidden>WORKSHOP · CPU PREP</span>
-        <button type="button" class="btn engine-trigger" id="engine-drawer-toggle" data-video-mode hidden aria-expanded="false" aria-controls="engine-drawer" title="Configure model variant, resolution, seed, Fast draft (1×), Beat KV checkpoints, and cache">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
-          <span class="mono" id="engine-summary-text">Mini · 512 → 1080p · 10.0s</span>
-          <svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
-        </button>
-        <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>
-        <button type="button" class="btn primary h3-primary-action" id="generate-btn" data-video-mode hidden>Generate Avatar</button>
         <button type="button" class="btn" id="btn-vh-upload" data-vh-mode>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span>Import .bcpuppet</span>
@@ -99,243 +71,7 @@
         <span class="pill quiet-pill mono" id="vh-rail-engine-pill" hidden>Backend: idle</span>
       </div>
     </div>
-
-    <!-- Collapsible Engine, Single-GPU 4-Stage Pipeline & Cache Drawer -->
-    <div id="engine-drawer" class="engine-drawer" hidden>
-      <div class="engine-controls-row">
-        <label class="inline" data-engine-only="vidu_s3" title="Mini (INT8/BF16) fits all GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300.">
-          <span class="small muted">Model</span>
-          <select id="variant" class="field tight" aria-label="Vidu S3 model variant"></select>
-        </label>
-        <label class="inline" data-engine-only="vidu_s3" title="Backbone resolution preset; the refiner upscales 2× to HD.">
-          <span class="small muted">Resolution</span>
-          <select id="resolution" class="field tight" aria-label="Resolution preset"></select>
-        </label>
-        <label class="inline" data-engine-only="sensenova_realita" title="RefA2V lip-syncs to driving audio; RefA2VA clones a reference voice from text; Ref2VA generates speech and video from text alone." hidden>
-          <span class="small muted">Mode</span>
-          <select id="realita-mode" class="field tight" aria-label="SenseNova-Realita generation mode"></select>
-        </label>
-        <label class="inline" data-engine-only="sensenova_realita" title="Streaming resolution (matched to portrait aspect ratio, 32-aligned)." hidden>
-          <span class="small muted">Resolution</span>
-          <select id="realita-resolution" class="field tight" aria-label="SenseNova-Realita resolution"></select>
-        </label>
-        <label class="inline" title="Clip length in 0.5-second increments (at least 1.0 s).">
-          <span class="small muted">Duration (s)</span>
-          <input id="duration" class="field tight mono num" type="number" min="1" max="149" step="0.5" value="10" aria-label="Duration in seconds">
-        </label>
-        <label class="inline">
-          <span class="small muted">Seed</span>
-          <input id="seed" class="field tight mono num" type="number" min="0" step="1" value="42" aria-label="Seed">
-        </label>
-        <label class="inline toggle-pill" data-engine-only="vidu_s3" title="Skip the 2× Refiner for fast 1× preview and cache latents so you can refine any selected draft take to 2× HD without re-running the Backbone.">
-          <input type="checkbox" id="draft-mode">
-          <span class="small">Fast draft (1×)</span>
-        </label>
-        <label class="inline toggle-pill" data-engine-only="vidu_s3" title="Opt-in: save rolling KV-cache checkpoints at each beat boundary so you can seamlessly regenerate from Beat 2+ without re-running earlier beats. Auto-deleted on 2× HD refine.">
-          <input type="checkbox" id="save-checkpoints">
-          <span class="small">Beat KV checkpoints</span>
-        </label>
-        <span class="grow"></span>
-        <span id="avatar-gpu-pill" class="pill good">Mini · Default Single-GPU</span>
-        <button type="button" class="btn quiet compact" id="clear-cache" data-engine-only="vidu_s3" title="Clear cached draft latents and beat KV checkpoints" hidden>Clear cache</button>
-      </div>
-
-      <!-- Live 4-Stage Single-GPU Sequential Execution Strip -->
-      <div class="pipeline-strip" id="avatar-pipeline-strip" aria-label="Single-GPU 4-stage execution pipeline"></div>
-      <p id="variant-note" class="small muted note-line"></p>
-    </div>
-
-    <p id="run-status" class="status-bar" role="status" hidden></p>
   </header>
-
-  <!-- Compact Readiness & Quick-Jump Rail -->
-  <section class="readiness-bar" data-video-mode hidden aria-label="Avatar readiness steps">
-    <div id="avatar-steps" class="avatar-steps"></div>
-    <div class="row tight" id="readiness-right">
-      <span id="cache-pill" class="pill mono" hidden></span>
-      <span id="readiness-gpu-hint" class="small muted mono">Single-GPU staged VRAM release</span>
-    </div>
-  </section>
-
-  <!-- 2-Column Director Workspace: Left Stage + Synchronized Timeline, Right Focused Beat Inspector -->
-  <main class="director-grid" data-video-mode hidden>
-
-    <!-- LEFT COLUMN: Stage + Takes + Synchronized 3-Track Director Timeline -->
-    <section class="col stage-col">
-
-      <!-- Director Stage Card (Portrait / Take / Split View + Output & Takes) -->
-      <div class="card stage-card" id="card-portrait">
-        <div class="stage-head">
-          <div class="seg" role="group" aria-label="Stage view" id="stage-tabs">
-            <button type="button" class="seg-btn" data-stage-tab="take" aria-pressed="true">Active Take</button>
-            <button type="button" class="seg-btn" data-stage-tab="portrait" aria-pressed="false">Opening Portrait</button>
-            <button type="button" class="seg-btn" data-stage-tab="split" aria-pressed="false">Portrait / Take</button>
-          </div>
-
-          <div class="row tight">
-            <button type="button" class="btn compact" id="upload-portrait">Upload portrait</button>
-            <button type="button" class="btn compact quiet" id="library-portrait" hidden>Portrait from Media</button>
-            <div class="row tight" id="take-actions" hidden>
-              <button type="button" class="btn primary compact" id="refine-take" title="Run Stage 4 (2× HD Refiner) on this draft take's cached latent bundle." hidden>Refine to 2× HD</button>
-              <button type="button" class="btn compact" id="send-remake">Edit in Remake S3</button>
-              <button type="button" class="btn compact" id="send-storyboard">Send to Storyboard</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Draft 1x Contextual Action Banner -->
-        <div class="draft-inspect-bar" id="draft-inspect-bar" hidden>
-          <div class="stack" style="gap: 2px;">
-            <strong class="small" id="draft-inspect-title">Draft 1× cached</strong>
-            <span class="small" id="draft-inspect-note">Refine skips Backbone &amp; auto-clears draft/KV cache on completion.</span>
-          </div>
-          <button type="button" class="btn primary compact" id="draft-inspect-refine">Refine to 2× HD</button>
-        </div>
-
-        <!-- Storyboard Return Drawer -->
-        <div id="storyboard-handoff" class="handoff-panel" hidden>
-          <div class="row tight">
-            <span class="small strong">Import 24 fps H.264 take into Storyboard:</span>
-            <select id="sb-board" class="field tight" aria-label="Target Storyboard"></select>
-            <select id="sb-scene" class="field tight" aria-label="Target Scene"></select>
-            <button type="button" class="btn primary compact" id="sb-send-confirm">Import take</button>
-            <button type="button" class="btn quiet compact" id="sb-send-cancel">Cancel</button>
-          </div>
-        </div>
-
-        <!-- Cinema Viewport (switches cleanly between Take, Portrait, and Side-by-Side Split) -->
-        <div class="cinema-stage" id="cinema-stage" data-view="take">
-          <div class="portrait-box stage-pane" id="portrait-box">
-            <span class="pane-tag mono">OPENING PORTRAIT · I2V BASE (NEVER &lt;Image1&gt;)</span>
-            <img id="portrait-preview" alt="Character portrait" hidden>
-            <div id="portrait-empty" class="empty-stage">
-              <strong>Add opening portrait</strong>
-              <p class="small muted">Defines character identity across the full video. Never labeled &lt;Image1&gt;.</p>
-            </div>
-          </div>
-          <div class="video-box stage-pane" id="video-box">
-            <span class="pane-tag mono" id="take-stage-tag">ACTIVE TAKE · 24 FPS H.264</span>
-            <video id="result-video" controls playsinline hidden></video>
-            <div id="result-empty" class="empty-stage">
-              <strong>No Avatar take rendered yet</strong>
-              <p class="small muted">Generated videos appear here and save automatically to Media. Enable Fast draft (1×) for rapid beat testing.</p>
-            </div>
-          </div>
-        </div>
-
-        <!-- Compact Takes Strip -->
-        <div class="takes-strip-wrap">
-          <div class="row between">
-            <span class="track-label">Takes</span>
-            <span class="small muted mono" id="takes-count-label">0 takes</span>
-          </div>
-          <div id="takes-list" class="takes-list"></div>
-        </div>
-      </div>
-
-      <!-- Synchronized 3-Track Director Timeline (Audio + Acting Beats + Reference Swaps) -->
-      <div class="card timeline-card" id="card-unified">
-        <div class="row between">
-          <div>
-            <div class="row tight">
-              <h2>Synchronized Director Timeline</h2>
-              <span id="unified-summary" class="pill mono">0 beats · 0 swaps</span>
-            </div>
-            <p class="small muted" id="timeline-subtitle">Driving audio, proportional acting beats (3–5 s), KV checkpoints, and &lt;Image1&gt;–&lt;Image3&gt; swaps on one shared ruler.</p>
-          </div>
-          <div class="row tight">
-            <button type="button" class="btn compact quiet" id="plan-segments">Auto-split 3–5 s</button>
-            <button type="button" class="btn compact" id="add-segment">+ Add beat</button>
-            <button type="button" class="btn compact" id="add-ref-event" data-engine-only="vidu_s3">+ Ref swap</button>
-          </div>
-        </div>
-
-        <!-- Track 1: Driving Audio & Vocal Isolation -->
-        <div class="track-block" id="card-audio">
-          <div class="row between">
-            <div class="row tight">
-              <span class="track-label" id="audio-track-label">Track 1 · Driving Audio &amp; Lip-Sync</span>
-              <span id="vocal-mode-pill" class="pill" hidden>Direct audio</span>
-            </div>
-            <div class="row tight">
-              <label class="inline check compact-check" id="isolate-vocals-wrap" title="For singing tracks (Music 3 / YuE2), isolate vocals for lip-sync while muxing the full mastered song into the final MP4.">
-                <input type="checkbox" id="isolate-vocals">
-                <span class="small">Isolate vocals for lip-sync</span>
-              </label>
-              <button type="button" class="btn compact" id="upload-audio">Upload audio</button>
-              <button type="button" class="btn compact quiet" id="library-audio" hidden>From Media</button>
-            </div>
-          </div>
-          <p id="audio-meta" class="small muted">No driving audio selected yet. Accepts WAV, MP3, FLAC, or handoffs from Soundstage, Podcast, and Song.</p>
-          <audio id="audio-player" controls hidden></audio>
-        </div>
-
-        <!-- Tracks 2 & 3: Shared Ruler + Proportional Beats + Reference Swaps -->
-        <div id="unified-timeline" class="unified-timeline"></div>
-
-        <!-- Inline Reference Swap Editor Drawer (collapsible / clean) -->
-        <details class="ref-editor-details" id="card-refs" data-engine-only="vidu_s3">
-          <summary class="row between">
-            <span>Manage Reference Swap Assets (&lt;Image1&gt;–&lt;Image3&gt;)</span>
-            <span class="small muted" id="ref-editor-count">0 swap events</span>
-          </summary>
-          <p class="small muted" style="margin: 6px 0 8px;">Introduce or swap up to 3 active props, garments, or backgrounds at exact timestamps. An empty event clears active references.</p>
-          <div id="ref-timeline" class="stack"></div>
-        </details>
-      </div>
-
-      <p id="license-note" class="small muted footer-note"></p>
-    </section>
-
-    <!-- RIGHT COLUMN: Focused Beat Inspector (Zero vertical wall of expanded textareas) -->
-    <aside class="col inspector-col">
-      <div class="card inspector-card" id="card-prompts">
-        <div class="inspector-top">
-          <div class="row between">
-            <h2>Beat Inspector &amp; AI Writer</h2>
-            <div class="row tight">
-              <div class="seg" role="group" aria-label="Prompt editor view" id="prompt-view-seg">
-                <button type="button" class="seg-btn" data-prompt-view="structured" aria-pressed="true">Structured</button>
-                <button type="button" class="seg-btn" data-prompt-view="raw" aria-pressed="false">Raw 7-Sec</button>
-              </div>
-              <button type="button" class="btn quiet compact" id="toggle-all-beats" title="Switch between focused single-beat view and all beats stacked">All beats</button>
-            </div>
-          </div>
-
-          <!-- Global Direction Brief + Write All with AI -->
-          <div class="brief-box">
-            <label class="stack" style="gap: 4px;">
-              <span class="small muted" id="brief-label">Direction brief (seeds AI 7-section timeline writer)</span>
-              <textarea id="direction-brief" class="field" rows="2" placeholder="Warm studio host explaining the launch, picks up the red fan at 5s, smiles warmly at camera."></textarea>
-            </label>
-            <div class="row between tight">
-              <button type="button" class="btn primary compact" id="rewrite-timeline">Write 7-section timeline with AI</button>
-              <span id="writer-status" class="small muted"></span>
-            </div>
-            <div id="avatar-llm-banner"></div>
-          </div>
-        </div>
-
-        <!-- Focused Beat Navigation Strip -->
-        <div class="beat-nav-bar" id="beat-nav-bar">
-          <div class="row tight">
-            <button type="button" class="btn icon" id="prev-beat" aria-label="Previous beat" title="Previous beat">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
-            </button>
-            <strong class="small" id="focused-beat-heading">Beat 1 of 1</strong>
-            <button type="button" class="btn icon" id="next-beat" aria-label="Next beat" title="Next beat">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
-            </button>
-          </div>
-          <span class="small muted mono" id="focused-beat-clock">0.0–10.0s</span>
-        </div>
-
-        <!-- Active Beat Card (or All Beats when expanded) -->
-        <div id="prompt-timeline" class="stack"></div>
-      </div>
-    </aside>
-
-  </main>
 
   <!-- Shared 2D Virtual Hosts (.bcpuppet) Cast & Live Broadcast Workspace -->
   <section id="virtual-hosts-workspace" class="vh-workspace" data-vh-view="library" aria-label="Virtual Hosts library">
@@ -990,8 +726,16 @@
                     </div>
                     <span>Full-resolution layers with SIFT alignment &amp; expressions</span>
                   </button>
+                  <button type="button" class="vh-choice-card vh-mode-card" data-quick-mode="nextgen" aria-checked="false" role="radio">
+                    <div class="row between tight">
+                      <strong>Next-Gen WebGL2</strong>
+                      <span class="pill good" id="vh-quick-webgl-badge">1 Call</span>
+                    </div>
+                    <span id="vh-quick-webgl-info">Portrait and rig in one 4K sheet</span>
+                  </button>
                 </div>
 
+                <div id="vh-webgl-design"></div>
                 <!-- Inline Sheet Model Picker (shown only when Fast 6-in-1 is selected) -->
                 <div id="vh-fast-sheet-bar" class="vh-inline-config">
                   <span class="small muted">Sheet model</span>
@@ -1013,7 +757,7 @@
                   <span class="small mono vh-adv-model-summary" id="vh-adv-model-summary">GPT Image 2.5 Sunburst · Medium</span>
                 </summary>
                 <div class="stack" style="gap:10px;margin-top:10px">
-                  <label class="stack" style="gap:4px">
+                  <label class="stack" style="gap:4px" id="vh-base-model-wrap">
                     <span class="small muted">Base portrait model (used by High-Detail Rig &amp; Preview Base)</span>
                     <select id="vh-create-model" class="field tight">
                       <option value="gpt_image" selected>GPT Image (API · T2I &amp; I2I)</option>
@@ -1080,7 +824,7 @@
 
           <!-- STEP 2 PANE -->
           <div id="vh-creator-step2-pane" class="stack" style="gap:14px" hidden>
-            <!-- Rigging Pipeline Selector (2x2 clean grid) -->
+            <!-- Rigging Pipeline Selector -->
             <div class="stack" style="gap:6px">
               <span class="track-label">Rig Pipeline</span>
               <div class="vh-pipeline-grid" id="vh-pipeline-cards" role="radiogroup" aria-label="Generation pipeline">
@@ -1094,23 +838,46 @@
                 </button>
                 <button type="button" class="vh-choice-card" data-pipeline="nextgen" aria-checked="false" role="radio">
                   <strong>Next-Gen WebGL2</strong>
-                  <span>NB3 · 25×2K layers</span>
-                </button>
-                <button type="button" class="vh-choice-card" data-pipeline="classic" aria-checked="false" role="radio">
-                  <strong>Classic Base</strong>
-                  <span>7–12 edits · Legacy</span>
+                  <span>NB3 · 1 sheet by default</span>
                 </button>
               </div>
               <select id="vh-create-pipeline" class="field tight" aria-label="Generation pipeline" hidden>
                 <option value="fast_sheet" selected>Fast 6-in-1 Sheet (.bcpuppet · 1 call)</option>
                 <option value="compact">Fast Multiplexed (.bcpuppet · 5 edits)</option>
-                <option value="nextgen">Next-Gen WebGL2 Rig (NB3 · 5 passes / 25 × 2K layers)</option>
-                <option value="classic">Classic Safe Base (.bcpuppet · 7–12 edits)</option>
+                <option value="nextgen">Next-Gen WebGL2 Rig (NB3 · 1 sheet)</option>
               </select>
-              <span class="small muted" id="vh-pipeline-desc">Cuts builds from 12 to 5 edits via spatially multiplexed eye+mouth passes, procedural blush &amp; brow-angle expressions, and SIFT/RANSAC alignment.</span>
+              <span class="small muted" id="vh-pipeline-desc">Generate six panels in one call, then split and align them locally.</span>
             </div>
 
             <div class="stack" style="gap:8px">
+              <div id="vh-webgl-rig">
+                <div class="stack" style="gap:6px" id="vh-nextgen-mode-wrap" hidden>
+                  <label class="stack small muted">WebGL2 generation · Nano Banana 3
+                    <select id="vh-nextgen-mode" class="field tight">
+                      <option value="single">One sheet · 16 panels</option>
+                      <option value="sheets">Two sheets · more facial detail</option>
+                      <option value="layers">Separate layers · 3 calls / 16 images</option>
+                    </select>
+                  </label>
+                  <label class="stack small muted" id="vh-webgl-portrait-wrap">Base portrait
+                    <select id="vh-webgl-portrait" class="field tight">
+                      <option value="">Include in sheet</option>
+                      <option value="gpt-image-2.5-sunburst">GPT Image 2.5 Sunburst · +1 call</option>
+                      <option value="gpt-image-2.5-flare">GPT Image 2.5 Flare · +1 call</option>
+                      <option value="gpt-image-2">GPT Image 2 · +1 call</option>
+                    </select>
+                  </label>
+                  <label class="stack small muted" id="vh-webgl-size-wrap">Sheet resolution
+                    <select id="vh-webgl-size" class="field tight">
+                      <option value="4K">4K · native</option>
+                      <option value="2K">2K · native</option>
+                      <option value="2K:2">2K · local 2× upscale</option>
+                      <option value="2K:4">2K · local 4× upscale</option>
+                    </select>
+                  </label>
+                  <span class="small muted" id="vh-webgl-note"></span>
+                </div>
+              </div>
               <label class="stack" style="gap:4px" id="vh-edit-model-wrap">
                 <span class="small muted" id="vh-edit-model-label">Layer edit model · Partmap uses Nano Banana 3</span>
                 <select id="vh-create-edit-model" class="field tight">
@@ -1344,10 +1111,6 @@
 </div>
 
 <div id="toast" class="toast" role="status" hidden></div>
-<dialog id="library-dialog" class="library" aria-label="Choose from Media"></dialog>
-<input id="portrait-input" type="file" accept="image/*" hidden>
-<input id="audio-input" type="file" accept="audio/*" hidden>
-<input id="ref-input" type="file" accept="image/*" hidden>
 <script src="common.js"></script>
 <script src="puppet.js"></script>
 <script type="module" src="app.js"></script>

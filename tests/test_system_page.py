@@ -796,7 +796,6 @@ class SystemPageTests(unittest.TestCase):
                 "storyboard": 1,
                 "dubbing": 2,
                 "remake": 1,
-                "avatar": 0,
                 "podcast": 0,
                 "virtual_host": 0,
                 "custom": 1,
@@ -1415,7 +1414,6 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(model_runtime("remake_swap_lora"), RUNTIME_COMFYUI)
         self.assertEqual(model_runtime("basalt_qwen4_35b_official"), RUNTIME_SELFHOST)
         self.assertEqual(model_runtime("dubbing_audio_separator", "Dubbing"), RUNTIME_SELFHOST)
-        self.assertEqual(model_runtime("vidu_s3_avatar_mini", "Vidu S3"), RUNTIME_SELFHOST)
 
         self.assertTrue(model_supports_tela("h3_image_dit"))
         self.assertTrue(model_supports_tela("remake_swap_lora"))
@@ -1451,7 +1449,6 @@ class SystemPageTests(unittest.TestCase):
         self.assertTrue(engines["remake"]["tela_supported"])
         self.assertTrue(engines["ideogram46"]["tela_supported"])
         self.assertFalse(engines["ltx"]["tela_supported"])
-        self.assertEqual(engines["avatar"]["runtime"], RUNTIME_SELFHOST)
         self.assertFalse(engines["avatar"]["tela_supported"])
         self.assertEqual(engines["gpt_image"]["runtime"], RUNTIME_CLOUD)
         self.assertFalse(engines["gpt_image"]["tela_supported"])

@@ -77,7 +77,6 @@ from h3_node_patches import (
     TRT_VAE_NODE_REF,
     TRT_VAE_NODE_REPO,
     patch_comfy_kandinsky_imagesr_flash,
-    patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
     patch_sol_fused_modulation_node,
@@ -829,7 +828,6 @@ def install_environment(comfy: Path) -> None:
         required_paths=("main.py", "requirements.txt"),
         clean_untracked=False,
     )
-    patch_comfy_realita_streaming(comfy)
     patch_comfy_kandinsky_imagesr_flash(comfy)
     install_comfy_requirements(comfy)
     app_constraint_path: Path | None = None

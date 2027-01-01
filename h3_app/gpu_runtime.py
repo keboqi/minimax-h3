@@ -133,7 +133,7 @@ def register_local_gpu_worker(name: str, stopper: Callable, *, probe=None) -> No
 def worker_states() -> dict[str, str]:
     with _RELEASERS_LOCK:
         probes = dict(_WORKER_PROBES)
-    states = dict.fromkeys(("dub_tools", "lip_sync", "vidu_s3"), "unobserved")
+    states = dict.fromkeys(("dub_tools", "lip_sync"), "unobserved")
     for name, probe in probes.items():
         try:
             states[name] = probe()

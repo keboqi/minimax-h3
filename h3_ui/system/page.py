@@ -133,7 +133,6 @@ _FAMILY_ORDER = (
     "Podcast (Haru)",
     "Podcast (AmphionLive)",
     "Podcast (Fish Realtime1-Mini)",
-    "Vidu S3",
     "Dubbing",
     "Dubbing (Lip-Sync)",
     "LTX 2.5",
@@ -229,7 +228,6 @@ _UNIFIED_FAMILIES = frozenset({
 })
 _SELFHOST_FAMILIES = frozenset({
     "Local LLM (Basalt)",
-    "Vidu S3",
     "Dubbing (Lip-Sync)",
 })
 _UNIFIED_KEY_PREFIXES = (
@@ -262,8 +260,6 @@ _ENGINE_RUNTIME: dict[str, str] = {
     "ace_music_flash": RUNTIME_COMFYUI,
     "remake": RUNTIME_COMFYUI,
     "storyboard": RUNTIME_COMFYUI,
-    # Self-hosted dedicated workers
-    "avatar": RUNTIME_SELFHOST,
     # Cloud API engines
     "gpt_image": RUNTIME_CLOUD,
     "nano_banana": RUNTIME_CLOUD,

@@ -454,7 +454,7 @@ class PublicUrlStartupTests(unittest.TestCase):
         namespace = dict(os=os, ROOT=ROOT, COMFY=ROOT, CONFIG=ROOT, OUTPUT=ROOT, DATA=ROOT, COMFY_PORT=8188,
                          DRAMA3_SERVING_DATA=ROOT, AUDIO_TOOLS_VENV=ROOT, DUB_TOOLS_VENV=ROOT,
                          LIP_SYNC_VENV=ROOT,
-                         VIDU_S3_VENV=ROOT, NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT,
+                         NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT,
                          VLLM_OMNI_VENV=ROOT, ZONOS3_DATA=ROOT, HARU_SERVING_DATA=ROOT,
                          SGLANG_OMNI_VENV=ROOT, BASALT_DIR=ROOT, BASALT_DATA=ROOT, GPT_IMAGE_SECRET_ENVS=(),
                          MODELS=ROOT, VOL="test-volume")

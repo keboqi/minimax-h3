@@ -14,13 +14,12 @@ from h3_app.soundstage.results import music_mix_filename, planning_audio, resolv
 from h3_app.errors import H3Error
 from h3_app.formatting import format_bytes, plural
 
-PROJECT_KINDS = ("soundstage", "storyboard", "dubbing", "remake", "avatar", "podcast", "virtual_host")
+PROJECT_KINDS = ("soundstage", "storyboard", "dubbing", "remake", "podcast", "virtual_host")
 KIND_LABELS = {
     "soundstage": "Soundstage",
     "storyboard": "Storyboard",
     "dubbing": "Dubbing",
     "remake": "Remake",
-    "avatar": "Avatar",
     "podcast": "Podcast",
     "virtual_host": "Virtual Host",
 }
@@ -62,12 +61,6 @@ def ensure_project_idle(kind: str, project_id: str) -> None:
             vals = job.values() if job.snapshot_json else []
             if not vals or (len(vals) >= 2 and str(vals[1]) == project_id):
                 raise H3Error("Wait for this storyboard's run to finish before clearing history takes.")
-    elif kind == "avatar":
-        for job in active_jobs:
-            if job.family in {"vidu_s3_avatar", "vidu_s3_avatar_refine", "sensenova_realita_avatar"}:
-                values = job.values() if job.snapshot_json else []
-                if len(values) < 2 or str(values[1]) == project_id:
-                    raise H3Error("Wait for the Avatar render to finish.")
     elif kind == "remake":
         if any(job.family in {"remake", "remake_edit"} for job in active_jobs):
             raise H3Error("Wait for the current Remake to finish before clearing history takes.")
@@ -863,20 +856,6 @@ def clear_local_project_history_takes(
             )
         elif kind == "virtual_host":
             raise H3Error("Virtual Hosts have no take history.")
-        elif kind == "avatar":
-            from h3_app.vidu_s3 import projects as avatar
-
-            root = avatar.workspace_root(runtime, store)
-            with avatar.project_lock():
-                data = avatar.load_project(root, "imported", project_id)
-                takes = data["takes"]
-                active = next((t for t in takes if t["id"] == data["active_take"]), None)
-                kept = [active] if active else takes[:1]
-                if len(kept) < len(takes):
-                    data.update(takes=kept, active_take=kept[0]["id"])
-                    avatar.save_project(root, "imported", data)
-                # Rendered files can also be used by Storyboard and Remake.
-                stats = dict(name=data["name"], kept_takes=len(kept), removed_takes=len(takes) - len(kept))
         elif kind == "podcast":
             stats = _clear_podcast_history_takes(project_id, runtime=runtime)
         else:

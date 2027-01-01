@@ -27,7 +27,6 @@ from h3_app.podcast import decision as pod_decision
 from h3_app.podcast import music as podcast_music
 from h3_app.prompt_writers import song as song_writer
 from h3_app.remake import decision as remake_decision
-from h3_app.vidu_s3 import decision as vidu_decision
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 
 SCORE_LEGEND = {str(i): "" for i in range(5)}
@@ -409,56 +408,6 @@ class AvatarRemakeDrama3Tests(unittest.TestCase):
         self.vid.write_bytes(b"mp4")
         self.aud = self.root / "voice.wav"
         self.aud.write_bytes(b"RIFF")
-
-    def test_avatar_score_take_and_route(self):
-        from h3_app import vidu_s3
-        from h3_ui.avatar import AvatarPageServices, install_avatar_page
-
-        with patch.object(decisions, "key_or_none", return_value="k"), \
-                patch("h3_app.audio.decision_qc.write_compact_audio", side_effect=lambda p, *a, **kw: Path(p)), \
-                patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("x")]), \
-                patch.object(decisions, "decide", return_value={
-                    "lip_sync": _score(4.0),
-                    "identity": _score(3.5),
-                    "expression": _score(3.5),
-                    "visual_quality": _score(4.0),
-                    "clean_take": {"type": "noul", "noul": 0.95},
-                }):
-            scored = vidu_decision.score_avatar_take(
-                self.vid, portrait_path=self.img, audio_path=self.aud, api_key="k", save=True,
-            )
-        self.assertTrue(scored["pass"])
-        self.assertGreaterEqual(scored["score"], 85)
-
-        runtime = SimpleNamespace(
-            output_dir=self.root / "out", outputs_dir=self.root / "outs",
-            script_dir=self.root, prompt_systems={"Vidu S3 Avatar": Path("p.txt")},
-        )
-        runtime.output_dir.mkdir(exist_ok=True)
-        runtime.outputs_dir.mkdir(exist_ok=True)
-        app = FastAPI()
-        install_owner_cookie(app, self.store)
-        install_avatar_page(app, services=AvatarPageServices(runtime=lambda: runtime, free_gpu=lambda: None, gpu=False))
-        client = TestClient(app)
-        proj = client.post("/avatar/api/projects", json={"name": "Host", "prompt_timeline": [{"prompt": "Wave"}, {"prompt": "Smile"}]}).json()["project"]
-        ws_root = self.store.database.parent
-        owner_id = [p.name for p in (ws_root / "avatar").iterdir() if p.is_dir()][0]
-        proj = vidu_s3.record_take(ws_root, owner_id, proj["id"], video_path=self.vid, variant="mini", resolution="512", duration=5.0, seed=1, width=512, height=512)
-        take_id = proj["takes"][0]["id"]
-
-        with patch.object(decisions, "key_or_none", return_value="k"), \
-                patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("x")]), \
-                patch.object(decisions, "decide", return_value={
-                    "seam": _score(3.0),
-                    "identity": _score(4.0),
-                    "lip_sync": _score(3.5),
-                }):
-            r = client.post(
-                f"/avatar/api/projects/{proj['id']}/score-take",
-                json={"take_id": take_id, "beat_index": 1, "seam_only": True, "gemini_api_key": "k"},
-            )
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue(r.json()["review"]["pass"])
 
     def test_remake_decision_and_routes(self):
         from h3_ui.remake_page import install_remake_page

@@ -128,8 +128,8 @@ def test_worker_status_does_not_start_workers(monkeypatch):
     from h3_app.workers.resident import WorkerSlot
 
     slot = WorkerSlot()
-    monkeypatch.setattr(gpu, "_WORKER_PROBES", {"lip_sync": slot.state, "vidu_s3": lambda: "busy"})
-    assert gpu.worker_states() == {"dub_tools": "unobserved", "lip_sync": "stopped", "vidu_s3": "busy"}
+    monkeypatch.setattr(gpu, "_WORKER_PROBES", {"lip_sync": slot.state, "dub_tools": lambda: "busy"})
+    assert gpu.worker_states() == {"dub_tools": "busy", "lip_sync": "stopped"}
     assert slot.worker is None
 
 

@@ -972,37 +972,6 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             remake(owner, str(take["video"]), label)
         return {"ok": True, "url": "/remake/"}
 
-    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/send-to-avatar",
-              include_in_schema=False)
-    @guarded
-    def send_scene_to_avatar(storyboard_id: str, scene_id: str, request: Request):
-        from h3_app import vidu_s3
-
-        owner = owner_of(request)
-        board = handlers.service.load(owner, storyboard_id)
-        index = handlers.service.scene_index(board, scene_id)
-        scene = board["scenes"][index]
-        media = sb.scene_media(scene)
-        portrait_candidates = [
-            *(image for _, image in sb.model.selected_cast(board, scene)),
-            media["first_image"],
-            media["last_image"],
-            *media["ref_images"],
-        ]
-        portrait = next((str(c) for c in portrait_candidates if c and Path(c).is_file()), None)
-        audio = next((str(c) for c in media["ref_audios"] if c and Path(c).is_file()), None)
-        label = f"{board.get('name') or 'Storyboard'} - Scene {index + 1}"
-        vidu_s3.receive_handoff(
-            owner,
-            audio=audio,
-            portrait=portrait,
-            label=label,
-            source_kind="storyboard",
-            direction_brief=str(scene.get("prompt") or "").strip(),
-            return_storyboard={"storyboard_id": storyboard_id, "scene_id": scene_id},
-        )
-        return {"ok": True, "url": "/avatar/"}
-
     if h3_pages is not None:
         @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/edit-in-h3",
                   include_in_schema=False)

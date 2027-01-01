@@ -67,7 +67,6 @@ CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
     "haru_local": CapabilitySpec(min_vram_mib=20 * 1024, linux_only=True, label="Podcast Haru (Local)"),
     "basalt_local": CapabilitySpec(min_vram_mib=16 * 1024, linux_only=True, label="Basalt Local LLM"),
     "zonos3_small": CapabilitySpec(min_vram_mib=40 * 1024, linux_only=True, label="ZONOS3-Small (h3-serve / Remote)"),
-    "vidu_s3": CapabilitySpec(min_vram_mib=24 * 1024, linux_only=True, label="Vidu S3"),
     # ComfyUI-backed engines (unlock automatically when ComfyUI is attached + VRAM fits)
     "comfy": CapabilitySpec(min_vram_mib=8 * 1024, requires_comfy=True, label="ComfyUI"),
     "kandinsky_comfy": CapabilitySpec(min_vram_mib=16 * 1024, requires_comfy=True, label="Kandinsky ImageSR (ComfyUI)"),
@@ -290,7 +289,6 @@ def runtime_capabilities(
         "image_local": can("image_local"),
         "podcast_local": can("haru_local"),
         "basalt_local": can("basalt_local"),
-        "vidu_s3": can("vidu_s3"),
         "soundstage_geometry": can("soundstage_geometry"),
     }
     return {

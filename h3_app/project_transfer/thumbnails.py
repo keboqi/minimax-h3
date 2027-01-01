@@ -415,18 +415,6 @@ def resolve_project_thumbnail(
     if kind not in PROJECT_KINDS or not project_id or runtime is None:
         return None
 
-    if kind == "avatar":
-        from .avatar import media_roots, portrait_source
-        from h3_app.vidu_s3 import projects
-
-        root = projects.workspace_root(runtime, store)
-        try:
-            data = projects.load_project(root, "imported", project_id)
-        except H3Error:
-            return None
-        source = portrait_source(data.get("portrait"), media_roots(root, runtime))
-        return _materialize_source(source, runtime) if source else None
-
     if kind == "virtual_host":
         from h3_app.virtual_hosts import store as vh_mod
 
