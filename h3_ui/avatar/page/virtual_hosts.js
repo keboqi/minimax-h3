@@ -567,8 +567,35 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   const PIPELINE_DESC = {
     fast_sheet: "1 call · Generates all 6 rig panels (base, partmap, bald, blink+open, smile+wide, surprised+round) on a single sheet with GPT Image 2.5 Sunburst or Nano Banana 3 2K.",
     compact: "5 edits · Spatially multiplexed Blink+Open & Expr+Mouth passes, procedural blush & brow-angle expressions, and SIFT/RANSAC alignment.",
-    nextgen: "5 NB3 multi-layer passes · Native-RGBA Bézier ArtMesh (~25 parts), Hardware Stencil masking, MultiPendulum physics & parametric expressions (requires Gemini API key).",
-    classic: "7–12 edits · Original per-part edit pipeline kept as the safe baseline for legacy compatibility.",
+    nextgen: "Generate the portrait and rig in a single transparent 4×4 sheet.",
+  };
+
+  const webGLSettings = () => {
+    const enabled = $("vh-create-pipeline")?.value === "nextgen";
+    const mode = $("vh-nextgen-mode")?.value || "single";
+    const single = enabled && mode === "single";
+    const sheets = enabled && mode !== "layers";
+    const gpt = single ? $("vh-webgl-portrait")?.value || "" : "";
+    const [resolution, scale, upscaler = "lanczos"] = (single ? $("vh-webgl-size")?.value || "4K" : "4K").split(":");
+    const reuse = sheets && draft?.webgl_sheet && (draft.nextgen_mode || "sheets") === mode;
+    return { mode, single, sheets, gpt, resolution, scale: Number(scale || 1), upscaler, reuse };
+  };
+
+  const placeWebGLSettings = () => {
+    const panel = $("vh-nextgen-mode-wrap");
+    const target = $(creatorStep === 1 ? "vh-webgl-design" : "vh-webgl-rig");
+    if (panel && target && panel.parentElement !== target) target.append(panel);
+    const { single, reuse } = webGLSettings();
+    if ($("vh-webgl-portrait-wrap")) $("vh-webgl-portrait-wrap").hidden = !single || creatorStep !== 1;
+    if ($("vh-webgl-size-wrap")) $("vh-webgl-size-wrap").hidden = !single;
+    const size = $("vh-webgl-size");
+    if (size) {
+      for (const opt of size.options) {
+        opt.hidden = opt.value.endsWith(":int8") && !createConfig?.sheet_int8_available;
+        opt.disabled = opt.hidden || Boolean(creatorStep === 2 && single && reuse && !opt.value.startsWith(draft.sheet_resolution || "4K"));
+      }
+      if (size.selectedOptions[0]?.disabled) size.value = draft.sheet_resolution || "4K";
+    }
   };
 
   const syncPipelineUi = () => {
@@ -583,39 +610,56 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         btn.disabled = Boolean(busy);
       });
     }
+    const separateLayers = pipe === "nextgen" && $("vh-nextgen-mode")?.value === "layers";
+    const { sheets, single, gpt, resolution, scale, upscaler, reuse } = webGLSettings();
+    const calls = !sheets || (single && !gpt) ? "1 Call" : "2 Calls";
+    if ($("vh-webgl-note")) $("vh-webgl-note").textContent = single
+      ? (creatorStep === 2 && reuse ? "Saved sheet · local processing only. " : "")
+        + (upscaler === "int8" ? "Flash 2B INT8 runs on the local GPU before alignment and preserves the original masks."
+          : scale > 1 ? "Lanczos enlarges each RGBA panel before alignment. It cannot restore missing detail." : "Use two sheets for finer facial details.")
+      : "";
+    if ($("vh-base-model-wrap")) $("vh-base-model-wrap").hidden = sheets;
+    if ($("vh-nextgen-mode-wrap")) $("vh-nextgen-mode-wrap").hidden = pipe !== "nextgen";
+    if ($("vh-autoregen-wrap")) $("vh-autoregen-wrap").hidden = sheets;
+    if ($("vh-decision-pill") && sheets) $("vh-decision-pill").hidden = true;
     if ($("vh-pipeline-desc")) {
       const cfgMatch = createConfig?.pipelines?.find((p) => p.id === pipe);
-      $("vh-pipeline-desc").textContent = cfgMatch?.description || PIPELINE_DESC[pipe] || "";
+      $("vh-pipeline-desc").textContent = separateLayers
+        ? "16 individually generated images in 3 passes. More room for fine details. Smart QC retries can add charges."
+        : (sheets && !single ? "Two 4K sheets give the face and hair a dedicated close-up." : cfgMatch?.description || PIPELINE_DESC[pipe] || "");
     }
     const isNextGen = pipe === "nextgen";
     const isFastSheet = pipe === "fast_sheet";
     if ($("vh-expr-section")) $("vh-expr-section").hidden = isNextGen || isFastSheet;
-    if ($("vh-edit-model-wrap")) $("vh-edit-model-wrap").hidden = isFastSheet;
+    if ($("vh-edit-model-wrap")) $("vh-edit-model-wrap").hidden = isFastSheet || isNextGen;
     if ($("vh-step2-sheet-model-wrap")) $("vh-step2-sheet-model-wrap").hidden = !isFastSheet;
     if ($("vh-fast-sheet-bar")) $("vh-fast-sheet-bar").hidden = !isFastSheet;
     if ($("vh-quick-mode-cards")) {
       $("vh-quick-mode-cards").querySelectorAll("button[data-quick-mode]").forEach((btn) => {
-        const isSel = (btn.dataset.quickMode === "fast_sheet") === isFastSheet;
+        const isSel = btn.dataset.quickMode === (pipe === "compact" ? "rig" : pipe);
         btn.classList.toggle("is-selected", isSel);
         btn.setAttribute("aria-checked", String(isSel));
         btn.disabled = Boolean(busy);
       });
     }
-    if ($("vh-quick-rig-badge")) {
-      $("vh-quick-rig-badge").textContent = isNextGen ? "WebGL2 · 25×2K" : (pipe === "classic" ? "Classic" : "5 Edits");
-    }
+    if ($("vh-quick-webgl-badge")) $("vh-quick-webgl-badge").textContent = separateLayers ? "16 layers" : calls;
+    if ($("vh-quick-webgl-info")) $("vh-quick-webgl-info").textContent = separateLayers
+      ? "Base portrait plus individually generated parts"
+      : !sheets ? "Portrait and rig in one 4K sheet" : single ? (gpt ? "GPT portrait + one rig sheet" : `Portrait and rig in one ${resolution} sheet`) : "Portrait and rig in two 4K sheets";
     if ($("vh-adv-model-summary")) {
       const shortLabel = (selId, fallback) => {
         const el = $(selId);
         const txt = el?.selectedOptions?.[0]?.textContent || fallback;
         return String(txt).replace(/\s*\([^)]*\)\s*/g, "").trim() || fallback;
       };
-      if (isFastSheet) {
+      if (sheets) {
+        $("vh-adv-model-summary").textContent = single ? `${gpt ? "GPT + " : ""}Nano Banana 3 · ${resolution}` : "Nano Banana 3 · 2 × 4K";
+      } else if (isFastSheet) {
         $("vh-adv-model-summary").textContent = shortLabel("vh-create-sheet-model", "Sunburst Medium");
       } else {
         const baseLbl = shortLabel("vh-create-model", "GPT Image");
         const editLbl = isNextGen ? "Nano Banana 3" : shortLabel("vh-create-edit-model", "GPT Image");
-        $("vh-adv-model-summary").textContent = baseLbl === editLbl
+        $("vh-adv-model-summary").textContent = baseLbl === editLbl && !isNextGen
           ? `${baseLbl} · NB3 partmap`
           : `Base: ${baseLbl} · Layers: ${editLbl}`;
       }
@@ -631,7 +675,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const stepsEl = $("vh-rig-steps");
     if (stepsEl) {
       const labels = isNextGen
-        ? ["1. P1 Body/Rear", "2. P2+P3 Face/Hair", "3. P4+P5 Eyes/Mouth", "4. Pack WebGL2 Rig"]
+        ? (single
+          ? ["1. Full sheet", scale > 1 ? "2. Upscale & align" : "2. Align", "3. Split parts", "4. Pack WebGL2 rig"]
+          : [sheets ? "1. Portrait & body" : "1. Body", "2. Face & hair", "3. Split parts", "4. Pack WebGL2 rig"])
         : (isFastSheet
           ? ["1. 6-in-1 Sheet", "2. Split & Align", "3. Slice Cuts", "4. Pack .bcpuppet"]
           : (pipe === "compact"
@@ -648,10 +694,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const wrap = $("vh-expr-cards");
     if (!sel || !wrap) return;
     const cur = sel.value || "full";
-    const pipe = $("vh-create-pipeline")?.value || "compact";
-    const subLabels = pipe === "compact"
-      ? { none: "5 mux edits", standard: "5 mux + 3 proc", full: "5 mux · All 5 expr" }
-      : { none: "Core 7 edits", standard: "+ Smile & Surp (9)", full: "All 5 expr (12)" };
+    const subLabels = { none: "5 edits", standard: "5 edits + procedural", full: "5 edits · All expressions" };
     wrap.querySelectorAll("button[data-expr]").forEach((btn) => {
       const isSel = btn.dataset.expr === cur;
       btn.classList.toggle("is-selected", isSel);
@@ -664,6 +707,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
 
   const setCreatorStep = (step) => {
     creatorStep = step === 2 ? 2 : 1;
+    placeWebGLSettings();
     if ($("vh-creator-step1-pane")) $("vh-creator-step1-pane").hidden = creatorStep !== 1;
     if ($("vh-creator-step2-pane")) $("vh-creator-step2-pane").hidden = creatorStep !== 2;
     if ($("vh-source-seg-wrap")) $("vh-source-seg-wrap").hidden = creatorStep !== 1;
@@ -702,7 +746,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const editModelId = pipeline === "nextgen"
       ? "nano_banana"
       : (pipeline === "fast_sheet" ? step2SheetModelId : ($("vh-create-edit-model")?.value || "gpt_image"));
-    const canBase = isModelUsable(baseModelId, "base_models");
+    const { sheets: sheetRig, single, gpt, reuse } = webGLSettings();
+    const canBase = isModelUsable(gpt ? "gpt_image" : sheetRig ? "nano_banana" : baseModelId, "base_models");
     const canSheet = isModelUsable(sheetModelId, "fast_sheet_models");
     const canEdit = pipeline === "fast_sheet"
       ? isModelUsable(step2SheetModelId, "fast_sheet_models")
@@ -724,28 +769,32 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       oneClickBtn.hidden = isFastSheet;
       oneClickBtn.disabled = !canBase || !canEdit || isBusy;
       oneClickBtn.textContent = busy === "oneclick-base"
-        ? "1/2 Generating Base Portrait…"
+        ? (single && !gpt ? "Generating WebGL2 sheet…" : "1/2 Generating Base Portrait…")
         : (busy === "oneclick-build"
-          ? "2/2 Auto-Rigging & Packing…"
-          : "Create Host");
+          ? (single && !gpt ? "Packing locally…" : "2/2 Auto-Rigging & Packing…")
+          : (sheetRig ? (single && !gpt ? "Create Host (1 Call)" : "Create Host (2 Calls)") : "Create Host"));
     }
     const baseBtn = $("btn-vh-create-base");
     if (baseBtn) {
       baseBtn.hidden = isFastSheet;
       baseBtn.disabled = !canBase || isBusy;
+      baseBtn.title = single ? (gpt ? "Generate a GPT Image portrait first." : "Generate the full sheet and preview the portrait. Packing is local.") : sheetRig ? "Generate the portrait and body together. Finishing this draft takes one more call." : "Preview the portrait before rigging.";
       baseBtn.textContent = busy === "base"
         ? "Generating Base…"
-        : (draft ? "Regenerate Base" : "Preview Base First");
+        : (sheetRig ? (gpt ? "Preview GPT Portrait" : "Preview Sheet (1 Call)") : (draft ? "Regenerate Base" : "Preview Base First"));
     }
     const buildBtn = $("btn-vh-create-build");
     if (buildBtn) {
-      buildBtn.disabled = !canEdit || isBusy || !draft;
+      const webglBuildLabel = !sheetRig ? "Build WebGL2 Rig (16 images)"
+        : single && reuse ? "Pack Saved Sheet Locally"
+        : single || reuse ? "Finish WebGL2 Rig (1 Call)" : "Build WebGL2 Rig (2 Calls)";
+      buildBtn.disabled = (!canEdit && !(single && reuse)) || isBusy || !draft;
       buildBtn.textContent = (busy === "build" || busy === "oneclick-build")
-        ? (pipeline === "nextgen" ? "Splitting Multi-Layer WebGL2 Rig…" : (pipeline === "fast_sheet" ? "Generating & Splitting 6-in-1 Sheet…" : "Auto-Generating Layers & Packing…"))
+        ? (pipeline === "nextgen" ? "Building WebGL2 Rig…" : (pipeline === "fast_sheet" ? "Generating & Splitting 6-in-1 Sheet…" : "Auto-Generating Layers & Packing…"))
         : (failedBuildModel === `${pipeline}:${editModelId}`
           ? "Retry Build"
           : (pipeline === "nextgen"
-            ? "Build WebGL2 Rig (.bcpuppet)"
+            ? webglBuildLabel
             : (pipeline === "fast_sheet"
               ? "Build Fast 6-in-1 (1 Call)"
               : (pipeline === "compact"
@@ -756,7 +805,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }
     for (const id of [
       "vh-create-model", "vh-create-edit-model", "vh-create-sheet-model", "vh-step2-sheet-model",
-      "vh-create-pipeline", "vh-create-style", "vh-create-custom-style",
+      "vh-create-pipeline", "vh-nextgen-mode", "vh-webgl-size", "vh-webgl-portrait", "vh-create-style", "vh-create-custom-style",
       "vh-create-expr", "vh-create-prompt", "vh-create-ref", "vh-create-upload-base", "vh-create-name", "vh-create-auto-regen",
       "btn-vh-copy-prompt", "btn-vh-copy-prompt-import", "btn-vh-create-media-refresh",
     ]) {
@@ -1193,6 +1242,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if ($("vh-stage-box")) $("vh-stage-box").dataset.backdrop = stageBackdrop;
     });
 
+    for (const id of ["vh-nextgen-mode", "vh-webgl-size", "vh-webgl-portrait"]) {
+      $(id)?.addEventListener("change", () => syncCreatorButtons());
+    }
     $("vh-pipeline-cards")?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-pipeline]");
       if (!btn || busy) return;
@@ -1204,13 +1256,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const btn = e.target.closest("button[data-quick-mode]");
       if (!btn || busy) return;
       const sel = $("vh-create-pipeline");
-      if (sel) {
-        if (btn.dataset.quickMode === "fast_sheet") {
-          sel.value = "fast_sheet";
-        } else if (sel.value === "fast_sheet") {
-          sel.value = "compact";
-        }
-      }
+      if (sel) sel.value = btn.dataset.quickMode === "rig" ? "compact" : btn.dataset.quickMode;
       syncCreatorButtons();
     });
 
@@ -2146,7 +2192,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       form.append("prompt", prompt);
       form.append("style", $("vh-create-style")?.value || DEFAULT_STYLE);
       form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
-      form.append("base_model", $("vh-create-model")?.value || "gpt_image");
+      const { mode, sheets, gpt, resolution } = webGLSettings();
+      form.append("base_model", gpt ? "gpt_image" : sheets ? "nano_banana" : ($("vh-create-model")?.value || "gpt_image"));
+      if (gpt) form.append("gpt_model", gpt);
+      if (sheets && !gpt) {
+        form.append("webgl_sheet", "true");
+        form.append("nextgen_mode", mode);
+        form.append("sheet_resolution", resolution);
+      }
       if (refFile) form.append("reference_image", refFile);
       const started = await req("POST", "/avatars/create/base", form, { form: true });
       const done = await waitForVhRun(started.run.id, (r) => {
@@ -2176,6 +2229,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
           edit_model: editModel,
           auto_regenerate: autoRegenerate,
         };
+        if (pipeline === "nextgen") {
+          const { mode, sheets, resolution, scale, upscaler } = webGLSettings();
+          buildBody.nextgen_mode = mode;
+          buildBody.sheet_resolution = resolution;
+          buildBody.sheet_upscale = scale;
+          buildBody.sheet_upscaler = upscaler;
+          if (sheets) buildBody.auto_regenerate = false;
+        }
         if (pipeline === "fast_sheet") buildBody.sheet_model = sheetModel;
         const started = await req("POST", "/avatars/create/build", buildBody);
         const done = await waitForVhRun(started.run.id, (r) => {
@@ -2257,16 +2318,17 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         return;
       }
       busy = "oneclick-base";
-      syncCreatorButtons("1/2 Generating base portrait…");
+      const { single, gpt } = webGLSettings();
+      syncCreatorButtons(single && !gpt ? "Generating WebGL2 sheet…" : "1/2 Generating base portrait…");
       try {
-        const baseRes = await runBaseGeneration({ prompt, refFile, statusPrefix: "1/2 · " });
+        const baseRes = await runBaseGeneration({ prompt, refFile, statusPrefix: single && !gpt ? "" : "1/2 · " });
         const draftId = baseRes?.draft?.draft_id || draft?.draft_id;
         if (!draftId) throw new Error("Base portrait did not produce a draft.");
         busy = "oneclick-build";
         const pipeline = $("vh-create-pipeline")?.value || "compact";
-        syncCreatorButtons(pipeline === "nextgen" ? "2/2 Splitting Next-Gen NB3 rig…" : "2/2 Auto-generating layers & packing…");
+        syncCreatorButtons(single && !gpt ? "Packing WebGL2 locally…" : pipeline === "nextgen" ? "2/2 Splitting Next-Gen NB3 rig…" : "2/2 Auto-generating layers & packing…");
         try {
-          await runBuildFromDraft({ draftId, statusPrefix: "2/2 · " });
+          await runBuildFromDraft({ draftId, statusPrefix: single && !gpt ? "" : "2/2 · " });
         } catch (buildErr) {
           creatorStep = 2;
           throw buildErr;
@@ -2400,7 +2462,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       }
       const pipeline = $("vh-create-pipeline")?.value || "compact";
       busy = "build";
-      syncCreatorButtons(pipeline === "nextgen" ? "Starting Next-Gen NB3 multi-layer split…" : "Starting layer edits…");
+      syncCreatorButtons(pipeline === "nextgen" ? "Starting Next-Gen WebGL2 build…" : "Starting layer edits…");
       try {
         await runBuildFromDraft({ draftId: draft.draft_id });
       } catch (err) {

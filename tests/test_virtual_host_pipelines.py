@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import zipfile
 
-import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 import pytest
@@ -16,12 +17,206 @@ from h3_app.virtual_hosts import creator, nextgen, prompts, slicer, store as vh_
 from h3_app.virtual_hosts.layers import layer_plan
 
 
-@pytest.mark.parametrize("preset, count", [("none", 7), ("standard", 9), ("full", 12), ("unknown", 9)])
-def test_classic_progress_counts_rendered_edits(preset, count):
-    plan = layer_plan("classic", preset)
-    assert creator.pipeline_step_count(" CLASSIC ", preset) == len(plan.keys) == count
-    assert plan.keys[:3] == ["partmap", "bald", "lids"]
-    assert plan.mouths["half"] == "mouth_half"
+def test_build_choices_and_progress():
+    assert set(creator.BUILD_PIPELINES) == {"fast_sheet", "compact", "nextgen"}
+    assert creator.normalize_pipeline(" CLASSIC ") == "compact"
+    assert creator.pipeline_step_count("compact") == 5
+    assert creator.pipeline_step_count("nextgen") == 2
+    assert creator.pipeline_step_count("nextgen", nextgen_mode="layers") == 3
+    assert sum(n for n, _ in nextgen.NEXTGEN_PASS_PROMPTS.values()) == 16
+
+
+def test_nextgen_two_sheet_cache_and_cost_limit(tmp_path, monkeypatch):
+    api = nextgen.webgl_sheets
+    endpoint = SimpleNamespace(url="https://example.invalid", api_key="test")
+    monkeypatch.setattr(api, "hosted_image_endpoint", lambda _: endpoint)
+    monkeypatch.setitem(api.RATE_LIMITERS, api.NANO_BANANA, SimpleNamespace(acquire=lambda *a, **kw: None))
+    calls = []
+
+    def generate(*args, **kw):
+        calls.append(args[4][0][0])
+        sheet = Image.new("RGBA", (256, 256))
+        if calls[-1] == "body":
+            draw = ImageDraw.Draw(sheet)
+            draw.rectangle((140, 65, 225, 127), fill="red")
+            draw.ellipse((30, 132, 95, 204), fill="white")
+        out = io.BytesIO()
+        sheet.save(out, "PNG")
+        return out.getvalue()
+
+    monkeypatch.setattr(api, "_gemini_image", generate)
+    base = tmp_path / "portrait.png"
+    Image.new("RGB", (128, 128), "navy").save(base)
+    for attempt in range(2):
+        with pytest.raises(api.H3Error, match="Empty WebGL2 head cell"):
+            nextgen.run_nextgen_split(base, cache_dir=tmp_path / "cache", auto_regenerate=True)
+        assert calls == ["body"] + ["head"] * (attempt + 1)
+
+
+def test_nextgen_portrait_preview_reuses_sheet_after_head_failure(tmp_path, monkeypatch):
+    api = nextgen.webgl_sheets
+    endpoint = SimpleNamespace(url="https://example.invalid", api_key="test")
+    monkeypatch.setattr(api, "hosted_image_endpoint", lambda _: endpoint)
+    monkeypatch.setitem(api.RATE_LIMITERS, api.NANO_BANANA, SimpleNamespace(acquire=lambda *a, **kw: None))
+    calls = []
+
+    def generate(endpoint, model, prompt, resolution, refs, **kwargs):
+        calls.append(refs[0][0])
+        if calls[-1] == "head":
+            raise api.H3Error("Head sheet unavailable")
+        assert "pencil sketch" in prompt
+        sheet = Image.new("RGBA", (384, 384))
+        draw = ImageDraw.Draw(sheet)
+        draw.rectangle((20, 20, 108, 191), fill="red")
+        draw.rectangle((266, 100, 368, 191), fill="blue")
+        draw.ellipse((25, 202, 103, 293), fill="pink")
+        buf = io.BytesIO()
+        sheet.save(buf, "PNG")
+        return buf.getvalue()
+
+    monkeypatch.setattr(api, "_gemini_image", generate)
+    store = vh_store.VirtualHostStore(tmp_path / "hosts")
+    ref = tmp_path / "reference.png"
+    Image.new("RGB", (128, 192), "navy").save(ref)
+    draft = creator.generate_base_avatar(
+        avatar_root=store.root, user_prompt="studio host", style="custom", custom_style="pencil sketch",
+        reference_image_path=ref, webgl_sheet=True, services=None, runtime=None,
+    )
+    for attempt in range(2):
+        with pytest.raises(api.H3Error, match="Head sheet unavailable"):
+            creator.build_puppet_from_draft(
+                avatar_store=store, draft_id=draft["draft_id"], pipeline="nextgen",
+                name="Test", services=None, runtime=None,
+            )
+        assert calls == ["portrait"] + ["head"] * (attempt + 1)
+    assert not store.list_custom_avatars()
+
+
+def test_nextgen_sheet_rounding_preserves_all_pixels_and_rejects_opaque():
+    api = nextgen.webgl_sheets
+    sheet = Image.new("RGBA", (409, 409))
+    for i in range(9):
+        x, y = (i % 3) * 136 + 55, (i // 3) * 136 + 55
+        ImageDraw.Draw(sheet).rectangle((x, y, x+10, y+10), fill=(i, 45, 120, 255))
+    out = io.BytesIO()
+    sheet.save(out, "PNG")
+    tiles = api.split_sheet(out.getvalue(), api.HEAD, "1:1")
+    assert sum(tile.width for tile in tiles[:3]) == 409
+    assert sum(tile.height for tile in tiles[::3]) == 409
+    assert [tile.getpixel((60, 60))[0] for tile in tiles] == list(range(9))
+    opaque = io.BytesIO()
+    sheet.convert("RGB").save(opaque, "PNG")
+    with pytest.raises(api.H3Error, match="no transparency"):
+        api.split_sheet(opaque.getvalue(), api.HEAD, "1:1")
+
+
+def test_nextgen_caches_validated_pngs_without_reencoding(tmp_path, monkeypatch):
+    endpoint = SimpleNamespace(url="https://example.invalid", api_key="test")
+    monkeypatch.setattr(nextgen, "hosted_image_endpoint", lambda _: endpoint)
+    monkeypatch.setitem(nextgen.RATE_LIMITERS, nextgen.NANO_BANANA, SimpleNamespace(acquire=lambda *a, **kw: None))
+    image = Image.new("RGB", (24, 24), "navy")
+    part = Image.new("RGBA", image.size)
+    ImageDraw.Draw(part).ellipse((4, 4, 18, 18), fill="red")
+    raw = io.BytesIO()
+    part.save(raw, "PNG", compress_level=0)
+    block = {"type": "image", "data": base64.b64encode(raw.getvalue()).decode("ascii")}
+    calls = []
+
+    def post(*args, **kwargs):
+        calls.append(kwargs["json"]["response_format"]["image_size"])
+        return SimpleNamespace(ok=True, status_code=200, json=lambda: {"steps": [block, block]})
+
+    monkeypatch.setattr(nextgen.requests, "post", post)
+    for size in ("1K", "1K", "2K"):
+        result = nextgen.call_nb3_interactions_layers(
+            image, pass_tag="example", prompt="test", n_layers=2, aspect_ratio="1:1",
+            cache_dir=tmp_path, image_size=size,
+        )
+        assert result[1].tobytes() == part.tobytes()
+    assert calls == ["1K", "2K"]
+    assert next(tmp_path.rglob("layer_1.png")).read_bytes() == raw.getvalue()
+
+
+@pytest.mark.parametrize("scale", [2, 4])
+def test_nextgen_local_sheet_upscale_preserves_transparent_edges(scale):
+    api = nextgen.webgl_sheets
+    tiles = [Image.new("RGBA", (24, 36), (0, 255, 0, 0))]
+    ImageDraw.Draw(tiles[0]).ellipse((5, 5, 18, 22), fill="red")
+    api.enlarge_tiles(tiles, scale)
+    assert tiles[0].size == (24 * scale, 36 * scale)
+    pixels = np.asarray(tiles[0])
+    assert not pixels[..., 1].any()
+    with pytest.raises(api.H3Error):
+        api.sheet_options("4K", scale)
+
+
+def test_nextgen_curved_lashes_and_iris_reflections():
+    assert nextgen._detail_size(1024) == "1K"
+    assert nextgen._detail_size(1025) == "2K"
+    sclera = Image.new("RGBA", (80, 80))
+    lashes = Image.new("RGBA", sclera.size)
+    for x in range(10, 70):
+        y = 20 + (x - 40) ** 2 // 30
+        ImageDraw.Draw(sclera).line((x, y, x, y + 15), fill="white")
+        lashes.putpixel((x, y), (30, 25, 25, 255))
+        lashes.putpixel((x, y + 15), (25, 20, 30, 144))
+    upper, lower = nextgen.split_lashes(lashes, sclera)
+    assert upper.getpixel((10, 50))[3] == 255
+    assert lower.getpixel((40, 35))[3] == 144
+    assert Image.alpha_composite(upper, lower).tobytes() == lashes.tobytes()
+
+    disc = Image.new("RGBA", (40, 40))
+    ImageDraw.Draw(disc).ellipse((4, 4, 36, 36), fill="navy")
+    # Antialiased light-grey fringe around the catchlight must not bleed into the infill.
+    ImageDraw.Draw(disc).ellipse((11, 10, 19, 18), fill=(180, 180, 180, 255))
+    ImageDraw.Draw(disc).ellipse((12, 11, 18, 17), fill="white")
+    iris, shine = nextgen.split_catchlights(disc)
+    assert iris.getpixel((15, 14)) == (0, 0, 128, 255)
+    assert Image.alpha_composite(iris, shine).tobytes() == disc.tobytes()
+    pale = Image.new("RGBA", disc.size, "white")
+    assert not nextgen.split_catchlights(pale)[1].getbbox()
+
+
+def test_nextgen_single_sheet_repeated_eye_art_and_detached_shading():
+    blank = Image.new("RGBA", (100, 100))
+    sclera = blank.copy()
+    ImageDraw.Draw(sclera).rectangle((10, 30, 90, 70), fill="white")
+    disc = sclera.copy()
+    ImageDraw.Draw(disc).ellipse((30, 30, 70, 70), fill="navy")
+    ImageDraw.Draw(disc).ellipse((40, 40, 46, 46), fill="white")
+    iris, glint = nextgen.split_catchlights(nextgen._isolate_iris(disc, sclera))
+    assert iris.getbbox() == (30, 30, 71, 71)
+    assert glint.getbbox() == (40, 40, 47, 47)
+    outline = sclera.copy()
+    ImageDraw.Draw(outline).rectangle((10, 30, 90, 70), outline="black", width=2)
+    # Include a circular iris outline inside the sclera; lower-lash recovery must strip it.
+    ImageDraw.Draw(outline).ellipse((30, 30, 70, 70), outline="black", width=2)
+    lower = nextgen._lower_lashes(outline, sclera)
+    assert lower.getpixel((50, 70))[3] and not lower.getpixel((50, 60))[3]
+    assert not lower.getpixel((30, 55))[3] and not lower.getpixel((70, 55))[3]
+    assert not lower.getpixel((50, 30))[3]
+    brows = blank.copy()
+    ImageDraw.Draw(brows).line((10, 10, 90, 12), fill="black", width=3)
+    assert nextgen._remove_repeated_brows(Image.alpha_composite(brows, outline), brows).getbbox() == outline.getbbox()
+    mouth = blank.copy()
+    ImageDraw.Draw(mouth).ellipse((30, 50, 70, 76), fill="red")
+    ImageDraw.Draw(mouth).line((43, 84, 57, 84), fill="pink")
+    assert nextgen._trim_mouth_specks(mouth).getbbox() == (30, 50, 71, 77)
+    body = blank.copy()
+    ImageDraw.Draw(body).rectangle((40, 68, 60, 99), fill="pink")
+    extended = nextgen._extend_neck(body, sclera)
+    assert extended.getpixel((50, 66))[3] and not extended.getpixel((35, 66))[3]
+
+
+def test_expression_split_preserves_alpha_and_uneven_features():
+    image = Image.new("RGBA", (120, 140))
+    draw = ImageDraw.Draw(image)
+    draw.line((15, 44, 44, 51), fill=(30, 15, 22, 145), width=3)
+    draw.line((69, 47, 100, 44), fill="black", width=3)
+    draw.ellipse((48, 72, 75, 96), fill="red")
+    upper, lower = nextgen.split_expression_layer(image, 55, 90)
+    assert upper.getbbox()[3] < lower.getbbox()[1] == 72
+    assert Image.alpha_composite(upper, lower).tobytes() == image.tobytes()
 
 
 def test_compact_plan_distinguishes_draft_preset_from_saved_sources(tmp_path: Path):
@@ -247,12 +442,18 @@ def test_compact_pipeline_cuts_full_build_to_five_edits_with_mux_and_procedural_
     assert rebundled["id"] == entry["id"]
 
 
-def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("mode", ["sheets", "layers", "prompt", "single", "gpt"])
+def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: Path, monkeypatch, mode):
     store = vh_store.PodcastAvatarStore(tmp_path / "hosts")
     base, _, _ = _make_portrait_and_partmap((256, 384))
     base_src = tmp_path / "ng_base.png"
     base.save(base_src, "PNG")
-    draft = creator.import_base_avatar_image(avatar_root=store.root, image_path=base_src, style="anime")
+    from_prompt = mode in ("prompt", "single", "gpt")
+    single = mode in ("single", "gpt")
+    gpt = mode == "gpt"
+    resolution = "2K" if gpt else "4K"
+    if not from_prompt:
+        draft = creator.import_base_avatar_image(avatar_root=store.root, image_path=base_src, style="anime")
 
     pass_calls: list[str] = []
 
@@ -279,89 +480,193 @@ def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: P
                 _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.30), int(sz[1]*0.10), int(sz[0]*0.70), int(sz[1]*0.18)], fill=(220, 80, 110, 255))),
             ]
         if pass_tag == "p2_face":
-            assert n_layers == 5
+            assert n_layers == 6
             return [
                 ctx,
                 _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.20), int(sz[1]*0.18), int(sz[0]*0.80), int(sz[1]*0.82)], fill=(248, 214, 192, 255))),
                 _rgba((w, h), lambda d, sz: (
                     d.rectangle([int(sz[0]*0.26), int(sz[1]*0.34), int(sz[0]*0.42), int(sz[1]*0.38)], fill=(45, 30, 55, 255)),
                     d.rectangle([int(sz[0]*0.58), int(sz[1]*0.34), int(sz[0]*0.74), int(sz[1]*0.38)], fill=(45, 30, 55, 255)),
+                    d.ellipse([w*.45, h*.67, w*.55, h*.75], fill=(128, 44, 60, 255)),
                 )),
                 _rgba((w, h), lambda d, sz: (
-                    d.ellipse([int(sz[0]*0.27), int(sz[1]*0.42), int(sz[0]*0.43), int(sz[1]*0.54)], fill=(40, 100, 190, 255)),
-                    d.ellipse([int(sz[0]*0.57), int(sz[1]*0.42), int(sz[0]*0.73), int(sz[1]*0.54)], fill=(40, 100, 190, 255)),
+                    d.ellipse([int(sz[0]*0.27), int(sz[1]*0.42), int(sz[0]*0.43), int(sz[1]*0.54)], fill=(247, 247, 255, 255)),
+                    d.ellipse([int(sz[0]*0.57), int(sz[1]*0.42), int(sz[0]*0.73), int(sz[1]*0.54)], fill=(247, 247, 255, 255)),
                 )),
                 _rgba((w, h), lambda d, sz: (
                     d.rectangle([int(sz[0]*0.48), int(sz[1]*0.54), int(sz[0]*0.52), int(sz[1]*0.60)], fill=(180, 120, 100, 255)),
                     d.rectangle([int(sz[0]*0.42), int(sz[1]*0.68), int(sz[0]*0.58), int(sz[1]*0.71)], fill=(120, 50, 60, 255)),
                 )),
+                _rgba((w, h), lambda d, sz: (
+                    d.ellipse([w*.30, h*.41, w*.40, h*.55], fill=(40, 100, 190, 255)),
+                    d.ellipse([w*.60, h*.41, w*.70, h*.55], fill=(40, 100, 190, 255)),
+                    d.ellipse([w*.32, h*.44, w*.35, h*.47], fill="white"),
+                    d.ellipse([w*.62, h*.44, w*.65, h*.47], fill="white"),
+                )),
             ]
         if pass_tag == "p3_hair":
-            assert n_layers == 5
-            return [
-                ctx,
-                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.20), int(sz[1]*0.12), int(sz[0]*0.80), int(sz[1]*0.36)], fill=(60, 44, 90, 255))),
-                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.14), int(sz[1]*0.22), int(sz[0]*0.28), int(sz[1]*0.88)], fill=(55, 40, 82, 255))),
-                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.72), int(sz[1]*0.22), int(sz[0]*0.86), int(sz[1]*0.88)], fill=(55, 40, 82, 255))),
-                # Opaque matte rear-hair underlay covering the whole face region
-                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.12), int(sz[1]*0.10), int(sz[0]*0.88), int(sz[1]*0.90)], fill=(38, 28, 58, 255))),
-            ]
-        if pass_tag == "p4_eyes":
-            assert n_layers == 6
-            return [
-                ctx,
-                _rgba((w, h), lambda d, sz: (
-                    d.ellipse([int(sz[0]*0.12), int(sz[1]*0.36), int(sz[0]*0.38), int(sz[1]*0.64)], fill=(252, 252, 254, 255)),
-                    d.ellipse([int(sz[0]*0.62), int(sz[1]*0.36), int(sz[0]*0.88), int(sz[1]*0.64)], fill=(252, 252, 254, 255)),
-                )),
-                _rgba((w, h), lambda d, sz: (
-                    d.ellipse([int(sz[0]*0.18), int(sz[1]*0.38), int(sz[0]*0.32), int(sz[1]*0.62)], fill=(42, 112, 198, 255)),
-                    d.ellipse([int(sz[0]*0.68), int(sz[1]*0.38), int(sz[0]*0.82), int(sz[1]*0.62)], fill=(42, 112, 198, 255)),
-                )),
-                _rgba((w, h), lambda d, sz: (
-                    d.ellipse([int(sz[0]*0.20), int(sz[1]*0.42), int(sz[0]*0.24), int(sz[1]*0.47)], fill=(255, 255, 255, 255)),
-                    d.ellipse([int(sz[0]*0.70), int(sz[1]*0.42), int(sz[0]*0.74), int(sz[1]*0.47)], fill=(255, 255, 255, 255)),
-                )),
-                _rgba((w, h), lambda d, sz: (
-                    d.rectangle([int(sz[0]*0.10), int(sz[1]*0.34), int(sz[0]*0.40), int(sz[1]*0.40)], fill=(24, 18, 30, 255)),
-                    d.rectangle([int(sz[0]*0.60), int(sz[1]*0.34), int(sz[0]*0.90), int(sz[1]*0.40)], fill=(24, 18, 30, 255)),
-                )),
-                _rgba((w, h), lambda d, sz: (
-                    d.rectangle([int(sz[0]*0.14), int(sz[1]*0.62), int(sz[0]*0.36), int(sz[1]*0.66)], fill=(44, 34, 48, 255)),
-                    d.rectangle([int(sz[0]*0.64), int(sz[1]*0.62), int(sz[0]*0.86), int(sz[1]*0.66)], fill=(44, 34, 48, 255)),
-                )),
-            ]
-        if pass_tag == "p5_expr_mouth":
-            assert n_layers == 4
             def draw_open_mouth(d, sz):
                 # Dark outline, bright teeth on top, warm tongue on bottom
                 d.ellipse([int(sz[0]*0.40), int(sz[1]*0.64), int(sz[0]*0.60), int(sz[1]*0.78)], fill=(120, 42, 58, 255), outline=(40, 16, 22, 255), width=6)
                 d.rectangle([int(sz[0]*0.44), int(sz[1]*0.66), int(sz[0]*0.56), int(sz[1]*0.69)], fill=(245, 244, 246, 255))
                 d.ellipse([int(sz[0]*0.44), int(sz[1]*0.71), int(sz[0]*0.56), int(sz[1]*0.76)], fill=(224, 128, 138, 255))
+            assert n_layers == 5
             return [
                 ctx,
+                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.20), int(sz[1]*0.12), int(sz[0]*0.80), int(sz[1]*0.36)], fill=(60, 44, 90, 255))),
                 _rgba((w, h), lambda d, sz: (
-                    d.rectangle([int(sz[0]*0.26), int(sz[1]*0.48), int(sz[0]*0.44), int(sz[1]*0.52)], fill=(30, 22, 34, 255)),
-                    d.rectangle([int(sz[0]*0.56), int(sz[1]*0.48), int(sz[0]*0.74), int(sz[1]*0.52)], fill=(30, 22, 34, 255)),
+                    d.rectangle([w*.14, h*.22, w*.28, h*.88], fill=(55, 40, 82, 255)),
+                    d.rectangle([w*.72, h*.22, w*.86, h*.88], fill=(55, 40, 82, 255)),
                 )),
-                _rgba((w, h), draw_open_mouth),
-                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.45), int(sz[1]*0.67), int(sz[0]*0.55), int(sz[1]*0.75)], fill=(128, 44, 60, 255), outline=(42, 18, 24, 255), width=4)),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([w*.26, h*.48, w*.44, h*.52], fill=(30, 22, 34, 255)),
+                    d.rectangle([w*.56, h*.48, w*.74, h*.52], fill=(30, 22, 34, 255)),
+                    draw_open_mouth(d, sz),
+                )),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([w*.26, h*.41, w*.44, h*.43], fill="black"),
+                    d.rectangle([w*.56, h*.41, w*.74, h*.43], fill="black"),
+                    d.rectangle([w*.27, h*.53, w*.43, h*.54], fill="black"),
+                    d.rectangle([w*.57, h*.53, w*.73, h*.54], fill="black"),
+                )),
             ]
         raise AssertionError(f"Unexpected pass {pass_tag}")
 
-    monkeypatch.setattr(nextgen, "call_nb3_interactions_layers", fake_nb3)
+    requests = []
+    if mode == "layers":
+        monkeypatch.setattr(nextgen, "call_nb3_interactions_layers", fake_nb3)
+    else:
+        api = nextgen.webgl_sheets
+        endpoint = SimpleNamespace(url="https://example.invalid", api_key="test")
+        monkeypatch.setattr(api, "hosted_image_endpoint", lambda _: endpoint)
+        monkeypatch.setitem(api.RATE_LIMITERS, api.NANO_BANANA, SimpleNamespace(acquire=lambda *a, **kw: None))
+        monkeypatch.setattr(creator.vh_decision, "available", lambda *_a, **_kw: pytest.fail("Extra review request"))
+        monkeypatch.setattr(nextgen, "call_nb3_interactions_layers", lambda *_a, **_kw: pytest.fail("Extra layers"))
 
-    entry = creator.build_puppet_from_draft(
-        avatar_store=store,
-        draft_id=draft["draft_id"],
-        name="NextGen Host",
-        pipeline="nextgen",
-        services=None,
-        runtime=type("RT", (), {"output_dir": None})(),
-    )
+        def post(url, *, json, **kwargs):
+            assert url.endswith(":generateContent")
+            config = json["generationConfig"]["imageConfig"]
+            assert config["background"] == "TRANSPARENT"
+            assert config["imageSize"] == resolution
+            requests.append(config["aspectRatio"])
+            side = 2 if len(requests) == 1 else 3
+            if from_prompt and len(requests) == 1:
+                parts = json["contents"][0]["parts"]
+                assert len(parts) == (2 if gpt else 1)
+                if not gpt:
+                    assert "violet jacket" in parts[0]["text"]
+                assert ("4 columns and 4 rows" if single and not gpt else "4 by 4" if gpt else "3 columns and 2 rows") in parts[0]["text"]
+                tile = Image.new("RGBA", (256, 384))
+                cells = fake_nb3(tile, pass_tag="p1_body", n_layers=5)
+                for cell in cells[1:]:
+                    tile.alpha_composite(cell)
+                cells[0] = tile
+                cells.append(Image.new("RGBA", tile.size))
+                if single:
+                    detail = Image.new("RGBA", (192, 192))
+                    for tag, count in (("p2_face", 6), ("p3_hair", 5)):
+                        for part in fake_nb3(detail, pass_tag=tag, n_layers=count)[1:]:
+                            cell = Image.new("RGBA", tile.size)
+                            cell.paste(part, (32, 36))
+                            cells.append(cell)
+                    lower = cells[-1].copy()
+                    lower.paste((0, 0, 0, 0), (0, 0, 256, 128))
+                    cells[-1].paste((0, 0, 0, 0), (0, 128, 256, 384))
+                    cells.append(lower)
+                    sheet = Image.new("RGBA", (1024, 1536))
+                    for i, cell in enumerate(cells):
+                        sheet.paste(cell, (i % 4 * 256, i // 4 * 384))
+                    return response(sheet)
+                sheet = Image.new("RGBA", (768, 768))
+                for i, cell in enumerate(cells):
+                    sheet.paste(cell, (i % 3 * 256, i // 3 * 384))
+                return response(sheet)
+            data = json["contents"][0]["parts"][1]["inlineData"]["data"]
+            grid = Image.open(io.BytesIO(base64.b64decode(data)))
+            w, h = grid.width // side, grid.height // side
+            tile = grid.crop((0, 0, w, h))
+            tags = ["p1_body"] if side == 2 else ["p2_face", "p3_hair"]
+            cells = []
+            for tag in tags:
+                cells.extend(fake_nb3(tile, pass_tag=tag, n_layers=nextgen.NEXTGEN_PASS_PROMPTS[tag][0])[1:])
+            sheet = Image.new("RGBA", grid.size)
+            for i, cell in enumerate(cells):
+                sheet.paste(cell, (i % side * w, i // side * h))
+            return response(sheet)
 
-    assert len(pass_calls) == 5
-    assert set(pass_calls) == {"p1_body", "p2_face", "p3_hair", "p4_eyes", "p5_expr_mouth"}
+        def response(sheet):
+            out = io.BytesIO()
+            sheet.save(out, "PNG")
+            part = {"inlineData": {"data": base64.b64encode(out.getvalue()).decode()}}
+            return SimpleNamespace(ok=True, status_code=200, json=lambda: {"candidates": [{"content": {"parts": [part]}}]})
+
+        monkeypatch.setattr(nextgen.requests, "post", post)
+
+    if from_prompt:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from h3_ui.virtual_hosts import routes
+
+        def launch_job(work_gen, **kwargs):
+            run = SimpleNamespace(id="mock")
+            list(work_gen(run))
+            return run
+
+        monkeypatch.setattr(routes, "owner_of", lambda _: "test")
+        monkeypatch.setattr(routes, "session_of", lambda _: "session")
+        monkeypatch.setattr(creator, "image_model_available", lambda *a, **kw: True)
+        if gpt:
+            from h3_app.virtual_hosts import providers
+            gpt_calls = []
+            def portrait(req, runtime):
+                gpt_calls.append(req.models)
+                yield SimpleNamespace(output=[str(base_src)], status="ready")
+            monkeypatch.setattr(providers, "generate_gpt_image", portrait)
+            monkeypatch.setattr(providers, "gpt_image_credentials", lambda: SimpleNamespace(default_endpoints=()))
+        else:
+            monkeypatch.setattr(creator, "_run_base_image_model", lambda **kw: pytest.fail("Extra portrait request"))
+        app = FastAPI()
+        routes.install_avatar_routes(
+            app, api="/avatar/api", avatar_store=lambda: store,
+            services=SimpleNamespace(runtime=lambda: None), launch_job=launch_job,
+            public_run=lambda run, pid: run.result,
+        )
+        client = TestClient(app)
+        first = client.post("/avatar/api/avatars/create/base", data={
+            "prompt": "A host in a violet jacket", "webgl_sheet": str(not gpt), "base_model": "ideogram46",
+            "nextgen_mode": "single" if single else "sheets", "sheet_resolution": resolution,
+            "gpt_model": "gpt-image-2.5-flare" if gpt else "",
+        })
+        assert first.status_code == 200, first.text
+        draft = first.json()["run"]["draft"]
+        if gpt:
+            assert gpt_calls == [("gpt-image-2.5-flare",)]
+            assert not requests
+        else:
+            assert draft["webgl_sheet"] and draft["base_model"] == "nano_banana"
+            assert len(requests) == 1
+        with Image.open(creator.draft_preview(store.root, draft["draft_id"])) as preview:
+            assert preview.size == (1024, 1536) and preview.mode == "RGBA"
+        second = client.post("/avatar/api/avatars/create/build", json={
+            "draft_id": draft["draft_id"], "pipeline": "nextgen", "name": "NextGen Host",
+            "nextgen_mode": "single" if single else "sheets", "sheet_resolution": resolution,
+            "sheet_upscale": 2 if gpt else 1,
+        })
+        assert second.status_code == 200, second.text
+        entry = second.json()["run"]["avatar"]
+        mode = "single" if single else "sheets"
+    else:
+        entry = creator.build_puppet_from_draft(
+            avatar_store=store,
+            draft_id=draft["draft_id"],
+            name="NextGen Host",
+            pipeline="nextgen", nextgen_mode=mode, auto_regenerate=True,
+            services=None,
+            runtime=type("RT", (), {"output_dir": None})(),
+        )
+
+    assert len(pass_calls) == 3
+    assert set(pass_calls) == {"p1_body", "p2_face", "p3_hair"}
     assert entry["rig_type"] == "mesh_webgl2"
     assert entry["pipeline"] == "nextgen"
 
@@ -370,6 +675,16 @@ def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: P
     assert model["format"] == "baocut-puppet"
     assert model["version"] == 2
     assert model["rig_type"] == "mesh_webgl2"
+    assert model["quality"]["generation_mode"] == mode
+    if single:
+        assert requests == ["2:3"]
+        assert model["quality"]["image_sizes"] == {"single": resolution}
+        assert model["quality"]["working_cell"] == ([512, 768] if gpt else [256, 384])
+    elif mode == "sheets":
+        assert requests == [("1:1" if from_prompt else "2:3"), "1:1"]
+        assert model["quality"]["image_sizes"] == {("portrait" if from_prompt else "body"): "4K", "head": "4K"}
+    else:
+        assert model["quality"]["image_sizes"] == {"p1_body": "2K", "p2_face": "1K", "p3_hair": "1K"}
     assert model["quality"]["rear_hair"]["missing_before"] > 0
     assert model["quality"]["rear_hair"]["missing_after"] == 0
 
@@ -382,6 +697,8 @@ def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: P
         "brow_R", "brow_L", "hair_side_R", "hair_side_L", "hair_bangs",
     ):
         assert expected in layers_by_id, f"Missing part {expected}"
+    if single:
+        assert "eye_R_lashes_lower" in layers_by_id and "eye_L_lashes_lower" in layers_by_id
     assert layers_by_id["eye_L_iris"]["clip_by"] == "eye_L_sclera"
     assert layers_by_id["mouth_teeth"]["clip_by"] == "mouth_cavity"
     assert layers_by_id["neck_shadow"]["clip_by"] == "body_inner"
@@ -395,6 +712,8 @@ def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: P
     # Rebundling from saved native-RGBA sources works without any API calls
     rebundled = creator.rebundle_avatar_from_sources(avatar_store=store, avatar_id=entry["id"])
     assert rebundled["rig_type"] == "mesh_webgl2"
+    if mode == "sheets":
+        assert len(requests) == 2
     catalog = store.list_presets()
     match = next(item for item in catalog if item["id"] == entry["id"])
     assert match["rig_type"] == "mesh_webgl2"
@@ -969,6 +1288,8 @@ def test_brow_rgb_expansion_captures_short_partmap_tips_without_face_stumps(tmp_
         brow_rgba = np.asarray(Image.open(io.BytesIO(zf.read(brows["texture"]))).convert("RGBA"))
         face_rgba = np.asarray(Image.open(io.BytesIO(zf.read(face["texture"]))).convert("RGBA"))
 
+    # Mask feathering must not put the crossing hair back on the moving brow.
+    assert not brow_rgba[120 - brows["y"], 96 - brows["x"]:99 - brows["x"], 3].any()
     # Both the missing inner brow tip (x=119) AND the outer tail past the thin hair lock (x=91)
     # must be captured inside brows.png and cleanly erased to forehead skin on face.png!
     for gx in (91, 119):

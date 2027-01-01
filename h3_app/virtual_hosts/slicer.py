@@ -25,7 +25,7 @@ class SlicerTuning:
     lid_pad_scale: float = 1.0               # 0.65..1.55 scaling of closed-eyelid crop window & pad
     lid_feather: float = 0.25                # 0.08..0.45 feather width of closed-eyelid ellipse
     clip_lids_below_brows: bool = False      # Mask closed-eyelid alpha cleanly below brows
-    iris_erase_dilate: int = 0               # Extra dilation (0..7) when erasing iris onto open sclera
+    iris_erase_dilate: int = 2               # Extra dilation (0..7) when erasing iris onto open sclera
     eye_mask_pad: int = 0                    # Extra dilation (0..6) on open sclera/iris mask to avoid iris clipping
     mouth_wing_cleanup: str = "standard"     # "standard" | "aggressive" | "off"
     mouth_color_match: bool = False          # Match mouth-patch skin ring RGB to base portrait
@@ -1078,6 +1078,7 @@ def estimate_sift_similarity(
     min_inliers: int = 10,
     scale_bounds: tuple[float, float] = (0.25, 4.0),
     nfeatures: int = 4000,
+    ref_features: tuple[Any, np.ndarray | None] | None = None,
 ) -> tuple[np.ndarray | None, int, float]:
     """Estimate a 2x3 similarity transform (src -> ref) via SIFT + Lowe ratio + RANSAC."""
     try:
@@ -1088,9 +1089,11 @@ def estimate_sift_similarity(
         sift = cv2.SIFT_create(nfeatures=nfeatures)
     except Exception:
         return None, 0, 1.0
+    kp2, des2 = ref_features if ref_features is not None else sift.detectAndCompute(ref_gray, ref_mask)
+    if des2 is None or len(kp2) < min_inliers:
+        return None, 0, 1.0
     kp1, des1 = sift.detectAndCompute(src_gray, src_mask)
-    kp2, des2 = sift.detectAndCompute(ref_gray, ref_mask)
-    if des1 is None or des2 is None or len(kp1) < min_inliers or len(kp2) < min_inliers:
+    if des1 is None or len(kp1) < min_inliers:
         return None, 0, 1.0
     pairs = cv2.BFMatcher().knnMatch(des1, des2, k=2)
     good = [m for pair in pairs if len(pair) == 2 for m, n in (pair,) if m.distance < 0.75 * n.distance]
@@ -1119,6 +1122,7 @@ def register_rgba_similarity(
     ref_rgb: np.ndarray,
     *,
     fallback_matrix: np.ndarray | None = None,
+    ref_features: tuple[Any, np.ndarray | None] | None = None,
     scale_bounds: tuple[float, float] = (0.25, 4.0),
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Register a transparent RGBA layer onto `ref_rgb` using SIFT + RANSAC premultiplied warp."""
@@ -1145,6 +1149,7 @@ def register_rgba_similarity(
                 src_gray,
                 ref_gray,
                 src_mask=src_mask,
+                ref_features=ref_features,
                 scale_bounds=scale_bounds,
             )
             used = "sift"
@@ -1875,7 +1880,10 @@ def slice_and_pack_bcpuppet(
             # Smooth 2x/4x nearest-neighbor partmap stair-steps on upscaled hosts.
             smooth_r = max(1, min(3, int(round(res_scale * 0.75))))
             scl_opening_bool = (_feather_mask(scl_opening_bool, radius=smooth_r) > 127) | ir_m
-        scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
+        # Sample away from the iris rim so its antialiasing cannot tint the fill.
+        clean_white = scl_m & ~_dilate_mask(ir_m, _px(5, odd=True))
+        samples = base_rgb[clean_white if clean_white.sum() >= 8 else scl_m]
+        scl_color = np.median(samples, axis=0).astype(np.uint8) if len(samples) else np.array([248, 248, 250], dtype=np.uint8)
         eye_base_rgb = base_rgb.copy()
         if np.any(ir_m):
             if cfg.iris_erase_dilate > 0:
@@ -2124,6 +2132,8 @@ def slice_and_pack_bcpuppet(
     br_box = _bbox_of(brow_cut_mask, pad=3)
     if br_box:
         brow_a = np.where(moving_brows, fg_alpha, np.minimum(_feather_mask(_dilate_mask(brow_cut_mask, 3), radius=1), fg_alpha))
+        # Feathering expands past the guarded cut. Never move bangs or lashes with the brows.
+        brow_a[hair_all_m | eyes_all_m] = 0
         _add_layer("brows", "textures/brows.png", base_rgb, brow_a,
                    br_box, group="head", extra={"split_x": brow_split})
     # Exclude ears from expression patches, preserve upper-forehead/brow pixels meeting bangs, and

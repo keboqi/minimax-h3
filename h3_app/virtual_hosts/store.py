@@ -32,7 +32,7 @@ BAOCUT_HOSTS_BASE_URL = (
 )
 
 AVATAR_LIP_FPS = 30
-HOST_RIG_VERSION = 2  # Saved source metadata, independent of the BaoCut file format.
+HOST_RIG_VERSION = 3  # Saved source metadata, independent of the BaoCut file format.
 LIVE_SUBFRAMES_PER_TICK = 4  # 7.5 Hz * 4 = 30 Hz sub-frame lip-sync
 MAX_CUSTOM_PUPPET_BYTES = 48 * 1024 * 1024  # 48 MB upload cap
 
@@ -1078,7 +1078,10 @@ class PodcastAvatarStore:
         version = meta.get("rig_version", 1)
         if not isinstance(version, int) or version >= HOST_RIG_VERSION:
             return False
-        required = ("partmap", "bald", "lids", "mouth_open")
+        if meta.get("pipeline") in ("compact", "fast_sheet"):
+            required = ("base", "partmap", "bald", "mux_lids_open")
+        else:
+            required = ("base", "partmap", "bald", "lids", "mouth_open")
         return all((directory / f"{key}.png").is_file() for key in required)
 
     def update_custom_bcpuppet(

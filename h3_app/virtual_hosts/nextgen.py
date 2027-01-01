@@ -24,6 +24,7 @@ from h3_app.generation.hosted_image import RATE_LIMITERS, rate_limit_delay
 from h3_app.hosted_image import GEMINI_NANO_BANANA_3, NANO_BANANA, hosted_image_endpoint
 from h3_app.jobs import check_cancelled
 from h3_app.llm import gemini
+from . import webgl_sheets
 from .prompts import AVATAR_STYLES
 from .slicer import _bbox_of, _chroma_key_rgba, _dilate_mask, _largest_component, estimate_sift_similarity, register_rgba_similarity
 
@@ -35,17 +36,11 @@ NB3_ASPECTS: dict[str, float] = {
     "9:16": 9.0 / 16.0,
 }
 
-# Tight zoom-in sub-passes (`p4_eyes`, `p5_expr_mouth`) are downscaled when placed back
-# on the 1024x1536 canvas, so 1K preserves full final sharpness with lower NB3 latency/cost.
-NEXTGEN_PASS_IMAGE_SIZES: dict[str, str] = {
-    "p1_body": "2K",
-    "p2_face": "2K",
-    "p3_hair": "2K",
-    "p4_eyes": "1K",
-    "p5_expr_mouth": "1K",
-}
+# Only ask for 2K when the destination crop can use the extra pixels.
+def _detail_size(side: int) -> str:
+    return "1K" if side <= 1024 else "2K"
 
-# 5-pass progressive zoom-in prompts for bust/half-body virtual hosts (no prohibited keywords).
+
 NEXTGEN_PASS_PROMPTS: dict[str, tuple[int, str]] = {
     "p1_body": (
         5,
@@ -67,55 +62,30 @@ NEXTGEN_PASS_PROMPTS: dict[str, tuple[int, str]] = {
         "Stacked in order 0 to 4 they must reproduce the original portrait.",
     ),
     "p2_face": (
-        5,
-        "Decompose this close-up of the character's head into 5 separate full-canvas registered layers for 2.5D facial rigging. "
-        "Keep every layer at the exact original position, scale, line art and colors. Do not redraw or restyle visible artwork.\n\n"
-        "Layer 0: everything not listed below: background, all hair, head accessories, neck and clothes.\n"
-        "Layer 1: the face base only: bare skin-colored face shape with face outline, chin, soft blush and ears, with NO eyes, "
-        "NO eyebrows, NO nose, NO mouth, and NO hair. Complete the forehead, temples, cheeks, and chin cleanly behind hair, eyes, brows, and mouth.\n"
-        "Layer 2: both eyebrows only, painted complete where bangs cover them.\n"
-        "Layer 3: both eyes only: sclera whites, irises, pupils, highlights, upper and lower lashes and eyelid lines, painted complete under bangs.\n"
-        "Layer 4: the nose and closed mouth only: nose line/shading and closed lip line.\n\n"
-        "Layers 1 to 4 must be transparent RGBA PNGs with clean antialiased edges, no checkerboard, and nothing from other layers.",
+        6,
+        "Return exactly six separate registered full-canvas PNGs of this head. Preserve the original feature centers, "
+        "scale, colors, line weights and antialiasing. Never lay parts out on a grid.\n"
+        "Layer 0: unchanged original head as alignment reference.\n"
+        "Layer 1: complete face skin, ears and chin outline, with bare forehead behind bangs. NO hair or facial features.\n"
+        "Layer 2: both complete brows AND a compact alternative rounded 'oo' pout at the lips. Transparent gap.\n"
+        "Layer 3: both eye whites only. Complete the sclera under the irises up to each eyelid rim. No lashes or pupils.\n"
+        "Layer 4: the nose shading and neutral closed mouth line only.\n"
+        "Layer 5: both irises with pupils and their bright white catchlights. Complete the round discs under the eyelids. "
+        "No sclera, lashes or skin. Keep each iris centered at the original gaze position.\n"
+        "Layers 1 through 5 are isolated on true transparent RGBA backgrounds. No halos, labels or checkerboards.",
     ),
     "p3_hair": (
         5,
-        "Return exactly 5 separate registered full-canvas PNGs in order. The first four decompose this head close-up's front and side hair "
-        "for 2.5D rigging. The fifth is a fully painted hidden interior rear-hair insert. Keep exact position, scale, line art and colors.\n\n"
+        "Return exactly 5 separate registered full-canvas PNGs in order. Separate front hair, alternative expression and lash lines. Keep exact position, scale, line art and colors.\n\n"
         "Layer 0: everything that is NOT front hair or side hair: background, back hair, face with features, ears, accessories, neck and clothes. "
         "Continue clean forehead skin and brows beneath the bangs.\n"
         "Layer 1: front bangs and crown hair only (including any ahoge tuft), painted complete up to the hair parting.\n"
-        "Layer 2: side hair lock on the viewer's left only, painted complete from its root under the bangs down to its tip.\n"
-        "Layer 3: side hair lock on the viewer's right only, painted complete from its root under the bangs down to its tip.\n"
-        "Layer 4: INNER REAR HAIR ONLY. Draw a solid continuous opaque mass of shadowed hair covering the entire face region plus a small "
-        "movement margin on every side from crown to nape, matching the dark matte shadow tone from under the hair by the neck. "
-        "No opening in the middle, no skin, no face outline, no bangs, no bright highlights. Keep the surrounding canvas transparent.\n\n"
+        "Layer 2: BOTH side hair locks together, complete from roots under bangs to tips, leaving the center transparent.\n"
+        "Layer 3: ONLY two smooth closed blink lines at eye positions AND a medium-open speaking 'ah' mouth at the lips "
+        "(dark cavity, upper teeth, pink tongue and matching outline). No skin, nose, brows or hair. Leave a transparent gap.\n"
+        "Layer 4: ONLY the original OPEN eye upper and lower lashes of both eyes, including eyelid creases. "
+        "Leave transparent space between upper and lower rims. No eyes, brows, whites, irises or skin.\n"
         "Layers 1 to 4 must be transparent RGBA PNGs with clean antialiased edges and no checkerboard.",
-    ),
-    "p4_eyes": (
-        6,
-        "Decompose this close-up of the character's pair of eyes into 6 separate full-canvas registered layers for 2.5D eye rigging. "
-        "Keep every layer at the exact original position, scale, line art and colors. Do not redraw or restyle visible artwork.\n\n"
-        "Layer 0: bare face skin only, with eyes, lashes, brows and hair completely removed and painted over in clean skin color.\n"
-        "Layer 1: both eye whites (sclera) only with soft upper shadow, painted complete where iris and lashes cover them, with a smooth curved lower edge.\n"
-        "Layer 2: both irises and pupils only, each painted as a complete full round disc including parts hidden under eyelids. "
-        "NO white highlights on this layer: paint iris color where highlights were.\n"
-        "Layer 3: eye specular highlights / catchlights only.\n"
-        "Layer 4: both upper eyelash lines (including outer wing lashes and thin eyelid crease line), painted complete under bangs.\n"
-        "Layer 5: both lower eyelash lines and subtle lower rim/inner-corner outlines at original thickness.\n\n"
-        "Layers 1 to 5 must be transparent RGBA PNGs with clean antialiased edges and no checkerboard.",
-    ),
-    "p5_expr_mouth": (
-        4,
-        "Return exactly 4 separate registered full-canvas PNGs for this head close-up, preserving the exact head position, scale, line weight and style.\n\n"
-        "Layer 0: the original head close-up unchanged as alignment reference.\n"
-        "Layer 1: ONLY both eyes fully closed in a relaxed blink—each eye drawn as a single smooth downward-curving upper eyelid line "
-        "at the exact eye positions, on a fully transparent background (nothing else drawn).\n"
-        "Layer 2: ONLY a natural medium-open speaking 'ah' mouth at the exact mouth position (compact rounded oval showing a hint of "
-        "upper teeth, soft pink tongue at bottom, dark interior, and matching lip outline) on a fully transparent background (no skin, no nose).\n"
-        "Layer 3: ONLY a compact rounded 'oh / oo' pout mouth at the exact mouth position (small circular-oval dark interior with matching lip outline) "
-        "on a fully transparent background (no skin, no nose).\n\n"
-        "Layers 1 to 3 must be transparent RGBA PNGs with clean antialiased edges, no checkerboard, and exact coordinate lock to Layer 0.",
     ),
 }
 
@@ -315,13 +285,15 @@ def call_nb3_interactions_layers(
             raise H3Error(last_err)
 
         layers: list[Image.Image] = []
+        encoded: list[bytes | None] = []
         bad_alpha = False
         for idx, blk in enumerate(found):
             raw = base64.b64decode(blk["data"])
             with Image.open(io.BytesIO(raw)) as opened:
                 im = opened.convert("RGBA")
-            arr = np.asarray(im, dtype=np.uint8)
+                encoded.append(raw if opened.format == "PNG" else None)
             if idx >= 1:
+                arr = np.asarray(im, dtype=np.uint8)
                 if int(arr[..., 3].min()) == 255 or _has_fake_checkerboard(arr):
                     bad_alpha = True
                     last_err = f"NB3 {pass_tag} layer {idx} lacked native RGBA transparency."
@@ -336,7 +308,13 @@ def call_nb3_interactions_layers(
 
         for idx, im in enumerate(layers):
             tmp = pass_dir / f".layer_{idx}.tmp.png"
-            im.save(tmp, format="PNG")
+            # Persist validated PNG responses directly, avoiding a full 1K/2K
+            # deflate cycle per layer. Normalize other formats on disk.
+            png = encoded[idx]
+            if png is not None:
+                tmp.write_bytes(png)
+            else:
+                im.save(tmp, format="PNG")
             tmp.replace(cached_paths[idx])
         return layers
 
@@ -360,13 +338,15 @@ def _robust_alpha_bbox(rgba: np.ndarray, lo: float = 0.5, hi: float = 99.5) -> t
     )
 
 
-def _crop_square(src: Image.Image, cx: float, cy: float, side: float, out_px: int, fill: tuple[int, int, int]) -> tuple[Image.Image, tuple[int, int, int]]:
+def _crop_square(src: Image.Image, cx: float, cy: float, side: float, fill: tuple[int, int, int]) -> tuple[Image.Image, tuple[int, int, int]]:
     s = max(16, int(round(side)))
     x0 = int(round(cx - s * 0.5))
     y0 = int(round(cy - s * 0.5))
     canvas = Image.new("RGB", (s, s), fill)
     canvas.paste(src, (-x0, -y0))
-    return canvas.resize((out_px, out_px), Image.Resampling.LANCZOS), (x0, y0, s)
+    if s > 1536:
+        canvas = canvas.resize((1536, 1536), Image.Resampling.LANCZOS)
+    return canvas, (x0, y0, s)
 
 
 def _place_on_canvas(layer: Image.Image, box: tuple[int, int, int], size: tuple[int, int]) -> Image.Image:
@@ -387,31 +367,35 @@ def register_pass_layers(
         return [], []
     size = layers[0].size
     ref_rgb = np.asarray(ref_img.convert("RGB").resize(size, Image.Resampling.LANCZOS), dtype=np.uint8)
+    # All slots share the reference. Detect its keypoints once per pass.
     fallback_matrix = None
-    if use_layer0:
-        try:
-            import cv2
+    ref_features = None
+    try:
+        import cv2
 
-            l0_rgb = np.asarray(layers[0].convert("RGB").resize(size, Image.Resampling.LANCZOS), dtype=np.uint8)
+        ref_gray = cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2GRAY)
+        ref_features = cv2.SIFT_create(nfeatures=4000).detectAndCompute(ref_gray, None)
+        if use_layer0:
             fallback_matrix, _, _ = estimate_sift_similarity(
-                cv2.cvtColor(np.ascontiguousarray(l0_rgb), cv2.COLOR_RGB2GRAY),
-                cv2.cvtColor(np.ascontiguousarray(ref_rgb), cv2.COLOR_RGB2GRAY),
+                np.asarray(layers[0].convert("L")), ref_gray, ref_features=ref_features,
             )
-        except Exception:
-            fallback_matrix = None
+    except Exception:
+        # OpenCV may be unavailable or lack SIFT. Keep the per-layer fallback.
+        ref_features = None
 
     registered: list[Image.Image] = []
     reports: list[dict[str, Any]] = []
     for idx, layer in enumerate(layers):
-        if idx == 0 and not use_layer0:
-            registered.append(layer.convert("RGBA").resize(size, Image.Resampling.LANCZOS))
+        # Slot zero is only a registration reference, never a rig texture.
+        if idx == 0:
+            registered.append(layer)
             reports.append({"layer": 0, "fix": "skipped"})
             continue
-        arr = np.asarray(layer.convert("RGBA").resize(size, Image.Resampling.LANCZOS), dtype=np.uint8)
+        arr = np.asarray(layer if layer.mode == "RGBA" else layer.convert("RGBA"), dtype=np.uint8)
         warped, info = register_rgba_similarity(
             arr,
             ref_rgb,
-            fallback_matrix=fallback_matrix if use_layer0 else None,
+            fallback_matrix=fallback_matrix, ref_features=ref_features,
         )
         info["layer"] = idx
         registered.append(Image.fromarray(warped, mode="RGBA"))
@@ -424,8 +408,7 @@ def split_lr_emptiest(layer: Image.Image, center_x: float, half_window: float) -
 
     Returns `(character_R = viewer_left, character_L = viewer_right)`.
     """
-    arr = np.asarray(layer.convert("RGBA"), dtype=np.uint8)
-    alpha = arr[..., 3]
+    alpha = np.asarray(layer.getchannel("A"))
     lo = max(0, int(round(center_x - half_window)))
     hi = min(alpha.shape[1], int(round(center_x + half_window)) + 1)
     if hi > lo:
@@ -434,11 +417,237 @@ def split_lr_emptiest(layer: Image.Image, center_x: float, half_window: float) -
         cut = int(best[int(np.argmin(np.abs(best - center_x)))])
     else:
         cut = max(0, min(alpha.shape[1], int(round(center_x))))
-    left = arr.copy()
-    right = arr.copy()
-    left[:, cut:, 3] = 0
-    right[:, :cut, 3] = 0
-    return Image.fromarray(left, mode="RGBA"), Image.fromarray(right, mode="RGBA")
+    left, right = layer.copy(), layer.copy()
+    left.paste((0, 0, 0, 0), (cut, 0, layer.width, layer.height))
+    right.paste((0, 0, 0, 0), (0, 0, cut, layer.height))
+    return left, right
+
+
+def _isolate_iris(disc: Image.Image, sclera: Image.Image) -> Image.Image:
+    """Remove repeated eye whites before they can become moving catchlights."""
+    box = disc.getbbox()
+    if not box:
+        return disc
+    pixels = np.array(disc.crop(box))
+    opaque = pixels[..., 3] >= 64
+    white = np.asarray(sclera.crop(box).getchannel("A")) >= 64
+    # A duplicated sclera covers almost the entire opening, including both corners.
+    if (opaque & white).sum() < 0.85 * np.count_nonzero(np.asarray(sclera.getchannel("A")) >= 64):
+        return disc
+    ink = _largest_component(opaque & (pixels[..., :3].min(axis=2) < 160))
+    if ink.sum() < 0.20 * opaque.sum():
+        return disc
+    # Span the disc horizontally so light reflections inside its rim survive.
+    x = np.arange(ink.shape[1])
+    inside = (x >= ink.argmax(1)[:, None]) & (x < ink.shape[1] - ink[:, ::-1].argmax(1)[:, None])
+    inside &= ink.any(1)[:, None]
+    if (inside & opaque).sum() < 0.30 * opaque.sum():
+        return disc
+    pixels[~inside] = 0
+    result = Image.new("RGBA", disc.size)
+    result.paste(Image.fromarray(pixels), box)
+    return result
+
+
+def _remove_repeated_brows(layer: Image.Image, brows: Image.Image) -> Image.Image:
+    """Blink and upper-lash cells sometimes include a second copy of the brows."""
+    box = brows.getbbox()
+    if box:
+        region = layer.crop(box).getchannel("A")
+        mask = np.asarray(brows.crop(box).getchannel("A")) >= 64
+        if mask.any() and (np.asarray(region)[mask] >= 64).mean() > 0.5:
+            pixels = np.array(layer)
+            pixels[_dilate_mask(np.asarray(brows.getchannel("A")) >= 32, size=9)] = 0
+            return Image.fromarray(pixels)
+    return layer
+
+
+def _trim_duplicate_neck(face: Image.Image, head: Image.Image, body: Image.Image) -> Image.Image:
+    """Use the independent head silhouette when a face cell also contains a neck."""
+    alpha = np.asarray(face.getchannel("A"))
+    box = _bbox_of(alpha >= 128, pad=0)
+    if not box:
+        return face
+    x, y, width, height = box
+    mid = x + width // 2
+    radius = max(1, width // 12)
+    head_alpha = np.asarray(head.getchannel("A"))
+    central = head_alpha[:, mid - radius:mid + radius] >= 128
+    chin = np.flatnonzero(central.any(axis=1))
+    if not len(chin):
+        return face
+    end = int(chin[-1]) + 1
+    if not y + height * 0.60 < end < y + height * 0.91:
+        return face
+    excess = alpha[end:] >= 128
+    covered = np.asarray(body.getchannel("A"))[end:] >= 128
+    if not excess.any() or (excess & covered).sum() < 0.90 * excess.sum():
+        return face
+    # Only constrain the lower jaw. Preserve the face's ears and forehead.
+    cut = end - int(width * 0.16)
+    mask = alpha.copy()
+    mask[cut:end] = np.minimum(mask[cut:end], head_alpha[cut:end])
+    mask[end:] = 0
+    result = face.copy()
+    result.putalpha(Image.fromarray(mask))
+    return result
+
+
+def _extend_neck(body: Image.Image, face: Image.Image) -> Image.Image:
+    """Backfill a neck cut exactly along the jaw so it stays covered on turns."""
+    box = face.getbbox()
+    if not box:
+        return body
+    left, top, right, bottom = box
+    height = bottom - top
+    inset = (right - left) // 3
+    patch = (left + inset, top + int(height * 0.75), right - inset, bottom)
+    pixels = np.array(body.crop(patch))
+    jaw = np.asarray(face.crop(patch).getchannel("A")) >= 128
+    first = (pixels[..., 3] >= 128).argmax(axis=0)
+    depth = max(1, int(height * 0.09))
+    # Only extend columns meeting the lower jaw, never shoulders or clothing.
+    chin = len(pixels) - 1 - jaw[::-1].argmax(0)
+    columns = np.flatnonzero(jaw.any(0) & (first >= depth) & (abs(first - chin) <= depth))
+    if not len(columns):
+        return body
+    sample = np.minimum(first[columns] + max(1, depth // 6), body.height - patch[1] - 1)
+    colors = np.asarray(body)[patch[1] + sample, patch[0] + columns]
+    rows = np.arange(len(pixels))[:, None]
+    # Paint through the old seam, including antialiasing just beyond the jaw.
+    fill = (rows >= first[columns] - depth) & (rows < sample) & (colors[:, 3] >= 240)
+    pixels[:, columns] = np.where(fill[..., None], colors, pixels[:, columns])
+    result = body.copy()
+    result.paste(Image.fromarray(pixels), patch)
+    return result
+
+
+def _trim_mouth_specks(mouth: Image.Image) -> Image.Image:
+    """Exclude detached chin shading from the tongue and mouth deformation bounds."""
+    box = mouth.getbbox()
+    if not box:
+        return mouth
+    pixels = np.array(mouth.crop(box))
+    solid = pixels[..., 3] >= 96
+    main = _largest_component(solid)
+    if not solid.any() or main.sum() < solid.sum() * 0.9:
+        return mouth
+    pixels[~_dilate_mask(main, size=3)] = 0
+    result = Image.new("RGBA", mouth.size)
+    result.paste(Image.fromarray(pixels), box)
+    return result
+
+
+def _lower_lashes(lower: Image.Image, sclera: Image.Image) -> Image.Image:
+    """Recover the lower rim when the provider returned a complete eye or iris outline."""
+    box = lower.getbbox()
+    if not box:
+        return lower
+    scl = np.asarray(sclera.getchannel("A")) >= 64
+    columns = np.flatnonzero(scl.any(axis=0))
+    if not len(columns):
+        return lower
+    left, top, right, bottom = box
+    pixels = np.array(lower.crop(box))
+    opaque = pixels[..., 3] >= 64
+    filled = opaque & (pixels[..., :3].min(axis=2) > 165)
+    white = scl[top:bottom, left:right]
+    section = scl[:, columns]
+    first = section.argmax(axis=0)
+    last = sclera.height - 1 - section[::-1].argmax(axis=0)
+    rim = np.interp(
+        np.arange(left, right),
+        columns,
+        last - np.maximum(2.0, 0.06 * (last - first)),
+    )
+    above_rim = np.arange(top, bottom)[:, None] < rim
+    has_white = (filled & white).sum() >= max(4, 0.15 * white.sum())
+    has_interior = (opaque & white & above_rim).sum() >= max(4, 0.03 * white.sum())
+    if not (has_white or has_interior):
+        return lower
+    pixels[filled | above_rim] = 0
+    result = Image.new("RGBA", lower.size)
+    result.paste(Image.fromarray(pixels), box)
+    return result
+
+
+def split_catchlights(disc: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """Lift small bright white reflections, filling their backing from nearby iris color."""
+    box = disc.getchannel("A").point(lambda a: 255 if a >= 64 else 0).getbbox()
+    if not box:
+        raise H3Error("Missing iris in the face pass. Check eye visibility.")
+    crop = np.array(disc.crop(box))
+    rgb = crop[..., :3]
+    opaque = crop[..., 3] >= 128
+    bright = rgb.min(axis=2)
+    core = opaque & (bright >= 225)
+    white = opaque & (bright >= 205) & _dilate_mask(core, size=5)
+    shine = Image.new("RGBA", disc.size)
+    # Preserve pale irises and eyes with no painted reflections.
+    if not white.any() or white.sum() > opaque.sum() * 0.25:
+        return disc, shine
+    reflection = crop.copy()
+    reflection[~white] = 0
+    shine.paste(Image.fromarray(reflection), box)
+    # Skip the antialiased fringe around the reflection when sampling backing color.
+    painted = opaque & ~_dilate_mask(white, size=7)
+    if not painted.any():
+        painted = opaque & ~white
+    try:
+        from scipy.ndimage import distance_transform_edt
+
+        nearest = distance_transform_edt(~painted, return_distances=False, return_indices=True)
+        rgb[white] = rgb[nearest[0][white], nearest[1][white]]
+    except ImportError:
+        rgb[white] = np.median(rgb[painted], axis=0)
+    iris = disc.copy()
+    iris.paste(Image.fromarray(crop), box)
+    return iris, shine
+
+
+def split_lashes(lashes: Image.Image, sclera: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """Follow the centerline of the sclera so tilted eyes retain both curved rims."""
+    scl = np.asarray(sclera.getchannel("A")) >= 64
+    columns = np.flatnonzero(scl.any(axis=0))
+    if not len(columns):
+        raise H3Error("Missing eye white in the face pass. Check both eyes are open.")
+    box = lashes.getbbox()
+    if not box:
+        return lashes, Image.new("RGBA", lashes.size)
+    left, top, right, bottom = box
+    section = scl[:, columns]
+    first = section.argmax(axis=0)
+    last = sclera.height - 1 - section[::-1].argmax(axis=0)
+    # Continue the nearest edge through outer lash wings beyond the eye white.
+    center = np.interp(np.arange(left, right), columns, first + 0.45 * (last - first))
+    above = np.arange(top, bottom)[:, None] < center
+    pixels = np.array(lashes.crop(box))
+    upper = Image.new("RGBA", lashes.size)
+    lower = Image.new("RGBA", lashes.size)
+    upper.paste(Image.fromarray(np.where(above[..., None], pixels, 0)), box)
+    pixels[above] = 0
+    lower.paste(Image.fromarray(pixels), box)
+    return upper, lower
+
+
+def split_expression_layer(layer: Image.Image, eye_bottom: float, mouth_bottom: float) -> tuple[Image.Image, Image.Image]:
+    """Find the clearest gap below the neutral eyes, even when one brow is missing."""
+    alpha = np.asarray(layer.getchannel("A"))
+    span = max(1, mouth_bottom - eye_bottom)
+    start = max(1, int(eye_bottom - 0.15 * span))
+    stop = min(layer.height, int(eye_bottom + 0.65 * span) + 1)
+    if start >= stop:
+        raise H3Error("Cannot separate expression layer. Check eye and mouth placement.")
+    counts = (alpha[start:stop] >= 16).sum(axis=1)
+    candidates = start + np.flatnonzero(counts == counts.min())
+    cut = int(candidates[np.argmin(abs(candidates - (eye_bottom + span * 0.25)))])
+    upper = layer.copy()
+    lower = layer.copy()
+    upper.paste((0, 0, 0, 0), (0, cut, layer.width, layer.height))
+    lower.paste((0, 0, 0, 0), (0, 0, layer.width, cut))
+    if not lower.getbbox():
+        raise H3Error("Missing mouth in combined expression layer. Check the generated head layers.")
+    return upper, lower
 
 
 def verify_and_patch_rear_hair(
@@ -470,6 +679,14 @@ def verify_and_patch_rear_hair(
 
     missing_before = int(np.count_nonzero(core & (back_rgba[..., 3] < 128)))
     patched = back_hair.convert("RGBA")
+    # A hole entirely behind the face only needs a shadow matte. Sample the
+    # adjacent hair, never extend the silhouette or invent hair on a bald head.
+    if missing_before and underlay is None:
+        nearby = margin_mask & (back_rgba[..., 3] >= 192)
+        if np.count_nonzero(nearby) >= 32:
+            tone = np.percentile(back_rgba[nearby, :3], 25, axis=0).astype(np.uint8)
+            underlay = Image.new("RGBA", patched.size, (*map(int, tone), 0))
+            underlay.putalpha(Image.fromarray(core.astype(np.uint8) * 255))
     if missing_before > 0 and underlay is not None:
         ins_rgba = np.asarray(underlay.convert("RGBA").resize(patched.size, Image.Resampling.LANCZOS), dtype=np.uint8).copy()
         ins_rgba[~margin_mask, 3] = 0
@@ -696,28 +913,29 @@ def pack_nextgen_bcpuppet(
         if im is None:
             sheet_cache[part_id] = None
             return None
-        rgba = im.convert("RGBA")
+        rgba = im if im.mode == "RGBA" else im.convert("RGBA")
         if rgba.size != (cw, ch):
             rgba = rgba.resize((cw, ch), Image.Resampling.LANCZOS)
-        arr = np.asarray(rgba, dtype=np.uint8)
-        if int(arr[..., 3].max()) < 16:
+        arr = np.asarray(rgba.getchannel("A"))
+        if int(arr.max()) < 16:
             sheet_cache[part_id] = None
             return None
         entry = (rgba, arr)
         sheet_cache[part_id] = entry
         return entry
 
-    def _sheet_arr(part_id: str) -> np.ndarray | None:
+    def _sheet_alpha(part_id: str) -> np.ndarray | None:
         entry = _sheet(part_id)
         return entry[1] if entry is not None else None
 
     # Compute anatomical anchors from face_base, body_inner, eyes, and mouth.
-    face_arr = _sheet_arr("face_base")
-    body_arr = _sheet_arr("body_inner")
-    if face_arr is None:
+    face_alpha = _sheet_alpha("face_base")
+    body = _sheet("body_inner")
+    body_alpha = body[1] if body else None
+    if face_alpha is None:
         raise H3Error("Next-Gen rig is missing face_base pixels. Retry or inspect the face pass.")
 
-    face_box = _bbox_of(face_arr[..., 3] > 128, pad=0) or (int(cw * 0.28), int(ch * 0.14), int(cw * 0.44), int(ch * 0.34))
+    face_box = _bbox_of(face_alpha > 128, pad=0) or (int(cw * 0.28), int(ch * 0.14), int(cw * 0.44), int(ch * 0.34))
     fx, fy, fw, fh = face_box
     head_cx = fx + fw * 0.5
     head_cy = fy + fh * 0.5
@@ -728,9 +946,9 @@ def pack_nextgen_bcpuppet(
     neck_pivot = [round(head_cx, 1), round(min(ch - 1, neck_y + head_ry * 0.24), 1)]
 
     def _center_of(part_id: str, fallback: tuple[float, float]) -> list[float]:
-        arr = _sheet_arr(part_id)
+        arr = _sheet_alpha(part_id)
         if arr is not None:
-            b = _bbox_of(arr[..., 3] > 64, pad=0)
+            b = _bbox_of(arr > 64, pad=0)
             if b:
                 return [round(b[0] + b[2] * 0.5, 1), round(b[1] + b[3] * 0.5, 1)]
         return [round(fallback[0], 1), round(fallback[1], 1)]
@@ -741,22 +959,22 @@ def pack_nextgen_bcpuppet(
 
     # Synthesize procedural neck shadow if body_inner exists and no custom neck_shadow was supplied.
     sheets_all = dict(part_sheets)
-    if "neck_shadow" not in sheets_all and body_arr is not None:
+    if "neck_shadow" not in sheets_all and body is not None:
         sheets_all["neck_shadow"] = synthesize_neck_shadow(
-            Image.fromarray(body_arr, mode="RGBA"), head_cx, neck_y, head_rx, head_ry
+            body[0], head_cx, neck_y, head_rx, head_ry
         )
         sheet_cache.pop("neck_shadow", None)
 
     # Overall silhouette bounds
     fg_union = np.zeros((ch, cw), dtype=bool)
     for pid in _PART_RIG_SPEC:
-        arr = _sheet_arr(pid) if pid in part_sheets else None
+        arr = _sheet_alpha(pid) if pid in part_sheets else None
         if arr is not None:
-            fg_union |= arr[..., 3] > 32
+            fg_union |= arr > 32
     fg_box = _bbox_of(fg_union, pad=0) or (0, 0, cw, ch)
     top_y = float(fg_box[1])
     bottom_y = float(fg_box[1] + fg_box[3] - 1)
-    chest_box = _bbox_of(body_arr[..., 3] > 64, pad=0) if body_arr is not None else (
+    chest_box = _bbox_of(body_alpha > 64, pad=0) if body_alpha is not None else (
         int(cw * 0.15), int(neck_y), int(cw * 0.7), int(max(32, ch - neck_y))
     )
     chest_cx = chest_box[0] + chest_box[2] * 0.5
@@ -769,11 +987,11 @@ def pack_nextgen_bcpuppet(
             continue
         arr = cached[1]
         pad = 6 if group in ("face", "hair") else 8
-        box = _bbox_of(arr[..., 3] >= 12, pad=pad)
+        box = _bbox_of(arr >= 12, pad=pad)
         if not box:
             continue
         bx, by, bw, bh = box
-        crop_arr = arr[by : by + bh, bx : bx + bw]
+        crop_arr = np.asarray(cached[0].crop((bx, by, bx + bw, by + bh)))
         part_jobs.append((pid, role, group, (mcols, mrows), clip_by, bx, by, bw, bh, crop_arr))
 
     def _encode_part(
@@ -908,8 +1126,10 @@ def pack_nextgen_bcpuppet(
     ):
         cached = _sheet(pid, sheets_all)
         if cached is not None:
-            thumb_canvas.alpha_composite(cached[0])
-    if int(np.asarray(thumb_canvas)[..., 3].max()) < 16:
+            box = cached[0].getbbox()
+            if box:
+                thumb_canvas.alpha_composite(cached[0].crop(box), dest=box[:2])
+    if thumb_canvas.getchannel("A").getextrema()[1] < 16:
         base_rgb = np.asarray(preview_base.convert("RGB"), dtype=np.uint8)
         keyed_rgb, keyed_a = _chroma_key_rgba(base_rgb)
         thumb_canvas = Image.fromarray(np.dstack([keyed_rgb, keyed_a]), mode="RGBA")
@@ -921,13 +1141,16 @@ def pack_nextgen_bcpuppet(
 
 _PASS_PART_IDS: dict[str, tuple[str, ...]] = {
     "p1_body": ("back_hair", "body_inner", "headwear"),
-    "p2_face": ("face_base", "brow_R", "brow_L", "nose", "mouth_closed"),
-    "p3_hair": ("hair_bangs", "hair_side_R", "hair_side_L", "back_hair"),
-    "p4_eyes": (
-        "eye_R_sclera", "eye_R_iris", "eye_R_highlight_main", "eye_R_lashes_upper", "eye_R_lashes_lower",
-        "eye_L_sclera", "eye_L_iris", "eye_L_highlight_main", "eye_L_lashes_upper", "eye_L_lashes_lower",
+    "p2_face": (
+        "face_base", "brow_R", "brow_L", "mouth_pout", "nose", "mouth_closed",
+        "eye_R_sclera", "eye_L_sclera", "eye_R_iris", "eye_L_iris",
+        "eye_R_highlight_main", "eye_L_highlight_main",
     ),
-    "p5_expr_mouth": ("eye_R_closed", "eye_L_closed", "mouth_cavity", "mouth_lip_open", "mouth_pout"),
+    "p3_hair": (
+        "hair_bangs", "hair_side_R", "hair_side_L", "eye_R_closed", "eye_L_closed",
+        "mouth_cavity", "mouth_lip_open", "mouth_teeth", "mouth_tongue",
+        "eye_R_lashes_upper", "eye_R_lashes_lower", "eye_L_lashes_upper", "eye_L_lashes_lower",
+    ),
 }
 
 
@@ -935,11 +1158,17 @@ def run_nextgen_split(
     base_path: Path,
     *,
     cache_dir: Path,
+    mode: str = "sheets",
+    portrait_sheet: Path | None = None,
+    resolution: str = "4K",
+    upscale: int = 1,
+    upscaler: str = "lanczos",
+    runtime=None,
     auto_regenerate: bool = False,
     api_key: str = "",
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[dict[str, Image.Image], tuple[int, int], list[str], dict[str, Any]]:
-    """Run the 5-pass NB3 progressive zoom-in split with optional Decision 2 smart post-processing."""
+    """Build a WebGL2 rig from a single sheet, two sheets or separate native layers."""
     from . import decision as vh_decision
 
     with Image.open(base_path) as raw_im:
@@ -961,12 +1190,28 @@ def run_nextgen_split(
     warnings: list[str] = []
     qa_info: dict[str, Any] = {"passes": {}}
 
-    use_decision = vh_decision.available(api_key)
+    if mode not in ("single", "sheets", "layers"):
+        raise H3Error("Unknown WebGL2 generation mode.")
+    single = mode == "single"
+    two_sheets = mode == "sheets"
+    qa_info["generation_mode"] = mode
+    use_decision = mode == "layers" and vh_decision.available(api_key)
     state_lock = threading.Lock()
     auto_fixes: list[str] = []
     retried_passes: list[str] = []
     pass_scores: dict[str, int] = {}
     flagged_layers: list[dict[str, Any]] = []
+
+    sizes = {"body": "4K", "head": "4K"} if two_sheets else {"p1_body": "2K"}
+    if single:
+        webgl_sheets.sheet_options(resolution, upscale)
+        if upscaler not in ("lanczos", "int8"):
+            raise H3Error("Unknown WebGL2 sheet upscaler.")
+        if upscale > 1:
+            qa_info["sheet_upscaler"] = upscaler
+        sizes = {"single": resolution}
+        qa_info["sheet_upscale"] = upscale
+    qa_info["image_sizes"] = sizes
 
     def _audit_and_maybe_fix_pass(
         pass_img: Image.Image,
@@ -1012,7 +1257,7 @@ def run_nextgen_split(
                     n_layers=n_lay,
                     aspect_ratio=aspect_ratio,
                     cache_dir=cache_dir,
-                    image_size=NEXTGEN_PASS_IMAGE_SIZES.get(pass_tag, "2K"),
+                    image_size=sizes[pass_tag],
                     report=report,
                 )
                 cand_audit = vh_decision.audit_nextgen_pass(pass_tag, pass_img, cand_layers, api_key=api_key)
@@ -1059,38 +1304,82 @@ def run_nextgen_split(
     ox, oy = (pw - cw) // 2, (ph - ch) // 2
     padded = Image.new("RGB", (pw, ph), fill)
     padded.paste(src, (ox, oy))
-    report("[1/5] Nano Banana 3: Splitting body, rear hair & head…")
-    n1, p1_prompt = NEXTGEN_PASS_PROMPTS["p1_body"]
-    p1_raw = call_nb3_interactions_layers(
-        padded,
-        pass_tag="p1_body",
-        prompt=p1_prompt,
-        n_layers=n1,
-        aspect_ratio=aspect,
-        cache_dir=cache_dir,
-        image_size=NEXTGEN_PASS_IMAGE_SIZES.get("p1_body", "2K"),
-        report=report,
-    )
-    p1_raw = _audit_and_maybe_fix_pass(padded, "p1_body", p1_raw, aspect_ratio=aspect)
+    combined = two_sheets and portrait_sheet is not None
+    single_result = None
+    if single:
+        if portrait_sheet is not None:
+            report("Reusing the complete WebGL2 sheet. No image request needed.")
+            try:
+                p1_raw = webgl_sheets.split_sheet(portrait_sheet.read_bytes(), webgl_sheets.SINGLE, aspect)
+            except (OSError, ValueError) as exc:
+                raise H3Error("Cannot read the saved WebGL2 sheet. Generate a new preview.") from exc
+        else:
+            report(f"[1/1] Generating one {resolution} WebGL2 sheet from the existing portrait…")
+            single_result = webgl_sheets.generate_sheet(
+                padded, webgl_sheets.SINGLE, aspect, cache_dir, report, resolution=resolution,
+            )
+            p1_raw = single_result.tiles
+        if upscale > 1:
+            report(f"Upscaling isolated RGBA cells {upscale}× locally before registration…")
+            if upscaler == "int8":
+                webgl_sheets.enlarge_int8(p1_raw, upscale, runtime, report)
+            else:
+                webgl_sheets.enlarge_tiles(p1_raw, upscale)
+        qa_info["working_cell"] = list(p1_raw[0].size)
+    elif combined:
+        report("Reusing the portrait and body from sheet 1…")
+        try:
+            p1_raw = webgl_sheets.split_sheet(portrait_sheet.read_bytes(), webgl_sheets.PORTRAIT, "1:1")
+        except (OSError, ValueError) as exc:
+            raise H3Error("Cannot read the saved WebGL2 portrait sheet. Generate a new preview.") from exc
+        sizes["portrait"] = sizes.pop("body")
+    elif two_sheets:
+        report("[1/2] Generating one transparent 2×2 body sheet…")
+        body_sheet = webgl_sheets.generate_sheet(padded, webgl_sheets.BODY, aspect, cache_dir, report)
+        # Slot zero defines the registration canvas. It costs no generated reference image.
+        p1_raw = [body_sheet.tiles[0], *body_sheet.tiles]
+    else:
+        report("[1/3] Nano Banana 3: Splitting body, rear hair & head…")
+        n1, p1_prompt = NEXTGEN_PASS_PROMPTS["p1_body"]
+        p1_raw = call_nb3_interactions_layers(
+            padded,
+            pass_tag="p1_body",
+            prompt=p1_prompt,
+            n_layers=n1,
+            aspect_ratio=aspect,
+            cache_dir=cache_dir,
+            image_size=sizes["p1_body"],
+            report=report,
+        )
+        p1_raw = _audit_and_maybe_fix_pass(padded, "p1_body", p1_raw, aspect_ratio=aspect)
     p1_reg, p1_rep = register_pass_layers(p1_raw, padded, use_layer0=False)
-    qa_info["passes"]["p1_body"] = p1_rep
-    p1_full = [lay.resize((pw, ph), Image.Resampling.LANCZOS).crop((ox, oy, ox + cw, oy + ch)) for lay in p1_reg]
+    qa_info["passes"]["single" if single else "p1_body"] = p1_rep
+    p1_full = {
+        i: lay.resize((pw, ph), Image.Resampling.LANCZOS).crop((ox, oy, ox + cw, oy + ch))
+        for i, lay in enumerate(p1_reg) if i
+    }
+    if single_result is not None:
+        single_result.tiles.clear()
+    del p1_raw, p1_reg
 
     # Locate head crop from P1 layer 3 (`head_whole`), capping height at 1.25x width for long side locks.
     head_rgba = np.asarray(p1_full[3], dtype=np.uint8)
     hb = _robust_alpha_bbox(head_rgba)
     if hb is None:
         raise H3Error("NB3 Pass 1 returned an empty head layer. Try regenerating or check the base portrait.")
+    if two_sheets and not combined:
+        body_sheet.accept()
+        del body_sheet
     hx0, hy0, hx1, hy1 = hb
     hw = max(16.0, hx1 - hx0)
     hh = min(max(16.0, hy1 - hy0), 1.25 * hw)
     head_side = max(hw, hh) * 1.18
-    head_in, head_box = _crop_square(src, (hx0 + hx1) * 0.5, hy0 + hh * 0.5, head_side, 1536, fill)
+    head_in, head_box = _crop_square(src, (hx0 + hx1) * 0.5, hy0 + hh * 0.5, head_side, fill)
     if use_decision:
         adj_head = vh_decision.verify_nextgen_crop_box(src, head_box, target_label="head", api_key=api_key)
         if adj_head is not None:
             ax, ay, asd = adj_head
-            head_in, head_box = _crop_square(src, ax + asd * 0.5, ay + asd * 0.5, asd, 1536, fill)
+            head_in, head_box = _crop_square(src, ax + asd * 0.5, ay + asd * 0.5, asd, fill)
             auto_fixes.append("Adjusted Next-Gen head crop box to prevent feature clipping")
 
     def _run_pair(fn_a: Callable[[], Any], fn_b: Callable[[], Any]) -> tuple[Any, Any]:
@@ -1099,49 +1388,56 @@ def run_nextgen_split(
             fb = pool.submit(contextvars.copy_context().run, fn_b)
             return fa.result(), fb.result()
 
-    def _run_nb3_pair(first: tuple[Image.Image, str], second: tuple[Image.Image, str]) -> tuple[list[Image.Image], list[Image.Image]]:
-        def _call(item: tuple[Image.Image, str]) -> list[Image.Image]:
-            img, tag = item
-            n_lay, prompt_txt = NEXTGEN_PASS_PROMPTS[tag]
-            return call_nb3_interactions_layers(
-                img,
-                pass_tag=tag,
-                prompt=prompt_txt,
-                n_layers=n_lay,
-                aspect_ratio="1:1",
-                cache_dir=cache_dir,
-                image_size=NEXTGEN_PASS_IMAGE_SIZES.get(tag, "2K"),
-                report=report,
-            )
+    def _detail_pass(img: Image.Image, tag: str) -> tuple[list[Image.Image], list[dict[str, Any]]]:
+        count, prompt = NEXTGEN_PASS_PROMPTS[tag]
+        raw = call_nb3_interactions_layers(
+            img, pass_tag=tag, prompt=prompt, n_layers=count, aspect_ratio="1:1",
+            cache_dir=cache_dir, image_size=sizes[tag], report=report,
+        )
+        fixed = _audit_and_maybe_fix_pass(img, tag, raw, aspect_ratio="1:1")
+        return register_pass_layers(fixed, img, use_layer0=True)
 
-        return _run_pair(lambda: _call(first), lambda: _call(second))
+    if single:
+        # Every part is already aligned in full portrait coordinates. No second
+        # crop, zoom, or head-generation request is needed.
+        p2_full = {i: p1_full.pop(i + 5) for i in range(1, 6)}
+        p3_full = {i: p1_full.pop(i + 10) for i in range(1, 6)}
+    elif two_sheets:
+        report("[2/2] Generating one transparent 3×3 head sheet…")
+        head_sheet = webgl_sheets.generate_sheet(head_in, webgl_sheets.HEAD, "1:1", cache_dir, report)
+        tiles = head_sheet.tiles
+        if head_box[2] > tiles[0].width:
+            warnings.append("Head crop exceeds sheet cell resolution. Separate layers can retain more detail.")
+        # Register against one shared reference, then reuse the original part-splitting code.
+        parts, reports = register_pass_layers([tiles[0], *tiles], head_in, use_layer0=False)
+        p2_reg, p2_rep = parts[:6], reports[:6]
+        p3_reg = [parts[0], *parts[6:]]
+        p3_rep = [dict(info, layer=i) for i, info in enumerate([reports[0], *reports[6:]])]
+        head_sheet.tiles.clear()
+        del parts, tiles
+    else:
+        sizes["p2_face"] = sizes["p3_hair"] = _detail_size(head_box[2])
+        report("[2/3] Splitting face, expressions and hair in parallel…")
+        (p2_reg, p2_rep), (p3_reg, p3_rep) = _run_pair(
+            lambda: _detail_pass(head_in, "p2_face"), lambda: _detail_pass(head_in, "p3_hair"),
+        )
+    report(("[3/3] " if mode == "layers" else "") + "Separating eyes, lashes and expressions locally…")
+    if not single:
+        qa_info["passes"]["p2_face"] = p2_rep
+        qa_info["passes"]["p3_hair"] = p3_rep
+        p2_full = {i: _place_on_canvas(lay, head_box, (cw, ch)) for i, lay in enumerate(p2_reg) if i}
+        del p2_reg
+        p3_full = {i: _place_on_canvas(lay, head_box, (cw, ch)) for i, lay in enumerate(p3_reg) if i}
+        del p3_reg
 
-    def _audit_and_register_pair(
-        first: tuple[Image.Image, str, list[Image.Image]],
-        second: tuple[Image.Image, str, list[Image.Image]],
-    ) -> tuple[tuple[list[Image.Image], list[dict[str, Any]]], tuple[list[Image.Image], list[dict[str, Any]]]]:
-        def _finish_one(item: tuple[Image.Image, str, list[Image.Image]]) -> tuple[list[Image.Image], list[dict[str, Any]]]:
-            img, tag, raw = item
-            fixed = _audit_and_maybe_fix_pass(img, tag, raw, aspect_ratio="1:1")
-            return register_pass_layers(fixed, img, use_layer0=True)
-
-        return _run_pair(lambda: _finish_one(first), lambda: _finish_one(second))
-
-    # Passes 2 & 3 in parallel on the head crop (+ parallel audit & SIFT registration)
-    report("[2/5] Nano Banana 3: Splitting face & front/side hair in parallel…")
-    p2_raw, p3_raw = _run_nb3_pair((head_in, "p2_face"), (head_in, "p3_hair"))
-    report("[3/5] Auditing, registering face/hair layers & checking rear-hair coverage…")
-    (p2_reg, p2_rep), (p3_reg, p3_rep) = _audit_and_register_pair(
-        (head_in, "p2_face", p2_raw),
-        (head_in, "p3_hair", p3_raw),
-    )
-    qa_info["passes"]["p2_face"] = p2_rep
-    qa_info["passes"]["p3_hair"] = p3_rep
-    p2_full = [_place_on_canvas(lay, head_box, (cw, ch)) for lay in p2_reg]
-    p3_full = [_place_on_canvas(lay, head_box, (cw, ch)) for lay in p3_reg]
+    if single:
+        p2_full[1] = _trim_duplicate_neck(p2_full[1], p1_full[3], p1_full[2])
 
     # Rear hair coverage verification + automatic matte underlay patch
-    back_hair, rear_check = verify_and_patch_rear_hair(p1_full[1], p2_full[1], p3_full[4])
+    underlay = p1_full.get(5)
+    if underlay is not None and not underlay.getbbox():
+        underlay = None
+    back_hair, rear_check = verify_and_patch_rear_hair(p1_full[1], p2_full[1], underlay)
     qa_info["rear_hair"] = rear_check
     if rear_check["status"] == "gap":
         warnings.append(f"Rear hair still has {rear_check['missing_after']} transparent pixels behind the face.")
@@ -1152,40 +1448,26 @@ def run_nextgen_split(
     inner_x0, inner_y0 = max(0, bx0), max(0, by0)
     inner_x1, inner_y1 = min(cw, bx0 + bs), min(ch, by0 + int(bs * 0.97))
     tail[inner_y0:inner_y1, inner_x0:inner_x1, 3] = 0
-    hair_side_r = p3_full[2]
-    hair_side_l = p3_full[3]
-    has_tail = int(np.count_nonzero(tail[..., 3] > 128)) > 160
+    has_tail = not single and int(np.count_nonzero(tail[..., 3] > 128)) > 160
 
-    # Locate eye crop from P2 layer 3 (`eyes_whole`)
+    # Anchor both eyes and all horizontal cuts to the open sclera pair.
     eyes_arr = np.asarray(p2_full[3], dtype=np.uint8)
     eb = _robust_alpha_bbox(eyes_arr)
     if eb is None:
         raise H3Error("NB3 Pass 2 returned an empty eyes layer. Check base portrait eye visibility.")
-    ex0, ey0, ex1, ey1 = eb
+    ex0, _, ex1, ey1 = eb
     eye_pair_cx = (ex0 + ex1) * 0.5
     eye_pair_w = max(16.0, ex1 - ex0)
-    eye_side = max(eye_pair_w, max(16.0, ey1 - ey0)) * 1.42
-    eyes_in, eye_box = _crop_square(src, eye_pair_cx, (ey0 + ey1) * 0.5, eye_side, 1536, fill)
-
-    # Run side-hair tail classification and eye crop framing verification concurrently when both apply.
+    hair_side_r, hair_side_l = split_lr_emptiest(p3_full[2], eye_pair_cx, eye_pair_w * 0.18)
+    mouth_box = _robust_alpha_bbox(np.asarray(p2_full[4]))
+    mouth_y = mouth_box[3] if mouth_box else hy0 + hh * 0.72
+    brows, pout = split_expression_layer(p2_full[2], ey1, mouth_y)
+    closed, speaking = split_expression_layer(p3_full[3], ey1, mouth_y)
     tail_mode = "both"
-    if use_decision:
-        if has_tail:
-            picked_tail, adj_eye = _run_pair(
-                lambda: vh_decision.classify_nextgen_side_hair_tail(src, tail, api_key=api_key),
-                lambda: vh_decision.verify_nextgen_crop_box(src, eye_box, target_label="pair of eyes", api_key=api_key),
-            )
-        else:
-            picked_tail = None
-            adj_eye = vh_decision.verify_nextgen_crop_box(src, eye_box, target_label="pair of eyes", api_key=api_key)
-        if picked_tail:
-            tail_mode = picked_tail
-            if tail_mode != "both":
-                auto_fixes.append(f"Side-hair tail classifier selected '{tail_mode}'")
-        if adj_eye is not None:
-            ex_a, ey_a, es_a = adj_eye
-            eyes_in, eye_box = _crop_square(src, ex_a + es_a * 0.5, ey_a + es_a * 0.5, es_a, 1536, fill)
-            auto_fixes.append("Adjusted Next-Gen eye crop box to keep both eyes comfortably framed")
+    if use_decision and has_tail:
+        tail_mode = vh_decision.classify_nextgen_side_hair_tail(src, tail, api_key=api_key) or "both"
+        if tail_mode != "both":
+            auto_fixes.append(f"Side-hair tail classifier selected '{tail_mode}'")
 
     if has_tail and tail_mode != "discard":
         mid_x = max(0, min(cw, bx0 + bs // 2))
@@ -1204,35 +1486,36 @@ def run_nextgen_split(
             ext_l.alpha_composite(hair_side_l)
             hair_side_l = ext_l
 
-    # Passes 4 & 5 in parallel: eye sub-layers + blink/open/pout mouth (+ parallel audit & registration)
-    report("[4/5] Nano Banana 3: Splitting eye sub-layers & blink/mouth kit…")
-    p4_raw, p5_raw = _run_nb3_pair((eyes_in, "p4_eyes"), (head_in, "p5_expr_mouth"))
-    report("[5/5] Auditing, registering eyes/mouth, splitting sub-parts & packing WebGL2 rig…")
-    (p4_reg, p4_rep), (p5_reg, p5_rep) = _audit_and_register_pair(
-        (eyes_in, "p4_eyes", p4_raw),
-        (head_in, "p5_expr_mouth", p5_raw),
-    )
-    qa_info["passes"]["p4_eyes"] = p4_rep
-    qa_info["passes"]["p5_expr_mouth"] = p5_rep
-    p4_full = [_place_on_canvas(lay, eye_box, (cw, ch)) for lay in p4_reg]
-    p5_full = [_place_on_canvas(lay, head_box, (cw, ch)) for lay in p5_reg]
-
     half_win = eye_pair_w * 0.22
-    sclera_r, sclera_l = split_lr_emptiest(p4_full[1], eye_pair_cx, half_win)
-    iris_r, iris_l = split_lr_emptiest(p4_full[2], eye_pair_cx, half_win)
-    hl_r, hl_l = split_lr_emptiest(p4_full[3], eye_pair_cx, half_win)
-    ulash_r, ulash_l = split_lr_emptiest(p4_full[4], eye_pair_cx, half_win)
-    llash_r, llash_l = split_lr_emptiest(p4_full[5], eye_pair_cx, half_win)
-    brow_r, brow_l = split_lr_emptiest(p2_full[2], eye_pair_cx, half_win)
-    closed_r, closed_l = split_lr_emptiest(p5_full[1], eye_pair_cx, half_win)
+    sclera_r, sclera_l = split_lr_emptiest(p2_full[3], eye_pair_cx, half_win)
+    discs_r, discs_l = split_lr_emptiest(p2_full[5], eye_pair_cx, half_win)
+    if single:
+        p1_full[2] = _extend_neck(p1_full[2], p2_full[1])
+        speaking = _trim_mouth_specks(speaking)
+        discs_r = _isolate_iris(discs_r, sclera_r)
+        discs_l = _isolate_iris(discs_l, sclera_l)
+        closed = _remove_repeated_brows(closed, brows)
+    iris_r, hl_r = split_catchlights(discs_r)
+    iris_l, hl_l = split_catchlights(discs_l)
+    if single:
+        ulash_r, ulash_l = split_lr_emptiest(_remove_repeated_brows(p3_full[4], brows), eye_pair_cx, half_win)
+        llash_r, llash_l = split_lr_emptiest(p3_full[5], eye_pair_cx, half_win)
+        llash_r = _lower_lashes(llash_r, sclera_r)
+        llash_l = _lower_lashes(llash_l, sclera_l)
+    else:
+        lashes_r, lashes_l = split_lr_emptiest(p3_full[4], eye_pair_cx, half_win)
+        ulash_r, llash_r = split_lashes(lashes_r, sclera_r)
+        ulash_l, llash_l = split_lashes(lashes_l, sclera_l)
+    brow_r, brow_l = split_lr_emptiest(brows, eye_pair_cx, half_win)
+    closed_r, closed_l = split_lr_emptiest(closed, eye_pair_cx, half_win)
 
     # Smart CPU tournaments for nose/mouth & open-mouth kit run concurrently when Decision 2 is enabled.
     if use_decision:
         nm_candidates = {m: split_nose_and_mouth(p2_full[4], mode=m) for m in ("auto", "gap", "all_mouth")}
-        mk_candidates = {p: split_open_mouth_kit(p5_full[2], preset=p) for p in ("standard", "warm_shaded", "high_contrast")}
+        mk_candidates = {p: split_open_mouth_kit(speaking, preset=p) for p in ("standard", "warm_shaded", "high_contrast")}
         picked_nm, picked_mk = _run_pair(
             lambda: vh_decision.pick_nextgen_nose_mouth_split(p2_full[1], nm_candidates, api_key=api_key),
-            lambda: vh_decision.pick_nextgen_mouth_kit_preset(p5_full[2], mk_candidates, api_key=api_key),
+            lambda: vh_decision.pick_nextgen_mouth_kit_preset(speaking, mk_candidates, api_key=api_key),
         )
         nm_mode = picked_nm or "auto"
         nose_im, mouth_closed_im = nm_candidates[nm_mode]
@@ -1243,8 +1526,8 @@ def run_nextgen_split(
         if mk_preset != "standard":
             auto_fixes.append(f"Selected '{mk_preset}' open-mouth kit preset via Decision 2 tournament")
     else:
-        nose_im, mouth_closed_im = split_nose_and_mouth(p2_full[4])
-        open_mouth_kit = split_open_mouth_kit(p5_full[2])
+        nose_im, mouth_closed_im = split_nose_and_mouth(p2_full[4], mode="gap" if single else "auto")
+        open_mouth_kit = split_open_mouth_kit(speaking)
 
     if use_decision and pass_scores:
         overall = int(round(sum(pass_scores.values()) / len(pass_scores)))
@@ -1283,7 +1566,7 @@ def run_nextgen_split(
         "mouth_tongue": open_mouth_kit["mouth_tongue"],
         "mouth_teeth": open_mouth_kit["mouth_teeth"],
         "mouth_lip_open": open_mouth_kit["mouth_lip_open"],
-        "mouth_pout": p5_full[3],
+        "mouth_pout": pout,
         "mouth_closed": mouth_closed_im,
         "brow_R": brow_r,
         "brow_L": brow_l,
@@ -1291,4 +1574,10 @@ def run_nextgen_split(
         "hair_side_L": hair_side_l,
         "hair_bangs": p3_full[1],
     }
+    if single or two_sheets:
+        webgl_sheets.check_motion_parts(sheets)
+        if two_sheets:
+            head_sheet.accept()
+        elif single_result is not None:
+            single_result.accept()
     return sheets, (cw, ch), warnings, qa_info

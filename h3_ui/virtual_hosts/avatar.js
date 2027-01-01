@@ -407,6 +407,7 @@ window.H3PodcastAvatar = (() => {
         eyeROpen: 1,
         eyeBallX: 0,
         eyeBallY: 0,
+        irisScale: 1,
         browLY: 0,
         browRY: 0,
         browLAngle: 0,

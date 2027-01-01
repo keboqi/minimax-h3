@@ -5,12 +5,10 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
-import time
 import zipfile
 
 import numpy as np
 from PIL import Image, ImageDraw
-import pytest
 
 from h3_app.llm import decisions
 from h3_app.virtual_hosts import creator, decision as vh_decision, nextgen, slicer, store as vh_store
@@ -407,43 +405,44 @@ def test_nextgen_smart_postprocessing_slot_remap_retry_tournaments_and_flagging(
                 _rgba((w, h), lambda d, sz: (
                     d.rectangle([int(sz[0]*0.26), int(sz[1]*0.34), int(sz[0]*0.42), int(sz[1]*0.38)], fill=(45, 30, 55, 255)),
                     d.rectangle([int(sz[0]*0.58), int(sz[1]*0.34), int(sz[0]*0.74), int(sz[1]*0.38)], fill=(45, 30, 55, 255)),
+                    d.ellipse([w*.45, h*.67, w*.55, h*.75], fill=(128, 44, 60, 255)),
                 )),
                 _rgba((w, h), lambda d, sz: (
-                    d.ellipse([int(sz[0]*0.27), int(sz[1]*0.42), int(sz[0]*0.43), int(sz[1]*0.54)], fill=(40, 100, 190, 255)),
-                    d.ellipse([int(sz[0]*0.57), int(sz[1]*0.42), int(sz[0]*0.73), int(sz[1]*0.54)], fill=(40, 100, 190, 255)),
+                    d.ellipse([int(sz[0]*0.27), int(sz[1]*0.42), int(sz[0]*0.43), int(sz[1]*0.54)], fill=(247, 247, 255, 255)),
+                    d.ellipse([int(sz[0]*0.57), int(sz[1]*0.42), int(sz[0]*0.73), int(sz[1]*0.54)], fill=(247, 247, 255, 255)),
                 )),
                 _rgba((w, h), lambda d, sz: (
                     d.rectangle([int(sz[0]*0.48), int(sz[1]*0.54), int(sz[0]*0.52), int(sz[1]*0.59)], fill=(180, 120, 100, 255)),
                     d.rectangle([int(sz[0]*0.42), int(sz[1]*0.68), int(sz[0]*0.58), int(sz[1]*0.71)], fill=(120, 50, 60, 255)),
                 )),
+                _rgba((w, h), lambda d, sz: (
+                    d.ellipse([w*.30, h*.41, w*.40, h*.55], fill=(40, 100, 190, 255)),
+                    d.ellipse([w*.60, h*.41, w*.70, h*.55], fill=(40, 100, 190, 255)),
+                    d.ellipse([w*.32, h*.44, w*.35, h*.47], fill="white"),
+                    d.ellipse([w*.62, h*.44, w*.65, h*.47], fill="white"),
+                )),
             ]
         if pass_tag.startswith("p3_hair"):
-            # Deliberately swap slot 2 (right side hair) and slot 3 (left side hair) to verify free slot remap!
+            # Deliberately swap slot 2 (locks) and slot 3 (expression) to verify free slot remap!
             right_lock = _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.72), int(sz[1]*0.22), int(sz[0]*0.86), int(sz[1]*0.88)], fill=(20, 220, 40, 255)))
             left_lock = _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.14), int(sz[1]*0.22), int(sz[0]*0.28), int(sz[1]*0.88)], fill=(220, 20, 40, 255)))
             return [
                 ctx,
                 _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.20), int(sz[1]*0.12), int(sz[0]*0.80), int(sz[1]*0.36)], fill=(60, 44, 90, 255))),
-                right_lock,  # swapped into slot 2!
-                left_lock,   # swapped into slot 3!
-                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.12), int(sz[1]*0.10), int(sz[0]*0.88), int(sz[1]*0.90)], fill=(38, 28, 58, 255))),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([w*.26, h*.48, w*.44, h*.52], fill=(30, 22, 34, 255)),
+                    d.rectangle([w*.56, h*.48, w*.74, h*.52], fill=(30, 22, 34, 255)),
+                    d.ellipse([w*.40, h*.64, w*.60, h*.78], fill=(120, 42, 58, 255)),
+                )),
+                Image.alpha_composite(left_lock, right_lock),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([w*.26, h*.41, w*.44, h*.43], fill="black"),
+                    d.rectangle([w*.56, h*.41, w*.74, h*.43], fill="black"),
+                    d.rectangle([w*.27, h*.53, w*.43, h*.54], fill="black"),
+                    d.rectangle([w*.57, h*.53, w*.73, h*.54], fill="black"),
+                )),
             ]
-        if pass_tag.startswith("p4_eyes"):
-            return [
-                ctx,
-                _rgba((w, h), lambda d, sz: (d.ellipse([int(sz[0]*0.12), int(sz[1]*0.36), int(sz[0]*0.38), int(sz[1]*0.64)], fill=(252, 252, 254, 255)), d.ellipse([int(sz[0]*0.62), int(sz[1]*0.36), int(sz[0]*0.88), int(sz[1]*0.64)], fill=(252, 252, 254, 255)))),
-                _rgba((w, h), lambda d, sz: (d.ellipse([int(sz[0]*0.18), int(sz[1]*0.38), int(sz[0]*0.32), int(sz[1]*0.62)], fill=(42, 112, 198, 255)), d.ellipse([int(sz[0]*0.68), int(sz[1]*0.38), int(sz[0]*0.82), int(sz[1]*0.62)], fill=(42, 112, 198, 255)))),
-                _rgba((w, h), lambda d, sz: (d.ellipse([int(sz[0]*0.20), int(sz[1]*0.42), int(sz[0]*0.24), int(sz[1]*0.47)], fill=(255, 255, 255, 255)), d.ellipse([int(sz[0]*0.70), int(sz[1]*0.42), int(sz[0]*0.74), int(sz[1]*0.47)], fill=(255, 255, 255, 255)))),
-                _rgba((w, h), lambda d, sz: (d.rectangle([int(sz[0]*0.10), int(sz[1]*0.34), int(sz[0]*0.40), int(sz[1]*0.40)], fill=(24, 18, 30, 255)), d.rectangle([int(sz[0]*0.60), int(sz[1]*0.34), int(sz[0]*0.90), int(sz[1]*0.40)], fill=(24, 18, 30, 255)))),
-                _rgba((w, h), lambda d, sz: (d.rectangle([int(sz[0]*0.14), int(sz[1]*0.62), int(sz[0]*0.36), int(sz[1]*0.66)], fill=(44, 34, 48, 255)), d.rectangle([int(sz[0]*0.64), int(sz[1]*0.62), int(sz[0]*0.86), int(sz[1]*0.66)], fill=(44, 34, 48, 255)))),
-            ]
-        # p5_expr_mouth
-        return [
-            ctx,
-            _rgba((w, h), lambda d, sz: (d.rectangle([int(sz[0]*0.26), int(sz[1]*0.48), int(sz[0]*0.44), int(sz[1]*0.52)], fill=(30, 22, 34, 255)), d.rectangle([int(sz[0]*0.56), int(sz[1]*0.48), int(sz[0]*0.74), int(sz[1]*0.52)], fill=(30, 22, 34, 255)))),
-            _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.40), int(sz[1]*0.64), int(sz[0]*0.60), int(sz[1]*0.78)], fill=(120, 42, 58, 255), outline=(40, 16, 22, 255), width=6)),
-            _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.45), int(sz[1]*0.67), int(sz[0]*0.55), int(sz[1]*0.75)], fill=(128, 44, 60, 255), outline=(42, 18, 24, 255), width=4)),
-        ]
+        raise AssertionError(pass_tag)
 
     monkeypatch.setattr(nextgen, "call_nb3_interactions_layers", fake_nb3)
     monkeypatch.setattr(vh_decision, "available", lambda *_a, **_kw: True)
@@ -456,7 +455,7 @@ def test_nextgen_smart_postprocessing_slot_remap_retry_tournaments_and_flagging(
             if p3_audits["n"] == 1:
                 return {"score": 70, "pass": False, "defect": "clean", "slot_remap": [0, 1, 3, 2, 4], "reason": "", "suggested_note": ""}
             return {"score": 92, "pass": True, "defect": "clean", "slot_remap": None, "reason": "", "suggested_note": ""}
-        if pass_tag == "p5_expr_mouth":
+        if pass_tag == "p2_face":
             # Persistent failure even after 1 retry -> must retry ONCE and flag!
             return {"score": 40, "pass": False, "defect": "bad_blink_or_mouth", "slot_remap": None, "reason": "Blink/mouth misaligned.", "suggested_note": "Fix closed lids."}
         return {"score": 90, "pass": True, "defect": "clean", "slot_remap": None, "reason": "", "suggested_note": ""}
@@ -468,7 +467,7 @@ def test_nextgen_smart_postprocessing_slot_remap_retry_tournaments_and_flagging(
     monkeypatch.setattr(vh_decision, "pick_nextgen_mouth_kit_preset", lambda *_a, **_kw: "warm_shaded")
 
     sheets, _size, warnings, qa_info = nextgen.run_nextgen_split(
-        base_src, cache_dir=tmp_path / "cache", auto_regenerate=True,
+        base_src, cache_dir=tmp_path / "cache", mode="layers", auto_regenerate=True,
     )
 
     # p3_hair was remapped FOR FREE (only 1 NB3 call, never retried!), and red left_lock ended up in hair_side_R (viewer left)!
@@ -478,16 +477,16 @@ def test_nextgen_smart_postprocessing_slot_remap_retry_tournaments_and_flagging(
     opaque_sr = sr_arr[sr_arr[..., 3] > 200]
     assert opaque_sr.size > 0 and float(opaque_sr[:, 0].mean()) > 180  # red lock landed on viewer-left (hair_side_R)!
 
-    # p5_expr_mouth retried strictly ONCE and flagged since it still failed!
-    assert "p5_expr_mouth_retry1" in pass_calls
-    assert pass_calls.count("p5_expr_mouth_retry1") == 1
+    # p2_face retried strictly ONCE and flagged since it still failed!
+    assert "p2_face_retry1" in pass_calls
+    assert pass_calls.count("p2_face_retry1") == 1
     dec = qa_info["decision"]
-    assert dec["retried_layers"] == ["p5_expr_mouth"]
-    assert any(f["source_key"] == "p5_expr_mouth" for f in dec["flagged_layers"])
+    assert dec["retried_layers"] == ["p2_face"]
+    assert any(f["source_key"] == "p2_face" for f in dec["flagged_layers"])
     assert any("Auto-remapped swapped layers in NB3 p3_hair" in f for f in dec["auto_fixes"])
     assert any("gap" in f for f in dec["auto_fixes"])
     assert any("warm_shaded" in f for f in dec["auto_fixes"])
-    assert any("Flagged for regenerate (p5_expr_mouth)" in w for w in warnings)
+    assert any("Flagged for regenerate (p2_face)" in w for w in warnings)
 
 
 def test_routes_expose_decision_config_and_forward_auto_regenerate(tmp_path: Path, monkeypatch):

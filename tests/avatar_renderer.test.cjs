@@ -558,6 +558,7 @@ test("Next-Gen WebGL2 mesh puppet uses hardware stencil + bangs shadow and falls
   const puppet = await glApi.loadPuppet("custom-ng-gl", "/podcast/api", false);
   const renderer = new glApi.PuppetCanvasRenderer(stageCanvas);
   const rig = new glApi.HostRigState(-1, 1.0);
+  assert.equal(rig.params.irisScale, 1, "irises must render before the first physics step");
   rig.step(1 / 30, 0.1, {}, {});
   renderer.setPuppet(puppet);
   renderer.render(rig);

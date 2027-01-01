@@ -501,7 +501,8 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 240px; overflow: auto; border-
 .stage-filmstrip { display: flex; align-items: stretch; gap: 8px; overflow-x: auto; padding-bottom: 3px; }
 .stage-filmstrip-items { display: flex; align-items: stretch; gap: 8px; }
 .strip-card {
-  flex: 0 0 138px; display: flex; flex-direction: column; gap: 4px; padding: 4px;
+  flex: 0 0 138px; width: 138px; max-width: 138px; min-width: 0; overflow: hidden;
+  display: flex; flex-direction: column; gap: 4px; padding: 4px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--bg); text-align: left;
   transition: border-color 120ms ease, background-color 120ms ease;
 }

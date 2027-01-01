@@ -1516,27 +1516,16 @@ _NEXTGEN_PASS_ROLES: dict[str, dict[str, str]] = {
     },
     "p2_face": {
         "face_base": "Completely bare skin-colored face silhouette with NO eyes, NO brows, NO nose, NO mouth.",
-        "brows": "Both eyebrows only on transparent background.",
-        "eyes_whole": "Both eyes (sclera, irises, lashes) only on transparent background.",
+        "brows_pout": "Both eyebrows and a separate rounded oo mouth, no eyes or skin.",
+        "sclera": "Both open eye whites only, no lashes, irises or pupils.",
         "nose_mouth": "Nose and closed mouth line only on transparent background.",
+        "iris": "Both complete iris discs with pupils and white catchlights, no lashes or whites.",
     },
     "p3_hair": {
         "hair_bangs": "Front bangs and crown hair only.",
-        "hair_side_R": "Side hair lock on the VIEWER'S LEFT side only.",
-        "hair_side_L": "Side hair lock on the VIEWER'S RIGHT side only.",
-        "rear_underlay": "Solid opaque dark shadowed rear-hair fill covering the face interior.",
-    },
-    "p4_eyes": {
-        "sclera": "Both eye whites (sclera) only.",
-        "iris": "Both full round irises and pupils only (without white specular highlights).",
-        "highlights": "Small white eye specular catchlights / highlights only.",
-        "lashes_upper": "Both upper eyelash lines and eyelid creases only.",
-        "lashes_lower": "Both lower eyelash lines / subtle lower eye rims only.",
-    },
-    "p5_expr_mouth": {
-        "closed_lids": "Both closed blinking eyelid lines only on transparent background.",
-        "open_mouth": "Medium-open speaking 'ah' mouth only on transparent background (no skin).",
-        "pout_mouth": "Compact rounded 'oh/oo' pout mouth only on transparent background (no skin).",
+        "side_locks": "Both side locks with a transparent center.",
+        "blink_open": "Both closed eyelids and a separate open speaking mouth, no skin.",
+        "lashes": "Upper and lower lashes of both open eyes with transparent gaps and no skin or eyeballs.",
     },
 }
 
@@ -1565,9 +1554,9 @@ def audit_nextgen_pass(
         for idx in range(1, len(expected_order) + 1):
             lim = layers[idx].convert("RGBA")
             panels.append(_labeled_panel(lim, f"SLOT {idx} (EXP: {expected_order[idx - 1]})", panel_size=(240, 240), checker=True))
-            if pass_tag != "p5_expr_mouth" and not (pass_tag == "p3_hair" and idx == 4):
+            if pass_tag != "p2_face" and (pass_tag != "p3_hair" or idx <= 2):
                 stacked.alpha_composite(lim.resize(pass_input.size, Image.Resampling.LANCZOS))
-        if pass_tag != "p5_expr_mouth":
+        if pass_tag != "p2_face":
             panels.append(_labeled_panel(stacked, "STACKED LAYERS", panel_size=(240, 240), checker=True))
         sheet = _pack_grid(panels, cols=min(4, len(panels)))
 
@@ -1687,7 +1676,7 @@ def verify_nextgen_crop_box(
                         {
                             "centered_complete": f"Entire {target_label} fits cleanly inside the magenta square.",
                             "clips_top": f"Top edge of the {target_label} is cut off or tightly pressed against the top border.",
-                            "clips_bottom": f"Bottom edge (chin/mouth/lower lashes) is cut off or pressed against the bottom border.",
+                            "clips_bottom": "Bottom edge (chin/mouth/lower lashes) is cut off or pressed against the bottom border.",
                             "clips_sides": f"Left or right edge of the {target_label} is cut off by the side borders.",
                             "too_loose": f"Square is way too big; the {target_label} occupies less than 35% of the square.",
                         },

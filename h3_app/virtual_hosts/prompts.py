@@ -160,7 +160,7 @@ PARTMAP_PROMPT = (
     "- face skin and nose: pure yellow #FFFF00; "
     "- ears: pink #FF80C0; "
     "- neck and bare skin below the chin: orange #FF8000; "
-    "- eyebrows: purple #8000FF; "
+    "- visible eyebrow strokes only: purple #8000FF; keep crossing hair strands in their hair color; "
     "- whites of the eyes (sclera): pure white #FFFFFF; "
     "- irises and pupils (including dark iris outline rings and highlights): cyan #00FFFF touching #FFFFFF sclera directly with NO black ring around the iris; "
     "- eyelashes and upper/lower eyelid rims only (never around the sides of the iris): pure black #000000; "
@@ -249,28 +249,20 @@ BUILD_PIPELINES: dict[str, dict[str, Any]] = {
         "id": "compact",
         "label": "Fast Multiplexed (.bcpuppet · 5 edits)",
         "short_label": "Multiplexed (5 edits)",
-        "description": "Cuts builds from 12 to 5 edits via spatially multiplexed eye+mouth passes, procedural blush & brow-angle expressions, and SIFT/RANSAC alignment.",
-        "rig_type": "baocut_v1",
-        "requires_nano_banana": False,
-    },
-    "classic": {
-        "id": "classic",
-        "label": "Classic Safe Base (.bcpuppet · 7–12 edits)",
-        "short_label": "Classic (7–12 edits)",
-        "description": "Original per-part edit pipeline kept as the safe baseline for maximum compatibility.",
+        "description": "Five edits combine eye and mouth changes. Local alignment, blush and brow movement complete the rig.",
         "rig_type": "baocut_v1",
         "requires_nano_banana": False,
     },
     "nextgen": {
         "id": "nextgen",
-        "label": "Next-Gen WebGL2 Rig (NB3 · 5 passes / 25 × 2K layers)",
+        "label": "Next-Gen WebGL2 Rig (NB3 · 1 sheet)",
         "short_label": "Next-Gen WebGL2 (NB3)",
-        "description": "Nano Banana 3 native-RGBA multi-layer split (5 calls emitting 25 × 2K layers—slower & higher API cost) with Bézier ArtMesh, Stencil masking, and MultiPendulum physics.",
+        "description": "One transparent 4×4 sheet includes the portrait and moving parts. Two sheets give facial details more pixels. Local checks only, no automatic retries.",
         "rig_type": "mesh_webgl2",
         "requires_nano_banana": True,
     },
 }
-DEFAULT_BUILD_PIPELINE = "classic"
+DEFAULT_BUILD_PIPELINE = "compact"
 
 MUX_LIDS_OPEN_PROMPT = (
     "Edit ONLY two separate regions of the attached character image—the EYES and the MOUTH—while keeping every other pixel identical "

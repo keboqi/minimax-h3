@@ -29,7 +29,7 @@ from h3_app.generation.requests import (
     QwenImage21Request,
 )
 from h3_app.gpt_image import (
-    DEFAULT_GPT_IMAGE_MODELS,
+    DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_MODELS,
     GPT_IMAGE_QUALITY,
     gpt_image_credentials,
     gpt_image_max_concurrency,
@@ -217,12 +217,15 @@ def _run_cloud_image_model(
     runtime: RuntimeConfig,
     progress: Callable[[str], None],
     is_edit: bool = False,
+    gpt_model: str = "",
 ) -> Path:
     """Run GPT Image, Nano Banana, or MAI-Image (T2I or I2I/layer edit) without requiring local GPU."""
     spec = BASE_IMAGE_MODELS.get(model_key) or EDIT_IMAGE_MODELS.get(model_key)
     label = spec["label"] if spec else model_key
 
     if model_key == "gpt_image":
+        if gpt_model and gpt_model not in GPT_IMAGE_MODELS:
+            raise H3Error("Unknown GPT Image portrait model.")
         gpt_w, gpt_h = (1088, 1920) if height >= width else (1920, 1088)
         tmp_padded: Path | None = None
         crop_box: tuple[int, int, int, int] | None = None
@@ -247,7 +250,7 @@ def _run_cloud_image_model(
             creds = gpt_image_credentials()
             req = GptImageRequest(
                 prompt=prompt,
-                models=DEFAULT_GPT_IMAGE_MODELS,
+                models=(gpt_model,) if gpt_model else DEFAULT_GPT_IMAGE_MODELS,
                 endpoints=creds.default_endpoints,
                 quality=GPT_IMAGE_QUALITY,
                 width=gpt_w,
@@ -303,6 +306,7 @@ def _run_base_image_model(
     services: Any,
     runtime: RuntimeConfig,
     progress: Callable[[str], None],
+    gpt_model: str = "",
 ) -> Path:
     model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
     spec = BASE_IMAGE_MODELS[model_key]
@@ -318,7 +322,7 @@ def _run_base_image_model(
             reference_images=reference_images,
             runtime=runtime,
             progress=progress,
-            is_edit=False,
+            is_edit=False, gpt_model=gpt_model,
         )
 
     staged_names, staged_files = _stage_reference_images(reference_images, runtime)

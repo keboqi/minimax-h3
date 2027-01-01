@@ -15,7 +15,7 @@ from h3_app.catalog import IMAGE_EXTENSIONS
 from h3_app.errors import H3Error
 from h3_app.virtual_hosts import creator
 from h3_app.virtual_hosts import store as hosts
-from h3_gpu import CPU_ONLY_MESSAGE, comfy_enabled, is_cpu_only, supports_local_gpu, unavailable_backend_message
+from h3_gpu import CPU_ONLY_MESSAGE, comfy_enabled, is_cpu_only as is_cpu_only, supports_local_gpu, unavailable_backend_message
 
 from ..page_fields import library_items, library_source
 from ..page_routes import (
@@ -437,6 +437,7 @@ def install_avatar_routes(
             "available": gpu_ok or any(m["available"] for m in base_models) or any_edit_ok or any_sheet_ok,
             "gpu_available": gpu_ok,
             "upscale_available": bool(gpu_ok or local_flash_ok),
+            "sheet_int8_available": local_flash_ok,
             "decision_available": creator.vh_decision.available(),
             "default_auto_regenerate": False,
             "has_library": _library() is not None,
@@ -589,6 +590,10 @@ def install_avatar_routes(
         custom_style: str = Form(""),
         custom_aspect: str = Form(""),
         base_model: str = Form(creator.DEFAULT_BASE_IMAGE_MODEL),
+        webgl_sheet: bool = Form(False),
+        nextgen_mode: str = Form("sheets"),
+        sheet_resolution: str = Form("4K"),
+        gpt_model: str = Form(""),
         seed: int = Form(-1),
         steps: int = Form(12),
         project_id: str = Form(""),
@@ -597,6 +602,12 @@ def install_avatar_routes(
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
         model_key = base_model if base_model in creator.BASE_IMAGE_MODELS else creator.DEFAULT_BASE_IMAGE_MODEL
+        if webgl_sheet:
+            if nextgen_mode not in ("single", "sheets") or sheet_resolution not in ("2K", "4K"):
+                raise H3Error("Unknown WebGL2 sheet configuration.")
+            model_key = "nano_banana"
+        elif gpt_model:
+            model_key = "gpt_image"
         model_spec = creator.BASE_IMAGE_MODELS[model_key]
         gen_services = _require_model_services(model_key, creator.BASE_IMAGE_MODELS)
         owner = owner_of(request)
@@ -631,6 +642,8 @@ def install_avatar_routes(
                     custom_style=custom_style,
                     custom_aspect=custom_aspect,
                     base_model=model_key,
+                    webgl_sheet=webgl_sheet, nextgen_mode=nextgen_mode,
+                    sheet_resolution=sheet_resolution, gpt_model=gpt_model,
                     reference_image_path=ref_tmp_path,
                     seed=seed,
                     steps=steps,
@@ -649,7 +662,9 @@ def install_avatar_routes(
                 active_run.result = {
                     "draft": draft,
                     "preview_url": preview_url,
-                    "status": "Base portrait generated! Review it, then click Auto-Generate Layers & Pack.",
+                    "status": ("Complete WebGL2 sheet ready. Finish locally without further generation."
+                               if webgl_sheet and nextgen_mode == "single" else "Portrait and body ready. Finish the WebGL2 rig with one more call."
+                               if webgl_sheet else "Base portrait generated! Review it, then click Auto-Generate Layers & Pack."),
                 }
                 yield active_run.result["status"]
             finally:
@@ -799,11 +814,21 @@ def install_avatar_routes(
     def create_avatar_build_route(request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
+        owner = owner_of(request)
+        session = session_of(request)
+        draft_id = str(body.get("draft_id") or "").strip()
+        if not draft_id:
+            raise H3Error("Generate a base portrait first.")
         pipeline = creator.normalize_pipeline(body.get("pipeline"))
+        saved_mode = creator.draft_sheet_mode(avatar_store().root, draft_id) if pipeline == "nextgen" else ""
+        nextgen_mode = str(body.get("nextgen_mode") or saved_mode or "sheets")
+        local_pack = saved_mode == nextgen_mode == "single"
+        if pipeline == "nextgen" and nextgen_mode not in ("single", "sheets", "layers"):
+            raise H3Error("Unknown WebGL2 generation mode.")
         sheet_model = creator.normalize_fast_sheet_model(body.get("sheet_model"))
         if pipeline == "nextgen":
             edit_key = "nano_banana"
-            if not creator.image_model_available("nano_banana", gpu_available=_gpu_image_services() is not None):
+            if not local_pack and not creator.image_model_available("nano_banana", gpu_available=_gpu_image_services() is not None):
                 raise H3Error("Next-Gen WebGL2 rig requires Nano Banana 3 (configure GEMINI_API_KEY in System).")
             edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
             gen_services = None
@@ -819,11 +844,6 @@ def install_avatar_routes(
             edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
             edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
             gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
-        owner = owner_of(request)
-        session = session_of(request)
-        draft_id = str(body.get("draft_id") or "").strip()
-        if not draft_id:
-            raise H3Error("Generate a base portrait first.")
         name = str(body.get("name") or "AI Host").strip()
         expression_preset = str(body.get("expression_preset") or "full").strip().lower()
         snapback = bool(body.get("snapback", True))
@@ -837,7 +857,9 @@ def install_avatar_routes(
         av_store = avatar_store()
 
         def _work(active_run: PageRun) -> Iterator[str]:
-            total_steps = creator.pipeline_step_count(pipeline, expression_preset)
+            total_steps = creator.pipeline_step_count(pipeline, expression_preset, nextgen_mode)
+            if saved_mode == nextgen_mode and saved_mode in ("single", "sheets"):
+                total_steps -= 1
             step_counter = [0]
 
             def _report(msg: str) -> None:
@@ -848,7 +870,10 @@ def install_avatar_routes(
                     set_run_progress(active_run.id, stage=msg, percent=pct)
 
             pipe_label = creator.BUILD_PIPELINES[pipeline]["short_label"]
-            yield f"Building {pipe_label} ({total_steps} {edit_spec['label']} passes)…"
+            if total_steps:
+                yield f"Building {pipe_label} ({total_steps} {edit_spec['label']} passes)…"
+            else:
+                yield "Packing saved WebGL2 sheet locally…"
             entry = creator.build_puppet_from_draft(
                 avatar_store=av_store,
                 draft_id=draft_id,
@@ -856,6 +881,10 @@ def install_avatar_routes(
                 expression_preset=expression_preset,
                 edit_model=edit_key,
                 pipeline=pipeline,
+                nextgen_mode=nextgen_mode,
+                sheet_resolution=str(body.get("sheet_resolution") or "4K"),
+                sheet_upscale=body.get("sheet_upscale", 1),
+                sheet_upscaler=str(body.get("sheet_upscaler") or "lanczos"),
                 sheet_model=sheet_model,
                 snapback=snapback,
                 auto_regenerate=auto_regenerate,
@@ -896,7 +925,7 @@ def install_avatar_routes(
             kind="avatar_build",
             family=edit_spec["family"],
             values=[],
-            status=f"Auto-generating virtual host layers with {edit_spec['label']}…",
+            status="Packing saved WebGL2 sheet locally…" if local_pack else f"Auto-generating virtual host layers with {edit_spec['label']}…",
             work_gen=_work,
             conflict_key=f"draft:{draft_id}",
         )

@@ -478,7 +478,7 @@ def test_bad_map_stops_early_and_static_lips_retry_only_speech(tmp_path, monkeyp
     outputs["mouth"] = "mouth_open"
     calls.clear()
     creator.build_puppet_from_draft(**options)
-    assert calls == ["mouth"] * 4
+    assert sorted(calls) == ["lids", "mouth", "mouth"]  # blink shares the open mouth
     assert not (draft / "pending.json").exists()
 
 
@@ -661,7 +661,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         services=object(),
         runtime=fake_rt,  # type: ignore[arg-type]
     )
-    assert len(calls) >= 6 and all(c[0] is False for c in calls)
+    assert len(calls) == 4 and all(c[0] is False for c in calls)
 
 
 def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
@@ -709,6 +709,8 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             yield GenerationUpdate([str(paths["bald"])], "done")
         elif "blink" in req.prompt:
             yield GenerationUpdate([str(paths["lids"])], "done")
+        elif "Edit ONLY two separate regions" in req.prompt:
+            yield GenerationUpdate([str(paths["mouth_open"])], "done")
         elif "Edit ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
         elif "Edit ONLY the eyebrows, eyelids, and mouth" in req.prompt:
@@ -810,7 +812,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
     model = r_model.json()
     assert model["format"] == "baocut-puppet"
     expr_ids = {e["id"] for e in model["expressions"]}
-    assert expr_ids == {"smile", "surprised"}
+    assert expr_ids == {"smile", "surprised", "shy", "angry", "sad"}
 
     r_tex = client.get(f"/podcast/api/avatars/{aid}/tex/textures/face.png")
     assert r_tex.status_code == 200 and r_tex.content.startswith(b"\x89PNG")
@@ -1348,6 +1350,8 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
             yield GenerationUpdate([str(paths["bald"])], "done")
         elif "blink" in req.prompt:
             yield GenerationUpdate([str(paths["lids"])], "done")
+        elif "Edit ONLY two separate regions" in req.prompt:
+            yield GenerationUpdate([str(paths["mouth_open"])], "done")
         elif "Edit ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
         elif "Edit ONLY the eyebrows, eyelids, and mouth" in req.prompt:
@@ -1411,6 +1415,10 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     meta_path = library.sources_dir(aid) / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta.pop("rig_version") == podcast_avatars.HOST_RIG_VERSION
+    # Recreate the standalone files of a saved Classic host for the legacy edit workflow.
+    meta["pipeline"] = "classic"
+    for key in ("lids", "mouth_open", "mouth_half"):
+        (library.sources_dir(aid) / f"{key}.png").write_bytes(paths["lids" if key == "lids" else "mouth_open"].read_bytes())
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
     avatars = client.get("/avatar/api/avatars").json()["avatars"]
     assert next(a for a in avatars if a["id"] == aid)["can_upgrade"]
@@ -1782,7 +1790,7 @@ def test_interrupted_build_only_reuses_matching_layers(tmp_path, monkeypatch, ch
         (draft / "bald.png").write_bytes(b"broken")
     creator.build_puppet_from_draft(**options)
     reused = {"none": 2, "corrupt": 1}.get(change, 0)
-    assert len(calls) == 3 + 3 + len(creator.MOUTH_PROMPTS) - reused
+    assert len(calls) == 3 + creator.pipeline_step_count("compact", "none") - reused
     assert not (draft / "pending.json").exists()
 
 

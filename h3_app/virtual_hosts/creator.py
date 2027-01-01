@@ -46,7 +46,7 @@ from h3_app.workflows.upscale import (
 )
 from h3_models import SEEDVR2_MODEL_CHOICES
 from . import decision as vh_decision
-from . import nextgen
+from . import nextgen, webgl_sheets
 from . import store as podcast_avatars
 from .layers import LayerPlan, layer_plan
 from .prompts import (
@@ -87,6 +87,14 @@ def _draft_dir(avatar_root: Path, draft_id: str) -> Path:
     if not clean or "/" in clean or "\\" in clean or ".." in clean:
         raise H3Error("Invalid avatar draft ID.")
     return (Path(avatar_root).resolve() / "_drafts" / clean).resolve()
+
+
+def draft_sheet_mode(avatar_root: Path, draft_id: str) -> str:
+    directory = _draft_dir(avatar_root, draft_id)
+    if not (directory / "portrait_sheet.png").is_file() or not (directory / "draft.json").is_file():
+        return ""
+    meta = json.loads((directory / "draft.json").read_text(encoding="utf-8"))
+    return str(meta.get("nextgen_mode", "sheets")) if meta.get("webgl_sheet") else ""
 
 
 def draft_preview(avatar_root: Path, draft_id: str) -> Path | None:
@@ -146,6 +154,10 @@ def generate_base_avatar(
     custom_style: str = "",
     custom_aspect: str = "",
     base_model: str = DEFAULT_BASE_IMAGE_MODEL,
+    webgl_sheet: bool = False,
+    nextgen_mode: str = "sheets",
+    sheet_resolution: str = "4K",
+    gpt_model: str = "",
     reference_image_path: Path | None = None,
     seed: int = -1,
     steps: int = 12,
@@ -157,6 +169,8 @@ def generate_base_avatar(
     """Generate a front-facing virtual host base portrait with the chosen image model (T2I or I2I)."""
     style_key, st = resolve_avatar_style(style, custom_style=custom_style, custom_aspect=custom_aspect)
     model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
+    if webgl_sheet:
+        model_key = "nano_banana"
     if project is not None and BASE_IMAGE_MODELS[model_key].get("requires_gpu", True):
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
@@ -170,29 +184,64 @@ def generate_base_avatar(
         shutil.copy2(reference_image_path, ref_copy)
         refs = (str(ref_copy),)
 
-    full_prompt = build_base_portrait_prompt(
-        user_prompt,
-        style=style_key,
-        custom_style=custom_style,
-        custom_aspect=custom_aspect,
-        has_reference=bool(refs),
-    )
-    model_label = BASE_IMAGE_MODELS[model_key]["label"]
-    report(f"Generating base portrait with {model_label}…")
-    with private_image_runtime(runtime) as private:
-        out_path = _run_base_image_model(
-            base_model=model_key,
-            prompt=full_prompt,
-            width=st["width"],
-            height=st["height"],
-            reference_images=refs,
-            seed=seed,
-            steps=max(6, min(30, int(steps or 12))),
-            services=services,
-            runtime=private,
-            progress=report,
+    if webgl_sheet:
+        single = nextgen_mode == "single"
+        layout = webgl_sheets.SINGLE if single else webgl_sheets.PORTRAIT
+        if not single:
+            sheet_resolution = "4K"
+        webgl_sheets.sheet_options(sheet_resolution, 1)
+        report(f"Generating the complete {sheet_resolution} WebGL2 sheet…" if single else
+               "Generating WebGL2 portrait and body together in one 4K sheet…")
+        character = " ".join((
+            st["i2i_lead"] if refs else "", st["style_prompt"],
+            " ".join(user_prompt.split()) or "Friendly podcast host.",
+            st["framing_prompt"].replace("solid green", "transparent").replace("green headroom", "transparent headroom"),
+            "Upright, level head facing straight forward. Eyes open with visible whites and separate brows. "
+            "Bangs above brows. Closed neutral mouth. Shoulders level, hands out of frame. No props.",
+        ))
+        full_prompt = layout.prompt(character)
+        reference = None
+        if refs:
+            try:
+                with Image.open(refs[0]) as im:
+                    reference = ImageOps.exif_transpose(im).convert("RGBA")
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise H3Error("Could not read the WebGL2 reference image.") from exc
+        sheet = webgl_sheets.generate_sheet(
+            reference, layout, "2:3" if single else "1:1", ddir, report,
+            character=character, resolution=sheet_resolution,
         )
-        _prepare_portrait(Path(out_path), ddir, st["width"], st["height"])
+        sheet.accept()
+        portrait = sheet.tiles[0].resize((st["width"], st["height"]), Image.Resampling.LANCZOS)
+        portrait.save(ddir / "base_preview.png")
+        keyed = Image.new("RGB", portrait.size, (0, 177, 64))
+        keyed.paste(portrait, mask=portrait.getchannel("A"))
+        keyed.save(ddir / "base.png")
+    else:
+        full_prompt = build_base_portrait_prompt(
+            user_prompt,
+            style=style_key,
+            custom_style=custom_style,
+            custom_aspect=custom_aspect,
+            has_reference=bool(refs),
+        )
+        model_label = BASE_IMAGE_MODELS[model_key]["label"]
+        report(f"Generating base portrait with {model_label}…")
+        with private_image_runtime(runtime) as private:
+            out_path = _run_base_image_model(
+                base_model=model_key,
+                **({"gpt_model": gpt_model} if gpt_model else {}),
+                prompt=full_prompt,
+                width=st["width"],
+                height=st["height"],
+                reference_images=refs,
+                seed=seed,
+                steps=max(6, min(30, int(steps or 12))),
+                services=services,
+                runtime=private,
+                progress=report,
+            )
+            _prepare_portrait(Path(out_path), ddir, st["width"], st["height"])
 
     meta = {
         "draft_id": draft_id,
@@ -205,6 +254,10 @@ def generate_base_avatar(
         "has_reference": bool(refs),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if webgl_sheet:
+        meta.update(webgl_sheet=True, nextgen_mode=nextgen_mode, sheet_resolution=sheet_resolution)
+    elif gpt_model:
+        meta["gpt_model"] = gpt_model
     atomic_write_json(ddir / "draft.json", meta)
     return meta
 
@@ -374,10 +427,10 @@ def normalize_pipeline(raw: str | None) -> str:
     return clean if clean in BUILD_PIPELINES else DEFAULT_BUILD_PIPELINE
 
 
-def pipeline_step_count(pipeline: str, expression_preset: str = "standard") -> int:
+def pipeline_step_count(pipeline: str, expression_preset: str = "standard", nextgen_mode: str = "sheets") -> int:
     pipe = normalize_pipeline(pipeline)
     if pipe == "nextgen":
-        return 5
+        return {"single": 1, "sheets": 2, "layers": len(nextgen.NEXTGEN_PASS_PROMPTS)}[nextgen_mode]
     if pipe == "fast_sheet":
         return 2
     return len(layer_plan(pipe, expression_preset).keys)
@@ -435,22 +488,28 @@ def _save_nextgen_sources(
     height: int,
     base_path: Path,
     sheets: dict[str, Image.Image],
+    generation_info: dict[str, Any],
 ) -> Path:
     sdir = avatar_store.sources_dir(avatar_id)
     sdir.mkdir(parents=True, exist_ok=True)
     if base_path.is_file():
         shutil.copy2(base_path, sdir / "base.png")
-    saved_parts: list[str] = []
-    for pid, im in sheets.items():
+
+    def save_part(item: tuple[str, Image.Image]) -> str | None:
+        pid, im = item
         if im is None:
-            continue
-        arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
-        if int(arr[..., 3].max()) < 16:
-            continue
-        im.convert("RGBA").save(sdir / f"{pid}.png", format="PNG")
-        saved_parts.append(pid)
+            return None
+        rgba = im if im.mode == "RGBA" else im.convert("RGBA")
+        if rgba.getchannel("A").getextrema()[1] < 16:
+            return None
+        rgba.save(sdir / f"{pid}.png", format="PNG", compress_level=3)
+        return pid
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        saved_parts = [pid for pid in pool.map(save_part, sheets.items()) if pid]
     meta = {
         "pipeline": "nextgen",
+        **generation_info,
         "rig_type": "mesh_webgl2",
         "style": style,
         "width": int(width),
@@ -493,6 +552,8 @@ def _generate_and_split_sheet(
     with Image.open(sheet_dst) as sheet_im:
         raw_panels = split_contact_sheet(sheet_im, cols=int(spec["cols"]), rows=int(spec["rows"]))
     aligned = align_sheet_panels(raw_panels, reference_base=reference_base)
+    # A failed sheet build must not leave valid compact signatures for overwritten PNGs.
+    (ddir / "pending.json").unlink(missing_ok=True)
     for key in SHEET_PANEL_KEYS:
         aligned[key].save(ddir / f"{key}.png", "PNG")
     bw, bh = aligned["base"].size
@@ -639,6 +700,10 @@ def build_puppet_from_draft(
     expression_preset: str = "standard",
     edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
     pipeline: str = DEFAULT_BUILD_PIPELINE,
+    nextgen_mode: str = "",
+    sheet_resolution: str = "4K",
+    sheet_upscale: int = 1,
+    sheet_upscaler: str = "lanczos",
     sheet_model: str = DEFAULT_FAST_SHEET_MODEL,
     snapback: bool = True,
     auto_regenerate: bool = False,
@@ -670,9 +735,17 @@ def build_puppet_from_draft(
     with path_lock(ddir):
         if pipe == "nextgen":
             source_base = ddir / "base_preview.png" if (ddir / "base_preview.png").is_file() else base_png
+            nextgen_mode = nextgen_mode or meta.get("nextgen_mode") or "sheets"
+            reuse_sheet = meta.get("webgl_sheet") and meta.get("nextgen_mode", "sheets") == nextgen_mode
+            if reuse_sheet:
+                sheet_resolution = meta.get("sheet_resolution", "4K")
             sheets, canvas_size, ng_warnings, qa_info = nextgen.run_nextgen_split(
                 source_base,
                 cache_dir=ddir / "nb3_cache",
+                mode=nextgen_mode,
+                portrait_sheet=ddir / "portrait_sheet.png" if reuse_sheet else None,
+                resolution=sheet_resolution, upscale=sheet_upscale,
+                upscaler=sheet_upscaler, runtime=runtime,
                 auto_regenerate=bool(auto_regenerate),
                 report=report,
             )
@@ -690,6 +763,7 @@ def build_puppet_from_draft(
             save_sources = partial(
                 _save_nextgen_sources, avatar_store=avatar_store, style=style,
                 width=canvas_size[0], height=canvas_size[1], base_path=source_base, sheets=sheets,
+                generation_info={k: qa_info[k] for k in ("generation_mode", "image_sizes", "sheet_upscale", "sheet_upscaler", "working_cell") if k in qa_info},
             )
         elif pipe == "fast_sheet":
             s_model = normalize_fast_sheet_model(sheet_model)
@@ -737,8 +811,7 @@ def build_puppet_from_draft(
                 snapback=bool(snapback), steps=eff_steps, services=services, runtime=runtime, report=report,
             )
             render(keys=plan.keys, seed=seed, resume=True)
-            label = "multiplexed layers" if pipe == "compact" else "layers"
-            report(f"Slicing {label} & packing .bcpuppet archive…")
+            report("Slicing multiplexed layers & packing .bcpuppet archive…")
             puppet_bytes, thumb_webp, decision_report = _pack_rendered_layers(
                 plan, ddir, name=display_name, style=style, seed=seed, render=render,
                 auto_regenerate=bool(auto_regenerate), report=report,
@@ -875,7 +948,7 @@ def _save_avatar_sources(
         if src.is_file():
             shutil.copy2(src, sdir / src.name)
     sheet_src = base_path.parent / "sheet.png"
-    if sheet_src.is_file():
+    if plan.pipeline == "fast_sheet" and sheet_src.is_file():
         shutil.copy2(sheet_src, sdir / "sheet.png")
     saved_exprs = [
         expr for expr, key in plan.expressions.items()
@@ -1266,6 +1339,10 @@ def rebundle_avatar_from_sources(
                     canvas_size=(int(meta.get("width") or bw), int(meta.get("height") or bh)),
                     part_sheets=sheets,
                     preview_base=preview_im.copy(),
+                    qa_info={
+                        "generation_mode": meta.get("generation_mode", "layers"),
+                        **{k: meta[k] for k in ("image_sizes", "sheet_upscale", "sheet_upscaler", "working_cell") if k in meta},
+                    },
                 )
             updated = avatar_store.update_custom_bcpuppet(avatar_id, puppet_bytes, thumb_webp=thumb_webp)
             meta["dirty"] = False
@@ -1281,13 +1358,15 @@ def rebundle_avatar_from_sources(
                 kind = "source" if compact else "core source"
                 raise H3Error(f"Missing required {kind} layer '{key}.png'; regenerate it before rebundling.")
 
-        if upgrade and not compact:
+        if upgrade:
             current = avatar_store.read_model_json(avatar_id)
             for layer in current["layers"]:
                 if layer.get("expression") and layer["expression"] not in plan.expressions:
                     raise H3Error("Missing expression source. The current host was kept.")
                 if layer.get("role") == "mouth":
                     missing = set(layer.get("visemes") or []) - {"closed"} - plan.mouths.keys()
+                    if compact and "open" in plan.mouths:
+                        missing.discard("half")  # synthesized locally from the open shape
                     if missing:
                         raise H3Error("Missing mouth source. The current host was kept.")
 

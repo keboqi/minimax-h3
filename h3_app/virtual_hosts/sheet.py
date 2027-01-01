@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 from PIL import Image
 
 from h3_app.errors import H3Error
 from .prompts import (
-    AVATAR_STYLES,
     DEFAULT_AVATAR_STYLE,
     MOUTH_PROMPTS,
     resolve_avatar_style,
@@ -157,8 +155,8 @@ def build_fast_sheet_prompt(
         f"{slots[1]} — PART SEGMENTATION MAP: Flat colour-coded segmentation mask of {slots[0]} at the EXACT same pixel position, outline, and hair silhouette "
         "(pure flat solid colours, NO shading, NO gradients, NO outlines, NO legend, NO labels): "
         "front bangs/top hair pure red #FF0000; side hair locks pure magenta #FF00FF; back hair behind head/neck pure blue #0000FF; "
-        "face skin/nose pure yellow #FFFF00; ears pink #FF80C0; neck skin orange #FF8000; eyebrows purple #8000FF; "
-        "eye whites (sclera) pure white #FFFFFF; irises/pupils cyan #00FFFF touching white sclera directly; "
+        "face skin/nose pure yellow #FFFF00; ears pink #FF80C0; neck skin orange #FF8000; only visible eyebrow strokes purple #8000FF (never include bangs or lashes); "
+        "eye whites (sclera) pure white #FFFFFF; irises/pupils including the entire dark iris rim cyan #00FFFF touching white sclera directly; "
         "eyelashes/eyelid rims pure black #000000; lips/mouth line dark red #800000; clothing/collar/accessories mid grey #808080; "
         "background flat solid #00B140 green."
     )
@@ -293,32 +291,12 @@ def _sheet_face_exclusion_mask(h: int, w: int) -> np.ndarray:
     ) <= 1.0
 
 
-def _align_panel_to_base(
-    panel_rgb: np.ndarray,
-    base_rgb: np.ndarray,
-    base_fg_mask: np.ndarray,
-    *,
-    aligner: Callable[[np.ndarray], np.ndarray] | None = None,
-) -> np.ndarray:
-    """Align a sheet edit panel onto `base_rgb` using SIFT/translation outside the face center."""
-    del base_fg_mask
-    h, w = base_rgb.shape[:2]
-    if panel_rgb.shape[:2] != (h, w):
-        panel_rgb = np.asarray(
-            Image.fromarray(panel_rgb, mode="RGB").resize((w, h), Image.Resampling.LANCZOS),
-            dtype=np.uint8,
-        )
-    if aligner is None:
-        aligner = _edit_aligner(base_rgb, _sheet_face_exclusion_mask(h, w), use_sift=True)
-    return aligner(panel_rgb)
-
-
 def align_sheet_panels(
     panels: dict[str, Image.Image],
     *,
     reference_base: Image.Image | None = None,
 ) -> dict[str, Image.Image]:
-    """Validate and register the 6 extracted sheet panels onto a common base canvas."""
+    """Normalize the six panels and register the partmap and bald portrait."""
     if "base" not in panels or "partmap" not in panels:
         raise H3Error("Contact sheet did not contain required base and partmap panels.")
 
@@ -345,18 +323,14 @@ def align_sheet_panels(
         if key not in panels:
             raise H3Error(f"Contact sheet is missing panel '{key}'.")
 
-    # Precompute SIFT keypoints/descriptors on base_rgb once and align the 4 edit panels in parallel.
-    shared_aligner = _edit_aligner(base_rgb, _sheet_face_exclusion_mask(bh, bw), use_sift=True)
-
-    def _align_one(key: str) -> tuple[str, Image.Image]:
-        p_im = panels[key].convert("RGB")
-        if p_im.size != (bw, bh):
-            p_im = p_im.resize((bw, bh), Image.Resampling.LANCZOS)
-        p_rgb = np.asarray(p_im, dtype=np.uint8)
-        aligned = _align_panel_to_base(p_rgb, base_rgb, base_fg, aligner=shared_aligner)
-        return key, Image.fromarray(aligned, mode="RGB")
-
-    with ThreadPoolExecutor(max_workers=len(edit_keys)) as pool:
-        for key, aligned_im in pool.map(_align_one, edit_keys):
-            out[key] = aligned_im
+    # The slicer registers facial edits against the actual face mask. Only the
+    # bald panel needs registration here, before it is used for shoulder fills.
+    for key in edit_keys:
+        panel = panels[key].convert("RGB")
+        if panel.size != base_im.size:
+            panel = panel.resize(base_im.size, Image.Resampling.LANCZOS)
+        out[key] = panel
+    align = _edit_aligner(base_rgb, _sheet_face_exclusion_mask(bh, bw))
+    aligned = align(np.asarray(out["bald"]))
+    out["bald"] = Image.fromarray(aligned)
     return out

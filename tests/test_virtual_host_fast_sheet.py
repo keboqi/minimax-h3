@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -153,7 +154,14 @@ def test_generate_fast_sheet_avatar_single_call_roundtrip(
     src_info = creator.list_avatar_source_layers(store, entry["id"])
     assert src_info["pipeline"] == "fast_sheet"
     assert any(l["key"] == "mux_lids_open" and l["exists"] for l in src_info["layers"])
-    rebundled = creator.rebundle_avatar_from_sources(avatar_store=store, avatar_id=entry["id"])
+    meta_path = sdir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["rig_version"] = 2
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    assert store.can_upgrade_rig(entry["id"])
+    rebundled = creator.rebundle_avatar_from_sources(avatar_store=store, avatar_id=entry["id"], upgrade=True)
+    assert not store.can_upgrade_rig(entry["id"])
+    assert len(calls) == 1
     assert rebundled["id"] == entry["id"]
 
 
@@ -175,6 +183,15 @@ def test_build_puppet_from_draft_fast_sheet_preserves_base_and_uses_single_call(
     monkeypatch.setattr(creator, "_run_fast_sheet_model", fake_run_fast_sheet)
     monkeypatch.setattr(creator.vh_decision, "available", lambda *_a, **_kw: False)
 
+    checkpoint = store.root / "_drafts" / draft["draft_id"] / "pending.json"
+    checkpoint.write_text('{"mux_lids_open":"old-compact-signature"}', encoding="utf-8")
+    pack = creator._pack_rendered_layers
+
+    def check_before_pack(*args, **kwargs):
+        assert not checkpoint.exists()
+        return pack(*args, **kwargs)
+
+    monkeypatch.setattr(creator, "_pack_rendered_layers", check_before_pack)
     entry = creator.build_puppet_from_draft(
         avatar_store=store,
         draft_id=draft["draft_id"],
