@@ -58,7 +58,7 @@ def build_sinc_resample_kernel(
     width = int(math.ceil(float(lowpass_filter_width) * orig / base_freq))
     idx = torch.arange(-width, width + orig, dtype=torch.float64, device=device)
     t_base = -torch.arange(0, new, dtype=torch.float64, device=device)[:, None] / float(new)
-    t = (t_base + idx[None, :] / float(orig)) * (base_freq / float(orig))
+    t = (t_base + idx[None, :] / float(orig)) * base_freq
     t = t.clamp(min=-float(lowpass_filter_width), max=float(lowpass_filter_width))
 
     window = torch.cos(t * (math.pi / float(lowpass_filter_width) / 2.0)) ** 2
@@ -179,6 +179,23 @@ _DEFAULT_WAVE_LAYOUT: dict[str, Any] = {
         {"prefix": "encoder.12", "heads": 20, "context": 150, "rate": 15, "merge_after": 1},
     ],
 }
+
+
+def _local_attention(q, k, v, context: int, lookahead: int = 0, block_size: int = 512):
+    """Exact sliding-window attention without building a clip-length squared mask."""
+    length = q.shape[-2]
+    outputs = []
+    for first in range(0, length, block_size):
+        end = min(length, first + block_size)
+        left = max(0, first - context + 1)
+        right = min(length, end + lookahead)
+        distance = (torch.arange(first, end, device=q.device)[:, None]
+                    - torch.arange(left, right, device=q.device)[None, :])
+        allowed = (distance >= -lookahead) & (distance < context)
+        outputs.append(F.scaled_dot_product_attention(
+            q[..., first:end, :], k[..., left:right, :], v[..., left:right, :], attn_mask=allowed,
+        ))
+    return torch.cat(outputs, dim=-2)
 
 
 class Zonos3WaveEncoder:
@@ -371,23 +388,13 @@ class Zonos3WaveEncoder:
             cos, sin = build_interleaved_rope_cos_sin(
                 t_len, head_dim, theta=10000.0, device=self.device, use_f64_grid=True
             )
-            pos = torch.arange(t_len, device=self.device)
-            # Query i attends to key k iff `i - (context - 1) <= k <= i + lookahead`
-            diff = pos[:, None] - pos[None, :]  # i - k
-            band_allow = (diff >= -self.lookahead) & (diff <= (st.context - 1))
-            attn_mask = torch.where(
-                band_allow,
-                torch.zeros((t_len, t_len), dtype=tokens.dtype, device=self.device),
-                torch.full((t_len, t_len), float("-inf"), dtype=tokens.dtype, device=self.device),
-            )
-
             for lw in st.layers:
                 n1 = F.layer_norm(tokens.float(), (width,), lw.norm1_w, lw.norm1_b, eps=1e-5).to(self.dtype)
                 q, k, v = F.linear(n1, lw.qkv_w).view(t_len, 3, st.heads, head_dim).unbind(1)
                 q = apply_interleaved_rope_f32(q, cos, sin, out_dtype=self.dtype).transpose(0, 1).unsqueeze(0)
                 k = apply_interleaved_rope_f32(k, cos, sin, out_dtype=self.dtype).transpose(0, 1).unsqueeze(0)
                 vh = v.transpose(0, 1).unsqueeze(0)
-                attn_out = F.scaled_dot_product_attention(q, k, vh, attn_mask=attn_mask, dropout_p=0.0)
+                attn_out = _local_attention(q, k, vh, st.context, self.lookahead)
                 attn_flat = attn_out.squeeze(0).transpose(0, 1).reshape(t_len, width)
                 proj_attn = F.linear(attn_flat, lw.attn_out_w)
                 part = (tokens.float() + lw.attn_scale.float() * proj_attn.float()).to(self.dtype)
@@ -1140,21 +1147,13 @@ class Zonos3CodecDecoder:
             x = F.linear(hidden.transpose(1, 2), st.input_proj_w)  # [B, L, D]
             _, l_len, d_dim = x.shape
             cos, sin = build_interleaved_rope_cos_sin(l_len, st.head_dim, theta=10000.0, device=self.device)
-            pos = torch.arange(l_len, device=self.device)
-            diff = pos[:, None] - pos[None, :]  # q_pos - k_pos
-            win_allow = (diff >= 0) & (diff < st.context)
-            attn_mask = torch.where(
-                win_allow,
-                torch.zeros((l_len, l_len), dtype=self.dtype, device=self.device),
-                torch.full((l_len, l_len), float("-inf"), dtype=self.dtype, device=self.device),
-            )
             for lw in st.layers:
                 n1 = F.layer_norm(x.float(), (d_dim,), lw.norm1_w.float(), lw.norm1_b.float(), eps=1e-5).to(self.dtype)
                 q, k, v = F.linear(n1, lw.qkv_w).view(b, l_len, 3, st.heads, st.head_dim).unbind(2)
                 q = apply_interleaved_rope_f32(q, cos, sin, out_dtype=self.dtype).transpose(1, 2)
                 k = apply_interleaved_rope_f32(k, cos, sin, out_dtype=self.dtype).transpose(1, 2)
                 vh = v.transpose(1, 2)
-                ao = F.scaled_dot_product_attention(q, k, vh, attn_mask=attn_mask, dropout_p=0.0)
+                ao = _local_attention(q, k, vh, st.context)
                 ao_flat = ao.transpose(1, 2).reshape(b, l_len, d_dim)
                 x = (x.float() + lw.attn_scale.float() * F.linear(ao_flat, lw.attn_out_w).float()).to(self.dtype)
 

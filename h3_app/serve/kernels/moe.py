@@ -585,19 +585,17 @@ def q8_moe_forward(
     if rows == 0:
         return torch.empty_like(x)
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
-    xf = x.float()
+    # Zyphra's reference rounds the dequantized experts and both projections
+    # to the activation dtype. Only routing weights and accumulation stay fp32.
     for e in torch.unique(topk_ids).tolist():
-        mask = topk_ids == int(e)
-        tok_idx, k_idx = mask.nonzero(as_tuple=True)
-        s13 = w13_s[e].float().reshape(-1, 1)
-        s2 = w2_s[e].float().reshape(-1, 1)
-        w13 = w13_q[e].float() * s13
-        w2 = w2_q[e].float() * s2
-        proj = xf[tok_idx] @ w13.T
+        tok_idx, k_idx = (topk_ids == e).nonzero(as_tuple=True)
+        w13 = (w13_q[e].float() * w13_s[e].float().reshape(-1, 1)).to(x.dtype)
+        w2 = (w2_q[e].float() * w2_s[e].float().reshape(-1, 1)).to(x.dtype)
+        proj = x.index_select(0, tok_idx) @ w13.T
         even, odd = proj[:, 0::2], proj[:, 1::2]
         gate, up = (even, odd) if gate_first else (odd, even)
-        y = (F.silu(gate) * up) @ w2.T
-        out.index_add_(0, tok_idx, y * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
+        y = (up * F.silu(gate)) @ w2.T
+        out.index_add_(0, tok_idx, y.float() * topk_weights[tok_idx, k_idx].float().unsqueeze(-1))
     return out.to(x.dtype)
 
 

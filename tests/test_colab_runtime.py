@@ -612,7 +612,7 @@ class CloudflareTests(unittest.TestCase):
     def test_notebook_prepare_zonos3_small_env(self):
         self.assertIn("PREPARE_ZONOS3_SMALL = False", cell_source("def run_colab_launcher("))
         section6_md = cell_source("### 6. Launch MiniMax H3 Studio or Workshop")
-        self.assertIn("zonos3-serve", section6_md)
+        self.assertIn("h3-serve", section6_md)
         self.assertIn("Zyphra/ZONOS3-Small", section6_md)
         self.assertNotIn("garyswansrs/ZONOS3-Small-NVFP4", section6_md)
         run = load_function("run_colab_launcher", dict(
@@ -631,11 +631,12 @@ class CloudflareTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             os.environ.pop("H3_ZONOS3_URL", None)
+            os.environ["H3_ZONOS3_PRECISION"] = "q8"
             os.environ.pop("ZYPHRA_API_URL", None)
             run("fixture.sh")
         self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3,zonos3")
         self.assertEqual(popen.call_args.kwargs["env"]["H3_ZONOS3_BACKEND"], "zonos3_serve")
-        self.assertEqual(popen.call_args.kwargs["env"]["H3_ZONOS3_PRECISION"], "nvfp4")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_ZONOS3_PRECISION"], "q8")
         self.assertEqual(popen.call_args.kwargs["env"]["H3_ZONOS3_MODEL_ID"], "Zyphra/ZONOS3-Small")
 
     def test_notebook_prepare_qwen4_35b_and_uncensored_checkpoint_env(self):

@@ -344,7 +344,7 @@ class SourceModeTests(unittest.TestCase):
 
 
 class VoiceSexTests(unittest.TestCase):
-    def test_descriptions_that_never_say_male_or_female_are_reported(self):
+    def test_freeform_descriptions_do_not_trigger_a_casting_warning(self):
         from h3_app.soundstage.cast import voices_without_sex
 
         cast = [{"name": "胡母", "description": "A weary, hardworking middle-aged mother, warm, rapid-fire."},
@@ -358,7 +358,7 @@ class VoiceSexTests(unittest.TestCase):
             {"speaker_id": 0, "name": "胡母", "description": cast[0]["description"], "preview_text": "你好。"}]},
             ensure_ascii=False)
         _script, status, _cast = soundstage_writer.apply_soundstage_reply(reply, "胡母: 杀人犯！", (), "Auto")
-        self.assertIn("The voice description for 胡母 does not say male or female", status)
+        self.assertNotIn("does not say male or female", status)
 
 
 class PromptBasicExampleTests(unittest.TestCase):

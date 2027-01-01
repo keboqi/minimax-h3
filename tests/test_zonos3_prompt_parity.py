@@ -1,0 +1,146 @@
+"""Speech contract tests. Add Zyphra/ZONOS3-Small to PYTHONPATH for the upstream comparison."""
+
+from types import SimpleNamespace
+import threading
+
+import pytest
+import torch
+
+from h3_app.serve.models.zonos3 import RegisteredVoice, Zonos3SmallRunner, Zonos3Tokenizer, _speech_text
+
+
+@pytest.fixture
+def runner():
+    model = object.__new__(Zonos3SmallRunner)
+    model.tokenizer = Zonos3Tokenizer(encode_bpe_fn=lambda s: [ord(c) + 6 for c in s])
+    model.n_codebooks, model.audio_pad_id, model.eoa_id = 10, 4097, 4096
+    model.dim, model.x_tts, model.max_streams = 4, 2, 4
+    model.dtype, model.device = torch.float32, torch.device("cpu")
+    model._sleeping = False
+    model._gpu_lock = threading.RLock()
+    model._voices_lock = threading.RLock()
+    model._voices = {k: RegisteredVoice(k, torch.full((3, 4), float(i)), k, 3)
+                     for i, k in enumerate(("alice", "bob"))}
+    model.refcomp = SimpleNamespace(encode_segments=lambda segments: torch.cat([z[::x] for z, x in segments]))
+    model._execute_job = lambda job: setattr(model, "submitted", job)
+    return model
+
+
+def test_language_and_tag_preparation():
+    pytest.importorskip("zyphra_textnorm")
+    text = "[speaker:2] It costs $5.32. [pause:1.5] <laugh>"
+    assert _speech_text(text, "English") == (
+        "[speaker:2] It costs five dollars thirty two cents. [pause:1.5] [Laughter]"
+    )
+    assert _speech_text(text, "auto") == text.replace("<laugh>", "[Laughter]")
+
+
+def test_default_pauses_history_and_voice_order(runner):
+    body = {"input": "[speaker:2] Hi [backchannel:speaker:1]. [speaker:1] Bye.",
+            "references": [{"voice": "alice"}, {"voice": "bob"}],
+            "history": [{"speaker": 2, "text": "Earlier."}]}
+    runner.synthesize_speech_http(body=body, references=[])
+    job = runner.submitted
+    tk = runner.tokenizer
+    assert job.turns == [(1, "Hi [backchannel:speaker:2]."), (2, "Bye.")]
+    assert job.program.overrides[:, 0].tolist() == [1, 1, 0, 0]
+    ids = job.program.tokens[:, -1].tolist()
+    assert ids[:3] == [tk.tok_system, tk.tok_tts, tk.tok_pauses]
+    assert ids[ids.index(tk.tok_user):] == [
+        tk.tok_user, tk.speaker_id(1), *tk.chat_text_ids("Earlier."),
+        tk.tok_user, tk.speaker_id(1), *tk.chat_text_ids(job.turns[0][1]), tk.tok_assistant, tk.tok_audio,
+    ]
+    runner.synthesize_speech_http(body={**body, "pauses": False}, references=[])
+    assert runner.submitted.turns == []
+    assert tk.tok_pauses not in runner.submitted.program.tokens[:, -1]
+    with pytest.raises(ValueError, match="speaker"):
+        runner.synthesize_wav_samples(text="Oops [speaker:1] Hi", voices=[])
+
+
+def test_official_guided_prompt_rows(runner):
+    prompt = pytest.importorskip("zonos3.prompt")
+    voices = list(runner._voices.values())
+    refs = [prompt.Reference(v.latents, v.transcript) for v in voices]
+    codes = torch.arange(30).view(3, 10)
+    runner._history_encoder = SimpleNamespace(encode=lambda wave: codes)
+    from unittest.mock import patch
+
+    for text, pauses in [("Hello [laughs] there.", True), ("Hi [pause:0.5] again.", False),
+                         ("[speaker:2] Hi [laughs]. [speaker:1] Bye.", True)]:
+        with patch("h3_app.serve.models.zonos3.decode_audio_bytes_mono", return_value=torch.zeros(10).numpy()):
+            runner.synthesize_wav_samples(
+                text=text, voices=voices, instructions="Soft", pauses=pauses,
+                history=[{"speaker": 2, "text": "Prior", "audio": "AA=="}],
+                reference_cfg=2, instruction_cfg=2, tag_cfg=2,
+            )
+        main, twins = prompt.tts_guided(
+            runner.tokenizer, text, refs, "Soft", pauses, [prompt.HistoryTurn("Prior", 2, codes)],
+            scales=prompt.guidance_scales(2, 2, 2),
+        )
+        actual = [runner.submitted.program, *[p for _, p in runner.submitted.twin_programs]]
+        for program, ops in zip(actual, [main.ops, *[t.ops for t in twins]], strict=True):
+            assert torch.equal(program.tokens, prompt.build_rows(ops).tokens)
+
+
+def test_q8_moe_matches_zyphra_reference(runner):
+    reference = pytest.importorskip("zonos3.reference")
+
+    rng = torch.Generator().manual_seed(517)
+    def rand(*shape):
+        return torch.randn(*shape, generator=rng).bfloat16()
+
+    runner.dtype = torch.bfloat16
+    runner.routed_dim, runner.moe_topk = 8, 2
+    cfg = SimpleNamespace(norm_eps=1e-5, routed_dim=8, moe_router_topk=2)
+    weights = {"ffn_in": rand(12, 16), "router_bias": rand(4).float(), "latent_up": rand(16, 8)}
+    for name, rows, cols in [("w13", 32, 8), ("w2", 8, 16)]:
+        weights[name + ".q"] = torch.randint(-127, 128, (4, rows, cols), generator=rng, dtype=torch.int8)
+        weights[name + ".s"] = rand(4, rows).abs().float() / 128
+    layer = SimpleNamespace(
+        is_moe=True, experts_format="q8", moe_ffn_in=weights["ffn_in"], router_bias=weights["router_bias"],
+        latent_up=weights["latent_up"], w13_q8=weights["w13.q"], w13_s8=weights["w13.s"],
+        w2_q8=weights["w2.q"], w2_s8=weights["w2.s"],
+    )
+    x = rand(13, 16)
+    rstd = torch.rsqrt(x.float().square().mean(-1) + cfg.norm_eps)
+    assert torch.equal(runner._ffn_forward(layer, x, rstd), reference.moe_layer(x, weights, cfg))
+
+
+@pytest.mark.parametrize("lookahead", [0, 3])
+def test_local_codec_attention_matches_full_mask(lookahead):
+    from h3_app.serve.codecs.zac1 import _local_attention
+
+    q, k, v = torch.randn(3, 1, 2, 33, 8)
+    pos = torch.arange(33)
+    distance = pos[:, None] - pos[None, :]
+    allowed = (distance >= -lookahead) & (distance < 11)
+    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=allowed)
+    torch.testing.assert_close(_local_attention(q, k, v, 11, lookahead, block_size=8), expected)
+
+
+def test_wave_encoder_sinc_resampler_preserves_unity_gain_and_matches_zyphra():
+    from h3_app.serve.codecs.zac1 import build_sinc_resample_kernel, polyphase_sinc_resample_1d
+
+    kernel, orig, new, width = build_sinc_resample_kernel(
+        44100, 44160, lowpass_filter_width=16, rolloff=0.99, device="cpu"
+    )
+    assert (orig, new, width) == (735, 736, 17)
+    # Every polyphase branch must have ~unity DC gain (not 300x box-sum gain).
+    dc_gains = kernel[:, 0, :].sum(dim=-1)
+    torch.testing.assert_close(dc_gains, torch.ones_like(dc_gains), atol=5e-3, rtol=0.0)
+
+    # A 440 Hz sine wave resampled 44100 -> 44160 must preserve amplitude (~1.0) in the interior.
+    t = torch.arange(2940 * 4, dtype=torch.float32) / 44100.0
+    sine = torch.sin(2.0 * torch.pi * 440.0 * t)
+    resampled = polyphase_sinc_resample_1d(sine, kernel, orig=orig, new=new, width=width)
+    interior = resampled[2944 : -2944]
+    assert 0.98 < float(interior.abs().max()) < 1.02
+
+    try:
+        from zonos3.audio import apply_sinc_kernel, sinc_kernel
+    except ImportError:
+        return
+    zk, zw = sinc_kernel(44100, 44160, lowpass_filter_width=16, rolloff=0.99)
+    z_res = apply_sinc_kernel(sine[None], 44100, 44160, 60, zk, zw)[0]
+    torch.testing.assert_close(kernel, zk, atol=1e-4, rtol=0.0)
+    torch.testing.assert_close(resampled, z_res, atol=5e-4, rtol=0.0)

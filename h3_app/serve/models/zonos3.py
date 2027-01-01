@@ -1,7 +1,6 @@
 """Native PyTorch + Triton `Zyphra/ZONOS3-Small` unified runner (`h3_app.serve.models.zonos3`).
 
-Implements bit-exact numerical parity with `Zyphra/ZONOS3-Small` (`afdf4d000d14`) across all
-tasks in one co-resident runner (zero `zonos3`, `vllm_omni`, `sglang_omni`, or `transformers` imports):
+Native inference with the ZONOS3-Small speech layout from Zyphra revision 1b24d6cd63e5:
 - 48-layer Hybrid Backbone (`36` GatedDeltaNet + `12` Global Causal GQA with `temp_abs` & headwise gate)
 - `EmbedNorm` (`emb.audio0 + emb.audio1 + emb.text` or `RefComp` override, non-affine RMSNorm `eps=1e-5`)
 - `Block Attention Residuals` (`queries [97, 2560]`, `bank_store` + partial-block reset at `l % 4 == 0`,
@@ -21,6 +20,7 @@ tasks in one co-resident runner (zero `zonos3`, `vllm_omni`, `sglang_omni`, or `
 from __future__ import annotations
 
 from bisect import bisect_right
+from functools import lru_cache
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -372,6 +372,81 @@ class RegisteredVoice:
     latents: torch.Tensor  # CPU float32 [F, latent_dim] so voice cache survives `/sleep`
     transcript: str
     frames: int
+    fingerprint: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.fingerprint = hashlib.sha256(self.latents.detach().cpu().float().contiguous().numpy()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _HistoryTurn:
+    speaker: int
+    text: str
+    codes: torch.Tensor | None = None
+
+
+def _frame_budget(text: str) -> int:
+    return min(9000, math.ceil(ZONOS3_FRAME_RATE * (5.0 + 0.3 * len(text))))
+
+
+@lru_cache(maxsize=1)
+def _normalizer():
+    import zyphra_textnorm
+
+    return zyphra_textnorm.Normalizer()
+
+
+def _speech_text(text: str, language: str) -> str:
+    from h3_app.audio.zyphra.tags import normalize
+
+    text = normalize(text)
+    if language and language.strip().lower() != "auto":
+        from h3_app.audio.zonos3_language import normalize_zonos3_language
+        import zyphra_textnorm
+
+        code = normalize_zonos3_language(language)
+        if not code or not zyphra_textnorm.supported(code):
+            raise ValueError(f"Unsupported ZONOS3 language {language!r}")
+        protected = SPECIAL_SURFACE_RE.sub(lambda m: "\ue000" + m[0] + "\ue001", text)
+        text = _normalizer().normalize(protected, code).replace("\ue000", "").replace("\ue001", "")
+    return drop_short_pauses(text)
+
+
+def _ordered_speakers(text: str, voices: list[RegisteredVoice], history: tuple[_HistoryTurn, ...]):
+    if len(voices) < 2:
+        return text, voices, history
+
+    def labels(line: str):
+        return [int(m["k"]) for m in SPECIAL_SURFACE_RE.finditer(line) if m["k"]]
+
+    order = [k for turn in history for k in (turn.speaker, *labels(turn.text))]
+    order.extend(labels(text))
+    if any(k < 1 or k > len(voices) for k in order):
+        return text, voices, history
+    permutation = list(dict.fromkeys([*order, *range(1, len(voices) + 1)]))
+    mapping = {k: i for i, k in enumerate(permutation, 1)}
+    if all(k == v for k, v in mapping.items()):
+        return text, voices, history
+
+    def rename(line: str) -> str:
+        return SPECIAL_SURFACE_RE.sub(
+            lambda m: f"[{m['bc'] or ''}speaker:{mapping[int(m['k'])]}]" if m["k"] else m[0], line
+        )
+
+    return rename(text), [voices[k - 1] for k in permutation], tuple(
+        _HistoryTurn(mapping[h.speaker], rename(h.text), h.codes) for h in history
+    )
+
+
+def _speaker_turns(text: str) -> list[tuple[int, str]]:
+    labels = [m for m in SPECIAL_SURFACE_RE.finditer(text) if m["k"] and not m["bc"]]
+    if not labels:
+        return []
+    ends = [m.start() for m in labels[1:]] + [len(text)]
+    turns = [(int(m["k"]), text[m.end():end].strip()) for m, end in zip(labels, ends)]
+    if text[:labels[0].start()].strip() or any(not line or not 1 <= k <= 16 for k, line in turns):
+        raise ValueError("Paused dialogue must start with a speaker label and give each speaker turn text")
+    return turns
 
 
 @dataclass
@@ -427,6 +502,11 @@ class _Zonos3ActiveJob:
     recent_audio: torch.Tensor | None = None  # CPU int64 [96, 6]
     sampled_audio_rows: list[list[int]] = field(default_factory=list)
     audio_end_frame: int | None = None
+    turns: list[tuple[int, str]] = field(default_factory=list)
+    bare_turns: list[tuple[int, str]] = field(default_factory=list)
+    tag_twin: int | None = None
+    frames_left: int | None = None
+    completed_spans: list[torch.Tensor] = field(default_factory=list)
     sampled_text_ids: list[int] = field(default_factory=list)
     next_input_row: torch.Tensor | None = None  # CPU int64 [11] for next decode step
 
@@ -674,6 +754,7 @@ class Zonos3SmallRunner:
                 return
             if self.active_requests > 0:
                 raise RuntimeError("Cannot sleep Zonos3SmallRunner while requests are active.")
+            self._history_encoder = None
             self._prefix_cache.clear()
             self._graphs.clear()
             self._decode_inputs = None
@@ -761,10 +842,12 @@ class Zonos3SmallRunner:
         headroom_db = float(ccfg.get("headroom_db", 3.0))
 
         req_fmt = str(experts_format or "auto").strip().lower()
-        if req_fmt in {"nvfp4", "q8", "bf16"} and (folder / f"lm_experts_{req_fmt}.safetensors").is_file():
+        if req_fmt in {"nvfp4", "q8", "bf16"}:
+            if not (folder / f"lm_experts_{req_fmt}.safetensors").is_file():
+                raise FileNotFoundError(f"Requested ZONOS3 {req_fmt} expert weights missing from {folder}")
             exp_fmt = req_fmt
         else:
-            for cand_fmt in ("nvfp4", "q8", "bf16"):
+            for cand_fmt in ("q8", "nvfp4", "bf16"):
                 if (folder / f"lm_experts_{cand_fmt}.safetensors").is_file():
                     exp_fmt = cand_fmt
                     break
@@ -889,7 +972,7 @@ class Zonos3SmallRunner:
             layers.append(lw)
 
         eff_voices_dir = voices_dir or (Path(cache_dir) / "zonos3_voices" if cache_dir is not None else None)
-        eff_streams = max(2, int(max_streams))
+        eff_streams = max(1, int(max_streams))
         kv_pool = PagedKVPool(
             num_layers=max(1, attn_ord),
             num_kv_heads=n_kv,
@@ -952,11 +1035,13 @@ class Zonos3SmallRunner:
             loss_softcap=loss_softcap,
             x_tts=x_tts,
             x_user=x_user,
-            max_streams=max(2, int(max_streams)),
+            max_streams=eff_streams,
             max_seq_len=int(max_seq_len),
             prefix_cache_entries=prefix_cache_entries,
             voices_dir=eff_voices_dir,
         )
+        runner._artifact_dir = folder
+        runner._history_encoder = None
         runner._capture_enabled = (
             capture_graphs and HAS_TRITON and exp_fmt == "nvfp4"
             and supports_paged_decode_graph(dev, head_dim, n_heads, n_kv)
@@ -1035,7 +1120,7 @@ class Zonos3SmallRunner:
     def _ffn_forward(self, lw: _Zonos3LayerWeights, f_in: torch.Tensor, rstd: torch.Tensor | None) -> torch.Tensor:
         if not lw.is_moe:
             assert lw.dense_ffn_in is not None and lw.dense_ffn_out is not None
-            u = F.linear(f_in, lw.dense_ffn_in).float()
+            u = F.linear(f_in, lw.dense_ffn_in)
             # Layer-0 dense SwiGLU is pair-interleaved: even=UP, odd=GATE
             up, gate = u[:, 0::2], u[:, 1::2]
             act = (up * F.silu(gate)).to(self.dtype)
@@ -1050,7 +1135,7 @@ class Zonos3SmallRunner:
         k_eff = min(self.moe_topk, int(scores.shape[-1]))
         _, topk_ids_i64 = torch.topk(scores, k=k_eff, dim=-1, largest=True, sorted=True)
         selected_logits = logits.gather(-1, topk_ids_i64)
-        weights = torch.softmax(selected_logits, dim=-1).to(self.dtype)
+        weights = torch.softmax(selected_logits, dim=-1)
         topk_ids = topk_ids_i64.to(torch.int32)
 
         if lw.experts_format == "nvfp4":
@@ -1457,7 +1542,8 @@ class Zonos3SmallRunner:
             return torch.argmax(x_rows, dim=-1)
         scaled = x_rows / max(float(temperature), 1e-8)
         max_cand = min(128, int(scaled.shape[-1]))
-        vals, idxs = torch.topk(scaled, k=max_cand, dim=-1, largest=True, sorted=True)
+        vals, idxs = torch.sort(scaled, dim=-1, descending=True, stable=True)
+        vals, idxs = vals[:, :max_cand], idxs[:, :max_cand]
         k_eff = max_cand if top_k <= 0 else min(int(top_k), max_cand)
         if k_eff < max_cand:
             vals[:, k_eff:] = float("-inf")
@@ -1647,7 +1733,7 @@ class Zonos3SmallRunner:
             job.sampled_audio_rows.append(sampled_cb)
             cur_row_idx = len(job.sampled_audio_rows) - 1
             if job.audio_end_frame is not None and cur_row_idx >= job.audio_end_frame + (self.n_codebooks - 1):
-                return False
+                return self._continue_turn(job)
             if job.seq_len + 1 >= self.max_seq_len:
                 job.audio_end_frame = max(0, cur_row_idx - (self.n_codebooks - 1))
                 return False
@@ -1669,6 +1755,39 @@ class Zonos3SmallRunner:
                 dtype=torch.int64,
             )
             job.next_input_row = next_row
+        return True
+
+    def _continue_turn(self, job: _Zonos3ActiveJob) -> bool:
+        """Keep KV, recurrent state, repetition history and RNG across speaker exchanges."""
+        index = len(job.completed_spans) + 1
+        if index >= len(job.turns):
+            return False
+        if job.frames_left is not None:
+            job.frames_left -= int(job.audio_end_frame or 0)
+            if job.frames_left <= 0:
+                return False
+        tk = self.tokenizer
+        last = [*job.sampled_audio_rows[-1], tk.text_pad_id]
+        job.completed_spans.append(self._undelay_audio_frames(job))
+        job.sampled_audio_rows.clear()
+        job.audio_end_frame = None
+        job.max_steps = min(_frame_budget(job.turns[index][1]), job.frames_left or 9000)
+        for lane, stream in enumerate([job, *job.twins]):
+            turns = job.bare_turns if lane - 1 == job.tag_twin else job.turns
+            speaker, text = turns[index]
+            ids = [tk.tok_end, tk.tok_user, tk.speaker_id(speaker), *tk.chat_text_ids(text), tk.tok_assistant]
+            rows = [last, *[([self.audio_pad_id] * self.n_codebooks + [t]) for t in ids]]
+            slot = job.main_slot if lane == 0 else stream.slot
+            end = stream.seq_len + len(rows)
+            if end + 1 >= self.max_seq_len:
+                raise ValueError("ZONOS3 dialogue exceeds context length")
+            if not self.kv_pool.ensure_slot_tokens(slot, end):
+                raise EngineOverloadedError("ZONOS3 KV capacity exhausted between turns")
+            emb = self.embed_rows(torch.tensor(rows, dtype=torch.long))
+            self.prefill_slot(slot, emb, start_pos=stream.seq_len)
+            stream.seq_len = end
+        # Decode the shared AUDIO marker in the regular batch on the next tick.
+        job.next_input_row = torch.tensor([self.audio_pad_id] * self.n_codebooks + [tk.tok_audio])
         return True
 
     def _step_active_batch(self, active: list[_Zonos3ActiveJob]) -> list[_Zonos3ActiveJob]:
@@ -1753,13 +1872,11 @@ class Zonos3SmallRunner:
         valid_end = min(end, max(0, len(rows) - (self.n_codebooks - 1)))
         if valid_end <= 0:
             return torch.zeros((1, self.n_codebooks, 0), dtype=torch.long, device=self.device)
-        frames = torch.empty((1, self.n_codebooks, valid_end), dtype=torch.long, device=self.device)
         max_code = self.codebook_size - 1
-        for f in range(valid_end):
-            for c in range(self.n_codebooks):
-                val = rows[f + c][c]
-                frames[0, c, f] = min(max(0, val), max_code)
-        return frames
+        delayed = torch.tensor(rows, dtype=torch.long)
+        cb = torch.arange(self.n_codebooks)[:, None]
+        codes = delayed[cb + torch.arange(valid_end), cb]
+        return codes.clamp_(0, max_code).unsqueeze(0).to(self.device)
 
     # ------------------------------------------------------------------
     # Prompt Compilation (`tts`, `asr`, `translate`, `chat`)
@@ -1795,6 +1912,17 @@ class Zonos3SmallRunner:
                 for tid in val:
                     token_rows.append([*pad_audio, int(tid)])
                     ov_indices.append(-1)
+            elif kind == "history_audio":
+                codes = val.long().cpu()
+                frames = len(codes)
+                row_count = frames + self.n_codebooks
+                delayed = torch.full((row_count, self.n_codebooks + 1), self.audio_pad_id)
+                delayed[:, -1] = self.tokenizer.text_pad_id
+                for c in range(self.n_codebooks):
+                    delayed[c:c + frames, c] = codes[:, c]
+                    delayed[c + frames, c] = self.eoa_id
+                token_rows.extend(delayed.tolist())
+                ov_indices.extend([-1] * row_count)
             elif kind == "ctx":
                 lat, x_s = val[0], int(val[1])
                 n_f = int(lat.shape[0])
@@ -1826,7 +1954,9 @@ class Zonos3SmallRunner:
         text: str,
         voices: list[RegisteredVoice],
         instructions: str = "",
-        pauses: bool = False,
+        pauses: bool = True,
+        history: tuple[_HistoryTurn, ...] = (),
+        speaker: int | None = None,
     ) -> _PromptProgram:
         tk = self.tokenizer
         pauses_on = bool(pauses) or any(
@@ -1850,13 +1980,21 @@ class Zonos3SmallRunner:
         pfx_key: str | None = None
         if len(voices) == 1:
             v0 = voices[0]
-            raw_sig = f"tts|p={int(pauses_on)}|v={v0.name}|f={v0.frames}|tx={v0.transcript.strip()}"
+            raw_sig = f"tts|p={int(pauses_on)}|v={v0.fingerprint}|f={v0.frames}|tx={v0.transcript.strip()}"
             pfx_key = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
 
         if instructions.strip():
             parts.append(("text", tk.chat_text_ids(" " + instructions.strip())))
 
-        user_ids = [tk.tok_user, *tk.chat_text_ids(text), tk.tok_assistant, tk.tok_audio]
+        for turn in history:
+            parts.append(("text", [tk.tok_user, tk.speaker_id(turn.speaker), *tk.chat_text_ids(turn.text)]))
+            if turn.codes is not None:
+                parts.extend([("text", [tk.tok_assistant, tk.tok_audio]), ("history_audio", turn.codes),
+                              ("text", [tk.tok_end])])
+        user_ids = [tk.tok_user]
+        if speaker is not None:
+            user_ids.append(tk.speaker_id(speaker))
+        user_ids.extend([*tk.chat_text_ids(text), tk.tok_assistant, tk.tok_audio])
         parts.append(("text", user_ids))
         return self._build_program_from_parts(parts, prefix_cache_key=pfx_key, prefix_cache_part_cut=pfx_cut)
 
@@ -1997,7 +2135,7 @@ class Zonos3SmallRunner:
                 continue
 
     def encode_voice_bytes(self, audio_bytes: bytes, *, name: str, transcript: str = "") -> RegisteredVoice:
-        wav = decode_audio_bytes_mono(audio_bytes, ZONOS3_SAMPLE_RATE)
+        wav = decode_audio_bytes_mono(audio_bytes, ZONOS3_SAMPLE_RATE)[:240 * ZONOS3_SAMPLE_RATE]
         with self._gpu_lock:
             if self._sleeping:
                 self.wake_up()
@@ -2083,9 +2221,27 @@ class Zonos3SmallRunner:
         body: dict[str, Any],
         parsed_refs: list[tuple[Path | bytes, str]],
     ) -> list[RegisteredVoice]:
-        if parsed_refs:
+        refs = body.get("references") or [{} for _ in parsed_refs]
+        if refs:
+            if len(refs) > 16:
+                raise ValueError("ZONOS3 supports at most 16 voices")
             out: list[RegisteredVoice] = []
-            for idx, (src, tx) in enumerate(parsed_refs):
+            inline = iter(parsed_refs)
+            for idx, item in enumerate(refs):
+                if item.get("voice"):
+                    if any(item.get(k) for k in ("audio", "audio_path", "ref_audio", "base64", "data")):
+                        raise ValueError("Supply one source per reference")
+                    name = str(item["voice"])
+                    with self._voices_lock:
+                        voice = self._voices.get(name)
+                    if voice is None:
+                        raise ValueError(f"Voice {name!r} is not registered")
+                    out.append(voice)
+                    continue
+                entry = next(inline, None)
+                if entry is None:
+                    raise ValueError(f"Missing audio for reference {idx}")
+                src, tx = entry
                 raw = src.read_bytes() if isinstance(src, Path) else bytes(src)
                 digest = hashlib.sha256(raw).hexdigest()[:12]
                 out.append(self.encode_voice_bytes(raw, name=f"inline_{idx}_{digest}", transcript=tx))
@@ -2111,66 +2267,93 @@ class Zonos3SmallRunner:
             return [found]
         return []
 
+    def _speech_history(self, items: list[dict[str, Any]], language: str) -> tuple[_HistoryTurn, ...]:
+        if not isinstance(items, list) or len(items) > 16:
+            raise ValueError("Expected a list of up to 16 history turns")
+        history = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid history turn")
+            speaker = int(item.get("speaker", 1))
+            text = _speech_text(str(item.get("text") or ""), language)
+            if not text or not 1 <= speaker <= 16:
+                raise ValueError("History requires text and a speaker between 1 and 16")
+            codes = None
+            if item.get("audio"):
+                wav = decode_audio_bytes_mono(self._extract_part_audio_bytes(item), ZONOS3_SAMPLE_RATE)
+                # WaveEncoder latents cannot be substituted for a closed codec span.
+                with self._gpu_lock:
+                    if self._history_encoder is None:
+                        try:
+                            from zonos3.codec.codec_encoder import Encoder
+                        except ImportError as exc:
+                            raise ValueError("Audio history requires Zyphra's optional zonos3 codec encoder") from exc
+                        self._history_encoder = Encoder.from_artifact(self._artifact_dir, self.device)
+                    codes = self._history_encoder.encode(torch.from_numpy(wav))
+                if not len(codes):
+                    raise ValueError("Empty history audio")
+            history.append(_HistoryTurn(speaker, text, codes))
+        return tuple(history)
+
     def synthesize_wav_samples(
         self,
         *,
         text: str,
         voices: list[RegisteredVoice],
         instructions: str = "",
-        pauses: bool = False,
+        pauses: bool = True,
+        language: str = "",
+        history: list[dict[str, Any]] | None = None,
         max_new_tokens: int | None = None,
         temperature: float = 0.75,
-        top_p: float = 0.69,
+        top_p: float = 0.5,
         top_k: int = 80,
         repetition_penalty: float = 2.4,
-        reference_cfg: float = 1.0,
-        instruction_cfg: float = 1.0,
-        tag_cfg: float = 1.0,
+        reference_cfg: float = 1.4,
+        instruction_cfg: float = 2.0,
+        tag_cfg: float = 1.5,
         seed: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> np.ndarray:
-        cleaned = drop_enclosing_quote(drop_short_pauses(text))
+        cleaned = drop_enclosing_quote(_speech_text(text, language))
         if not cleaned:
             raise ValueError("input text must not be empty")
-        default_budget = min(9000, int(math.ceil(ZONOS3_FRAME_RATE * (5.0 + 0.3 * len(cleaned)))))
-        max_frames = max(1, min(9000, int(max_new_tokens) if max_new_tokens else default_budget))
+        previous = self._speech_history(history if history is not None else [], language)
+        cleaned, voices, previous = _ordered_speakers(cleaned, voices, previous)
+        pauses = pauses or any(m["p"] for m in SPECIAL_SURFACE_RE.finditer(cleaned))
+        turns = _speaker_turns(cleaned) if pauses else []
+        limit = max(1, min(9000, int(max_new_tokens))) if max_new_tokens else None
+        first_speaker, first_text = turns[0] if turns else (None, cleaned)
+        max_frames = _frame_budget(first_text)
+        if limit is not None:
+            max_frames = min(max_frames, limit) if turns else limit
 
+        def compile_prompt(line, refs, direction):
+            return self.build_tts_program(
+                text=line, voices=refs, instructions=direction, pauses=pauses, history=previous, speaker=first_speaker
+            )
+
+        conditions = []
+        bare_turns = []
+        tag_twin = None
+        if reference_cfg > 1 and voices:
+            conditions.append((reference_cfg, first_text, [], instructions))
+        if instruction_cfg > 1 and instructions.strip():
+            conditions.append((instruction_cfg, first_text, voices, ""))
+        if tag_cfg > 1 and has_expressive_tags(cleaned):
+            stripped = without_expressive_tags(cleaned)
+            bare_turns = [(k, without_expressive_tags(line)) for k, line in turns]
+            if stripped and all(line for _, line in bare_turns):
+                tag_twin = len(conditions)
+                conditions.append((tag_cfg, bare_turns[0][1] if turns else stripped, voices, instructions))
+        if len(conditions) + 1 > self.max_streams:
+            raise ValueError(f"ZONOS3 guidance needs {len(conditions) + 1} streams, configured {self.max_streams}")
         with self._gpu_lock:
             if self._sleeping:
                 self.wake_up()
-            main_prog = self.build_tts_program(
-                text=cleaned,
-                voices=voices,
-                instructions=instructions,
-                pauses=pauses,
-            )
-            twins: list[tuple[float, _PromptProgram]] = []
-            max_twins = max(0, self.max_streams - 1)
-            if float(reference_cfg) > 1.0 and voices and len(twins) < max_twins:
-                twins.append(
-                    (
-                        min(5.0, float(reference_cfg)),
-                        self.build_tts_program(text=cleaned, voices=[], instructions=instructions, pauses=pauses),
-                    )
-                )
-            if float(instruction_cfg) > 1.0 and instructions.strip() and len(twins) < max_twins:
-                twins.append(
-                    (
-                        min(5.0, float(instruction_cfg)),
-                        self.build_tts_program(text=cleaned, voices=voices, instructions="", pauses=pauses),
-                    )
-                )
-            if float(tag_cfg) > 1.0 and has_expressive_tags(cleaned) and len(twins) < max_twins:
-                stripped = without_expressive_tags(cleaned)
-                if stripped:
-                    twins.append(
-                        (
-                            min(5.0, float(tag_cfg)),
-                            self.build_tts_program(
-                                text=stripped, voices=voices, instructions=instructions, pauses=pauses
-                            ),
-                        )
-                    )
+            main_prog = compile_prompt(first_text, voices, instructions)
+            twins = [(min(5.0, scale), compile_prompt(line, refs, direction))
+                     for scale, line, refs, direction in conditions]
 
         job = _Zonos3ActiveJob(
             req_id=uuid.uuid4().hex[:12],
@@ -2178,6 +2361,10 @@ class Zonos3SmallRunner:
             program=main_prog,
             twin_programs=twins,
             max_steps=max_frames,
+            turns=turns,
+            bare_turns=bare_turns,
+            tag_twin=tag_twin,
+            frames_left=limit,
             temperature=float(temperature),
             top_k=int(top_k),
             top_p=float(top_p),
@@ -2187,6 +2374,8 @@ class Zonos3SmallRunner:
         )
         self._execute_job(job)
         codes_3d = self._undelay_audio_frames(job)
+        if job.completed_spans:
+            codes_3d = torch.cat([*job.completed_spans, codes_3d], dim=-1)
         if int(codes_3d.shape[-1]) == 0:
             return np.zeros(0, dtype=np.float32)
         with self._gpu_lock:
@@ -2205,16 +2394,19 @@ class Zonos3SmallRunner:
         text = str(body.get("input") if body.get("input") is not None else body.get("text") or "")
         extra = body.get("extra_params") if isinstance(body.get("extra_params"), dict) else {}
         instructions = str(body.get("instructions") or extra.get("instructions") or "").strip()
-        pauses = bool(body.get("pauses") or extra.get("pauses") or False)
+        pauses = bool(body.get("pauses", extra.get("pauses", True)))
         voices = self._resolve_request_voices(body, references)
 
         temperature = float(body.get("temperature", extra.get("temperature", 0.75)))
-        top_p = float(body.get("top_p", extra.get("top_p", 0.69)))
+        top_p = float(body.get("top_p", extra.get("top_p", 0.5)))
         top_k = int(body.get("top_k", extra.get("top_k", 80)))
         rep_pen = float(body.get("repetition_penalty", extra.get("repetition_penalty", 2.4)))
-        ref_cfg = float(body.get("reference_cfg", extra.get("reference_cfg", 1.0)) or 1.0)
-        inst_cfg = float(body.get("instruction_cfg", extra.get("instruction_cfg", 1.0)) or 1.0)
-        tag_cfg = float(body.get("tag_cfg", extra.get("tag_cfg", 1.0)) or 1.0)
+        raw_ref_cfg = body.get("reference_cfg", extra.get("reference_cfg"))
+        raw_inst_cfg = body.get("instruction_cfg", extra.get("instruction_cfg"))
+        raw_tag_cfg = body.get("tag_cfg", extra.get("tag_cfg"))
+        ref_cfg = float(raw_ref_cfg) if raw_ref_cfg is not None else 1.4
+        inst_cfg = float(raw_inst_cfg) if raw_inst_cfg is not None else 2.0
+        tag_cfg = float(raw_tag_cfg) if raw_tag_cfg is not None else 1.5
         raw_max = body.get("max_new_tokens") or extra.get("max_new_tokens")
         max_new = int(raw_max) if raw_max is not None else None
         raw_seed = body.get("seed", extra.get("seed"))
@@ -2225,6 +2417,8 @@ class Zonos3SmallRunner:
             voices=voices,
             instructions=instructions,
             pauses=pauses,
+            language=str(body.get("language") or extra.get("language") or ""),
+            history=body.get("history", extra.get("history")),
             max_new_tokens=max_new,
             temperature=temperature,
             top_p=top_p,
@@ -2252,17 +2446,9 @@ class Zonos3SmallRunner:
             results: list[dict[str, Any]] = []
             for item in body["items"]:
                 try:
-                    desc = str(item.get("description") or item.get("instructions") or "").strip()
-                    txt = str(item.get("text") or item.get("input") or "").strip()
-                    samples = self.synthesize_wav_samples(
-                        text=txt,
-                        voices=[],
-                        instructions=desc,
-                        max_new_tokens=int(item["max_new_tokens"]) if item.get("max_new_tokens") else None,
-                        seed=int(item["seed"]) if item.get("seed") is not None else None,
-                        cancel_event=cancel_event,
-                    )
-                    wav_b = encode_pcm16_wav(samples, self.codec_decoder.sample_rate) if samples.size > 0 else b""
+                    options = {**body, **item}
+                    options.pop("items", None)
+                    wav_b = self.design_voice_http(body=options, cancel_event=cancel_event)
                     results.append(
                         {
                             "audio_base64": base64.b64encode(wav_b).decode("ascii") if wav_b else "",
@@ -2279,12 +2465,15 @@ class Zonos3SmallRunner:
             text=txt,
             voices=[],
             instructions=desc,
+            pauses=bool(body.get("pauses", True)),
+            language=str(body.get("language") or ""),
+            tag_cfg=float(body["tag_cfg"]) if body.get("tag_cfg") is not None else 1.5,
             max_new_tokens=int(body["max_new_tokens"]) if body.get("max_new_tokens") else None,
             temperature=float(body.get("temperature", 0.75)),
-            top_p=float(body.get("top_p", 0.69)),
+            top_p=float(body.get("top_p", 0.5)),
             top_k=int(body.get("top_k", 80)),
             repetition_penalty=float(body.get("repetition_penalty", 2.4)),
-            instruction_cfg=float(body.get("instruction_cfg", 1.0) or 1.0),
+            instruction_cfg=float(body["instruction_cfg"]) if body.get("instruction_cfg") is not None else 2.0,
             seed=int(body["seed"]) if body.get("seed") is not None else None,
             cancel_event=cancel_event,
         )

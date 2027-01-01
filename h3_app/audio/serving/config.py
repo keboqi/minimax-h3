@@ -11,6 +11,7 @@ import sys
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_app.serve import DEFAULT_H3_SERVE_PORT
+from h3_gpu import gpu_profile
 
 BACKEND_ZONOS3_SERVE = "zonos3_serve"
 BACKEND_REMOTE = "remote"
@@ -25,8 +26,8 @@ PRECISION_Q8 = "q8"
 PRECISION_BF16 = "bf16"
 PRECISIONS = (PRECISION_NVFP4, PRECISION_Q8, PRECISION_BF16)
 PRECISION_CHOICES = (
-    ("NVFP4 (default · ~38 GB disk / ~40 GiB weights · 1× GPU)", PRECISION_NVFP4),
-    ("Q8 / INT8 (~66 GiB VRAM · 1× GPU, near-BF16)", PRECISION_Q8),
+    ("NVFP4 (~38 GB disk / ~40 GiB weights · 1× GPU)", PRECISION_NVFP4),
+    ("Q8 / INT8 (official default · ~66 GiB VRAM · 1× GPU, near-BF16)", PRECISION_Q8),
     ("BF16 (~121 GiB VRAM · H200 / B200 / B300)", PRECISION_BF16),
 )
 
@@ -108,7 +109,7 @@ def is_hopper_gpu(*, refresh: bool = False) -> bool:
     return detect_gpu_compute_cap(refresh=refresh) == (9, 0)
 
 
-def recommended_local_backend(precision: str = PRECISION_NVFP4, devices: str = "0") -> str:
+def recommended_local_backend(precision: str = PRECISION_Q8, devices: str = "0") -> str:
     del precision, devices
     if not sys.platform.startswith("linux"):
         return BACKEND_REMOTE
@@ -118,7 +119,7 @@ def recommended_local_backend(precision: str = PRECISION_NVFP4, devices: str = "
 @dataclass(frozen=True)
 class Zonos3ServingSettings:
     backend: str = BACKEND_ZONOS3_SERVE
-    precision: str = PRECISION_NVFP4
+    precision: str = PRECISION_Q8
     url: str = ""
     port: int = DEFAULT_ZONOS3_PORT
     api_key: str = ""
@@ -173,7 +174,7 @@ def _normalize_backend(raw: str | None, *, has_url: bool = False) -> str:
 
 def _normalize_precision(raw: str | None) -> str:
     value = str(raw or "").strip().lower()
-    return value if value in PRECISIONS else PRECISION_NVFP4
+    return value if value in PRECISIONS else PRECISION_Q8
 
 
 def _clamp_int(raw: object, default: int, lo: int, hi: int) -> int:
@@ -187,7 +188,8 @@ def default_zonos3_settings() -> Zonos3ServingSettings:
     env = os.environ
     url = str(env.get("H3_ZONOS3_URL") or env.get("ZYPHRA_API_URL") or "").strip()
     api_key = str(env.get("H3_ZONOS3_API_KEY") or env.get("ZYPHRA_API_KEY") or "").strip()
-    precision = _normalize_precision(env.get("H3_ZONOS3_PRECISION") or PRECISION_NVFP4)
+    default_precision = PRECISION_NVFP4 if gpu_profile() in {"l4", "l40s"} else PRECISION_Q8
+    precision = _normalize_precision(env.get("H3_ZONOS3_PRECISION") or default_precision)
     devices = str(env.get("H3_ZONOS3_DEVICES") or "0").strip() or "0"
     default_backend = BACKEND_REMOTE if url else BACKEND_ZONOS3_SERVE
     return Zonos3ServingSettings(

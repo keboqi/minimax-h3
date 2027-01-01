@@ -96,6 +96,7 @@ class Take:
     wav: bytes = b""  # the server's response, saved for reuse
     line_bounds: list[tuple[int, int]] | None = None  # tidied audio at take.rate
     line_words: list[list[tuple[str, float, float]]] | None = None  # each line's words, seconds in the tidied take
+    preserve_waveform: bool = False
     alignment_scale: float = 1.0  # effect-only time scaling, after inserted holds
     alignment_holds: list[tuple[float, float]] = field(default_factory=list)
 
@@ -560,11 +561,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         shared_s2pro_server,
     )
     from h3_app.audio.tts import ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_ZONOS3, normalize_speech_engine
-    from h3_app.audio.zonos3_script import (
-        adapt_drama3_text_for_zonos3,
-        has_zonos3_pause_tags,
-        zonos3_line_instructions,
-    )
+    from h3_app.audio.zonos3_script import adapt_drama3_text_for_zonos3
 
     resolved_tts_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
     using_zonos3 = resolved_tts_engine == ENGINE_ZONOS3
@@ -688,7 +685,6 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             return sampling
         from h3_app.audio.serving import zonos3_sampling_params
 
-        synth_text = chunk_synth_text(chunk)
         return zonos3_sampling_params(
             uses_vllm_omni=bool(getattr(server, "uses_vllm_omni", False)),
             temperature=float(request.temperature),
@@ -699,7 +695,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             reference_cfg=zonos3_ref_cfg,
             instruction_cfg=zonos3_inst_cfg,
             tag_cfg=zonos3_tag_cfg,
-            pauses=has_zonos3_pause_tags(synth_text),
+            pauses=True,
         )
 
     def budget(chunk: Chunk) -> int:
@@ -881,6 +877,9 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                                                  f"({time.monotonic() - started:.0f}s)")
 
     ordered = [takes[chunk.index] for chunk in chunks]
+    if using_zonos3:
+        for take in ordered:
+            take.preserve_waveform = True
     alignment_notes = []
     # A take of several lines is aligned to cut them; word-by-word subtitles align every take,
     # saved ones too, so turning them on and remixing adds them without speaking again.

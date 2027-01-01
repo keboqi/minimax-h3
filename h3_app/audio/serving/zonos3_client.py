@@ -34,6 +34,7 @@ from requests.adapters import HTTPAdapter
 
 from h3_app.drama3.serving.server import SpeechRequestError
 from h3_app.errors import H3Error
+from h3_app.audio.zonos3_language import normalize_zonos3_language
 from h3_app.gpu_runtime import persist_caches
 from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
@@ -62,7 +63,7 @@ ZONOS3_AUDIO_RATE = 44100
 ZONOS3_FRAME_RATE = 15.0
 ZONOS3_TRANSCRIBE_WINDOW_SECONDS = 300.0
 ZONOS3_DEFAULT_TEMPERATURE = 0.75
-ZONOS3_DEFAULT_TOP_P = 0.69
+ZONOS3_DEFAULT_TOP_P = 0.5
 ZONOS3_DEFAULT_TOP_K = 80
 ZONOS3_DEFAULT_REPETITION_PENALTY = 2.4
 ZONOS3_STUDIO_INSTRUCTION = ""
@@ -85,42 +86,6 @@ EXPERT_FILE_BY_PRECISION: dict[str, str] = {
     "bf16": "lm_experts_bf16.safetensors",
     "nvfp4": "lm_experts_nvfp4.safetensors",
 }
-
-# Official 43 opt-in languages supported by `zyphra_textnorm` (`zonos3/textnorm.py`)
-_ZONOS3_TEXTNORM_CODES: frozenset[str] = frozenset({
-    "ar", "bg", "bn", "cs", "da", "de", "el", "en", "es", "fi", "fr", "gu", "he", "hi", "hu",
-    "id", "it", "ja", "ka", "kn", "ko", "ml", "mr", "ms", "nb", "nl", "or", "pa", "pl", "pt",
-    "ro", "ru", "sk", "sv", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "zh",
-})
-_ZONOS3_TEXTNORM_NAMES: dict[str, str] = {
-    "english": "en", "german": "de", "spanish": "es", "french": "fr", "italian": "it",
-    "portuguese": "pt", "japanese": "ja", "chinese": "zh", "mandarin": "zh", "mandarin chinese": "zh",
-    "simplified chinese": "zh", "traditional chinese": "zh", "简体中文": "zh", "中文": "zh",
-    "korean": "ko", "dutch": "nl", "polish": "pl", "turkish": "tr", "ukrainian": "uk",
-    "czech": "cs", "danish": "da", "finnish": "fi", "greek": "el", "norwegian": "nb",
-    "bokmål": "nb", "norwegian bokmål": "nb", "no": "nb", "romanian": "ro", "slovak": "sk",
-    "bulgarian": "bg", "hebrew": "he", "thai": "th", "tagalog": "tl", "filipino": "tl", "fil": "tl",
-    "malay": "ms", "georgian": "ka", "tamil": "ta", "gujarati": "gu", "kannada": "kn",
-    "malayalam": "ml", "punjabi": "pa", "odia": "or", "oriya": "or", "russian": "ru",
-    "swedish": "sv", "hungarian": "hu", "arabic": "ar", "vietnamese": "vi", "indonesian": "id",
-    "hindi": "hi", "bengali": "bn", "telugu": "te", "marathi": "mr", "urdu": "ur",
-}
-
-
-def normalize_zonos3_language(language: str | None) -> str:
-    """Normalize a language name or BCP-47 tag into one of `zyphra_textnorm`'s 43 codes (or `""`)."""
-    if language is None:
-        return ""
-    key = " ".join(str(language).strip().lower().replace("_", "-").split())
-    if not key or key == "auto":
-        return ""
-    mapped = _ZONOS3_TEXTNORM_NAMES.get(key)
-    if mapped:
-        return mapped
-    base = key.split("-", 1)[0]
-    mapped_base = _ZONOS3_TEXTNORM_NAMES.get(base, base)
-    return mapped_base if mapped_base in _ZONOS3_TEXTNORM_CODES else ""
-
 
 def ensure_zonos3_studio_instruction(description: str) -> str:
     """Return a Voice Design description with normalized whitespace, strictly as written."""
@@ -180,7 +145,7 @@ def zonos3_sampling_params(
     reference_cfg: float = 1.0,
     instruction_cfg: float = 1.0,
     tag_cfg: float = 1.0,
-    pauses: bool = False,
+    pauses: bool = True,
 ) -> dict[str, Any]:
     """Build normalized ZONOS3-Small sampling parameters for unified `h3-serve` or remote endpoints."""
     del uses_vllm_omni
@@ -213,8 +178,7 @@ def zonos3_sampling_params(
     norm_lang = normalize_zonos3_language(language)
     if norm_lang:
         params["language"] = norm_lang
-    if pauses:
-        params["pauses"] = True
+    params["pauses"] = pauses
     return params
 
 
@@ -245,7 +209,7 @@ def _hf_hub_dirs() -> list[Path]:
     return deduped
 
 
-def is_complete_native_dir(folder: Path, precision: str = "nvfp4") -> bool:
+def is_complete_native_dir(folder: Path, precision: str = "q8") -> bool:
     """True when ``folder`` holds all required native `zonos3/` safetensors & configs for ``precision``."""
     exp = EXPERT_FILE_BY_PRECISION.get(precision)
     if not exp or not folder.is_dir():
@@ -265,7 +229,7 @@ def is_complete_native_dir(folder: Path, precision: str = "nvfp4") -> bool:
 
 def resolve_cached_native_dir(
     artifact: str | Path,
-    precision: str = "nvfp4",
+    precision: str = "q8",
     revision: str | None = None,
     *,
     extra_roots: tuple[Path, ...] = (),
@@ -333,7 +297,7 @@ def resolve_cached_native_dir(
 def ensure_zonos3_native_weights_local(
     runtime,
     artifact_or_path: str,
-    precision: str = "nvfp4",
+    precision: str = "q8",
     *,
     hf_token: str | None = None,
     progress: Callable[[str], None] = lambda _msg: None,
@@ -347,9 +311,9 @@ def ensure_zonos3_native_weights_local(
     raw = str(artifact_or_path or ZONOS3_HF_REPO).strip() or ZONOS3_HF_REPO
     if raw.lower() == ZONOS3_HF_REPO.lower():
         raw = ZONOS3_HF_REPO
-    prec = str(precision or "nvfp4").strip().lower()
+    prec = str(precision or "q8").strip().lower()
     if prec not in {"nvfp4", "q8", "bf16"}:
-        prec = "nvfp4"
+        prec = "q8"
 
     root = zonos3_models_root(runtime)
     cached_hub = resolve_cached_native_dir(raw, prec, extra_roots=(root,), allow_stale=True)
@@ -478,17 +442,17 @@ class Zonos3Server:
         return headers
 
     def stage_reference(self, path: str | Path) -> Path:
-        """Stage a reference voice clip as a clean `[1.05 s, 30.0 s]` WAV."""
+        """Stage a reference voice clip as a WAV, retaining up to 240 seconds of audio."""
         src = Path(path)
         if not src.is_file():
             raise H3Error(f"Reference audio clip not found: {src}")
         digest = hashlib.sha256(src.read_bytes()).hexdigest()[:20]
         is_wav = src.suffix.lower() == ".wav"
         dur = self._probe_audio_duration(src) if is_wav else 0.0
-        dest = self.media_dir / f"{digest}.wav"
+        dest = self.media_dir / f"ref240_{digest}.wav"
         if dest.is_file():
             return dest
-        if is_wav and 1.05 <= dur <= 30.0:
+        if is_wav and 1.0 <= dur <= 240.0:
             shutil.copyfile(src, dest)
             return dest
         try:
@@ -497,13 +461,11 @@ class Zonos3Server:
 
             samples = audio_pcm.load_audio_file(src, ZONOS3_AUDIO_RATE, stereo=False)
             if samples.size > 0:
-                max_samples = int(30.0 * ZONOS3_AUDIO_RATE)
+                max_samples = 240 * ZONOS3_AUDIO_RATE
                 min_samples = int(1.05 * ZONOS3_AUDIO_RATE)
                 if len(samples) > max_samples:
-                    samples = audio_pcm.apply_edge_fade(
-                        samples[:max_samples], ZONOS3_AUDIO_RATE, 0.015, head=False, tail=True
-                    )
-                elif len(samples) < min_samples:
+                    samples = samples[:max_samples]
+                elif len(samples) < ZONOS3_AUDIO_RATE:
                     pad_total = min_samples - len(samples)
                     pad_head = min(int(0.10 * ZONOS3_AUDIO_RATE), pad_total // 2)
                     pad_tail = pad_total - pad_head
@@ -719,7 +681,7 @@ class Zonos3Server:
         from h3_app.audio.zonos3_script import has_zonos3_pause_tags, prepare_zonos3_speech_text
 
         language = normalize_zonos3_language(sampling.get("language"))
-        raw_pauses = bool(sampling.get("pauses"))
+        raw_pauses = bool(sampling.get("pauses", True))
         cleaned_input = prepare_zonos3_speech_text(
             str(text),
             language_code=language,
@@ -747,19 +709,11 @@ class Zonos3Server:
             body["instructions"] = instructions
         if language:
             body["language"] = language
-        if effective_pauses:
-            body["pauses"] = True
-        max_cfg_twins = 3 if self.settings.is_remote else max(0, int(self.max_workers) - 1)
-        added_twins = 0
+        body["pauses"] = effective_pauses
         for cfg_key in ("reference_cfg", "instruction_cfg", "tag_cfg"):
-            if added_twins >= max_cfg_twins:
-                break
-            val = sampling.get(cfg_key)
-            if val is not None:
-                fval = float(val)
-                if fval > 1.0:
-                    body[cfg_key] = max(1.0, min(5.0, fval))
-                    added_twins += 1
+            val = float(sampling.get(cfg_key) or 1.0)
+            if val > 1.0:
+                body[cfg_key] = min(5.0, val)
         if reference is not None:
             voice_name = self.register_voice(reference, str(transcript or ""))
             if voice_name:

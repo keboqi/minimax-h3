@@ -137,7 +137,7 @@ def test_native_design_rejects_persistent_silence(monkeypatch, native_design_ser
         rt, guidance_scale=2.0, free_gpu=lambda: None)
     result, = [u for u in updates if isinstance(u, voice_design.DesignResult)]
     assert len(calls) == 2
-    assert calls[0]["instruction_cfg"] == 2.0 and "instruction_cfg" not in calls[1]
+    assert calls[0]["instruction_cfg"] == calls[1]["instruction_cfg"] == 2.0
     assert not result.audio and "no speech" in result.error and "0.07s" in result.error
     assert not list(rt.output_dir.rglob("*.wav"))
 
@@ -200,7 +200,7 @@ def test_remote_zonos3_serve_syncs_model_id_and_retries_unreferenced_tts(tmp_pat
     assert len(calls) == 2
     assert calls[0]["model"] == "zyphra/ZONOS3-Small"
     assert calls[0]["instructions"] == calls[1]["instructions"] == "Whispering, close to the mic asmr speaker."
-    assert calls[0]["instruction_cfg"] == 2.0 and "instruction_cfg" not in calls[1]
+    assert calls[0]["instruction_cfg"] == calls[1]["instruction_cfg"] == 2.0
     assert calls[0]["seed"] == 17 and calls[1]["seed"] == ((17 + 7919) & 0x7FFFFFFF)
 
 
@@ -397,7 +397,7 @@ def test_native_is_the_configured_default_and_normalizes_legacy_backends(monkeyp
     cfg = config.default_zonos3_settings()
     assert (cfg.backend, cfg.precision, cfg.native_artifact) == (
         BACKEND_ZONOS3_SERVE,
-        PRECISION_NVFP4,
+        PRECISION_Q8,
         "Zyphra/ZONOS3-Small",
     )
     for legacy in ("vllm_omni", "sglang_omni"):
@@ -600,7 +600,7 @@ def test_zonos3_h3_serve_payload_top_level_budget_and_sampling_defaults(tmp_path
     assert payload["instructions"] == "沉稳老练的探险队长男声"
     assert (payload["temperature"], payload["top_p"], payload["top_k"], payload["repetition_penalty"]) == (
         0.75,
-        0.69,
+        0.5,
         80,
         2.4,
     )
@@ -626,10 +626,10 @@ def test_zonos3_official_sampling_presets_and_studio_instruction():
 
     for raw_t in (0.7, 1.0, 2.0):
         z = zonos3_sampling_params(uses_vllm_omni=False, temperature=raw_t, top_p=1.0, top_k=30, cloned=True, map_preset=True)
-        assert (z["temperature"], z["top_p"], z["top_k"], z["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
+        assert (z["temperature"], z["top_p"], z["top_k"], z["repetition_penalty"]) == (0.75, 0.5, 80, 2.4)
 
-    direct_z = zonos3_sampling_params(uses_vllm_omni=False, temperature=0.75, top_p=0.69, top_k=80, cloned=True, map_preset=False)
-    assert (direct_z["temperature"], direct_z["top_p"], direct_z["top_k"], direct_z["repetition_penalty"]) == (0.75, 0.69, 80, 2.4)
+    direct_z = zonos3_sampling_params(uses_vllm_omni=False, temperature=0.75, top_p=0.5, top_k=80, cloned=True, map_preset=False)
+    assert (direct_z["temperature"], direct_z["top_p"], direct_z["top_k"], direct_z["repetition_penalty"]) == (0.75, 0.5, 80, 2.4)
 
     bare = "Warm middle-aged male narrator, calm cadence"
     assert ensure_zonos3_studio_instruction(bare) == bare
@@ -1555,7 +1555,7 @@ def test_zonos3_h3_serve_end_to_end_across_voice_design_clone_and_transcribe(
     staged_tiny = srv_stage.stage_reference(tiny_ref)
     staged_huge = srv_stage.stage_reference(huge_ref)
     assert 1.04 <= srv_stage._probe_audio_duration(staged_tiny) <= 1.10
-    assert 29.9 <= srv_stage._probe_audio_duration(staged_huge) <= 30.05
+    assert staged_huge.read_bytes() == huge_ref.read_bytes()
 
     t_good = np.linspace(0.0, 3.6, int(rate * 3.6), endpoint=False, dtype=np.float32)
     good_wave = (0.24 * np.sin(2.0 * np.pi * 210.0 * t_good)).astype(np.float32)
@@ -1945,7 +1945,7 @@ def test_voice_design_auto_edge_trim_over_background_noise_and_optional_voice_is
     preview_short = "We checked the harbour tide log twice this morning."
     desc_short = "A female voice: clear mezzo-soprano, natural pace."
 
-    # Default (`isolate_voice=False`): auto-trims edges, does NOT invoke Voice Isolator
+    # Default (`isolate_voice=False`): preserves the generated take, does NOT invoke Voice Isolator
     cands_default = audio_vd.design_voice_candidates(
         desc_short,
         preview_short,
@@ -1957,7 +1957,7 @@ def test_voice_design_auto_edge_trim_over_background_noise_and_optional_voice_is
     )
     assert len(isolate_calls) == 0
     default_wave = pcm.load_audio_file(cands_default[0].audio_path, rate, stereo=False)
-    assert 2.15 <= (len(default_wave) / rate) <= 2.55
+    np.testing.assert_allclose(default_wave, raw_noisy, atol=1e-4)
 
     # Explicit (`isolate_voice=True`) in Audio Studio: runs batched Voice Isolator v1.5 + re-trims + levels to -18 dB
     cands_clean = audio_vd.design_voice_candidates(
@@ -2034,7 +2034,7 @@ def test_short_clone_trims_extra_voice_in_saved_wav(
     assert np.max(np.abs(samples[int(0.47 * sr):])) < 0.001
 
 
-def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_and_preserves_explicit_pause_tags(
+def test_zonos3_preserves_generated_audio_with_or_without_explicit_pauses(
     tmp_path: Path, monkeypatch, native_design_server
 ) -> None:
     """Clone Voice in `/audio/#tts`, Soundstage, and Dubbing trims noisy leading/trailing dead air while preserving explicit `[pause:x]` tags."""
@@ -2076,8 +2076,6 @@ def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_a
     raw_bytes = pcm.encode_wav(raw, rate)
     monkeypatch.setattr(server, "speech", lambda _payload: raw_bytes)
 
-    # 1. `/audio/#tts` Clone Voice WITHOUT explicit `[pause:x]`:
-    #    auto-trims 1.25s leading hiss+click AND 1.65s trailing hiss, AND shortens 1.60s accidental gap -> 0.50s (~2.46s total)
     res_plain = audio_tts.synthesize_single_speech(
         "Hold the lantern steady, the fog is rolling past the pier.",
         rt,
@@ -2087,10 +2085,8 @@ def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_a
         free_gpu=lambda: None,
     )
     assert res_plain.audio_path.is_file()
-    assert 2.25 <= res_plain.duration_seconds <= 2.75, f"Expected ~2.46s trimmed clip, got {res_plain.duration_seconds}s"
+    assert res_plain.duration_seconds == pytest.approx(len(raw) / rate)
 
-    # 2. `/audio/#tts` Clone Voice WITH explicit `[pause:1.6]`:
-    #    still auto-trims 1.25s leading hiss+click AND 1.65s trailing hiss, while PRESERVING the intentional 1.60s mid-line pause (~3.56s total)
     res_paused = audio_tts.synthesize_single_speech(
         "Hold the lantern steady. [pause:1.6] The fog is rolling past the pier.",
         rt,
@@ -2100,9 +2096,9 @@ def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_a
         free_gpu=lambda: None,
     )
     assert res_paused.audio_path.is_file()
-    assert 3.30 <= res_paused.duration_seconds <= 3.85, f"Expected ~3.56s with preserved [pause:1.6], got {res_paused.duration_seconds}s"
+    assert res_paused.duration_seconds == pytest.approx(len(raw) / rate)
 
-    # 3. Soundstage `tidied_take_samples` matches the exact same edge-trim + explicit `[pause:x]` preservation
+    # Other renderers keep the existing trim behavior.
     take_plain = SimpleNamespace(samples=raw, rate=rate, chunk=SimpleNamespace(text="Hold the lantern steady."))
     take_paused = SimpleNamespace(
         samples=raw, rate=rate, chunk=SimpleNamespace(text="Hold the lantern steady. [pause:1.6] Move now.")
@@ -2111,6 +2107,8 @@ def test_clone_voice_auto_trims_leading_trailing_silence_over_background_noise_a
     ss_paused_dur = len(ss_renderer.tidied_take_samples(take_paused)) / float(rate)
     assert 2.25 <= ss_plain_dur <= 2.75
     assert 3.30 <= ss_paused_dur <= 3.85
+    take_zonos = SimpleNamespace(samples=raw, rate=rate, preserve_waveform=True)
+    assert ss_renderer.tidied_take_samples(take_zonos) is raw
 
 
 def test_zonos3_native_cached_snapshot_resolution_and_bulk_windowing(tmp_path: Path, monkeypatch):
@@ -2144,7 +2142,7 @@ def test_zonos3_native_cached_snapshot_resolution_and_bulk_windowing(tmp_path: P
 
     (repo_dir / "refs" / "main").write_text("incomplete", encoding="utf-8")
     assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small") is None
-    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", allow_stale=True) == resolved
+    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4", allow_stale=True) == resolved
 
     entries = [
         (1024, 4096, "t0"),

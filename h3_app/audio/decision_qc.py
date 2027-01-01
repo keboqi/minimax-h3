@@ -25,9 +25,9 @@ COMPACT_THRESHOLD_BYTES = 150 * 1024
 
 VOICE_MATCH_LEVELS = (
     "Wrong voice: mismatches requested gender, age, register, or sounds completely off-brief.",
-    "Weak match: barely resembles the requested vocal timbre, energy, or studio character.",
+    "Weak match: barely resembles the requested vocal timbre, energy, or character.",
     "Partial match: right gender and rough register, but tone or pacing drifts from the brief.",
-    "Good match: clearly matches the requested pitch, warmth, rhythm, and studio presence.",
+    "Good match: clearly matches the requested pitch, warmth, rhythm, and delivery.",
     "Spot-on match: nails gender, age, timbre, articulation, and baseline temperament.",
 )
 
@@ -35,8 +35,8 @@ VOICE_SPEECH_LEVELS = (
     "Unusable audio: garbled words, cut-off speech, heavy noise, background music, or silence.",
     "Weak speech: noticeable mispronunciations, robotic artifacts, or distracting static.",
     "Acceptable speech: intelligible, with mild unnatural cadence or subtle acoustic roughness.",
-    "Natural studio speech: clear pronunciation, steady rhythm, and expressive delivery.",
-    "Crisp broadcast speech: indistinguishable from a studio recording of the target script.",
+    "Natural speech with clear pronunciation and believable phrasing.",
+    "Convincing, effortless performance that fits the requested delivery throughout.",
 )
 
 SFX_MATCH_LEVELS = (
@@ -271,11 +271,9 @@ def pick_best_voice_candidate(
             tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-audio-vd-")))
             raw_items: list[Any] = [
                 decisions.text(
-                    "Voice Design audition: evaluate dry, close-miked, full-bandwidth studio voice reference candidates.\n"
-                    "IMPORTANT: Every reference MUST be clean, direct, unfiltered, full-bandwidth close-mic studio speech "
-                    "with steady vocal projection across the entire clip. Reject muffled, narrow-band, radio/telephone-"
-                    "filtered, reverberant, noisy, or fading-volume takes even if the character role is a dispatch officer, "
-                    "sailor, or AI (spatial and device effects are applied later in mixing).\n"
+                    "Choose the take that sounds most like the requested speaker saying the preview naturally. "
+                    "Respect deliberate vocal texture, changes in volume, accent and pacing. "
+                    "Listen for missing words, extra voices, clipping or unintended background sound.\n"
                     f"Target voice description: {description[:800]}\n"
                     + (f"Preview text spoken: {preview_text[:500]}\n" if preview_text else "")
                     + (f"Target language: {language}\n" if language and language.lower() != "auto" else "")
@@ -295,19 +293,19 @@ def pick_best_voice_candidate(
                 )
                 _delivery_questions(questions, i, f"Candidate {i}", reference=False, script=preview_text)
                 questions[f"speech_{i}"] = decisions.score(
-                    f"How clear, crisp, full-bandwidth, steady-volume, and artifact-free is Candidate {i}'s studio delivery?",
+                    f"How natural and intelligible is Candidate {i} for the requested delivery?",
                     VOICE_SPEECH_LEVELS,
                 )
                 questions[f"clean_{i}"] = decisions.yes_no(
-                    f"Is Candidate {i} crisp, unfiltered, close-miked dry studio speech in the target language with steady volume and no muffled/radio filtering, noise, music, reverb, garbling, or cutoff?",
-                    yes="Crisp full-bandwidth dry studio speech with steady volume matching language and text.",
-                    no="Muffled, narrow-band/radio-filtered, fluctuating volume, noisy, reverberant, garbled, or contains music/cutoff.",
+                    f"Is Candidate {i} complete and free of distracting, unintended artifacts?",
+                    yes="The performance is usable as requested.",
+                    no="Speech is cut off, garbled or obscured by unintended noise or effects.",
                 )
-                choice_opts[f"candidate_{i}"] = f"Candidate {i} is the clearest, steadiest studio reference and best match."
+                choice_opts[f"candidate_{i}"] = f"Candidate {i} best fits the brief and reads the preview accurately."
 
             if len(valid) > 1:
                 questions["best"] = decisions.choice(
-                    "Which candidate is the overall best studio voice reference?",
+                    "Which candidate best fits the requested voice?",
                     choice_opts,
                 )
 
@@ -536,7 +534,7 @@ def evaluate_cast_slots(slots, *, voice):
               "Use these levels from 1 to 5 for each score."]
     if voice:
         header.extend([
-            "Require dry close-miked studio speech with steady volume, even for characters using a radio.",
+            "Follow the voice brief. Distinguish deliberate delivery and recording style from unintended artifacts.",
             "Judge identity throughout each take independently of emotion. Each speaker may sound different.",
             "Transcribe by ear and check names, numbers, omissions and additions against the preview. "
             "Ignore punctuation and unspoken stage directions.",

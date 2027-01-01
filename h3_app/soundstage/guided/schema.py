@@ -27,8 +27,6 @@ MAX_REACTION_WIDE = 6
 _CONTROL_RE = re.compile(r"[\[\]<>{}|]")
 _WIDE_RE = re.compile(r"[^\x00-\x7f]")
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
-_SEX_RE = re.compile(r"^\s*an? (?:(?:young |old |elderly |middle-aged )?(?:fe)?male|girl's|boy's|androgynous|woman's|man's)"
-                     r"\b", re.IGNORECASE)
 
 
 class StageError(ValueError):
@@ -369,16 +367,15 @@ def parse_voices(reply: str, names: list[str]) -> dict[str, tuple[str, str]]:
         match = next((wanted for wanted in names if canonical(wanted).casefold() == name.casefold()), None)
         if match is None:
             continue
-        if not _SEX_RE.match(description) or len(description) > 2000:
-            problems.append(f"{match}: description must start with \"A female voice\", \"A male voice\", "
-                            "\"A girl's voice\", \"A boy's voice\" or \"An androgynous voice\"")
+        if not description or len(description) > 2000:
+            problems.append(f"{match}: description must be 1–2000 characters")
         elif not preview or len(preview) > 1000 or _CONTROL_RE.search(preview):
             problems.append(f"{match}: preview_text must be 1–1000 characters of plain spoken words")
         elif _CJK_RE.search(preview) and len(_CJK_RE.findall(preview)) < 25:
             problems.append(f"{match}: preview_text is too short ({len(_CJK_RE.findall(preview))} characters); "
-                            "write 2–4 complete calm sentences (50–90 Chinese characters)")
+                            "write 2–4 complete natural sentences (50–90 Chinese characters)")
         elif not _CJK_RE.search(preview) and len(re.findall(r"\w+(?:['’’-]\w+)*", preview)) < 20:
-            problems.append(f"{match}: preview_text is too short; write 2–4 complete calm sentences, "
+            problems.append(f"{match}: preview_text is too short; write 2–4 complete natural sentences, "
                             "about 10–20 seconds aloud")
         else:
             voices[match] = (description, preview)

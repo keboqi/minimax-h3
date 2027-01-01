@@ -59,6 +59,8 @@ def tidied_take_samples(take) -> np.ndarray:
         return cached
     from h3_app.audio.zonos3_script import has_zonos3_pause_tags
 
+    if getattr(take, "preserve_waveform", False):
+        return take.samples
     chunk_text = getattr(getattr(take, "chunk", None), "text", "") or ""
     tidied = audio.tidy_take(
         take.samples,
@@ -361,7 +363,8 @@ def _render_speech(node: SpeechNode, ctx: RenderContext, spans: Spans | None) ->
         take = ctx.takes[chunk.index]
         tidied = tidied_take_samples(take)
         tidied = audio.resample_audio(tidied, take.rate, rate)
-        tidied = audio.condition_speech_take(tidied, rate)
+        if not getattr(take, "preserve_waveform", False):
+            tidied = audio.condition_speech_take(tidied, rate)
         gain = ctx.gains.get(chunk.speaker, 1.0)
         if gain != 1.0:
             tidied = (tidied * np.float32(gain)).astype(np.float32, copy=False)

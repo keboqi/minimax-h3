@@ -711,11 +711,9 @@ def design_voice_candidates(
             for spoken in batch:
                 idx = int(spoken.key)
                 if spoken.samples.size > 0 and not spoken.problem:
-                    pre_norm = trim_designed_voice_samples(spoken.samples, spoken.rate)
-                    conditioned = condition_designed_voice_samples(pre_norm, spoken.rate)
                     target = out_dir / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
-                    pcm.write_wav(conditioned, spoken.rate, target)
-                    waveforms_z[idx] = (pre_norm, spoken.rate)
+                    pcm.write_wav(spoken.samples, spoken.rate, target)
+                    waveforms_z[idx] = (spoken.samples, spoken.rate)
                     results_z[idx] = VoiceDesignCandidate(target, clean_preview, seeds[idx], ENGINE_ZONOS3)
                 else:
                     results_z[idx] = VoiceDesignCandidate(

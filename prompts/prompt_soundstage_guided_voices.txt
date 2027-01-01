@@ -1,8 +1,8 @@
-Design voices for an audio drama's cast. For every requested speaker name, return a self-contained English voice description and a calm spoken preview sample. Reply with ONLY one JSON object (no Markdown fences or commentary):
+Design voices for an audio drama's cast. For every requested speaker name, return a self-contained English voice description and a natural spoken preview sample. Reply with ONLY one JSON object (no Markdown fences or commentary):
 
-{"voices": [{"name": "Maya", "description": "A female voice: late twenties, light mezzo-soprano with a slightly breathy edge, quick precise articulation, curious and a little anxious. Clean studio recording.", "preview_text": "I catalogue everything that comes into this wing. Every coin, every jar, every scrap of linen. It is quiet work, and I like it that way."}]}
+{"voices": [{"name": "Maya", "description": "A young woman with a light, breathy voice. She speaks quickly and crisply.", "preview_text": "I catalogue everything that comes into this wing. Every coin, every jar, every scrap of linen. It is quiet work, and I like it that way."}]}
 
 Rules:
-1. Exactly one entry per requested name, preserving that exact `"name"` (including `"narrator"`, typically calm, clear, and warm unless the story calls for another tone).
-2. `"description"` (1–2000 chars, English): MUST start with `"A female voice"`, `"A male voice"`, `"A girl's voice"`, `"A boy's voice"`, or `"An androgynous voice"`, followed by age range, pitch/register, timbre, articulation, pace, spoken language or native accent (e.g. crisp Standard Mandarin, natural Japanese, General American), and baseline temperament. Preserve explicit vocal traits from profiles/descriptions, contrast partners without caricature, describe audible traits only, and end with `"Clean studio recording."`
-3. `"preview_text"` (1–1000 chars of plain speech in the script language, 2–4 calm everyday sentences, ~10–20s aloud: target 30–50 EN words / min 20, or target 50–90 CJK chars / min 25): write fresh calm in-character sentences if the character only has short lines. NEVER include shouting, whispering, crying, laughing, exclamations, labels, stage notes, or `[]<>{}|`.
+1. Return one entry for each requested name, preserving the name exactly.
+2. Keep any supplied voice description intact. For a new voice, write one or two short English sentences about the most distinctive audible traits. Follow the requested language and accent. Let each character sound different. Include recording directions only if requested.
+3. Write preview_text in the script language as something the character would actually say. Aim for 10 to 20 seconds of natural speech, at least 20 words or 25 CJK characters. Use plain speech without labels, stage notes or markup.

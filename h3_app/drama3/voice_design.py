@@ -201,15 +201,7 @@ def generate_zonos3_references(
 
     folder = Path(runtime.output_dir) / "drama3_voices"
     folder.mkdir(parents=True, exist_ok=True)
-    shared_lang = ""
-    distinct_langs = {
-        normalize_zonos3_language(v[0])
-        for v in validated.values()
-        if normalize_zonos3_language(v[0])
-    }
-    if len(distinct_langs) == 1:
-        shared_lang = next(iter(distinct_langs))
-
+    line_languages = {key: normalize_zonos3_language(v[0]) for key, v in validated.items()}
     sampling = zonos3_sampling_params(
         uses_vllm_omni=bool(getattr(speaker.server, "uses_vllm_omni", False)),
         temperature=float(temperature),
@@ -217,7 +209,6 @@ def generate_zonos3_references(
         top_k=int(top_k),
         cloned=False,
         map_preset=True,
-        language=shared_lang,
         instruction_cfg=max(1.0, min(5.0, float(guidance_scale))),
     )
 
@@ -237,14 +228,14 @@ def generate_zonos3_references(
             voice_design=True,
             keep_going=True,
             line_instructions=line_instructions,
+            line_languages=line_languages,
         ):
             for spoken in batch:
                 done += 1
                 transcript = validated[spoken.key][4]
                 if spoken.samples.size > 0 and not spoken.problem:
-                    conditioned = audio_vd.condition_designed_voice_samples(spoken.samples, spoken.rate)
                     target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
-                    audio_pcm.write_wav(conditioned, spoken.rate, target)
+                    audio_pcm.write_wav(spoken.samples, spoken.rate, target)
                     if run_isolate:
                         pending_isolation.append((spoken.key, target, transcript))
                     else:
@@ -288,6 +279,7 @@ def generate_zonos3_references(
         voice_design=True,
         keep_going=True,
         line_instructions=cand_instructions,
+        line_languages={ck: line_languages[ck[0]] for ck in cand_instructions},
         line_seeds=cand_seeds,
     ):
         newly_finished = False
@@ -306,11 +298,9 @@ def generate_zonos3_references(
             for idx_pos, (orig_c_idx, sp) in enumerate(ordered):
                 seed_val = cand_seeds[(v_key, orig_c_idx)]
                 if sp.samples.size > 0 and not sp.problem:
-                    pre_norm = audio_vd.trim_designed_voice_samples(sp.samples, sp.rate)
-                    conditioned = audio_vd.condition_designed_voice_samples(pre_norm, sp.rate)
                     target = folder / f"Zonos3VoiceDesign_{uuid.uuid4().hex}.wav"
-                    audio_pcm.write_wav(conditioned, sp.rate, target)
-                    waves[idx_pos] = (pre_norm, sp.rate)
+                    audio_pcm.write_wav(sp.samples, sp.rate, target)
+                    waves[idx_pos] = (sp.samples, sp.rate)
                     cands.append(
                         audio_vd.VoiceDesignCandidate(target, transcript, seed_val, ENGINE_ZONOS3)
                     )

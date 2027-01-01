@@ -208,7 +208,7 @@ print(json.dumps(dict(
             self.assertEqual(data['moss_preset'], "Balanced" if b300 else "Fast")
             self.assertEqual(data['moss_model'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
             self.assertEqual(data['moss_text'], "BF16" if b300 else "INT8 ConvRot (recommended)")
-            self.assertEqual(data['zonos3_precision'], "nvfp4")
+            self.assertEqual(data['zonos3_precision'], "nvfp4" if l4 or l40s else "q8")
             self.assertEqual(data['qwen_preset'], "Normal" if b300 else "Fast")
             self.assertEqual(data['qwen_model'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
             expected_te_key = "text_encoder_bf16" if b300 else ("text_encoder_int8" if use_int8 else "text_encoder")

@@ -5,7 +5,7 @@ Reply with ONLY one JSON object (`{"lines": []}` if none need direction; never o
 
 Fields per directed line:
 - id: exact `TARGET` utterance ID (`"u2"`).
-- cue: 2–5 plain English words (always English regardless of script language; count strictly). Brief feeling plus vocal intent or addressee (`"to the child, gently"`, `"turning on him, accusing"`, `"trying to sound casual"`, `"hushed, urgent"`). Audible voice only—never silent business (`"looking up"`), bare single emotion words (`"sad"`), age/timbre, or meta-labels (`"narrator"`, `"narrative"`, `"narration"`, `"describing"`, `"description"`, `"reporting"`, `"transition"`, `"follow-up"`).
+- cue (optional) gives a brief audible direction in English, such as "whispering" or "trying to sound casual". Leave it out when the words already convey the feeling. Keep casting details, visual actions and labels out of cues.
 - stress (optional): exact short non-initial word/phrase copied verbatim from that line (MUST appear once after the opening word, with no `[]<>{}`, never splitting a `{pronunciation}` note).
 - tag (optional, shapes `stress`): `"emphasis"` (default), `"stress"`, `"slow"`, `"soft"`, `"whisper"`, `"forceful"`, or `"fast"`.
 - event (optional): sound at line end (omit on lines ending with `—`), only one of: laughs, laughing, chuckles, small laugh, sighs, gasps, shaky breath, coughs, clears throat, sniffs, scoffs, groans, exhales, inhales.

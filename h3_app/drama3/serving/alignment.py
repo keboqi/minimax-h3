@@ -108,7 +108,7 @@ def trim_trailing_voice_after_alignment(take, bounds, words, root=None):
     lo = round(float(last_end) * rate)
     new_wav = audio.encode_wav(trimmed, rate)
     new_samples, _ = audio.decode_wav(new_wav)
-    new_tidied = audio.tidy_take(
+    new_tidied = new_samples if getattr(take, "preserve_waveform", False) else audio.tidy_take(
         new_samples,
         rate,
         shorten_internal_pauses=not has_zonos3_pause_tags(text),

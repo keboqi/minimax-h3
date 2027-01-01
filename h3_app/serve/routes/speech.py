@@ -38,8 +38,16 @@ def register_speech_routes(app: FastAPI, ctx: GatewayContext) -> None:
         assert mid is not None
         kind = ctx.kind_of(mid)
 
+        refs = body.get("references")
+        if kind == "zonos3" and isinstance(refs, list):
+            # Registered voices are resolved by the leased runner, in the original order.
+            refs = [ref for ref in refs if not isinstance(ref, dict) or not ref.get("voice")]
+            refs = [
+                {**ref, "audio": ref.get("audio") or ref.get("ref_audio"), "text": ref.get("text") or ref.get("ref_text")}
+                if isinstance(ref, dict) else ref for ref in refs
+            ]
         parsed_refs, err_resp = ctx.parse_references_list(
-            body.get("references"),
+            refs,
             require_text=(kind == "drama3"),
         )
         if err_resp is not None:

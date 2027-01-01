@@ -416,7 +416,10 @@ def adapt_drama3_text_for_zonos3(raw_text: str, *, speaker_effects: Sequence[str
 
     cleaned = _SCOPED_OPEN_RE.sub(_replace_scoped_open, cleaned)
     cleaned = _SCOPED_CLOSE_RE.sub(_smart_gap, cleaned)
-    cleaned = _GENERIC_XML_RE.sub(_smart_gap, cleaned)
+    if "<" in cleaned:
+        from .zyphra.tags import normalize
+
+        cleaned = normalize(cleaned)
     cleaned = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", cleaned)
     cleaned = re.sub(
         r"(?<=[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef])[ \t]+(?=\[)",

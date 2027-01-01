@@ -411,8 +411,7 @@ def write_soundstage_guided(
             if slot.get("has_reference", ids[name] in referenced_ids):
                 preview = str(slot.get("preview_text") or "") or _reference_preview(
                     name, text, language, " ".join(u.text for u in utterances if u.speaker == name))
-                existing[name] = (saved[name] or "The existing reference defines the timbre; "
-                                  "use calm natural delivery.", preview)
+                existing[name] = (saved[name] or "The reference defines the voice.", preview)
                 continue
             required.append(name)
             lines = " / ".join(u.text for u in utterances if u.speaker == name)[:300]
@@ -429,6 +428,9 @@ def write_soundstage_guided(
             request = "\n".join(filter(None, [language, context_line, "Characters:", *listing[start:start + size]]))
             designed.update(calls.run(prompts["voices"], request,
                 lambda reply, selected=selected: parse_voices(reply, selected), "voice design"))
+        for name in required:
+            if saved[name]:
+                designed[name] = (saved[name], designed[name][1])
         return designed
 
     def batch_context(batch):

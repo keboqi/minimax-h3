@@ -116,6 +116,7 @@ class Zonos3LineSpeaker:
         voice_design: bool = False,
         keep_going: bool = False,
         line_instructions: dict[Any, str] | None = None,
+        line_languages: dict[Any, str] | None = None,
         line_seeds: dict[Any, int] | None = None,
     ) -> Iterator[list[SpokenLine]]:
         cfg_multiplier = 1 + sum(
@@ -131,6 +132,8 @@ class Zonos3LineSpeaker:
             key, raw_text, reference, transcript = item
             clean_text = adapt_drama3_text_for_zonos3(str(raw_text or ""))
             per_line_sampling = dict(sampling or {})
+            if line_languages is not None:
+                per_line_sampling["language"] = line_languages.get(key, "")
             if has_zonos3_pause_tags(clean_text):
                 per_line_sampling["pauses"] = True
             if line_seeds and key in line_seeds:
@@ -139,11 +142,10 @@ class Zonos3LineSpeaker:
                 per_line_sampling["instructions"] = line_instructions[key]
             # Voice design (no reference voice) on ZONOS3-Small can occasionally emit EOA early
             # on a given seed across both `zonos3-serve` and `vLLM-Omni`. Retry with a rotated
-            # seed (and without `instruction_cfg > 1`) while keeping `instructions` untouched.
+            # seed while preserving the requested instructions and guidance.
             retry = None
             if voice_design and per_line_sampling.get("instructions"):
                 retry = per_line_sampling.copy()
-                retry.pop("instruction_cfg", None)
                 if retry.get("seed") is not None:
                     retry["seed"] = (int(retry["seed"]) + 7919) & 0x7FFFFFFF
             try:
@@ -343,7 +345,7 @@ def synthesize_single_speech(
     instruction_cfg: float = 1.0,
     tag_cfg: float = 1.0,
     temperature: float = 0.75,
-    top_p: float = 0.69,
+    top_p: float = 0.5,
     top_k: int = 80,
     repetition_penalty: float = 2.4,
     seed: int = -1,
@@ -423,7 +425,7 @@ def synthesize_single_speech(
                 reference_cfg=float(reference_cfg),
                 instruction_cfg=float(instruction_cfg),
                 tag_cfg=float(tag_cfg),
-                pauses=has_zonos3_pause_tags(formatted_text),
+                pauses=True,
             )
         elif resolved_engine == ENGINE_S2_PRO:
             formatted_text = cleaned_input
@@ -468,11 +470,6 @@ def synthesize_single_speech(
         rate = 0
         for c_idx, chunk_text in enumerate(chunks_to_read):
             chunk_sampling = dict(sampling)
-            if resolved_engine == ENGINE_ZONOS3:
-                if has_zonos3_pause_tags(chunk_text):
-                    chunk_sampling["pauses"] = True
-                else:
-                    chunk_sampling.pop("pauses", None)
             spoken_result: SpokenLine | None = None
             for batch in speaker.speak(
                 [(f"single_{c_idx}", chunk_text, staged_ref, str(reference_transcript or ""))],
@@ -488,15 +485,11 @@ def synthesize_single_speech(
             rate = spoken_result.rate
             has_explicit_pause = has_zonos3_pause_tags(chunk_text)
             raw_chunk = np.asarray(spoken_result.samples, dtype=np.float32)
-            tidied_chunk = pcm.tidy_take(
-                raw_chunk,
-                rate,
-                shorten_internal_pauses=not has_explicit_pause,
-            )
-            conditioned_chunk = pcm.condition_speech_take(
-                tidied_chunk if tidied_chunk.size > 0 else raw_chunk,
-                rate,
-            )
+            if resolved_engine == ENGINE_ZONOS3:
+                conditioned_chunk = raw_chunk
+            else:
+                tidied = pcm.tidy_take(raw_chunk, rate, shorten_internal_pauses=not has_explicit_pause)
+                conditioned_chunk = pcm.condition_speech_take(tidied if tidied.size else raw_chunk, rate)
             if chunk_waves and rate > 0:
                 # Official Zyphra Studio `speak.ts` `READ_GAP_S = 0.3` between chunks
                 chunk_waves.append(np.zeros(int(round(0.3 * rate)), dtype=np.float32))

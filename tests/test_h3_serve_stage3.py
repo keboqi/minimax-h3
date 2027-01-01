@@ -602,6 +602,57 @@ def _build_synthetic_fish_checkpoint(root: Path, *, is_atd: bool = False) -> Pat
 
 
 class H3ServeStage3Tests(unittest.TestCase):
+    def test_zonos3_dialogue_continues_each_cfg_stream_and_decodes_once(self):
+        from unittest.mock import patch
+        from h3_app.serve.models.zonos3 import RegisteredVoice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, _ = _build_synthetic_zonos3_checkpoint(Path(tmp))
+            runner = Zonos3SmallRunner.load(
+                folder, device="cpu", max_streams=4, max_seq_len=256, start_worker=False,
+                encode_bpe_fn=_fake_zonos_bpe_encode, decode_bpe_fn=_fake_zonos_bpe_decode,
+            )
+            self.addCleanup(runner.stop)
+            tk = runner.tokenizer
+            a = RegisteredVoice("same", torch.zeros(4, 16), "ref", 4)
+            b = RegisteredVoice("same", torch.ones(4, 16), "ref", 4)
+            self.assertNotEqual(runner.build_tts_program(text="a", voices=[a]).prefix_cache_key,
+                                runner.build_tts_program(text="a", voices=[b]).prefix_cache_key)
+            jobs = []
+            streams = []
+
+            def sample(job, logits):
+                streams[:] = job.twins
+                if not job.sampled_audio_rows:
+                    jobs.append((job, job.max_steps))
+                if len(job.sampled_audio_rows) == 1:
+                    job.audio_end_frame = 1
+                return [len(jobs)] * 10
+
+            with patch.object(runner, "_sample_audio_step", side_effect=sample), patch.object(
+                runner.codec_decoder, "decode", return_value=torch.zeros(1, 120)
+            ) as decode:
+                runner.synthesize_wav_samples(
+                    text="[speaker:2] Hi. [speaker:1] [laughs] Yes.", voices=[a, b],
+                    instructions="Low", reference_cfg=2, instruction_cfg=2, tag_cfg=2, max_new_tokens=3,
+                )
+                self.assertEqual([steps for _, steps in jobs], [3, 2])
+                job = jobs[0][0]
+                self.assertIs(job, jobs[1][0])
+                ids = job.program.tokens[:, -1].tolist()
+                self.assertEqual(ids[:3], [tk.tok_system, tk.tok_tts, tk.tok_pauses])
+                self.assertEqual(ids[ids.index(tk.tok_user) + 1:], [
+                    tk.speaker_id(1), *tk.chat_text_ids("Hi."), tk.tok_assistant, tk.tok_audio,
+                ])
+                self.assertEqual(len(streams), 3)
+                self.assertEqual(job.bare_turns, [(1, "Hi."), (2, "Yes.")])
+                self.assertLess(streams[-1].seq_len, job.seq_len)
+                decode.assert_called_once()
+                self.assertEqual(decode.call_args.args[0].tolist(), [[[1, 2]] * 10])
+
+            with patch.object(runner, "max_streams", 2), self.assertRaisesRegex(ValueError, "needs 3 streams"):
+                runner.synthesize_wav_samples(text="[sighs] Hi.", voices=[a], reference_cfg=2, tag_cfg=2)
+
     def test_zonos3_hybrid_lm_prefill_vs_decode_and_upstream_math_parity(self):
         """Verify ZONOS3 8-layer hybrid LM (`EmbedNorm` + `Block AttnRes` boundary reset + `GDN` + `GQA` +
         `NVFP4 Latent-MoE` with `logits * rstd` & subtracted `router_bias`) matches standalone reference math

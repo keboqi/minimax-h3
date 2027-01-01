@@ -101,6 +101,7 @@ DRAMA3_NATIVE_REQUIREMENTS = (
     f"torch=={TORCH_VERSION}",
     "safetensors>=0.8",
     "tokenizers>=0.21,<1",
+    "zyphra-textnorm==0.3.2",
     "fastapi>=0.115",
     "uvicorn>=0.32",
     f"wsproto=={WSPROTO_VERSION}",
@@ -114,7 +115,7 @@ DRAMA3_NATIVE_REQUIREMENTS = (
     SR_CORRNET_REQUIREMENT,
 )
 DRAMA3_NATIVE_SMOKE = (
-    "import importlib, pathlib, sys, sysconfig, torch, safetensors, tokenizers, fastapi, uvicorn, wsproto, numpy, scipy, PIL, requests, filelock\n"
+    "import importlib, pathlib, sys, sysconfig, torch, safetensors, tokenizers, zyphra_textnorm, fastapi, uvicorn, wsproto, numpy, scipy, PIL, requests, filelock\n"
     "assert torch.version.cuda, 'drama3-serve installed CPU-only Torch'\n"
     "assert hasattr(tokenizers.Tokenizer, 'encode') and hasattr(tokenizers.models.BPE, 'from_file'), "
     "'h3-serve requires tokenizers 0.x API'\n"

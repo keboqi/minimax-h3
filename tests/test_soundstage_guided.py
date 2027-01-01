@@ -383,9 +383,9 @@ class GuidedWriterTests(unittest.TestCase):
         self.assertIn("in 5 Guided steps", status)
 
     def test_a_required_step_that_fails_twice_keeps_the_text(self):
-        unsexed = {"voices": [dict(voice, description="Warm and calm.") for voice in VOICES["voices"]]}
+        invalid = {"voices": [dict(voice, description="") for voice in VOICES["voices"]]}
         script, status, cast, *_ = self.run_writer(KETTLE, {
-            "preserve": PRESERVE, "voices": unsexed, "direction": DIRECTION, "sound": SOUND})
+            "preserve": PRESERVE, "voices": invalid, "direction": DIRECTION, "sound": SOUND})
         self.assertTrue(status.startswith("Prompt enhancement failed:"), status)
         self.assertIn("voice design", status)
         self.assertEqual((script, cast), (KETTLE, []))
