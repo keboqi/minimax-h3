@@ -490,6 +490,7 @@ class MediaFinishingMixin:
                         pass
                 opts = kandinsky3d.parse_kandinsky3d_options(raw_cfg, strict=False)
                 with_texture = opts["with_texture"]
+                face_preset = opts["face_preset"]
                 max_faces = opts["max_faces"]
                 bg_mode = opts["background_mode"]
                 sam31_prompt = opts["sam31_prompt"]
@@ -536,6 +537,7 @@ class MediaFinishingMixin:
                     "background_mode": bg_mode,
                     "seed": actual_seed,
                     "render_preview": True,
+                    "keep_geometry": False,
                     "force_offload": bool(force_offload),
                     "report": lambda msg: progress_queue.put(str(msg)),
                 }
@@ -587,6 +589,7 @@ class MediaFinishingMixin:
                     "method": KANDINSKY3D_3D,
                     "model": "ai-forever/Kandinsky3D-geo + tex" if with_texture else "ai-forever/Kandinsky3D-geo",
                     "with_texture": with_texture,
+                    "face_preset": face_preset,
                     "max_faces": max_faces,
                     "background_mode": bg_mode,
                     "seed": actual_seed,

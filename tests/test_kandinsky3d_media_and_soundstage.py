@@ -1396,5 +1396,72 @@ class SoundstageWorkshop3DIntegrationTests(unittest.TestCase):
                 )
 
 
+class Kandinsky3DFacePresetTests(unittest.TestCase):
+    def test_face_preset_resolution_and_strict_validation(self):
+        from h3_app import catalog, kandinsky3d
+        from h3_app.errors import H3Error
+
+        # Default replaces old 50,000 with standard_prop (36,000)
+        self.assertEqual(catalog.KANDINSKY3D_DEFAULT_FACE_PRESET, "standard_prop")
+        self.assertEqual(catalog.KANDINSKY3D_DEFAULT_MAX_FACES, 36_000)
+        default_opts = kandinsky3d.parse_kandinsky3d_options({})
+        self.assertEqual(default_opts["face_preset"], "standard_prop")
+        self.assertEqual(default_opts["max_faces"], 36_000)
+
+        # Named presets deterministically select their triangle budget even if stale max_faces was sent
+        for preset_id, expected_faces in (
+            ("simple_object", 16_000),
+            ("standard_prop", 36_000),
+            ("complex_character", 64_000),
+            ("high_detail", 100_000),
+        ):
+            opts = kandinsky3d.parse_kandinsky3d_options(
+                {"face_preset": preset_id, "max_faces": 36_000},
+                strict=True,
+            )
+            self.assertEqual(opts["face_preset"], preset_id)
+            self.assertEqual(opts["max_faces"], expected_faces)
+
+        # Custom preset respects explicit max_faces; omitted preset infers matching preset or custom
+        custom_opts = kandinsky3d.parse_kandinsky3d_options(
+            {"face_preset": "custom", "max_faces": 48_000},
+            strict=True,
+        )
+        self.assertEqual(custom_opts["face_preset"], "custom")
+        self.assertEqual(custom_opts["max_faces"], 48_000)
+
+        inferred_char = kandinsky3d.parse_kandinsky3d_options({"max_faces": 64_000}, strict=True)
+        self.assertEqual(inferred_char["face_preset"], "complex_character")
+        self.assertEqual(inferred_char["max_faces"], 64_000)
+
+        inferred_custom = kandinsky3d.parse_kandinsky3d_options({"max_faces": 22_000}, strict=True)
+        self.assertEqual(inferred_custom["face_preset"], "custom")
+        self.assertEqual(inferred_custom["max_faces"], 22_000)
+
+        with self.assertRaises(H3Error):
+            kandinsky3d.parse_kandinsky3d_options({"face_preset": "ultra_million"}, strict=True)
+
+    def test_soundstage_model3d_slot_persists_face_preset(self):
+        slot = normalize_model3d_slot({
+            "enabled": True,
+            "state": "planned",
+            "description": "Armored valkyrie figurine",
+            "face_preset": "complex_character",
+        })
+        self.assertIsNotNone(slot)
+        self.assertEqual(slot["face_preset"], "complex_character")
+        self.assertEqual(slot["max_faces"], 64_000)
+
+        slot_custom = normalize_model3d_slot({
+            "enabled": True,
+            "state": "planned",
+            "description": "Custom prop",
+            "max_faces": 24_000,
+        })
+        self.assertIsNotNone(slot_custom)
+        self.assertEqual(slot_custom["face_preset"], "custom")
+        self.assertEqual(slot_custom["max_faces"], 24_000)
+
+
 if __name__ == "__main__":
     unittest.main()

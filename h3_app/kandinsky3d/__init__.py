@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import secrets
+import shutil
+from tempfile import TemporaryDirectory
 import threading
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
+import uuid
 
 from h3_app.catalog import (
     KANDINSKY3D_BACKGROUND_MODES,
     KANDINSKY3D_DEFAULT_BACKGROUND_MODE,
+    KANDINSKY3D_DEFAULT_FACE_PRESET,
     KANDINSKY3D_DEFAULT_MAX_FACES,
+    KANDINSKY3D_FACE_PRESET_LABELS,
+    KANDINSKY3D_FACE_PRESETS,
     KANDINSKY3D_MAX_FACES,
     KANDINSKY3D_MIN_FACES,
 )
 from h3_app.errors import H3Error
 from h3_app.workers.resident import RequestFailed
-from h3_gpu import CPU_ONLY_MESSAGE, supports_local_gpu
+from h3_gpu import CPU_ONLY_MESSAGE, detect_local_gpu, supports_local_gpu
 
 from .cutout import (
     _decode_sam31_mask_arrays,
@@ -68,7 +76,10 @@ from .weights import (
 LABEL = "Kandinsky3D"
 FAMILY = "kandinsky3d"
 GEO_HEADROOM_MIB = 18.0 * 1024.0
+GEO_STAGED_HEADROOM_MIB = 15.5 * 1024.0
+GEO_RESIDENT_HEADROOM_MIB = 32.0 * 1024.0
 TEX_HEADROOM_MIB = 24.0 * 1024.0
+TEX_MODEL_OFFLOAD_HEADROOM_MIB = 20.0 * 1024.0
 TEX_SEQUENTIAL_HEADROOM_MIB = 12.0 * 1024.0
 DEFAULT_SAM31_FOREGROUND_PROMPT = ""
 
@@ -84,6 +95,10 @@ __all__ = [
     "GEO_MODEL_ID",
     "GEO_REQUIRED_SUBDIRS",
     "GEO_REVISION",
+    "KANDINSKY3D_DEFAULT_FACE_PRESET",
+    "KANDINSKY3D_DEFAULT_MAX_FACES",
+    "KANDINSKY3D_FACE_PRESET_LABELS",
+    "KANDINSKY3D_FACE_PRESETS",
     "LABEL",
     "RMBG_MODEL_ID",
     "RMBG_REVISION",
@@ -118,6 +133,8 @@ __all__ = [
     "preview_conditioning_cutout",
     "release_for_job",
     "render_turnaround",
+    "resolve_face_preset",
+    "resolve_seed",
     "rmbg_bundle_dir",
     "rmbg_weights_ready",
     "stop",
@@ -132,6 +149,132 @@ _LOADED_MODELS: set[str] = set()
 _LAST_RUNTIME = None
 
 
+def resolve_seed(seed: int | None) -> int:
+    """Resolve `None` or negative (`-1`) seeds to a fresh non-negative 31-bit integer."""
+    if seed is None:
+        return secrets.randbelow(2**31 - 1)
+    val = int(seed)
+    return secrets.randbelow(2**31 - 1) if val < 0 else val
+
+
+def _detected_local_vram_gib() -> float:
+    info = detect_local_gpu()
+    return (float(info[1]) / 1024.0) if info is not None and info[1] > 0 else 0.0
+
+
+def _estimate_geo_footprint_mib(placement: str | None) -> float:
+    """Estimate Geometry VRAM reservation matching `_resolve_geo_placement` on the active GPU."""
+    eff = str(placement or "auto").strip().lower()
+    if eff == "resident":
+        return GEO_RESIDENT_HEADROOM_MIB
+    if eff == "staged":
+        return GEO_STAGED_HEADROOM_MIB
+    vram_gib = _detected_local_vram_gib()
+    if vram_gib >= 40.0:
+        return GEO_RESIDENT_HEADROOM_MIB
+    if vram_gib > 0.0:
+        return GEO_STAGED_HEADROOM_MIB
+    return GEO_HEADROOM_MIB
+
+
+def _estimate_tex_footprint_mib(offload: str | None) -> float:
+    """Estimate Texture VRAM reservation matching `_resolve_tex_offload` on the active GPU."""
+    eff = str(offload or "auto").strip().lower()
+    if eff == "sequential":
+        return TEX_SEQUENTIAL_HEADROOM_MIB
+    if eff == "model":
+        return TEX_MODEL_OFFLOAD_HEADROOM_MIB
+    if eff == "none":
+        return TEX_HEADROOM_MIB
+    vram_gib = _detected_local_vram_gib()
+    if vram_gib >= 32.0:
+        return TEX_HEADROOM_MIB
+    if vram_gib >= 20.0:
+        return TEX_MODEL_OFFLOAD_HEADROOM_MIB
+    if vram_gib > 0.0:
+        return TEX_SEQUENTIAL_HEADROOM_MIB
+    return TEX_HEADROOM_MIB
+
+
+def _local_serve_media_dir(mgr: Any) -> Path | None:
+    """Return local `h3-serve`'s pre-authorized `media_dir` when running on the same host."""
+    settings = getattr(mgr, "settings", None)
+    if settings is None or getattr(settings, "endpoint_url", ""):
+        return None
+    media_dir = getattr(settings, "media_dir", None)
+    return media_dir if isinstance(media_dir, Path) else None
+
+
+@contextmanager
+def _staged_local_input(mgr: Any, src: Path, suffix: str | None = None) -> Iterator[Path | None]:
+    """Hardlink (or copy) a local media file into `mgr.settings.media_dir` for zero-base64 IPC."""
+    media_dir = _local_serve_media_dir(mgr)
+    if media_dir is None:
+        yield None
+        return
+    scratch = media_dir / "mesh3d_ipc"
+    try:
+        scratch.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        yield None
+        return
+    ext = suffix if suffix is not None else (src.suffix.lower() or ".bin")
+    staged = scratch / f"in_{uuid.uuid4().hex}{ext}"
+    try:
+        try:
+            os.link(src, staged)
+        except OSError:
+            shutil.copyfile(src, staged)
+        yield staged
+    except OSError:
+        yield None
+    finally:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def resolve_face_preset(
+    face_preset: Any = None,
+    raw_faces: Any = None,
+    *,
+    strict: bool = False,
+    default_faces: int = KANDINSKY3D_DEFAULT_MAX_FACES,
+) -> tuple[str, int]:
+    """Resolve `(face_preset, max_faces)` from an optional named preset and/or numeric budget."""
+    valid_ids = (*KANDINSKY3D_FACE_PRESETS.keys(), "custom")
+    preset = str(face_preset or "").strip().lower()
+    if preset and preset not in valid_ids:
+        if strict:
+            raise H3Error(f"Choose a valid mesh detail preset ({', '.join(valid_ids)}).")
+        preset = ""
+
+    if preset in KANDINSKY3D_FACE_PRESETS:
+        return preset, KANDINSKY3D_FACE_PRESETS[preset]
+
+    if raw_faces in (None, ""):
+        max_faces = int(default_faces)
+    else:
+        try:
+            max_faces = int(raw_faces)
+        except (TypeError, ValueError) as exc:
+            if strict:
+                raise H3Error("Max faces must be a whole number.") from exc
+            max_faces = int(default_faces)
+        else:
+            if strict and not KANDINSKY3D_MIN_FACES <= max_faces <= KANDINSKY3D_MAX_FACES:
+                raise H3Error(
+                    f"Max faces must be between {KANDINSKY3D_MIN_FACES:,} and {KANDINSKY3D_MAX_FACES:,}."
+                )
+            max_faces = max(KANDINSKY3D_MIN_FACES, min(KANDINSKY3D_MAX_FACES, max_faces))
+
+    if preset == "custom":
+        return "custom", max_faces
+    inferred = next((pid for pid, count in KANDINSKY3D_FACE_PRESETS.items() if count == max_faces), "custom")
+    return inferred, max_faces
+
+
 def parse_kandinsky3d_options(raw: dict[str, Any] | None, *, strict: bool = False) -> dict[str, Any]:
     """Normalize and validate Kandinsky3D generation / cutout options once for all UI routes."""
     cfg = raw if isinstance(raw, dict) else {}
@@ -142,19 +285,11 @@ def parse_kandinsky3d_options(raw: dict[str, Any] | None, *, strict: bool = Fals
             raise H3Error("Unknown Kandinsky3D texture renderer.")
         renderer = "auto"
 
-    raw_faces = cfg.get("max_faces", KANDINSKY3D_DEFAULT_MAX_FACES)
-    if raw_faces in (None, ""):
-        max_faces = KANDINSKY3D_DEFAULT_MAX_FACES
-    else:
-        try:
-            max_faces = int(raw_faces)
-        except (TypeError, ValueError) as exc:
-            if strict:
-                raise H3Error("Max faces must be a whole number.") from exc
-            max_faces = KANDINSKY3D_DEFAULT_MAX_FACES
-        if strict and not KANDINSKY3D_MIN_FACES <= max_faces <= KANDINSKY3D_MAX_FACES:
-            raise H3Error(f"Max faces must be between {KANDINSKY3D_MIN_FACES:,} and {KANDINSKY3D_MAX_FACES:,}.")
-        max_faces = max(KANDINSKY3D_MIN_FACES, min(KANDINSKY3D_MAX_FACES, max_faces))
+    face_preset, max_faces = resolve_face_preset(
+        cfg.get("face_preset"),
+        cfg.get("max_faces"),
+        strict=strict,
+    )
 
     bg_mode = str(cfg.get("background_mode") or KANDINSKY3D_DEFAULT_BACKGROUND_MODE).strip().lower()
     if bg_mode not in KANDINSKY3D_BACKGROUND_MODES:
@@ -190,6 +325,7 @@ def parse_kandinsky3d_options(raw: dict[str, Any] | None, *, strict: bool = Fals
     return {
         "with_texture": with_texture,
         "renderer": renderer,
+        "face_preset": face_preset,
         "max_faces": max_faces,
         "background_mode": bg_mode,
         "sam31_prompt": sam31_prompt,
@@ -241,9 +377,32 @@ def release_for_job(family: str) -> None:
 
 def _save_bytes_atomic(output_path: Path, data: bytes) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
-    tmp.write_bytes(data)
-    tmp.replace(output_path)
+    tmp = output_path.with_name(f"{output_path.stem}.tmp.{os.getpid()}{output_path.suffix}")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(output_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _move_file_atomic(src: Path, dst: Path) -> int:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    size = int(src.stat().st_size)
+    try:
+        os.replace(src, dst)
+    except OSError:
+        tmp = dst.with_name(f"{dst.stem}.tmp.{os.getpid()}{dst.suffix}")
+        try:
+            shutil.copyfile(src, tmp)
+            tmp.replace(dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+            src.unlink(missing_ok=True)
+    return size
 
 
 def _resolve_sam31_bpe_path(runtime, sam_path: Path) -> Path | None:
@@ -259,7 +418,11 @@ def _resolve_sam31_bpe_path(runtime, sam_path: Path) -> Path | None:
 
         _with_online_hf_env(
             None,
-            lambda: hf_hub_download(repo_id="openai/clip-vit-large-patch14", filename="merges.txt", local_dir=str(sam_path.parent)),
+            lambda: hf_hub_download(
+                repo_id="openai/clip-vit-large-patch14",
+                filename="merges.txt",
+                local_dir=str(sam_path.parent),
+            ),
         )
         cached = sam_path.parent / "merges.txt"
         return cached if cached.is_file() else None
@@ -306,32 +469,70 @@ def extract_foreground_mask_via_sam31(
         )
         sam_loaded_here = True
 
-    img_b64 = base64.b64encode(src.read_bytes()).decode("ascii")
     custom_prompt = str(prompt or "").strip()
     is_auto_prompt = custom_prompt.lower() in {"", "main foreground object", "foreground object"}
     if is_auto_prompt:
         attempts = (
             [
-                {"text": "person, anime character, character, human, creature, animal", "threshold": float(threshold), "refine_iterations": 2, "individual_masks": False},
-                {"text": "object, figurine, statue, vehicle, robot, furniture, prop", "threshold": float(threshold), "refine_iterations": 2, "individual_masks": False},
-                {"text": "foreground subject, main subject", "threshold": max(0.28, float(threshold) - 0.05), "refine_iterations": 2, "individual_masks": False},
+                {
+                    "text": "person, anime character, character, human, creature, animal",
+                    "threshold": float(threshold),
+                    "refine_iterations": 2,
+                    "individual_masks": False,
+                },
+                {
+                    "text": "object, figurine, statue, vehicle, robot, furniture, prop",
+                    "threshold": float(threshold),
+                    "refine_iterations": 2,
+                    "individual_masks": False,
+                },
+                {
+                    "text": "foreground subject, main subject",
+                    "threshold": max(0.28, float(threshold) - 0.05),
+                    "refine_iterations": 2,
+                    "individual_masks": False,
+                },
             ],
-            [{"text": "person, character, animal, object, subject", "threshold": max(0.20, float(threshold) - 0.12), "refine_iterations": 2, "individual_masks": False}],
+            [
+                {
+                    "text": "person, character, animal, object, subject",
+                    "threshold": max(0.20, float(threshold) - 0.12),
+                    "refine_iterations": 2,
+                    "individual_masks": False,
+                }
+            ],
         )
     else:
         attempts = (
-            [{"text": custom_prompt, "threshold": float(threshold), "refine_iterations": 2, "individual_masks": False}],
+            [
+                {
+                    "text": custom_prompt,
+                    "threshold": float(threshold),
+                    "refine_iterations": 2,
+                    "individual_masks": False,
+                }
+            ],
         )
 
     timeout = min(180.0, float(getattr(runtime, "generation_timeout", 600.0)))
     try:
-        for attempt_queries in attempts:
-            resp = mgr.post_json("/v1/vision/segment", {"model": "Comfy-Org/sam3.1", "image": img_b64, "queries": attempt_queries}, timeout=timeout)
-            if int(resp.status_code) >= 400:
-                return None
-            mask_png = _merge_sam31_subject_masks(_decode_sam31_mask_arrays(resp.json()))
-            if mask_png is not None:
-                return mask_png
+        with _staged_local_input(mgr, src) as staged_img:
+            img_field = (
+                {"image_path": str(staged_img)}
+                if staged_img is not None
+                else {"image": base64.b64encode(src.read_bytes()).decode("ascii")}
+            )
+            for attempt_queries in attempts:
+                resp = mgr.post_json(
+                    "/v1/vision/segment",
+                    {"model": "Comfy-Org/sam3.1", **img_field, "queries": attempt_queries},
+                    timeout=timeout,
+                )
+                if int(resp.status_code) >= 400:
+                    return None
+                mask_png = _merge_sam31_subject_masks(_decode_sam31_mask_arrays(resp.json()))
+                if mask_png is not None:
+                    return mask_png
         return None
     finally:
         if sam_loaded_here:
@@ -498,7 +699,11 @@ def _consume_sse_or_json(
                 stage = str(ev.get("stage") or "working")
                 pct = int(round(float(ev.get("progress") or 0.0) * 100.0))
                 step, total = ev.get("step"), ev.get("total_steps")
-                report(f"{label} · {stage} {step}/{total} ({pct}%)" if step is not None and total else f"{label} · {stage} ({pct}%)")
+                report(
+                    f"{label} · {stage} {step}/{total} ({pct}%)"
+                    if step is not None and total
+                    else f"{label} · {stage} ({pct}%)"
+                )
             elif ev_type == "error":
                 raise H3Error(f"{label} failed: {ev.get('message') or ev.get('error') or ev}")
             elif ev_type == "done":
@@ -509,7 +714,7 @@ def _consume_sse_or_json(
 
 
 def _release_after_inference(mgr, model_id: str) -> None:
-    # Avoid copying ~17.5 GiB back to host memory just to discard it.
+    # Avoid copying ~17.5 GiB back to host memory just to discard it on smaller-RAM hosts.
     if model_id == GEO_MODEL_ID and not mgr.settings.endpoint_url:
         try:
             import psutil
@@ -560,35 +765,58 @@ def _invoke_serve_glb(
         _LAST_RUNTIME = runtime
         _LOADED_MODELS.add(model_id)
 
+    staged_out: Path | None = None
+    media_dir = _local_serve_media_dir(mgr)
+    body_to_send = dict(req_body)
+    if media_dir is not None and "output_path" not in body_to_send:
+        ipc_dir = media_dir / "mesh3d_ipc"
+        try:
+            ipc_dir.mkdir(parents=True, exist_ok=True)
+            staged_out = ipc_dir / f"out_{uuid.uuid4().hex}.glb"
+            body_to_send["output_path"] = str(staged_out)
+        except OSError:
+            staged_out = None
+
     try:
         done = _consume_sse_or_json(
             mgr,
             endpoint,
-            req_body,
+            body_to_send,
             timeout=max(600.0, float(getattr(runtime, "generation_timeout", 600.0))),
             label=label,
             report=report,
         )
-        glb_b64 = done.get("glb_base64")
-        if not glb_b64:
-            raise H3Error(f"{label} returned no GLB payload.")
-        glb_bytes = base64.b64decode(glb_b64)
-        _save_bytes_atomic(output_path, glb_bytes)
+        if staged_out is not None and staged_out.is_file():
+            written_bytes = _move_file_atomic(staged_out, output_path)
+        else:
+            glb_b64 = done.get("glb_base64")
+            if not glb_b64:
+                raise H3Error(f"{label} returned no GLB payload.")
+            glb_bytes = base64.b64decode(glb_b64)
+            _save_bytes_atomic(output_path, glb_bytes)
+            written_bytes = len(glb_bytes)
         persist_caches()
         result: dict[str, Any] = {
             "output": str(output_path),
-            "bytes": len(glb_bytes),
+            "bytes": int(done.get("bytes") or written_bytes),
             "vertices": int(done.get("vertices") or 0),
             "faces": int(done.get("faces") or 0),
             "watertight": bool(done.get("watertight", False)),
             "bounds": done.get("bounds"),
             "elapsed_s": float(done.get("elapsed_s") or 0.0),
         }
+        if done.get("seed") is not None:
+            result["seed"] = int(done["seed"])
         for key in extra_keys:
             if done.get(key):
                 result[key] = done[key]
         return result
     finally:
+        if staged_out is not None:
+            try:
+                staged_out.unlink(missing_ok=True)
+            except OSError:
+                pass
         if force_offload:
             _release_after_inference(mgr, model_id)
 
@@ -608,10 +836,11 @@ def generate_mesh(
     background_mode: str = "auto",
     sam31_prompt: str = DEFAULT_SAM31_FOREGROUND_PROMPT,
     bg_tolerance: float | None = None,
-    seed: int = 42,
+    seed: int | None = 42,
     coarse_steps: int | None = None,
     detail_steps: int | None = None,
     max_faces: int | None = None,
+    face_preset: str | None = None,
     placement: str = "auto",
     render_preview: bool = False,
     runtime,
@@ -619,6 +848,7 @@ def generate_mesh(
     force_offload: bool = False,
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
+    _pre_resolved_cutout: tuple[bytes | None, bool, str] | None = None,
 ) -> dict[str, Any]:
     """Generate a watertight 3D triangle mesh (`.glb`) from a single image via unified `h3-serve`."""
     from h3_app.jobs import JOBS
@@ -629,18 +859,24 @@ def generate_mesh(
     if not src_path.is_file():
         raise H3Error(f"Source image not found: {src_path}")
 
-    resolved_mask, use_rmbg, _method = _resolve_foreground_cutout(
-        src_path=src_path,
-        mask_path=mask_path,
-        mask_bytes=mask_bytes,
-        remove_background=remove_background,
-        background_mode=background_mode,
-        sam31_prompt=sam31_prompt,
-        bg_tolerance=bg_tolerance,
-        runtime=runtime,
-        free_gpu=free_gpu,
-        report=report,
-    )
+    if face_preset not in (None, ""):
+        _, max_faces = resolve_face_preset(face_preset, max_faces, strict=True)
+    actual_seed = resolve_seed(seed)
+    if _pre_resolved_cutout is not None:
+        resolved_mask, use_rmbg, _method = _pre_resolved_cutout
+    else:
+        resolved_mask, use_rmbg, _method = _resolve_foreground_cutout(
+            src_path=src_path,
+            mask_path=mask_path,
+            mask_bytes=mask_bytes,
+            remove_background=remove_background,
+            background_mode=background_mode,
+            sam31_prompt=sam31_prompt,
+            bg_tolerance=bg_tolerance,
+            runtime=runtime,
+            free_gpu=free_gpu,
+            report=report,
+        )
 
     mgr = shared_h3_serve(runtime)
     opts: dict[str, Any] = {"placement": placement}
@@ -653,35 +889,42 @@ def generate_mesh(
     else:
         geo_dir = Path(GEO_MODEL_ID)
 
-    req_body: dict[str, Any] = {
-        "model": GEO_MODEL_ID,
-        "image": base64.b64encode(src_path.read_bytes()).decode("ascii"),
-        "seed": int(seed),
-        "remove_background": bool(use_rmbg),
-        "render_preview": bool(render_preview),
-    }
-    if resolved_mask is not None:
-        req_body["mask"] = base64.b64encode(resolved_mask).decode("ascii")
-    for key, val in (("coarse_steps", coarse_steps), ("detail_steps", detail_steps), ("max_faces", max_faces)):
-        if val is not None:
-            req_body[key] = int(val)
+    with _staged_local_input(mgr, src_path) as staged_img:
+        req_body: dict[str, Any] = {
+            "model": GEO_MODEL_ID,
+            **(
+                {"image_path": str(staged_img)}
+                if staged_img is not None
+                else {"image": base64.b64encode(src_path.read_bytes()).decode("ascii")}
+            ),
+            "seed": actual_seed,
+            "remove_background": bool(use_rmbg),
+            "render_preview": bool(render_preview),
+        }
+        if resolved_mask is not None:
+            req_body["mask"] = base64.b64encode(resolved_mask).decode("ascii")
+        for key, val in (("coarse_steps", coarse_steps), ("detail_steps", detail_steps), ("max_faces", max_faces)):
+            if val is not None:
+                req_body[key] = int(val)
 
-    return _invoke_serve_glb(
-        runtime=runtime,
-        model_id=GEO_MODEL_ID,
-        kind="kandinsky3d_geo",
-        model_path=geo_dir,
-        estimated_footprint_mib=(32.0 if placement in {"resident", "auto"} else 18.0) * 1024.0,
-        options=opts,
-        endpoint="/v1/vision/mesh3d",
-        req_body=req_body,
-        output_path=Path(output_path),
-        label="Kandinsky3D Geometry",
-        free_gpu=free_gpu,
-        force_offload=force_offload,
-        report=report,
-        extra_keys=("preview_png_base64",),
-    )
+        res = _invoke_serve_glb(
+            runtime=runtime,
+            model_id=GEO_MODEL_ID,
+            kind="kandinsky3d_geo",
+            model_path=geo_dir,
+            estimated_footprint_mib=_estimate_geo_footprint_mib(placement),
+            options=opts,
+            endpoint="/v1/vision/mesh3d",
+            req_body=req_body,
+            output_path=Path(output_path),
+            label="Kandinsky3D Geometry",
+            free_gpu=free_gpu,
+            force_offload=force_offload,
+            report=report,
+            extra_keys=("preview_png_base64",),
+        )
+        res.setdefault("seed", actual_seed)
+        return res
 
 
 def texture_mesh(
@@ -692,11 +935,12 @@ def texture_mesh(
     mask_path: Path | str | None = None,
     mask_bytes: bytes | None = None,
     remove_background: bool = False,
-    seed: int = 42,
+    seed: int | None = 42,
     num_inference_steps: int | None = None,
     guidance_scale: float | None = None,
     material_guidance_scale: float | None = None,
     max_uv_faces: int | None = KANDINSKY3D_DEFAULT_MAX_FACES,
+    face_preset: str | None = None,
     offload: str = "auto",
     renderer: str = "auto",
     blender_path: Path | str | None = None,
@@ -720,9 +964,11 @@ def texture_mesh(
     if not src_mesh.is_file():
         raise H3Error(f"Input mesh not found: {src_mesh}")
 
+    if face_preset not in (None, ""):
+        _, max_uv_faces = resolve_face_preset(face_preset, max_uv_faces, strict=True)
+    actual_seed = resolve_seed(seed)
     resolved_mask = _load_mask_bytes(mask_path, mask_bytes)
     mgr = shared_h3_serve(runtime)
-    # Renderer selection is request-local. Changing modes reuses the same loaded DiT.
     opts: dict[str, Any] = {"offload": offload}
     if blender_path:
         opts["blender_path"] = str(Path(blender_path).expanduser().resolve())
@@ -734,46 +980,66 @@ def texture_mesh(
     else:
         tex_dir = Path(TEX_MODEL_ID)
 
-    req_body: dict[str, Any] = {
-        "model": TEX_MODEL_ID,
-        "image": base64.b64encode(src_img.read_bytes()).decode("ascii"),
-        "mesh": base64.b64encode(src_mesh.read_bytes()).decode("ascii"),
-        "mesh_format": src_mesh.suffix.lstrip(".").lower() or "glb",
-        "seed": int(seed),
-        "remove_background": bool(remove_background),
-        "renderer": renderer,
-        "return_textures": bool(return_textures),
-        "render_preview": bool(render_preview),
-    }
-    if resolved_mask is not None:
-        req_body["mask"] = base64.b64encode(resolved_mask).decode("ascii")
-    for key, val, cast in (
-        ("num_inference_steps", num_inference_steps, int),
-        ("guidance_scale", guidance_scale, float),
-        ("material_guidance_scale", material_guidance_scale, float),
-        ("max_uv_faces", max_uv_faces, int),
+    mesh_ext = src_mesh.suffix.lower() or ".glb"
+    with (
+        _staged_local_input(mgr, src_img) as staged_img,
+        _staged_local_input(mgr, src_mesh, suffix=mesh_ext) as staged_mesh,
     ):
-        if val is not None:
-            req_body[key] = cast(val)
+        req_body: dict[str, Any] = {
+            "model": TEX_MODEL_ID,
+            **(
+                {"image_path": str(staged_img)}
+                if staged_img is not None
+                else {"image": base64.b64encode(src_img.read_bytes()).decode("ascii")}
+            ),
+            **(
+                {"mesh_path": str(staged_mesh)}
+                if staged_mesh is not None
+                else {"mesh": base64.b64encode(src_mesh.read_bytes()).decode("ascii")}
+            ),
+            "mesh_format": mesh_ext.lstrip(".") or "glb",
+            "seed": actual_seed,
+            "remove_background": bool(remove_background),
+            "renderer": renderer,
+            "return_textures": bool(return_textures),
+            "render_preview": bool(render_preview),
+        }
+        if resolved_mask is not None:
+            req_body["mask"] = base64.b64encode(resolved_mask).decode("ascii")
+        for key, val, cast in (
+            ("num_inference_steps", num_inference_steps, int),
+            ("guidance_scale", guidance_scale, float),
+            ("material_guidance_scale", material_guidance_scale, float),
+            ("max_uv_faces", max_uv_faces, int),
+        ):
+            if val is not None:
+                req_body[key] = cast(val)
 
-    res = _invoke_serve_glb(
-        runtime=runtime,
-        model_id=TEX_MODEL_ID,
-        kind="kandinsky3d_tex",
-        model_path=tex_dir,
-        estimated_footprint_mib=TEX_SEQUENTIAL_HEADROOM_MIB if offload == "sequential" else TEX_HEADROOM_MIB,
-        options=opts,
-        endpoint="/v1/vision/texture3d",
-        req_body=req_body,
-        output_path=Path(output_path),
-        label="Kandinsky3D PBR Texture",
-        free_gpu=free_gpu,
-        force_offload=force_offload,
-        report=report,
-        extra_keys=("renderer", "uv_method", "albedo_png_base64", "metallic_roughness_png_base64", "preview_png_base64"),
-    )
-    res.setdefault("renderer", renderer)
-    return res
+        res = _invoke_serve_glb(
+            runtime=runtime,
+            model_id=TEX_MODEL_ID,
+            kind="kandinsky3d_tex",
+            model_path=tex_dir,
+            estimated_footprint_mib=_estimate_tex_footprint_mib(offload),
+            options=opts,
+            endpoint="/v1/vision/texture3d",
+            req_body=req_body,
+            output_path=Path(output_path),
+            label="Kandinsky3D PBR Texture",
+            free_gpu=free_gpu,
+            force_offload=force_offload,
+            report=report,
+            extra_keys=(
+                "renderer",
+                "uv_method",
+                "albedo_png_base64",
+                "metallic_roughness_png_base64",
+                "preview_png_base64",
+            ),
+        )
+        res.setdefault("renderer", renderer)
+        res.setdefault("seed", actual_seed)
+        return res
 
 
 def image_to_3d(
@@ -782,15 +1048,17 @@ def image_to_3d(
     output_path: Path | str,
     with_texture: bool = True,
     max_faces: int | None = KANDINSKY3D_DEFAULT_MAX_FACES,
+    face_preset: str | None = None,
     mask_path: Path | str | None = None,
     remove_background: bool = True,
     background_mode: str = "auto",
     sam31_prompt: str = DEFAULT_SAM31_FOREGROUND_PROMPT,
     bg_tolerance: float | None = None,
-    seed: int = 42,
+    seed: int | None = 42,
     renderer: str = "auto",
     offload: str = "auto",
     render_preview: bool = True,
+    keep_geometry: bool = True,
     runtime,
     free_gpu=None,
     force_offload: bool = False,
@@ -803,7 +1071,14 @@ def image_to_3d(
     if not src_path.is_file():
         raise H3Error(f"Source image not found: {src_path}")
 
-    resolved_mask, use_rmbg, cutout_method = _resolve_foreground_cutout(
+    resolved_preset: str | None = None
+    if face_preset not in (None, ""):
+        resolved_preset, max_faces = resolve_face_preset(face_preset, max_faces, strict=True)
+    elif max_faces is not None:
+        resolved_preset, _ = resolve_face_preset(None, max_faces, strict=False)
+
+    actual_seed = resolve_seed(seed)
+    cutout_resolved = _resolve_foreground_cutout(
         src_path=src_path,
         mask_path=mask_path,
         mask_bytes=None,
@@ -815,52 +1090,95 @@ def image_to_3d(
         free_gpu=free_gpu,
         report=report,
     )
+    resolved_mask, use_rmbg, cutout_method = cutout_resolved
 
-    geo_target = out_file.with_name(f"{out_file.stem}_geometry.glb") if with_texture else out_file
-    geo_res = generate_mesh(
-        input_path=src_path,
-        output_path=geo_target,
-        mask_bytes=resolved_mask,
-        remove_background=use_rmbg,
-        background_mode="rmbg" if use_rmbg else ("alpha" if resolved_mask is None else "auto"),
-        sam31_prompt=sam31_prompt,
-        bg_tolerance=bg_tolerance,
-        seed=seed,
-        max_faces=max_faces,
-        render_preview=render_preview and not with_texture,
-        runtime=runtime,
-        free_gpu=free_gpu,
-        force_offload=with_texture or force_offload,
-        hf_token=hf_token,
-        report=report,
-    )
     if not with_texture:
-        return {**geo_res, "textured": False, "cutout_method": cutout_method}
+        geo_res = generate_mesh(
+            input_path=src_path,
+            output_path=out_file,
+            mask_bytes=resolved_mask,
+            remove_background=use_rmbg,
+            background_mode="rmbg" if use_rmbg else ("alpha" if resolved_mask is None else "auto"),
+            sam31_prompt=sam31_prompt,
+            bg_tolerance=bg_tolerance,
+            seed=actual_seed,
+            max_faces=max_faces,
+            render_preview=render_preview,
+            runtime=runtime,
+            free_gpu=free_gpu,
+            force_offload=force_offload,
+            hf_token=hf_token,
+            report=report,
+            _pre_resolved_cutout=cutout_resolved,
+        )
+        return {
+            **geo_res,
+            "seed": actual_seed,
+            "textured": False,
+            "cutout_method": cutout_method,
+            **({"face_preset": resolved_preset} if resolved_preset else {}),
+        }
 
-    tex_res = texture_mesh(
-        input_path=src_path,
-        mesh_path=geo_target,
-        output_path=out_file,
-        mask_bytes=resolved_mask,
-        remove_background=use_rmbg,
-        seed=seed,
-        max_uv_faces=max_faces,
-        offload=offload,
-        renderer=renderer,
-        render_preview=render_preview,
-        runtime=runtime,
-        free_gpu=free_gpu,
-        force_offload=force_offload,
-        hf_token=hf_token,
-        report=report,
+    tmp_geo_ctx = (
+        None
+        if keep_geometry
+        else TemporaryDirectory(prefix="h3-k3d-geo-")
     )
-    return {
-        **tex_res,
-        "textured": True,
-        "cutout_method": cutout_method,
-        "geometry_output": str(geo_target),
-        "geometry_elapsed_s": geo_res.get("elapsed_s", 0.0),
-    }
+    try:
+        geo_target = (
+            out_file.with_name(f"{out_file.stem}_geometry.glb")
+            if tmp_geo_ctx is None
+            else (Path(tmp_geo_ctx.name) / f"{out_file.stem}_geometry.glb")
+        )
+        geo_res = generate_mesh(
+            input_path=src_path,
+            output_path=geo_target,
+            mask_bytes=resolved_mask,
+            remove_background=use_rmbg,
+            background_mode="rmbg" if use_rmbg else ("alpha" if resolved_mask is None else "auto"),
+            sam31_prompt=sam31_prompt,
+            bg_tolerance=bg_tolerance,
+            seed=actual_seed,
+            max_faces=max_faces,
+            render_preview=False,
+            runtime=runtime,
+            free_gpu=free_gpu,
+            force_offload=True,
+            hf_token=hf_token,
+            report=report,
+            _pre_resolved_cutout=cutout_resolved,
+        )
+        tex_res = texture_mesh(
+            input_path=src_path,
+            mesh_path=geo_target,
+            output_path=out_file,
+            mask_bytes=resolved_mask,
+            remove_background=use_rmbg,
+            seed=actual_seed,
+            max_uv_faces=max_faces,
+            offload=offload,
+            renderer=renderer,
+            render_preview=render_preview,
+            runtime=runtime,
+            free_gpu=free_gpu,
+            force_offload=force_offload,
+            hf_token=hf_token,
+            report=report,
+        )
+        out_payload: dict[str, Any] = {
+            **tex_res,
+            "seed": actual_seed,
+            "textured": True,
+            "cutout_method": cutout_method,
+            "geometry_elapsed_s": geo_res.get("elapsed_s", 0.0),
+            **({"face_preset": resolved_preset} if resolved_preset else {}),
+        }
+        if keep_geometry:
+            out_payload["geometry_output"] = str(geo_target)
+        return out_payload
+    finally:
+        if tmp_geo_ctx is not None:
+            tmp_geo_ctx.cleanup()
 
 
 def render_turnaround(
@@ -880,22 +1198,35 @@ def render_turnaround(
 
     mgr = shared_h3_serve(runtime)
     if mgr.running() or mgr.healthy(timeout=1.0):
-        body: dict[str, Any] = {
-            "mesh": base64.b64encode(src_mesh.read_bytes()).decode("ascii"),
-            "mesh_format": src_mesh.suffix.lstrip(".").lower() or "glb",
-            "resolution": int(resolution),
-            "include_contact_sheet": bool(include_contact_sheet),
-        }
-        if angles:
-            body["angles"] = list(angles)
-        resp = mgr.post_json("/v1/vision/mesh3d/render", body, timeout=120.0)
-        if int(resp.status_code) < 400:
-            return resp.json()
+        mesh_ext = src_mesh.suffix.lower() or ".glb"
+        with _staged_local_input(mgr, src_mesh, suffix=mesh_ext) as staged_mesh:
+            body: dict[str, Any] = {
+                **(
+                    {"mesh_path": str(staged_mesh)}
+                    if staged_mesh is not None
+                    else {"mesh": base64.b64encode(src_mesh.read_bytes()).decode("ascii")}
+                ),
+                "mesh_format": mesh_ext.lstrip(".") or "glb",
+                "resolution": int(resolution),
+                "include_contact_sheet": bool(include_contact_sheet),
+            }
+            if angles:
+                body["angles"] = list(angles)
+            resp = mgr.post_json("/v1/vision/mesh3d/render", body, timeout=120.0)
+            if int(resp.status_code) < 400:
+                return resp.json()
 
     from h3_app.serve.models.kandinsky3d import render_mesh_http
 
     parsed_angles = (
-        [(str(a.get("label") or f"view_{i}"), float(a.get("azimuth_deg", 0.0)), float(a.get("elevation_deg", 12.0))) for i, a in enumerate(angles)]
+        [
+            (
+                str(a.get("label") or f"view_{i}"),
+                float(a.get("azimuth_deg", 0.0)),
+                float(a.get("elevation_deg", 12.0)),
+            )
+            for i, a in enumerate(angles)
+        ]
         if angles
         else None
     )

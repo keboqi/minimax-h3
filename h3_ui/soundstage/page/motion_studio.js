@@ -669,6 +669,7 @@ export function createMotionStudio({
     mediaImage = "",
     regionId = "",
     withTexture = true,
+    facePreset = "",
     backgroundMode = "auto",
     sam31Prompt = "",
   } = {}) {
@@ -678,6 +679,7 @@ export function createMotionStudio({
       with_texture: withTexture,
       background_mode: backgroundMode,
     };
+    if (facePreset) body.face_preset = facePreset;
     if (prompt) body.prompt = prompt;
     if (imageEngine) body.image_engine = imageEngine;
     if (matchStyle !== undefined) body.match_style = Boolean(matchStyle);
@@ -738,6 +740,13 @@ export function createMotionStudio({
     ["alpha", "Use existing transparent alpha directly (RGBA)"],
     ["sam31", "SAM 3.1 guided subject cutout"],
     ["rmbg", "RMBG-2.0 background removal"],
+  ];
+
+  const MODEL3D_FACE_PRESETS = [
+    ["simple_object", "Simple object · 16k faces"],
+    ["standard_prop", "Standard prop · 36k faces"],
+    ["complex_character", "Complex character · 64k faces"],
+    ["high_detail", "Hero sculpt · 100k faces"],
   ];
 
   function buildModel3dSourceUi(row, {busy = false, enhancement = null, compact = false, onPatch = saveModel3dSlotPatch} = {}) {
@@ -803,6 +812,15 @@ export function createMotionStudio({
     const samPromptWrap = h("label", {class: fieldCls, hidden: true},
       h("span", {class: lblCls}, compact ? "SAM 3.1 subject prompt" : "SAM 3.1 subject prompt (confirm what to isolate)"),
       samPromptInput);
+    const activeFacePreset = MODEL3D_FACE_PRESETS.some(([val]) => val === m?.face_preset)
+      ? m.face_preset
+      : "standard_prop";
+    const facePresetSelect = h("select", {
+      disabled: busy,
+      value: activeFacePreset,
+      "aria-label": "3D mesh detail preset",
+      onchange: (e) => onPatch({face_preset: e.target.value}),
+    }, MODEL3D_FACE_PRESETS.map(([val, text]) => h("option", {value: val, selected: val === activeFacePreset}, text)));
     const bgModeSelect = h("select", {
       disabled: busy,
       "aria-label": "3D foreground masking mode",
@@ -870,6 +888,7 @@ export function createMotionStudio({
             onclick: () => generateShotModel3d(row.index, {
               sourceKind: "concept",
               withTexture: textureCheck.checked,
+              facePreset: facePresetSelect.value,
               backgroundMode: bgModeSelect.value,
               sam31Prompt: samPromptInput.value.trim(),
             }),
@@ -883,6 +902,7 @@ export function createMotionStudio({
               imageEngine: engineSelect.value,
               matchStyle: matchStyleCheck.checked,
               withTexture: textureCheck.checked,
+              facePreset: facePresetSelect.value,
               backgroundMode: bgModeSelect.value,
               sam31Prompt: samPromptInput.value.trim(),
             }),
@@ -912,6 +932,9 @@ export function createMotionStudio({
         engineSelect,
         !compact ? h("span", {class: "muted small"}, `Tip: Choose Nano Banana 3 for direct transparent RGBA, or any model with clean solid background (confirm with "Make clean RGBA" before Step 2). Defaults to ${drawEngineLabel}.`) : null),
       h("label", {class: fieldCls},
+        h("span", {class: lblCls}, compact ? "Mesh detail" : "Mesh detail preset"),
+        facePresetSelect),
+      h("label", {class: fieldCls},
         h("span", {class: lblCls}, compact ? "Foreground isolation" : "Foreground isolation mode"),
         bgModeSelect),
       samPromptWrap,
@@ -933,6 +956,7 @@ export function createMotionStudio({
                 sourceKind: "shot_still",
                 regionId: regionSelect?.value || "",
                 withTexture: textureCheck.checked,
+                facePreset: facePresetSelect.value,
                 backgroundMode: bgModeSelect.value,
                 sam31Prompt: samPromptInput.value.trim(),
               }),

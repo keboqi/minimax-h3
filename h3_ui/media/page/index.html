@@ -679,8 +679,14 @@
                     </select>
                   </label>
                   <div class="pair">
-                    <label class="stack small muted">Max faces
-                      <input class="field num" type="number" id="k3d-faces" value="50000" min="2000" max="250000" step="5000">
+                    <label class="stack small muted">Mesh detail
+                      <select class="field" id="k3d-face-preset">
+                        <option value="simple_object" data-faces="16000">Simple object · 16k faces</option>
+                        <option value="standard_prop" data-faces="36000" selected>Standard prop · 36k faces</option>
+                        <option value="complex_character" data-faces="64000">Complex character · 64k faces</option>
+                        <option value="high_detail" data-faces="100000">Hero sculpt · 100k faces</option>
+                        <option value="custom">Custom face count…</option>
+                      </select>
                     </label>
                     <label class="stack small muted">Foreground masking
                       <select class="field" id="k3d-bg-mode">
@@ -692,6 +698,9 @@
                       </select>
                     </label>
                   </div>
+                  <label class="stack small muted" id="k3d-custom-faces-box" hidden>Custom max faces (2,000–250,000)
+                    <input class="field num" type="number" id="k3d-faces" value="36000" min="2000" max="250000" step="2000">
+                  </label>
                   <label class="stack small muted" id="k3d-sam-prompt-box" hidden>SAM 3.1 subject to keep (confirm or edit)
                     <input class="field" type="text" id="k3d-sam-prompt" maxlength="240" placeholder="e.g. anime girl, knight with sword, brass astrolabe (blank = full subject)">
                   </label>

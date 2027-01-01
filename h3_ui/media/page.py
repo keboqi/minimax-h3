@@ -161,6 +161,11 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
                 "method_help": METHOD_HELP, "seedvr2_help": SEEDVR2_HELP,
                 "kandinsky3d_defaults": {
                     "with_texture": True,
+                    "face_preset": catalog.KANDINSKY3D_DEFAULT_FACE_PRESET,
+                    "face_presets": [
+                        {"id": pid, "label": label, "max_faces": faces}
+                        for pid, label, faces in catalog.KANDINSKY3D_FACE_PRESET_LABELS
+                    ],
                     "max_faces": catalog.KANDINSKY3D_DEFAULT_MAX_FACES,
                     "min_faces": catalog.KANDINSKY3D_MIN_FACES,
                     "max_faces_limit": catalog.KANDINSKY3D_MAX_FACES,

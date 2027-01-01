@@ -83,7 +83,8 @@ def _fit_checkerboard_axis(strips_is_c1) -> tuple[float, float, float] | None:
     if not runs:
         return None
     med_tile = float(np.median(runs))
-    if med_tile < 2.0 or med_tile > 96.0:
+    max_tile = max(96.0, float(max(len(s) for s in strips_is_c1)) * 0.12)
+    if med_tile < 2.0 or med_tile > max_tile:
         return None
 
     ref = strips_is_c1[0]
@@ -245,6 +246,62 @@ def _drop_checkerboard_dust_specks(bg_conn, arr, c1, c2) -> Any:
     return out
 
 
+def _remove_trapped_solid_pockets(bg_conn, arr, dist_map, tol_solid: float) -> Any:
+    """Clear enclosed uniform studio-backdrop loops (e.g. mug handles, arm/spear/cape gaps)
+    while preserving shaded light-colored clothing, fur, eyes, and specular armor highlights."""
+    import numpy as np
+
+    cand = dist_map <= (tol_solid + 2.0)
+    enclosed = cand & (~bg_conn)
+    if not bool(enclosed.any()):
+        return bg_conn
+    try:
+        from scipy import ndimage
+
+        labeled, count = ndimage.label(enclosed)
+    except Exception:
+        return bg_conn
+    if count <= 0:
+        return bg_conn
+
+    h, w = bg_conn.shape
+    max_med_dist = min(11.0, max(5.0, tol_solid * 0.38))
+    max_p90_dist = min(16.0, max(8.0, tol_solid * 0.52))
+    min_ring_contrast = tol_solid + 12.0
+    out = bg_conn.copy()
+
+    for idx, slc in enumerate(ndimage.find_objects(labeled), start=1):
+        if slc is None:
+            continue
+        # Pad slice by 3px so erosion/dilation have clean boundary context
+        y0 = max(0, slc[0].start - 3)
+        y1 = min(h, slc[0].stop + 3)
+        x0 = max(0, slc[1].start - 3)
+        x1 = min(w, slc[1].stop + 3)
+        pad_slc = (slice(y0, y1), slice(x0, x1))
+        comp = labeled[pad_slc] == idx
+        if int(comp.sum()) < 96:
+            continue
+        core = ndimage.binary_erosion(comp, iterations=2)
+        if int(core.sum()) < 64:
+            continue
+        core_dists = dist_map[pad_slc][core]
+        if float(np.median(core_dists)) > max_med_dist or float(np.percentile(core_dists, 90)) > max_p90_dist:
+            continue
+        core_rgb = arr[pad_slc][core]
+        if float(core_rgb.std(axis=0).max()) > 4.5:
+            continue
+        # Require a sharp foreground contrast step around the pocket (rejects gradual shading roll-off on garments)
+        ring = ndimage.binary_dilation(comp, iterations=3) & (~ndimage.binary_dilation(comp, iterations=1))
+        ring &= ~out[pad_slc]
+        if int(ring.sum()) < 16:
+            continue
+        if float(np.median(dist_map[pad_slc][ring])) < min_ring_contrast:
+            continue
+        out[pad_slc] |= comp
+    return out
+
+
 def extract_clean_background_mask(
     image_path: Path | str,
     *,
@@ -265,12 +322,18 @@ def extract_clean_background_mask(
         if orig_w < 8 or orig_h < 8:
             return None, "scene"
         max_dim = max(orig_w, orig_h)
+        # Keep native pixels up to 1536px so fine checkerboard grids never suffer bilinear Moiré
+        # and silhouette edges stay razor-sharp without upscaling blur.
+        work_limit = 1536
         work_img = (
             rgb_img.resize(
-                (max(8, int(round(orig_w * 640.0 / max_dim))), max(8, int(round(orig_h * 640.0 / max_dim)))),
+                (
+                    max(8, int(round(orig_w * float(work_limit) / max_dim))),
+                    max(8, int(round(orig_h * float(work_limit) / max_dim))),
+                ),
                 Image.Resampling.BILINEAR,
             )
-            if max_dim > 640
+            if max_dim > work_limit
             else rgb_img
         )
         arr = np.asarray(work_img, dtype=np.float32)
@@ -349,13 +412,36 @@ def extract_clean_background_mask(
     # 2) Otherwise detect a 1-color uniform solid / studio backdrop
     if bg_conn is None:
         bg_rgb = np.median(border, axis=0)
-        if float((np.linalg.norm(border - bg_rgb[None, :], axis=-1) <= tol_solid).mean()) < 0.78:
+        border_dists = np.linalg.norm(border - bg_rgb[None, :], axis=-1)
+        if float((border_dists <= tol_solid).mean()) < 0.78:
             return None, "scene"
         dist_map = np.linalg.norm(arr - bg_rgb[None, None, :], axis=-1)
-        bg_conn = _flood_fill_border(dist_map <= (tol_solid + 2.0))
+        if tolerance is None:
+            # Calibrate flood tolerance to actual backdrop noise/vignette and block flood-fill
+            # from chewing into high-texture light foreground (white fur, blonde hair, brushed silver).
+            inliers = border_dists[border_dists <= tol_solid]
+            b_p90 = float(np.percentile(inliers, 90)) if inliers.size else 4.0
+            core_tol = max(10.0, min(22.0, b_p90 * 1.4 + 6.0))
+            outer_tol = max(15.0, min(32.0, b_p90 * 2.0 + 10.0))
+            try:
+                from scipy import ndimage
+
+                local_span = (
+                    ndimage.maximum_filter(arr, size=(3, 3, 1))
+                    - ndimage.minimum_filter(arr, size=(3, 3, 1))
+                ).max(axis=-1)
+                bg_cand = (dist_map <= core_tol) | ((dist_map <= outer_tol) & (local_span <= 10.0))
+            except Exception:
+                bg_cand = dist_map <= outer_tol
+            eff_tol = outer_tol
+        else:
+            eff_tol = tol_solid
+            bg_cand = dist_map <= (tol_solid + 2.0)
+        bg_conn = _flood_fill_border(bg_cand)
+        bg_conn = _remove_trapped_solid_pockets(bg_conn, arr, dist_map, eff_tol)
         kind = "solid"
-        fringe_lo = max(10.0, tol_solid * 0.75)
-        fringe_span = max(14.0, tol_solid * 0.75)
+        fringe_lo = max(8.0, eff_tol * 0.72)
+        fringe_span = max(12.0, eff_tol * 0.75)
 
     fg = ~bg_conn
     if not (0.015 <= float(fg.mean()) <= 0.965):

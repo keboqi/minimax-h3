@@ -1649,6 +1649,13 @@
   let k3dUserPickedMode = false;
 
   const syncK3dControls = () => {
+    const facePresetEl = $("k3d-face-preset");
+    const facePreset = facePresetEl?.value || "standard_prop";
+    if ($("k3d-custom-faces-box")) $("k3d-custom-faces-box").hidden = facePreset !== "custom";
+    if (facePreset !== "custom" && facePresetEl && $("k3d-faces")) {
+      const presetFaces = Number(facePresetEl.selectedOptions?.[0]?.dataset?.faces || 0);
+      if (presetFaces > 0) $("k3d-faces").value = String(presetFaces);
+    }
     const mode = $("k3d-bg-mode")?.value || "auto";
     const bgKind = k3dInspectInfo?.background_kind || "";
     const showPrompt = mode === "sam31" || (mode === "auto" && bgKind === "scene");
@@ -1813,7 +1820,8 @@
         creativity: Number($("creativity").value ?? 4),
         temperature: Number($("temperature").value || 0),
         with_texture: Boolean($("k3d-texture")?.checked ?? true),
-        max_faces: Number($("k3d-faces")?.value || 50000),
+        face_preset: $("k3d-face-preset")?.value || "standard_prop",
+        max_faces: Number($("k3d-faces")?.value || 36000),
         renderer: $("k3d-renderer")?.value || "auto",
         ...k3dCutoutParams(),
         prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
@@ -3036,6 +3044,7 @@
 
     // Batch & Enhance
     $("method").addEventListener("change", renderMethod);
+    $("k3d-face-preset")?.addEventListener("change", syncK3dControls);
     $("k3d-bg-mode")?.addEventListener("change", () => { k3dUserPickedMode = true; resetK3dPreview(); syncK3dControls(); });
     $("k3d-tol")?.addEventListener("input", () => { if ($("k3d-tol-val")) $("k3d-tol-val").textContent = $("k3d-tol").value; });
     $("k3d-preview-btn")?.addEventListener("click", () => prepareK3dCutout({saveToMedia: false}));

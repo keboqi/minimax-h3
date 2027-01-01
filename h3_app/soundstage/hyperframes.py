@@ -22,6 +22,11 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from h3_app.catalog import (
+    KANDINSKY3D_FACE_PRESETS,
+    KANDINSKY3D_MAX_FACES,
+    KANDINSKY3D_MIN_FACES,
+)
 from h3_app.errors import H3Error
 
 SHOT_MODES = ("image", "motion", "hybrid")
@@ -445,6 +450,23 @@ def normalize_model3d_slot(
         out["concept_image"] = str(raw.get("concept_image")).strip()
     if raw.get("source_image"):
         out["source_image"] = str(raw.get("source_image")).strip()
+    raw_fp = str(raw.get("face_preset") or "").strip().lower()
+    raw_mf = raw.get("max_faces")
+    if raw_fp in KANDINSKY3D_FACE_PRESETS:
+        out["face_preset"] = raw_fp
+        out["max_faces"] = KANDINSKY3D_FACE_PRESETS[raw_fp]
+    elif raw_fp == "custom" or raw_mf not in (None, ""):
+        try:
+            mf = max(KANDINSKY3D_MIN_FACES, min(KANDINSKY3D_MAX_FACES, int(raw_mf)))
+        except (TypeError, ValueError):
+            if raw_fp == "custom":
+                out["face_preset"] = "custom"
+        else:
+            out["face_preset"] = "custom" if raw_fp == "custom" else next(
+                (pid for pid, count in KANDINSKY3D_FACE_PRESETS.items() if count == mf),
+                "custom",
+            )
+            out["max_faces"] = mf
     return out
 
 

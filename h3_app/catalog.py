@@ -703,7 +703,21 @@ UNLIMITED_SVG_DEFAULT_TEMPERATURE = 0.0
 UNLIMITED_SVG_MAX_TEMPERATURE = 1.0
 
 KANDINSKY3D_3D = "Kandinsky3D Image to 3D (GLB)"
-KANDINSKY3D_DEFAULT_MAX_FACES = 50_000
+KANDINSKY3D_FACE_PRESETS: dict[str, int] = {
+    "simple_object": 16_000,
+    "standard_prop": 36_000,
+    "complex_character": 64_000,
+    "high_detail": 100_000,
+}
+KANDINSKY3D_FACE_PRESET_LABELS: tuple[tuple[str, str, int | None], ...] = (
+    ("simple_object", "Simple object · 16k faces", 16_000),
+    ("standard_prop", "Standard prop · 36k faces", 36_000),
+    ("complex_character", "Complex character · 64k faces", 64_000),
+    ("high_detail", "Hero sculpt · 100k faces", 100_000),
+    ("custom", "Custom face count", None),
+)
+KANDINSKY3D_DEFAULT_FACE_PRESET = "standard_prop"
+KANDINSKY3D_DEFAULT_MAX_FACES = KANDINSKY3D_FACE_PRESETS[KANDINSKY3D_DEFAULT_FACE_PRESET]
 KANDINSKY3D_MIN_FACES = 2_000
 KANDINSKY3D_MAX_FACES = 250_000
 KANDINSKY3D_BACKGROUND_MODES = ("auto", "clean_bg", "alpha", "sam31", "rmbg")

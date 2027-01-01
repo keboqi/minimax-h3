@@ -1497,7 +1497,9 @@ def install_hyperframe_routes(
             if source_kind not in ("text", "concept", "shot_still", "media_image"):
                 raise H3Error("Choose a valid 3D generation source (text, concept, shot_still, or media_image).")
             k3d_opts = kandinsky3d.parse_kandinsky3d_options(body, strict=False)
+            explicit_face_budget = body.get("face_preset") not in (None, "") or body.get("max_faces") not in (None, "")
             with_texture_override = body.get("with_texture")
+            face_preset = k3d_opts["face_preset"]
             max_faces = k3d_opts["max_faces"]
             bg_mode = k3d_opts["background_mode"]
             sam31_prompt_override = k3d_opts["sam31_prompt"]
@@ -1554,6 +1556,16 @@ def install_hyperframe_routes(
                         if with_texture_override is not None
                         else bool(m_slot.get("with_texture", True))
                     )
+                    if explicit_face_budget:
+                        slot_face_preset, slot_max_faces = face_preset, max_faces
+                    elif m_slot.get("face_preset") or m_slot.get("max_faces"):
+                        slot_face_preset, slot_max_faces = kandinsky3d.resolve_face_preset(
+                            m_slot.get("face_preset"),
+                            m_slot.get("max_faces"),
+                            strict=False,
+                        )
+                    else:
+                        slot_face_preset, slot_max_faces = face_preset, max_faces
                     guard = PublicationGuard.capture(store.soundstage_project(name)[0], shot_row=row, shot_id=shot_id)
                     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{target_idx + 1}"
                     token = uuid.uuid4().hex[:8]
@@ -1620,11 +1632,21 @@ def install_hyperframe_routes(
                             run.status = f"{step_prefix} {stage_tag}{msg}"
                             run.revision += 1
 
+                        free_gpu_cb = getattr(export.deps, "free_gpu", None)
+                        if free_gpu_cb is None and need_offload:
+                            try:
+                                from h3_ui import application as _app_mod
+
+                                free_gpu_cb = getattr(_app_mod, "free_comfy_vram", None)
+                            except Exception:
+                                free_gpu_cb = None
+
                         reply_holder["reply"] = kandinsky3d.image_to_3d(
                             input_path=source_image,
                             output_path=target_glb,
                             with_texture=with_texture,
-                            max_faces=max_faces,
+                            max_faces=slot_max_faces,
+                            face_preset=slot_face_preset,
                             renderer=k3d_opts["renderer"],
                             mask_path=mask_path,
                             remove_background=(bg_mode == "rmbg"),
@@ -1633,7 +1655,9 @@ def install_hyperframe_routes(
                             bg_tolerance=bg_tolerance,
                             seed=seed,
                             render_preview=True,
+                            keep_geometry=False,
                             force_offload=need_offload,
+                            free_gpu=free_gpu_cb,
                             runtime=runtime,
                             hf_token=resolve_hf_token(),
                             report=on_progress,
@@ -1668,7 +1692,8 @@ def install_hyperframe_routes(
                                 "source_kind": source_kind,
                                 **({"image_engine": used_img_engine} if used_img_engine else {}),
                                 "with_texture": with_texture,
-                                "max_faces": max_faces,
+                                "face_preset": slot_face_preset,
+                                "max_faces": slot_max_faces,
                                 **{k: reply[k] for k in ("renderer", "uv_method") if reply.get(k)},
                                 "background_mode": bg_mode,
                                 "vertices": int(reply.get("vertices") or 0),
@@ -1688,6 +1713,8 @@ def install_hyperframe_routes(
                             "origin": "project",
                             "source_image": source_label,
                             "with_texture": with_texture,
+                            "face_preset": slot_face_preset,
+                            "max_faces": slot_max_faces,
                         }
                         if concept_name:
                             m3d_patch["concept_image"] = concept_name

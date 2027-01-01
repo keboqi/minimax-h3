@@ -467,6 +467,38 @@ class TestKandinsky3DNativeRasterizerAndPrep(unittest.TestCase):
         self.assertTrue(k3d._validate_uv_fast(result.vertices, result.faces, result.visual.uv))
         np.testing.assert_allclose(result.vertices[result.faces], mesh.vertices[mesh.faces])
 
+    def test_box_projection_peels_connected_overlapping_depth_layers_into_clean_charts(self):
+        # Build two connected +Z quad sheets (front bow layer overlapping chest layer in XY)
+        # bridged by +Z ramp triangles so all 18 triangles belong to the same +Z normal bucket.
+        verts = np.array(
+            [
+                # Back sheet (z = 0.0): 3x2 grid (4 quads = 8 tris)
+                [0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0], [0.5, 1.0, 0.0], [1.0, 1.0, 0.0],
+                # Bridge step (x = 1.15, z = 0.04 -> gentle slope keeping +Z dominant!)
+                [1.2, 0.0, 0.04], [1.2, 1.0, 0.04],
+                # Front overlapping sheet folding back over x in [0.1, 0.9] at z = 0.08
+                [0.9, 0.1, 0.08], [0.5, 0.1, 0.08], [0.1, 0.1, 0.08],
+                [0.9, 0.9, 0.08], [0.5, 0.9, 0.08], [0.1, 0.9, 0.08],
+            ],
+            dtype=np.float32,
+        )
+        faces = np.array(
+            [
+                [0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4],  # back sheet (+Z)
+                [2, 6, 7], [2, 7, 5],                        # gentle +Z bridge
+                [6, 11, 7], [6, 8, 11],                      # fold into front sheet (+Z)
+                [8, 9, 12], [8, 12, 11], [9, 10, 13], [9, 13, 12],  # front sheet (+Z)
+                # Pad to >=16 faces with non-overlapping side quads
+                [0, 3, 10], [3, 13, 10], [1, 0, 9], [0, 10, 9],
+            ],
+            dtype=np.int64,
+        )
+        mesh = SimpleNamespace(vertices=verts, faces=faces, visual=None)
+        result, method = k3d._box_island_atlas(mesh, 512)
+        self.assertEqual(method, "box_island")
+        self.assertTrue(k3d._validate_uv_fast(result.vertices, result.faces, result.visual.uv))
+
     def test_fast_mode_matches_fallback_without_starting_xatlas(self):
         mesh = _make_unit_cube_mesh()
         with patch.object(k3d, "_run_xatlas_tuned_subprocess", side_effect=TimeoutError) as unwrap:
@@ -1445,6 +1477,450 @@ class TestKandinsky3DStudioClient(unittest.TestCase):
             self.assertEqual(_resolve_tex_offload("auto", torch.device("cuda:0")), "model")
         with patch("h3_app.serve.models.kandinsky3d._gpu_total_gib", return_value=16.0):
             self.assertEqual(_resolve_tex_offload("auto", torch.device("cuda:0")), "sequential")
+
+    def test_run_def_fast_vectorized_stages_dijkstra_and_cancellation(self):
+        from h3_app.serve.models.kandinsky3d import (
+            _RequestCancelledError,
+            build_box_island_uv_atlas,
+            render_six_view_native,
+            run_def_fast,
+        )
+
+        # Build a closed 3D octahedron-like UV mesh with UV seams and test full 5-channel DEF bake
+        nu, nv = 24, 18
+        u = np.linspace(0, 2 * np.pi, nu, endpoint=False)
+        v = np.linspace(0.08 * np.pi, 0.92 * np.pi, nv)
+        uu, vv = np.meshgrid(u, v)
+        verts = np.stack(
+            [0.42 * np.sin(vv) * np.cos(uu), 0.42 * np.cos(vv), 0.42 * np.sin(vv) * np.sin(uu)],
+            axis=-1,
+        ).reshape(-1, 3).astype(np.float32)
+        faces = np.asarray(
+            [
+                tri
+                for r in range(nv - 1)
+                for c in range(nu)
+                for c2 in ((c + 1) % nu,)
+                for i0, i1, i2, i3 in ((r * nu + c, r * nu + c2, (r + 1) * nu + c, (r + 1) * nu + c2),)
+                for tri in ([i0, i2, i1], [i1, i2, i3])
+            ],
+            dtype=np.int64,
+        )
+        uv_mesh = build_box_island_uv_atlas(SimpleNamespace(vertices=verts, faces=faces, visual=None), uv_resolution=256)
+        rendered, _, _ = render_six_view_native(uv_mesh, resolution=192)
+        views = []
+        for idx in range(6):
+            yy, xx = np.mgrid[0:192, 0:192].astype(np.float32) / 192.0
+            rgb = np.stack([0.2 + 0.5 * xx, 0.25 + 0.5 * yy, np.full_like(xx, 0.12 * idx + 0.15)], axis=-1)
+            mr = np.stack([0.5 + 0.2 * xx, 0.15 + 0.1 * yy], axis=-1)
+            views.append(np.concatenate([rgb, mr], axis=-1).astype(np.float32))
+
+        baked, observed, diag = run_def_fast(uv_mesh, views, rendered, 256, "cpu", [1.0] * 6)
+        self.assertEqual(baked.shape, (256, 256, 5))
+        self.assertEqual(baked.dtype, np.uint8)
+        self.assertEqual(observed.shape, (256, 256))
+        self.assertGreater(int(diag["uv_raster"]["covered_texels"]), 500)
+        self.assertGreater(int(observed.sum()), 200)
+        self.assertEqual(len(diag["scalar_f2"]), 2)
+        # Every covered UV surface texel gets finite non-zero RGB + roughness/metallic values
+        valid_surface = diag["surface"]["valid"]
+        self.assertTrue(np.all(baked[valid_surface, :3].sum(axis=-1) > 0))
+
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(_RequestCancelledError):
+            run_def_fast(uv_mesh, views, rendered, 256, "cpu", [1.0] * 6, cancel_event=cancel)
+
+    def test_sanitize_rgba_despeckles_matting_dust_pads_borders_and_downscales_cleanly(self):
+        from h3_app.serve.models.kandinsky3d import prepare_conditioning_rgba, sanitize_rgba_for_3d_conditioning
+
+        # 1) External mask zeroes background RGB where alpha == 0 (no bright green halo bleed)
+        neon_bg = np.full((32, 32, 3), (0, 255, 0), dtype=np.uint8)
+        neon_bg[8:24, 8:24] = (200, 60, 40)
+        rgb_buf = io.BytesIO()
+        Image.fromarray(neon_bg, mode="RGB").save(rgb_buf, format="PNG")
+        mask_arr = np.zeros((32, 32), dtype=np.uint8)
+        mask_arr[8:24, 8:24] = 255
+        mask_buf = io.BytesIO()
+        Image.fromarray(mask_arr, mode="L").save(mask_buf, format="PNG")
+
+        rgba, has_alpha = prepare_conditioning_rgba(rgb_buf.getvalue(), mask_source=mask_buf.getvalue())
+        self.assertTrue(has_alpha)
+        arr = np.asarray(rgba)
+        self.assertEqual(tuple(arr[0, 0]), (0, 0, 0, 0))
+        self.assertEqual(tuple(arr[16, 16]), (200, 60, 40, 255))
+
+        # 2) Corner alpha=2 dust speck is cleared without triggering false border padding on centered subject
+        dusty = arr.copy()
+        dusty[0, 0] = (0, 255, 0, 2)
+        cleaned_centered = sanitize_rgba_for_3d_conditioning(Image.fromarray(dusty, mode="RGBA"))
+        self.assertEqual(cleaned_centered.size, (32, 32))
+        self.assertEqual(int(np.asarray(cleaned_centered)[0, 0, 3]), 0)
+
+        # 3) Bottom-cropped bust touching y == H-1 gets transparent border margin so recenter never skips
+        cropped = np.zeros((40, 40, 4), dtype=np.uint8)
+        cropped[10:40, 12:28] = (180, 120, 90, 255)
+        padded = sanitize_rgba_for_3d_conditioning(Image.fromarray(cropped, mode="RGBA"))
+        self.assertGreater(padded.width, 40)
+        self.assertGreater(padded.height, 40)
+        p_alpha = np.asarray(padded.getchannel("A"))
+        self.assertEqual(int(p_alpha[0, :].max()), 0)
+        self.assertEqual(int(p_alpha[-1, :].max()), 0)
+        self.assertEqual(int(p_alpha[:, 0].max()), 0)
+        self.assertEqual(int(p_alpha[:, -1].max()), 0)
+
+        # 4) Oversized >2048px RGBA downscales cleanly without bleeding neon background RGB
+        big_arr = np.zeros((2400, 1800, 4), dtype=np.uint8)
+        big_arr[..., :3] = (0, 255, 0)  # neon RGB in transparent region
+        big_arr[600:1800, 500:1300] = (200, 80, 40, 255)
+        big_buf = io.BytesIO()
+        Image.fromarray(big_arr, mode="RGBA").save(big_buf, format="PNG", compress_level=1)
+        big_out, big_has_alpha = prepare_conditioning_rgba(big_buf.getvalue())
+        self.assertTrue(big_has_alpha)
+        self.assertEqual(max(big_out.size), 2048)
+        big_out_arr = np.asarray(big_out)
+        # Interior stays pure red-orange with zero green contamination at edges
+        fg_pixels = big_out_arr[big_out_arr[..., 3] > 200]
+        self.assertLessEqual(int(fg_pixels[:, 1].max()), 85)
+
+    def test_high_res_small_tile_checkerboard_cutout_avoids_moire(self):
+        # 1024x1024 RGB image with fine 6px baked checkerboard (previously smeared by 640px downsampling)
+        h, w, tile = 1024, 1024, 6
+        yy, xx = np.mgrid[0:h, 0:w]
+        phase = ((yy // tile) + (xx // tile)) & 1
+        arr = np.repeat(np.where(phase[..., None] == 0, 194, 216).astype(np.uint8), 3, axis=-1)
+        arr[260:780, 300:724] = (195, 75, 55)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "hires_cb.png"
+            Image.fromarray(arr, mode="RGB").save(src, compress_level=1)
+            mask_png, kind = k3d_client.extract_clean_background_mask(src)
+        self.assertEqual(kind, "checkerboard")
+        self.assertIsNotNone(mask_png)
+        with Image.open(io.BytesIO(mask_png)) as im:
+            m = np.asarray(im.convert("L"))
+        self.assertEqual(m.shape, (1024, 1024))
+        self.assertEqual(int(m[10, 10]), 0)
+        self.assertEqual(int(m[512, 512]), 255)
+
+    def test_vram_aware_footprints_local_ipc_keep_geometry_and_negative_seed(self):
+        with patch("h3_app.kandinsky3d.detect_local_gpu", return_value=("RTX 4080", 16 * 1024)):
+            self.assertLessEqual(k3d_client._estimate_geo_footprint_mib("auto"), 16.0 * 1024.0)
+            self.assertEqual(k3d_client._estimate_tex_footprint_mib("auto"), 12.0 * 1024.0)
+        with patch("h3_app.kandinsky3d.detect_local_gpu", return_value=("RTX 4090", 24 * 1024)):
+            self.assertLessEqual(k3d_client._estimate_geo_footprint_mib("auto"), 16.0 * 1024.0)
+            self.assertEqual(k3d_client._estimate_tex_footprint_mib("auto"), 20.0 * 1024.0)
+        with patch("h3_app.kandinsky3d.detect_local_gpu", return_value=("RTX PRO 6000", 96 * 1024)):
+            self.assertEqual(k3d_client._estimate_geo_footprint_mib("auto"), 32.0 * 1024.0)
+            self.assertEqual(k3d_client._estimate_tex_footprint_mib("auto"), 24.0 * 1024.0)
+
+        with tempfile.TemporaryDirectory(prefix="h3-k3d-ipc-") as td:
+            root = Path(td)
+            comfy_dir = root / "ComfyUI"
+            models_root = comfy_dir / "models"
+            _create_fake_geo_dir(models_root / "kandinsky3d")
+            _create_fake_tex_dir(models_root / "kandinsky3d")
+            dino = k3d_client.dino_bundle_dir(models_root)
+            dino.mkdir(parents=True, exist_ok=True)
+            (dino / "config.json").write_text("{}", encoding="utf-8")
+            (dino / "preprocessor_config.json").write_text("{}", encoding="utf-8")
+            (dino / "model.safetensors").write_bytes(b"stub")
+
+            src_rgba = root / "hero.png"
+            src_rgba.write_bytes(_make_png_bytes(32, 32, mode="RGBA", transparent_border=True))
+            out_dir = root / "out" / "kandinsky3d"
+            out_glb = out_dir / "kandinsky3d_item.glb"
+            media_dir = root / "serve_media"
+            media_dir.mkdir(parents=True, exist_ok=True)
+
+            runtime = SimpleNamespace(
+                comfy_dir=comfy_dir,
+                script_dir=root,
+                output_dir=root / "out",
+                generation_timeout=120,
+            )
+            fake_mgr = MagicMock()
+            fake_mgr.settings = SimpleNamespace(endpoint_url="", media_dir=media_dir)
+            seen_calls: list[tuple[str, dict]] = []
+
+            def _fake_local_post(path: str, payload: dict, timeout: float = 600.0):
+                seen_calls.append((path, dict(payload)))
+                resp = MagicMock()
+                resp.status_code = 200
+                # Real local IPC uses file paths instead of multi-MB base64 strings!
+                self.assertIn("image_path", payload)
+                self.assertNotIn("image", payload)
+                self.assertIn("output_path", payload)
+                out_p = Path(payload["output_path"])
+                if path == "/v1/vision/mesh3d":
+                    out_p.write_bytes(b"glTF\x02\x00\x00\x00GEO_IPC")
+                    resp.json.return_value = {
+                        "type": "done",
+                        "output_path": str(out_p),
+                        "bytes": 19,
+                        "vertices": 8,
+                        "faces": 12,
+                        "watertight": True,
+                        "seed": payload["seed"],
+                        "elapsed_s": 0.4,
+                    }
+                elif path == "/v1/vision/texture3d":
+                    self.assertIn("mesh_path", payload)
+                    self.assertNotIn("mesh", payload)
+                    self.assertEqual(Path(payload["mesh_path"]).read_bytes(), b"glTF\x02\x00\x00\x00GEO_IPC")
+                    out_p.write_bytes(b"glTF\x02\x00\x00\x00TEX_IPC")
+                    resp.json.return_value = {
+                        "type": "done",
+                        "output_path": str(out_p),
+                        "bytes": 19,
+                        "renderer": "native",
+                        "uv_method": "xatlas",
+                        "vertices": 24,
+                        "faces": 12,
+                        "watertight": True,
+                        "seed": payload["seed"],
+                        "elapsed_s": 0.6,
+                    }
+                else:
+                    raise AssertionError(f"Unexpected path: {path}")
+                return resp
+
+            fake_mgr.post_json.side_effect = _fake_local_post
+            with (
+                patch("h3_app.kandinsky3d.supports_local_gpu", return_value=True),
+                patch("h3_app.serve.client.shared_h3_serve", return_value=fake_mgr),
+                patch("h3_app.gpu_runtime.persist_caches"),
+            ):
+                res = k3d_client.image_to_3d(
+                    input_path=src_rgba,
+                    output_path=out_glb,
+                    with_texture=True,
+                    keep_geometry=False,
+                    seed=-1,
+                    runtime=runtime,
+                    report=None,
+                )
+
+            self.assertEqual(len(seen_calls), 2)
+            geo_seed = seen_calls[0][1]["seed"]
+            tex_seed = seen_calls[1][1]["seed"]
+            self.assertGreaterEqual(geo_seed, 0)
+            self.assertEqual(geo_seed, tex_seed)
+            self.assertEqual(res["seed"], geo_seed)
+            self.assertTrue(out_glb.is_file())
+            self.assertEqual(out_glb.read_bytes(), b"glTF\x02\x00\x00\x00TEX_IPC")
+            # keep_geometry=False leaves NO orphan *_geometry.glb in Media folder!
+            self.assertEqual([p.name for p in out_dir.glob("*.glb")], ["kandinsky3d_item.glb"])
+            self.assertNotIn("geometry_output", res)
+            # IPC scratch folder is completely clean after completion
+            self.assertEqual(list((media_dir / "mesh3d_ipc").glob("*")), [])
+
+    def test_batched_cfg_texture_diffusion_halves_forwards_and_handles_oom(self):
+        from h3_app.serve.models.kandinsky3d.runners import _diffuse_texture_maps_fast
+
+        class _FakeTexTransformer:
+            def __init__(self, *, fail_batch2: bool = False):
+                self.dtype = torch.float32
+                self.config = SimpleNamespace(out_channels=4, patch_size=2)
+                self.calls: list[tuple[int, bool]] = []
+                self.rope_calls = 0
+                self.fail_batch2 = fail_batch2
+
+            def rope(self, rotary_input):
+                self.rope_calls += 1
+                return (torch.ones(16, 4), torch.zeros(16, 4))
+
+            def __call__(
+                self,
+                model_in,
+                prompt,
+                img_cond,
+                t_b,
+                orig_s,
+                targ_s,
+                crop,
+                *,
+                return_dict=False,
+                image_rotary_emb=None,
+            ):
+                b = int(model_in.shape[0])
+                if self.fail_batch2 and b == 2:
+                    raise torch.cuda.OutOfMemoryError("simulated OOM on batch=2")
+                self.calls.append((b, image_rotary_emb is not None))
+                # Deterministic linear function of model_in + img_cond so B=2 equals 2x B=1
+                lat = model_in[:, :4]
+                ic = img_cond[:, :4]
+                ic_pad = torch.nn.functional.interpolate(ic, size=lat.shape[-2:], mode="nearest")
+                return (lat * 0.5 + ic_pad * 0.25,)
+
+        class _FakeVAE:
+            dtype = torch.float32
+            config = SimpleNamespace(scaling_factor=1.0)
+
+            def decode(self, z):
+                return SimpleNamespace(sample=torch.tanh(z[:, :3]))
+
+        class _FakeSched:
+            config = SimpleNamespace(
+                num_train_timesteps=1000,
+                base_image_seq_len=256,
+                base_shift=0.5,
+                max_shift=1.15,
+            )
+
+            def set_timesteps(self, steps=None, device=None, timesteps=None, sigmas=None, mu=None):
+                self.timesteps = torch.tensor(timesteps or [1000.0, 500.0, 1.0], device=device, dtype=torch.float32)
+
+            def step(self, pred, t, latents, generator=None):
+                return SimpleNamespace(prev_sample=latents - 0.1 * pred)
+
+        def _build_pipe(fail_batch2: bool):
+            tx = _FakeTexTransformer(fail_batch2=fail_batch2)
+            cfg = SimpleNamespace(
+                n_rows=3,
+                n_cols=2,
+                canvas_height=48,
+                canvas_width=32,
+                pbr_start=True,
+                num_inference_steps=4,
+                guidance_scale=2.5,
+                material_guidance_scale=1.5,
+            )
+
+            class _Pipe:
+                _execution_device = torch.device("cpu")
+                transformer = tx
+                vae = _FakeVAE()
+                scheduler = _FakeSched()
+                config = cfg
+                vae_scale_factor = 8
+
+                @staticmethod
+                def _rgba(im, *, device):
+                    arr = np.asarray(im.convert("RGBA"), dtype=np.float32) / 255.0
+                    t = torch.from_numpy(arr).permute(2, 0, 1).to(device)
+                    return t[:3], t[3:4]
+
+                def _canvas(self, items, *, device):
+                    tiles = []
+                    for it in items:
+                        t = torch.as_tensor(it, device=device, dtype=torch.float32)
+                        if t.ndim == 3 and t.shape[-1] == 3:
+                            t = t.permute(2, 0, 1)
+                        if t.shape[0] == 1:
+                            t = t.expand(3, -1, -1)
+                        tiles.append(torch.nn.functional.interpolate(t[None], size=(16, 16), mode="bilinear", align_corners=False)[0])
+                    rows = [torch.cat(tiles[i : i + 2], dim=2) for i in range(0, 6, 2)]
+                    return torch.cat(rows, dim=1)[None]
+
+                @staticmethod
+                def _encode(img):
+                    return torch.nn.functional.avg_pool2d(img[:, :2], kernel_size=8, stride=8)
+
+                @staticmethod
+                def _normal_vae_range(img):
+                    return img * 2 - 1
+
+            return _Pipe(), tx
+
+        img = Image.open(io.BytesIO(_make_png_bytes(16, 16, mode="RGBA", transparent_border=True)))
+        pos_maps = [np.zeros((16, 16, 3), dtype=np.float32) for _ in range(6)]
+        nrm_maps = [np.full((16, 16, 3), 0.5, dtype=np.float32) for _ in range(6)]
+
+        # 1) Batched B=2 runs 4 forwards (not 8!), caches RoPE once, and emits 4 step events
+        pipe_fast, tx_fast = _build_pipe(fail_batch2=False)
+        steps_seen: list[tuple[int, int]] = []
+        out_fast = _diffuse_texture_maps_fast(
+            pipe_fast,
+            img,
+            position_maps=pos_maps,
+            normal_maps=nrm_maps,
+            generator=torch.Generator().manual_seed(99),
+            num_inference_steps=4,
+            guidance_scale=2.5,
+            material_guidance_scale=1.5,
+            cancel_event=None,
+            on_step=lambda s, tot: steps_seen.append((s, tot)),
+        )
+        self.assertEqual(tx_fast.rope_calls, 1)
+        self.assertEqual(tx_fast.calls, [(2, True)] * 4)
+        self.assertEqual(steps_seen, [(1, 4), (2, 4), (3, 4), (4, 4)])
+
+        # 2) OOM on B=2 automatically falls back to B=1 and produces identical latents/textures!
+        pipe_oom, tx_oom = _build_pipe(fail_batch2=True)
+        out_oom = _diffuse_texture_maps_fast(
+            pipe_oom,
+            img,
+            position_maps=pos_maps,
+            normal_maps=nrm_maps,
+            generator=torch.Generator().manual_seed(99),
+            num_inference_steps=4,
+            guidance_scale=2.5,
+            material_guidance_scale=1.5,
+            cancel_event=None,
+            on_step=None,
+        )
+        self.assertEqual(tx_oom.rope_calls, 1)
+        self.assertEqual(tx_oom.calls, [(1, True)] * 8)
+        torch.testing.assert_close(out_fast.albedo, out_oom.albedo, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(out_fast.material, out_oom.material, atol=1e-6, rtol=1e-6)
+
+    def test_solid_background_clears_enclosed_handle_and_spear_loops_while_preserving_light_garments(self) -> None:
+        from h3_app.kandinsky3d.cutout import apply_mask_to_rgba_png, extract_clean_background_mask
+
+        # Uniform light-grey studio backdrop (#E4E6EB = 228, 230, 235)
+        canvas = np.zeros((256, 256, 3), dtype=np.uint8)
+        canvas[:, :] = (228, 230, 235)
+
+        # 1) Enclosed foreground ring (e.g. teapot handle / spear-arm-cloak loop) trapping real flat studio backdrop
+        yy, xx = np.ogrid[:256, :256]
+        ring_dist = np.sqrt((yy - 96) ** 2 + (xx - 128) ** 2)
+        handle_ring = (ring_dist >= 28.0) & (ring_dist <= 44.0)
+        canvas[handle_ring] = (150, 95, 45)  # bamboo/spear foreground
+
+        # 2) Foreground body below with a shaded light-silver armor/garment patch whose center crosses close to bg_rgb
+        body = (yy >= 136) & (yy <= 232) & (xx >= 72) & (xx <= 184)
+        canvas[body] = (135, 35, 45)  # crimson cloak
+        # Smoothly shaded silver-white breastplate (gradual shading roll-off + realistic surface gradient)
+        armor = (yy >= 152) & (yy <= 204) & (xx >= 96) & (xx <= 160)
+        shade = np.clip(210.0 + (xx - 96) * 0.65 + (yy - 152) * 0.35, 195.0, 252.0)
+        canvas[armor, 0] = shade.astype(np.uint8)[armor]
+        canvas[armor, 1] = np.clip(shade + 1.0, 0, 255).astype(np.uint8)[armor]
+        canvas[armor, 2] = np.clip(shade + 5.0, 0, 255).astype(np.uint8)[armor]
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "studio_loop.png"
+            Image.fromarray(canvas, mode="RGB").save(src)
+            mask_bytes, kind = extract_clean_background_mask(src)
+            self.assertEqual(kind, "solid")
+            self.assertIsNotNone(mask_bytes)
+            rgba_bytes, _ = apply_mask_to_rgba_png(src, mask_bytes)
+            rgba = np.asarray(Image.open(io.BytesIO(rgba_bytes)), dtype=np.uint8)
+
+            # Enclosed flat studio backdrop inside the handle/spear loop is cleared to transparent!
+            self.assertEqual(int(rgba[96, 128, 3]), 0)
+            # Handle ring itself stays opaque foreground
+            self.assertEqual(int(rgba[96, 92, 3]), 255)
+            # Shaded silver-white breastplate stays 100% opaque foreground (zero false interior holes!)
+            self.assertTrue(np.all(rgba[156:200, 100:156, 3] == 255))
+
+    def test_sanitize_rgba_preserves_aspect_ratio_on_non_square_portrait_and_landscape(self) -> None:
+        from h3_app.serve.models.kandinsky3d.mesh_io import sanitize_rgba_for_3d_conditioning
+
+        # 9:16 portrait subject (tall slender 200x700 character inside 360x800 canvas)
+        portrait = np.zeros((800, 360, 4), dtype=np.uint8)
+        portrait[50:750, 80:280] = (180, 60, 70, 255)
+        out = sanitize_rgba_for_3d_conditioning(Image.fromarray(portrait, mode="RGBA"))
+        self.assertEqual(out.size[0], out.size[1])  # Square canvas prevents upstream prepare_canvas squash!
+        alpha = np.asarray(out.getchannel("A"), dtype=np.uint8)
+        ys, xs = np.nonzero(alpha > 0)
+        fg_w = int(xs.max() - xs.min() + 1)
+        fg_h = int(ys.max() - ys.min() + 1)
+        self.assertAlmostEqual(fg_h / fg_w, 700.0 / 200.0, places=2)
+        # Margin guaranteed on all 4 borders
+        self.assertGreater(int(xs.min()), 4)
+        self.assertGreater(int(ys.min()), 4)
+        self.assertLess(int(xs.max()), out.size[0] - 5)
+        self.assertLess(int(ys.max()), out.size[1] - 5)
 
 
 if __name__ == "__main__":

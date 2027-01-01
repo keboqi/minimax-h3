@@ -528,7 +528,8 @@
             method: "Kandinsky3D Image to 3D (GLB)",
             layer_id: layer.id,
             with_texture: true,
-            max_faces: 50000,
+            face_preset: "standard_prop",
+            max_faces: 36000,
             background_mode: "alpha",
             seed: -1,
           });
