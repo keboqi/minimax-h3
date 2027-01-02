@@ -288,8 +288,7 @@ MAX_DECISION_CHANGES = 60
 def _decision_key() -> str | None:
     from h3_app.llm import decisions, gemma
 
-    # The writer's own Gemini key, when it set one for its Gemma checks, else GEMINI_API_KEY.
-    return decisions.key_or_none(gemma.current_key())
+    return decisions.key_or_none(gemma.writer_key())
 
 
 def repair_probabilities(changes: list[tuple]) -> list[float | None] | None:

@@ -442,7 +442,7 @@ def direct_soundstage_script(script: str, cast: list[dict], script_mode: str, as
     from h3_app.soundstage.lint import direction_share, merge_direction, needs_direction_with_decision
     from h3_app.workflows.drama3 import names_to_tags, tags_to_names
 
-    if not needs_direction_with_decision(script, api_key=gemma.current_key()):
+    if not needs_direction_with_decision(script, api_key=gemma.writer_key()):
         return script, ""
     names = {int(entry["speaker_id"]): entry["name"] for entry in cast}
     try:

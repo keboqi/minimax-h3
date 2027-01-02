@@ -488,7 +488,7 @@ class DecisionClientExtendedTests(unittest.TestCase):
         self.assertEqual(blocks[1]["mime_type"], "video/mp4")
         mock_session.__exit__.assert_called_once()
 
-    def test_retries_charge_budget_once_and_settle_exact_tokens(self):
+    def test_retries_count_requests_and_settle_only_successful_tokens(self):
         decisions.reset_budget()
         http = MagicMock()
         r503_a = response(503, {"error": {"message": "busy 1"}})
@@ -505,8 +505,9 @@ class DecisionClientExtendedTests(unittest.TestCase):
             out = decisions.decide({"q": decisions.yes_no("Ok?")}, "shared text", key="k", http=http)
         self.assertEqual(decisions.yes_probability(out["q"]), 0.9)
         stats = decisions.usage_stats()
-        self.assertEqual(stats["requests"], 1)
-        self.assertEqual(stats["rpm_used"], 1)
+        self.assertEqual(stats["requests"], 3)
+        self.assertEqual(stats["rpm_used"], 3)
+        self.assertEqual(stats["rpd_used"], 3)
         self.assertEqual(stats["input_tokens"], 345)
         self.assertEqual(stats["tpm_used"], 345)
 

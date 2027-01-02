@@ -600,20 +600,20 @@ def audit_sfx_clips(
     api_key: str = "",
     key: str = "",
 ) -> dict[str, Any] | None:
-    """Batch-audit resolved/generated Sound Stage SFX clips in ONE Gemini Decision call."""
+    """Audit independent cues in bounded groups, retaining original cue numbers."""
     resolved_key = decisions.key_or_none(key or api_key)
     valid = [(str(name), Path(p), str(desc or "").strip()) for name, p, desc in clips if p and Path(p).is_file()]
     if resolved_key is None or not valid:
         return None
 
-    try:
+    def audit_group(group):
         with ExitStack() as stack:
             tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-sfx-audit-")))
             raw_items: list[Any] = [
                 decisions.text("Audit each Sound Stage sound cue against its description and check for artifacts or stray vocals.")
             ]
             questions: dict[str, dict[str, Any]] = {}
-            for i, (cue_name, clip_path, desc) in enumerate(valid[:16]):
+            for i, (cue_name, clip_path, desc) in group:
                 compact = write_compact_audio(clip_path, tmp_dir / f"cue_{i}.mp3", max_seconds=12.0)
                 raw_items.append(decisions.text(f"Cue [{i}] {cue_name}: {desc or '(sound effect)'}"))
                 raw_items.append(decisions.media_spec(compact))
@@ -627,11 +627,18 @@ def audit_sfx_clips(
                     no="Stray speech, clipping, or harsh distortion.",
                 )
             blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
-            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
+            return decisions.decide(questions, blocks, key=resolved_key, timeout=90)
 
+    try:
+        cues = list(enumerate(valid[:16]))
+        size = decisions.MEDIA_BATCH_SIZE["audio"]
+        groups = [cues[i:i + size] for i in range(0, len(cues), size)]
+        answers = {}
+        for result in decisions.iter_batches(audit_group, groups, key=resolved_key, media_kind="audio"):
+            answers.update(result)
         results: list[dict[str, Any]] = []
         flagged: list[str] = []
-        for i, (cue_name, _clip_path, _desc) in enumerate(valid[:16]):
+        for i, (cue_name, _clip_path, _desc) in cues:
             fit_pct = _score_pct(answers.get(f"fit_{i}"))
             clean_p = decisions.yes_probability(answers.get(f"clean_{i}"))
             ok = (fit_pct is None or fit_pct >= 50) and (clean_p is None or clean_p >= 0.5)

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
 from uuid import uuid4
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -1218,7 +1219,13 @@ def resolve_uncertain_with_gemini_decision(
     limit = max(1, int(max_batches)) if not pace_batches else len(batches)
     with TemporaryDirectory(prefix="h3-lip-sync-decision-") as directory:
         work_dir = Path(directory)
-        for batch_idx, batch in enumerate(batches[:limit]):
+
+        failed = Event()
+
+        def review_batch(batch_idx: int):
+            if failed.is_set():
+                return {}, {}
+            batch = batches[batch_idx]
             check_cancelled()
             raw_items: list[Any] = [
                 decisions.text(
@@ -1262,8 +1269,8 @@ def resolve_uncertain_with_gemini_decision(
                 )
                 meta_by_q[q_key] = (shot, speaker, tracks_by_key, mid, cache_key)
 
-            if not questions:
-                continue
+            if not questions or failed.is_set():
+                return {}, {}
             try:
                 with ExitStack() as stack:
                     blocks = decisions.prepare_input_blocks(
@@ -1273,12 +1280,25 @@ def resolve_uncertain_with_gemini_decision(
                         default_resolution="low",
                         question_count=len(questions),
                     )
-                    summary["batches_sent"] += 1
                     answers = ask(questions, blocks, key=key, timeout=120)
             except decisions.DecisionError:
-                summary["errors"] += 1
-                break
+                failed.set()
+                return meta_by_q, None
+            return meta_by_q, answers
 
+        # Free lip-sync batches can individually consume up to 40k of the 50k TPM budget.
+        # Paid uses the benchmarked video worker limit.
+        workers = None if decisions.processing_tier(key) == decisions.TIER_PAID else 1
+        indices = list(range(min(len(batches), limit)))
+        for meta_by_q, answers in decisions.iter_batches(
+            review_batch, indices, key=key, max_parallel=workers, media_kind="video",
+        ):
+            if not meta_by_q:
+                continue
+            summary["batches_sent"] += 1
+            if answers is None:
+                summary["errors"] += 1
+                continue
             for q_key, (shot, speaker, tracks_by_key, mid, cache_key) in meta_by_q.items():
                 resolved = _parse_choice_decision(
                     answers.get(q_key),

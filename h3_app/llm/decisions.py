@@ -14,7 +14,9 @@ from __future__ import annotations
 import atexit
 import base64
 from collections import OrderedDict, deque
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+import contextvars
 from dataclasses import dataclass
 import datetime
 from email.utils import parsedate_to_datetime
@@ -23,28 +25,30 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Empty, LifoQueue
 import random
 import re
 import threading
 import time
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, TypeVar
 import wave
+from zoneinfo import ZoneInfo
 
 import requests
-from requests.adapters import HTTPAdapter
 
 from h3_app.catalog import GEMINI_API_ROOT
 from h3_app.errors import H3Error
 
 from . import media_type
-from .gemini import Session as _GeminiSession, delete_uploaded_file, error, resolve_key, session_key_status
+from .gemini import Session as _GeminiSession, delete_uploaded_file, env_key, error, free_env_key, session_key
 
 MODEL = "gemini-decision-2"
 ENDPOINT = f"{GEMINI_API_ROOT}/v1beta/decisions"
 MAX_QUESTIONS = 1000
-# Requests are kept well under the 1,000-question ceiling: a smaller batch loses less to one
-# failure, and questions about many items in one input are answered more reliably.
-DEFAULT_CHUNK = 200
+# Pack shared input once, within both the context window and the tier's TPM.
+DEFAULT_CHUNK = MAX_QUESTIONS
+CONTEXT_TOKENS = 262_144
+INPUT_USD_PER_MILLION = 0.10
 # Inline media is limited to 100 MB per request; base64 grows it by a third.
 MAX_INLINE_BYTES = 60 * 1024 * 1024
 FILES_API_THRESHOLD_BYTES = 15 * 1024 * 1024
@@ -62,24 +66,40 @@ SETTINGS_KEY = "llm.decision"
 TIER_FREE = "free"
 TIER_PAID = "paid"
 TIERS = (TIER_FREE, TIER_PAID)
-TIER_LIMITS: dict[str, tuple[int, int]] = {
-    TIER_FREE: (200, 50_000),
-    TIER_PAID: (1_500, 1_000_000),
+# RPM, TPM, RPD (https://aistudio.google.com/docs/rate-limits#gemini-decision-2)
+TIER_LIMITS = {
+    TIER_FREE: (200, 50_000, 10_000),
+    TIER_PAID: (4_500, 3_000_000, 150_000),
+}
+TIER_WORKERS = {TIER_FREE: 2, TIER_PAID: 8}
+# Benchmarked media defaults: audio=4 avoids the 2/16 answer flips seen at 8;
+# image=2 avoids Free per-request image latency spikes; video=4 balances speed,
+# request count, and token overhead with 0 flips.
+MEDIA_BATCH_SIZE = {
+    "audio": 4,
+    "image": 2,
+    "video": 4,
+}
+MEDIA_WORKERS = {
+    TIER_FREE: {"audio": 4, "image": 4, "video": 2},
+    TIER_PAID: {"audio": 8, "image": 8, "video": 4},
 }
 _VALID_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-_http_thread_local = threading.local()
+
+def _session_slots(workers: int) -> LifoQueue[requests.Session | None]:
+    # Each slot grants exclusive use of a connection across short-lived batch
+    # threads. Reuse the most recently active connection first.
+    slots: LifoQueue[requests.Session | None] = LifoQueue(workers)
+    for _ in range(workers):
+        slots.put(None)
+    return slots
 
 
-def _get_http_session() -> requests.Session:
-    session = getattr(_http_thread_local, "session", None)
-    if session is None:
-        session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
-        _http_thread_local.session = session
-    return session
+_SLOTS = {
+    tier: _session_slots(max(TIER_WORKERS[tier], *MEDIA_WORKERS[tier].values()))
+    for tier in TIERS
+}
 
 
 def _redact_secret(message: Any, key: str = "") -> str:
@@ -176,76 +196,92 @@ def save_decision_settings(settings: DecisionSettings, store=None) -> DecisionSe
     return validated
 
 
+def _quota_day() -> datetime.date:
+    return datetime.datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+@dataclass(eq=False)
+class _Reservation:
+    started: float
+    tokens: int
+    day: datetime.date
+    generation: int
+    active: bool = True
+
+
 class _DecisionBudget:
-    """Sliding 60s RPM/TPM window and cumulative session telemetry for Gemini Decision."""
+    """Local sliding minute, Pacific calendar day and resettable session metrics."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._window: deque[list[Any]] = deque()  # [monotonic_ts, tokens]
-        self._requests = 0
-        self._input_tokens = 0
-        self._errors = 0
-        self._last_error = ""
+        self._window: deque[_Reservation] = deque()
+        self._day = None
+        self._generation = 0
+        self.reset()
 
     def _prune_locked(self, now: float) -> None:
-        while self._window and now - self._window[0][0] >= 60.0:
-            self._window.popleft()
+        day = _quota_day()
+        if day != self._day:
+            self._day = day
+            self._daily = 0
+        while self._window and now - self._window[0].started >= 60.0:
+            expired = self._window.popleft()
+            expired.active = False
+            self._minute_tokens -= expired.tokens
 
     def reserve(self, est_tokens: int, *, tier: str = TIER_FREE, deadline: float | None = None,
-                pace: bool = True) -> list[Any]:
-        rpm_limit, tpm_limit = TIER_LIMITS.get(tier, TIER_LIMITS[TIER_FREE])
+                stop: threading.Event | None = None) -> _Reservation:
+        rpm, tpm, rpd = TIER_LIMITS[tier]
         tokens = max(1, int(est_tokens))
+        if tokens > tpm:
+            raise DecisionError("Decision input exceeds the tier's per-minute token budget.")
         while True:
-            wait_for = 0.0
+            _check_not_cancelled()
+            if stop is not None and stop.is_set():
+                raise DecisionError("Gemini Decision batch stopped.")
             with self._lock:
                 now = time.monotonic()
                 self._prune_locked(now)
-                rpm_used = len(self._window)
-                tpm_used = sum(entry[1] for entry in self._window)
-                over_rpm = rpm_used >= rpm_limit
-                over_tpm = tpm_used > 0 and (tpm_used + tokens) > tpm_limit
-                if not pace or (not over_rpm and not over_tpm):
-                    entry = [now, tokens]
+                if self._daily >= rpd:
+                    raise DecisionError("Decision daily request quota reached. Resets at midnight Pacific time.", 429)
+                if len(self._window) < rpm and self._minute_tokens + tokens <= tpm:
+                    entry = _Reservation(now, tokens, self._day, self._generation)
                     self._window.append(entry)
+                    self._minute_tokens += tokens
+                    self._daily += 1
                     self._requests += 1
                     self._input_tokens += tokens
                     return entry
-                oldest = self._window[0][0]
-                wait_for = max(0.05, 60.05 - (now - oldest))
+                wait_for = max(0.05, 60.05 - (now - self._window[0].started))
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 2.0:
-                    # Not enough deadline left to pace; fire without further sleep.
-                    with self._lock:
-                        now2 = time.monotonic()
-                        self._prune_locked(now2)
-                        entry = [now2, tokens]
-                        self._window.append(entry)
-                        self._requests += 1
-                        self._input_tokens += tokens
-                        return entry
+                    raise DecisionError("Gemini Decision quota wait exceeded the deadline.")
                 wait_for = min(wait_for, remaining - 2.0)
-            time.sleep(min(wait_for, 5.0))
+            time.sleep(min(wait_for, 0.5))
 
-    def rollback(self, entry: list[Any] | None) -> None:
-        """Release a reservation that aborted before any HTTP request was dispatched."""
-        if entry is None:
-            return
+    def rollback(self, entry: _Reservation) -> None:
+        """Release a reservation that aborted before HTTP dispatch."""
         with self._lock:
-            try:
+            if entry in self._window:
                 self._window.remove(entry)
-            except ValueError:
-                pass
-            self._requests = max(0, self._requests - 1)
-            self._input_tokens = max(0, self._input_tokens - int(entry[1]))
+                self._minute_tokens -= entry.tokens
+            if entry.day == self._day:
+                self._daily = max(0, self._daily - 1)
+            if entry.generation == self._generation:
+                self._requests -= 1
+                self._input_tokens -= entry.tokens
 
-    def settle(self, entry: list[Any], actual_tokens: int) -> None:
-        if actual_tokens <= 0:
-            return
+    def settle(self, entry: _Reservation, actual_tokens: int, *, paid: bool = False) -> None:
         with self._lock:
-            delta = int(actual_tokens) - int(entry[1])
-            entry[1] = int(actual_tokens)
-            self._input_tokens = max(0, self._input_tokens + delta)
+            delta = actual_tokens - entry.tokens
+            entry.tokens = actual_tokens
+            if entry.active:
+                self._minute_tokens += delta
+            if entry.generation == self._generation:
+                self._input_tokens += delta
+                if paid:
+                    self._paid_tokens += actual_tokens
 
     def record_error(self, message: str) -> None:
         with self._lock:
@@ -253,26 +289,36 @@ class _DecisionBudget:
             self._last_error = str(message or "")[:240]
 
     def stats(self, *, tier: str = TIER_FREE) -> dict[str, Any]:
-        rpm_limit, tpm_limit = TIER_LIMITS.get(tier, TIER_LIMITS[TIER_FREE])
-        now = time.monotonic()
+        rpm, tpm, rpd = TIER_LIMITS[tier]
         with self._lock:
-            self._prune_locked(now)
+            self._prune_locked(time.monotonic())
             return {
                 "requests": self._requests,
                 "input_tokens": self._input_tokens,
+                "paid_input_tokens": self._paid_tokens,
+                "estimated_cost_usd": self._paid_tokens * INPUT_USD_PER_MILLION / 1_000_000,
                 "errors": self._errors,
                 "last_error": self._last_error,
                 "rpm_used": len(self._window),
-                "tpm_used": sum(entry[1] for entry in self._window),
-                "rpm_limit": rpm_limit,
-                "tpm_limit": tpm_limit,
+                "tpm_used": self._minute_tokens,
+                "rpd_used": self._daily,
+                "rpm_limit": rpm,
+                "tpm_limit": tpm,
+                "rpd_limit": rpd,
             }
 
-    def reset(self) -> None:
+    def reset(self, *, counters_only: bool = False) -> None:
         with self._lock:
-            self._window.clear()
+            if not counters_only:
+                for entry in self._window:
+                    entry.active = False
+                self._window.clear()
+                self._minute_tokens = 0
+                self._daily = 0
+            self._generation += 1
             self._requests = 0
             self._input_tokens = 0
+            self._paid_tokens = 0
             self._errors = 0
             self._last_error = ""
 
@@ -354,8 +400,11 @@ class _UploadedMediaCache:
             return sum(1 for exp, _ak, _inf in self._entries.values() if exp > now)
 
 
-_BUDGET = _DecisionBudget()
+_BUDGETS = {tier: _DecisionBudget() for tier in TIERS}
 _FILE_CACHE = _UploadedMediaCache()
+# Serialize cache misses for the same file so a duplicate upload cannot delete
+# another worker's URI. Fixed stripes keep lock storage bounded.
+_UPLOAD_LOCKS = tuple(threading.Lock() for _ in range(64))
 atexit.register(_FILE_CACHE.clear, delete_remote=True)
 
 _token_hint_lock = threading.Lock()
@@ -434,15 +483,22 @@ def clear_file_cache(*, delete_remote: bool = False) -> None:
 
 def usage_stats(*, tier: str | None = None) -> dict[str, Any]:
     """Return sliding-window RPM/TPM and cumulative request/token telemetry."""
-    resolved_tier = _normalize_tier(tier) if tier is not None else load_decision_settings().tier
-    stats = _BUDGET.stats(tier=resolved_tier)
+    resolved_tier = _normalize_tier(tier) if tier is not None else processing_tier()
+    stats = _BUDGETS[resolved_tier].stats(tier=resolved_tier)
     stats["cached_files"] = _FILE_CACHE.size()
     return stats
 
 
+def reset_usage_counters() -> None:
+    """Reset telemetry without refreshing the provider's minute or daily quota."""
+    for budget in _BUDGETS.values():
+        budget.reset(counters_only=True)
+
+
 def reset_budget() -> None:
     """Reset the in-process Decision budget, settings cache, and in-memory file URI cache."""
-    _BUDGET.reset()
+    for budget in _BUDGETS.values():
+        budget.reset()
     _invalidate_settings_cache()
     _FILE_CACHE.clear(delete_remote=False)
     with _token_hint_lock:
@@ -455,16 +511,22 @@ def decision_status(owner: str | None = None, store=None) -> dict[str, Any]:
     env_raw = os.getenv("H3_DECISION", "").strip().lower()
     env_disabled = env_raw in ("0", "off", "false", "no")
     cfg = load_decision_settings(store=store)
-    key_info = session_key_status(owner)
-    usage = _BUDGET.stats(tier=cfg.tier)
-    usage["cached_files"] = _FILE_CACHE.size()
+    key, source = _configured_key(cfg.tier, owner)
+    tier = _key_tier(key, cfg.tier)
+    usage = usage_stats(tier=tier)
     return {
         "enabled": (not env_disabled) and cfg.enabled,
         "setting_enabled": cfg.enabled,
         "env_disabled": env_disabled,
         "tier": cfg.tier,
         "model": MODEL,
-        "key_ready": key_info["active_source"] != "none",
+        "key_ready": bool(key),
+        "key_source": source,
+        "paid_input": _paid_input(key, tier),
+        "effective_tier": tier,
+        "max_parallel": TIER_WORKERS[tier],
+        "media_workers": dict(MEDIA_WORKERS[tier]),
+        "media_batch_size": dict(MEDIA_BATCH_SIZE),
         "usage": usage,
     }
 
@@ -485,15 +547,90 @@ def enabled() -> bool:
     return load_decision_settings().enabled
 
 
-def key_or_none(temporary_key: str | None = None) -> str | None:
-    """An explicit key, else System session key, else GEMINI_FREE_API_KEY, else GEMINI_API_KEY; None when unset or off.
+def _configured_key(tier: str, owner: str | None = None) -> tuple[str, str]:
+    saved = session_key(owner)
+    if saved:
+        return saved, "session"
+    free = free_env_key()
+    if tier == TIER_FREE and free:
+        return free, "free_env"
+    paid = env_key()
+    return (paid, "env") if paid else ("", "none")
 
-    Decision checks are always optional: without a key the caller keeps its other rules.
-    """
+
+def _key_tier(key: str, selected: str) -> str:
+    # A caller may have pre-resolved a light-model key before entering Decision.
+    return TIER_FREE if key and key == free_env_key() else selected
+
+
+def _paid_input(key: str, tier: str) -> bool:
+    # Single-key installs may run the paid key under conservative Free limits.
+    return tier == TIER_PAID or bool(key and key == env_key() and key != free_env_key())
+
+
+def processing_tier(key: str | None = None) -> str:
+    selected = load_decision_settings().tier
+    return _key_tier((key or "").strip() or _configured_key(selected)[0], selected)
+
+
+def key_or_none(temporary_key: str | None = None) -> str | None:
+    """Explicit and session keys override the tier's environment selection."""
     if not enabled():
         return None
-    key = resolve_key(temporary_key, MODEL)
-    return key or None
+    return str(temporary_key or "").strip() or _configured_key(load_decision_settings().tier)[0] or None
+
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def _parallel_map(fn: Callable[[_T], _R], items: Iterable[_T], workers: int,
+                  stop: threading.Event | None = None) -> Iterator[_R]:
+    """Keep at most one window in flight, preserving caller context and result order."""
+    if workers <= 1:
+        for item in items:
+            _check_not_cancelled()
+            yield fn(item)
+        return
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="decision") as pool:
+        pending = deque()
+        try:
+            for item in items:
+                _check_not_cancelled()
+                pending.append(pool.submit(contextvars.copy_context().run, fn, item))
+                if len(pending) == workers:
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
+        finally:
+            # Wake quota waiters before the executor joins its threads on failure.
+            if stop is not None:
+                stop.set()
+            for future in pending:
+                future.cancel()
+
+
+def media_batch_size(media_kind: str) -> int:
+    """Recommended number of independent media items grouped into one Decision request."""
+    return MEDIA_BATCH_SIZE.get(str(media_kind or "").strip().lower(), 1)
+
+
+def media_workers(media_kind: str, key: str = "") -> int:
+    """Recommended concurrent Decision requests for a media kind on the active tier."""
+    tier = processing_tier(key)
+    kind = str(media_kind or "").strip().lower()
+    return MEDIA_WORKERS[tier].get(kind, TIER_WORKERS[tier])
+
+
+def iter_batches(fn: Callable[[_T], _R], batches: list[_T], *, key: str = "",
+                 max_parallel: int | None = None,
+                 media_kind: str | None = None) -> Iterator[_R]:
+    """Run independent inputs concurrently. Keep related questions together in decide()."""
+    cap = media_workers(media_kind, key=key) if media_kind else TIER_WORKERS[processing_tier(key)]
+    workers = min(len(batches), cap)
+    if max_parallel is not None:
+        workers = min(workers, max(1, int(max_parallel)))
+    return _parallel_map(fn, batches, workers)
 
 
 def resolve_decision_key(
@@ -509,8 +646,9 @@ def resolve_decision_key(
         return None
     key = key_or_none(temporary_key)
     if key is None and required:
+        keys = "GEMINI_API_KEY" if processing_tier() == TIER_PAID else "GEMINI_FREE_API_KEY or GEMINI_API_KEY"
         raise H3Error(
-            f"{action} uses Gemini Decision ({MODEL}): set GEMINI_API_KEY or GEMINI_FREE_API_KEY, "
+            f"{action} uses Gemini Decision ({MODEL}): set {keys}, "
             "or enter a Gemini API key in System."
         )
     return key
@@ -660,14 +798,15 @@ def prepare_input_blocks(
         resolved_path, mtime_ns, size = stats_by_index[idx]
         info = uploaded.get(resolved_path)
         if info is None:
-            info = _FILE_CACHE.get(key, resolved_path, mtime_ns, size)
-        if info is None:
-            if session is None:
-                session = stack.enter_context(gemini.Session(key))
-            info = session.wait_until_active(session.upload(path))
-            if isinstance(session, _GeminiSession) and FILE_CACHE_TTL_SECONDS > 0 and info.get("name"):
-                session.retain(str(info["name"]))
-                _FILE_CACHE.put(key, resolved_path, mtime_ns, size, info)
+            with _UPLOAD_LOCKS[hash(resolved_path) % len(_UPLOAD_LOCKS)]:
+                info = _FILE_CACHE.get(key, resolved_path, mtime_ns, size)
+                if info is None:
+                    if session is None:
+                        session = stack.enter_context(gemini.Session(key))
+                    info = session.wait_until_active(session.upload(path))
+                    if isinstance(session, _GeminiSession) and FILE_CACHE_TTL_SECONDS > 0 and info.get("name"):
+                        session.retain(str(info["name"]))
+                        _FILE_CACHE.put(key, resolved_path, mtime_ns, size, info)
         uploaded[resolved_path] = info
         resolved_by_index[idx] = media_uri(info, path, resolution=resolution, duration_s=duration_s)
 
@@ -930,6 +1069,8 @@ def _estimate_request_tokens(body: Mapping[str, Any]) -> int:
     total_chars = 0
     media_tokens = 0
     inp = body.get("input")
+    if isinstance(inp, Mapping):
+        inp = [inp]
     if isinstance(inp, str):
         total_chars += len(inp)
     elif isinstance(inp, list):
@@ -941,12 +1082,33 @@ def _estimate_request_tokens(body: Mapping[str, Any]) -> int:
                 total_chars += len(str(blk.get("text") or ""))
             elif btype in ("image", "video", "audio"):
                 media_tokens += _estimate_block_media_tokens(blk)
-    questions = body.get("questions") or {}
-    if isinstance(questions, Mapping):
-        for q in questions.values():
-            if isinstance(q, Mapping):
-                total_chars += len(str(q.get("instructions") or "")) + len(str(q.get("criteria") or ""))
-    return max(16, total_chars // 4 + media_tokens)
+    shared = max(16, total_chars // 4 + media_tokens)
+    return shared + sum(_question_tokens(q) for q in (body.get("questions") or {}).values())
+
+
+def _question_tokens(question: Mapping[str, Any]) -> int:
+    # Short yes/no questions measured ~42 tokens each including API formatting.
+    content = str(question.get("instructions") or "") + str(question.get("criteria") or "")
+    return 38 + math.ceil(len(content.encode("utf-8")) / 4)
+
+
+def _pack_questions(items, shared: int, tier: str, chunk: int):
+    """Avoid repeating shared input until a question, context or minute limit requires it."""
+    limit = min(CONTEXT_TOKENS, TIER_LIMITS[tier][1])
+    part = []
+    used = shared
+    for item in items:
+        tokens = _question_tokens(item[1])
+        if shared + tokens > limit:
+            raise DecisionError("Decision input and one question exceed the context or tier token limit.")
+        if len(part) >= chunk or used + tokens > limit:
+            yield part
+            part = []
+            used = shared
+        part.append(item)
+        used += tokens
+    if part:
+        yield part
 
 
 def _sanitize_question_keys(items: list[tuple[str, dict[str, Any]]]) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, str]]:
@@ -980,24 +1142,29 @@ def _post(
     timeout: float,
     *,
     deadline: float | None = None,
-    pace: bool = True,
+    tier: str,
+    stop: threading.Event,
 ) -> dict[str, Any]:
     call_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
-    tier = load_decision_settings().tier
+    budget = _BUDGETS[tier]
     est_tokens = _estimate_request_tokens(body)
     _check_not_cancelled()
-    entry = _BUDGET.reserve(est_tokens, tier=tier, deadline=call_deadline, pace=pace)
+    entry = None
     dispatched = False
     response = None
     try:
         for attempt in range(3):
+            entry = budget.reserve(est_tokens, tier=tier, deadline=call_deadline, stop=stop)
+            dispatched = False
             _check_not_cancelled()
+            if stop.is_set():
+                raise DecisionError("Gemini Decision batch stopped.")
             remaining = call_deadline - time.monotonic()
             if remaining <= 0.5:
                 if not dispatched:
-                    _BUDGET.rollback(entry)
+                    budget.rollback(entry)
                     entry = None
-                _BUDGET.record_error("Decision request timed out.")
+                budget.record_error("Decision request timed out.")
                 raise DecisionError("Gemini Decision timed out.")
             backoff = 2.0 * (attempt + 1) + random.uniform(0.0, 0.35)
             dispatched = True
@@ -1009,7 +1176,7 @@ def _post(
                     timeout=max(1.0, remaining),
                 )
             except (requests.Timeout, requests.ConnectionError) as exc:
-                _BUDGET.record_error(_redact_secret(exc, key))
+                budget.record_error(_redact_secret(exc, key))
                 last = attempt == 2 or (call_deadline - time.monotonic()) < backoff + 5
                 if last:
                     raise
@@ -1017,6 +1184,8 @@ def _post(
                 continue
             if response.ok:
                 break
+            # Count rejected attempts against RPM/RPD without billing their estimate.
+            budget.settle(entry, 0)
             retry_after = _retry_after_seconds(response) if response.status_code == 429 else None
             delay = max(backoff, retry_after) if retry_after is not None else backoff
             last = attempt == 2 or (call_deadline - time.monotonic()) < delay + 3.0
@@ -1025,12 +1194,12 @@ def _post(
             time.sleep(min(delay, max(0.0, call_deadline - time.monotonic() - 1.0)))
     except BaseException:
         if not dispatched and entry is not None:
-            _BUDGET.rollback(entry)
+            budget.rollback(entry)
         raise
     assert response is not None
     if not response.ok:
         err_msg = _redact_secret(error(response, "Decision check"), key)
-        _BUDGET.record_error(err_msg)
+        budget.record_error(err_msg)
         raise DecisionError(err_msg, response.status_code)
     try:
         payload = response.json()
@@ -1039,10 +1208,10 @@ def _post(
     if isinstance(payload, Mapping) and entry is not None:
         used_tokens = (payload.get("usage") or {}).get("total_input_tokens")
         if isinstance(used_tokens, int) and used_tokens > 0:
-            _BUDGET.settle(entry, used_tokens)
+            budget.settle(entry, used_tokens, paid=_paid_input(key, tier))
     answers = payload.get("answers") if isinstance(payload, Mapping) else None
     if not isinstance(answers, dict):
-        _BUDGET.record_error("Gemini Decision returned no answers.")
+        budget.record_error("Gemini Decision returned no answers.")
         raise DecisionError("Gemini Decision returned no answers.")
     return answers
 
@@ -1057,7 +1226,7 @@ def decide(questions: Mapping[str, dict[str, Any]], input: Any, *, key: str,
     limit) is retried in halves until single questions fail, which are then skipped, up to
     ``MAX_REFUSED`` refusals; two lone questions refused before any answer mean the input itself
     is blocked, and stop it. Any other failure (a bad key, rate limits, no connection) stops
-    at once. If nothing at all could be answered, the first error is raised.
+    further scheduling. In-flight calls may finish. If nothing was answered, raise the first error.
     """
     raw_items = list(questions.items())
     if not raw_items:
@@ -1066,35 +1235,62 @@ def decide(questions: Mapping[str, dict[str, Any]], input: Any, *, key: str,
     normalized_input = _normalize_input(input)
     chunk = max(1, min(int(chunk), MAX_QUESTIONS))
     use_pool = http is None
-    session = _get_http_session() if use_pool else http
-    assert session is not None
+    tier = processing_tier(key)
+    budget = _BUDGETS[tier]
     found: dict[str, dict[str, Any]] = {}
     first_error: DecisionError | None = None
     refused = 0
     lone_refusals = 0
     deadline = time.monotonic() + max(1.0, float(timeout))
 
-    def ask(part: list[tuple[str, dict[str, Any]]]) -> None:
-        nonlocal first_error, refused, lone_refusals
-        _check_not_cancelled()
+    stop = threading.Event()
+
+    def request(part: list[tuple[str, dict[str, Any]]]) -> dict[str, Any] | DecisionError:
+        # Acquire before reserving quota so queued work never spends its reservation
+        # waiting for an HTTP slot. Never hold a slot during recursive splitting.
+        slots = _SLOTS[tier]
+        while True:
+            _check_not_cancelled()
+            if stop.is_set():
+                raise DecisionError("Gemini Decision batch stopped.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DecisionError("Gemini Decision timed out waiting for a worker.")
+            try:
+                session = slots.get(timeout=min(0.25, remaining))
+                break
+            except Empty:
+                continue
         try:
-            ans = _post(
-                session,
+            if http is None and session is None:
+                session = requests.Session()
+            client = http if http is not None else session
+            assert client is not None
+            return _post(
+                client,
                 key,
                 {"model": MODEL, "input": normalized_input, "questions": dict(part)},
                 timeout,
                 deadline=deadline,
-                pace=use_pool,
+                tier=tier,
+                stop=stop,
             )
-            for sk, val in ans.items():
-                found[reverse_keys.get(sk, sk)] = val
         except requests.RequestException as exc:
             redacted = _redact_secret(exc, key)
-            _BUDGET.record_error(redacted)
+            budget.record_error(redacted)
             raise DecisionError(f"Gemini Decision could not be reached: {redacted}") from exc
         except DecisionError as exc:
-            if exc.status in (401, 403):
+            if exc.status != 400:
                 raise
+            return exc
+        finally:
+            slots.put_nowait(session)
+            slots.task_done()
+
+    def merge(part: list[tuple[str, dict[str, Any]]], result: dict[str, Any] | DecisionError) -> None:
+        nonlocal first_error, refused, lone_refusals
+        if isinstance(result, DecisionError):
+            exc = result
             first_error = first_error or exc
             refused += 1
             if len(part) == 1 and not found:
@@ -1102,16 +1298,25 @@ def decide(questions: Mapping[str, dict[str, Any]], input: Any, *, key: str,
             # Two single questions refused before anything was answered means the shared input itself
             # is blocked (one alone may just be a bad first question); splitting further would only
             # repeat the refusal for every question.
-            if exc.status != 400 or refused > MAX_REFUSED or lone_refusals >= 2:
-                raise
+            if refused > MAX_REFUSED or lone_refusals >= 2:
+                raise exc
             if len(part) > 1:
                 middle = len(part) // 2
-                ask(part[:middle])
-                ask(part[middle:])
+                for half in (part[:middle], part[middle:]):
+                    merge(half, request(half))
+            return
+        for sk, _ in part:
+            if sk in result:
+                found[reverse_keys[sk]] = result[sk]
 
+    shared = _estimate_request_tokens({"input": normalized_input})
+    parts = list(_pack_questions(items, shared, tier, chunk))
+    # Caller-supplied sessions may be stateful and are never shared across threads.
+    workers = min(len(parts), TIER_WORKERS[tier]) if use_pool else 1
     try:
-        for start in range(0, len(items), chunk):
-            ask(items[start:start + chunk])
+        with closing(_parallel_map(request, parts, workers, stop)) as results:
+            for part, result in zip(parts, results):
+                merge(part, result)
     except DecisionError as exc:
         if exc.status in (401, 403) or not found:
             raise

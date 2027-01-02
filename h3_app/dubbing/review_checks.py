@@ -136,7 +136,8 @@ def check_translations(session_id: str, indices: list[int] | None, *, runtime,
     )
     verdicts: dict[int, str] = {}
     answered = set()
-    for first in range(0, len(checked), LINES_PER_REQUEST):
+
+    def review_batch(first: int):
         batch = checked[first:first + LINES_PER_REQUEST]
         questions = {}
         transcript_lines = [header]
@@ -149,7 +150,10 @@ def check_translations(session_id: str, indices: list[int] | None, *, runtime,
                 f"Line {index + 1} ({dur:.1f}s, {line.get('speaker') or 'speaker'}): original={src!r} | target={tgt!r}"
             )
             questions.update(_questions(index, line, target, same))
-        answers = decisions.decide(questions, decisions.text("\n".join(transcript_lines)), key=key, timeout=90)
+        return batch, decisions.decide(questions, decisions.text("\n".join(transcript_lines)), key=key, timeout=90)
+
+    starts = list(range(0, len(checked), LINES_PER_REQUEST))
+    for batch, answers in decisions.iter_batches(review_batch, starts, key=key):
         for index in batch:
             meaning = decisions.yes_probability(answers.get(f"meaning_{index}"))
             natural = decisions.yes_probability(answers.get(f"natural_{index}"))
@@ -270,7 +274,8 @@ def context_suggestions(lines: list[dict], *, key: str) -> tuple[list[list[int]]
     if not candidates:
         return [], 0
     joined = set()
-    for first in range(0, len(candidates), LINES_PER_REQUEST):
+
+    def review_batch(first: int):
         batch = candidates[first:first + LINES_PER_REQUEST]
         prompt_context = decisions.text(_pack_lines_context(lines, batch))
         questions = {}
@@ -284,7 +289,10 @@ def context_suggestions(lines: list[dict], *, key: str) -> tuple[list[list[int]]
                 yes="One continuous sentence or thought split across adjacent subtitles.",
                 no="Separate utterances, speaker turns, or distinct sentences.",
             )
-        answers = decisions.decide(questions, prompt_context, key=key, timeout=90)
+        return batch, decisions.decide(questions, prompt_context, key=key, timeout=90)
+
+    starts = list(range(0, len(candidates), LINES_PER_REQUEST))
+    for batch, answers in decisions.iter_batches(review_batch, starts, key=key):
         for i in batch:
             probability = decisions.yes_probability(answers.get(f"join_{i}"))
             if probability is not None and probability >= CONTEXT_THRESHOLD:
@@ -321,8 +329,9 @@ def detect_non_speech_lines(lines: list[dict], *, key: str = "", api_key: str = 
     resolved_key = decisions.key_or_none(key or api_key) or ""
     if not resolved_key or not lines:
         return []
-    flagged: list[dict[str, Any]] = []
-    for first in range(0, len(lines), LINES_PER_REQUEST):
+
+    def review_batch(first: int):
+        flagged: list[dict[str, Any]] = []
         batch = lines[first:first + LINES_PER_REQUEST]
         transcript_lines = ["Classify whether each transcribed segment is actual spoken dialogue vs non-speech (music, lyrics, sound effects, ASR hallucination)."]
         questions: dict[str, dict[str, Any]] = {}
@@ -345,11 +354,9 @@ def detect_non_speech_lines(lines: list[dict], *, key: str = "", api_key: str = 
                 },
             )
         if not questions:
-            continue
-        try:
-            answers = decisions.decide(questions, decisions.text("\n".join(transcript_lines)), key=resolved_key, timeout=60)
-        except decisions.DecisionError:
-            return flagged
+            return []
+        answers = decisions.decide(questions, decisions.text("\n".join(transcript_lines)), key=resolved_key, timeout=60)
+
         for qk in questions:
             idx = int(qk.split("_", 1)[1])
             picked, prob, _margin, _conf = decisions.choice_result(answers.get(qk))
@@ -360,6 +367,15 @@ def detect_non_speech_lines(lines: list[dict], *, key: str = "", api_key: str = 
                     "probability": round(prob, 3),
                     "reason": f"Detected {picked.replace('_', '/')} ({round(prob * 100)}%)",
                 })
+        return flagged
+
+    starts = list(range(0, len(lines), LINES_PER_REQUEST))
+    flagged = []
+    try:
+        for batch in decisions.iter_batches(review_batch, starts, key=resolved_key):
+            flagged.extend(batch)
+    except decisions.DecisionError:
+        pass
     return flagged
 
 
@@ -371,8 +387,9 @@ def audit_drama3_cues(lines: list[dict], *, key: str = "", api_key: str = "") ->
     targets = [(i, l) for i, l in enumerate(lines) if str(l.get("drama3_text") or "").strip()]
     if not targets:
         return []
-    issues: list[dict[str, Any]] = []
-    for first in range(0, len(targets), LINES_PER_REQUEST):
+
+    def review_batch(first: int):
+        issues: list[dict[str, Any]] = []
         batch = targets[first:first + LINES_PER_REQUEST]
         body = ["Audit Drama 3 performance cues against the plain dubbing translation and source text."]
         questions: dict[str, dict[str, Any]] = {}
@@ -386,12 +403,19 @@ def audit_drama3_cues(lines: list[dict], *, key: str = "", api_key: str = "") ->
                 yes="Fitting delivery cues preserving every spoken word cleanly.",
                 no="Contradictory emotion, missing/garbled words, or intrusive cue placement.",
             )
-        try:
-            answers = decisions.decide(questions, decisions.text("\n".join(body)), key=resolved_key, timeout=60)
-        except decisions.DecisionError:
-            return issues
+        answers = decisions.decide(questions, decisions.text("\n".join(body)), key=resolved_key, timeout=60)
+
         for idx, _line in batch:
             p = decisions.yes_probability(answers.get(f"cue_ok_{idx}"))
             if p is not None and p < 0.55:
                 issues.append({"index": idx, "probability": round(p, 3), "reason": "Drama 3 cue may not fit line emotion or wording"})
+        return issues
+
+    starts = list(range(0, len(targets), LINES_PER_REQUEST))
+    issues = []
+    try:
+        for batch in decisions.iter_batches(review_batch, starts, key=resolved_key):
+            issues.extend(batch)
+    except decisions.DecisionError:
+        pass
     return issues

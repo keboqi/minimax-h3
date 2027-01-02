@@ -6,18 +6,29 @@ MiniMax H3.
 
 ## Gemini API keys
 
-For light Gemini models (`gemini-3.5-flash-lite`, `gemini-decision-2`, `gemma-4-31b-it`, `gemma-4-26b-a4b-it`), key resolution follows this priority order:
+For light Gemini models (`gemini-3.5-flash-lite`, `gemma-4-31b-it`, `gemma-4-26b-a4b-it`), key resolution follows this priority order:
 
 1. Explicit/temporary key passed by the caller or UI
 2. Session key set on the **System** page (`gemini.session_key()`)
 3. `GEMINI_FREE_API_KEY` (or lowercase `gemini_free_api_key`)
 4. `GEMINI_API_KEY`
 
-All other Gemini models (including Pro/Flash prompt models and Nano Banana image models) use: explicit/UI key > System session key > `GEMINI_API_KEY` (they never use `GEMINI_FREE_API_KEY`). On Modal deployments, add `GEMINI_FREE_API_KEY` to the `custom-secret` secret (`H3_MODAL_HF_SECRET`) in each workspace for it to take effect.
+Except for Decision below, other Gemini models (including Pro/Flash prompt models and Nano Banana image models) use: explicit/UI key > System session key > `GEMINI_API_KEY` (they never use `GEMINI_FREE_API_KEY`). On Modal deployments, add `GEMINI_FREE_API_KEY` to the `custom-secret` secret (`H3_MODAL_HF_SECRET`) in each workspace for it to take effect.
 
 ### Gemini Decision (`gemini-decision-2`) vs. Gemma checks
 
-- **Gemini Decision (`h3_app/llm/decisions.py`)** handles closed-set probability, ordered rubric scoring, candidate ranking, and multimodal audio/video/image quality gates across Media, Storyboard, Audio Studio, Podcast Studio, Dubbing, Soundstage, Remake, and Avatar Studio. Toggle globally via `H3_DECISION=0` or the **System** page (`free` vs `paid` rate-limit tier). Requests share an in-process 60s RPM/TPM budget with duration/resolution-aware token estimates and a short-TTL Files API URI cache.
+- **Gemini Decision (`h3_app/llm/decisions.py`)** handles closed-set probability, ordered rubric scoring, candidate ranking, and multimodal audio/video/image quality gates across Media, Storyboard, Audio Studio, Podcast Studio, Dubbing, Soundstage, Remake, and Avatar Studio. Disable checks via `H3_DECISION=0` or **System**.
+- **System → Gemini Decision** selects the server key and local limits. Explicit keys and then System session keys take precedence. Free prefers `GEMINI_FREE_API_KEY` and retains the `GEMINI_API_KEY` fallback for single-key installations, which can incur charges. Paid uses only `GEMINI_API_KEY` from the environment. A key matching the configured free key always runs with Free limits.
+- **Batching** keeps up to 1,000 questions on the same input in a single request, subject to the estimated token budget and 262,144-token context window. This saves Free requests and avoids re-billing shared Paid input. Use `decisions.iter_batches` for independent inputs (passing `media_kind="audio" | "image" | "video"` for media loops). Results retain input order. Independent media batches default to **4 audio clips**, **2 images**, and **4 video clips** per request (`decisions.MEDIA_BATCH_SIZE`), with tier-specific media concurrency (`decisions.MEDIA_WORKERS`: Free 4 audio / 4 image / 2 video; Paid 8 audio / 8 image / 4 video). Free lip-sync preparation processes one large 40k-token video batch at a time; Paid uses up to 4 concurrent video batches.
+- **Local accounting** counts each HTTP attempt, including retries, against request limits. Token estimates reserve capacity until Google reports usage. Paid cost estimates use reported input tokens only, including shared content, question instructions, criteria and formatting. Free also has a token limit. Reset counters clears session telemetry without replenishing quota.
+
+| Gemini Decision 2 | Requests/min | Input tokens/min | Requests/day | Input price per million | Text workers | Media workers (audio / image / video) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Free | 200 | 50,000 | 10,000 | Free | 2 | 4 / 4 / 2 |
+| Paid Tier 1 | 4,500 | 3,000,000 | 150,000 | $0.10 | 8 | 8 / 8 / 4 |
+
+Google applies [rate limits](https://aistudio.google.com/docs/rate-limits#gemini-decision-2) per project. Daily quotas reset at midnight Pacific time. Local counts are per tier within the running process, exclude other clients and start over after restart. Check [AI Studio](https://aistudio.google.com/rate-limit) for active limits and [Decision pricing](https://aistudio.google.com/docs/pricing#gemini-decision-2) for billing. For live timing comparisons run `python scripts/benchmark_decisions.py --tier free|paid` (text) or `python scripts/benchmark_decision_media.py --tier free|paid [--combined]` (audio, image, and video).
+
 - **Gemma (`h3_app/llm/gemma.py`)** handles short text-synthesis repairs (such as Pinyin/Arpabet reading-note repairs in `h3_app/soundstage/gemma_checks.py`) and serves as a text fallback when Decision is disabled.
 
 ## LTX 2.5

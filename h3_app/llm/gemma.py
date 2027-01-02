@@ -75,6 +75,11 @@ def _api_key() -> str:
     return _key.get() or session_key() or env_key(MODELS[0])
 
 
+def writer_key() -> str:
+    """Only the explicit writer override, before model-specific key selection."""
+    return _key.get()
+
+
 def current_key() -> str:
     """The key Gemma calls use here: writer key, else session key, else GEMINI_FREE_API_KEY, else GEMINI_API_KEY."""
     return _api_key()

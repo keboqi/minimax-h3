@@ -1162,14 +1162,24 @@
     if (d.env_disabled) setPill(pill, "warn", "Disabled by H3_DECISION=0");
     else if (!d.enabled) setPill(pill, "muted-pill", "Off");
     else if (!d.key_ready) setPill(pill, "warn", "Waiting for Gemini key");
-    else setPill(pill, "", `Active · ${d.tier === "paid" ? "Paid tier" : "Free tier"}`);
+    else {
+      const source = {session: "Session key", env: "GEMINI_API_KEY", free_env: "GEMINI_FREE_API_KEY"}[d.key_source];
+      const tier = (d.effective_tier || d.tier) === "paid" ? "Paid" : "Free";
+      setPill(pill, "", [source, tier + " limits", d.max_parallel && d.max_parallel + " parallel"].filter(Boolean).join(" · "));
+    }
     const u = d.usage || {};
     const rpmUsed = Number(u.rpm_used ?? 0);
-    const rpmLimit = Number(u.rpm_limit ?? (d.tier === "paid" ? 1500 : 200));
+    const rpmLimit = Number(u.rpm_limit ?? (d.effective_tier === "paid" ? 4500 : 200));
     const tpmUsed = Number(u.tpm_used ?? 0);
-    const tpmLimit = Number(u.tpm_limit ?? (d.tier === "paid" ? 1000000 : 50000));
+    const tpmLimit = Number(u.tpm_limit ?? (d.effective_tier === "paid" ? 3000000 : 50000));
+    const daily = 'Local today ' + Number(u.rpd_used ?? 0).toLocaleString() + ' / ' +
+      Number(u.rpd_limit ?? 0).toLocaleString() + ' requests';
+    const cost = d.paid_input || u.paid_input_tokens
+      ? ' · ' + Number(u.paid_input_tokens ?? 0).toLocaleString() + ' paid input tokens · est. $' +
+        Number(u.estimated_cost_usd ?? 0).toFixed(7)
+      : '';
     $("decision-telemetry").textContent =
-      `Calls ${u.requests ?? 0} · Errors ${u.errors ?? 0}`;
+      daily + ' · Session calls ' + (u.requests ?? 0) + cost + ' · Errors ' + (u.errors ?? 0);
     const rpmVal = $("decision-rpm-val");
     if (rpmVal) rpmVal.textContent = `${rpmUsed.toLocaleString()} / ${rpmLimit.toLocaleString()}`;
     const rpmBar = $("decision-rpm-bar");

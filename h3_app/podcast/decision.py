@@ -26,9 +26,7 @@ configured, every pipeline stage falls back cleanly to local deterministic check
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
-import contextvars
 import re
 import tempfile
 import time
@@ -1423,22 +1421,9 @@ def score_chapter_takes(
         )
         return int(cand["take_num"]), verdict
 
-    tier = decisions.load_decision_settings().tier
-    workers = 1 if tier == decisions.TIER_FREE else max(1, min(len(candidates), int(max_parallel)))
-    verdicts_by_num = {}
-    if workers <= 1:
-        for cand in candidates:
-            t_num, verdict = _score_one(cand)
-            verdicts_by_num[t_num] = verdict
-    else:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="haru-qc") as qc_pool:
-            qc_futs = {
-                qc_pool.submit(contextvars.copy_context().run, _score_one, cand): int(cand["take_num"])
-                for cand in candidates
-            }
-            for qc_fut in as_completed(qc_futs):
-                t_num, verdict = qc_fut.result()
-                verdicts_by_num[t_num] = verdict
+    verdicts_by_num = dict(decisions.iter_batches(
+        _score_one, candidates, key=api_key, max_parallel=max_parallel, media_kind="audio",
+    ))
 
     for cand in candidates:
         cand["decision"] = verdicts_by_num.get(int(cand["take_num"]))

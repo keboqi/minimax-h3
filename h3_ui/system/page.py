@@ -2279,7 +2279,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             if pages.services.on_changed is not None:
                 pages.services.on_changed()
         if body.get("reset_usage"):
-            decisions.reset_budget()
+            decisions.reset_usage_counters()
         with gemini.owner_context(owner):
             status = decisions.decision_status(owner=owner, store=pages.services.store)
         return {

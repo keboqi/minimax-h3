@@ -11,6 +11,7 @@ from h3_app.audio import decision_qc
 from h3_app.drama3.serving import takes
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
+from h3_app.llm import decisions
 from .text import LINE_TAKE_KEYS, _save_marks, stored_marks, take_mark
 
 
@@ -77,7 +78,7 @@ def ranked_batches(batches, lines, count, prompts, store, history):
                     results.append(valid[verdict["winner_index"] if verdict else 0][1])
         return results
 
-    with _request_pool(min(4, len(lines)), "dub-decision") as (pool, _):
+    with _request_pool(min(decisions.media_workers("audio"), len(lines)), "dub-decision") as (pool, _):
         for batch in batches:
             completed = []
             for spoken in batch:
@@ -100,7 +101,7 @@ def ranked_batches(batches, lines, count, prompts, store, history):
                     sizes[speaker] += size
                 else:
                     completed.append(candidates[0])
-                if ready.get(speaker) and (len(ready[speaker]) >= 5 or not remaining[speaker]):
+                if ready.get(speaker) and (len(ready[speaker]) >= decisions.MEDIA_BATCH_SIZE["audio"] or not remaining[speaker]):
                     submit(speaker)
             completed.extend(collect([task for task in pending if task.done()]))
             yield completed

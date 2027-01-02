@@ -723,10 +723,10 @@
 
             <div class="row between">
               <label class="row tight small muted">
-                <span class="label-strong">Rate-limit tier</span>
+                <span class="label-strong">Key and rate limits</span>
                 <select class="field" id="decision-tier">
-                  <option value="free">Free (200 RPM · 50k TPM)</option>
-                  <option value="paid">Paid (1,500 RPM · 1M TPM)</option>
+                  <option value="free">Free (200 RPM · 50k TPM · 10k/day)</option>
+                  <option value="paid">Paid Tier 1 (4,500 RPM · 3M TPM · 150k/day)</option>
                 </select>
               </label>
               <div class="row tight">
@@ -735,6 +735,7 @@
               </div>
             </div>
 
+            <div class="small muted">Free prefers GEMINI_FREE_API_KEY and falls back to GEMINI_API_KEY, which can incur charges. Paid requires GEMINI_API_KEY. Session and explicit keys take priority. Local daily counts reset at midnight Pacific. Reset counters clears session totals only.</div>
             <div class="decision-gauges">
               <div class="gauge-card">
                 <div class="row between">

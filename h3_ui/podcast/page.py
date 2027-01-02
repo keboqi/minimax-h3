@@ -1171,43 +1171,21 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         reviews: dict[str, dict[str, Any]] = {}
         with owner_context(owner), tempfile.TemporaryDirectory(prefix="pod-rev-refs-") as ref_tmp:
             shared_refs = podcast_decision.prepare_speaker_ref_snippets(preset_a, preset_b, Path(ref_tmp))
-            tier = decisions.load_decision_settings().tier
-            max_workers = 1 if (tier == decisions.TIER_FREE and len(targets) > 2) else min(3, len(targets))
-            if max_workers <= 1:
-                for idx in targets:
-                    sid = proj["scenes"][idx]["scene_id"]
-                    reviews[sid] = podcast_decision.evaluate_chapter_take(
-                        proj,
-                        pdir,
-                        idx,
-                        preset_a_path=preset_a,
-                        preset_b_path=preset_b,
-                        preencoded_refs=shared_refs,
-                        api_key=api_key,
-                        require_key=True,
-                    )
-            else:
-                from concurrent.futures import ThreadPoolExecutor
-                import contextvars
 
-                def _eval_idx(ch_idx: int) -> tuple[str, dict[str, Any]]:
-                    ch_sid = proj["scenes"][ch_idx]["scene_id"]
-                    return ch_sid, podcast_decision.evaluate_chapter_take(
-                        proj,
-                        pdir,
-                        ch_idx,
-                        preset_a_path=preset_a,
-                        preset_b_path=preset_b,
-                        preencoded_refs=shared_refs,
-                        api_key=api_key,
-                        require_key=True,
-                    )
+            def _eval_idx(ch_idx: int) -> tuple[str, dict[str, Any]]:
+                ch_sid = proj["scenes"][ch_idx]["scene_id"]
+                return ch_sid, podcast_decision.evaluate_chapter_take(
+                    proj,
+                    pdir,
+                    ch_idx,
+                    preset_a_path=preset_a,
+                    preset_b_path=preset_b,
+                    preencoded_refs=shared_refs,
+                    api_key=api_key,
+                    require_key=True,
+                )
 
-                with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pod-ch-rev") as rev_pool:
-                    futs = [rev_pool.submit(contextvars.copy_context().run, _eval_idx, idx) for idx in targets]
-                    for fut in futs:
-                        ch_sid, ch_verdict = fut.result()
-                        reviews[ch_sid] = ch_verdict
+            reviews.update(decisions.iter_batches(_eval_idx, targets, key=api_key))
 
         def apply_reviews(latest: dict[str, Any]) -> None:
             for sc in latest["scenes"]:
