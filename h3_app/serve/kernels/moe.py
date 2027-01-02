@@ -579,11 +579,103 @@ def q8_moe_forward(
     w2_s: torch.Tensor,
     *,
     gate_first: bool = False,
+    act_buf: torch.Tensor | None = None,
+    yr_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute routed per-row INT8/Q8 MoE (`w13_q [E, 2*I, K] int8`, `w13_s [E, 2*I]` or `[E, 2*I, 1]`)."""
     rows, hidden = x.shape
     if rows == 0:
         return torch.empty_like(x)
+    num_experts = int(w13_q.shape[0])
+    two_inter = int(w13_q.shape[1])
+    inter = two_inter // 2
+    top_k = int(topk_ids.shape[1])
+    pairs = rows * top_k
+    if (
+        can_use_triton(x)
+        and hidden % 64 == 0
+        and inter % 64 == 0
+        and w13_q.is_contiguous()
+        and w2_q.is_contiguous()
+    ):
+        x_c = x if x.is_contiguous() else x.contiguous()
+        s13 = w13_s.reshape(num_experts, two_inter).contiguous()
+        s2 = w2_s.reshape(num_experts, hidden).contiguous()
+        act_dtype = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
+        act = act_buf[:pairs] if act_buf is not None else torch.empty((pairs, inter), dtype=act_dtype, device=x.device)
+        yr = yr_buf[:pairs] if yr_buf is not None else torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
+        if pairs >= 256 and rows > 32 and act_buf is None and inter % 32 == 0 and hidden % 64 == 0:
+            sorted_routes, tile_experts, tile_starts, tile_counts = _build_expert_tiles(topk_ids, block_m=16)
+            num_tiles = tile_experts.numel()
+            _q8_moe_grouped_kernel[(two_inter // 64, num_tiles)](
+                x_c,
+                sorted_routes,
+                tile_experts,
+                tile_starts,
+                tile_counts,
+                w13_q,
+                s13,
+                act,
+                top_k,
+                two_inter,
+                hidden,
+                True,
+                gate_first,
+                16,
+                64,
+                64,
+            )
+            _q8_moe_grouped_kernel[(hidden // 64, num_tiles)](
+                act,
+                sorted_routes,
+                tile_experts,
+                tile_starts,
+                tile_counts,
+                w2_q,
+                s2,
+                yr,
+                top_k,
+                hidden,
+                inter,
+                False,
+                gate_first,
+                16,
+                64,
+                64,
+            )
+        else:
+            flat_ids = topk_ids.reshape(-1)
+            bk_up = 128 if hidden % 128 == 0 else 64
+            bk_dn = 128 if inter % 128 == 0 else 64
+            _q8_moe_up_decode_kernel[(inter // 8, pairs)](
+                x_c,
+                flat_ids,
+                w13_q,
+                s13,
+                act,
+                top_k,
+                inter,
+                hidden,
+                gate_first,
+                8,
+                bk_up,
+                num_warps=2,
+            )
+            _q8_moe_down_decode_kernel[(hidden // 8, pairs)](
+                act,
+                flat_ids,
+                w2_q,
+                s2,
+                yr,
+                hidden,
+                inter,
+                8,
+                bk_dn,
+                num_warps=2,
+            )
+        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
+        return weighted.sum(dim=1).to(x.dtype)
+
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
     # Zyphra's reference rounds the dequantized experts and both projections
     # to the activation dtype. Only routing weights and accumulation stay fp32.
@@ -927,3 +1019,126 @@ if HAS_TRITON:
             wv = tl.load(Weight + mat_row[:, None] * K + col[None, :]).to(tl.float32)
             acc += tl.sum(wv * xv[None, :], axis=1)
         tl.store(Y + pair * N + row, acc.to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _q8_moe_up_decode_kernel(
+        X,
+        IDs,
+        Weight,
+        Scale,
+        Y,
+        TOP: tl.constexpr,
+        INTER: tl.constexpr,
+        K: tl.constexpr,
+        GATE_FIRST: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pair = tl.program_id(1)
+        expert = tl.load(IDs + pair).to(tl.int64)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        x_row = pair // TOP
+        mat_a = expert * (2 * INTER) + 2 * row
+        mat_b = expert * (2 * INTER) + 2 * row + 1
+        acc_a = tl.full((ROWS,), 0.0, tl.float32)
+        acc_b = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, BLOCK_K):
+            col = start + tl.arange(0, BLOCK_K)
+            xv = tl.load(X + x_row * K + col).to(tl.float32)
+            wa = tl.load(Weight + mat_a[:, None] * K + col[None, :]).to(tl.float32)
+            wb = tl.load(Weight + mat_b[:, None] * K + col[None, :]).to(tl.float32)
+            acc_a += tl.sum(wa * xv[None, :], axis=1)
+            acc_b += tl.sum(wb * xv[None, :], axis=1)
+        sa = tl.load(Scale + mat_a).to(tl.float32)
+        sb = tl.load(Scale + mat_b).to(tl.float32)
+        acc_a = acc_a * sa
+        acc_b = acc_b * sb
+        if GATE_FIRST:
+            act = (acc_a * tl.sigmoid(acc_a)) * acc_b
+        else:
+            act = (acc_b * tl.sigmoid(acc_b)) * acc_a
+        tl.store(Y + pair * INTER + row, act.to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _q8_moe_down_decode_kernel(
+        X,
+        IDs,
+        Weight,
+        Scale,
+        Y,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pair = tl.program_id(1)
+        expert = tl.load(IDs + pair).to(tl.int64)
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        mat_row = expert * N + row
+        acc = tl.full((ROWS,), 0.0, tl.float32)
+        for start in range(0, K, BLOCK_K):
+            col = start + tl.arange(0, BLOCK_K)
+            xv = tl.load(X + pair * K + col).to(tl.float32)
+            wv = tl.load(Weight + mat_row[:, None] * K + col[None, :]).to(tl.float32)
+            acc += tl.sum(wv * xv[None, :], axis=1)
+        sv = tl.load(Scale + mat_row).to(tl.float32)
+        tl.store(Y + pair * N + row, (acc * sv).to(Y.dtype.element_ty))
+
+    @triton.jit
+    def _q8_moe_grouped_kernel(
+        X,
+        SortedRoutes,
+        TileExperts,
+        TileStarts,
+        TileCounts,
+        Weight,
+        Scale,
+        Y,
+        TOP: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        UP: tl.constexpr,
+        GATE_FIRST: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        tile_id = tl.program_id(1)
+        pid_n = tl.program_id(0)
+        expert = tl.load(TileExperts + tile_id).to(tl.int64)
+        t_start = tl.load(TileStarts + tile_id)
+        t_count = tl.load(TileCounts + tile_id)
+
+        offs_m = tl.arange(0, BLOCK_M)
+        m_mask = offs_m < t_count
+        route_idx = tl.load(SortedRoutes + t_start + offs_m, mask=m_mask, other=0)
+        x_rows = (route_idx // TOP) if UP else route_idx
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        w_rows = expert * N + offs_n
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            x_tile = tl.load(X + x_rows[:, None] * K + offs_k[None, :], mask=m_mask[:, None], other=0.0).to(
+                tl.bfloat16
+            )
+            w_tile = tl.load(Weight + w_rows[:, None] * K + offs_k[None, :]).to(tl.bfloat16)
+            acc += tl.dot(x_tile, tl.trans(w_tile))
+
+        scale = tl.load(Scale + w_rows).to(tl.float32)
+        acc = acc * scale[None, :]
+        if UP:
+            even, odd = tl.split(tl.reshape(acc, (BLOCK_M, BLOCK_N // 2, 2)))
+            if GATE_FIRST:
+                act = (even * tl.sigmoid(even)) * odd
+            else:
+                act = (odd * tl.sigmoid(odd)) * even
+            out_cols = pid_n * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
+            tl.store(
+                Y + route_idx[:, None] * (N // 2) + out_cols[None, :],
+                act.to(Y.dtype.element_ty),
+                mask=m_mask[:, None],
+            )
+        else:
+            tl.store(Y + route_idx[:, None] * N + offs_n[None, :], acc.to(Y.dtype.element_ty), mask=m_mask[:, None])

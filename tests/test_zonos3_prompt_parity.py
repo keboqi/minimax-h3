@@ -144,3 +144,48 @@ def test_wave_encoder_sinc_resampler_preserves_unity_gain_and_matches_zyphra():
     z_res = apply_sinc_kernel(sine[None], 44100, 44160, 60, zk, zw)[0]
     torch.testing.assert_close(kernel, zk, atol=1e-4, rtol=0.0)
     torch.testing.assert_close(resampled, z_res, atol=5e-4, rtol=0.0)
+
+
+def test_zonos3_graph_buckets_cover_cfg_stream_counts():
+    from h3_app.serve.models.zonos3 import _zonos3_graph_buckets
+
+    assert _zonos3_graph_buckets(1) == (1,)
+    assert _zonos3_graph_buckets(3) == (1, 2, 3)
+    assert _zonos3_graph_buckets(4) == (1, 2, 3, 4)
+    assert _zonos3_graph_buckets(8) == (1, 2, 3, 4, 8)
+    assert _zonos3_graph_buckets(12) == (1, 2, 3, 4, 8, 12)
+
+
+@pytest.mark.parametrize("gate_first", [False, True])
+@pytest.mark.parametrize("scale_3d", [False, True])
+def test_q8_moe_forward_shapes_and_reference_parity(gate_first: bool, scale_3d: bool):
+    from h3_app.serve.kernels.moe import q8_moe_forward
+
+    rng = torch.Generator().manual_seed(123)
+    e_cnt, hidden, inter, top_k = 6, 64, 64, 2
+    x = torch.randn((5, hidden), generator=rng, dtype=torch.bfloat16)
+    logits = torch.randn((5, e_cnt), generator=rng, dtype=torch.float32)
+    vals, ids = torch.topk(logits, k=top_k, dim=-1)
+    weights = torch.softmax(vals, dim=-1)
+    topk_ids = ids.to(torch.int32)
+
+    w13_q = torch.randint(-127, 128, (e_cnt, 2 * inter, hidden), generator=rng, dtype=torch.int8)
+    w13_s = torch.randn((e_cnt, 2 * inter), generator=rng).abs().float() / 128.0
+    w2_q = torch.randint(-127, 128, (e_cnt, hidden, inter), generator=rng, dtype=torch.int8)
+    w2_s = torch.randn((e_cnt, hidden), generator=rng).abs().float() / 128.0
+    if scale_3d:
+        w13_s = w13_s.unsqueeze(-1)
+        w2_s = w2_s.unsqueeze(-1)
+
+    expected = q8_moe_forward(x, topk_ids, weights, w13_q, w13_s, w2_q, w2_s, gate_first=gate_first)
+    assert expected.shape == x.shape
+    assert expected.dtype == x.dtype
+    assert torch.isfinite(expected).all()
+
+    if torch.cuda.is_available():
+        actual = q8_moe_forward(
+            x.cuda(), topk_ids.cuda(), weights.cuda(),
+            w13_q.cuda(), w13_s.cuda(), w2_q.cuda(), w2_s.cuda(),
+            gate_first=gate_first,
+        ).cpu()
+        torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)

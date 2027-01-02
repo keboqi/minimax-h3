@@ -385,6 +385,13 @@ class _HistoryTurn:
     codes: torch.Tensor | None = None
 
 
+def _zonos3_graph_buckets(max_streams: int) -> tuple[int, ...]:
+    """Capture exact CFG stream counts (1..4) plus powers of two up to `max_streams`."""
+    limit = max(1, int(max_streams))
+    smaller = tuple(b for b in (1, 2, 3, 4, 8, 16) if b < limit)
+    return smaller + (limit,)
+
+
 def _frame_budget(text: str) -> int:
     return min(9000, math.ceil(ZONOS3_FRAME_RATE * (5.0 + 0.3 * len(text))))
 
@@ -773,7 +780,7 @@ class Zonos3SmallRunner:
             self.codec_decoder.device = self.device
             self.kv_pool.restore_initial(self.device)
             self.recurrent_pool.restore_initial(self.device)
-            self._capture_single_decode()
+            self._capture_decode_graphs()
             self._sleeping = False
 
     # ------------------------------------------------------------------
@@ -982,6 +989,7 @@ class Zonos3SmallRunner:
             initial_pages=max(16, int(initial_kv_pages)),
             dtype=target_dtype,
             device=dev,
+            reserve_scratch_slot=True,
         )
         recurrent_pool = HybridRecurrentPool(
             num_layers=max(1, gdn_ord),
@@ -1042,11 +1050,15 @@ class Zonos3SmallRunner:
         )
         runner._artifact_dir = folder
         runner._history_encoder = None
+        moe_align = 128 if exp_fmt == "nvfp4" else 64
         runner._capture_enabled = (
-            capture_graphs and HAS_TRITON and exp_fmt == "nvfp4"
+            capture_graphs
+            and HAS_TRITON
+            and exp_fmt in {"nvfp4", "q8", "bf16"}
+            and (routed_dim % moe_align == 0)
             and supports_paged_decode_graph(dev, head_dim, n_heads, n_kv)
         )
-        runner._capture_single_decode()
+        runner._capture_decode_graphs()
         if start_worker:
             runner.start_worker()
         return runner
@@ -1346,26 +1358,34 @@ class Zonos3SmallRunner:
                 length + 256, self.head_dim, theta=self.rope_theta, device=self.device
             )
 
-    def _capture_single_decode(self) -> None:
-        """Capture before admission, when slot zero is unused. CFG twins stay eager."""
-        if not self._capture_enabled or not self.kv_pool.ensure_slot_tokens(0, 1):
+    def _capture_decode_graphs(self) -> None:
+        """Capture batched decode graphs using the isolated scratch slot (safe during active decode)."""
+        if not self._capture_enabled:
+            return
+        scratch_kv = self.kv_pool.scratch_slot
+        scratch_rec = self.recurrent_pool.scratch_slot
+        if scratch_kv != scratch_rec or not self.kv_pool.ensure_slot_tokens(scratch_kv, PAGE_SIZE):
             return
         try:
             with torch.inference_mode(False):
-                inputs = (
-                    torch.zeros((1, self.dim), device=self.device, dtype=self.dtype),
-                    torch.zeros(1, device=self.device, dtype=torch.int32),
-                    torch.zeros(1, device=self.device, dtype=torch.int32),
-                )
-            self._graphs.capture((1,), lambda _: {"decode": lambda: self._decode_body(*inputs)})
-            self._decode_inputs = inputs
+                x_buf = torch.zeros((self.max_streams, self.dim), device=self.device, dtype=self.dtype)
+                slot_buf = torch.full((self.max_streams,), scratch_kv, device=self.device, dtype=torch.int32)
+                pos_buf = torch.full((self.max_streams,), -1, device=self.device, dtype=torch.int32)
+            self.recurrent_pool.reset_slot(scratch_rec)
+            buckets = _zonos3_graph_buckets(self.max_streams)
+            self._graphs.capture(
+                buckets,
+                lambda size: {"decode": lambda s=size: self._decode_body(x_buf[:s], slot_buf[:s], pos_buf[:s])},
+            )
+            self._decode_inputs = (x_buf, slot_buf, pos_buf)
         except RuntimeError:
+            self._capture_enabled = False
             self._graphs.clear()
             self._decode_inputs = None
             logging.getLogger(__name__).warning("Using eager ZONOS3 decode", exc_info=True)
         finally:
-            self.recurrent_pool.reset_slot(0)
-            self.kv_pool.free_slot(0)
+            self.recurrent_pool.reset_slot(scratch_rec)
+            self.kv_pool.free_slot(scratch_kv)
 
     def decode_step_batch(
         self,
@@ -1385,9 +1405,10 @@ class Zonos3SmallRunner:
 
     def _decode_body(self, x_in: torch.Tensor, slot_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         bsz = int(x_in.shape[0])
-        cos = self.rope_cos.index_select(0, positions.long())  # [B, head_dim // 2]
-        sin = self.rope_sin.index_select(0, positions.long())
-        seq_lens = (positions + 1).to(torch.int32)
+        safe_pos = positions.clamp_min(0).long()
+        cos = self.rope_cos.index_select(0, safe_pos)  # [B, head_dim // 2]
+        sin = self.rope_sin.index_select(0, safe_pos)
+        seq_lens = (positions + 1).clamp_min(0).to(torch.int32)
 
         x = x_in.to(device=self.device, dtype=self.dtype)
         bank = torch.zeros((bsz, self.n_blocks, self.dim), dtype=torch.float32, device=self.device)
@@ -1830,10 +1851,20 @@ class Zonos3SmallRunner:
         # Slots were reserved above. Re-reading positions from CUDA here would
         # synchronize the host three times per audio frame.
         self._ensure_rope(max(pos_list) + 1)
-        if self._decode_inputs is not None and self._graphs.select(len(stream_map)) == 1:
-            for dest, value in zip(self._decode_inputs, (x_batch, slot_tensor, pos_tensor)):
-                dest.copy_(value)
-            hidden_batch = self._graphs.replay(1)
+        if self._capture_enabled and (not self._graphs.captured or self._graphs.stale):
+            self._capture_decode_graphs()
+        count = len(stream_map)
+        bucket = self._graphs.select(count) if self._decode_inputs is not None else None
+        if bucket is not None and self._decode_inputs is not None:
+            x_buf, slot_buf, pos_buf = self._decode_inputs
+            x_buf[:count].copy_(x_batch)
+            slot_buf[:count].copy_(slot_tensor)
+            pos_buf[:count].copy_(pos_tensor)
+            if bucket > count:
+                x_buf[count:bucket].zero_()
+                slot_buf[count:bucket].fill_(self.kv_pool.scratch_slot)
+                pos_buf[count:bucket].fill_(-1)
+            hidden_batch = self._graphs.replay(bucket)[:count]
         else:
             hidden_batch = self._decode_body(x_batch, slot_tensor, pos_tensor)
 
