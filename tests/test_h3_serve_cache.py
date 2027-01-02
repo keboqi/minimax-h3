@@ -176,6 +176,36 @@ class CacheTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class CudaGraphTests(unittest.TestCase):
+    @torch.inference_mode()
+    def test_zonos3_lazy_graphs_follow_batch_size_and_pool_growth(self):
+        from h3_app.serve.models.zonos3 import Zonos3SmallRunner
+
+        runner = object.__new__(Zonos3SmallRunner)
+        runner.device = torch.device("cuda")
+        runner.max_streams = 4
+        pool = runner.kv_pool = make_pool(device="cuda")
+        runner.recurrent_pool = SimpleNamespace(scratch_slot=4, reset_slot=lambda _: None)
+        runner._graphs = DecodeGraphs(pool)
+        runner._capture_enabled = True
+        runner._decode_inputs = None
+        runner._decode_body = lambda x, slots, pos: x + (slots + pos)[:, None]
+        runner.emb_audio0 = runner.emb_audio1 = runner.emb_text = torch.randn(8, 4, device="cuda")
+        runner.dtype, runner.norm_eps = torch.float32, 1e-5
+        for count in (3, 1, 3):
+            self.assertEqual(runner._decode_bucket(count), count)
+            data = torch.randint(0, 4, (5, count), device="cuda", dtype=torch.int32)
+            runner._decode_inputs[:data.numel()].copy_(data.flatten())
+            torch.testing.assert_close(runner._graphs.replay(count), runner._decode_packed(data))
+            self.assertFalse(pool.slot_pages[4])
+        pool.require_slot_tokens(0, PAGE_SIZE + 1)
+        self.assertTrue(runner._graphs.stale)
+        self.assertEqual(runner._decode_bucket(1), 1)
+        self.assertIsNone(runner._graphs.select(3))
+        with patch.object(runner._graphs, "capture", side_effect=RuntimeError("capture failed")):
+            self.assertIsNone(runner._decode_bucket(2))
+        self.assertFalse(runner._capture_enabled)
+        self.assertFalse(pool.slot_pages[4])
+
     def test_token_padding_growth_and_recapture(self):
         pool = make_pool(device="cuda")
         pool.require_slot_tokens(0, 1)

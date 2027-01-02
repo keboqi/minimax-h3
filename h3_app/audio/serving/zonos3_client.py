@@ -2,8 +2,7 @@
 
 Supports two deployment modes:
 1. Managed local unified `h3-serve` (`Zonos3SmallRunner` — pure PyTorch + Triton across SM80–SM120
-   supporting NVFP4, Q8, and BF16 checkpoints, CoW voice prefix cache, lockstep CFG twins, and `<0.5s`
-   pinned-RAM `/sleep` & `/wake_up`).
+   supporting NVFP4, Q8, and BF16 checkpoints, CoW voice prefix cache, lockstep CFG twins, and checkpoint-backed `/sleep` & `/wake_up`).
 2. Any remote OpenAI-compatible `h3-serve` / `zonos3-serve` endpoint or Zyphra Inference Cloud API
    (`Authorization: Bearer`).
 
@@ -43,6 +42,7 @@ from h3_requirements import ZONOS3_HF_REPO
 
 from .config import (
     BACKEND_ZONOS3_SERVE,
+    PRECISION_NVFP4,
     Zonos3ServingSettings,
     load_zonos3_settings,
 )
@@ -209,7 +209,7 @@ def _hf_hub_dirs() -> list[Path]:
     return deduped
 
 
-def is_complete_native_dir(folder: Path, precision: str = "q8") -> bool:
+def is_complete_native_dir(folder: Path, precision: str = PRECISION_NVFP4) -> bool:
     """True when ``folder`` holds all required native `zonos3/` safetensors & configs for ``precision``."""
     exp = EXPERT_FILE_BY_PRECISION.get(precision)
     if not exp or not folder.is_dir():
@@ -229,7 +229,7 @@ def is_complete_native_dir(folder: Path, precision: str = "q8") -> bool:
 
 def resolve_cached_native_dir(
     artifact: str | Path,
-    precision: str = "q8",
+    precision: str = PRECISION_NVFP4,
     revision: str | None = None,
     *,
     extra_roots: tuple[Path, ...] = (),
@@ -297,7 +297,7 @@ def resolve_cached_native_dir(
 def ensure_zonos3_native_weights_local(
     runtime,
     artifact_or_path: str,
-    precision: str = "q8",
+    precision: str = PRECISION_NVFP4,
     *,
     hf_token: str | None = None,
     progress: Callable[[str], None] = lambda _msg: None,
@@ -311,9 +311,9 @@ def ensure_zonos3_native_weights_local(
     raw = str(artifact_or_path or ZONOS3_HF_REPO).strip() or ZONOS3_HF_REPO
     if raw.lower() == ZONOS3_HF_REPO.lower():
         raw = ZONOS3_HF_REPO
-    prec = str(precision or "q8").strip().lower()
+    prec = str(precision or PRECISION_NVFP4).strip().lower()
     if prec not in {"nvfp4", "q8", "bf16"}:
-        prec = "q8"
+        prec = PRECISION_NVFP4
 
     root = zonos3_models_root(runtime)
     cached_hub = resolve_cached_native_dir(raw, prec, extra_roots=(root,), allow_stale=True)

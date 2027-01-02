@@ -31,6 +31,34 @@ class SchedulerTests(unittest.TestCase):
         req.error = error
         req.done.set()
 
+    def test_idle_wave_waits_without_runner_lock_and_starts_when_cfg_slots_fill(self):
+        batches = []
+        waiting = threading.Event()
+        lock = threading.Lock()
+
+        def slots_needed(req):
+            waiting.set()
+            return 2
+
+        scheduler = SlotScheduler(
+            name="cfg", slots=16, slots_needed=slots_needed, idle_batch_wait_s=10,
+            runner_lock=lock, admit=lambda req, slots, peers: req,
+            step=lambda active: batches.append([r.name for r in active]) or [],
+            release=lambda slot: None, finish=self.finish,
+        )
+        self.addCleanup(scheduler.stop)
+        requests = [Request(str(i)) for i in range(8)]
+        scheduler.enqueue(requests[:1])
+        self.assertTrue(waiting.wait(2))
+        self.assertTrue(lock.acquire(timeout=1))
+        try:
+            for req in requests[1:]:
+                scheduler.enqueue([req])
+        finally:
+            lock.release()
+        self.assertTrue(requests[-1].done.wait(2))
+        self.assertEqual(batches, [[r.name for r in requests]])
+
     def test_multislot_admission_is_atomic_and_failed_prefill_releases_twins(self):
         admissions, released = [], []
 

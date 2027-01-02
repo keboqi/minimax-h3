@@ -34,6 +34,8 @@ class DecodeGraphs:
         self._generation: tuple[int, ...] | None = None
         self.capture_bytes = 0
         self._graphs: dict[int, dict[str, _Captured]] = {}
+        self._capture_stream: torch.cuda.Stream | None = None
+        self._capture_pool = None
 
     @property
     def captured(self) -> bool:
@@ -48,6 +50,7 @@ class DecodeGraphs:
 
     def clear(self) -> None:
         self._graphs.clear()
+        self._capture_stream = self._capture_pool = None
         self.capture_bytes = 0
         self._generation = None
 
@@ -75,8 +78,18 @@ class DecodeGraphs:
         *,
         stream: torch.cuda.Stream | None = None,
         warmups: int = 2,
+        extend: bool = False,
     ) -> None:
-        self.clear()
+        """Extend only for mutually exclusive replays whose outputs are consumed before the next capture."""
+        if not extend or self.stale:
+            self.clear()
+        elif self.captured:
+            if stream is not None and stream != self._capture_stream:
+                raise ValueError("Incremental graph capture requires the original stream")
+            stream = self._capture_stream
+            sizes = tuple(size for size in sizes if size not in self._graphs)
+            if not sizes:
+                return
         generation = self._current()
         device = self.pool.device
         graphs = {}
@@ -85,7 +98,7 @@ class DecodeGraphs:
             stream = stream or torch.cuda.Stream(device=device)
             parent = torch.cuda.current_stream(device)
             stream.wait_stream(parent)
-            pool = torch.cuda.graph_pool_handle()
+            pool = self._capture_pool or torch.cuda.graph_pool_handle()
             try:
                 with torch.cuda.stream(stream):
                     for size in sizes:
@@ -102,8 +115,9 @@ class DecodeGraphs:
                 parent.wait_stream(stream)
         if generation != self._current():
             raise RuntimeError("KV storage changed during graph capture")
-        self.capture_bytes = max(0, torch.cuda.memory_allocated(device) - before)
-        self._graphs = dict(sorted(graphs.items()))
+        self._capture_stream, self._capture_pool = stream, pool
+        self.capture_bytes += max(0, torch.cuda.memory_allocated(device) - before)
+        self._graphs = dict(sorted((self._graphs | graphs).items()))
         self._generation = generation
 
 

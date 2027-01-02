@@ -14,13 +14,13 @@ Native inference with the ZONOS3-Small speech layout from Zyphra revision 1b24d6
   distinct-code repetition penalty
 - Full task suite: TTS, Voice Cloning, Voice Design, Diarized/Descriptive ASR (with `>300s` quiet-cut
   windowing), 195-language Speech Translation, and Multimodal Audio/Text Chat QA
-- `<0.5s` pinned-host-RAM `sleep()` & `wake_up()`
+- Checkpoint-backed `sleep()` & `wake_up()`
 """
 
 from __future__ import annotations
 
 from bisect import bisect_right
-from functools import lru_cache
+from functools import lru_cache, partial
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -49,7 +49,7 @@ from ..codecs.zac1 import (
 )
 from ..io import PinnedBulkLoader
 from ..cuda_graphs import DecodeGraphs
-from ..kernels.norm_rope import HAS_TRITON
+from ..kernels.norm_rope import HAS_TRITON, can_use_triton, tl, triton
 from ..kernels.linear_attn import gdn_decode_step, gdn_prefill_slot
 from ..kernels.moe import bf16_moe_forward, nvfp4_moe_forward, q8_moe_forward
 from ..kernels.paged_attn import (
@@ -385,6 +385,73 @@ class _HistoryTurn:
     codes: torch.Tensor | None = None
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _zonos3_mix_norm_kernel(
+        Partial,
+        Bank,
+        BankLogits,
+        Query,
+        Gain,
+        Out,
+        Rstd,
+        stride_p,
+        stride_b0,
+        stride_b1,
+        stride_bl0,
+        stride_bl1,
+        q_index,
+        n_comp,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        WANT_RSTD: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        pf = tl.load(Partial + b * stride_p + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+
+        if n_comp == 0:
+            mixed = pf
+        else:
+            q = tl.load(Query + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+            pf_sq = tl.sum(pf * pf, axis=0)
+            lp = tl.sum(pf * q, axis=0) * tl.rsqrt(pf_sq / D + EPS)
+
+            bl_base = BankLogits + b * stride_bl0 + q_index
+            max_l = lp
+            for k in range(0, n_comp):
+                lk = tl.load(bl_base + k * stride_bl1).to(tl.float32)
+                max_l = tl.maximum(max_l, lk)
+
+            sum_exp = tl.exp(lp - max_l)
+            for k in range(0, n_comp):
+                lk = tl.load(bl_base + k * stride_bl1).to(tl.float32)
+                sum_exp += tl.exp(lk - max_l)
+            inv_sum = 1.0 / sum_exp
+
+            mixed = pf * (tl.exp(lp - max_l) * inv_sum)
+            b_base = Bank + b * stride_b0 + offs_d
+            for k in range(0, n_comp):
+                lk = tl.load(bl_base + k * stride_bl1).to(tl.float32)
+                wk = tl.exp(lk - max_l) * inv_sum
+                bk = tl.load(b_base + k * stride_b1, mask=mask_d, other=0.0).to(tl.float32)
+                mixed += bk * wk
+
+        m_sq = tl.sum(mixed * mixed, axis=0)
+        r_mix = tl.rsqrt(m_sq / D + EPS)
+        g = tl.load(Gain + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        out_val = (mixed * r_mix * g).to(Out.dtype.element_ty)
+        tl.store(Out + b * D + offs_d, out_val, mask=mask_d)
+
+        if WANT_RSTD:
+            out_f = tl.where(mask_d, out_val.to(tl.float32), 0.0)
+            rstd = tl.rsqrt(tl.sum(out_f * out_f, axis=0) / D + EPS)
+            tl.store(Rstd + b, rstd)
+
+
 def _zonos3_graph_buckets(max_streams: int) -> tuple[int, ...]:
     """Capture exact CFG stream counts (1..4) plus powers of two up to `max_streams`."""
     limit = max(1, int(max_streams))
@@ -530,7 +597,7 @@ class _PromptProgram:
 
     tokens: torch.Tensor          # CPU int64 [T, 11]
     override_index: torch.Tensor  # CPU int64 [T] (-1 for token rows, 0..G-1 for RefComp rows)
-    overrides: torch.Tensor       # device dtype [G, dim]
+    ctx_segments: list[tuple[torch.Tensor, int]]  # encoded by the worker on a prefix miss
     prefix_cache_key: str | None = None
     prefix_cache_cut: int = 0
 
@@ -567,7 +634,8 @@ class _Zonos3ActiveJob:
     last_hidden: torch.Tensor | None = None
     twins: list[_Zonos3TwinState] = field(default_factory=list)
     rng: torch.Generator | None = None
-    recent_audio: torch.Tensor | None = None  # CPU int64 [96, 6]
+    recent_audio: torch.Tensor | None = None  # device int64 [96, 6]
+    recent_cursor: int = 0
     sampled_audio_rows: list[list[int]] = field(default_factory=list)
     audio_end_frame: int | None = None
     turns: list[tuple[int, str]] = field(default_factory=list)
@@ -576,7 +644,7 @@ class _Zonos3ActiveJob:
     frames_left: int | None = None
     completed_spans: list[torch.Tensor] = field(default_factory=list)
     sampled_text_ids: list[int] = field(default_factory=list)
-    next_input_row: torch.Tensor | None = None  # CPU int64 [11] for next decode step
+    next_input_row: tuple[int, int, int] | None = None  # audio0, audio1, text
 
     done_event: threading.Event = field(default_factory=threading.Event)
     error: BaseException | None = None
@@ -713,20 +781,25 @@ class Zonos3SmallRunner:
         self._gpu_lock = threading.RLock()
         self._graphs = DecodeGraphs(self.kv_pool, self.recurrent_pool)
         self._capture_enabled = False
-        self._decode_inputs: tuple[torch.Tensor, ...] | None = None
+        self._decode_inputs: torch.Tensor | None = None
         self._scheduler = SlotScheduler[_Zonos3ActiveJob, _Zonos3ActiveJob](
             name="h3-zonos3", slots=self.max_streams, max_pending=64,
             runner_lock=self._gpu_lock, admit=self._admit, step=self._step_active_batch,
             release=self.kv_pool.free_slot, finish=self._complete,
             slots_needed=lambda job: 1 + len(job.twin_programs),
+            idle_batch_wait_s=0.008 if self.max_streams > 1 else 0.0,
         )
         self._sleeping = False
+        self._reload_weights: Callable[[], dict[str, Any]] | None = None
+        self._weight_names: tuple[str, ...] = ()
+        self._checkpoint: dict[Path, tuple[int, int, int]] = {}
+        self._weights_released = False
 
         if self.voices_dir is not None and self.voices_dir.is_dir():
             self._load_persisted_voices()
 
     # ------------------------------------------------------------------
-    # `ManagedModelRunner` Protocol & `<0.5s` Pinned-RAM Sleep/Wake
+    # `ManagedModelRunner` Protocol & Checkpoint-backed Sleep/Wake
     # ------------------------------------------------------------------
 
     @property
@@ -766,6 +839,8 @@ class Zonos3SmallRunner:
         self._prefix_cache.clear()
 
     def weight_refs(self) -> list[tuple[Any, str]]:
+        if self._weights_released:
+            return []
         refs: list[tuple[Any, Any]] = [
             *self.wave_encoder.weight_refs(),
             *self.refcomp.weight_refs(),
@@ -816,6 +891,19 @@ class Zonos3SmallRunner:
                     refs.append((lw, attr))
         return refs  # type: ignore[return-value]
 
+    @staticmethod
+    def _file_identity(path: Path) -> tuple[int, int, int]:
+        stat = path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def _can_reload(self) -> bool:
+        try:
+            return self._reload_weights is not None and all(
+                self._file_identity(path) == identity for path, identity in self._checkpoint.items()
+            )
+        except OSError:
+            return False
+
     def sleep(self) -> None:
         with self._gpu_lock:
             if self._sleeping:
@@ -828,20 +916,45 @@ class Zonos3SmallRunner:
             self._decode_inputs = None
             self.kv_pool.drop_all()
             self.recurrent_pool.drop_all()
-            offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
+            if self.device.type == "cuda" and self._can_reload():
+                # The checkpoint already holds the immutable weights. Avoid a second
+                # model-sized copy in pinned RAM and let the OS cache the files.
+                torch.cuda.synchronize(self.device)
+                for name in self._weight_names:
+                    setattr(self, name, None)
+                self._weights_released = True
+                torch.cuda.empty_cache()
+            else:
+                offload_tensor_refs_to_cpu(self.weight_refs(), self.device, pin=True)
             self._sleeping = True
 
     def wake_up(self) -> None:
         with self._gpu_lock:
             if not self._sleeping:
                 return
-            restore_tensor_refs_to_device(self.weight_refs(), self.device)
-            self.wave_encoder.device = self.device
-            self.refcomp.device = self.device
-            self.codec_decoder.device = self.device
-            self.kv_pool.restore_initial(self.device)
-            self.recurrent_pool.restore_initial(self.device)
-            self._capture_decode_graphs()
+            if self._weights_released:
+                if not self._can_reload():
+                    raise RuntimeError("ZONOS3 checkpoint missing or changed during sleep. Restore it or reload the model.")
+                assert self._reload_weights is not None
+                weights = self._reload_weights()
+                # Publish only after every allocation succeeds so wake can be retried.
+                try:
+                    self.kv_pool.restore_initial(self.device)
+                    self.recurrent_pool.restore_initial(self.device)
+                except Exception:
+                    self.kv_pool.drop_all()
+                    self.recurrent_pool.drop_all()
+                    raise
+                for name, value in weights.items():
+                    setattr(self, name, value)
+                self._weights_released = False
+            else:
+                restore_tensor_refs_to_device(self.weight_refs(), self.device)
+                self.wave_encoder.device = self.device
+                self.refcomp.device = self.device
+                self.codec_decoder.device = self.device
+                self.kv_pool.restore_initial(self.device)
+                self.recurrent_pool.restore_initial(self.device)
             self._sleeping = False
 
     # ------------------------------------------------------------------
@@ -915,7 +1028,7 @@ class Zonos3SmallRunner:
                 raise FileNotFoundError(f"Requested ZONOS3 {req_fmt} expert weights missing from {folder}")
             exp_fmt = req_fmt
         else:
-            for cand_fmt in ("q8", "nvfp4", "bf16"):
+            for cand_fmt in ("nvfp4", "q8", "bf16"):
                 if (folder / f"lm_experts_{cand_fmt}.safetensors").is_file():
                     exp_fmt = cand_fmt
                     break
@@ -930,14 +1043,107 @@ class Zonos3SmallRunner:
         )
 
         stamp(f"DMA-streaming ZONOS3-Small ({exp_fmt}) LM + WaveEncoder + RefComp + ZAC-1 CodecDecoder")
+        wave_st = folder / str(mcfg.get("wave_encoder") or "wave_encoder.safetensors")
+        paths = (wave_st, folder / "refcomp.safetensors", folder / "codec_decoder.safetensors",
+                 folder / "lm_dense.safetensors", folder / f"lm_experts_{exp_fmt}.safetensors")
+        checkpoint = {path: cls._file_identity(path) for path in paths}
+        reload_weights = partial(
+            cls._load_weights, folder, wave_st, dev, target_dtype, exp_fmt, n_layers, moe_start,
+            int(mcfg.get("refcomp_enc_head_dim", 128)), headroom_db,
+        )
+        weights = reload_weights()
+        attn_ord = sum(not layer.is_gdn for layer in weights["layers"])
+        gdn_ord = n_layers - attn_ord
+
+        eff_voices_dir = voices_dir or (Path(cache_dir) / "zonos3_voices" if cache_dir is not None else None)
+        eff_streams = max(1, int(max_streams))
+        kv_pool = PagedKVPool(
+            num_layers=max(1, attn_ord),
+            num_kv_heads=n_kv,
+            head_dim=head_dim,
+            max_streams=eff_streams,
+            max_context_tokens=int(max_seq_len),
+            initial_pages=max(16, int(initial_kv_pages)),
+            dtype=target_dtype,
+            device=dev,
+            reserve_scratch_slot=True,
+        )
+        recurrent_pool = HybridRecurrentPool(
+            num_layers=max(1, gdn_ord),
+            max_slots=eff_streams,
+            conv_dim=gdn_conv_dim,
+            conv_kernel=4,
+            num_value_heads=gdn_v_heads,
+            value_head_dim=gdn_hd,
+            key_head_dim=gdn_hd,
+            dtype=target_dtype,
+            device=dev,
+        )
+
+        runner = cls(
+            model_id=model_id,
+            model_dir=folder,
+            device=dev,
+            dtype=target_dtype,
+            experts_format=exp_fmt,
+            tokenizer=tokenizer,
+            **weights,
+            kv_pool=kv_pool,
+            recurrent_pool=recurrent_pool,
+            n_layers=n_layers,
+            layers_per_block=layers_per_block,
+            dim=dim,
+            n_heads=n_heads,
+            n_kv_heads=n_kv,
+            head_dim=head_dim,
+            rope_theta=rope_theta,
+            norm_eps=norm_eps,
+            routed_dim=routed_dim,
+            moe_topk=moe_topk,
+            gdn_qk_heads=gdn_qk_heads,
+            gdn_v_heads=gdn_v_heads,
+            gdn_head_dim=gdn_hd,
+            n_codebooks=n_codebooks,
+            codebook_size=codebook_size,
+            eoa_id=eoa_id,
+            audio_pad_id=audio_pad_id,
+            loss_softcap=loss_softcap,
+            x_tts=x_tts,
+            x_user=x_user,
+            max_streams=eff_streams,
+            max_seq_len=int(max_seq_len),
+            prefix_cache_entries=prefix_cache_entries,
+            voices_dir=eff_voices_dir,
+        )
+        runner._reload_weights = reload_weights
+        runner._weight_names = tuple(weights)
+        runner._checkpoint = checkpoint
+        runner._artifact_dir = folder
+        runner._history_encoder = None
+        moe_align = 128 if exp_fmt == "nvfp4" else 64
+        runner._capture_enabled = (
+            capture_graphs
+            and HAS_TRITON
+            and exp_fmt in {"nvfp4", "q8", "bf16"}
+            and (routed_dim % moe_align == 0)
+            and supports_paged_decode_graph(dev, head_dim, n_heads, n_kv)
+        )
+        if start_worker:
+            runner.start_worker()
+        return runner
+
+    @staticmethod
+    def _load_weights(
+        folder: Path, wave_st: Path, dev: torch.device, target_dtype: torch.dtype, exp_fmt: str,
+        n_layers: int, moe_start: int, refcomp_head_dim: int, headroom_db: float,
+    ) -> dict[str, Any]:
         with PinnedBulkLoader(dev) as bulk:
-            wave_st = folder / str(mcfg.get("wave_encoder") or "wave_encoder.safetensors")
             wave_encoder = Zonos3WaveEncoder.load(wave_st, device=dev, dtype=target_dtype, bulk=bulk)
             refcomp = Zonos3RefComp.load(
                 folder / "refcomp.safetensors",
                 device=dev,
                 dtype=target_dtype,
-                head_dim=int(mcfg.get("refcomp_enc_head_dim", 128)),
+                head_dim=refcomp_head_dim,
                 bulk=bulk,
             )
             codec_decoder = Zonos3CodecDecoder.load(
@@ -1039,38 +1245,7 @@ class Zonos3SmallRunner:
                     lw.w2_bf16 = exp_w.pop(f"l{l}.w2")
             layers.append(lw)
 
-        eff_voices_dir = voices_dir or (Path(cache_dir) / "zonos3_voices" if cache_dir is not None else None)
-        eff_streams = max(1, int(max_streams))
-        kv_pool = PagedKVPool(
-            num_layers=max(1, attn_ord),
-            num_kv_heads=n_kv,
-            head_dim=head_dim,
-            max_streams=eff_streams,
-            max_context_tokens=int(max_seq_len),
-            initial_pages=max(16, int(initial_kv_pages)),
-            dtype=target_dtype,
-            device=dev,
-            reserve_scratch_slot=True,
-        )
-        recurrent_pool = HybridRecurrentPool(
-            num_layers=max(1, gdn_ord),
-            max_slots=eff_streams,
-            conv_dim=gdn_conv_dim,
-            conv_kernel=4,
-            num_value_heads=gdn_v_heads,
-            value_head_dim=gdn_hd,
-            key_head_dim=gdn_hd,
-            dtype=target_dtype,
-            device=dev,
-        )
-
-        runner = cls(
-            model_id=model_id,
-            model_dir=folder,
-            device=dev,
-            dtype=target_dtype,
-            experts_format=exp_fmt,
-            tokenizer=tokenizer,
+        return dict(
             wave_encoder=wave_encoder,
             refcomp=refcomp,
             codec_decoder=codec_decoder,
@@ -1082,47 +1257,7 @@ class Zonos3SmallRunner:
             head_audio=head_audio,
             head_text=head_text,
             layers=layers,
-            kv_pool=kv_pool,
-            recurrent_pool=recurrent_pool,
-            n_layers=n_layers,
-            layers_per_block=layers_per_block,
-            dim=dim,
-            n_heads=n_heads,
-            n_kv_heads=n_kv,
-            head_dim=head_dim,
-            rope_theta=rope_theta,
-            norm_eps=norm_eps,
-            routed_dim=routed_dim,
-            moe_topk=moe_topk,
-            gdn_qk_heads=gdn_qk_heads,
-            gdn_v_heads=gdn_v_heads,
-            gdn_head_dim=gdn_hd,
-            n_codebooks=n_codebooks,
-            codebook_size=codebook_size,
-            eoa_id=eoa_id,
-            audio_pad_id=audio_pad_id,
-            loss_softcap=loss_softcap,
-            x_tts=x_tts,
-            x_user=x_user,
-            max_streams=eff_streams,
-            max_seq_len=int(max_seq_len),
-            prefix_cache_entries=prefix_cache_entries,
-            voices_dir=eff_voices_dir,
         )
-        runner._artifact_dir = folder
-        runner._history_encoder = None
-        moe_align = 128 if exp_fmt == "nvfp4" else 64
-        runner._capture_enabled = (
-            capture_graphs
-            and HAS_TRITON
-            and exp_fmt in {"nvfp4", "q8", "bf16"}
-            and (routed_dim % moe_align == 0)
-            and supports_paged_decode_graph(dev, head_dim, n_heads, n_kv)
-        )
-        runner._capture_decode_graphs()
-        if start_worker:
-            runner.start_worker()
-        return runner
 
     # ------------------------------------------------------------------
     # Exact 48-Layer Hybrid LM Math (`EmbedNorm`, `AttnRes`, `GDN`, `GQA`, `Latent-MoE`)
@@ -1145,9 +1280,8 @@ class Zonos3SmallRunner:
         if override_index is not None and overrides is not None and int(overrides.shape[0]) > 0:
             ov_idx = override_index.to(device=self.device, dtype=torch.long)
             mask = ov_idx >= 0
-            if bool(mask.any()):
-                ov_rows = overrides.to(device=self.device).index_select(0, ov_idx.clamp(min=0)).float()
-                raw = torch.where(mask.unsqueeze(-1), ov_rows, raw)
+            ov_rows = overrides.to(device=self.device).index_select(0, ov_idx.clamp(min=0)).float()
+            raw = torch.where(mask.unsqueeze(-1), ov_rows, raw)
         normed = raw * torch.rsqrt(raw.pow(2).mean(dim=-1, keepdim=True) + self.norm_eps)
         return normed.to(self.dtype)
 
@@ -1174,6 +1308,34 @@ class Zonos3SmallRunner:
         gain: torch.Tensor,
         want_rstd: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        bsz, dim = int(partial.shape[0]), int(partial.shape[1])
+        if can_use_triton(partial) and dim <= 8192 and partial.stride(-1) == 1 and bank.stride(-1) == 1:
+            out = torch.empty((bsz, dim), dtype=self.dtype, device=partial.device)
+            rstd = torch.empty((bsz,), dtype=torch.float32, device=partial.device) if want_rstd else out
+            block_d = triton.next_power_of_2(dim)
+            _zonos3_mix_norm_kernel[(bsz,)](
+                partial,
+                bank,
+                bank_logits,
+                self.queries[q_index],
+                gain,
+                out,
+                rstd,
+                partial.stride(0),
+                bank.stride(0),
+                bank.stride(1),
+                bank_logits.stride(0),
+                bank_logits.stride(1),
+                q_index,
+                n_completed,
+                D=dim,
+                EPS=self.norm_eps,
+                WANT_RSTD=want_rstd,
+                BLOCK_D=block_d,
+                num_warps=8 if block_d >= 2048 else 4,
+            )
+            return out, (rstd if want_rstd else None)
+
         pf = partial.float()
         q = self.queries[q_index]
         lp = (pf * q).sum(dim=-1, keepdim=True) * torch.rsqrt(pf.pow(2).mean(dim=-1, keepdim=True) + self.norm_eps)
@@ -1419,34 +1581,44 @@ class Zonos3SmallRunner:
                 length + 256, self.head_dim, theta=self.rope_theta, device=self.device
             )
 
-    def _capture_decode_graphs(self) -> None:
-        """Capture batched decode graphs using the isolated scratch slot (safe during active decode)."""
+    def _decode_packed(self, inputs: torch.Tensor) -> torch.Tensor:
+        # EmbedNorm only reads the first two audio codes and the text token.
+        return self._decode_body(self.embed_rows(inputs[:3].T), inputs[3], inputs[4])
+
+    def _decode_bucket(self, count: int) -> int | None:
+        """Capture only the requested size, after prefill has grown the KV pool."""
         if not self._capture_enabled:
-            return
-        scratch_kv = self.kv_pool.scratch_slot
-        scratch_rec = self.recurrent_pool.scratch_slot
-        if scratch_kv != scratch_rec or not self.kv_pool.ensure_slot_tokens(scratch_kv, PAGE_SIZE):
-            return
+            return None
+        bucket = next(b for b in _zonos3_graph_buckets(self.max_streams) if b >= count)
+        if self._graphs.select(count) == bucket:
+            return bucket
+        scratch = self.kv_pool.scratch_slot
+        if scratch != self.recurrent_pool.scratch_slot:
+            return None
         try:
-            with torch.inference_mode(False):
-                x_buf = torch.zeros((self.max_streams, self.dim), device=self.device, dtype=self.dtype)
-                slot_buf = torch.full((self.max_streams,), scratch_kv, device=self.device, dtype=torch.int32)
-                pos_buf = torch.full((self.max_streams,), -1, device=self.device, dtype=torch.int32)
-            self.recurrent_pool.reset_slot(scratch_rec)
-            buckets = _zonos3_graph_buckets(self.max_streams)
+            if not self.kv_pool.ensure_slot_tokens(scratch, PAGE_SIZE):
+                return None
+            if self._decode_inputs is None:
+                with torch.inference_mode(False):
+                    self._decode_inputs = torch.empty(5 * self.max_streams, device=self.device, dtype=torch.int32)
+            inputs = self._decode_inputs[:5 * bucket].view(5, bucket)
+            inputs[:3].zero_()
+            inputs[3].fill_(scratch)
+            inputs[4].fill_(-1)
+            self.recurrent_pool.reset_slot(scratch)
             self._graphs.capture(
-                buckets,
-                lambda size: {"decode": lambda s=size: self._decode_body(x_buf[:s], slot_buf[:s], pos_buf[:s])},
+                (bucket,), lambda _: {"decode": lambda: self._decode_packed(inputs)}, extend=True,
             )
-            self._decode_inputs = (x_buf, slot_buf, pos_buf)
-        except RuntimeError:
+            return bucket
+        except Exception:
             self._capture_enabled = False
             self._graphs.clear()
             self._decode_inputs = None
             logging.getLogger(__name__).warning("Using eager ZONOS3 decode", exc_info=True)
+            return None
         finally:
-            self.recurrent_pool.reset_slot(scratch_rec)
-            self.kv_pool.free_slot(scratch_kv)
+            self.recurrent_pool.reset_slot(scratch)
+            self.kv_pool.free_slot(scratch)
 
     def decode_step_batch(
         self,
@@ -1639,7 +1811,7 @@ class Zonos3SmallRunner:
         probs[:, 0] = torch.where(zero_rows, 1.0, probs[:, 0])
         row_sums = torch.where(zero_rows[:, None], 1.0, row_sums)
         csum_final = torch.cumsum(probs, dim=-1)
-        targets = uniforms.to(device=x_rows.device, dtype=torch.float32).unsqueeze(-1) * row_sums
+        targets = uniforms.to(device=x_rows.device, dtype=torch.float32, non_blocking=True).unsqueeze(-1) * row_sums
         hit = (csum_final > targets) & (probs > 0.0)
         # First True index per row (fallback to last positive prob index)
         pos_any = hit.any(dim=-1)
@@ -1649,62 +1821,64 @@ class Zonos3SmallRunner:
         return idxs.gather(-1, first_idx.unsqueeze(-1)).squeeze(-1)
 
     def _sample_audio_step(self, job: _Zonos3ActiveJob, guided_10_v: torch.Tensor) -> list[int]:
-        """Execute ZONOS3 10-codebook delay-shear validity, 96x6 rep-penalty, sampling, and `recent` update."""
-        assert job.rng is not None and job.recent_audio is not None
-        u11 = torch.rand((self.n_codebooks + 1,), generator=job.rng, dtype=torch.float32)
-        j = len(job.sampled_audio_rows)
-        x = guided_10_v.clone()  # [n_cb, audio_vocab] float32
+        return self._sample_audio_batch([job], guided_10_v.unsqueeze(0))[0]
 
-        # Never sample AUDIO_PAD
-        x[:, self.audio_pad_id :] = float("-inf")
-        x[j:, self.eoa_id] = float("-inf")
+    def _sample_audio_batch(
+        self, jobs: list[_Zonos3ActiveJob], guided: torch.Tensor,
+    ) -> list[list[int]]:
+        """Sample compatible jobs with independent RNGs, histories and end frames."""
+        first = jobs[0]
+        x = guided.clone()
+        x[:, :, self.audio_pad_id :] = float("-inf")
+        draws = []
+        for i, job in enumerate(jobs):
+            assert job.rng is not None and job.recent_audio is not None
+            # Include the unused text draw to preserve the seeded sequence.
+            draws.append(torch.rand(self.n_codebooks + 1, generator=job.rng, dtype=torch.float32))
+            j = len(job.sampled_audio_rows)
+            if j < self.n_codebooks:
+                x[i, j:, self.eoa_id] = float("-inf")
 
-        # 96-row x 6-codebook distinct-code repetition penalty (`0 <= tok < eoa_id`)
         pen_cbs = min(6, self.n_codebooks)
-        pen = float(job.repetition_penalty)
+        pen = float(first.repetition_penalty)
         if abs(pen - 1.0) > 1e-6 and pen > 0.0:
-            recent = job.recent_audio[:, :pen_cbs].T.to(device=x.device, dtype=torch.long)
-            # Invalid history goes into a separate sentinel column. Each distinct
-            # code gets the penalty just once, even when repeated across frames.
+            history = (first.recent_audio.unsqueeze(0) if len(jobs) == 1
+                       else torch.stack([job.recent_audio for job in jobs]))
+            recent = history[:, :, :pen_cbs].transpose(1, 2)
+            # Invalid history goes to a sentinel. Repeated codes count only once.
             indices = torch.where((recent >= 0) & (recent < self.eoa_id), recent, self.eoa_id)
-            seen = torch.zeros_like(x[:pen_cbs], dtype=torch.bool)
-            seen.scatter_(1, indices, True)
-            seen[:, self.eoa_id] = False
-            cur = x[:pen_cbs]
+            cur = x[:, :pen_cbs]
+            seen = torch.zeros_like(cur, dtype=torch.bool)
+            seen.scatter_(2, indices, True)
+            seen[:, :, self.eoa_id] = False
             cur.copy_(torch.where(seen, torch.where(cur > 0.0, cur / pen, cur * pen), cur))
 
+        uniforms = draws[0][:-1] if len(jobs) == 1 else torch.stack(draws)[:, :-1].reshape(-1)
         picked = self._sample_from_capped_rows(
-            x,
-            temperature=job.temperature,
-            top_k=job.top_k,
-            top_p=job.top_p,
-            uniforms=u11[: self.n_codebooks],
-        )
-        out_list = [int(v) for v in picked.detach().cpu().tolist()]
+            x.flatten(0, 1), temperature=first.temperature, top_k=first.top_k,
+            top_p=first.top_p, uniforms=uniforms,
+        ).view(len(jobs), self.n_codebooks)
+        for i, job in enumerate(jobs):
+            if job.audio_end_frame is None and len(job.sampled_audio_rows) >= job.max_steps:
+                picked[i, 0] = self.eoa_id
+            cursor = job.recent_cursor
+            job.recent_audio[cursor, :pen_cbs].copy_(picked[i, :pen_cbs])
+            job.recent_cursor = (cursor + 1) % job.recent_audio.shape[0]
 
-        # Length cap forces codebook 0 to EOA at `j == max_steps`
-        if job.audio_end_frame is None and j >= job.max_steps:
-            out_list[0] = self.eoa_id
-
-        # Shift `recent_audio` left by 1 row and store codebooks `0..5`
-        job.recent_audio[:-1] = job.recent_audio[1:].clone()
-        for c in range(pen_cbs):
-            job.recent_audio[-1, c] = out_list[c] if out_list[c] < self.eoa_id else -1
-
-        if job.audio_end_frame is None:
-            eoa_cbs = [c for c, v in enumerate(out_list) if v == self.eoa_id]
-            if eoa_cbs:
-                c_max = max(eoa_cbs)
-                job.audio_end_frame = max(j - c_max, 0)
-
-        return out_list
+        # One device-to-host synchronization for the entire group.
+        rows = picked.tolist()
+        for job, row in zip(jobs, rows):
+            if job.audio_end_frame is None and self.eoa_id in row:
+                last = max(c for c, v in enumerate(row) if v == self.eoa_id)
+                job.audio_end_frame = max(len(job.sampled_audio_rows) - last, 0)
+        return rows
 
     def _sample_text_step(self, job: _Zonos3ActiveJob, raw_text_logits: torch.Tensor) -> int:
         assert job.rng is not None
         u11 = torch.rand((self.n_codebooks + 1,), generator=job.rng, dtype=torch.float32)
         x = self.softcap_logits(raw_text_logits).reshape(1, self.tokenizer.text_vocab)
         allow = self.tokenizer.text_mask(job.text_mask_name, x.device)
-        x[:, ~allow] = float("-inf")
+        x.masked_fill_(~allow, float("-inf"))
         picked = self._sample_from_capped_rows(
             x,
             temperature=job.temperature,
@@ -1730,11 +1904,8 @@ class Zonos3SmallRunner:
             self.recurrent_pool.restore_slot(slot, snap.recurrent_snap)
             if total_len == snap.seq_len:
                 return total_len, snap.last_hidden.clone()
-            emb_tail = self.embed_rows(
-                prog.tokens[snap.seq_len :],
-                override_index=prog.override_index[snap.seq_len :],
-                overrides=prog.overrides,
-            )
+            # Only single-voice TTS caches a prefix, including all reference rows.
+            emb_tail = self.embed_rows(prog.tokens[snap.seq_len :])
             hid_tail = self.prefill_slot(slot, emb_tail, start_pos=snap.seq_len)
             return total_len, hid_tail[-1:].clone()
 
@@ -1742,7 +1913,8 @@ class Zonos3SmallRunner:
         if not self.kv_pool.ensure_slot_tokens(slot, total_len):
             raise EngineOverloadedError("ZONOS3 PagedKVPool capacity exhausted during prefill")
         self.recurrent_pool.reset_slot(slot)
-        emb_all = self.embed_rows(prog.tokens, override_index=prog.override_index, overrides=prog.overrides)
+        overrides = self.refcomp.encode_segments(prog.ctx_segments) if prog.ctx_segments else None
+        emb_all = self.embed_rows(prog.tokens, override_index=prog.override_index, overrides=overrides)
 
         if prog.prefix_cache_key and 0 < prog.prefix_cache_cut <= total_len and self.prefix_cache_entries > 0:
             cut = prog.prefix_cache_cut
@@ -1789,7 +1961,7 @@ class Zonos3SmallRunner:
         job.main_slot = slots[0]
         seed = int(job.seed) if job.seed is not None else int(uuid.uuid4().int & 0x7FFFFFFF)
         job.rng = torch.Generator(device="cpu").manual_seed(seed)
-        job.recent_audio = torch.full((96, 6), -1, dtype=torch.int64, device="cpu")
+        job.recent_audio = torch.full((96, 6), -1, dtype=torch.int64, device=self.device)
         job.seq_len, job.last_hidden = self._prefill_program_into_slot(job.main_slot, job.program)
         for slot, (scale, program) in zip(slots[1:], job.twin_programs, strict=True):
             twin = _Zonos3TwinState(slot=slot, seq_len=0, scale=float(scale))
@@ -1797,21 +1969,22 @@ class Zonos3SmallRunner:
             job.twins.append(twin)
         return job if self._sample_and_advance_job(job) else None
 
-    def _sample_and_advance_job(self, job: _Zonos3ActiveJob) -> bool:
+    def _sample_and_advance_job(self, job: _Zonos3ActiveJob, sampled_cb: list[int] | None = None) -> bool:
         assert job.last_hidden is not None
         if job.cancel_event is not None and job.cancel_event.is_set():
             job.error = RuntimeError("Request cancelled")
             return False
 
         if job.mode == "audio":
-            main_logits = F.linear(job.last_hidden, self.head_audio).view(self.n_codebooks, self.audio_vocab)
-            twin_logits = [
-                (tw.scale, F.linear(tw.last_hidden, self.head_audio).view(self.n_codebooks, self.audio_vocab))
-                for tw in job.twins
-                if tw.last_hidden is not None
-            ]
-            guided = self.combine_cfg_logits(main_logits, twin_logits)
-            sampled_cb = self._sample_audio_step(job, guided)
+            if sampled_cb is None:
+                main_logits = F.linear(job.last_hidden, self.head_audio).view(self.n_codebooks, self.audio_vocab)
+                twin_logits = [
+                    (tw.scale, F.linear(tw.last_hidden, self.head_audio).view(self.n_codebooks, self.audio_vocab))
+                    for tw in job.twins
+                    if tw.last_hidden is not None
+                ]
+                guided = self.combine_cfg_logits(main_logits, twin_logits)
+                sampled_cb = self._sample_audio_step(job, guided)
             job.sampled_audio_rows.append(sampled_cb)
             cur_row_idx = len(job.sampled_audio_rows) - 1
             if job.audio_end_frame is not None and cur_row_idx >= job.audio_end_frame + (self.n_codebooks - 1):
@@ -1819,9 +1992,7 @@ class Zonos3SmallRunner:
             if job.seq_len + 1 >= self.max_seq_len:
                 job.audio_end_frame = max(0, cur_row_idx - (self.n_codebooks - 1))
                 return False
-            # CRITICAL: Feed sampled codebooks verbatim back into next step (NO forced AUDIO_PAD!)
-            next_row = torch.tensor([*sampled_cb, self.tokenizer.text_pad_id], dtype=torch.int64)
-            job.next_input_row = next_row
+            job.next_input_row = (sampled_cb[0], sampled_cb[1], self.tokenizer.text_pad_id)
         else:
             raw_t = F.linear(job.last_hidden, self.head_text)
             tok_id = self._sample_text_step(job, raw_t)
@@ -1832,11 +2003,7 @@ class Zonos3SmallRunner:
                 job.stream.push(tok_id)
             if len(job.sampled_text_ids) >= job.max_steps or (job.seq_len + 1) >= self.max_seq_len:
                 return False
-            next_row = torch.tensor(
-                [*([self.audio_pad_id] * self.n_codebooks), tok_id],
-                dtype=torch.int64,
-            )
-            job.next_input_row = next_row
+            job.next_input_row = (self.audio_pad_id, self.audio_pad_id, tok_id)
         return True
 
     def _continue_turn(self, job: _Zonos3ActiveJob) -> bool:
@@ -1869,11 +2036,11 @@ class Zonos3SmallRunner:
             self.prefill_slot(slot, emb, start_pos=stream.seq_len)
             stream.seq_len = end
         # Decode the shared AUDIO marker in the regular batch on the next tick.
-        job.next_input_row = torch.tensor([self.audio_pad_id] * self.n_codebooks + [tk.tok_audio])
+        job.next_input_row = (self.audio_pad_id, self.audio_pad_id, tk.tok_audio)
         return True
 
     def _step_active_batch(self, active: list[_Zonos3ActiveJob]) -> list[_Zonos3ActiveJob]:
-        rows_cpu: list[torch.Tensor] = []
+        rows_cpu: list[tuple[int, int, int]] = []
         slots_list: list[int] = []
         pos_list: list[int] = []
         stream_map: list[tuple[_Zonos3ActiveJob, _Zonos3TwinState | None]] = []
@@ -1904,30 +2071,22 @@ class Zonos3SmallRunner:
         if not stream_map:
             return []
 
-        tok_batch = torch.stack(rows_cpu, dim=0)
-        x_batch = self.embed_rows(tok_batch)
-        slot_tensor = torch.tensor(slots_list, dtype=torch.int32, device=self.device)
-        pos_tensor = torch.tensor(pos_list, dtype=torch.int32, device=self.device)
-
-        # Slots were reserved above. Re-reading positions from CUDA here would
-        # synchronize the host three times per audio frame.
         self._ensure_rope(max(pos_list) + 1)
-        if self._capture_enabled and (not self._graphs.captured or self._graphs.stale):
-            self._capture_decode_graphs()
         count = len(stream_map)
-        bucket = self._graphs.select(count) if self._decode_inputs is not None else None
-        if bucket is not None and self._decode_inputs is not None:
-            x_buf, slot_buf, pos_buf = self._decode_inputs
-            x_buf[:count].copy_(x_batch)
-            slot_buf[:count].copy_(slot_tensor)
-            pos_buf[:count].copy_(pos_tensor)
-            if bucket > count:
-                x_buf[count:bucket].zero_()
-                slot_buf[count:bucket].fill_(self.kv_pool.scratch_slot)
-                pos_buf[count:bucket].fill_(-1)
+        bucket = self._decode_bucket(count)
+        if bucket is not None and bucket > count:
+            padding = bucket - count
+            rows_cpu.extend([(0, 0, 0)] * padding)
+            slots_list.extend([self.kv_pool.scratch_slot] * padding)
+            pos_list.extend([-1] * padding)
+        # One contiguous transfer for tokens, slot IDs and positions per batch.
+        packed = torch.tensor([*zip(*rows_cpu), slots_list, pos_list], dtype=torch.int32, device="cpu")
+        if bucket is not None:
+            assert self._decode_inputs is not None
+            self._decode_inputs[:packed.numel()].copy_(packed.view(-1), non_blocking=True)
             hidden_batch = self._graphs.replay(bucket)[:count]
         else:
-            hidden_batch = self._decode_body(x_batch, slot_tensor, pos_tensor)
+            hidden_batch = self._decode_packed(packed.to(self.device, non_blocking=True))
 
         for idx, (job, tw) in enumerate(stream_map):
             if tw is None:
@@ -1937,10 +2096,28 @@ class Zonos3SmallRunner:
                 tw.seq_len += 1
                 tw.last_hidden = hidden_batch[idx : idx + 1]
 
+        # Rows in hidden_batch are contiguous per request (main, then CFG twins).
+        # Keep the scalar path for mixed sampling policies and text streams.
+        samples = None
+        if len(live) > 1 and all(job.mode == "audio" for job in live):
+            def policy(job):
+                return (job.temperature, job.top_k, job.top_p, job.repetition_penalty,
+                        tuple(tw.scale for tw in job.twins))
+
+            key = policy(live[0])
+            if all(policy(job) == key for job in live[1:]):
+                logits = F.linear(hidden_batch, self.head_audio).view(
+                    len(live), -1, self.n_codebooks, self.audio_vocab,
+                )
+                guided = self.combine_cfg_logits(
+                    logits[:, 0], [(tw.scale, logits[:, i + 1]) for i, tw in enumerate(live[0].twins)],
+                )
+                samples = self._sample_audio_batch(live, guided)
+
         survivors = []
-        for job in live:
+        for i, job in enumerate(live):
             try:
-                if self._sample_and_advance_job(job):
+                if self._sample_and_advance_job(job, samples[i] if samples is not None else None):
                     survivors.append(job)
             except Exception as exc:
                 job.error = exc
@@ -1987,12 +2164,6 @@ class Zonos3SmallRunner:
             if kind == "ctx":
                 ctx_segments.append((val[0], int(val[1])))
 
-        overrides = (
-            self.refcomp.encode_segments(ctx_segments)
-            if ctx_segments
-            else torch.zeros((0, self.dim), dtype=self.dtype, device=self.device)
-        )
-
         token_rows: list[list[int]] = []
         ov_indices: list[int] = []
         ov_cursor = 0
@@ -2035,7 +2206,7 @@ class Zonos3SmallRunner:
         return _PromptProgram(
             tokens=tokens_t,
             override_index=ov_t,
-            overrides=overrides,
+            ctx_segments=ctx_segments,
             prefix_cache_key=prefix_cache_key if cache_cut_rows > 0 else None,
             prefix_cache_cut=cache_cut_rows,
         )
@@ -2440,12 +2611,10 @@ class Zonos3SmallRunner:
                 conditions.append((tag_cfg, bare_turns[0][1] if turns else stripped, voices, instructions))
         if len(conditions) + 1 > self.max_streams:
             raise ValueError(f"ZONOS3 guidance needs {len(conditions) + 1} streams, configured {self.max_streams}")
-        with self._gpu_lock:
-            if self._sleeping:
-                self.wake_up()
-            main_prog = compile_prompt(first_text, voices, instructions)
-            twins = [(min(5.0, scale), compile_prompt(line, refs, direction))
-                     for scale, line, refs, direction in conditions]
+        # Prompt assembly is CPU-only. Queue before competing with decode for the GPU.
+        main_prog = compile_prompt(first_text, voices, instructions)
+        twins = [(min(5.0, scale), compile_prompt(line, refs, direction))
+                 for scale, line, refs, direction in conditions]
 
         job = _Zonos3ActiveJob(
             req_id=uuid.uuid4().hex[:12],

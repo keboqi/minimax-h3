@@ -83,10 +83,12 @@ class SamplingAndRunnerOptimizationTests(unittest.TestCase):
         from h3_app.serve.models.zonos3 import Zonos3SmallRunner
 
         sample = Mock(return_value=torch.zeros(10, dtype=torch.long))
-        runner = SimpleNamespace(n_codebooks=10, eoa_id=4, audio_pad_id=5, _sample_from_capped_rows=sample)
+        runner = object.__new__(Zonos3SmallRunner)
+        runner.n_codebooks, runner.eoa_id, runner.audio_pad_id = 10, 4, 5
+        runner._sample_from_capped_rows = sample
         job = SimpleNamespace(
             rng=torch.Generator(), sampled_audio_rows=[[], []], repetition_penalty=2.0,
-            recent_audio=torch.tensor([[0, 1, -1, 4, 5, 2]] * 96),
+            recent_audio=torch.tensor([[0, 1, -1, 4, 5, 2]] * 96), recent_cursor=95,
             top_k=4, top_p=0.9, temperature=0.7, max_steps=100, audio_end_frame=None,
         )
         scores = torch.tensor([[2., -2., 1., 0., 3., 5.]] * 10)
@@ -96,6 +98,13 @@ class SamplingAndRunnerOptimizationTests(unittest.TestCase):
         expected[2:, 4] = -torch.inf
         expected[0, 0], expected[1, 1], expected[5, 2] = 1., -4., 0.5
         self.assertTrue(torch.equal(sample.call_args.args[0], expected))
+        self.assertEqual(job.recent_cursor, 0)
+        self.assertEqual(job.recent_audio[-1].tolist(), [0] * 6)
+        job.max_steps = 2
+        forced = Zonos3SmallRunner._sample_audio_step(runner, job, scores)
+        self.assertEqual(forced[0], runner.eoa_id)
+        self.assertEqual(job.recent_audio[0].tolist(), forced[:6])
+        self.assertEqual(job.audio_end_frame, 2)
 
     def test_qwen_subtalker_batched_inverse_cdf_matches_scalar(self):
         from h3_app.serve.models.qwen_voice import _sample_codes

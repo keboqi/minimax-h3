@@ -141,6 +141,21 @@ def _build_expert_tiles(
     )
 
 
+def _moe_weighted_sum(yr: torch.Tensor, topk_weights: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    rows, top_k = int(topk_weights.shape[0]), int(topk_weights.shape[1])
+    hidden = int(yr.shape[-1])
+    if can_use_triton(yr) and hidden <= 8192 and top_k <= 16 and yr.is_contiguous():
+        w = topk_weights if topk_weights.is_contiguous() else topk_weights.contiguous()
+        out = torch.empty((rows, hidden), dtype=out_dtype, device=yr.device)
+        block_h = triton.next_power_of_2(hidden)
+        _moe_weighted_sum_kernel[(rows,)](
+            yr, w, out, top_k, hidden, block_h, num_warps=4 if block_h >= 1024 else 2,
+        )
+        return out
+    weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
+    return weighted.sum(dim=1).to(out_dtype)
+
+
 def nvfp4_moe_forward(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -168,16 +183,14 @@ def nvfp4_moe_forward(
     if rows == 0:
         return torch.empty_like(x)
 
-    if w13_global.ndim == 1:
-        w13_g2 = w13_global.unsqueeze(-1).expand(-1, 2).contiguous()
-    else:
-        w13_g2 = w13_global
-
+    num_experts = int(w13_packed.shape[0])
     if can_use_triton(x) and hidden % 128 == 0 and inter % 128 == 0:
         flat_ids = topk_ids.reshape(-1)
         act = act_buf[:pairs] if act_buf is not None else torch.empty((pairs, inter), dtype=torch.float32, device=x.device)
         yr = yr_buf[:pairs] if yr_buf is not None else torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
-        if pairs >= 256 and act_buf is None and inter % 32 == 0 and hidden % 64 == 0:
+        grouped_min_pairs = max(256, 6 * num_experts)
+        if pairs >= grouped_min_pairs and act_buf is None and inter % 32 == 0 and hidden % 64 == 0:
+            w13_g2 = w13_global.unsqueeze(-1).expand(-1, 2).contiguous() if w13_global.ndim == 1 else w13_global
             sorted_routes, tile_experts, tile_starts, tile_counts = _build_expert_tiles(topk_ids, block_m=16)
             num_tiles = tile_experts.numel()
             _nvfp4_moe_grouped_kernel[(two_inter // 64, num_tiles)](
@@ -220,21 +233,29 @@ def nvfp4_moe_forward(
                 64,
             )
         else:
-            _nvfp4_moe_decode_kernel[(two_inter // 8, pairs)](
+            shared_global = w13_global.ndim == 1
+            bk_up = 256 if hidden % 256 == 0 else 128
+            bk_dn = 256 if inter % 256 == 0 and inter >= 1024 else 128
+            rows_up = 32
+            rows_dn = 32 if pairs >= 128 else 16
+            _nvfp4_moe_decode_kernel[(two_inter // rows_up, pairs)](
                 x,
                 flat_ids,
                 w13_packed,
                 w13_scale,
-                w13_g2,
+                w13_global,
                 act,
                 top_k,
                 two_inter,
                 hidden,
                 True,
                 gate_first,
-                8,
+                shared_global,
+                rows_up,
+                bk_up,
+                num_warps=4,
             )
-            _nvfp4_moe_decode_kernel[(hidden // 8, pairs)](
+            _nvfp4_moe_decode_kernel[(hidden // rows_dn, pairs)](
                 act,
                 flat_ids,
                 w2_packed,
@@ -246,10 +267,14 @@ def nvfp4_moe_forward(
                 inter,
                 False,
                 gate_first,
-                8,
+                True,
+                rows_dn,
+                bk_dn,
+                num_warps=4,
             )
-        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
-        return weighted.sum(dim=1).to(x.dtype)
+        return _moe_weighted_sum(yr, topk_weights, x.dtype)
+
+    w13_g2 = w13_global.unsqueeze(-1).expand(-1, 2).contiguous() if w13_global.ndim == 1 else w13_global
 
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
     xf = x.float()
@@ -368,8 +393,7 @@ def nvfp4_relu2_moe_forward(
                 bk_dn,
                 num_warps=2,
             )
-        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
-        return weighted.sum(dim=1).to(x.dtype)
+        return _moe_weighted_sum(yr, topk_weights, x.dtype)
 
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
     xf = x.float()
@@ -419,8 +443,7 @@ def fp8_moe_forward(
         _fp8_moe_decode_kernel[(hidden // 8, pairs)](
             act, flat_ids, w2_weight, w2_scale_inv, yr, top_k, hidden, inter, inter // 128, False, gate_first, 8
         )
-        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
-        return weighted.sum(dim=1).to(x.dtype)
+        return _moe_weighted_sum(yr, topk_weights, x.dtype)
 
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
     xf = x.float()
@@ -543,8 +566,7 @@ def bf16_moe_forward(
             bk_dn,
             num_warps=2,
         )
-        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
-        return weighted.sum(dim=1).to(x.dtype)
+        return _moe_weighted_sum(yr, topk_weights, x.dtype)
 
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
     use_bf16_mm = x.is_cuda and w13.dtype == torch.bfloat16
@@ -673,8 +695,7 @@ def q8_moe_forward(
                 bk_dn,
                 num_warps=2,
             )
-        weighted = yr.view(rows, top_k, hidden) * topk_weights.float().unsqueeze(-1)
-        return weighted.sum(dim=1).to(x.dtype)
+        return _moe_weighted_sum(yr, topk_weights, x.dtype)
 
     out = torch.zeros((rows, hidden), dtype=torch.float32, device=x.device)
     # Zyphra's reference rounds the dequantized experts and both projections
@@ -694,6 +715,27 @@ def q8_moe_forward(
 if HAS_TRITON:
 
     @triton.jit
+    def _moe_weighted_sum_kernel(
+        Yr,
+        Weights,
+        Out,
+        TOP: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        base = row * TOP * H + offs
+        w_base = row * TOP
+        for k in tl.static_range(0, TOP):
+            w = tl.load(Weights + w_base + k).to(tl.float32)
+            v = tl.load(Yr + base + k * H, mask=mask, other=0.0).to(tl.float32)
+            acc += v * w
+        tl.store(Out + row * H + offs, acc.to(Out.dtype.element_ty), mask=mask)
+
+    @triton.jit
     def _nvfp4_moe_decode_kernel(
         X,
         IDs,
@@ -706,29 +748,56 @@ if HAS_TRITON:
         K: tl.constexpr,
         UP: tl.constexpr,
         GATE_FIRST: tl.constexpr,
+        SHARED_GLOBAL: tl.constexpr,
         ROWS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
     ):
         pair = tl.program_id(1)
         expert = tl.load(IDs + pair).to(tl.int64)
         row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
         matrix_row = expert * N + row
         x_row = (pair // TOP) if UP else pair
-        acc = tl.full((ROWS,), 0.0, tl.float32)
-        for start in range(0, K, 128):
-            col = start + tl.arange(0, 128)
-            byte = tl.load(Packed + matrix_row[:, None] * (K // 2) + (col[None, :] // 2))
-            code = (byte.to(tl.int32) >> ((col[None, :] % 2) * 4)) & 15
-            mag = ((0xC8643210 >> ((code & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
-            scale = tl.load(Blocks + matrix_row[:, None] * (K // 16) + (col[None, :] // 16)).to(tl.float32)
-            x = tl.load(X + x_row * K + col).to(tl.float32)
-            w = tl.where(code < 8, mag, -mag) * scale
-            acc += tl.sum(w * x[None, :], axis=1)
+        acc = tl.zeros((ROWS,), dtype=tl.float32)
+
+        half_k: tl.constexpr = K // 2
+        scale_k: tl.constexpr = K // 16
+        half_bk: tl.constexpr = BLOCK_K // 2
+        scale_bk: tl.constexpr = BLOCK_K // 16
+
+        p_base = Packed + matrix_row[:, None] * half_k
+        s_base = Blocks + matrix_row[:, None] * scale_k
+        x_base = X + x_row * K
+        offs_b = tl.arange(0, half_bk)
+        offs_s = tl.arange(0, scale_bk)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        for start in range(0, K, BLOCK_K):
+            byte = tl.load(p_base + (start // 2) + offs_b[None, :]).to(tl.int32)
+            lo = byte & 15
+            hi = (byte >> 4) & 15
+            mag_lo = ((0xC8643210 >> ((lo & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
+            mag_hi = ((0xC8643210 >> ((hi & 7) * 4).to(tl.uint32)) & 15).to(tl.float32)
+            w_lo = tl.where(lo < 8, mag_lo, -mag_lo)
+            w_hi = tl.where(hi < 8, mag_hi, -mag_hi)
+
+            scale = tl.load(s_base + (start // 16) + offs_s[None, :]).to(tl.float32)
+            x_pair = tl.load(x_base + start + offs_k).to(tl.float32)
+            x_lo, x_hi = tl.split(tl.reshape(x_pair, (half_bk, 2)))
+
+            prod = w_lo * x_lo[None, :] + w_hi * x_hi[None, :]
+            acc += tl.sum(tl.sum(tl.reshape(prod, (ROWS, scale_bk, 8)), axis=2) * scale, axis=1)
+
         if UP:
             even, odd = tl.split(tl.reshape(acc, (ROWS // 2, 2)))
-            g0 = tl.load(Globals + expert * 2 + 0).to(tl.float32) * 0.5
-            g1 = tl.load(Globals + expert * 2 + 1).to(tl.float32) * 0.5
-            even = even * g0
-            odd = odd * g1
+            if SHARED_GLOBAL:
+                g = tl.load(Globals + expert).to(tl.float32) * 0.5
+                even = even * g
+                odd = odd * g
+            else:
+                g0 = tl.load(Globals + expert * 2 + 0).to(tl.float32) * 0.5
+                g1 = tl.load(Globals + expert * 2 + 1).to(tl.float32) * 0.5
+                even = even * g0
+                odd = odd * g1
             if GATE_FIRST:
                 act = (even * tl.sigmoid(even)) * odd
             else:

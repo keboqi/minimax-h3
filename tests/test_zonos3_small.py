@@ -397,9 +397,15 @@ def test_native_is_the_configured_default_and_normalizes_legacy_backends(monkeyp
     cfg = config.default_zonos3_settings()
     assert (cfg.backend, cfg.precision, cfg.native_artifact) == (
         BACKEND_ZONOS3_SERVE,
-        PRECISION_Q8,
+        config.PRECISION_NVFP4,
         "Zyphra/ZONOS3-Small",
     )
+    assert Zonos3ServingSettings().precision == config.PRECISION_NVFP4
+    store = SimpleNamespace(get_setting=lambda key: '{"precision":"q8"}')
+    assert config.load_zonos3_settings(store).precision == PRECISION_Q8
+    for precision in ("q8", "bf16"):
+        monkeypatch.setenv("H3_ZONOS3_PRECISION", precision)
+        assert config.default_zonos3_settings().precision == precision
     for legacy in ("vllm_omni", "sglang_omni"):
         monkeypatch.setenv("H3_ZONOS3_BACKEND", legacy)
         assert config.default_zonos3_settings().backend == BACKEND_ZONOS3_SERVE
@@ -2137,6 +2143,7 @@ def test_zonos3_native_cached_snapshot_resolution_and_bulk_windowing(tmp_path: P
     (snap_zonos / "wave_encoder.safetensors").write_bytes(b"0123")
     resolved = zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4")
     assert resolved == snap_zonos.resolve()
+    assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small") == resolved
     assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "q8") is None
     assert zonos3_client.resolve_cached_native_dir("Zyphra/ZONOS3-Small", "nvfp4", revision="custom-branch") is None
 

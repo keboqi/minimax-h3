@@ -602,6 +602,72 @@ def _build_synthetic_fish_checkpoint(root: Path, *, is_atd: bool = False) -> Pat
 
 
 class H3ServeStage3Tests(unittest.TestCase):
+    def test_zonos3_reference_encoding_runs_only_on_prefix_miss(self):
+        from unittest.mock import patch
+        from h3_app.serve.models.zonos3 import RegisteredVoice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, _ = _build_synthetic_zonos3_checkpoint(Path(tmp))
+            runner = Zonos3SmallRunner.load(
+                folder, device="cpu", max_streams=2, max_seq_len=256, start_worker=False,
+                encode_bpe_fn=_fake_zonos_bpe_encode, decode_bpe_fn=_fake_zonos_bpe_decode,
+            )
+            self.addCleanup(runner.stop)
+            voice = RegisteredVoice("a", torch.randn(4, 16), "ref", 4)
+            with patch.object(runner.refcomp, "encode_segments", wraps=runner.refcomp.encode_segments) as encode:
+                program = runner.build_tts_program(text="hello", voices=[voice])
+                encode.assert_not_called()
+                _, first = runner._prefill_program_into_slot(0, program)
+                _, second = runner._prefill_program_into_slot(1, program)
+                encode.assert_called_once()
+                torch.testing.assert_close(first, second)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_zonos3_checkpoint_sleep_retries_and_preserves_precision(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, _ = _build_synthetic_zonos3_checkpoint(Path(tmp))
+            q8 = folder / "lm_experts_q8.safetensors"
+            experts = {}
+            for layer in range(1, 8):
+                for name, shape in (("w13", (6, 64, 16)), ("w2", (6, 16, 32))):
+                    experts[f"l{layer}.{name}.q"] = torch.randint(-127, 128, shape, dtype=torch.int8)
+                    experts[f"l{layer}.{name}.s"] = torch.rand(shape[:2])
+            save_file(experts, str(q8))
+            options = dict(start_worker=False, max_streams=2, max_seq_len=256,
+                           encode_bpe_fn=_fake_zonos_bpe_encode, decode_bpe_fn=_fake_zonos_bpe_decode)
+            auto = Zonos3SmallRunner.load(folder, **options)
+            self.assertEqual(auto.experts_format, "nvfp4")
+            auto.stop()
+            runner = Zonos3SmallRunner.load(folder, experts_format="q8", **options)
+            self.addCleanup(runner.stop)
+            before = runner.emb_text.cpu()
+            with patch("h3_app.serve.models.zonos3.offload_tensor_refs_to_cpu") as offload:
+                runner.sleep()
+                runner.sleep()
+                offload.assert_not_called()
+            self.assertIsNone(runner.layers)
+            self.assertIsNone(runner.codec_decoder)
+            hidden = q8.rename(q8.with_suffix(".hidden"))
+            with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+                runner.wake_up()
+            self.assertTrue(runner.is_sleeping)
+            hidden.rename(q8)
+            with patch.object(runner.recurrent_pool, "restore_initial", side_effect=RuntimeError("OOM")):
+                with self.assertRaisesRegex(RuntimeError, "OOM"):
+                    runner.wake_up()
+            self.assertTrue(runner.is_sleeping)
+            self.assertIsNone(runner.kv_pool.k_pool)
+            runner.wake_up()
+            self.assertTrue(torch.equal(before, runner.emb_text.cpu()))
+            self.assertTrue(torch.equal(experts["l1.w13.q"], runner.layers[1].w13_q8.cpu()))
+            hidden = q8.rename(q8.with_suffix(".hidden"))
+            runner.sleep()
+            self.assertEqual(runner.emb_text.device.type, "cpu")
+            runner.wake_up()
+            self.assertTrue(torch.equal(before, runner.emb_text.cpu()))
+
     def test_zonos3_dialogue_continues_each_cfg_stream_and_decodes_once(self):
         from unittest.mock import patch
         from h3_app.serve.models.zonos3 import RegisteredVoice

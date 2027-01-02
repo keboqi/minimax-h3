@@ -63,6 +63,7 @@ class SlotScheduler(SchedulerWorker, Generic[Request, Stream]):
         worker_context: Callable[[], AbstractContextManager] = nullcontext,
         retry: Callable[[Request], bool] | None = None,
         cancelled: Callable[[Request], bool] | None = None,
+        idle_batch_wait_s: float = 0.0,
     ) -> None:
         super().__init__(name)
         if slots < 1:
@@ -75,6 +76,7 @@ class SlotScheduler(SchedulerWorker, Generic[Request, Stream]):
         self._inline_thread: threading.Thread | None = None
         self._max_pending = max_pending
         self._slots_needed = slots_needed
+        self._idle_batch_wait_s = idle_batch_wait_s
         self.reserve_prefill: Callable[[], AbstractContextManager] = nullcontext
         self._admit = admit
         self._step = step
@@ -252,6 +254,13 @@ class SlotScheduler(SchedulerWorker, Generic[Request, Stream]):
                 while True:
                     with self._condition:
                         self._condition.wait_for(lambda: self._stopped or self._pending or self._active)
+                        if self._idle_batch_wait_s > 0 and not self._active and not self._stopped:
+                            # Let a burst fill the first wave before taking the GPU
+                            # lock. Never delay a running stream or reset the deadline.
+                            self._condition.wait_for(
+                                lambda: self._stopped or sum(map(self._slots_needed, self._pending)) >= self._capacity,
+                                timeout=self._idle_batch_wait_s,
+                            )
                     with self._runner_lock:
                         if self._stopped:
                             self._abort_active()

@@ -26,6 +26,30 @@ def runner():
     return model
 
 
+def test_zonos3_batched_sampling_preserves_independent_rng_history_and_caps(runner):
+    runner.n_codebooks, runner.eoa_id, runner.audio_pad_id = 3, 8, 9
+
+    def job(i):
+        return SimpleNamespace(
+            rng=torch.Generator().manual_seed(i), sampled_audio_rows=[[]] * i,
+            recent_audio=torch.full((96, 6), i), recent_cursor=95 - i,
+            repetition_penalty=2.4, temperature=0.75, top_k=4, top_p=0.9,
+            audio_end_frame=None, max_steps=2,
+        )
+
+    group = [job(i) for i in range(4)]
+    singles = [job(i) for i in range(4)]
+    scores = torch.randn(4, 3, 10, generator=torch.Generator().manual_seed(42))
+    for _ in range(3):
+        expected = [runner._sample_audio_step(req, x) for req, x in zip(singles, scores)]
+        assert runner._sample_audio_batch(group, scores) == expected
+        for batched, single in zip(group, singles):
+            assert batched.audio_end_frame == single.audio_end_frame
+            assert batched.recent_cursor == single.recent_cursor
+            assert torch.equal(batched.recent_audio, single.recent_audio)
+            assert torch.equal(batched.rng.get_state(), single.rng.get_state())
+
+
 def test_language_and_tag_preparation():
     pytest.importorskip("zyphra_textnorm")
     text = "[speaker:2] It costs $5.32. [pause:1.5] <laugh>"
@@ -43,7 +67,7 @@ def test_default_pauses_history_and_voice_order(runner):
     job = runner.submitted
     tk = runner.tokenizer
     assert job.turns == [(1, "Hi [backchannel:speaker:2]."), (2, "Bye.")]
-    assert job.program.overrides[:, 0].tolist() == [1, 1, 0, 0]
+    assert runner.refcomp.encode_segments(job.program.ctx_segments)[:, 0].tolist() == [1, 1, 0, 0]
     ids = job.program.tokens[:, -1].tolist()
     assert ids[:3] == [tk.tok_system, tk.tok_tts, tk.tok_pauses]
     assert ids[ids.index(tk.tok_user):] == [
