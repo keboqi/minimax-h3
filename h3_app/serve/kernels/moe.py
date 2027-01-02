@@ -91,6 +91,277 @@ def unpack_nvfp4_matrix(packed, scales, global_scale, *, out_dtype):
     return dequantize_nvfp4_reference(packed, scales, global_scale, out_dtype=out_dtype)
 
 
+def supports_fp8_scaled_mm(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and hasattr(torch, "_scaled_mm")
+        and hasattr(torch, "float8_e4m3fn")
+        and torch.cuda.get_device_capability(device) >= (8, 9)
+    )
+
+
+def supports_nvfp4_scaled_mm(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and hasattr(torch, "_scaled_mm")
+        and hasattr(torch, "float4_e2m1fn_x2")
+        and hasattr(torch, "float8_e4m3fn")
+        and torch.cuda.get_device_capability(device) >= (12, 0)
+    )
+
+
+def swizzle_nvfp4_block_scale(scales: torch.Tensor) -> torch.Tensor:
+    """Swizzle `[R, C]` float8_e4m3fn block-16 scales into cuBLASLt 128×4 `SWIZZLE_32_4_4` layout."""
+    r_dim, c_dim = int(scales.shape[0]), int(scales.shape[1])
+    pr = ((r_dim + 127) // 128) * 128
+    pc = ((c_dim + 3) // 4) * 4
+    if pr != r_dim or pc != c_dim:
+        padded = torch.zeros((pr, pc), device=scales.device, dtype=scales.dtype)
+        padded[:r_dim, :c_dim] = scales
+    else:
+        padded = scales
+    return padded.view(pr // 128, 4, 32, pc // 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(pr, pc)
+
+
+if HAS_TRITON:
+    @triton.jit
+    def _quant_fp8_tensor_kernel(x_ptr, scale_ptr, out_ptr, count, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = i < count
+        scale = tl.maximum(tl.load(scale_ptr).to(tl.float32), 1e-12)
+        val = tl.load(x_ptr + i, mask=valid, other=0.0).to(tl.float32)
+        q = tl.minimum(tl.maximum(val / scale, -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(out_ptr + i, q, mask=valid)
+
+    @triton.jit
+    def _quant_nvfp4_swizzled_kernel(
+        x_ptr,
+        gs_ptr,
+        out_ptr,
+        swz_ptr,
+        K_half,
+        K_blocks,
+        pad_k_blocks,
+        stride_xm,
+        stride_xk,
+        BLOCK_KB: tl.constexpr,
+    ):
+        m = tl.program_id(0)
+        kb_start = tl.program_id(1) * BLOCK_KB
+        gs_safe = tl.maximum(tl.load(gs_ptr).to(tl.float32), 1e-12)
+        inv_6gs = 1.0 / (6.0 * gs_safe)
+        m_tile = m // 128
+        m_in = m % 128
+        m_sub = m_in // 32
+        m_row = m_in % 32
+        k_tiles_per_row = pad_k_blocks // 4
+
+        for b_off in range(BLOCK_KB):
+            kb = kb_start + b_off
+            if kb < K_blocks:
+                offs = kb * 16 + tl.arange(0, 16)
+                vals = tl.load(x_ptr + m * stride_xm + offs * stride_xk).to(tl.float32)
+                amax = tl.max(tl.abs(vals), axis=0)
+                bs_f8 = tl.minimum(tl.maximum(amax * inv_6gs, 0.0), 448.0).to(tl.float8e4nv)
+                eff = tl.maximum(bs_f8.to(tl.float32) * gs_safe, 1e-12)
+                xn = tl.minimum(tl.maximum(vals / eff, -6.0), 6.0)
+                sign = (xn < 0.0).to(tl.uint8) << 3
+                ax = tl.abs(xn)
+                code = (
+                    (ax >= 0.25).to(tl.uint8)
+                    + (ax >= 0.75).to(tl.uint8)
+                    + (ax >= 1.25).to(tl.uint8)
+                    + (ax >= 1.75).to(tl.uint8)
+                    + (ax >= 2.5).to(tl.uint8)
+                    + (ax >= 3.5).to(tl.uint8)
+                    + (ax >= 5.0).to(tl.uint8)
+                )
+                q4 = sign | code
+                lo, hi = tl.split(tl.reshape(q4, (8, 2)))
+                packed = lo | (hi << 4)
+                tl.store(out_ptr + m * K_half + kb * 8 + tl.arange(0, 8), packed)
+
+                k_tile = kb // 4
+                k_col = kb % 4
+                swz_idx = ((((m_tile * k_tiles_per_row + k_tile) * 32 + m_row) * 4 + m_sub) * 4 + k_col)
+                tl.store(swz_ptr + swz_idx, bs_f8)
+
+    @triton.jit
+    def _quant_nvfp4_dequant_kernel(
+        x_ptr,
+        gs_ptr,
+        exp_ptr,
+        lut_ptr,
+        out_ptr,
+        K_blocks,
+        stride_xm,
+        stride_xk,
+        PER_ROW_EXP: tl.constexpr,
+        BLOCK_KB: tl.constexpr,
+    ):
+        m = tl.program_id(0)
+        kb_start = tl.program_id(1) * BLOCK_KB
+        if PER_ROW_EXP:
+            exp_id = tl.load(exp_ptr + m).to(tl.int64)
+            gs = tl.load(gs_ptr + exp_id).to(tl.float32)
+        else:
+            gs = tl.load(gs_ptr).to(tl.float32)
+        gs_safe = tl.maximum(gs, 1e-12)
+        inv_6gs = 1.0 / (6.0 * gs_safe)
+
+        for b_off in range(BLOCK_KB):
+            kb = kb_start + b_off
+            if kb < K_blocks:
+                offs = kb * 16 + tl.arange(0, 16)
+                vals = tl.load(x_ptr + m * stride_xm + offs * stride_xk).to(tl.float32)
+                amax = tl.max(tl.abs(vals), axis=0)
+                bs_f8 = tl.minimum(tl.maximum(amax * inv_6gs, 0.0), 448.0).to(tl.float8e4nv)
+                eff = tl.maximum(bs_f8.to(tl.float32) * gs_safe, 1e-12)
+                xn = tl.minimum(tl.maximum(vals / eff, -6.0), 6.0)
+                sign = (xn < 0.0).to(tl.int32) << 3
+                ax = tl.abs(xn)
+                code = (
+                    (ax >= 0.25).to(tl.int32)
+                    + (ax >= 0.75).to(tl.int32)
+                    + (ax >= 1.25).to(tl.int32)
+                    + (ax >= 1.75).to(tl.int32)
+                    + (ax >= 2.5).to(tl.int32)
+                    + (ax >= 3.5).to(tl.int32)
+                    + (ax >= 5.0).to(tl.int32)
+                )
+                deq = tl.load(lut_ptr + (sign | code)) * eff
+                tl.store(out_ptr + m * stride_xm + offs * stride_xk, deq.to(out_ptr.dtype.element_ty))
+
+
+def quantize_nvfp4_act_dequant(
+    x: torch.Tensor,
+    input_scale: torch.Tensor,
+    expert_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply exact ModelOpt block-16 NVFP4 activation quantization (returning `x.dtype`)."""
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1]).contiguous()
+    rows, cols = int(x2.shape[0]), int(x2.shape[1])
+    if rows == 0 or cols % 16 != 0:
+        return x
+    if can_use_triton(x2):
+        out = torch.empty_like(x2)
+        k_blocks = cols // 16
+        per_row = expert_ids is not None
+        exp_t = expert_ids.reshape(-1).contiguous() if per_row else x2.new_empty((1,), dtype=torch.int32)
+        with torch.cuda.device(x2.device):
+            _quant_nvfp4_dequant_kernel[(rows, triton.cdiv(k_blocks, 8))](
+                x2,
+                input_scale,
+                exp_t,
+                _e2m1_lut(x2.device),
+                out,
+                k_blocks,
+                x2.stride(0),
+                x2.stride(1),
+                PER_ROW_EXP=per_row,
+                BLOCK_KB=8,
+            )
+        return out.reshape(orig_shape)
+    xf = x2.float().reshape(rows, cols // 16, 16)
+    gs = (
+        input_scale[expert_ids.reshape(-1).long()].float().view(rows, 1, 1)
+        if expert_ids is not None
+        else input_scale.float().reshape(1, 1, 1)
+    ).clamp_min(1e-12)
+    amax = xf.abs().amax(dim=-1, keepdim=True)
+    bscale = (amax / (6.0 * gs)).clamp(0.0, 448.0).to(torch.float8_e4m3fn).float()
+    eff = (bscale * gs).clamp_min(1e-12)
+    xn = (xf / eff).clamp(-6.0, 6.0)
+    lut = _e2m1_lut(x2.device)
+    sign = (xn < 0).long() << 3
+    ax = xn.abs()
+    code = (
+        (ax >= 0.25).long()
+        + (ax >= 0.75).long()
+        + (ax >= 1.25).long()
+        + (ax >= 1.75).long()
+        + (ax >= 2.5).long()
+        + (ax >= 3.5).long()
+        + (ax >= 5.0).long()
+    )
+    return (lut[sign | code] * eff).reshape(orig_shape).to(x.dtype)
+
+
+def fp8_w8a8_linear(
+    x: torch.Tensor,
+    weight_f8: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Native CUDA W8A8 FP8 linear via `torch._scaled_mm`."""
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1]).contiguous()
+    if can_use_triton(x2):
+        xq = torch.empty(x2.shape, device=x2.device, dtype=torch.float8_e4m3fn)
+        n = x2.numel()
+        with torch.cuda.device(x2.device):
+            _quant_fp8_tensor_kernel[(triton.cdiv(n, 512),)](x2, input_scale, xq, n, 512)
+    else:
+        xq = (x2.float() / input_scale.float().clamp_min(1e-12)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    out = torch._scaled_mm(
+        xq,
+        weight_f8.t(),
+        scale_a=input_scale,
+        scale_b=weight_scale,
+        out_dtype=x.dtype,
+    )
+    if bias is not None:
+        out = out + bias.to(x.dtype)
+    return out.reshape(*orig_shape[:-1], int(weight_f8.shape[0]))
+
+
+def nvfp4_w4a4_linear(
+    x: torch.Tensor,
+    weight_u8: torch.Tensor,
+    weight_scale_swz: torch.Tensor,
+    weight_scale_2: torch.Tensor,
+    input_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Native Blackwell SM120 W4A4 NVFP4 linear via Triton activation quant + `torch._scaled_mm`."""
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1]).contiguous()
+    rows, cols = int(x2.shape[0]), int(x2.shape[1])
+    k_half = cols // 2
+    k_blocks = cols // 16
+    pad_m = ((rows + 127) // 128) * 128
+    pad_kb = ((k_blocks + 3) // 4) * 4
+    a_u8 = torch.empty((rows, k_half), device=x2.device, dtype=torch.uint8)
+    a_swz = torch.zeros((pad_m, pad_kb), device=x2.device, dtype=torch.float8_e4m3fn)
+    with torch.cuda.device(x2.device):
+        _quant_nvfp4_swizzled_kernel[(rows, triton.cdiv(k_blocks, 8))](
+            x2,
+            input_scale,
+            a_u8,
+            a_swz,
+            k_half,
+            k_blocks,
+            pad_kb,
+            x2.stride(0),
+            x2.stride(1),
+            BLOCK_KB=8,
+        )
+    a_f4 = a_u8.view(torch.float4_e2m1fn_x2)
+    w_f4 = weight_u8.view(torch.float4_e2m1fn_x2)
+    out = torch._scaled_mm(
+        a_f4,
+        w_f4.t(),
+        scale_a=a_swz,
+        scale_b=weight_scale_swz,
+        out_dtype=x.dtype,
+    ) * (input_scale * weight_scale_2).to(x.dtype)
+    if bias is not None:
+        out = out + bias.to(x.dtype)
+    return out.reshape(*orig_shape[:-1], int(weight_u8.shape[0]))
+
+
 def dequantize_block_fp8_reference(
     weight: torch.Tensor,
     scale_inv: torch.Tensor,
@@ -305,9 +576,13 @@ def nvfp4_relu2_moe_forward(
     down_packed: torch.Tensor,
     down_scale: torch.Tensor,
     down_global: torch.Tensor,
+    *,
+    up_input_scale: torch.Tensor | None = None,
+    down_input_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute routed W4A16 NVFP4 ReLU² MoE (Nemotron-H: `relu(x @ W_up.T)^2 @ W_down.T`).
+    """Execute routed NVFP4 ReLU² MoE (Nemotron-H: `relu(x @ W_up.T)^2 @ W_down.T`).
 
+    Supports W4A16 (default) and W4A4 activation quantization (when `up_input_scale`/`down_input_scale` are supplied).
     Supports any `hidden` and `inter` divisible by 64 on Triton CUDA (e.g. `H=2688, I=1856`).
     """
     rows, hidden = x.shape
@@ -319,13 +594,14 @@ def nvfp4_relu2_moe_forward(
 
     if can_use_triton(x) and hidden % 64 == 0 and inter % 64 == 0:
         flat_ids = topk_ids.reshape(-1)
+        x_in = quantize_nvfp4_act_dequant(x, up_input_scale[0]) if up_input_scale is not None else x
         act = torch.empty((pairs, inter), dtype=torch.bfloat16, device=x.device)
         yr = torch.empty((pairs, hidden), dtype=torch.float32, device=x.device)
         if pairs >= 256:
             sorted_routes, tile_experts, tile_starts, tile_counts = _build_expert_tiles(topk_ids, block_m=16)
             num_tiles = tile_experts.numel()
             _nvfp4_relu2_moe_grouped_kernel[(inter // 64, num_tiles)](
-                x,
+                x_in,
                 sorted_routes,
                 tile_experts,
                 tile_starts,
@@ -342,8 +618,9 @@ def nvfp4_relu2_moe_forward(
                 64,
                 64,
             )
+            act_in = quantize_nvfp4_act_dequant(act, down_input_scale, flat_ids) if down_input_scale is not None else act
             _nvfp4_relu2_moe_grouped_kernel[(hidden // 64, num_tiles)](
-                act,
+                act_in,
                 sorted_routes,
                 tile_experts,
                 tile_starts,
@@ -364,7 +641,7 @@ def nvfp4_relu2_moe_forward(
             bk_up = 128 if hidden % 128 == 0 else 64
             bk_dn = 128 if inter % 128 == 0 else 64
             _nvfp4_relu2_moe_decode_kernel[(inter // 8, pairs)](
-                x,
+                x_in,
                 flat_ids,
                 up_packed,
                 up_scale,
@@ -378,8 +655,9 @@ def nvfp4_relu2_moe_forward(
                 bk_up,
                 num_warps=2,
             )
+            act_in = quantize_nvfp4_act_dequant(act, down_input_scale, flat_ids) if down_input_scale is not None else act
             _nvfp4_relu2_moe_decode_kernel[(hidden // 8, pairs)](
-                act,
+                act_in,
                 flat_ids,
                 down_packed,
                 down_scale,

@@ -2,10 +2,10 @@
 
 Implements `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4` natively on PyTorch + `h3-serve` kernels:
 - **Audio Perception (`perception.safetensors`)**: 128-bin 16 kHz log-mel frontend + 8× feature-stacking
-  32-layer TransformerEncoder (FP8/BF16, QK-norm, partial RoPE) + 2688-dim projection, with 30s chunking
+  32-layer TransformerEncoder (FP8/BF16, QK-norm, partial RoPE) + 2688-dim projection, with contextual windows
   for up to 60-minute recordings.
 - **CTC Word-Timing Head (`model-ctc-bf16.safetensors`)**: 2-layer Transformer + 1×1 Conv CTC head producing
-  80 ms frame-level word timestamps.
+  40 ms frame-level word timestamps.
 - **Nemotron-H 30B-A4B Hybrid Backbone (`model-00001..00002.safetensors`)**:
   - 23 Mamba-2 (SSD) layers (FP8 `in_proj`/`out_proj`) via `mamba2_ssd_prefill` & `mamba2_ssm_decode_step`.
   - 23 Sparse MoE layers (128 routed experts top-6 + 1 shared expert, `relu2` activation, sigmoid routing
@@ -18,14 +18,18 @@ Implements `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4` natively on PyT
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import threading
 import time
+import unicodedata
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -35,7 +39,14 @@ import torch.nn.functional as F
 
 from h3_app.serve.audio_io import decode_audio_to_mono_16k
 from h3_app.serve.cuda_graphs import TokenGraphs
-from h3_app.serve.kernels.moe import unpack_nvfp4_matrix
+from h3_app.serve.kernels.moe import (
+    fp8_w8a8_linear,
+    nvfp4_w4a4_linear,
+    supports_fp8_scaled_mm,
+    supports_nvfp4_scaled_mm,
+    swizzle_nvfp4_block_scale,
+    unpack_nvfp4_matrix,
+)
 from h3_app.serve.kernels.paged_attn import supports_paged_decode_graph
 from h3_app.serve.io import PinnedBulkLoader
 from h3_app.serve.kernels import (
@@ -77,20 +88,35 @@ def _parse_speaker_tagged_words(text: str) -> list[tuple[str, str | None]]:
     if not cleaned:
         return []
     words: list[tuple[str, str | None]] = []
-    current_speaker: str | None = None
+    current_speaker: str | None = None if _SPEAKER_TAG_RE.search(cleaned) else "0"
     pos = 0
     for match in _SPEAKER_TAG_RE.finditer(cleaned):
         chunk = cleaned[pos : match.start()].strip()
         if chunk:
             for tok in chunk.split():
                 words.append((tok, current_speaker))
-        current_speaker = match.group(0)
+        current_speaker = match.group(1)
         pos = match.end()
     tail = cleaned[pos:].strip()
     if tail:
         for tok in tail.split():
             words.append((tok, current_speaker))
     return words
+
+
+def _character_timestamps(text: str) -> bool:
+    """NeMo auto-selects lexical characters for Japanese and Chinese."""
+    return bool(re.search(r"[ぁ-ヿ㐀-鿿]", text)) and not re.search(r"[가-힣]", text)
+
+
+def _lexical_units(words: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    units = []
+    for word, tag in words:
+        if re.fullmatch(r"<[^<>]+>", word):
+            units.append((word, tag))
+        else:
+            units.extend((c, tag) for c in unicodedata.normalize("NFC", word) if unicodedata.category(c)[0] in "LMN")
+    return units
 
 
 def _align_words_to_audio(
@@ -254,12 +280,14 @@ class NemotronTranscribeConfig:
 
 @dataclass
 class _QuantLinear:
-    """Stores dense linear weights in native BF16, FP8 E4M3, or packed ModelOpt NVFP4."""
+    """Stores dense linear weights in native BF16, FP8 E4M3 (W8A8/W8A16), or packed ModelOpt NVFP4 (W4A4/W4A16)."""
 
     weight: torch.Tensor
     bias: Optional[torch.Tensor] = None
     weight_scale: Optional[torch.Tensor] = None  # scalar F32 for FP8, or [out, in//16] F8_E4M3 for NVFP4
     weight_scale_2: Optional[torch.Tensor] = None  # scalar F32 global scale for NVFP4
+    input_scale: Optional[torch.Tensor] = None  # scalar F32 activation scale for W8A8/W4A4
+    weight_scale_swz: Optional[torch.Tensor] = None  # pre-swizzled 128x4 NVFP4 block scales for SM120 _scaled_mm
     quant_kind: str = "dense"  # "dense" | "fp8" | "nvfp4"
 
     @classmethod
@@ -268,23 +296,35 @@ class _QuantLinear:
         b = tensors.pop(f"{prefix}.bias", None)
         ws = tensors.pop(f"{prefix}.weight_scale", None)
         ws2 = tensors.pop(f"{prefix}.weight_scale_2", None)
-        tensors.pop(f"{prefix}.input_scale", None)
+        in_s = tensors.pop(f"{prefix}.input_scale", None)
 
         if b is not None:
             b = b.to(device=device, dtype=dtype)
+        in_s_dev = in_s.to(device=device, dtype=torch.float32).reshape(()) if in_s is not None else None
         if w.dtype == torch.uint8 and ws is not None and ws2 is not None:
+            w_dev = w.to(device=device).contiguous()
+            ws_dev = ws.to(device=device).contiguous()
+            use_w4a4 = os.environ.get("NEMOTRON_NVFP4_W4A4", "").strip().lower() in ("1", "true", "yes")
+            ws_swz = (
+                swizzle_nvfp4_block_scale(ws_dev)
+                if use_w4a4 and in_s_dev is not None and supports_nvfp4_scaled_mm(device) and w_dev.shape[1] % 8 == 0
+                else None
+            )
             return cls(
-                weight=w.to(device=device),
+                weight=w_dev,
                 bias=b,
-                weight_scale=ws.to(device=device),
-                weight_scale_2=ws2.to(device=device, dtype=torch.float32),
+                weight_scale=ws_dev,
+                weight_scale_2=ws2.to(device=device, dtype=torch.float32).reshape(()),
+                input_scale=in_s_dev if use_w4a4 else None,
+                weight_scale_swz=ws_swz,
                 quant_kind="nvfp4",
             )
         if ws is not None and w.dtype in (getattr(torch, "float8_e4m3fn", None), torch.int8):
             return cls(
-                weight=w.to(device=device),
+                weight=w.to(device=device).contiguous(),
                 bias=b,
-                weight_scale=ws.to(device=device, dtype=torch.float32),
+                weight_scale=ws.to(device=device, dtype=torch.float32).reshape(()),
+                input_scale=in_s_dev,
                 quant_kind="fp8",
             )
         return cls(weight=w.to(device=device, dtype=dtype), bias=b, quant_kind="dense")
@@ -294,10 +334,28 @@ class _QuantLinear:
             return F.linear(x, self.weight.to(x.dtype), self.bias.to(x.dtype) if self.bias is not None else None)
         if self.quant_kind == "fp8":
             assert self.weight_scale is not None
+            if (
+                self.input_scale is not None
+                and self.weight.dtype == getattr(torch, "float8_e4m3fn", None)
+                and supports_fp8_scaled_mm(x.device)
+                and self.weight.shape[0] % 16 == 0
+                and self.weight.shape[1] % 16 == 0
+            ):
+                return fp8_w8a8_linear(x, self.weight, self.weight_scale, self.input_scale, self.bias)
             w = self.weight.to(x.dtype) * self.weight_scale.to(x.dtype)
             return F.linear(x, w, self.bias.to(x.dtype) if self.bias is not None else None)
-        # NVFP4 W4A16 unpack on the fly
+        # NVFP4: native SM120 W4A4 when calibrated input_scale + swizzled scales are available, else W4A16
         assert self.weight_scale is not None and self.weight_scale_2 is not None
+        if (
+            self.input_scale is not None
+            and self.weight_scale_swz is not None
+            and supports_nvfp4_scaled_mm(x.device)
+            and x.shape[-1] % 16 == 0
+            and self.weight.shape[0] % 16 == 0
+        ):
+            return nvfp4_w4a4_linear(
+                x, self.weight, self.weight_scale_swz, self.weight_scale_2, self.input_scale, self.bias
+            )
         w = unpack_nvfp4_matrix(
             self.weight,
             self.weight_scale,
@@ -314,6 +372,10 @@ class _QuantLinear:
             out.append((self, "weight_scale"))
         if self.weight_scale_2 is not None:
             out.append((self, "weight_scale_2"))
+        if self.input_scale is not None:
+            out.append((self, "input_scale"))
+        if self.weight_scale_swz is not None:
+            out.append((self, "weight_scale_swz"))
         return out
 
 
@@ -357,6 +419,116 @@ def _extract_diarization_segments(spk_probs: np.ndarray, frame_s: float = 0.08, 
     return out
 
 
+def _speaker_columns(
+    log_probs: np.ndarray, blank: int, tokens: list[list[int]],
+    words: list[tuple[str, str | None]], activity: np.ndarray, threshold: float,
+) -> dict[str, int]:
+    """Match transcript tags to Sortformer columns by their CTC token distributions."""
+    from scipy.optimize import linear_sum_assignment
+
+    tags = list(dict.fromkeys(tag for _, tag in words if tag is not None))
+    if not tags or not len(activity):
+        return {}
+    # NeMo evaluates greedy onsets over only the transcript vocabulary plus blank.
+    ids = [blank, *sorted({t for row in tokens for t in row if t != blank})]
+    column = {t: i for i, t in enumerate(ids)}
+    best = log_probs[:, ids].argmax(axis=1)
+    starts = (best != 0) & (best != np.roll(best, 1))
+    starts[0] = best[0] != 0
+    observed = np.stack([
+        np.bincount(best[starts & (track >= threshold)], minlength=len(ids)) for track in activity.T
+    ])
+    expected = np.zeros((len(tags), len(ids)))
+    for (_, tag), pieces in zip(words, tokens, strict=True):
+        if tag is not None:
+            for token in pieces:
+                expected[tags.index(tag), column[token]] += 1
+    weights = np.log1p(len(observed) / (1 + np.count_nonzero(observed, axis=0)))
+    def unit_vectors(counts: np.ndarray) -> np.ndarray:
+        vectors = np.sqrt(counts * weights)
+        return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-8)
+
+    scores = unit_vectors(expected) @ unit_vectors(observed).T
+    scores -= 0.1 * np.abs(np.log1p(expected.sum(1))[:, None] - np.log1p(observed.sum(1)))
+    rows, cols = linear_sum_assignment(-scores)
+    return {tags[r]: int(c) for r, c in zip(rows, cols)}
+
+
+def _refine_word_timestamps(
+    words: list[dict[str, Any]],
+    diar_segments: list[dict[str, Any]],
+    mapping: dict[str, int],
+    *,
+    frame_s: float,
+    duration_s: float,
+    params: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """NeMo `diarization_boundary_refinement`: snap segment-initial onsets and blend word ends."""
+    if not words or not diar_segments or not mapping:
+        return words
+    max_frames = int(params.get("max_word_frames", 19))
+    limit = max_frames * min(float(frame_s), 0.08)
+    onset_snap = params.get("onset_snap_seconds")
+    snap_limit = limit if onset_snap is None else float(onset_snap)
+    end_blend = float(params.get("refinement_end_blend", 1.0))
+    min_spacing = float(params.get("boundary_min_onset_spacing_seconds", 0.01))
+
+    segments: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    for seg in diar_segments:
+        s0, s1 = float(seg["start"]), float(seg["end"])
+        if s1 > s0:
+            spk = seg["speaker"]
+            col = int(spk.split("_")[-1]) if isinstance(spk, str) else int(spk)
+            segments[col].append((s0, s1))
+    for intervals in segments.values():
+        intervals.sort()
+
+    by_tag: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
+    for w in words:
+        by_tag[w.get("speaker")].append(dict(w))
+
+    refined: list[dict[str, Any]] = []
+    for tag, group in by_tag.items():
+        group.sort(key=lambda w: float(w["start"]))
+        col = mapping.get(str(tag)) if tag is not None else None
+        intervals = segments.get(col, []) if col is not None else []
+        starts = [s for s, _ in intervals]
+        memberships: list[int | None] = []
+        for w in group:
+            st = float(w["start"])
+            idx = bisect_right(starts, st) - 1
+            memberships.append(idx if idx >= 0 and st < intervals[idx][1] else None)
+
+        seen: set[int] = set()
+        for i, (w, idx) in enumerate(zip(group, memberships)):
+            if idx is not None and idx not in seen:
+                onset = intervals[idx][0]
+                if i > 0:
+                    onset = max(onset, min(float(w["start"]), float(group[i - 1]["start"]) + min_spacing))
+                if 0.0 < float(w["start"]) - onset <= snap_limit:
+                    w["start"] = onset
+                seen.add(idx)
+
+        for i, (w, idx) in enumerate(zip(group, memberships)):
+            cur_s = float(w["start"])
+            cur_e = float(w["end"])
+            if idx is None:
+                target_e = float(group[i + 1]["start"]) if i + 1 < len(group) else cur_e
+            elif i + 1 < len(group) and memberships[i + 1] == idx:
+                target_e = float(group[i + 1]["start"])
+            else:
+                target_e = intervals[idx][1]
+            if end_blend != 1.0:
+                target_e = cur_e + end_blend * (target_e - cur_e)
+            new_e = max(cur_s, min(target_e, cur_s + limit, duration_s if duration_s > 0 else float("inf")))
+            w["start"] = round(cur_s, 3)
+            w["end"] = round(new_e, 3)
+            refined.append(w)
+
+    refined.sort(key=lambda w: float(w["start"]))
+    return refined
+
+
 def _ctc_viterbi_align_words(
     log_probs: np.ndarray,
     tagged_words: list[tuple[str, str | None]],
@@ -365,9 +537,13 @@ def _ctc_viterbi_align_words(
     blank_id: int,
     frame_s: float = 0.04,
     duration_s: float = 0.0,
+    activity: np.ndarray | None = None,
+    prior_weight: float = 0.0,
+    support_threshold: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Exact CTC Viterbi forced alignment of word subword tokens onto `[T, V]` 40 ms log-probabilities."""
-    t_len = int(log_probs.shape[0])
+    positions = np.arange(len(log_probs)) if activity is None else np.flatnonzero(activity >= support_threshold)
+    t_len = len(positions)
     if t_len == 0 or not tagged_words:
         return []
     flat_tokens: list[int] = []
@@ -376,7 +552,7 @@ def _ctc_viterbi_align_words(
         s0 = len(flat_tokens)
         flat_tokens.extend(toks)
         word_token_spans.append((s0, len(flat_tokens)))
-    if not flat_tokens or len(flat_tokens) * 2 + 1 > t_len * 2:
+    if not flat_tokens or len(flat_tokens) > t_len:
         return []
 
     # Expanded CTC state sequence: [blank, tok0, blank, tok1, ..., blank]
@@ -386,7 +562,9 @@ def _ctc_viterbi_align_words(
         states.append(blank_id)
     n_s = len(states)
     state_arr = np.asarray(states, dtype=np.int64)
-    emit = log_probs[:, state_arr]  # [T, n_s]
+    emit = log_probs[np.ix_(positions, state_arr)]
+    if activity is not None:
+        emit[:, 1::2] += prior_weight * np.log(np.maximum(activity[positions, None], 1e-8))
 
     neg_inf = -1e30
     dp = np.full((t_len, n_s), neg_inf, dtype=np.float64)
@@ -454,8 +632,8 @@ def _ctc_viterbi_align_words(
         else:
             f_start = int(round((out[-1]["end"] / frame_s))) if out else 0
             f_end = min(t_len, f_start + 1)
-        start_s = max(0.0, min(max_t, f_start * frame_s))
-        end_s = max(start_s, min(max_t, f_end * frame_s))
+        start_s = min(max_t, positions[min(t_len - 1, f_start)] * frame_s)
+        end_s = min(max_t, (positions[min(t_len - 1, f_end - 1)] + 1) * frame_s)
         out.append({"word": word_text, "start": round(start_s, 3), "end": round(end_s, 3), "speaker": speaker})
     return out
 
@@ -497,6 +675,7 @@ class _EmbeddedSortformerDiarizer:
         diar_norm_b: torch.Tensor,
         subpixel_w: Optional[torch.Tensor] = None,
         subpixel_b: Optional[torch.Tensor] = None,
+        silence_embedding: Optional[torch.Tensor] = None,
         asr_d_model: int,
         subsampling_factor: int,
         spk_kernel_scale: float,
@@ -520,6 +699,7 @@ class _EmbeddedSortformerDiarizer:
         self.diar_norm_b = diar_norm_b
         self.subpixel_w = subpixel_w
         self.subpixel_b = subpixel_b
+        self.silence_embedding = silence_embedding
         self.upsample_factor = (
             max(1, int(subpixel_w.shape[0]) // int(subpixel_w.shape[1]))
             if subpixel_w is not None and subpixel_w.ndim == 3 and int(subpixel_w.shape[1]) > 0
@@ -550,6 +730,8 @@ class _EmbeddedSortformerDiarizer:
             refs.append((self, "subpixel_w"))
         if self.subpixel_b is not None:
             refs.append((self, "subpixel_b"))
+        if self.silence_embedding is not None:
+            refs.append((self, "silence_embedding"))
         for layer in self.layers:
             for attr in (
                 "norm1_w", "norm1_b", "w_qkv_w", "out_proj_w", "out_proj_b",
@@ -559,14 +741,17 @@ class _EmbeddedSortformerDiarizer:
         return refs
 
     @torch.inference_mode()
-    def predict_probs(self, raw_mel: torch.Tensor) -> torch.Tensor:
-        """Predict `[T_sub, 8]` speaker activity probabilities from raw unnormalized log-mel `[T, 128]`."""
+    def pre_encode(self, raw_mel: torch.Tensor) -> torch.Tensor:
         t_frames, f_dim = raw_mel.shape
         sf = self.subsampling_factor
         pad_t = (sf - (t_frames % sf)) % sf
         mel = F.pad(raw_mel, (0, 0, 0, pad_t)) if pad_t > 0 else raw_mel
         t_sub = mel.shape[0] // sf
-        x = F.linear(mel.reshape(t_sub, sf * f_dim), self.pre_encode_w)
+        return F.linear(mel.reshape(t_sub, sf * f_dim), self.pre_encode_w)
+
+    def predict_frames(self, x: torch.Tensor) -> torch.Tensor:
+        """Run Sortformer on stacked frames, retaining the native 10 ms output."""
+        t_sub = x.shape[0]
         x = F.layer_norm(x, (self.d_model,), self.embed_norm_w, self.embed_norm_b)
 
         hd = self.d_model // self.n_heads
@@ -597,7 +782,9 @@ class _EmbeddedSortformerDiarizer:
         # Exact SortformerModules.forward_speaker_logits: ReLU -> first_hidden_to_hidden -> ReLU -> single_hidden_to_spks
         h = F.relu(h)
         h = F.relu(F.linear(h, self.first_h2h_w, self.first_h2h_b))
-        probs = torch.sigmoid(F.linear(h, self.single_h2spks_w, self.single_h2spks_b))
+        return torch.sigmoid(F.linear(h, self.single_h2spks_w, self.single_h2spks_b))
+
+    def downsample(self, probs: torch.Tensor) -> torch.Tensor:
         if self.upsample_factor > 1:
             # Exact SortformerModules.downsample_preds back to 80 ms ASR frame grid
             probs = (
@@ -612,6 +799,35 @@ class _EmbeddedSortformerDiarizer:
                 .transpose(0, 1)
             )
         return probs  # [T_sub, 8]
+
+    def predict_probs(self, raw_mel: torch.Tensor) -> torch.Tensor:
+        return self.downsample(self.predict_frames(self.pre_encode(raw_mel)))
+
+    def speaker_cache(self, frames: torch.Tensor, probs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select representative pre-encoder frames for the next NeMo online window."""
+        capacity = 188
+        if len(frames) <= capacity:
+            return frames, probs
+        # The bundled Sortformer reserves one silence frame per speaker. Rank
+        # speech by the probability that only the selected speaker is active.
+        quota = capacity // self.n_spk - 1
+        off = (1 - probs).clamp_min(0.25).log()
+        scores = probs.clamp_min(0.25).log() - off + off.sum(1, keepdim=True) + math.log(2)
+        scores.masked_fill_(probs <= 0.5, -torch.inf)
+        scores.masked_fill_((scores <= 0) & ((scores > 0).sum(0) >= quota // 2), -torch.inf)
+        scores[capacity:] += 0.05
+        for rate, boost in ((0.75, 2), (1.5, 1)):
+            indices = scores.topk(int(quota * rate), dim=0, sorted=False).indices
+            scores.scatter_add_(0, indices, scores.new_full(indices.shape, boost * math.log(2)))
+        ranked = F.pad(scores.float().T, (0, 1), value=torch.inf)
+        values, indices = ranked.flatten().topk(capacity)
+        # Preserve time order within each speaker and fill unused slots with silence.
+        indices = indices.masked_fill(values == -torch.inf, ranked.numel()).sort().values
+        selected = indices % ranked.shape[1]
+        silent = ((selected == len(frames)) | (indices == ranked.numel()))[:, None]
+        selected = selected.clamp_max(len(frames) - 1)
+        silence = self.silence_embedding if self.silence_embedding is not None else frames.new_zeros(frames.shape[1])
+        return torch.where(silent, silence, frames[selected]), probs[selected].masked_fill(silent, 0)
 
     def fuse(self, normalized_asr: torch.Tensor, spk_probs: torch.Tensor) -> torch.Tensor:
         t_asr = normalized_asr.shape[0]
@@ -644,6 +860,7 @@ class _CTCATimestampHead:
         decoder_b: torch.Tensor,
         sp_model: Any,
         vocab: list[str],
+        alignment_params: dict[str, Any],
         n_heads: int = 16,
         device: torch.device,
         dtype: torch.dtype,
@@ -659,6 +876,7 @@ class _CTCATimestampHead:
         self.decoder_w = decoder_w  # [23863, 1280, 1]
         self.decoder_b = decoder_b  # [23863]
         self.sp_model = sp_model
+        self.alignment_params = alignment_params
         self.vocab = vocab
         self.vocab_map = {tok: idx for idx, tok in enumerate(vocab)}
         self.blank_id = int(decoder_w.shape[0]) - 1
@@ -690,9 +908,15 @@ class _CTCATimestampHead:
             refs.extend(layer.ffn_3.tensor_attrs())
         return refs
 
-    def encode_word_tokens(self, word: str) -> list[int]:
+    def encode_word_tokens(self, word: str, *, character: bool = False) -> list[int]:
         if self.sp_model is not None:
+            if character and len(word) == 1:
+                piece = self.sp_model.piece_to_id(word)
+                if piece != self.sp_model.unk_id() and 0 <= piece < self.blank_id:
+                    return [piece]
             ids = list(self.sp_model.encode(word, out_type=int))
+            if character:
+                ids = [k for k in ids if self.sp_model.id_to_piece(k) != "▁"]
             if ids:
                 return [i for i in ids if 0 <= i < self.blank_id]
         # Greedy subword lookup fallback using vocab_map
@@ -709,6 +933,33 @@ class _CTCATimestampHead:
             if ch in self.vocab_map:
                 ids.append(self.vocab_map[ch])
         return ids or [0]
+
+    def align(self, logits, words, native_probs, frame_s, duration_s, character):
+        params = self.alignment_params
+        tokens = [self.encode_word_tokens(w, character=character) for w, _ in words]
+        mapping = {}
+        if params and native_probs is not None and len(native_probs):
+            # The CTC grid is twice as dense as the ASR encoder output.
+            x = np.linspace(0, len(native_probs) - 1, len(logits))
+            activity = np.stack([np.interp(x, np.arange(len(track)), track) for track in native_probs.T], axis=1)
+            mapping = _speaker_columns(
+                logits, self.blank_id, tokens, words, activity, params.get("speaker_activity_threshold", 0.5)
+            )
+            aligned = []
+            for tag, column in mapping.items():
+                indices = [i for i, (_, speaker) in enumerate(words) if speaker == tag]
+                aligned.extend(_ctc_viterbi_align_words(
+                    logits, [words[i] for i in indices], [tokens[i] for i in indices],
+                    blank_id=self.blank_id, frame_s=frame_s, duration_s=duration_s,
+                    activity=activity[:, column], prior_weight=params.get("speaker_logprob_weight", 0.0),
+                    support_threshold=params.get("support_activity_threshold", 0.0),
+                ))
+            if len(aligned) == len(words):
+                return sorted(aligned, key=lambda row: row["start"]), mapping
+        # Unattributed speech or insufficient active frames: retain the full transcript.
+        return _ctc_viterbi_align_words(
+            logits, words, tokens, blank_id=self.blank_id, frame_s=frame_s, duration_s=duration_s,
+        ), mapping
 
     @torch.inference_mode()
     def compute_log_probs(self, enc_h: torch.Tensor) -> np.ndarray:
@@ -867,20 +1118,11 @@ class _NemotronAudioPerception:
         )
         power = stft.abs().pow(2.0)  # [257, T]
         mel = torch.matmul(self.fb[0].float(), power)  # [128, T]
-        return torch.log(mel + (2.0 ** -24)).transpose(0, 1).to(self.dtype)  # [T, 128]
+        # NeMo excludes the final centered STFT frame from the valid length.
+        return torch.log(mel[:, :-1] + (2.0 ** -24)).transpose(0, 1)
 
     @torch.inference_mode()
-    def encode_chunk(self, samples: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, Optional[np.ndarray]]:
-        """Encode one audio chunk into `(projected_embeds [T', 2688], encoder_hidden [T', 1280], spk_probs [T', 8]|None)`."""
-        raw_mel = self._mel_spectrogram(samples)  # [T, F] unnormalized log-mel
-        # Exact NeMo `ParallelExpertEncoderPT._run_asr`: `per_feature` normalization across time before ASR encoder.
-        mel_f32 = raw_mel.float()
-        if mel_f32.shape[0] > 1:
-            mean = mel_f32.mean(dim=0, keepdim=True)
-            std = mel_f32.std(dim=0, keepdim=True, unbiased=True)
-            mel = ((mel_f32 - mean) / (std + 1e-5)).to(self.dtype)
-        else:
-            mel = raw_mel
+    def _asr_window(self, mel: torch.Tensor) -> torch.Tensor:
         t_frames, f_dim = mel.shape
         sf = self.cfg.asr_subsampling_factor
         pad_t = (sf - (t_frames % sf)) % sf
@@ -919,35 +1161,47 @@ class _NemotronAudioPerception:
             h2 = F.layer_norm(x, (self.cfg.asr_d_model,), layer.norm2_w, layer.norm2_b)
             x = x + layer.ffn_3.forward(F.gelu(layer.ffn_0.forward(h2)))
 
-        enc_h = F.layer_norm(x, (self.cfg.asr_d_model,), self.final_norm_w, self.final_norm_b)
-        normed = F.layer_norm(enc_h, (self.cfg.asr_d_model,), self.asr_norm_w, self.asr_norm_b)
-        spk_probs_np: Optional[np.ndarray] = None
-        if self.diarizer is not None:
-            spk_probs = self.diarizer.predict_probs(raw_mel)
-            normed = self.diarizer.fuse(normed, spk_probs)
-            spk_probs_np = spk_probs.detach().float().cpu().numpy()
-        proj = F.linear(normed, self.proj_w, self.proj_b)
-        return proj, enc_h, spk_probs_np
+        return F.layer_norm(x, (self.cfg.asr_d_model,), self.final_norm_w, self.final_norm_b)
 
     @torch.inference_mode()
     def encode_waveform(self, samples: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, Optional[np.ndarray]]:
-        chunk_samples = max(SAMPLE_RATE, int(round(self.cfg.encoder_chunk_size_seconds * SAMPLE_RATE)))
-        if samples.size <= chunk_samples:
-            return self.encode_chunk(samples)
-        proj_parts: list[torch.Tensor] = []
-        enc_parts: list[torch.Tensor] = []
-        spk_parts: list[np.ndarray] = []
-        for off in range(0, samples.size, chunk_samples):
-            c = samples[off : off + chunk_samples]
-            if c.size < 400:
-                continue
-            p_c, e_c, s_c = self.encode_chunk(c)
-            proj_parts.append(p_c)
-            enc_parts.append(e_c)
-            if s_c is not None:
-                spk_parts.append(s_c)
-        spk_all = np.concatenate(spk_parts, axis=0) if spk_parts else None
-        return torch.cat(proj_parts, dim=0), torch.cat(enc_parts, dim=0), spk_all
+        # ParallelExpertEncoder normalizes once per recording. Its online
+        # windows are measured in stacked frames, not waveform samples.
+        raw = self._mel_spectrogram(samples)
+        mel = (raw - raw.mean(0)) / (raw.std(0) + 1e-5) if len(raw) > 1 else raw
+        mel = mel.to(self.dtype)
+        sf = self.cfg.asr_subsampling_factor
+        length = (len(raw) + sf - 1) // sf
+        diar = self.diarizer
+        enc_parts, spk_parts = [], []
+        if diar is not None:
+            stacked = diar.pre_encode(raw.to(self.dtype))
+            cache = stacked[:0]
+            cached_probs = stacked.new_empty((0, diar.n_spk))
+        for start in range(0, length, 500):
+            end = min(start + 500, length)
+            lo, hi = max(0, start - 50), min(length, end + 50)
+            encoded = self._asr_window(mel[lo * sf : hi * sf])
+            enc_parts.append(encoded[start - lo : end - lo])
+            if diar is not None:
+                preds = diar.predict_frames(torch.cat((cache, stacked[lo:hi])))
+                first = len(cache) + start - lo
+                last = first + end - start
+                up = diar.upsample_factor
+                spk_parts.append(preds[first * up : last * up])
+                if end < length:
+                    current = diar.downsample(spk_parts[-1])
+                    cache, cached_probs = diar.speaker_cache(
+                        torch.cat((cache, stacked[start:end])), torch.cat((cached_probs, current))
+                    )
+        enc_h = torch.cat(enc_parts)
+        normed = F.layer_norm(enc_h, (self.cfg.asr_d_model,), self.asr_norm_w, self.asr_norm_b)
+        spk_probs_np = None
+        if diar is not None:
+            native = torch.cat(spk_parts)
+            normed = diar.fuse(normed, diar.downsample(native))
+            spk_probs_np = native[:len(raw)].float().cpu().numpy()
+        return F.linear(normed, self.proj_w, self.proj_b), enc_h, spk_probs_np
 
 
 # ---------------------------------------------------------------------------
@@ -982,9 +1236,11 @@ class _MoELayerWeights:
     up_packed: Optional[torch.Tensor] = None
     up_scale: Optional[torch.Tensor] = None
     up_global: Optional[torch.Tensor] = None
+    up_input_scale: Optional[torch.Tensor] = None
     down_packed: Optional[torch.Tensor] = None
     down_scale: Optional[torch.Tensor] = None
     down_global: Optional[torch.Tensor] = None
+    down_input_scale: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -1055,7 +1311,7 @@ class NemotronTranscribeRunner:
             head_dim=cfg.head_dim,
             max_streams=1,
             max_context_tokens=cfg.max_position_embeddings,
-            initial_pages=min(32, (cfg.max_position_embeddings + 63) // 64),
+            initial_pages=min(256, (cfg.max_position_embeddings + 63) // 64),
             device=device,
             dtype=dtype,
         )
@@ -1168,6 +1424,10 @@ class NemotronTranscribeRunner:
                             (layer, "down_global"),
                         ]
                     )
+                    if layer.up_input_scale is not None:
+                        refs.append((layer, "up_input_scale"))
+                    if layer.down_input_scale is not None:
+                        refs.append((layer, "down_input_scale"))
                 for ql in layer.experts_up:
                     refs.extend(ql.tensor_attrs())
                 for ql in layer.experts_down:
@@ -1351,6 +1611,10 @@ class NemotronTranscribeRunner:
                 diar_norm_b=_take("perception.encoder.diar_norm.bias"),
                 subpixel_w=subpixel_w,
                 subpixel_b=subpixel_b,
+                silence_embedding=(
+                    _take(f"{diar_prefix}.sortformer_modules.learnable_sil_emb")
+                    if f"{diar_prefix}.sortformer_modules.learnable_sil_emb" in tensors else None
+                ),
                 asr_d_model=cfg.asr_d_model,
                 subsampling_factor=cfg.asr_subsampling_factor,
                 spk_kernel_scale=spk_kernel_scale,
@@ -1445,6 +1709,7 @@ class NemotronTranscribeRunner:
                 decoder_b=_take_ctc(f"{ctc_prefix}.decoder_layers.0.bias"),
                 sp_model=sp_model,
                 vocab=ctc_vocab,
+                alignment_params=top_cfg.get("ctc_timestamps", {}).get("alignment_config", {}).get("parameters", {}),
                 n_heads=ctc_n_heads,
                 device=dev,
                 dtype=dt,
@@ -1506,13 +1771,24 @@ class NemotronTranscribeRunner:
                     up_packed = torch.stack([q.weight for q in ex_up], dim=0).contiguous()
                     up_scale = torch.stack([q.weight_scale for q in ex_up], dim=0).contiguous()  # type: ignore[arg-type]
                     up_global = torch.stack([q.weight_scale_2.reshape(()) for q in ex_up], dim=0).contiguous()  # type: ignore[union-attr]
+                    up_in_scale = (
+                        torch.stack([q.input_scale.reshape(()) for q in ex_up], dim=0).contiguous()  # type: ignore[union-attr]
+                        if all(q.input_scale is not None for q in ex_up)
+                        else None
+                    )
                     down_packed = torch.stack([q.weight for q in ex_down], dim=0).contiguous()
                     down_scale = torch.stack([q.weight_scale for q in ex_down], dim=0).contiguous()  # type: ignore[arg-type]
                     down_global = torch.stack([q.weight_scale_2.reshape(()) for q in ex_down], dim=0).contiguous()  # type: ignore[union-attr]
+                    down_in_scale = (
+                        torch.stack([q.input_scale.reshape(()) for q in ex_down], dim=0).contiguous()  # type: ignore[union-attr]
+                        if all(q.input_scale is not None for q in ex_down)
+                        else None
+                    )
                     ex_up = []
                     ex_down = []
                 else:
-                    up_packed = up_scale = up_global = down_packed = down_scale = down_global = None
+                    up_packed = up_scale = up_global = up_in_scale = None
+                    down_packed = down_scale = down_global = down_in_scale = None
                 layers.append(
                     _MoELayerWeights(
                         norm_w=norm_w,
@@ -1525,9 +1801,11 @@ class NemotronTranscribeRunner:
                         up_packed=up_packed,
                         up_scale=up_scale,
                         up_global=up_global,
+                        up_input_scale=up_in_scale,
                         down_packed=down_packed,
                         down_scale=down_scale,
                         down_global=down_global,
+                        down_input_scale=down_in_scale,
                     )
                 )
             elif btype == "attention":
@@ -1598,6 +1876,8 @@ class NemotronTranscribeRunner:
                 layer.down_packed,
                 layer.down_scale,
                 layer.down_global,
+                up_input_scale=layer.up_input_scale,
+                down_input_scale=layer.down_input_scale,
             )
         else:
             y = torch.zeros_like(x)
@@ -1822,6 +2102,11 @@ class NemotronTranscribeRunner:
                 slot = 0
                 if self.num_attn_layers > 0:
                     self.kv_pool.free_slot(slot)
+                    self.kv_pool.require_slot_tokens(
+                        slot, min(self.cfg.max_position_embeddings, prompt_len + max_gen)
+                    )
+                    if self._graphs.stale:
+                        self._capture_decoder()
                 for cs in self._mamba_conv_states:
                     cs.zero_()
                 for ss in self._mamba_ssm_states:
@@ -1887,6 +2172,9 @@ class NemotronTranscribeRunner:
 
                 text = self.decode_fn(out_ids).strip()
                 tagged_words = _parse_speaker_tagged_words(text)
+                character = _character_timestamps(text)
+                if character and self.ctc_head is not None:
+                    tagged_words = _lexical_units(tagged_words)
                 ctc_log_probs: Optional[np.ndarray] = None
                 if self.ctc_head is not None and tagged_words:
                     ctc_log_probs = self.ctc_head.compute_log_probs(enc_h)
@@ -1901,14 +2189,11 @@ class NemotronTranscribeRunner:
             finish_reason = "length" if (len(out_ids) >= max_gen and not hit_eos) else "stop"
             frame_s = float(self.cfg.asr_subsampling_factor) * 0.01
             timed_words: list[dict[str, Any]] = []
+            mapping = {}
+            params = self.ctc_head.alignment_params if self.ctc_head else {}
             if self.ctc_head is not None and ctc_log_probs is not None and tagged_words:
-                timed_words = _ctc_viterbi_align_words(
-                    ctc_log_probs,
-                    tagged_words,
-                    [self.ctc_head.encode_word_tokens(w) for w, _ in tagged_words],
-                    blank_id=self.ctc_head.blank_id,
-                    frame_s=frame_s / 2.0,
-                    duration_s=duration_s,
+                timed_words, mapping = self.ctc_head.align(
+                    ctc_log_probs, tagged_words, spk_probs_np, frame_s / 2.0, duration_s, character,
                 )
             if not timed_words and tagged_words:
                 timed_words = _align_words_to_audio(
@@ -1918,10 +2203,26 @@ class NemotronTranscribeRunner:
                     frame_s=frame_s,
                 )
             diar_segments = (
-                _extract_diarization_segments(spk_probs_np, frame_s=frame_s)
+                _extract_diarization_segments(
+                    spk_probs_np, frame_s=frame_s / self.perception.diarizer.upsample_factor,
+                    threshold=params.get("vad_threshold", 0.5),
+                )
                 if spk_probs_np is not None
                 else []
             )
+            if params:
+                for segment in diar_segments:
+                    segment["speaker"] = int(segment["speaker"].split("_")[-1])
+                    segment["end"] = min(segment["end"], duration_s)
+                if timed_words and diar_segments and mapping:
+                    timed_words = _refine_word_timestamps(
+                        timed_words,
+                        diar_segments,
+                        mapping,
+                        frame_s=frame_s / 2.0,
+                        duration_s=duration_s,
+                        params=params,
+                    )
             with self._state_lock:
                 self._total_transcriptions += 1
             return {
@@ -1932,7 +2233,8 @@ class NemotronTranscribeRunner:
                 "ctc_timestamps": {
                     "words": timed_words,
                     "diarization": diar_segments,
-                    "speaker_tag_to_diarization_speaker": {},
+                    "speaker_tag_to_diarization_speaker": mapping,
+                    "error": None,
                 },
             }
         finally:

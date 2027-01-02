@@ -163,13 +163,17 @@ class MossEngineConfig:
         pad_id = int(raw.get("pad_token_id", tc.get("pad_token_id", gen.get("pad_token_id", 151643))) or 151643)
 
         eos_set: list[int] = []
-        for candidate in (gen.get("eos_token_id"), raw.get("eos_token_id"), tc.get("eos_token_id"), 151645, 151643):
+        # Generation settings override model defaults. OpenMOSS uses 151643
+        # for BOS/padding and only 151645 for EOS.
+        for candidate in (gen.get("eos_token_id"), raw.get("eos_token_id"), tc.get("eos_token_id"), 151645):
             if isinstance(candidate, (list, tuple)):
                 for item in candidate:
                     if item is not None and int(item) not in eos_set:
                         eos_set.append(int(item))
             elif candidate is not None and int(candidate) not in eos_set:
                 eos_set.append(int(candidate))
+            if eos_set:
+                break
 
         audio_d = int(ac["d_model"])
         merge_size = int(proc.get("audio_merge_size", raw.get("audio_merge_size", 4)))
@@ -345,9 +349,11 @@ def render_moss_chat_prompt(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> str:
     """Render `chat_template.jinja` for a single-audio MOSS transcription turn."""
-    instruction = str(user_prompt or "").strip() or DEFAULT_TRANSCRIBE_DIARIZE_PROMPT
-    if AUDIO_PAD_TOKEN in instruction and "<|im_start|>" in instruction:
+    instruction = str(user_prompt or "")
+    if AUDIO_PAD_TOKEN in instruction:
         return instruction
+    if not instruction.strip():
+        instruction = DEFAULT_TRANSCRIBE_DIARIZE_PROMPT
     sys_body = str(system_prompt or DEFAULT_SYSTEM_PROMPT)
     return (
         f"<|im_start|>system\n{sys_body}<|im_end|>\n"

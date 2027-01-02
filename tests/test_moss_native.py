@@ -205,7 +205,7 @@ class MossNativeEngineParityTests(unittest.TestCase):
         num_layers = 2
         q_heads = 4
         kv_heads = 2
-        head_dim = 8  # q_heads * head_dim == 32 == hidden
+        head_dim = 16  # OpenMOSS projects queries to twice the hidden width.
 
         audio_d = 32
         enc_layers = 2
@@ -490,6 +490,22 @@ class MossNativeEngineParityTests(unittest.TestCase):
         multi_feat, multi_lens = fe.extract_features(wav_long)
         self.assertEqual(multi_feat.shape, (2, 80, 3000))
         self.assertEqual(multi_lens[0], 375)  # 30s * 12.5 tokens/s == 375
+
+    def test_generation_eos_overrides_model_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, _ = self._build_synthetic_moss_checkpoint(Path(tmp))
+            raw = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+            raw["text_config"]["eos_token_id"] = 151643
+            for value, expected in [(151645, (151645,)), ([81, 82], (81, 82))]:
+                cfg = moss_engine.MossEngineConfig.from_dicts(raw, generation_cfg={"eos_token_id": value})
+                self.assertEqual(cfg.eos_token_ids, expected)
+
+    def test_custom_audio_prompt_preserves_single_placeholder(self):
+        render = moss_engine.render_moss_chat_prompt
+        prompt = " <|audio_start|><|audio_pad|><|audio_end|>\nTranscribe.\n"
+        self.assertEqual(render(prompt), prompt)
+        self.assertEqual(render("  "), render())
+        self.assertEqual(render("Transcribe.").count(moss_engine.AUDIO_PAD_TOKEN), 1)
 
     def test_audio_span_time_markers_match_processor_62_token_cadence(self):
         digits = {str(d): 10 + d for d in range(10)}
