@@ -272,14 +272,20 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
             def __init__(self, shape=(1, 48, 20, 32, 32)):
                 self.shape = shape
 
-            def __getitem__(self, _item):
+            def __getitem__(self, item):
+                if isinstance(item, tuple) and len(item) >= 3 and isinstance(item[2], slice):
+                    start, stop, _ = item[2].indices(self.shape[2])
+                    return FakeTensor((self.shape[0], self.shape[1], max(0, stop - start), *self.shape[3:]))
                 return self
 
             def clone(self):
                 return self
 
+        decoded_latent_lengths = []
+
         class FakeVAE:
             def decode(self, latents, **_kw):
+                decoded_latent_lengths.append(latents.shape[2])
                 return latents
 
         class FakePipeline:
@@ -297,15 +303,9 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
                 # Return enough frames for preroll + real_length, filled with bright RGB=220.
                 return [Image.fromarray(np.full((512, 512, 3), 220, dtype=np.uint8)) for _ in range(12)]
 
-        fake_video_utils = SimpleNamespace(
-            blend_crop_video_with_ref=lambda gen, _ref, **_kw: gen,
-            color_correction_lab=lambda gen, _ref, **_kw: gen,
-            make_pingpong_indices=lambda n, target: [i % n for i in range(target)],
-            paste_video_back=lambda blended, _raw, _bboxes: blended,
-        )
         fake_torch = SimpleNamespace(
             inference_mode=contextlib.nullcontext,
-            cat=lambda segs, dim=0: segs[0],
+            cat=lambda segs, dim=0: FakeTensor((1, 48, sum(s.shape[2] for s in segs), 32, 32)),
         )
         fake_bundle = {
             "mode": "student",
@@ -323,9 +323,11 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
                 audio_cfg_scale=6.0,
             ),
         }
-        raw_pil = [Image.fromarray(np.full((512, 512, 3), 20, dtype=np.uint8)) for _ in range(4)]
+        raw_arr = np.full((4, 512, 512, 3), 20, dtype=np.uint8)
 
-        with patch.dict(sys.modules, {"torch": fake_torch, "video_utils": fake_video_utils}), \
+        import cv2  # Keep cv2 in sys.modules across patch.dict(sys.modules, ...).
+        _ = cv2
+        with patch.dict(sys.modules, {"torch": fake_torch}), \
                 patch.object(self.worker, "_load_tbdub", return_value=fake_bundle), \
                 patch.object(lip_sync_worker, "_read_video_frames", return_value=([f.copy() for f in frames], 25.0)), \
                 patch.object(
@@ -334,8 +336,9 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
                 ), \
                 patch.object(
                     lip_sync_worker, "_preprocess_tbdub_crop",
-                    return_value=(raw_pil, raw_pil, [[0, 0, 512, 512]] * 4, 0),
+                    return_value=(raw_arr, raw_arr, [[0, 0, 512, 512]] * 4, 0),
                 ), \
+                patch.object(lip_sync_worker, "_tbdub_color_correct_lab_np", side_effect=lambda gen, _ref, **_kw: gen), \
                 patch.object(lip_sync_worker, "_write_cfr_mp4") as write:
             res = self.worker.handle({
                 "op": "render_tbdub",
@@ -358,6 +361,8 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
         self.assertFalse(pipeline_calls[0]["cfg_merge"])
         self.assertFalse(pipeline_calls[0]["decode_output"])
         self.assertEqual(pipeline_calls[0]["start_idx"], -5)
+        # Causal latent slicing trims unused tail padding: 4 + 5 = 9 frames -> 3 latent frames (not 20).
+        self.assertEqual(decoded_latent_lengths, [3])
         write.assert_called_once()
         rendered = write.call_args.args[0]
         # Inactive padding frames 0 and 3 remain completely untouched.
@@ -369,17 +374,25 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
 
         # The second Student clip starts 72 frames later and reuses HuBERT and motion.
         pipeline_calls.clear()
-        fake_bundle["pipeline"].vae_output_to_video = lambda _: list(range(149))
+        decoded_latent_lengths.clear()
+        seq_rgb = np.stack([np.full((16, 16, 3), i, dtype=np.uint8) for i in range(149)], axis=0)
+        fake_bundle["pipeline"].vae_output_to_video = lambda _: [Image.fromarray(f) for f in seq_rgb]
         fake_bundle["pipeline"].load_models_to_device = Mock()
-        with patch.dict(sys.modules, {"torch": fake_torch, "video_utils": fake_video_utils}):
+        import cv2  # Keep cv2 in sys.modules across patch.dict(sys.modules, ...).
+        _ = cv2
+        with patch.dict(sys.modules, {"torch": fake_torch}), \
+                patch.object(lip_sync_worker, "_tbdub_color_correct_lab_np", side_effect=lambda gen, _ref, **_kw: gen), \
+                patch.object(lip_sync_worker, "_tbdub_blend_and_paste_bgr", side_effect=lambda gen, *_a, **_kw: [int(f[0, 0, 0]) for f in gen]):
             def infer(count):
-                frames = list(range(count))
-                return self.worker._infer_tbdub(fake_bundle, out_audible, frames, frames, [], 42)
+                arr = np.zeros((count, 16, 16, 3), dtype=np.uint8)
+                return self.worker._infer_tbdub(fake_bundle, None, arr, arr, [[0, 0, 16, 16]] * count, 42)
 
             self.assertEqual(infer(73), list(range(5, 78)))
             self.assertEqual([c["start_idx"] for c in pipeline_calls], [-5, 67])
             self.assertEqual(pipeline_calls[1]["hubert_feat"], "cached-hubert")
             self.assertIsNotNone(pipeline_calls[1]["motion_latents"])
+            # 73 + 5 = 78 frames -> 1 + ceil(77/4) = 21 latent frames (sliced from 38).
+            self.assertEqual(decoded_latent_lengths, [21])
             pipeline_calls.clear()
             fake_bundle["mode"] = "teacher"
             fake_bundle["args"].motion_from_latents = False
@@ -394,6 +407,131 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "decode failed"):
                 infer(77)
             fake_bundle["pipeline"].load_models_to_device.assert_called_with([])
+
+    def test_tbdub_optimizations_oom_recovery_lab_and_fallback_boxes(self):
+        from PIL import Image
+        from h3_app.dubbing import lip_sync_runtime
+
+        # 24 GB GPUs must not be rejected by LOAD_HEADROOM_MIB before CPU offload can run.
+        self.assertLessEqual(lip_sync_runtime.LOAD_HEADROOM_MIB["render_tbdub"], 18 * 1024)
+
+        # Fallback square boxes are synthesized and clamped when FaceLandmarker misses all frames.
+        synth = lip_sync_worker._tbdub_fallback_bboxes_from_boxes([None, (100, 100, 200, 200), (10, 10, 50, 50)])
+        self.assertEqual(len(synth), 3)
+        for x1, y1, x2, y2 in synth:
+            self.assertTrue(0.0 <= x1 < x2 <= 512.0 and 0.0 <= y1 < y2 <= 512.0)
+            self.assertAlmostEqual(x2 - x1, y2 - y1, places=3)
+        self.assertIsNone(lip_sync_worker._tbdub_fallback_bboxes_from_boxes([None, None]))
+
+        # Fast OpenCV CIE Lab color correction shifts generated luminance toward reference.
+        gen = np.zeros((2, 32, 32, 3), dtype=np.uint8)
+        ref = np.zeros((2, 32, 32, 3), dtype=np.uint8)
+        gen[:, :, :16] = 60
+        gen[:, :, 16:] = 100
+        ref[:, :, :16] = 160
+        ref[:, :, 16:] = 220
+        corrected = lip_sync_worker._tbdub_color_correct_lab_np(gen, ref)
+        self.assertEqual(corrected.shape, gen.shape)
+        self.assertGreater(float(corrected.mean()), 150.0)
+
+        # Cached-mask blend & paste converts RGB->BGR and preserves outer raw pixels.
+        raw = np.full((2, 128, 128, 3), (10, 20, 30), dtype=np.uint8)
+        pasted = lip_sync_worker._tbdub_blend_and_paste_bgr(
+            np.full((2, 128, 128, 3), (200, 100, 50), dtype=np.uint8),
+            raw,
+            raw,
+            [[16, 16, 112, 112], [16, 16, 112, 112]],
+        )
+        self.assertEqual(len(pasted), 2)
+        # Outer corner stays raw converted to BGR (30, 20, 10).
+        np.testing.assert_array_equal(pasted[0][0, 0], np.array([30, 20, 10], dtype=np.uint8))
+        # Center of pasted face reflects generated RGB=(200,100,50) -> BGR=(50,100,200).
+        self.assertGreater(int(pasted[0][64, 64, 2]), 150)
+
+        # VAE decode OOM automatically retries with tiled=True.
+        tiled_flags = []
+
+        class OomOnceVAE:
+            def decode(self, latents, *, tiled=False, **_kw):
+                tiled_flags.append(tiled)
+                if not tiled:
+                    raise RuntimeError("CUDA out of memory")
+                return latents
+
+        class FakeTensor:
+            shape = (1, 48, 20, 32, 32)
+            def __getitem__(self, _): return self
+            def clone(self): return self
+
+        class FakePipe:
+            device = "cuda:0"
+            vae = OomOnceVAE()
+            def __call__(self, **_kw):
+                return None, {"latents": FakeTensor(), "hubert_feat": "h"}
+            def load_models_to_device(self, _names): pass
+            def vae_output_to_video(self, _dec):
+                return [Image.fromarray(np.full((16, 16, 3), 120, dtype=np.uint8)) for _ in range(10)]
+
+        fake_torch = SimpleNamespace(
+            inference_mode=contextlib.nullcontext,
+            cuda=SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None),
+        )
+        bundle = {
+            "mode": "student",
+            "base": self.root,
+            "tbdub_dir": self.root,
+            "pipeline": FakePipe(),
+            "prompt_embedding": "null",
+            "cpu_offload": False,
+            "args": SimpleNamespace(
+                num_student_steps=2, num_inference_steps=30, sigma_shift=1.0,
+                motion_from_latents=True, ref_cfg_scale=2.0, audio_cfg_scale=6.0,
+            ),
+        }
+        arr = np.full((4, 16, 16, 3), 120, dtype=np.uint8)
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            out = self.worker._infer_tbdub(bundle, None, arr, arr, [[0, 0, 16, 16]] * 4, 0)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(tiled_flags, [False, True])
+
+        # _render_tbdub automatically reloads with force_cpu_offload=True when non-offload inference OOMs.
+        load_calls = []
+        infer_attempts = []
+
+        def fake_load(mode, *, force_cpu_offload=None):
+            load_calls.append((mode, force_cpu_offload))
+            return {**bundle, "cpu_offload": bool(force_cpu_offload)}
+
+        def fake_infer(b, *_a, **_kw):
+            infer_attempts.append(b["cpu_offload"])
+            if not b["cpu_offload"]:
+                raise RuntimeError("CUDA out of memory")
+            return [np.full((512, 512, 3), 120, dtype=np.uint8) for _ in range(4)]
+
+        import soundfile as sf
+        wav = self.root / "oom_test.wav"
+        sf.write(str(wav), np.zeros(16000, dtype=np.float32), 16000)
+        frames = [np.full((64, 64, 3), 20, dtype=np.uint8) for _ in range(4)]
+        with patch.object(self.worker, "_load_tbdub", side_effect=fake_load), \
+                patch.object(self.worker, "_infer_tbdub", side_effect=fake_infer), \
+                patch.object(lip_sync_worker, "_read_video_frames", return_value=(frames, 25.0)), \
+                patch.object(lip_sync_worker, "_detect_faces_per_frame", return_value=[[(16, 16, 48, 48)]] * 4), \
+                patch.object(lip_sync_worker, "_preprocess_tbdub_crop", return_value=(arr, arr, [[0, 0, 16, 16]] * 4, 0)), \
+                patch.object(lip_sync_worker, "_write_cfr_mp4"):
+            res = self.worker.handle({
+                "op": "render_tbdub",
+                "video_path": "in.mp4",
+                "audio_path": str(wav),
+                "output_path": str(self.root / "oom_out.mp4"),
+                "fps": 25,
+                "active_start_frame": 0,
+                "active_end_frame": 4,
+                "face_target": [32, 32, 0],
+                "tbdub_mode": "student",
+            })
+        self.assertEqual(res["frames"], 4)
+        self.assertEqual(load_calls, [("student", None), ("student", True)])
+        self.assertEqual(infer_attempts, [False, True])
 
 
 class LipSyncTests(unittest.TestCase):

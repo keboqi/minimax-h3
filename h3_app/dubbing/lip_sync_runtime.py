@@ -30,7 +30,7 @@ WORKER = Path(__file__).with_name("lip_sync_worker.py")
 LOAD_HEADROOM_MIB = {
     "render_musetalk": 6 * 1024,
     "render_latentsync": 20 * 1024,
-    "render_tbdub": 24 * 1024,
+    "render_tbdub": 18 * 1024,
 }
 OP_MODELS = {
     "render_musetalk": "musetalk_v15",
