@@ -51,7 +51,11 @@ def run_process(
             check_cancelled()
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(list(command), timeout)
-            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            # Wake on exit so millisecond probes don't pay a full cancellation interval.
+            try:
+                process.wait(timeout=min(0.1, max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
         check_cancelled()
         succeeded = process.returncode == 0
     finally:

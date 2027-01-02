@@ -1,6 +1,6 @@
 """A video from Media as a storyboard scene: probing it, fitting it to the canvas, cutting its tail.
 
-All of it is ffmpeg on the CPU. The tail clip is what the next scene's own graph encodes into
+All of it runs on the CPU. The tail clip is what the next scene's own graph encodes into
 the AV latent it continues from, so nothing here needs the GPU or a model.
 """
 
@@ -23,14 +23,19 @@ from h3_app.media_tools import (
     video_color_fields,
 )
 from h3_app.processes import run_media_process
+from h3_app.smear import run_probe, run_stream_copy
 
 from .model import CROP, FPS, RESIZE, TAIL_FRAMES
 
 AUDIO_RATE = 48000
 
 
-def _run_media(cmd: list[str], *, timeout: int, partial_outputs: tuple[Path, ...] = ()):
+def _run_media(cmd: list[str], *, timeout: int, partial_outputs: tuple[Path, ...] = (), copy=False):
     try:
+        if copy:
+            return run_stream_copy(run_media_process, cmd, timeout=timeout, partial_outputs=partial_outputs)
+        if cmd[0] == "ffprobe" and "-count_packets" not in cmd:
+            return run_probe(run_media_process, cmd, timeout=timeout)
         return run_media_process(
             cmd,
             timeout=timeout,
@@ -123,12 +128,12 @@ def frame_count(start: float, end: float) -> int:
     return int(round((float(end) - float(start)) * FPS))
 
 
-def _ffmpeg(arguments: list[str], output: Path, failure: str, *, timeout: int) -> Path:
+def _ffmpeg(arguments: list[str], output: Path, failure: str, *, timeout: int, copy=False) -> Path:
     """Run ffmpeg into a partial file beside ``output``; only a non-empty result replaces it."""
     partial = output.with_name(f"{output.stem}.partial{output.suffix}")
     process = _run_media(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments, str(partial)],
-        timeout=timeout, partial_outputs=(partial,),
+        timeout=timeout, partial_outputs=(partial,), copy=copy,
     )
     if process.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
         partial.unlink(missing_ok=True)
@@ -249,7 +254,7 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
     if can_stream_copy(source, start=start, end=end, width=width, height=height, has_audio=has_audio, info=info):
         return _ffmpeg(
             ["-i", str(source), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart"],
-            output, "Couldn't prepare the clip", timeout=600,
+            output, "Couldn't prepare the clip", timeout=600, copy=True,
         )
     frames = frame_count(start, end)
     # Non-24-fps rounding or a slightly shorter AAC stream (<= 100 ms) would make ``apad``

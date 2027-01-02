@@ -592,7 +592,8 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     @app.post(f"{api}/extract-audio", include_in_schema=False)
     @guarded
     def extract_window_audio(request: Request, body: dict = Body(...)):
-        """Extract the selected Remake window's soundtrack as a mono WAV for Audio Studio / Dubbing."""
+        """Extract a selected WAV or copy the full original track without transcoding."""
+        from h3_app.media_tools import extract_lossless_audio
         from h3_app.remake.media import extract_selection_audio
 
         owner = owner_of(request)
@@ -603,6 +604,13 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         runtime = handlers.deps.runtime_config()
         out_root = getattr(runtime, "outputs_dir", None) or runtime.output_dir
         out_dir = Path(out_root) / "imports" / "remake_audio"
+        if body.get("lossless") is True:
+            if start != 0 or end is not None:
+                raise H3Error("Original audio copying requires the entire source.")
+            out_path = out_dir / f"remake_original_{uuid.uuid4().hex[:10]}.m4a"
+            extract_lossless_audio(video, out_path)
+            handlers.grant(owner, out_path)
+            return {"audio_path": str(out_path)}
         out_path = out_dir / f"remake_window_{uuid.uuid4().hex[:10]}.wav"
         extract_selection_audio(video, out_path, start=start, end=end)
         handlers.grant(owner, out_path)

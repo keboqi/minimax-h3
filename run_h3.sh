@@ -155,6 +155,28 @@ ensure_ffmpeg() {
   command -v ffprobe >/dev/null 2>&1 || die "ffmpeg installation did not provide ffprobe"
 }
 
+ensure_smear() {
+  case "${H3_SMEAR:-auto}" in 0|off|false) return 0 ;; esac
+  if command -v smear >/dev/null && command -v smear-probe >/dev/null; then
+    return 0
+  fi
+  [[ "$(uname -sm)" == "Linux x86_64" ]] && grep -qw avx2 /proc/cpuinfo || return 0
+  local prefix="$INSTALL_DIR/.bootstrap/smear-0.1.0" tmp
+  if [[ ! -x "$prefix/bin/smear" || ! -x "$prefix/bin/smear-probe" ]]; then
+    tmp="$(mktemp -d)" || return 1
+    (
+      cd "$tmp" &&
+      curl -fsSL --connect-timeout 5 --max-time 30 -o smear.tgz \
+        https://github.com/alecharmon/smear/releases/download/v0.1.0/smear-linux-x86_64.tar.gz &&
+      echo '0a4447f9ce416a08e56fd7d7bf7e5f71f4d4000358f03e226e076ddd1c2b1ad2  smear.tgz' | sha256sum -c - &&
+      tar -xzf smear.tgz &&
+      PREFIX="$prefix" ./smear-linux-x86_64/install.sh
+    ) || { rm -rf -- "$tmp"; return 1; }
+    rm -rf -- "$tmp"
+  fi
+  export PATH="$prefix/bin:$PATH"
+}
+
 ensure_python_headers() {
   if [[ "$(uname -s)" != "Linux" ]]; then
     return 0
@@ -513,6 +535,7 @@ if [[ "$PYTHON_BIN" == */.venv/bin/python3 ]]; then
 fi
 log "Runtime Python: $PYTHON_BIN"
 ensure_ffmpeg
+ensure_smear || log "Optional Smear setup failed. Using FFmpeg and ffprobe."
 ensure_tailscale
 [[ "$APP" == "workshop" ]] && run_workshop
 [[ "$APP" == "local-studio" || "$APP" == "local_studio" ]] && run_local_studio

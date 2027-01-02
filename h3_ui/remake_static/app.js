@@ -310,6 +310,7 @@ import {
     $("audio-note").title = source.audio_note ?? "";
     const extractAudioBtn = $("extract-audio");
     if (extractAudioBtn) extractAudioBtn.hidden = source.has_audio === false;
+    $("copy-audio").hidden = source.has_audio === false;
     const video = $("source-video");
     delete video.dataset.failed;
     video.src = fileUrl(source.path);
@@ -646,11 +647,19 @@ import {
     toast("Switched active take for this window.");
   });
 
-  const extractAudio = safely(async () => {
+  const extractAudio = safely(async (lossless = false) => {
     if (!state.source) return;
-    const btn = $("extract-audio");
+    const btn = $(lossless ? "copy-audio" : "extract-audio");
     btn.disabled = true;
     try {
+      if (lossless) {
+        const data = await post("/extract-audio", {video: state.source.path, lossless: true});
+        const link = document.createElement("a");
+        link.href = fileUrl(data.audio_path);
+        link.download = data.audio_path.split(/[\\/]/).pop();
+        link.click();
+        return;
+      }
       const open = openWindow();
       const startSec = base();
       const endSec = startSec + (open.render[1] - open.render[0]) / fps();
@@ -1696,7 +1705,8 @@ import {
     for (const tabBtn of document.querySelectorAll(".mobile-tab")) {
       tabBtn.addEventListener("click", () => setMobileTab(tabBtn.dataset.tab));
     }
-    $("extract-audio").addEventListener("click", extractAudio);
+    $("extract-audio").addEventListener("click", () => extractAudio());
+    $("copy-audio").addEventListener("click", () => extractAudio(true));
     bindFullscreen($("viewer"), $("viewer-fullscreen"), (message) => toast(message, true));
     $("mute").addEventListener("click", () => {
       state.muted = !state.muted;

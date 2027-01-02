@@ -39,6 +39,7 @@ from h3_app.audio.phonemes import strip_notes
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
 from h3_app.media_tools import probe_audio_seconds, run_media_process
+from h3_app.smear import run_probe
 from h3_app.provenance import read_snapshot, write_snapshot
 
 from . import (
@@ -2788,7 +2789,7 @@ def _video_size(source: Path) -> tuple[int, int] | None:
     cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
            "stream=width,height:stream_side_data=rotation", "-of", "json", str(source)]
     try:
-        proc = run_media_process(cmd, capture_output=True, text=True, timeout=30)
+        proc = run_probe(run_media_process, cmd, capture_output=True, text=True, timeout=30)
         stream = json.loads(proc.stdout)["streams"][0]
         width, height = int(stream["width"]), int(stream["height"])
         rotation = next((float(side["rotation"]) for side in stream.get("side_data_list", [])

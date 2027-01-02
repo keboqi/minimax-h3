@@ -8,6 +8,8 @@ import subprocess
 
 from PIL import Image
 
+from .smear import run_probe
+
 
 @lru_cache(maxsize=128)
 def _inspect(path, kind, modified, size):
@@ -23,12 +25,13 @@ def _inspect(path, kind, modified, size):
         "-v",
         "error",
         "-show_entries",
-        "stream=width,height:format=duration",
+        "format=duration" if kind == "Audio" else "stream=width,height:format=duration",
         "-of",
         "json",
         str(source),
     ]
-    result = subprocess.run(
+    result = run_probe(
+        subprocess.run,
         command,
         capture_output=True,
         text=True,

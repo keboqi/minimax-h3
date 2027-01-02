@@ -16,6 +16,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.media_types import VideoMetadata
 from h3_app.processes import run_media_process
+from h3_app.smear import run_probe, run_stream_copy
 
 from .jobs import check_cancelled
 from .provenance import copy_snapshot
@@ -339,7 +340,7 @@ def probe_video_color(source: str | Path) -> dict[str, Any]:
         "-of", "json", str(path),
     ]
     try:
-        proc = run_media_process(cmd, capture_output=True, text=True, timeout=30)
+        proc = run_probe(run_media_process, cmd, capture_output=True, text=True, timeout=30)
         if proc.returncode != 0:
             return {}
         streams = json.loads(proc.stdout or "{}").get("streams") or []
@@ -434,11 +435,31 @@ def postprocess_video(source: Path, option: str, *, runtime: RuntimeConfig) -> P
         pending.unlink(missing_ok=True)
 
 
+def extract_lossless_audio(source: str | Path, target: Path) -> Path:
+    """Copy the entire first audio stream to M4A without decoding or resampling."""
+    if target.suffix.lower() != ".m4a" or Path(source).resolve() == target.resolve():
+        raise H3Error("Choose a separate M4A file for the original audio.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f"{target.stem}.{uuid.uuid4().hex}.partial.m4a")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source),
+           "-map", "0:a:0", "-vn", "-c:a", "copy", str(partial)]
+    try:
+        proc = run_stream_copy(run_media_process, cmd, timeout=600, partial_outputs=(partial,))
+        if proc.returncode or not partial.is_file() or not partial.stat().st_size:
+            raise H3Error("Could not copy the original audio to M4A. " + proc.stderr.strip()[-300:])
+        partial.replace(target)
+        return target
+    except FileNotFoundError as exc:
+        raise H3Error("Audio stream copying requires Smear or FFmpeg.") from exc
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def probe_audio_seconds(source: Path) -> float | None:
     """Playback length of a generated audio file, or None when it cannot be read."""
     cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(source)]
     try:
-        proc = run_media_process(cmd, capture_output=True, text=True, timeout=30)
+        proc = run_probe(run_media_process, cmd, capture_output=True, text=True, timeout=30)
         seconds = float(json.loads(proc.stdout)["format"]["duration"])
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
@@ -458,7 +479,7 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
         str(source),
     ]
     try:
-        proc = run_media_process(cmd, capture_output=True, text=True, timeout=60)
+        proc = run_probe(run_media_process, cmd, capture_output=True, text=True, timeout=60)
     except FileNotFoundError as exc:
         raise H3Error(
             "FFprobe isn't installed in this environment. Install ffmpeg to inspect or remake videos."

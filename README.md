@@ -296,6 +296,18 @@ their own models.
 On Debian/Ubuntu standalone hosts, `run_h3.sh` also installs the `ffmpeg` system
 package through `apt-get` (using `sudo` when needed) if `ffmpeg` or `ffprobe` is
 missing.
+
+On Linux x86-64 with AVX2, the launcher also uses Smear from `PATH` or
+installs the checksum-pinned v0.1.0 release under `h3/.bootstrap`. Other
+launchers use `smear` and `smear-probe` when available on `PATH`. Set
+`H3_SMEAR=0` before launching to skip installation and use FFmpeg exclusively.
+Keep FFmpeg and ffprobe installed for unsupported operations and retries.
+
+Smear handles selected JSON metadata queries and eligible single-clip
+Storyboard MP4 copies. In Remake, **Full audio (.m4a)** copies the entire
+first audio track without re-encoding. The codec must be compatible with M4A.
+**Extract audio** still converts the selected window to mono WAV.
+
 The UI listens on `http://127.0.0.1:7860` by default. Local and Modal launches
 use ComfyUI Dynamic VRAM on every GPU size, allowing stage-offload workflows to
 move models to system RAM. Without an offload barrier, ComfyUI smart memory can

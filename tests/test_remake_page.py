@@ -691,6 +691,24 @@ class RemakePageTests(unittest.TestCase):
         self.assertEqual(resized["selection"]["short_edge"], 480)
         self.assertEqual(resized["windows"][0]["state"], "changed")
 
+    def test_original_audio_download_preserves_aac_and_rejects_trims(self):
+        source = self.source()
+        body = {"video": source["path"], "lossless": True}
+        self.assertEqual(self.client.post(f"{API}/extract-audio", json={**body, "end": 2}).status_code, 400)
+        result = self.ok(self.client.post(f"{API}/extract-audio", json=body))
+        path = result["audio_path"]
+        self.assertTrue(path.endswith(".m4a"))
+        self.assertEqual(self.client.get(f"{API}/file", params={"path": path}).status_code, 200)
+
+        def audio_packets(file):
+            return subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+                "-show_entries", "packet=pts,dts,duration,data_hash", "-show_data_hash", "sha256",
+                "-of", "csv", file,
+            ])
+
+        self.assertEqual(audio_packets(path), audio_packets(source["path"]))
+
     def test_extract_audio_returns_readable_wav_and_video_library_loads_source(self):
         source = self.source()
         extracted = self.ok(self.client.post(f"{API}/extract-audio", json={

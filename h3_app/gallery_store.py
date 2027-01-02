@@ -28,6 +28,7 @@ from h3_app.catalog import (
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.processes import run_media_process
+from h3_app.smear import run_probe
 from h3_app.provenance import read_snapshot
 
 _GALLERY_RESOLUTION_CACHE = {}
@@ -519,7 +520,7 @@ def gallery_video_resolution(
     ]
     resolution: tuple[int, int] | None = None
     try:
-        proc = run_media_process(cmd, capture_output=True, text=True, timeout=15)
+        proc = run_probe(run_media_process, cmd, capture_output=True, text=True, timeout=15)
         if proc.returncode == 0:
             stream = json.loads(proc.stdout)["streams"][0]
             width, height = int(stream["width"]), int(stream["height"])

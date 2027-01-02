@@ -23,6 +23,7 @@ from h3_app.gallery_store import gallery_thumbnail_path
 from h3_app.media_review import review_path
 from h3_app.media_tools import BT709_VUI_ARGS, bt709_normalize_filter
 from h3_app.processes import run_media_process
+from h3_app.smear import run_stream_copy
 
 from . import clip, model, subtitles
 
@@ -1940,6 +1941,8 @@ class StoryboardService:
                         timeout=timeout,
                         cwd=cwd,
                     )
+                elif can_copy_single and not srt_text:
+                    process = run_stream_copy(run_media_process, cmd, timeout=timeout, partial_outputs=(partial,))
                 else:
                     process = run_media_process(cmd, timeout=timeout, partial_outputs=(partial,), cwd=cwd)
             except FileNotFoundError as exc:
