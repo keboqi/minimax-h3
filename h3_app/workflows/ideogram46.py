@@ -20,6 +20,7 @@ IDEOGRAM46_EDIT_SIZES = (QWEN_EDIT_SIZE_MATCH, QWEN_EDIT_SIZE_MANUAL)
 IDEOGRAM46_SCHEDULER_MU = 1.25
 IDEOGRAM46_SCHEDULER_STD = 2.25
 IDEOGRAM46_SCHEDULER_ALPHA = 0.25
+IDEOGRAM46_EDMD_3STEP_SIGMAS = "0.9999, 0.9376, 0.5, 0.0"
 IDEOGRAM46_MAGIC_PROMPT_MAX_LENGTH = 8192
 
 # All presets lie on Ideogram 4.6's 32 px latent/snapback grid.
@@ -199,15 +200,19 @@ def build_ideogram46_graph(
             lora_name=MODEL_SPECS[adapters[-1]].local_name,
             strength_model=1.0,
         )
-    sigmas = add(
-        "Ideogram4Scheduler",
-        steps=3 if turbo_3step else int(steps),
-        width=int(width),
-        height=int(height),
-        mu=IDEOGRAM46_SCHEDULER_MU,
-        std=IDEOGRAM46_SCHEDULER_STD,
-        alpha=IDEOGRAM46_SCHEDULER_ALPHA,
-    )
+    if turbo_3step:
+        # chk00035900 trains step 3 at sigma=0.5 for finer texture/detail.
+        sigmas = add("ManualSigmas", sigmas=IDEOGRAM46_EDMD_3STEP_SIGMAS)
+    else:
+        sigmas = add(
+            "Ideogram4Scheduler",
+            steps=int(steps),
+            width=int(width),
+            height=int(height),
+            mu=IDEOGRAM46_SCHEDULER_MU,
+            std=IDEOGRAM46_SCHEDULER_STD,
+            alpha=IDEOGRAM46_SCHEDULER_ALPHA,
+        )
     noise = add("RandomNoise", noise_seed=int(seed))
     guider = add("BasicGuider", model=model, conditioning=positive)
     sampler = add("KSamplerSelect", sampler_name="euler")

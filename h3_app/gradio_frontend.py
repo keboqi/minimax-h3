@@ -1,6 +1,6 @@
 """Serve Gradio's frontend bundle with a fix for its per-event loading-status cost.
 
-On every server event, Gradio's frontend (checked against 6.31.0) re-sends the
+On every server event, Gradio's frontend (checked against 6.34.0) re-sends the
 loading status of each component that any earlier server event used as an
 input or output, and each send searches the whole layout tree for that
 component. In a UI this large, the cost grows with every event and reaches
@@ -48,17 +48,33 @@ HANDLE_DATA_PATCHED = (
     "t&&await this.update_state_cb(e[r],{visible:n},!0)}else await this.update_state_cb(n,{value:i},!1)}))}"
 )
 CLEAR_VALIDATION_ORIGINAL = (
-    "if(o===0&&r.inputs.forEach(e=>{this.update_state_cb(e,{loading_status:{validation_error:null}},!1)}),o+=1,s!==null)"
+    "if(n===0&&r.inputs.forEach(e=>{this.update_state_cb(e,{loading_status:{validation_error:null}},!1)}),n+=1,o!==null)"
 )
 CLEAR_VALIDATION_PATCHED = (
+    "if(n===0&&this.h3_invalid_inputs?.size&&r.inputs.forEach(e=>{"
+    "this.h3_invalid_inputs.delete(e)&&this.update_state_cb(e,{loading_status:{validation_error:null}},!1)}),n+=1,o!==null)"
+)
+CLEAR_VALIDATION_631_ORIGINAL = (
+    "if(o===0&&r.inputs.forEach(e=>{this.update_state_cb(e,{loading_status:{validation_error:null}},!1)}),o+=1,s!==null)"
+)
+CLEAR_VALIDATION_631_PATCHED = (
     "if(o===0&&this.h3_invalid_inputs?.size&&r.inputs.forEach(e=>{"
     "this.h3_invalid_inputs.delete(e)&&this.update_state_cb(e,{loading_status:{validation_error:null}},!1)}),o+=1,s!==null)"
 )
 SET_VALIDATION_ORIGINAL = (
-    "s.message.forEach((e,t)=>{this.update_state_cb(r.inputs[t],"
+    "o.message.forEach((e,t)=>{this.update_state_cb(r.inputs[t],"
     "{loading_status:{validation_error:e.is_valid?null:e.message,show_validation_error:!0}},!1)})"
 )
 SET_VALIDATION_PATCHED = (
+    "o.message.forEach((e,t)=>{!e.is_valid&&(this.h3_invalid_inputs??=new Set).add(r.inputs[t]);"
+    "this.update_state_cb(r.inputs[t],"
+    "{loading_status:{validation_error:e.is_valid?null:e.message,show_validation_error:!0}},!1)})"
+)
+SET_VALIDATION_631_ORIGINAL = (
+    "s.message.forEach((e,t)=>{this.update_state_cb(r.inputs[t],"
+    "{loading_status:{validation_error:e.is_valid?null:e.message,show_validation_error:!0}},!1)})"
+)
+SET_VALIDATION_631_PATCHED = (
     "s.message.forEach((e,t)=>{!e.is_valid&&(this.h3_invalid_inputs??=new Set).add(r.inputs[t]);"
     "this.update_state_cb(r.inputs[t],"
     "{loading_status:{validation_error:e.is_valid?null:e.message,show_validation_error:!0}},!1)})"
@@ -78,15 +94,15 @@ CORE_RERENDER_ORIGINAL = "a.children=i.children,this.#f(i)}"
 CORE_RERENDER_PATCHED = "a.children=i.children,this.root._h3_nodes?.clear(),this.#f(i)}"
 
 _BLOCKS_PATCHES = (
-    (LOADING_STATI_ORIGINAL, LOADING_STATI_PATCHED),
-    (HANDLE_DATA_ORIGINAL, HANDLE_DATA_PATCHED),
-    (CLEAR_VALIDATION_ORIGINAL, CLEAR_VALIDATION_PATCHED),
-    (SET_VALIDATION_ORIGINAL, SET_VALIDATION_PATCHED),
+    ((LOADING_STATI_ORIGINAL, LOADING_STATI_PATCHED),),
+    ((HANDLE_DATA_ORIGINAL, HANDLE_DATA_PATCHED),),
+    ((CLEAR_VALIDATION_ORIGINAL, CLEAR_VALIDATION_PATCHED), (CLEAR_VALIDATION_631_ORIGINAL, CLEAR_VALIDATION_631_PATCHED)),
+    ((SET_VALIDATION_ORIGINAL, SET_VALIDATION_PATCHED), (SET_VALIDATION_631_ORIGINAL, SET_VALIDATION_631_PATCHED)),
 )
 _CORE_PATCHES = (
-    (CORE_SYNC_ORIGINAL, CORE_SYNC_PATCHED),
-    (CORE_FIND_ORIGINAL, CORE_FIND_PATCHED),
-    (CORE_RERENDER_ORIGINAL, CORE_RERENDER_PATCHED),
+    ((CORE_SYNC_ORIGINAL, CORE_SYNC_PATCHED),),
+    ((CORE_FIND_ORIGINAL, CORE_FIND_PATCHED),),
+    ((CORE_RERENDER_ORIGINAL, CORE_RERENDER_PATCHED),),
 )
 
 
@@ -95,15 +111,19 @@ def patched_bundle(name: str) -> bytes | None:
     """The bundle with the frontend performance fixes, or None when disabled or this Gradio build differs."""
     if os.getenv("H3_GRADIO_FRONTEND_PATCH", "1") == "0":
         return None
-    patches = _BLOCKS_PATCHES if name.startswith("Blocks-") else _CORE_PATCHES if name.startswith("core-") else ()
-    if not patches:
+    patch_groups = _BLOCKS_PATCHES if name.startswith("Blocks-") else _CORE_PATCHES if name.startswith("core-") else ()
+    if not patch_groups:
         return None
     source = _ASSETS.joinpath(name).read_text(encoding="utf-8")
-    if any(source.count(original) != 1 for original, _ in patches):
-        print(f"[h3-ui] Gradio bundle {name} has no known patch target; serving it unchanged.",
-              flush=True)
-        return None
-    for original, patched in patches:
+    selected: list[tuple[str, str]] = []
+    for candidates in patch_groups:
+        matches = [(orig, repl) for orig, repl in candidates if source.count(orig) == 1]
+        if len(matches) != 1:
+            print(f"[h3-ui] Gradio bundle {name} has no known patch target; serving it unchanged.",
+                  flush=True)
+            return None
+        selected.append(matches[0])
+    for original, patched in selected:
         source = source.replace(original, patched)
     return source.encode("utf-8")
 

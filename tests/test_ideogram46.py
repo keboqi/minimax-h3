@@ -288,6 +288,7 @@ class Ideogram46QueueAndRegistrationTests(unittest.TestCase):
                 "ResizeImageMaskNode",
                 "ReferenceMultiLatent",
                 "Ideogram4Scheduler",
+                "ManualSigmas",
                 "RandomNoise",
                 "BasicGuider",
                 "KSamplerSelect",
@@ -350,7 +351,8 @@ class Ideogram46QueueAndRegistrationTests(unittest.TestCase):
         adapter, = inputs(graph, "LoraLoaderModelOnly")
         self.assertEqual(adapter["lora_name"], MODEL_SPECS["ideogram46_edmd_3step_lora"].local_name)
         self.assertEqual(adapter["strength_model"], 1.0)
-        self.assertEqual(inputs(graph, "Ideogram4Scheduler")[0]["steps"], 3)
+        self.assertEqual(inputs(graph, "ManualSigmas")[0]["sigmas"], "0.9999, 0.9376, 0.5, 0.0")
+        self.assertEqual(inputs(graph, "Ideogram4Scheduler"), [])
         with self.assertRaisesRegex(ValueError, "only one"):
             build_ideogram46_graph(prompt="owl", turbo_2step=True, turbo_3step=True)
         services = self.services(self.full_info())

@@ -41,13 +41,13 @@ LTX_HDR_REQUIREMENTS = ("colour-science==0.4.6", "openimageio==3.0.12.0")
 # Media's Download from a URL. Sites change often, so yt-dlp keeps only a floor;
 # Deno (from PyPI) runs yt-dlp's YouTube challenge solver without a system runtime.
 VIDEO_DOWNLOAD_REQUIREMENTS = ("yt-dlp[default]>=2026.8.19", "deno>=2.5")
-PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
+PLAYWRIGHT_REQUIREMENT = "playwright==1.66.1"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 # Kandinsky3D (Image-to-3D geometry + PBR texture) lightweight runtime extras compatible with NumPy 1.26.4.
 KANDINSKY3D_EXTRA_REQUIREMENTS = ("trimesh>=4.6,<5", "mapbox-earcut>=1.0", "xatlas>=0.0.9", "libigl>=2.5,<3", "OpenEXR>=3.3,<4")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
-H3_AUDIO_T8_REF = "59a6082e72bdf1bebf2a5a8b2d6fb5a44e90462a"  # v1.119.0
+H3_AUDIO_T8_REF = "477ffe66ce59745a55168b7b5436fe6bd7c951be"  # v1.120.1
 
 # ComfyUI v0.50.0: retains native Kandinsky ImageSR 2.0 support (#18511),
 # comfy-kitchen 0.2.45, and comfyui-frontend-package 1.62.3, plus
@@ -72,7 +72,7 @@ KANDINSKY_VSR_REPO = "https://github.com/kandinskylab/kandinsky-video-sr.git"
 KANDINSKY_VSR_REF = "7bbb6024f9a06b34d40103fc11df562a96e2c03f"  # 0.2.0: Split KVAE + GGUF + tiling/NABLA fixes
 # Baidu Unlimited-SVG (DeepSeek-OCR / MoE) runs directly inside unified zero-transformers `h3-serve`.
 UNLIMITED_SVG_HF_REPO = "baidu/Unlimited-SVG"
-UNLIMITED_SVG_HF_REVISION = "b75458ab68df9088cbb3ad64db7ea59ac6d062d6"
+UNLIMITED_SVG_HF_REVISION = "63a509cb38ff64917dbc76662bf2fdf4856e47b2"
 # Kandinsky3D (Image-to-3D geometry + 6-view PBR texture) runs inside unified `h3-serve`.
 KANDINSKY3D_GEO_HF_REPO = "ai-forever/Kandinsky3D-geo"
 KANDINSKY3D_GEO_HF_REVISION = "a01e741b3367179a23bef6a338518fc059aca212"
@@ -101,7 +101,7 @@ DRAMA3_NATIVE_REQUIREMENTS = (
     f"torch=={TORCH_VERSION}",
     "safetensors>=0.8",
     "tokenizers>=0.21,<1",
-    "zyphra-textnorm==0.3.2",
+    "zyphra-textnorm==0.4.3",
     "fastapi>=0.115",
     "uvicorn>=0.32",
     f"wsproto=={WSPROTO_VERSION}",
@@ -135,12 +135,12 @@ FISH_REALTIME_ATD_HF_REVISION = "86d58f08907d3c9f304eff936109f586516fb2d2"
 # Zyphra ZONOS3-Small (Apache 2.0) served natively by unified `h3-serve`.
 ZONOS3_HF_REPO = "Zyphra/ZONOS3-Small"
 # Drama 3 speaker vocal effects; without it they fall back to cruder scipy versions.
-PEDALBOARD_VERSION = "0.9.19"
+PEDALBOARD_VERSION = "0.9.26"
 # Face refine's YOLO face detector. AGPL-3.0, used as an installed runtime dependency.
-ULTRALYTICS_VERSION = "8.4.188"
+ULTRALYTICS_VERSION = "8.4.272"
 # CodecOPSD codec pruning requires imageio-ffmpeg's exact ffmpeg 7.0.2 / x264 build.
 IMAGEIO_FFMPEG_VERSION = "0.7.0"
-GRADIO_VERSION = "6.31.0"
+GRADIO_VERSION = "6.34.0"
 LTX25_WORKFLOW_FILENAMES = (
     "LTX-2.5_T2V_I2V_Single_Stage_Distilled.json",
     "LTX-2.5_T2V_I2V_Two_Stage_Distilled.json",
@@ -492,8 +492,8 @@ DUB_TOOLS_PYTHON = "3.12"
 # Qwen3-ASR, ForcedAligner, Hy-MT2, Inworld Voice Isolator v1.5, and SR-CorrNet all run
 # natively inside unified `h3-serve`.
 DUB_TOOLS_REQUIREMENTS = (
-    "omnivad==0.2.13",
-    "audio-separator==0.48.0",
+    "omnivad==0.2.14",
+    "audio-separator==0.49.2",
     # Numba 0.63.0b1 accepts NumPy 2.6 but imports the removed np.row_stack.
     "numpy==2.3.5",
     "numba>=0.63.1",
@@ -663,13 +663,13 @@ def basalt_venv_install_commands(
 
 
 # Sfumato Tela native C++/CUDA sidecar engine for MiniMax H3 on RTX PRO 6000 (sm_120).
-TELA_VERSION = "v0.6.2"
+TELA_VERSION = "v0.6.4"
 TELA_REPO = "https://github.com/sfumato-ai/tela.git"
-TELA_REF = "b714e2419016fe2b7475c354fcfda447cc5d67bd"
-TELA_PATCH_ID = "upstream-v0.6.2"
+TELA_REF = "662091f9ee667718bb85e351c77022641d33adb6"
+TELA_PATCH_ID = "upstream-v0.6.4"
 TELA_READY_MARKER = "h3-tela-ready.txt"
 TELA_BUNDLED_ARCHIVE_RELPATH = f"vendor/tela/tela-{TELA_VERSION}-sm120-linux-x86_64.tar.gz"
-TELA_BUNDLED_ARCHIVE_SHA256 = "13c5e6c8c55d5aaad2f9ebe53e9923e72535b6598b2e204bc849375298a2d56e"
+TELA_BUNDLED_ARCHIVE_SHA256 = "ed114b5df584be4485a5dc960f149b9103d21e802dd1eeb9c7da09620c719452"
 
 
 def tela_platform_key(system_name: str | None = None, machine: str | None = None) -> str:

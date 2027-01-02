@@ -34,10 +34,10 @@ if str(REPO_ROOT) not in sys.path:
 if modal.is_local():
     from h3_requirements import TELA_PATCH_ID, TELA_REF, TELA_REPO, TELA_VERSION
 else:
-    TELA_VERSION = "v0.6.2"
+    TELA_VERSION = "v0.6.4"
     TELA_REPO = "https://github.com/sfumato-ai/tela.git"
-    TELA_REF = "b714e2419016fe2b7475c354fcfda447cc5d67bd"
-    TELA_PATCH_ID = "upstream-v0.6.2"
+    TELA_REF = "662091f9ee667718bb85e351c77022641d33adb6"
+    TELA_PATCH_ID = "upstream-v0.6.4"
 
 DEFAULT_OUTPUT_RELPATH = f"vendor/tela/tela-{TELA_VERSION}-sm120-linux-x86_64.tar.gz"
 

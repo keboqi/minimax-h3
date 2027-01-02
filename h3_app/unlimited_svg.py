@@ -25,7 +25,7 @@ FAMILY = "unlimited_svg"
 LOAD_HEADROOM_MIB = 8.5 * 1024
 
 UNLIMITED_SVG_ID = "baidu/Unlimited-SVG"
-UNLIMITED_SVG_REVISION = "b75458ab68df9088cbb3ad64db7ea59ac6d062d6"
+UNLIMITED_SVG_REVISION = "63a509cb38ff64917dbc76662bf2fdf4856e47b2"
 UNLIMITED_SVG_FILES = (
     "config.json",
     "modeling_unlimitedsvg.py",

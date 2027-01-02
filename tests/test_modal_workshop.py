@@ -72,14 +72,14 @@ class ModalWorkshopDeployTests(unittest.TestCase):
     def test_minimal_image_installs_ffmpeg_and_tailscale_and_skips_playwright(self):
         ns, fake_modal, image, debian_slim = self._exec_module(
             local=True,
-            requirements=("gradio==6.31.0", "requests>=2.32"),
+            requirements=("gradio==6.34.0", "requests>=2.32"),
         )
         debian_slim.assert_called_once_with(python_version="3.12")
         self.assertEqual(
             [call.args for call in image.apt_install.call_args_list],
             [("ffmpeg",), ("curl", "ca-certificates")],
         )
-        image.uv_pip_install.assert_called_once_with("gradio==6.31.0", "requests>=2.32")
+        image.uv_pip_install.assert_called_once_with("gradio==6.34.0", "requests>=2.32")
         install, verify = image.run_commands.call_args.args
         self.assertIn("--retry 3", install)
         self.assertIn("https://tailscale.com/install.sh -o /tmp/h3-tailscale.sh && sh", install)
@@ -104,7 +104,7 @@ class ModalWorkshopDeployTests(unittest.TestCase):
         ns, _modal, image, _debian_slim = self._exec_module(
             local=True,
             env={"H3_MODAL_TAILSCALE_PERSISTENT": "0", "H3_MODAL_WORKSHOP_MIN_CONTAINERS": "0"},
-            requirements=("gradio==6.31.0",),
+            requirements=("gradio==6.34.0",),
         )
         image.apt_install.assert_called_once_with("ffmpeg")
         image.run_commands.assert_not_called()

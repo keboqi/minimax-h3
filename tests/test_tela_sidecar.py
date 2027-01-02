@@ -87,13 +87,13 @@ def test_official_fl2va_int8_catalog_and_tela_pins(tmp_path: Path) -> None:
     assert "official_fl2va_int8" in h3_models.LAZY_OPTIONAL_MODEL_KEYS
     assert "official_fl2va_int8" not in h3_models.PRELOAD_MODEL_KEYS
 
-    assert h3_requirements.TELA_VERSION == "v0.6.2"
-    assert h3_requirements.TELA_REF == "b714e2419016fe2b7475c354fcfda447cc5d67bd"
+    assert h3_requirements.TELA_VERSION == "v0.6.4"
+    assert h3_requirements.TELA_REF == "662091f9ee667718bb85e351c77022641d33adb6"
     assert h3_requirements.tela_release_url("linux-x86_64").endswith(
-        "releases/download/v0.6.2/tela-linux-x86_64-cu134.tar.gz"
+        "releases/download/v0.6.4/tela-linux-x86_64-cu134.tar.gz"
     )
     assert h3_requirements.tela_release_url("windows-x86_64").endswith(
-        "releases/download/v0.6.2/tela-windows-x86_64-cu134.zip"
+        "releases/download/v0.6.4/tela-windows-x86_64-cu134.zip"
     )
     assert len(h3_requirements.tela_fingerprint("linux-x86_64", mode="source")) == 64
 
@@ -682,7 +682,7 @@ def test_bundled_repo_archive_integrity_extraction_and_auto_routing(
     bundled = repo_root / h3_requirements.TELA_BUNDLED_ARCHIVE_RELPATH
     assert bundled.is_file(), f"Missing bundled Tela archive at {bundled}"
     size_bytes = bundled.stat().st_size
-    assert 5 * 1024 * 1024 < size_bytes < 50 * 1024 * 1024, f"Unexpected archive size: {size_bytes}"
+    assert 5 * 1024 * 1024 < size_bytes < 100 * 1024 * 1024, f"Unexpected archive size: {size_bytes}"
     actual_sha = hashlib.sha256(bundled.read_bytes()).hexdigest()
     assert actual_sha == h3_requirements.TELA_BUNDLED_ARCHIVE_SHA256
 

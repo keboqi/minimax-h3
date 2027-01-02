@@ -423,7 +423,7 @@ def build(revision: str) -> None:
         "accelerate>=1.12",
         "peft>=0.18",
         "safetensors>=0.7",
-        "zyphra-textnorm==0.3.2",
+        "zyphra-textnorm==0.4.3",
         "einops>=0.8.2",
         "onnx>=1.19,<2",  # TensorRT compiler graph-based quantization detection
         "decord==0.6.0",

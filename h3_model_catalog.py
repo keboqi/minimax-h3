@@ -553,9 +553,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "ideogram46_edmd_3step_lora": ModelSpec(
         "lvladikov/Ideogram-4.6-dev-Distill-3steps-eDMD-LADD-LoRA", "loras",
         "ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors",
-        "Ideogram 4.6 Dev · eDMD-LADD 3-step ComfyUI",
-        expected_sha256="255667cc2f9f613dc2e6d6b4f39ffd2549a23fcf873924dc181f220fe96e5492",
-        revision="0e0a21847a1848ba62ecf9ed8d95a83db64b01df",
+        "Ideogram 4.6 Dev · eDMD-LADD 3-step ComfyUI (chk00035900)",
+        expected_sha256="7e030bddedf2d61c909443e4883599b88d7448842fd88270516775212c5f2e64",
+        revision="94b0aba2bea37c5e8c524ecb74d855749a21a5c9",
     ),
     "ideogram46_dmd2_2step_lora": ModelSpec(
         IDEOGRAM46_DMD2_REPO, "loras", "Ideogram46_dev_DMD2_2steps_comfy.safetensors",
