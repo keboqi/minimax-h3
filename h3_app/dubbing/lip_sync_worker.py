@@ -425,7 +425,8 @@ def _tbdub_vae_to_rgb_array(decoded: Any, pipeline: Any) -> Any:
 
 
 def _tbdub_color_correct_lab_np(generated_rgb: Any, reference_rgb: Any, strength: float = 1.0) -> Any:
-    """Fast OpenCV CIE Lab per-frame statistics match (~10x faster than skimage, zero PIL churn)."""
+    """Fast multi-threaded OpenCV CIE Lab per-frame statistics match (~10x+ faster than skimage)."""
+    from concurrent.futures import ThreadPoolExecutor
     import cv2
     import numpy as np
 
@@ -434,24 +435,36 @@ def _tbdub_color_correct_lab_np(generated_rgb: Any, reference_rgb: Any, strength
     count = min(len(generated_rgb), len(reference_rgb))
     out = np.empty((count, *generated_rgb.shape[1:]), dtype=np.uint8)
     inv255 = np.float32(1.0 / 255.0)
-    for idx in range(count):
-        gen_f = generated_rgb[idx].astype(np.float32) * inv255
-        ref_f = reference_rgb[idx].astype(np.float32) * inv255
-        gen_lab = cv2.cvtColor(gen_f, cv2.COLOR_RGB2LAB)
-        ref_lab = cv2.cvtColor(ref_f, cv2.COLOR_RGB2LAB)
-        for ch in range(3):
-            g = gen_lab[:, :, ch]
-            r = ref_lab[:, :, ch]
-            mean_g, std_g = float(g.mean()), float(g.std())
-            mean_r, std_r = float(r.mean()), float(r.std())
-            if std_g < 1e-6:
-                gen_lab[:, :, ch] = mean_r
-            else:
-                gen_lab[:, :, ch] = (g - mean_g) * (std_r / std_g) + mean_r
-        corr_rgb = np.clip(cv2.cvtColor(gen_lab, cv2.COLOR_LAB2RGB), 0.0, 1.0)
-        if strength < 1.0:
-            corr_rgb = np.clip((1.0 - strength) * gen_f + strength * corr_rgb, 0.0, 1.0)
-        out[idx] = (corr_rgb * 255.0 + 0.5).astype(np.uint8)
+
+    def _process_range(start: int, stop: int) -> None:
+        for idx in range(start, stop):
+            gen_f = generated_rgb[idx].astype(np.float32) * inv255
+            ref_f = reference_rgb[idx].astype(np.float32) * inv255
+            gen_lab = cv2.cvtColor(gen_f, cv2.COLOR_RGB2LAB)
+            ref_lab = cv2.cvtColor(ref_f, cv2.COLOR_RGB2LAB)
+            for ch in range(3):
+                g = gen_lab[:, :, ch]
+                r = ref_lab[:, :, ch]
+                mean_g, std_g = float(g.mean()), float(g.std())
+                mean_r, std_r = float(r.mean()), float(r.std())
+                if std_g < 1e-6:
+                    gen_lab[:, :, ch] = mean_r
+                else:
+                    gen_lab[:, :, ch] = (g - mean_g) * (std_r / std_g) + mean_r
+            corr_rgb = np.clip(cv2.cvtColor(gen_lab, cv2.COLOR_LAB2RGB), 0.0, 1.0)
+            if strength < 1.0:
+                corr_rgb = np.clip((1.0 - strength) * gen_f + strength * corr_rgb, 0.0, 1.0)
+            out[idx] = (corr_rgb * 255.0 + 0.5).astype(np.uint8)
+
+    workers = min(8, os.cpu_count() or 1)
+    if count >= 16 and workers > 1:
+        chunk = (count + workers - 1) // workers
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_process_range, s, min(count, s + chunk)) for s in range(0, count, chunk)]
+            for fut in futs:
+                fut.result()
+    else:
+        _process_range(0, count)
     return out
 
 
@@ -489,6 +502,7 @@ def _tbdub_blend_and_paste_bgr(
     replace_border_latents_width: int = 1,
 ) -> list[Any]:
     """Blend inner border, paste into raw 512x512 crop, and return BGR frames with cached masks."""
+    from concurrent.futures import ThreadPoolExecutor
     import cv2
     import numpy as np
 
@@ -500,43 +514,62 @@ def _tbdub_blend_and_paste_bgr(
     inner_mask = _tbdub_blurred_border_mask(gh, gw, pixel_margin, pixel_margin, pixel_margin, pixel_margin, 33)
     inv_inner_mask = 1.0 - inner_mask
 
+    # Precompute all distinct edge masks once so worker threads read a read-only cache.
+    rh, rw = raw_rgb.shape[1:3]
     edge_mask_cache: dict[tuple[int, int, bool, bool, bool, bool], tuple[Any, Any]] = {}
-    out_bgr: list[Any] = []
+    parsed_boxes: list[tuple[int, int, int, int, tuple[int, int, bool, bool, bool, bool]]] = []
     for idx in range(count):
-        gen_f = generated_rgb[idx].astype(np.float32)
-        ref_f = reference_rgb[idx].astype(np.float32)
-        blended_crop = np.clip(gen_f * inv_inner_mask + ref_f * inner_mask, 0.0, 255.0).astype(np.uint8)
-
-        canvas = raw_rgb[idx].copy()
-        rh, rw = canvas.shape[:2]
         x1, y1, x2, y2 = (int(v) for v in bboxes[idx])
         bw, bh = x2 - x1, y2 - y1
-        if bw > 0 and bh > 0:
-            resized = (
-                blended_crop
-                if (bw == gw and bh == gh)
-                else cv2.resize(blended_crop, (bw, bh), interpolation=cv2.INTER_LINEAR)
+        key = (bw, bh, y1 == 0, y2 >= rh, x1 == 0, x2 >= rw)
+        parsed_boxes.append((x1, y1, x2, y2, key))
+        if bw > 0 and bh > 0 and key not in edge_mask_cache:
+            margin = max(0, min(8, min(bh, bw) // 2 - 1))
+            emask = _tbdub_blurred_border_mask(
+                bh,
+                bw,
+                0 if key[2] else margin,
+                0 if key[3] else margin,
+                0 if key[4] else margin,
+                0 if key[5] else margin,
+                17,
             )
-            key = (bw, bh, y1 == 0, y2 >= rh, x1 == 0, x2 >= rw)
-            cached = edge_mask_cache.get(key)
-            if cached is None:
-                margin = max(0, min(8, min(bh, bw) // 2 - 1))
-                emask = _tbdub_blurred_border_mask(
-                    bh,
-                    bw,
-                    0 if key[2] else margin,
-                    0 if key[3] else margin,
-                    0 if key[4] else margin,
-                    0 if key[5] else margin,
-                    17,
+            edge_mask_cache[key] = (emask, 1.0 - emask)
+
+    out_bgr: list[Any] = [None] * count
+
+    def _process_range(start: int, stop: int) -> None:
+        for idx in range(start, stop):
+            gen_f = generated_rgb[idx].astype(np.float32)
+            ref_f = reference_rgb[idx].astype(np.float32)
+            blended_crop = np.clip(gen_f * inv_inner_mask + ref_f * inner_mask, 0.0, 255.0).astype(np.uint8)
+
+            canvas = raw_rgb[idx].copy()
+            x1, y1, x2, y2, key = parsed_boxes[idx]
+            bw, bh = key[0], key[1]
+            if bw > 0 and bh > 0:
+                resized = (
+                    blended_crop
+                    if (bw == gw and bh == gh)
+                    else cv2.resize(blended_crop, (bw, bh), interpolation=cv2.INTER_LINEAR)
                 )
-                cached = (emask, 1.0 - emask)
-                edge_mask_cache[key] = cached
-            emask, inv_emask = cached
-            orig_region = canvas[y1:y2, x1:x2].astype(np.float32)
-            pasted = np.clip(resized.astype(np.float32) * inv_emask + orig_region * emask, 0.0, 255.0).astype(np.uint8)
-            canvas[y1:y2, x1:x2] = pasted
-        out_bgr.append(cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
+                emask, inv_emask = edge_mask_cache[key]
+                orig_region = canvas[y1:y2, x1:x2].astype(np.float32)
+                pasted = np.clip(
+                    resized.astype(np.float32) * inv_emask + orig_region * emask, 0.0, 255.0
+                ).astype(np.uint8)
+                canvas[y1:y2, x1:x2] = pasted
+            out_bgr[idx] = cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
+
+    workers = min(8, os.cpu_count() or 1)
+    if count >= 16 and workers > 1:
+        chunk = (count + workers - 1) // workers
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_process_range, s, min(count, s + chunk)) for s in range(0, count, chunk)]
+            for fut in futs:
+                fut.result()
+    else:
+        _process_range(0, count)
     return out_bgr
 
 
@@ -675,9 +708,9 @@ def _write_cfr_mp4(frames_bgr: Sequence[Any], output_path: Path, fps: float) -> 
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "veryfast",
         "-crf",
-        "16",
+        "15",
         "-pix_fmt",
         "yuv420p",
         str(output_path),
@@ -703,18 +736,27 @@ def _detect_faces_per_frame(
     frames_bgr: Sequence[Any],
     *,
     get_analyzer=None,
+    mp_detector=None,
 ) -> list[list[tuple[int, int, int, int]]]:
     import cv2
 
     h, w = frames_bgr[0].shape[:2]
     detections: list[list[tuple[int, int, int, int]]] = [[] for _ in frames_bgr]
     try:
-        import mediapipe as mp
+        if mp_detector is not None:
+            detector = mp_detector
+            cm = contextlib.nullcontext(detector)
+        else:
+            import mediapipe as mp
 
-        if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_detection"):
-            with mp.solutions.face_detection.FaceDetection(
-                model_selection=1, min_detection_confidence=0.35
-            ) as detector:
+            if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_detection"):
+                cm = mp.solutions.face_detection.FaceDetection(
+                    model_selection=1, min_detection_confidence=0.35
+                )
+            else:
+                cm = None
+        if cm is not None:
+            with cm as detector:
                 for idx, frame in enumerate(frames_bgr):
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     result = detector.process(rgb)
@@ -741,7 +783,11 @@ def _detect_faces_per_frame(
         else:
             from insightface.app import FaceAnalysis
 
-            analyzer = FaceAnalysis(name="buffalo_l", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            analyzer = FaceAnalysis(
+                name="buffalo_l",
+                allowed_modules=["detection"],
+                providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            )
             analyzer.prepare(ctx_id=0, det_size=(640, 640))
         for idx in missing:
             for face in analyzer.get(frames_bgr[idx]):
@@ -1129,19 +1175,20 @@ def _tbdub_preprocess_frames(
     landmarks: list[Any] = []
     for index, pixels in enumerate(_read_tbdub_rgb(stream, frame_count)):
         tracked = fallback_boxes[index] if index < len(fallback_boxes) else None
-        result = far.process(pixels)
-        detections = result.detections or []
-        selected = _tbdub_landmark_box(detections, tracked) if detections else None
-        if selected is None or (tracked is not None and selected == tracked and not detections):
-            near_res = near.process(pixels)
-            near_dets = near_res.detections or []
-            selected = _tbdub_landmark_box(near_dets, tracked) if near_dets else tracked
-
         points = None
-        if selected is not None:
-            points = _detect_landmarks_for_box(pixels, selected)
-        if points is None and tracked is not None and selected != tracked:
+        # Fast path: use our already-tracked speaker box directly, skipping redundant per-frame FaceDetection.
+        if tracked is not None:
             points = _detect_landmarks_for_box(pixels, tracked)
+        if points is None:
+            result = far.process(pixels)
+            detections = result.detections or []
+            selected = _tbdub_landmark_box(detections, tracked) if detections else None
+            if selected is None or (tracked is not None and selected == tracked and not detections):
+                near_res = near.process(pixels)
+                near_dets = near_res.detections or []
+                selected = _tbdub_landmark_box(near_dets, tracked) if near_dets else tracked
+            if selected is not None and selected != tracked:
+                points = _detect_landmarks_for_box(pixels, selected)
         landmarks.append(points)
 
     valid = np.array([pts is not None for pts in landmarks], dtype=bool)
@@ -1474,6 +1521,7 @@ class Worker:
         self.root = models_root(self.models_dir)
         self._models: dict[str, Any] = {}
         self._face_analyzer: Any = None
+        self._mp_face_detector: Any = None
         self._tbdub_preprocessor: _TbdubPreprocessor | None = None
         self._report = None
 
@@ -1489,10 +1537,36 @@ class Worker:
         if self._face_analyzer is None:
             from insightface.app import FaceAnalysis
 
-            analyzer = FaceAnalysis(name="buffalo_l", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            analyzer = FaceAnalysis(
+                name="buffalo_l",
+                allowed_modules=["detection"],
+                providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            )
             analyzer.prepare(ctx_id=0, det_size=(640, 640))
             self._face_analyzer = analyzer
         return self._face_analyzer
+
+    def _get_mp_face_detector(self) -> Any | None:
+        if self._mp_face_detector is None:
+            try:
+                import mediapipe as mp
+
+                if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_detection"):
+                    self._mp_face_detector = mp.solutions.face_detection.FaceDetection(
+                        model_selection=1, min_detection_confidence=0.35
+                    )
+            except Exception:
+                return None
+        return self._mp_face_detector
+
+    def _close_mp_face_detector(self) -> None:
+        det = self._mp_face_detector
+        self._mp_face_detector = None
+        if det is not None:
+            try:
+                det.close()
+            except Exception:
+                pass
 
     def _get_tbdub_preprocessor(self, landmarker_path: Path, tbdub_dir: Path) -> _TbdubPreprocessor:
         if (
@@ -1515,6 +1589,7 @@ class Worker:
         if model is None:
             self._models.clear()
             self._face_analyzer = None
+            self._close_mp_face_detector()
             self._close_tbdub_preprocessor()
         else:
             self._models.pop(model, None)
@@ -1522,6 +1597,7 @@ class Worker:
                 self._close_tbdub_preprocessor()
             if not self._models:
                 self._face_analyzer = None
+                self._close_mp_face_detector()
         gc.collect()
         try:
             import torch
@@ -1647,6 +1723,51 @@ class Worker:
         if torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+
+        # Avoid O(T^2) repeated torch.cat inside Wan2.2 VideoVAE38_.decode by appending to a list once.
+        try:
+            vae_wrapper = getattr(pipeline, "vae", None)
+            vae_model = getattr(vae_wrapper, "model", None)
+            if vae_model is not None and hasattr(vae_model, "conv2") and hasattr(vae_model, "decoder"):
+                from diffsynth.models.wan_video_vae import unpatchify as _vae_unpatchify
+
+                def _fast_vae_decode(z, scale, _m=vae_model):
+                    _m.clear_cache()
+                    if isinstance(scale[0], torch.Tensor):
+                        scale = [s.to(dtype=z.dtype, device=z.device) for s in scale]
+                        z = z / scale[1].view(1, _m.z_dim, 1, 1, 1) + scale[0].view(1, _m.z_dim, 1, 1, 1)
+                    else:
+                        scale = scale.to(dtype=z.dtype, device=z.device)
+                        z = z / scale[1] + scale[0]
+                    iter_ = z.shape[2]
+                    x = _m.conv2(z)
+                    chunks = []
+                    for i in range(iter_):
+                        _m._conv_idx = [0]
+                        if i == 0:
+                            out_, _m._feat_map, _m._conv_idx = _m.decoder(
+                                x[:, :, i : i + 1, :, :],
+                                feat_cache=_m._feat_map,
+                                feat_idx=_m._conv_idx,
+                                first_chunk=True,
+                            )
+                        else:
+                            out_, _m._feat_map, _m._conv_idx = _m.decoder(
+                                x[:, :, i : i + 1, :, :],
+                                feat_cache=_m._feat_map,
+                                feat_idx=_m._conv_idx,
+                            )
+                        chunks.append(out_)
+                    out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
+                    del chunks
+                    out = _vae_unpatchify(out, patch_size=2)
+                    _m.clear_cache()
+                    return out
+
+                vae_model.decode = _fast_vae_decode
+        except Exception:
+            pass
 
         # Replace FP64 complex128 RoPE with FP32 complex64 (avoids 1/64th FP64 stall on RTX/L40S GPUs).
         try:
@@ -2172,7 +2293,11 @@ class Worker:
         weights_24 = temporal_opacity_weights(src_count, active_start, active_end)
         self.progress(f"Tracking faces across {src_count} source frames")
         # Track in source time so duplicate frames don't bias detection or shift the anchor.
-        detections = _detect_faces_per_frame(frames_24, get_analyzer=self._get_face_analyzer)
+        detections = _detect_faces_per_frame(
+            frames_24,
+            get_analyzer=self._get_face_analyzer,
+            mp_detector=self._get_mp_face_detector(),
+        )
         tracked = select_target_face(detections, face_target)
         detections_25 = [detections[i] for i in idx_24_to_25]
         boxes_25 = _smooth_boxes([tracked[i] for i in idx_24_to_25], width, height)
@@ -2245,59 +2370,77 @@ class Worker:
 
         self.progress("Blending TBDub results into source frames")
         # Paste synced 512x512 25fps crops back onto 24fps source frames (hukikae.paste strategy).
-        out_frames = []
-        rendered = 0
+        from concurrent.futures import ThreadPoolExecutor
+
+        out_frames: list[Any] = [None] * src_count
+        rendered_flags = [False] * src_count
         feather_scale = max(0.3, float(feather) / 6.0)
-        for orig, j, weight in zip(frames_24, idx_25_to_24, weights_24):
-            box = boxes_25[j]
-            if box is None or weight <= 0.0:
-                out_frames.append(orig)
-                continue
-            x1, y1, x2, y2 = box
-            bw = max(2.0, float(x2 - x1))
-            bh = max(2.0, float(y2 - y1))
-            fcx = (x1 + x2) * 0.5
-            fcy = (y1 + y2) * 0.5 + 0.05 * bh
-            ax = max(2.0, bw * 0.5 * TBDUB_MASK_SCALE)
-            ay = max(2.0, bh * 0.5 * TBDUB_MASK_SCALE)
-            sigma = max(2.0, 0.12 * bw * feather_scale)
-            rx0 = max(0, int(fcx - ax - 3.0 * sigma))
-            ry0 = max(0, int(fcy - ay - 3.0 * sigma))
-            rx1 = min(width, int(fcx + ax + 3.0 * sigma) + 1)
-            ry1 = min(height, int(fcy + ay + 3.0 * sigma) + 1)
-            if rx1 <= rx0 or ry1 <= ry0:
-                out_frames.append(orig)
-                continue
 
-            cx, cy, sz = crop_track[j]
-            s = sz / float(TBDUB_CROP_SIZE)
-            m_inv = np.array([[s, 0.0, cx - sz * 0.5 - rx0], [0.0, s, cy - sz * 0.5 - ry0]])
-            back = cv2.warpAffine(
-                synced_crops_25[j], m_inv, (rx1 - rx0, ry1 - ry0),
-                flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
-            ).astype(np.float32)
+        def _paste_range(start: int, stop: int) -> None:
+            for idx in range(start, stop):
+                orig = frames_24[idx]
+                j = idx_25_to_24[idx]
+                weight = weights_24[idx]
+                box = boxes_25[j]
+                if box is None or weight <= 0.0:
+                    out_frames[idx] = orig
+                    continue
+                x1, y1, x2, y2 = box
+                bw = max(2.0, float(x2 - x1))
+                bh = max(2.0, float(y2 - y1))
+                fcx = (x1 + x2) * 0.5
+                fcy = (y1 + y2) * 0.5 + 0.05 * bh
+                ax = max(2.0, bw * 0.5 * TBDUB_MASK_SCALE)
+                ay = max(2.0, bh * 0.5 * TBDUB_MASK_SCALE)
+                sigma = max(2.0, 0.12 * bw * feather_scale)
+                rx0 = max(0, int(fcx - ax - 3.0 * sigma))
+                ry0 = max(0, int(fcy - ay - 3.0 * sigma))
+                rx1 = min(width, int(fcx + ax + 3.0 * sigma) + 1)
+                ry1 = min(height, int(fcy + ay + 3.0 * sigma) + 1)
+                if rx1 <= rx0 or ry1 <= ry0:
+                    out_frames[idx] = orig
+                    continue
 
-            mask = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.float32)
-            cv2.ellipse(
-                mask,
-                (int(round(fcx - rx0)), int(round(fcy - ry0))),
-                (int(round(ax)), int(round(ay))),
-                0, 0, 360, 1.0, -1,
-            )
-            mask = cv2.GaussianBlur(mask, (0, 0), sigma)
-            away = _tbdub_blurred_area_mask(other_faces_25, j, (rx0, ry0, rx1, ry1))
-            if away is not None:
-                mask *= 1.0 - away
-            alpha = np.clip(mask * float(weight), 0.0, 1.0)[..., None]
+                cx, cy, sz = crop_track[j]
+                s = sz / float(TBDUB_CROP_SIZE)
+                m_inv = np.array([[s, 0.0, cx - sz * 0.5 - rx0], [0.0, s, cy - sz * 0.5 - ry0]])
+                back = cv2.warpAffine(
+                    synced_crops_25[j], m_inv, (rx1 - rx0, ry1 - ry0),
+                    flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
+                ).astype(np.float32)
 
-            # Source frames are private to this window and no longer needed for inference.
-            frame_out = orig
-            roi = frame_out[ry0:ry1, rx0:rx1].astype(np.float32)
-            frame_out[ry0:ry1, rx0:rx1] = np.clip(back * alpha + roi * (1.0 - alpha) + 0.5, 0, 255).astype(np.uint8)
-            out_frames.append(frame_out)
-            rendered += 1
+                mask = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.float32)
+                cv2.ellipse(
+                    mask,
+                    (int(round(fcx - rx0)), int(round(fcy - ry0))),
+                    (int(round(ax)), int(round(ay))),
+                    0, 0, 360, 1.0, -1,
+                )
+                mask = cv2.GaussianBlur(mask, (0, 0), sigma)
+                away = _tbdub_blurred_area_mask(other_faces_25, j, (rx0, ry0, rx1, ry1))
+                if away is not None:
+                    mask *= 1.0 - away
+                alpha = np.clip(mask * float(weight), 0.0, 1.0)[..., None]
 
-        if not rendered:
+                frame_out = orig
+                roi = frame_out[ry0:ry1, rx0:rx1].astype(np.float32)
+                frame_out[ry0:ry1, rx0:rx1] = np.clip(
+                    back * alpha + roi * (1.0 - alpha) + 0.5, 0, 255
+                ).astype(np.uint8)
+                out_frames[idx] = frame_out
+                rendered_flags[idx] = True
+
+        paste_workers = min(8, os.cpu_count() or 1)
+        if src_count >= 16 and paste_workers > 1:
+            chunk = (src_count + paste_workers - 1) // paste_workers
+            with ThreadPoolExecutor(max_workers=paste_workers) as pool:
+                futs = [pool.submit(_paste_range, s, min(src_count, s + chunk)) for s in range(0, src_count, chunk)]
+                for fut in futs:
+                    fut.result()
+        else:
+            _paste_range(0, src_count)
+
+        if not any(rendered_flags):
             raise RuntimeError("No face detected for TBDub rendering in active lip-sync frames.")
         _write_cfr_mp4(out_frames, output_path, src_fps)
         return {"output_path": str(output_path), "frames": len(out_frames)}

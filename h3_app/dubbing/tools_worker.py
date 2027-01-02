@@ -411,11 +411,28 @@ class Worker:
             self.progress("Loading or downloading the vocal separation model")
             for name in [name for name in self.models if name.startswith("separator:")]:
                 self.unload(name)
-            separator = Separator(
-                model_file_dir=str(self.root / "audio-separator"),
-                output_dir=str(output_dir),
-                output_format="WAV",
-            )
+            torch = self.torch()
+            use_cuda = bool(torch.cuda.is_available())
+            if use_cuda:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                torch.backends.cudnn.benchmark = True
+            sep_kwargs: dict[str, object] = {
+                "model_file_dir": str(self.root / "audio-separator"),
+                "output_dir": str(output_dir),
+                "output_format": "WAV",
+                "use_soundfile": True,
+                "use_autocast": use_cuda,
+            }
+            if use_cuda and model.endswith(".ckpt"):
+                sep_kwargs["mdxc_params"] = {
+                    "segment_size": 256,
+                    "override_model_segment_size": False,
+                    "batch_size": 4,
+                    "overlap": None,
+                    "pitch_shift": 0,
+                }
+            separator = Separator(**sep_kwargs)
             separator.load_model(model_filename=model)
             self.models[key] = separator
         separator.output_dir = str(output_dir)
