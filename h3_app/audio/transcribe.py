@@ -404,7 +404,7 @@ def transcribe_audio(
     max_speakers: int = 0,
     gemini_transcribe_tier: str = "free",
     api_key: str = "",
-    zonos3_speaker_labels: bool = True,
+    zonos3_speaker_labels: bool = False,
     zonos3_pauses: bool = False,
     zonos3_audio_tags: bool = False,
     zonos3_translate_to: str = "",
@@ -557,7 +557,6 @@ def transcribe_audio(
                 prompt=context_prompt,
                 temperature=0.0,
             )
-            raw_transcript = trim_repetition_loop(raw_transcript)
             if use_speakers:
                 src_turns = parse_zonos3_transcript(raw_transcript)
             else:

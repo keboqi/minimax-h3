@@ -989,8 +989,8 @@ class Zonos3Server:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "json" in ctype:
                 payload = resp.json()
-                return trim_repetition_loop(str(payload.get("text") or "").strip())
-            return trim_repetition_loop(resp.text.strip())
+                return str(payload.get("text") or "").strip()
+            return resp.text.strip()
         except requests.RequestException as exc:
             raise H3Error(f"ZONOS3-Small transcription error: {exc}") from exc
         finally:
@@ -1027,8 +1027,8 @@ class Zonos3Server:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "json" in ctype:
                 payload = resp.json()
-                return trim_repetition_loop(str(payload.get("text") or "").strip())
-            return trim_repetition_loop(resp.text.strip())
+                return str(payload.get("text") or "").strip()
+            return resp.text.strip()
         except requests.RequestException as exc:
             raise H3Error(f"ZONOS3-Small translation error: {exc}") from exc
         finally:

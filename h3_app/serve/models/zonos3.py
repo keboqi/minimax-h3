@@ -392,6 +392,67 @@ def _zonos3_graph_buckets(max_streams: int) -> tuple[int, ...]:
     return smaller + (limit,)
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+ZONOS3_ASR_INSTRUCTION_TOKENS = 256
+ZONOS3_SPEAKER_LABEL_INSTRUCTION = "Label each speaker turn as [speaker:k]."
+ZONOS3_EARLIER_INSTRUCTION = "Earlier in this recording: \u201c{}\u201d"
+
+
+def _recent_asr_words(tok: Zonos3Tokenizer, text: str, limit: int) -> str:
+    """Official `zonos3/prompt.py` `_recent_words`: longest tail on word/CJK boundaries fitting `limit` tokens."""
+    cleaned = " ".join(str(text or "").split())
+    if limit < 1 or not cleaned:
+        return ""
+    lo = max(0, len(cleaned) - 32 * limit)
+    cuts = [
+        i
+        for i in range(lo, len(cleaned))
+        if not cleaned[i].isspace()
+        and (i == 0 or cleaned[i - 1].isspace() or _CJK_CHAR_RE.match(cleaned[i]) or _CJK_CHAR_RE.match(cleaned[i - 1]))
+    ]
+    a, b = 0, len(cuts)
+    while a < b:
+        mid = (a + b) // 2
+        if len(tok.chat_text_ids(" " + cleaned[cuts[mid] :])) <= limit:
+            b = mid
+        else:
+            a = mid + 1
+    return cleaned[cuts[a] :] if a < len(cuts) else ""
+
+
+def _build_asr_instructions(
+    tok: Zonos3Tokenizer,
+    *,
+    instructions: str = "",
+    speaker_labels: bool = False,
+    context: str = "",
+    pauses: bool = False,
+) -> list[str]:
+    """Official `zonos3/prompt.py` `asr_instructions()`: 256-token budget across labels, instructions, and context."""
+    out: list[str] = []
+    if speaker_labels and not pauses:
+        out.append(ZONOS3_SPEAKER_LABEL_INSTRUCTION)
+    cleaned_inst = " ".join(str(instructions or "").split()).strip()
+    if cleaned_inst:
+        out.append(cleaned_inst)
+    used = sum(len(tok.chat_text_ids(" " + t)) for t in out)
+    if used > ZONOS3_ASR_INSTRUCTION_TOKENS:
+        # Preserve official 256-token training ceiling by trimming oversized caller instructions cleanly.
+        trimmed = _recent_asr_words(
+            tok,
+            cleaned_inst,
+            max(1, ZONOS3_ASR_INSTRUCTION_TOKENS - (len(tok.chat_text_ids(" " + ZONOS3_SPEAKER_LABEL_INSTRUCTION)) if speaker_labels and not pauses else 0)),
+        )
+        out = ([ZONOS3_SPEAKER_LABEL_INSTRUCTION] if speaker_labels and not pauses else []) + ([trimmed] if trimmed else [])
+        used = sum(len(tok.chat_text_ids(" " + t)) for t in out)
+    if context and context.strip():
+        wrapper = len(tok.chat_text_ids(" " + ZONOS3_EARLIER_INSTRUCTION.format("")))
+        recent = _recent_asr_words(tok, context, ZONOS3_ASR_INSTRUCTION_TOKENS - used - wrapper - 2)
+        if recent:
+            out.append(ZONOS3_EARLIER_INSTRUCTION.format(recent))
+    return out
+
+
 def _frame_budget(text: str) -> int:
     return min(9000, math.ceil(ZONOS3_FRAME_RATE * (5.0 + 0.3 * len(text))))
 
@@ -797,7 +858,7 @@ class Zonos3SmallRunner:
         dtype: torch.dtype | None = None,
         experts_format: str = "auto",
         max_streams: int = 8,
-        max_seq_len: int = 8192,
+        max_seq_len: int = 16384,
         initial_kv_pages: int = 128,
         prefix_cache_entries: int = 16,
         voices_dir: Path | None = None,
@@ -845,7 +906,7 @@ class Zonos3SmallRunner:
         text_vocab = int(mcfg.get("text_vocab", 41088))
         loss_softcap = float(mcfg.get("loss_softcap", 15.0))
         x_tts = int(mcfg.get("refcomp_x_tts", 2))
-        x_user = int(mcfg.get("refcomp_x_asr") or mcfg.get("refcomp_x", 4))
+        x_user = int(mcfg.get("refcomp_x_asr") or mcfg.get("refcomp_x", 8))
         headroom_db = float(ccfg.get("headroom_db", 3.0))
 
         req_fmt = str(experts_format or "auto").strip().lower()
@@ -2570,17 +2631,17 @@ class Zonos3SmallRunner:
                 if self._sleeping:
                     self.wake_up()
                 lat = self.wave_encoder.encode(torch.from_numpy(seg)).detach().cpu()
-                inst_list: list[str] = []
+                inst_list: list[str]
                 if task == "translate":
-                    inst_list.append(f"Translate the speech into {target_lang}.")
+                    inst_list = [f"Translate the speech into {target_lang}."]
                 else:
-                    if speaker_labels:
-                        inst_list.append("Label each speaker turn as [speaker:k].")
-                    if caller_inst:
-                        inst_list.append(caller_inst)
-                    if context_so_far:
-                        tail_words = " ".join(context_so_far.split())[-400:]
-                        inst_list.append(f"Earlier in this recording: \u201c{tail_words}\u201d")
+                    inst_list = _build_asr_instructions(
+                        self.tokenizer,
+                        instructions=caller_inst,
+                        speaker_labels=speaker_labels,
+                        context=context_so_far,
+                        pauses=pauses,
+                    )
                 prog = self.build_asr_program(latents=lat, instructions=inst_list, pauses=pauses)
 
             job = _Zonos3ActiveJob(

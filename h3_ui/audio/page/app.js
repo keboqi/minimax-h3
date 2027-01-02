@@ -1555,7 +1555,7 @@
         align_words: !$("tr-align-words").disabled && $("tr-align-words").checked,
         transcript_mode: $("tr-transcript-mode")?.value || "verbatim",
         use_vad: $("tr-cohere-vad") ? $("tr-cohere-vad").checked : true,
-        zonos3_speaker_labels: $("tr-zonos3-speakers") ? $("tr-zonos3-speakers").checked : true,
+        zonos3_speaker_labels: $("tr-zonos3-speakers") ? $("tr-zonos3-speakers").checked : false,
         zonos3_pauses: $("tr-zonos3-pauses") ? $("tr-zonos3-pauses").checked : false,
         zonos3_audio_tags: $("tr-zonos3-tags") ? $("tr-zonos3-tags").checked : false,
         zonos3_translate_to: $("tr-zonos3-translate") ? $("tr-zonos3-translate").value.trim() : "",

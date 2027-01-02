@@ -371,7 +371,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         max_speakers=int(body.get("max_speakers") or 0),
                         gemini_transcribe_tier=gemini_transcribe_tier,
                         api_key=api_key,
-                        zonos3_speaker_labels=bool(body.get("zonos3_speaker_labels", True)),
+                        zonos3_speaker_labels=bool(body.get("zonos3_speaker_labels", False)),
                         zonos3_pauses=bool(body.get("zonos3_pauses", False)),
                         zonos3_audio_tags=bool(body.get("zonos3_audio_tags", False)),
                         zonos3_translate_to=str(body.get("zonos3_translate_to") or ""),

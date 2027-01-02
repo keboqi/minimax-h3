@@ -189,3 +189,26 @@ def test_q8_moe_forward_shapes_and_reference_parity(gate_first: bool, scale_3d: 
             gate_first=gate_first,
         ).cpu()
         torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_asr_instructions_enforces_256_token_word_boundary_budget():
+    from h3_app.serve.models.zonos3 import ZONOS3_ASR_INSTRUCTION_TOKENS, _build_asr_instructions
+
+    # 1 token per character makes exact token-budget & word-boundary checks deterministic.
+    tok = Zonos3Tokenizer(encode_bpe_fn=lambda s: [6 + (ord(c) % 100) for c in s])
+    long_context = " ".join(f"word{i:03d}" for i in range(60))
+    insts = _build_asr_instructions(
+        tok,
+        instructions="Keep names exact.",
+        speaker_labels=True,
+        context=long_context,
+        pauses=False,
+    )
+    assert insts[0] == "Label each speaker turn as [speaker:k]."
+    assert insts[1] == "Keep names exact."
+    assert insts[2].startswith("Earlier in this recording: \u201c")
+    # Must start on a clean word boundary (not mid-word) and stay within 256 tokens total.
+    quoted = insts[2].split("\u201c", 1)[1].rstrip("\u201d")
+    assert quoted.startswith("word")
+    total_tokens = sum(len(tok.chat_text_ids(" " + part)) for part in insts)
+    assert total_tokens <= ZONOS3_ASR_INSTRUCTION_TOKENS
