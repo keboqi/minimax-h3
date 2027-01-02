@@ -2020,6 +2020,73 @@ class WorkerRoomTests(unittest.TestCase):
         memory.assert_not_called()
         self.assertEqual(worker.requests, [])
 
+    def test_separator_tiers_use_cuda_mdxc_acceleration_and_map_other_stem(self):
+        import sys
+
+        self.assertEqual(tools_worker.SEPARATOR_MODELS["Fast (UVR-MDX-NET)"], "MDX23C-8KFFT-InstVoc_HQ.ckpt")
+        self.assertEqual(
+            tools_worker.SEPARATOR_MODELS["Balanced (BS-Roformer)"],
+            "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+        )
+        self.assertEqual(
+            tools_worker.SEPARATOR_MODELS["Quality (Mel-Band-Roformer)"],
+            "vocals_mel_band_roformer.ckpt",
+        )
+
+        init_calls = []
+        separate_calls = []
+
+        class FakeSeparator:
+            def __init__(self, **kwargs):
+                init_calls.append(kwargs)
+                self.output_dir = kwargs["output_dir"]
+                self.model_instance = SimpleNamespace(output_dir=self.output_dir)
+
+            def load_model(self, *, model_filename):
+                self.model_filename = model_filename
+
+            def separate(self, input_path, custom_output_names):
+                separate_calls.append((self.model_filename, custom_output_names))
+                if self.model_filename == "vocals_mel_band_roformer.ckpt":
+                    return ["vocals.wav", "other.wav"]
+                return ["vocals.wav", "backing.wav"]
+
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None),
+            backends=SimpleNamespace(
+                cuda=SimpleNamespace(matmul=SimpleNamespace(allow_tf32=False)),
+                cudnn=SimpleNamespace(allow_tf32=False, benchmark=False),
+            ),
+        )
+        fake_mod = SimpleNamespace(Separator=FakeSeparator)
+
+        with TemporaryDirectory() as root_dir:
+            worker = tools_worker.Worker(Path(root_dir))
+            out_dir = Path(root_dir) / "out"
+            with patch.dict(sys.modules, {"audio_separator.separator": fake_mod}), \
+                    patch.object(worker, "torch", return_value=fake_torch):
+                for tier in (
+                    "Fast (UVR-MDX-NET)",
+                    "Balanced (BS-Roformer)",
+                    "Quality (Mel-Band-Roformer)",
+                ):
+                    result = worker.separate({
+                        "input": "in.wav",
+                        "output_dir": str(out_dir),
+                        "model": tier,
+                    })
+                    self.assertEqual(set(result), {"vocals", "backing"})
+
+        self.assertEqual(len(init_calls), 3)
+        for kw in init_calls:
+            self.assertTrue(kw["use_autocast"])
+            self.assertTrue(kw["use_soundfile"])
+            self.assertEqual(kw["mdxc_params"]["batch_size"], 4)
+            self.assertIsNone(kw["mdxc_params"]["overlap"])
+        self.assertTrue(fake_torch.backends.cuda.matmul.allow_tf32)
+        self.assertTrue(fake_torch.backends.cudnn.benchmark)
+        self.assertTrue(all("Other" in names for _, names in separate_calls))
+
     def test_dubbing_steps_share_the_gpu_with_the_worker_and_drama3(self):
         from h3_app.drama3.serving import server
 

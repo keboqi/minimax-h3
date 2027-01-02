@@ -33,9 +33,9 @@ OVERLAP_MODELS = {
 }
 OVERLAP_MODELS[5] = OVERLAP_MODELS[4]
 SEPARATOR_MODELS = {
-    "Fast (UVR-MDX-NET)": "UVR-MDX-NET-Inst_full_292.onnx",
+    "Fast (UVR-MDX-NET)": "MDX23C-8KFFT-InstVoc_HQ.ckpt",
     "Balanced (BS-Roformer)": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-    "Quality (Mel-Band-Roformer)": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
+    "Quality (Mel-Band-Roformer)": "vocals_mel_band_roformer.ckpt",
 }
 VOICE_ISOLATOR_MODEL = "Speech Denoise (Inworld Voice Isolator)"
 VOICE_ISOLATOR_REPO = "inworld/voice-isolator-v1.5"
@@ -432,6 +432,14 @@ class Worker:
                     "overlap": None,
                     "pitch_shift": 0,
                 }
+            elif model.endswith(".onnx"):
+                sep_kwargs["mdx_params"] = {
+                    "hop_length": 1024,
+                    "segment_size": 256,
+                    "overlap": 0.25,
+                    "batch_size": 4,
+                    "enable_denoise": False,
+                }
             separator = Separator(**sep_kwargs)
             separator.load_model(model_filename=model)
             self.models[key] = separator
@@ -439,14 +447,17 @@ class Worker:
         if getattr(separator, "model_instance", None) is not None:
             separator.model_instance.output_dir = str(output_dir)
         self.progress("Separating vocals from the background")
-        files = separator.separate(request["input"], {"Vocals": "vocals", "Instrumental": "backing"})
+        files = separator.separate(
+            request["input"],
+            {"Vocals": "vocals", "Instrumental": "backing", "Other": "backing"},
+        )
         found = {}
         for name in files:
             path = Path(name) if Path(name).is_absolute() else output_dir / name
             stem = path.stem.lower()
             if "vocal" in stem:
                 found["vocals"] = str(path)
-            elif "backing" in stem or "instrument" in stem:
+            elif "backing" in stem or "instrument" in stem or "other" in stem:
                 found["backing"] = str(path)
         if set(found) != {"vocals", "backing"}:
             raise RuntimeError(f"audio-separator returned unexpected stems: {files}")
