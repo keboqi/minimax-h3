@@ -628,16 +628,18 @@ class TelaRenderPlan:
         return "spark=on" in self.options
 
     def http_video_payload(self) -> dict[str, Any]:
+        has_knots = any(opt.startswith("knots=") for opt in self.options)
         payload: dict[str, Any] = {
             "model": self.model_filename,
             "prompt": self.prompt,
             "size": f"{self.stage1_width}x{self.stage1_height}",
             "frames": int(self.frames),
             "seed": int(self.seed),
-            "steps": int(self.steps),
             "cfg": float(self.cfg),
             "sampler": self.sampler,
         }
+        if not has_knots:
+            payload["steps"] = int(self.steps)
         if self.loras:
             payload["lora"] = list(self.loras)
         if self.options:
@@ -986,8 +988,8 @@ def build_tela_render_plan(
             refs=refs_remake,
             result_format="Video",
             output_prefix=remake.output_prefix or output_prefix,
-            is_two_stage_ref2va=False,
-            prefer_cli=True,
+            is_two_stage_ref2va=bool(has_upscale and refs_remake),
+            prefer_cli=False,
         )
     use_turbo = str(prepared.plan.effective.generation_mode).strip().lower() == "turbo"
     use_pika = use_turbo and prepared.selected_turbo == PIKA_FLEX
@@ -1471,6 +1473,34 @@ class ManagedTelaServer:
             video_path.unlink(missing_ok=True)
         return audio_dest
 
+    @staticmethod
+    def _parse_cli_progress_line(line: str) -> tuple[int | None, int | None, str | None]:
+        """Extract step/total or phase label from a Tela CLI stderr log line."""
+        clean = ANSI_RE.sub("", line).strip()
+        if not clean:
+            return None, None, None
+        m = re.search(r"\bwindow_step\b.*?\bwindow=(\d+)/(\d+)\b.*?\bstep=(\d+)/(\d+)\b", clean)
+        if m:
+            win, win_total, step, step_total = (int(m.group(i)) for i in range(1, 5))
+            if win_total > 0 and step_total > 0:
+                overall = max(1, min(win_total * step_total, (win - 1) * step_total + step))
+                return overall, win_total * step_total, f"Window {win}/{win_total} · step {step}/{step_total}"
+        m = re.search(r"\bstep_cache\b.*?\bstep=(\d+)/(\d+)\b", clean)
+        if m:
+            step_idx, step_total = int(m.group(1)), int(m.group(2))
+            if step_total > 0:
+                return max(1, min(step_total, step_idx + 1)), step_total, None
+        tag, _, _rest = clean.partition(" ")
+        if tag == "text_encoder":
+            return None, None, "Encoding prompt"
+        if tag == "dit_load":
+            return None, None, "Loading DiT weights"
+        if tag == "latent_upscaler":
+            return None, None, "Latent upscaling"
+        if tag == "decode":
+            return None, None, "Decoding video"
+        return None, None, None
+
     def _exec_cli_render(
         self,
         binary: Path,
@@ -1479,7 +1509,11 @@ class ManagedTelaServer:
         target_path: Path,
         *,
         error_label: str = "Tela render CLI",
-    ) -> Path:
+        started: float | None = None,
+        progress: Callable[..., Any] | None = None,
+        detail: str = "",
+        heartbeat_s: float = 1.0,
+    ) -> Generator[GenerationUpdate, None, Path]:
         env = self._child_env(binary)
         env["TELA_OVERWRITE"] = "1"
         popen_kwargs: dict[str, Any] = {
@@ -1492,32 +1526,74 @@ class ManagedTelaServer:
         elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
-        # A PIPE drained only after poll() can stall a verbose render indefinitely.
-        with tempfile.TemporaryFile() as log:
-            proc = subprocess.Popen(cmd, stdout=log, **popen_kwargs)
-            try:
-                deadline = time.monotonic() + float(self.runtime.generation_timeout)
-                while proc.poll() is None:
-                    check_cancelled()
-                    if time.monotonic() >= deadline:
-                        raise H3Error(
-                            f"{error_label} timed out after {self.runtime.generation_timeout:.0f} seconds"
-                        )
-                    time.sleep(TELA_POLL_INTERVAL_S)
-                if proc.returncode != 0:
-                    log.seek(max(0, log.seek(0, os.SEEK_END) - 65536))
-                    output_log = log.read().decode("utf-8", errors="replace")
-                    tail = "\n".join(ANSI_RE.sub("", output_log).strip().splitlines()[-20:])
-                    raise H3Error(f"{error_label} failed (exit {proc.returncode}):\n{tail}")
-                if not pending.is_file() or not pending.stat().st_size:
-                    raise H3Error(f"{error_label} completed, but no output file was written.")
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                pending.replace(target_path)
-                return target_path
-            finally:
-                if proc.poll() is None:
-                    self._terminate_subprocess(proc)
-                pending.unlink(missing_ok=True)
+        # A PIPE drained only after poll() can stall a verbose render indefinitely;
+        # tailing a temp log file avoids pipe backpressure while still streaming progress.
+        with tempfile.TemporaryDirectory(prefix="tela_cli_") as tmp_dir:
+            log_path = Path(tmp_dir) / "cli.log"
+            with log_path.open("wb") as writer:
+                proc = subprocess.Popen(cmd, stdout=writer, **popen_kwargs)
+                try:
+                    deadline = time.monotonic() + float(self.runtime.generation_timeout)
+                    last_emit = time.monotonic()
+                    buf = ""
+                    cur_step: int | None = None
+                    cur_total: int | None = None
+                    cur_phase: str | None = None
+                    with log_path.open("rb") as reader:
+                        while proc.poll() is None:
+                            check_cancelled()
+                            now = time.monotonic()
+                            if now >= deadline:
+                                raise H3Error(
+                                    f"{error_label} timed out after {self.runtime.generation_timeout:.0f} seconds"
+                                )
+                            changed = False
+                            chunk = reader.read()
+                            if chunk:
+                                buf += chunk.decode("utf-8", errors="replace")
+                                lines = buf.splitlines(keepends=True)
+                                if lines and not lines[-1].endswith(("\n", "\r")):
+                                    buf = lines.pop()
+                                else:
+                                    buf = ""
+                                for raw_line in lines:
+                                    step, total, phase = self._parse_cli_progress_line(raw_line)
+                                    if step is not None and total is not None and (step, total) != (cur_step, cur_total):
+                                        cur_step, cur_total = step, total
+                                        changed = True
+                                    if phase is not None and phase != cur_phase:
+                                        cur_phase = phase
+                                        changed = True
+                            if started is not None and (changed or (now - last_emit) >= heartbeat_s):
+                                last_emit = now
+                                combined_detail = " · ".join(p for p in (detail, cur_phase) if p)
+                                if progress is not None and cur_step is not None and cur_total:
+                                    progress((cur_step, cur_total), desc=error_label)
+                                yield GenerationUpdate(
+                                    None,
+                                    progress_status(
+                                        error_label,
+                                        started=started,
+                                        step=cur_step,
+                                        step_total=cur_total,
+                                        detail=combined_detail,
+                                    ),
+                                )
+                            time.sleep(TELA_POLL_INTERVAL_S)
+                    if proc.returncode != 0:
+                        raw_bytes = log_path.read_bytes()[-65536:]
+                        output_log = raw_bytes.decode("utf-8", errors="replace")
+                        tail = "\n".join(ANSI_RE.sub("", output_log).strip().splitlines()[-20:])
+                        raise H3Error(f"{error_label} failed (exit {proc.returncode}):\n{tail}")
+                    if not pending.is_file() or not pending.stat().st_size:
+                        raise H3Error(f"{error_label} completed, but no output file was written.")
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    pending.replace(target_path)
+                    return target_path
+                finally:
+                    if proc.poll() is None:
+                        self._terminate_subprocess(proc)
+                    pending.unlink(missing_ok=True)
 
     def run_cli_render(
         self,
@@ -1550,7 +1626,18 @@ class ManagedTelaServer:
         pending = target_path.with_name(f"{target_path.stem}.partial{target_path.suffix}")
         pending.unlink(missing_ok=True)
         cmd = build_cmd(binary, pending)
-        return self._exec_cli_render(binary, cmd, pending, target_path, error_label=stage_label)
+        return (
+            yield from self._exec_cli_render(
+                binary,
+                cmd,
+                pending,
+                target_path,
+                error_label=stage_label,
+                started=started,
+                progress=progress,
+                detail=detail,
+            )
+        )
 
     def _run_cli_fallback(
         self,
@@ -1567,18 +1654,30 @@ class ManagedTelaServer:
         self.free_vram()
         timings.transition(stage_label)
         progress(0, desc=stage_label)
+        detail = f"{plan.output_width}×{plan.output_height} · {plan.frames} frames"
         yield GenerationUpdate(
             None,
             progress_status(
                 stage_label,
                 started=started,
-                detail=f"{plan.output_width}×{plan.output_height} · {plan.frames} frames",
+                detail=detail,
             ),
         )
         pending = target_mp4.with_name(f"{target_mp4.stem}.partial.mp4")
         pending.unlink(missing_ok=True)
         cmd = plan.cli_render_command(binary, pending)
-        return self._exec_cli_render(binary, cmd, pending, target_mp4)
+        return (
+            yield from self._exec_cli_render(
+                binary,
+                cmd,
+                pending,
+                target_mp4,
+                error_label=stage_label,
+                started=started,
+                progress=progress,
+                detail=detail,
+            )
+        )
 
     @staticmethod
     def _terminate_subprocess(proc: subprocess.Popen) -> None:

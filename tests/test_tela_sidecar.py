@@ -1311,12 +1311,19 @@ def test_ideogram46_h3_image_upscalers_and_remake_tela_routing_and_commands(
             vae_dec_quant="int8",
             remake=rm,
         )
-        assert plan.prefer_cli is True
+        assert plan.prefer_cli is False
+        assert plan.is_two_stage_ref2va is False
         assert plan.loras == (expected_lora,)
         assert "remake=on" in plan.options
         assert "keyframe-until=0.9" in plan.options
         assert "audio=forced" in plan.options
         assert "pins=none,0" in plan.options
+        http_payload = plan.http_video_payload()
+        assert "steps" not in http_payload
+        assert "remake=on" in http_payload["options"]
+        assert "pins=none,0" in http_payload["options"]
+        assert http_payload["lora"] == [expected_lora]
+        assert len(http_payload["refs"]) == 3
         cli = plan.cli_render_command(fake_bin, tmp_path / "remake.mp4")
         assert "--knots" in cli and "--steps" not in cli
         assert cli[cli.index("--remake") + 1] == "on"
@@ -1383,6 +1390,9 @@ def test_ideogram46_h3_image_upscalers_and_remake_tela_routing_and_commands(
     )
     assert (rm_up_plan.stage1_width, rm_up_plan.stage1_height) == (960, 544)
     assert (rm_up_plan.output_width, rm_up_plan.output_height) == (1920, 1088)
+    assert rm_up_plan.prefer_cli is False
+    assert rm_up_plan.is_two_stage_ref2va is True
+    assert "steps" not in rm_up_plan.http_video_payload()
     assert "keyframe-until=0" in rm_up_plan.options
     assert "window-frames=226" in rm_up_plan.options
     assert "window-overlap=22" in rm_up_plan.options
@@ -1514,5 +1524,64 @@ def test_ideogram46_h3_image_and_upscaler_backend_routing_descriptors_and_strict
     h3_updates = list(generate_h3_image(h3_exp, fake_services, runtime))
     assert h3_updates[-1].output is None
     assert "Expand Prompt" in h3_updates[-1].status
+
+
+def test_exec_cli_render_streams_realtime_progress(tmp_path: Path, monkeypatch):
+    import sys
+    import time
+
+    runtime = _make_runtime(tmp_path)
+    fake_bin = tmp_path / "h3" / "tela" / "bin" / ("tela.exe" if tela_sidecar.os.name == "nt" else "tela")
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(tela_sidecar, "TELA_POLL_INTERVAL_S", 0.05)
+
+    pending = tmp_path / "out.partial.mp4"
+    target = tmp_path / "out.mp4"
+    script = (
+        "import pathlib, sys, time\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "for line in [\n"
+        "    'text_encoder mode=remake_text_only',\n"
+        "    'window_step phase=seq window=1/2 step=1/4 ms=10.0',\n"
+        "    'window_step phase=seq window=1/2 step=4/4 ms=10.0',\n"
+        "    'decode video_vae: ViT3DDecoder',\n"
+        "]:\n"
+        "    print(line, file=sys.stderr, flush=True)\n"
+        "    time.sleep(0.12)\n"
+        "p.write_bytes(b'mp4-data')\n"
+    )
+    server = tela_sidecar.ManagedTelaServer(runtime)
+    progress_calls: list[tuple] = []
+
+    def fake_progress(val, desc=""):
+        progress_calls.append((val, desc))
+
+    gen = server._exec_cli_render(
+        fake_bin,
+        [sys.executable, "-c", script, str(pending)],
+        pending,
+        target,
+        error_label="Generating video (Tela CLI)",
+        started=time.monotonic(),
+        progress=fake_progress,
+        detail="576×1024 · 192 frames",
+        heartbeat_s=0.1,
+    )
+    updates = []
+    try:
+        while True:
+            updates.append(next(gen))
+    except StopIteration as stop:
+        out_path = stop.value
+
+    assert out_path == target
+    assert target.read_bytes() == b"mp4-data"
+    assert len(updates) >= 2
+    statuses = [u.status for u in updates]
+    assert any("Window 1/2" in s for s in statuses)
+    assert any(val in {(1, 8), (4, 8)} for val, _ in progress_calls)
+
 
 
